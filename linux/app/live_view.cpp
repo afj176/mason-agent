@@ -363,9 +363,9 @@ LiveView::Row LiveView::make(const live::Item& item) {
             row.body->add_css_class("caption");
         }
         row.expander->set_child(*row.body);
-        // The model's thinking is in front: open from the start, live and finished (Codex and Claude show it in the
-        // conversation). Clicking its header folds it.
-        if (item.kind == live::ItemKind::Thinking) row.expander->set_expanded(true);
+        // Thinking starts folded, live and finished (docs/design/run-fixes.md §1): the header alone, like Codex and
+        // Claude. Clicking it opens the thinking; the choice lasts for this row until the thread is drawn again.
+        if (item.kind == live::ItemKind::Thinking) row.expander->set_expanded(live::kThinkingStartsOpen);
         row.root = row.expander;
         if (item.kind == live::ItemKind::Tool && item.tool == "web_search" && search_settings_) {
             // Under a search that fails: why, in the provider's words, and the way to change provider (search-providers.md §4).
@@ -390,7 +390,7 @@ void LiveView::times(Row& row, const live::Item& item) {
     const int seconds = item.seconds();
     std::string shown;
     if (item.kind == live::ItemKind::Thinking) {
-        row.label->set_text(item.running() ? "Thinking · " + live::elapsed(seconds) : item.replayed ? std::string(reasoning::kCaption) : "Thought for " + live::elapsed(std::max(1, seconds)));
+        row.label->set_text(live::thinking_header(item));
     } else if (item.state != kNoteState && (item.running() || seconds > 0)) {
         shown = "· " + live::elapsed(seconds);
     }

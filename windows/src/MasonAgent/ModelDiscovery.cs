@@ -264,3 +264,48 @@ public static partial class ModelDiscovery
     [GeneratedRegex(@"^sha256:[0-9a-f]{64}$")] private static partial Regex DigestPattern();
 }
 
+/// <summary>The vision projector (mmproj) that goes with a GGUF's weights (run-fixes.md §4).</summary>
+public static class ModelProjector
+{
+    /// <summary>The projector beside the weights: an exact "mmproj-&lt;file&gt;" match, else the closest name, preferring F16,
+    /// BF16, then F32. When there is none beside them and the weights sit in a quant's folder of a Hugging Face snapshot (or
+    /// of a folder with one model's quants, such as UD-IQ1_S/), the parent folder is looked at too, generic names only
+    /// (mmproj.gguf, mmproj-F16.gguf, mmproj-BF16.gguf, mmproj-F32.gguf, mmproj-model-…) or names sharing the model's stem.</summary>
+    public static string? Find(string modelPath)
+    {
+        var folder = Path.GetDirectoryName(modelPath)!;
+        if (Beside(modelPath, folder) is { } near) return near;
+        var parent = Path.GetDirectoryName(folder);
+        if (parent == null || !QuantFolder(folder)) return null;
+        return Beside(modelPath, parent, parentOnly: true);
+    }
+    /// <summary>Weights in a subfolder of a Hugging Face snapshot (models--org--name/snapshots/&lt;hash&gt;/X/), or in a
+    /// folder named for a quant (UD-IQ1_S, Q4_K_M, BF16).</summary>
+    public static bool QuantFolder(string folder)
+    {
+        var parent = Path.GetDirectoryName(folder);
+        var grand = parent == null ? null : Path.GetDirectoryName(parent);
+        if (grand != null && Path.GetFileName(grand).Equals("snapshots", StringComparison.OrdinalIgnoreCase)) return true;
+        return Regex.IsMatch(Path.GetFileName(folder), @"^(UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*|BF16|F16|F32|MXFP4\w*)$", RegexOptions.IgnoreCase);
+    }
+    static string Stem(string file) => Regex.Replace(Path.GetFileNameWithoutExtension(file), @"(?i)(-\d{5}-of-\d{5})?$", "") is var s
+        ? Regex.Replace(s, @"(?i)[-_.]((UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)$", "") : "";
+    static bool Generic(string p) => Regex.IsMatch(Path.GetFileNameWithoutExtension(p), @"(?i)^mmproj(-model(-.+)?)?(-(BF16|F16|F32|Q\d\w*))?$");
+    static string? Beside(string modelPath, string folder, bool parentOnly = false)
+    {
+        if (!Directory.Exists(folder)) return null;
+        var file = Path.GetFileNameWithoutExtension(modelPath);
+        var candidates = Directory.EnumerateFiles(folder, "*mmproj*.gguf").Where(p => !p.Equals(modelPath, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (candidates.FirstOrDefault(p => Path.GetFileName(p).Equals("mmproj-" + Path.GetFileName(modelPath), StringComparison.OrdinalIgnoreCase)) is { } exact) return exact;
+        int Shared(string p) { var bare = Regex.Replace(Path.GetFileNameWithoutExtension(p), "(?i)-?mmproj-?", ""); int n = 0; while (n < bare.Length && n < file.Length && char.ToLowerInvariant(bare[n]) == char.ToLowerInvariant(file[n])) n++; return n; }
+        // A projector belongs to this model only if it is generic (mmproj-F16.gguf) or shares the model's name.
+        var stem = Stem(modelPath);
+        candidates = parentOnly
+            ? candidates.Where(p => Generic(p) || stem.Length >= 4 && Path.GetFileNameWithoutExtension(p).Contains(stem, StringComparison.OrdinalIgnoreCase)).ToArray()
+            : candidates.Where(p => Generic(p) || Shared(p) >= Math.Min(8, file.Length)).ToArray();
+        if (candidates.Length <= 1) return candidates.FirstOrDefault();
+        int Precision(string p) { var n = Path.GetFileNameWithoutExtension(p); return n.EndsWith("-F16", StringComparison.OrdinalIgnoreCase) ? 0 : n.EndsWith("-BF16", StringComparison.OrdinalIgnoreCase) ? 1 : n.EndsWith("-F32", StringComparison.OrdinalIgnoreCase) ? 2 : 3; }
+        return candidates.OrderByDescending(Shared).ThenBy(Precision).First();
+    }
+}
+

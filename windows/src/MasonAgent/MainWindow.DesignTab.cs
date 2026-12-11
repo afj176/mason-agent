@@ -55,7 +55,11 @@ public sealed partial class MainWindow
     }
 
     sealed record DesignHost(Func<CodeSession?> Current, CodeStore Store, Action<string> Say, Action Changed, Action<string> SendRequest,
-        Action<string> AskVariants, Action<CodeSession, string> Note, Func<bool> Busy);
+        Action<string> AskVariants, Action<CodeSession, string> Note, Func<bool> Busy)
+    {
+        /// <summary>run-fixes.md §6: Start a design sets the request box to "Design " with the cursor after it.</summary>
+        public Action StartDesign { get; init; } = () => { };
+    }
 
     DesignPanel BuildDesignPanel(DesignHost host)
     {
@@ -107,6 +111,14 @@ public sealed partial class MainWindow
         var emptyPose = MascotImage(PoseListening, 72, "no designs yet"); emptyPose.HorizontalAlignment = HorizontalAlignment.Center;
         var empty = new StackPanel { Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         empty.Children.Add(emptyPose); empty.Children.Add(emptyTitle); empty.Children.Add(emptyBody);
+        // run-fixes.md §6: a visible way in. Start a design (primary) beside Make a design system.
+        var startDesign = new Button { Content = Words.StartDesign, Style = Token("MasonPrimaryButton"), Height = 32, FontSize = 13, Padding = new Thickness(14, 0, 14, 0) };
+        var makeSystem = new Button { Content = Words.MakeSystem, Style = Token("MasonToolButton"), Height = 32, FontSize = 13, Padding = new Thickness(14, 0, 14, 0) };
+        startDesign.Click += (_, _) => host.StartDesign();
+        makeSystem.Click += (_, _) => { if (host.Busy()) { host.Say(Words.WaitForRun); return; } host.SendRequest(CodeDesign.SystemRequest); };
+        AutomationProperties.SetName(startDesign, Words.StartDesign); AutomationProperties.SetName(makeSystem, Words.MakeSystem);
+        var emptyActions = Row(startDesign, makeSystem); emptyActions.Spacing = 8; emptyActions.HorizontalAlignment = HorizontalAlignment.Center; emptyActions.Margin = new Thickness(0, 6, 0, 0);
+        empty.Children.Add(emptyActions);
         body.Children.Add(empty);
         var problem = new TextBlock { Style = Token("MasonBodySecondary"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(18), Visibility = Visibility.Collapsed };
         body.Children.Add(problem);

@@ -89,6 +89,8 @@ extension Agent {
 /// `/design` in `mason` and in the app's message box (§5, board E).
 public enum DesignCommand: Equatable {
     case list
+    /// `/design new`: the message box (or the command line) reads `Design `, marked as design work (run-fixes.md §6).
+    case new
     case open(String)
     case system
     case variants(String, Int)
@@ -99,6 +101,7 @@ public enum DesignCommand: Equatable {
         let words = rest.split(separator: " ").map(String.init)
         guard let verb = words.first?.lowercased() else { return .list }
         switch verb {
+        case "new" where words.count == 1: return .new
         case "open" where words.count == 2: return .open(words[1])
         case "system" where words.count == 1: return .system
         case "variants" where words.count == 3:

@@ -21,6 +21,11 @@ public struct DesignView: Equatable {
     public var blocked: [String] = []
     /// The frame's text, for a model that does not read images.
     public var text = ""
+    /// What it shows: the element looked at (the region, else the page) with its size and place first, then what can be
+    /// seen inside it, drawn decoration marked `(decoration)` (run-fixes.md §5).
+    public var shows: [String] = []
+    /// The region's selector when it matched nothing, so the whole frame was looked at.
+    public var regionMissing: String?
     public var picture: Data?
     /// Set when no browser was found, so only the frame's source was read.
     public var noBrowser = false
@@ -28,16 +33,21 @@ public struct DesignView: Equatable {
     /// The result text the model reads (§9.2).
     public var report: String {
         var lines = ["\(path) · \(width)×\(height)"]
+        if let regionMissing { lines.append(DesignRender.noMatch(regionMissing)) }
         lines.append(console.isEmpty ? "Console: none" : "Console:\n" + console.map { "  " + $0 }.joined(separator: "\n"))
         lines.append(overflow.isEmpty ? "Overflow: none" : "Overflow:\n" + overflow.map { "  " + $0 }.joined(separator: "\n"))
         for url in blocked { lines.append("Blocked: \(url) (frames load only local files)") }
         if noBrowser { lines.append(DesignRender.noBrowser) }
+        if !shows.isEmpty { lines.append("What it shows:\n" + shows.map { "  " + $0 }.joined(separator: "\n")) }
         return lines.joined(separator: "\n")
     }
 }
 
 public enum DesignRender {
     public static let noBrowser = "No Chrome, Chromium, Edge or Brave was found on this computer, so the frame could not be drawn: only its source was checked. Install one, or set MASON_BROWSER to its program."
+
+    /// `No element matches .hero__machine. Looked at the whole frame.`
+    public static func noMatch(_ selector: String) -> String { "No element matches \(selector). Looked at the whole frame." }
 
     /// view_design's definition (§9.2).
     public static let description = "Render a design frame from design/ in a sandboxed browser and look at it: returns a picture (if you read images) or a description, plus console errors and anything that overflows the frame. Use it on every frame you write before you finish."
@@ -78,6 +88,24 @@ public enum DesignRender {
         return found
     }
 
+    /// Addresses that leave this computer in a frame and in the project stylesheets it loads, followed through <link>
+    /// and @import (run-fixes.md §5): what the frame's own files load counts as the frame's.
+    public static func external(_ workspace: Workspace, path: String, source: String) -> [String] {
+        var found = external(source), seen: Set<String> = [path], queue: [(path: String, text: String)] = [(path, source)]
+        while let next = queue.first, seen.count < 24 {
+            queue.removeFirst()
+            let folder = (next.path as NSString).deletingLastPathComponent
+            var references = Rx.matches(#"<link\b[^>]*\bhref\s*=\s*["']([^"']+\.css(?:\?[^"']*)?)["']"#, in: next.text, options: [.caseInsensitive]).map { $0[1] }
+            references += Rx.matches(#"@import\s+(?:url\(\s*)?["']?([^"')\s;]+)"#, in: next.text, options: [.caseInsensitive]).map { $0[1] }
+            for reference in references {
+                guard let file = DesignExport.local(reference, from: folder, workspace: workspace), seen.insert(file).inserted, let text = try? workspace.read(file) else { continue }
+                for url in external(text) where !found.contains(url) { found.append(url) }
+                queue.append((file, text))
+            }
+        }
+        return found
+    }
+
     /// Renders a frame and reports on it. Without a browser, the source is still checked for network loads.
     public static func view(_ workspace: Workspace, path given: String, size: String? = nil, region: String? = nil, picture: Bool = true) async throws -> DesignView {
         let root = DesignState.root(workspace)
@@ -89,7 +117,7 @@ public enum DesignRender {
         if let size, DesignRender.size(size) == nil { throw MasonError("size is WxH, such as 390x844.") }
         let (width, height) = DesignRender.size(size) ?? (frame.width, frame.height)
         var view = DesignView(path: path, width: width, height: height)
-        view.blocked = external(source)
+        view.blocked = external(workspace, path: path, source: source)
         guard let browser = BrowserCheck.findBrowser() else { view.noBrowser = true; return view }
         let server = try BrowserCheck.Server(workspace: workspace)
         defer { server.stop() }
@@ -106,7 +134,9 @@ public enum DesignRender {
         view.overflow = object["overflow"] as? [String] ?? []
         for url in object["external"] as? [String] ?? [] where !view.blocked.contains(url) { view.blocked.append(url) }
         view.text = object["text"] as? String ?? ""
-        if let region, !region.isEmpty, object["region"] == nil { throw MasonError("region \(region) matches nothing in \(path).") }
+        view.shows = object["shows"] as? [String] ?? []
+        // A region that matches nothing is said once, and the whole frame is looked at (run-fixes.md §5).
+        if let region, !region.isEmpty, object["region"] == nil { view.regionMissing = region }
         guard picture else { return view }
         var address = "http://127.0.0.1:\(server.port)/" + path
         var shot = (width, height)
@@ -178,15 +208,17 @@ public enum DesignRender {
 
     // MARK: pages the frame server answers
 
-    /// The page view_design loads: the frame in a box of its size, then what it logged, what overflows, and where the
-    /// region is.
+    /// The page view_design loads: the frame in a box of its size, then what it logged, what overflows, where the region
+    /// is and what it shows (run-fixes.md §5). An element counts as past the frame only by the part of it that can be
+    /// seen: its box is cut by every ancestor with overflow hidden, clip, auto or scroll and by clip-path: inset(), and
+    /// hidden, transparent or empty boxes never count. Only loads that leave the frame's origin are listed as blocked.
     static let viewHarness = """
         <!doctype html><meta charset="utf-8"><title>Mason design</title><style>html,body{margin:0;background:#fff}</style>
         <iframe id="f" style="border:0;display:block"></iframe><pre id="mason-result"></pre>
         <script>
         (async function () {
           var q = new URLSearchParams(location.search), w = Number(q.get('w')) || 1440, h = Number(q.get('h')) || 900, region = q.get('region') || '';
-          var out = { console: [], errors: [], overflow: [], external: [], text: '' }, f = document.getElementById('f');
+          var out = { console: [], errors: [], overflow: [], external: [], text: '', shows: [] }, f = document.getElementById('f');
           f.style.width = w + 'px'; f.style.height = h + 'px';
           function done() { document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON'; }
           function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -195,11 +227,69 @@ public enum DesignRender {
             while (e && e.nodeType === 1 && e.tagName.toLowerCase() !== 'html') {
               if (e.id) { parts.unshift('#' + e.id); break; }
               var part = e.tagName.toLowerCase(), p = e.parentElement;
-              if (p) { var same = Array.prototype.filter.call(p.children, function (c) { return c.tagName === e.tagName; }); if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(e) + 1) + ')'; }
+              var cls = typeof e.className === 'string' ? e.className.trim().split(/\\s+/).filter(Boolean)[0] : '';
+              if (cls) part += '.' + cls;
+              else if (p) { var same = Array.prototype.filter.call(p.children, function (c) { return c.tagName === e.tagName; }); if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(e) + 1) + ')'; }
               parts.unshift(part); e = p;
               if (parts.length >= 4) break;
             }
             return parts.join(' > ');
+          }
+          function length(v, whole) { v = String(v || '0').trim(); var n = parseFloat(v) || 0; return /%$/.test(v) ? whole * n / 100 : n; }
+          // clip-path: inset(top right bottom left) on a box, as a box; null for any other clip-path.
+          function inset(cp, r) {
+            var m = /^inset\\(([^)]*)\\)/.exec(cp || ''); if (!m) return null;
+            var v = m[1].split(/\\s+round\\s+/)[0].trim().split(/\\s+/);
+            var t = v[0], ri = v[1] || t, b = v[2] || t, l = v[3] || ri;
+            return { left: r.left + length(l, r.width), right: r.right - length(ri, r.width), top: r.top + length(t, r.height), bottom: r.bottom - length(b, r.height) };
+          }
+          function cut(box, by, x, y) {
+            if (x) { box.left = Math.max(box.left, by.left); box.right = Math.min(box.right, by.right); }
+            if (y) { box.top = Math.max(box.top, by.top); box.bottom = Math.min(box.bottom, by.bottom); }
+          }
+          // The part of an element that can be seen, or null when none can.
+          function visible(e, win) {
+            var st = win.getComputedStyle(e);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return null;
+            var r = e.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) return null;
+            var box = { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, clips = /^(hidden|clip|auto|scroll)$/;
+            for (var a = e; a && a.nodeType === 1; a = a.parentElement) {
+              var s = win.getComputedStyle(a);
+              if (s.display === 'none' || Number(s.opacity) === 0) return null;
+              var ar = a.getBoundingClientRect();
+              if (a !== e) cut(box, ar, clips.test(s.overflowX), clips.test(s.overflowY));
+              var c = inset(s.clipPath, ar); if (c) cut(box, c, true, true);
+              if (box.right - box.left < 0.5 || box.bottom - box.top < 0.5) return null;
+            }
+            return box;
+          }
+          // One line of "What it shows": the element, its size and place, and its own text.
+          function line(e, box, win, depth) {
+            var tag = e.tagName.toLowerCase(), own = '';
+            for (var c = e.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) own += c.textContent;
+            own = own.replace(/\\s+/g, ' ').trim();
+            if (!own && (tag === 'img' || tag === 'svg')) own = e.getAttribute('alt') || e.getAttribute('aria-label') || '';
+            var deco = e.closest('[aria-hidden="true"]') ? ' (decoration)' : '';
+            var pad = new Array(Math.min(depth, 6) + 1).join('  ');
+            return pad + name(e) + ' · ' + Math.round(box.right - box.left) + '×' + Math.round(box.bottom - box.top) + ' at ' + Math.round(box.left) + ',' + Math.round(box.top) + deco + (own ? ' · "' + own.slice(0, 80) + '"' : '');
+          }
+          // What a box shows: the element itself first, then what is inside it that can be seen and carries text, a
+          // picture, a fill or a border, drawn decoration included.
+          function shows(root, win) {
+            var list = [], first = visible(root, win);
+            if (first) list.push(line(root, first, win, 0));
+            var walker = root.ownerDocument.createTreeWalker(root, 1), depthOf = function (e) { var d = 0; for (var a = e; a && a !== root; a = a.parentElement) d++; return d; };
+            for (var e = walker.nextNode(); e && list.length < 60; e = walker.nextNode()) {
+              var tag = e.tagName.toLowerCase(); if (tag === 'script' || tag === 'style' || tag === 'head' || tag === 'meta' || tag === 'link') continue;
+              var box = visible(e, win); if (!box) continue;
+              var st = win.getComputedStyle(e), text = false;
+              for (var c = e.firstChild; c; c = c.nextSibling) if (c.nodeType === 3 && c.textContent.trim()) text = true;
+              var drawn = /^(img|svg|canvas|video|picture|input|button|select|textarea)$/.test(tag) || st.backgroundImage !== 'none'
+                || (st.backgroundColor && !/rgba\\(0, 0, 0, 0\\)|transparent/.test(st.backgroundColor)) || parseFloat(st.borderTopWidth) > 0 || parseFloat(st.borderLeftWidth) > 0;
+              if (text || drawn || e.getAttribute('aria-hidden') === 'true') list.push(line(e, box, win, depthOf(e)));
+            }
+            return list;
           }
           try {
             await new Promise(function (r) { f.onload = r; f.src = q.get('page'); });
@@ -209,20 +299,28 @@ public enum DesignRender {
             out.errors = (win.__masonErrors || []).slice(0, 20);
             var seen = [], all = doc.documentElement.querySelectorAll('*');
             for (var i = 0; i < all.length && out.overflow.length < 12; i++) {
-              var e = all[i], r = e.getBoundingClientRect();
-              if (!(r.width > 0 && r.right > w + 0.5)) continue;
-              if (seen.some(function (s) { return s.contains(e); })) continue;
+              var e = all[i];
               if (e === doc.body || e === doc.documentElement) continue;
-              seen.push(e); out.overflow.push(name(e) + ' is ' + Math.round(r.right - w) + 'px wider than the frame');
+              if (seen.some(function (s) { return s.contains(e); })) continue;
+              var v = visible(e, win);
+              if (!v || !(v.right > w + 0.5)) continue;
+              seen.push(e); out.overflow.push(name(e) + ' is ' + Math.round(v.right - w) + 'px wider than the frame');
             }
+            // Loads from the frame's own origin are its own files; only what leaves it is blocked.
+            var origin = new URL(f.src, location.href).origin;
             (win.performance.getEntriesByType('resource') || []).forEach(function (x) {
-              if (!/^(https?:\\/\\/(127\\.0\\.0\\.1|localhost)([:\\/]|$)|data:|blob:)/.test(x.name)) out.external.push(x.name);
+              if (/^(data|blob|about):/.test(x.name)) return;
+              try { if (new URL(x.name).origin === origin) return; } catch (error) {}
+              if (out.external.indexOf(x.name) < 0) out.external.push(x.name);
             });
+            var target = null;
             if (region) {
-              var t = doc.querySelector(region);
-              if (t) { var b = t.getBoundingClientRect(); out.region = { x: b.left + (win.scrollX || 0), y: b.top + (win.scrollY || 0), w: b.width, h: b.height }; }
+              try { target = doc.querySelector(region); } catch (error) { target = null; }
+              if (target) { var b = target.getBoundingClientRect(); out.region = { x: b.left + (win.scrollX || 0), y: b.top + (win.scrollY || 0), w: b.width, h: b.height }; }
+              else out.regionMissing = true;
             }
-            out.text = String((doc.body && doc.body.innerText) || doc.documentElement.textContent || '').replace(/\\s+\\n/g, '\\n').slice(0, 3000);
+            out.shows = shows(target || doc.body || doc.documentElement, win);
+            out.text = String(((target || doc.body) && (target || doc.body).innerText) || doc.documentElement.textContent || '').replace(/\\s+\\n/g, '\\n').slice(0, 3000);
           } catch (error) { out.errors.push('The frame could not be read: ' + String(error && error.message || error)); }
           done();
         })();

@@ -68,6 +68,12 @@ internal sealed partial class Interactive
                 case "system":
                     await Send(CodeDesign.SystemRequest);
                     return;
+                // run-fixes.md §6: the prompt line starts as "Design ", the cursor after it, as Start a design does in the app.
+                case "new":
+                    Term.Line(Term.Paint(Term.Dim, "  " + CodeDesign.Words.StartText + "· " + CodeDesign.Words.StartPlaceholder));
+                    // The trailing space stays (Term.Type(string) trims), so what is typed next follows "Design ".
+                    if (Term.Interactive) Term.Type(CodeDesign.Words.StartText.Select(c => new ConsoleKeyInfo(c, 0, false, false, false)));
+                    return;
                 case "variants":
                 {
                     if (words.Length < 2) throw new ArgumentException("Write it as /design variants NAME N, for example /design variants home 3.");

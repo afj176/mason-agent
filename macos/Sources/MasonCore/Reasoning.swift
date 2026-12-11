@@ -6,6 +6,15 @@ public enum Reasoning {
     public static let limit = 24_000
     /// The header over finished thinking.
     public static let caption = "Thought"
+    /// Thinking starts folded, live and finished, in Code sessions and Chat, as Codex and Claude show it: one header
+    /// line that opens it (run-fixes.md §1).
+    public static let startsOpen = false
+
+    /// The header of finished thinking: `Thought for 12s`, or `Thought` when how long it took is not known.
+    public static func header(seconds: Double?) -> String {
+        guard let seconds, seconds > 0 else { return caption }
+        return "Thought for \(max(1, Int(seconds.rounded())))s"
+    }
 
     public static func keep(_ reasoning: String?) -> String {
         let text = (reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

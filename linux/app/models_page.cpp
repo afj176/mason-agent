@@ -624,11 +624,10 @@ Gtk::Widget* ModelsPage::loaded_card() {
     // Three selects with a hint under each.
     if (model && model->startable()) {
         const MemoryProfile profile = profile_of(model->path) ? *profile_of(model->path) : MemoryProfile{};
-        const Recommendation suggestion = recommend(profile, memory_);
-        const int best_context = [&] {
-            const int agent = records::suggest_context(ladder_steps(profile), [&](int tokens) { return assess(profile, memory_, tokens).fit == Fit::Likely; });
-            return agent > 0 && suggestion.gpu ? agent : suggestion.context;
-        }();
+        // docs/design/run-fixes.md §3: the record, the estimate, else the largest size not yet seen failing.
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path));
+        const Recommendation suggestion = records::suggest(profile, memory_, record ? &*record : nullptr);
+        const int best_context = suggestion.context;
         if (use_for_ != model->path) {
             use_for_ = model->path;
             use_context_ = c.server() && c.server()->model.path == model->path ? c.server()->context : best_context;

@@ -27,6 +27,9 @@ public sealed class ContextRecord
     public int Runs { get; set; }
     public int PeakPromptTokens { get; set; }
     public int Compactions { get; set; }
+    /// <summary>run-fixes.md §3: times clearing old tool results made enough room with no summary (counted apart from
+    /// <see cref="Compactions"/>, which are summary compactions).</summary>
+    public int Cleared { get; set; }
     public int RanOutOfRoom { get; set; }
 }
 /// <summary>Mason's coding test (shared/model-test): how many times it ran and the latest result. The same JSON shape on
@@ -79,6 +82,7 @@ public sealed record ModelRunDelta
     public int? ContextTokens { get; init; }
     public int PeakPromptTokens { get; init; }
     public int Compactions { get; init; }
+    public int Cleared { get; init; }
     public bool RanOutOfRoom { get; init; }
     /// <summary>The built-in skills Mason added to the run's requests.</summary>
     public string[] BuiltInSkills { get; init; } = [];
@@ -211,10 +215,11 @@ public static class ModelRecords
         var helpers = session.Helpers.Where(h => ids.Contains(h.ActivityId)).ToArray();
         var activities = mine.Concat(helpers.SelectMany(h => h.Activities)).ToArray();
         var tools = new Dictionary<string, (int Ok, int Failed)>();
-        int steps = 0, worked = 0, compactions = 0;
+        int steps = 0, worked = 0, compactions = 0, cleared = 0;
         foreach (var a in activities)
         {
             if (a.Tool == "context_compaction" && a.State == "Completed") compactions++;
+            if (a.Tool == CodeCompactionLine.ClearedTool && a.State == "Completed") cleared++;
             if ((a.Tool == "computer_use" || a.Tool == "browse_page" && CodeScenes.Argument(a, "task") != null) && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
             // computer-use.md §8: each action of a computer call counts (worked or failed).
             if (a.Tool is "computer" or "app_act") { var (good, bad) = CodeComputer.Count(a); steps += good + bad; worked += good; }
@@ -233,7 +238,7 @@ public static class ModelRecords
             HelperRuns = helpers.Count(h => h.Report != null), HelperDone = helpers.Count(h => h.Report?.Done == true),
             Tools = tools, Caught = caught, ComputerSteps = steps, ComputerWorked = worked,
             ContextTokens = session.ContextTokens is > 0 ? session.ContextTokens : null,
-            PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions,
+            PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions, Cleared = cleared,
             RanOutOfRoom = RanOutOfRoom(compactions, failure ?? session.Detail),
             BuiltInSkills = session.Turns.Where(t => t.Role == "user" && t.FirstActivity >= firstActivity).SelectMany(t => t.BuiltInSkills ?? []).Distinct(StringComparer.Ordinal).ToArray()
         };
@@ -273,7 +278,7 @@ public static class ModelRecords
                 var key = tokens.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 if (!record.Contexts.TryGetValue(key, out var context)) record.Contexts[key] = context = new();
                 context.Runs++; context.PeakPromptTokens = Math.Max(context.PeakPromptTokens, run.PeakPromptTokens);
-                context.Compactions += run.Compactions; if (run.RanOutOfRoom) context.RanOutOfRoom++;
+                context.Compactions += run.Compactions; context.Cleared += run.Cleared; if (run.RanOutOfRoom) context.RanOutOfRoom++;
             }
         }
         if (includeVisual)
@@ -384,7 +389,7 @@ public static class ContextAdvice
 
     /// <summary>The size to suggest. <paramref name="fits"/> says whether a size fits in free memory (null: unknown).
     /// A recorded start at a size counts as fitting; a recorded failure to start as not fitting.</summary>
-    public static (int? Tokens, bool Known) Suggest(IReadOnlyList<int> sizes, Func<int, bool?> fits, ModelRecord? record = null)
+    public static (int? Tokens, bool Known) Suggest(IReadOnlyList<int> sizes, Func<int, bool?> fits, ModelRecord? record = null, bool measured = false)
     {
         bool? Fits(int t)
         {
@@ -396,6 +401,14 @@ public static class ContextAdvice
             return fits(t);
         }
         var usable = sizes.Where(t => Usable(t, record) && t <= ModelRecords.SuggestedContext).OrderByDescending(t => t).ToArray();
+        // run-fixes.md §3: no estimate for the architecture: the largest size not recorded as failing to start or running
+        // out of room, measured when it starts.
+        if (measured)
+            foreach (var t in usable)
+            {
+                if (record?.At(t) is { Runs: > 0 } ran && ran.RanOutOfRoom == ran.Runs) continue;
+                if (Fits(t) is var known && known != false) return (t, known == true);
+            }
         if (usable.Contains(ModelRecords.SuggestedContext) && Fits(ModelRecords.SuggestedContext) == true) return (ModelRecords.SuggestedContext, true);
         foreach (var t in usable) if (Fits(t) == true) return (t, true);
         // Nothing is known to fit: suggest the smallest size the agent can use and let the start measure it.

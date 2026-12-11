@@ -713,8 +713,10 @@ Gtk::Widget* ChatPage::message_widget(const ChatConversation& chat, size_t index
         item.text = thought->result;
         item.state = "completed";
         item.closed = true;
-        item.replayed = true;
-        item.started = now - std::chrono::seconds(std::atoi(thought->subject.c_str()));
+        // With its time kept the row reads "Thought for 12s", as it did live; without it, "Thought".
+        const int thought_seconds = std::atoi(thought->subject.c_str());
+        item.replayed = thought_seconds <= 0;
+        item.started = now - std::chrono::seconds(thought_seconds);
         item.ended = now;
         items.add(std::move(item));
     }

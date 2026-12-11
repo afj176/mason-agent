@@ -230,6 +230,34 @@ public struct FollowUp: Codable, Equatable, Identifiable {
     public init(text: String, steer: Bool) { self.text = text; self.steer = steer }
 }
 
+/// Steering messages the user sent during a run that the model has not been given yet (run-fixes.md §2). Each shows
+/// in the thread at once as the user's bubble with `Mason reads this at its next step` under it; the caption goes
+/// once the engine hands it to the model (`.steered`), or once it became the next request because the run ended first.
+public struct WaitingSteers: Equatable {
+    public private(set) var texts: [String] = []
+    public init() {}
+
+    /// Send: the message shows at once.
+    public mutating func sent(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { texts.append(trimmed) }
+    }
+
+    /// The model was given it, or it became the next request. Returns true when it was waiting.
+    @discardableResult
+    public mutating func given(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let index = texts.firstIndex(of: trimmed) else { return false }
+        texts.remove(at: index)
+        return true
+    }
+
+    /// The run is over: nothing waits on it any more.
+    public mutating func ended() { texts = [] }
+
+    public var isEmpty: Bool { texts.isEmpty }
+}
+
 public struct Turn: Codable, Equatable, Identifiable {
     public var id = UUID()
     public var request: String
@@ -271,11 +299,15 @@ public struct Compacted: Codable, Equatable, Identifiable {
     /// Prompt tokens before the compaction, and after it: estimated at once, then the model's own count once it answers.
     public var before: Int?
     public var after: Int?
-    public init(at: Int, before: Int?, after: Int?) { self.at = at; self.before = before; self.after = after }
+    /// True when clearing old tool results made enough room, so no summary was written (run-fixes.md §3).
+    public var cleared: Bool?
+    public init(at: Int, before: Int?, after: Int?, cleared: Bool = false) { self.at = at; self.before = before; self.after = after; self.cleared = cleared ? true : nil }
 
     public static let label = "Context compacted"
-    /// "Context compacted · 26k → 14k", or "Context compacted" when the sizes are not known.
+    /// "Context compacted · 26k → 14k", or "Context compacted" when the sizes are not known; "Cleared old tool results
+    /// to make room" when no summary was needed.
     public var line: String {
+        if cleared == true { return Compaction.clearedLine }
         guard let before, let after, before > 0, after > 0 else { return Compacted.label }
         return Compacted.label + " · " + LiveStrip.compact(before) + " → " + LiveStrip.compact(after)
     }
@@ -326,6 +358,9 @@ public struct Session: Codable, Identifiable {
     public var seenFiles: [String: String]?
     /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
     public var pendingImages: [String]?
+    /// The next request is design work: set by Start a design and `/design new`, so the design skill and view_design
+    /// are offered from its first step (run-fixes.md §6). Cleared when that request starts.
+    public var designNext: Bool?
     /// A note the model suggested with suggest_note, until the user remembers or dismisses it.
     public var suggestedNote: NoteSuggestion?
     /// Set when the latest request ended because the model repeated one call; cleared when the next request starts.

@@ -69,7 +69,10 @@ json offered_steps(const json& steps);
 struct Render {
     std::vector<std::string> console;   ///< script errors, then other console lines
     std::vector<std::string> overflow;  ///< "{selector} is {N}px wider than the frame"
-    std::vector<std::string> requests;  ///< addresses the frame asked for beyond this computer
+    std::vector<std::string> requests;  ///< addresses the frame asked for beyond its own origin and this computer
+    /// What it shows: "Page background …" (or, for a region, the element with its size and place), then the visible
+    /// parts inside, aria-hidden decoration marked "(decoration)" (docs/design/run-fixes.md §5).
+    std::vector<std::string> shows;
     bool region_missing = false;
 };
 /// Renders `page` (a project-relative HTML or SVG file) at width × height in a fresh headless browser and reports what

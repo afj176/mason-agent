@@ -22,14 +22,55 @@ namespace mason {
 
 // ---- local model files -----------------------------------------------------------------------------------------
 
-std::string LocalModel::projector() const {
+std::string projector_for(const fs::path& weights) {
+    if (weights.empty() || !weights.has_parent_path()) return "";
     std::error_code failure;
-    for (fs::directory_iterator it(fs::path(path).parent_path(), failure), end; !failure && it != end; it.increment(failure)) {
+    for (fs::directory_iterator it(weights.parent_path(), failure), end; !failure && it != end; it.increment(failure)) {
         const std::string file = to_lower(it->path().filename().string());
         if (starts_with(file, "mmproj") && ends_with(file, ".gguf")) return it->path().string();
     }
-    return "";
+    // docs/design/run-fixes.md §4: Hugging Face repositories often keep one projector at the top, with each quant in a
+    // folder of its own. From a subfolder, the parent's projector is taken when its name is generic or shares the
+    // model's stem.
+    const fs::path parent = weights.parent_path().parent_path();
+    if (parent.empty() || parent == weights.parent_path()) return "";
+    // Only from a Hugging Face snapshot, or from a folder named for a quantisation (a folder of one model's quants).
+    const bool snapshot = parent.parent_path().filename() == "snapshots";
+    const bool quant_folder = !quant_in_name(weights.parent_path().filename().string()).empty();
+    if (!snapshot && !quant_folder) return "";
+    // The model's stem: its name without the shard suffix, the quantisation and what follows it.
+    std::string stem = to_lower(weights.stem().string());
+    static const std::regex shard("-\\d{5}-of-\\d{5}$");
+    stem = std::regex_replace(stem, shard, "");
+    if (const std::string quant = to_lower(quant_in_name(stem)); !quant.empty()) {
+        const size_t at = stem.find(quant);
+        if (at != std::string::npos) stem = stem.substr(0, at);
+    }
+    for (const char* tail : {"-ud", "_ud", ".ud"}) {
+        if (ends_with(stem, tail)) stem.erase(stem.size() - 3);
+    }
+    while (!stem.empty() && (stem.back() == '-' || stem.back() == '_' || stem.back() == '.')) stem.pop_back();
+    static const std::regex generic("^mmproj(-(f16|bf16|f32))?\\.gguf$|^mmproj-model-.*\\.gguf$");
+    std::vector<std::string> found;
+    for (fs::directory_iterator it(parent, failure), end; !failure && it != end; it.increment(failure)) {
+        if (!it->is_regular_file(failure)) continue;
+        const std::string file = to_lower(it->path().filename().string());
+        if (!starts_with(file, "mmproj") || !ends_with(file, ".gguf")) continue;
+        if (std::regex_match(file, generic) || (stem.size() >= 4 && file.find(stem) != std::string::npos)) found.push_back(it->path().string());
+    }
+    if (found.empty()) return "";
+    // F16 first, then BF16, then F32, as a download picks it.
+    std::sort(found.begin(), found.end(), [](const std::string& a, const std::string& b) {
+        auto rank = [](const std::string& path) {
+            const std::string name = to_lower(fs::path(path).filename().string());
+            return name.find("bf16") != std::string::npos ? 1 : name.find("f16") != std::string::npos ? 0 : name.find("f32") != std::string::npos ? 2 : 3;
+        };
+        return rank(a) != rank(b) ? rank(a) < rank(b) : a < b;
+    });
+    return found.front();
 }
+
+std::string LocalModel::projector() const { return transformers ? "" : projector_for(path); }
 
 std::string LocalModel::role() const {
     if (transformers) return "coding";
@@ -633,19 +674,22 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::string architecture = read_gguf_profile(model.path).architecture;
         if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
     }
-    if (context <= 0) {
-        // Nothing chosen: the largest context that likely fits the free memory now, as the panel suggests.
-        const Recommendation suggestion = recommend(read_profile(model), recent_memory(std::chrono::seconds(30)));
-        context = suggestion.context;
-        cpu_only = cpu_only || !suggestion.gpu;
-    }
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
     // when the GPU can be read before and after.
     const std::string key = abilities::key_of_file(model.path);
+    if (context <= 0) {
+        // Nothing chosen: the panel's suggestion (docs/design/run-fixes.md §3), from the record, the estimate and the
+        // free memory now.
+        const std::optional<ModelRecord> record = records::find(key);
+        const Recommendation suggestion = records::suggest(read_profile(model), recent_memory(std::chrono::seconds(30)), record ? &*record : nullptr);
+        context = suggestion.context;
+        cpu_only = cpu_only || !suggestion.gpu;
+    }
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
     const MemoryReading before = recent_memory(std::chrono::seconds(30));
     std::unique_ptr<ModelServer> server;
-    try {
+    int failed_at = 0;
+    while (!server) try {
         server = start_process(model, runtime, context, cpu_only, progress, cancel, stage);
     } catch (const Cancelled&) {
         throw;
@@ -653,6 +697,13 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         try {
             records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
         } catch (const std::exception&) {
+        }
+        // Out of memory at a large context: the failure is recorded, and it starts again at half the size, down to 32K.
+        if (records::memory_failure(error.what()) && !cpu_only && context > records::kStepDownFloor) {
+            failed_at = context;
+            context = std::max(records::kStepDownFloor, context / 2);
+            if (progress) progress(context_label(failed_at) + " did not fit; trying " + context_label(context));
+            continue;
         }
         // Out of GPU memory, in numbers when the model's needs can be estimated.
         if (std::string(error.what()) == "Not enough GPU memory" && !cpu_only) {
@@ -666,6 +717,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         }
         throw;
     }
+    if (failed_at > 0) server->note = records::stepped_down(server->context, failed_at);
     forget_memory_reading();
     abilities::register_server(server->endpoint, model.path);
     try {
@@ -1088,6 +1140,21 @@ std::string HubBuild::quant() const {
 }
 
 bool HubBuild::is_projector() const { return to_lower(file).find("mmproj") != std::string::npos; }
+
+std::optional<HubBuild> HubRepository::projector() const {
+    std::optional<HubBuild> chosen;
+    int chosen_rank = 99;
+    for (const HubBuild& build : builds) {
+        if (!build.is_projector()) continue;
+        const std::string name = to_lower(fs::path(build.file).filename().string());
+        const int rank = name.find("bf16") != std::string::npos ? 1 : name.find("f16") != std::string::npos ? 0 : name.find("f32") != std::string::npos ? 2 : 3;
+        if (!chosen || rank < chosen_rank || (rank == chosen_rank && build.bytes < chosen->bytes)) {
+            chosen = build;
+            chosen_rank = rank;
+        }
+    }
+    return chosen;
+}
 
 std::vector<HubBuild> HubBuild::files() const {
     if (parts.empty()) return {HubBuild{file, bytes, sha256}};

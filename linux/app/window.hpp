@@ -607,7 +607,11 @@ private:
     std::string design_export_scope_ = "frame";  ///< frame, all or deck
     bool design_export_open_ = false;
     std::string design_build_turn_;  ///< The turn Build it started, to open Preview when it ends with changes.
+    std::string design_opened_for_;  ///< The run whose first frame opened the Design tab.
     int design_listener_ = -1;
+    /// Start a design (docs/design/run-fixes.md §6): the message box becomes "Design " with the cursor after it, and the
+    /// placeholder after it reads "a page, a screen, an app or a logo".
+    void start_a_design();
 
 
     Gtk::Box design_ask_{Gtk::Orientation::VERTICAL, 0};  ///< The Variants ask, over the message box.

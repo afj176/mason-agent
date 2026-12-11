@@ -143,6 +143,11 @@ const std::vector<Skill>& all() {
         {"node-loader", "NODE_OPTIONS is set by Mason's Auto runtime", "Preserve Auto's NODE_OPTIONS loader settings."},
         // docs/design/design-tools.md §9.2, word for word.
         {"design", "the request is design work or touches design/",
+         // docs/design/run-fixes.md §6: ask first, before the skill's other text.
+         "When the request is a new design and does not already say who it is for, how it should feel, and which pages or screens to draw, ask first: one short message with two or "
+         "three questions, each with offered answers (use the ask tool). For example: who it is for; the look (offer three directions in a few words each, such as \"bright and "
+         "playful\", \"clean and calm\", \"bold and editorial\"); which pages or screens. If the user says to just go, or the request already answers these, start drawing. Draw the "
+         "first frame early so the user sees it in the Design tab.\n"
          "Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080). "
          "A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. "
          "Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."},

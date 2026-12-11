@@ -236,14 +236,53 @@ const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><
   var x = Number(q.get('x')) || 0, y = Number(q.get('y')) || 0, rw = Number(q.get('rw')) || w, rh = Number(q.get('rh')) || h;
   box.style.width = (shot ? rw : w) + 'px'; box.style.height = (shot ? rh : h) + 'px';
   f.style.width = w + 'px'; f.style.height = h + 'px';
+  var region = q.get('region');
   if (shot) { f.style.left = -x + 'px'; f.style.top = -y + 'px'; document.getElementById('mason-result').style.display = 'none'; }
   await new Promise(function (r) { f.onload = r; f.src = q.get('page'); });
   await new Promise(function (r) { setTimeout(r, 400); });
-  if (shot) return;
-  var out = { console: [], overflow: [], requests: [], region: null };
+  if (shot) {
+    // The picture of a region is cropped to the element's box: scrolled to it when it starts below the frame.
+    if (region) {
+      try {
+        var sw = f.contentWindow, se = f.contentDocument.querySelector(region);
+        if (se) {
+          var sr = se.getBoundingClientRect();
+          if (sr.top < 0 || sr.top >= h) { sw.scrollTo(0, Math.max(0, sr.top + sw.scrollY)); sr = se.getBoundingClientRect(); }
+          f.style.left = -Math.max(0, Math.floor(sr.left)) + 'px'; f.style.top = -Math.max(0, Math.floor(sr.top)) + 'px';
+        }
+      } catch (e) {}
+    }
+    return;
+  }
+  var out = { console: [], overflow: [], requests: [], region: null, shows: [] };
   try {
     var win = f.contentWindow, d = f.contentDocument;
     out.console = (win.__masonErrors || []).slice(0, 20).concat((win.__masonConsole || []).slice(0, 20));
+    // The part of an element you can see (docs/design/run-fixes.md §5): its box cut by every ancestor that clips it
+    // (overflow hidden, clip, auto or scroll, and clip-path inset). Hidden, see-through and empty boxes have none.
+    function visible(e) {
+      var st = win.getComputedStyle(e);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || Number(st.opacity) === 0) return null;
+      var r = e.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      var v = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      var fixed = st.position === 'fixed', skip = st.position === 'absolute' ? e.offsetParent : null;
+      for (var a = e.parentElement; a && a !== d.documentElement; a = a.parentElement) {
+        var s = win.getComputedStyle(a);
+        if (Number(s.opacity) === 0 || s.display === 'none') return null;
+        // A fixed box is cut only by the frame; an absolute one only by its containing block and what holds that.
+        var clips = !fixed && !skip && a !== d.body;
+        if (skip && a === skip) { skip = null; clips = !fixed && a !== d.body; }
+        if (clips) {
+          var ar = a.getBoundingClientRect();
+          if (/hidden|clip|auto|scroll/.test(s.overflowX) || /^inset\(/.test(s.clipPath || '')) { v.left = Math.max(v.left, ar.left); v.right = Math.min(v.right, ar.right); }
+          if (/hidden|clip|auto|scroll/.test(s.overflowY) || /^inset\(/.test(s.clipPath || '')) { v.top = Math.max(v.top, ar.top); v.bottom = Math.min(v.bottom, ar.bottom); }
+          if (v.right - v.left <= 0 || v.bottom - v.top <= 0) return null;
+        }
+        if (!skip && !fixed) { if (s.position === 'fixed') fixed = true; else if (s.position === 'absolute') skip = a.offsetParent; }
+      }
+      return v;
+    }
     function sel(e) {
       var parts = [];
       while (e && e.nodeType === 1 && e !== d.body && e !== d.documentElement) {
@@ -260,19 +299,53 @@ const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><
       var over = [];
       Array.prototype.forEach.call(d.body.querySelectorAll('*'), function (e) {
         if (over.length >= 10 || over.some(function (o) { return o.contains(e); })) return;
-        var r = e.getBoundingClientRect();
-        if (r.width > 0 && r.right > w + 0.5) { over.push(e); out.overflow.push(sel(e) + ' is ' + Math.round(r.right - w) + 'px wider than the frame'); }
+        // Only what shows counts: the visible part past the frame's right edge.
+        var v = visible(e);
+        if (v && v.right > w + 0.5) { over.push(e); out.overflow.push(sel(e) + ' is ' + Math.round(v.right - w) + 'px wider than the frame'); }
       });
     }
+    // Requests that left the frame's own origin (and this computer); the frame's origin is never one of them.
+    var origin = win.location.origin;
     (win.performance && win.performance.getEntriesByType ? win.performance.getEntriesByType('resource') : []).forEach(function (entry) {
       var u = String(entry.name || '');
-      if (/^https?:/i.test(u) && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/i.test(u)) out.requests.push(u);
+      if (!/^https?:/i.test(u) || u === origin || u.indexOf(origin + '/') === 0) return;
+      if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/i.test(u)) out.requests.push(u);
     });
-    var region = q.get('region');
+    var root = d.body, re = null;
     if (region) {
-      var re = null; try { re = d.querySelector(region); } catch (e) {}
-      if (re) { var rr = re.getBoundingClientRect(); out.region = { x: Math.max(0, Math.floor(rr.left)), y: Math.max(0, Math.floor(rr.top)), w: Math.max(1, Math.ceil(rr.width)), h: Math.max(1, Math.ceil(rr.height)) }; }
+      try { re = d.querySelector(region); } catch (e) {}
+      if (re) {
+        root = re;
+        var rr = re.getBoundingClientRect();
+        out.region = { x: Math.max(0, Math.floor(rr.left)), y: Math.max(0, Math.floor(rr.top)), w: Math.max(1, Math.ceil(rr.width)), h: Math.max(1, Math.ceil(rr.height)) };
+      }
       else out.regionMissing = true;
+    }
+    // What it shows: the frame (or the region's element first, with its own size and place) and the parts inside it.
+    // aria-hidden decoration with a visible box is listed and marked, so a drawn picture is not taken for missing.
+    if (root) {
+      var clear = 'rgba(0, 0, 0, 0)', bg = function (e) { return win.getComputedStyle(e).backgroundColor; };
+      var named = function (e) { var s = e.tagName.toLowerCase(), c = String(e.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean)[0]; return e.id ? s + '#' + e.id : c ? s + '.' + c : s; };
+      var line = function (e, v) {
+        var decoration = e.getAttribute('aria-hidden') === 'true';
+        var t = decoration ? '' : String(e.innerText || e.getAttribute('alt') || e.getAttribute('aria-label') || e.value || '').trim().replace(/\s+/g, ' ').slice(0, 70);
+        return named(e) + ' at ' + Math.round(v.left) + ',' + Math.round(v.top) + ' ' + Math.round(v.right - v.left) + '×' + Math.round(v.bottom - v.top) + (t ? ' "' + t + '"' : '') + (bg(e) !== clear ? ' on ' + bg(e) : '') + (decoration ? ' (decoration)' : '');
+      };
+      if (root === d.body) {
+        var page = bg(d.body) === clear ? bg(d.documentElement) : bg(d.body), body = win.getComputedStyle(d.body);
+        out.shows.push('Page background ' + page + ', text ' + body.color + ', font ' + String(body.fontFamily).split(',')[0]);
+      } else {
+        var own = visible(root) || root.getBoundingClientRect();
+        out.shows.push(line(root, own));
+      }
+      Array.prototype.forEach.call(root.querySelectorAll('header,nav,main,section,article,aside,footer,form,h1,h2,h3,button,a,img,svg,canvas,input,[aria-hidden="true"]'), function (e) {
+        if (out.shows.length >= 40) return;
+        // Inside decoration that is already listed: the decoration says it.
+        var hidden = e.parentElement && e.parentElement.closest('[aria-hidden="true"]');
+        if (hidden && root.contains(hidden) && hidden !== root) return;
+        var v = visible(e);
+        if (v) out.shows.push(line(e, v));
+      });
     }
   } catch (error) { out.console.push('The frame could not be read: ' + String(error && error.message || error)); }
   document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON';
@@ -355,7 +428,7 @@ std::string content_type(const std::string& path) {
     static const std::pair<const char*, const char*> known[] = {
         {"html", "text/html; charset=utf-8"}, {"htm", "text/html; charset=utf-8"}, {"js", "text/javascript; charset=utf-8"}, {"mjs", "text/javascript; charset=utf-8"},
         {"css", "text/css; charset=utf-8"}, {"json", "application/json"}, {"map", "application/json"}, {"svg", "image/svg+xml"}, {"png", "image/png"},
-        {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"}, {"ico", "image/x-icon"}, {"woff2", "font/woff2"}, {"woff", "font/woff"},
+        {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"gif", "image/gif"}, {"webp", "image/webp"}, {"ico", "image/x-icon"}, {"woff2", "font/woff2"}, {"woff", "font/woff"}, {"ttf", "font/ttf"}, {"otf", "font/otf"}, {"mp4", "video/mp4"}, {"webm", "video/webm"},
         {"txt", "text/plain; charset=utf-8"}, {"md", "text/plain; charset=utf-8"}, {"csv", "text/plain; charset=utf-8"}, {"wasm", "application/wasm"},
     };
     for (const auto& [extension, type] : known) {
@@ -514,7 +587,15 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
         object = result_of(dom);
         if (object.is_object() || !stopped) break;
     }
-    if (object.is_object() && !screenshot.empty()) launch(true);
+    // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
+    if (object.is_object() && !screenshot.empty()) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
+            launch(true);
+            std::error_code missing;
+            if (fs::exists(screenshot, missing) && fs::file_size(screenshot, missing) > 0) break;
+        }
+    }
     if (!object.is_object()) {
         throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
     }
@@ -644,8 +725,8 @@ Render render(const Workspace& workspace, const std::string& page, int width, in
     }
     if (!object.is_object()) throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : "."));
     Render found;
-    for (const char* key : {"console", "overflow", "requests"}) {
-        std::vector<std::string>& into = std::string(key) == "console" ? found.console : std::string(key) == "overflow" ? found.overflow : found.requests;
+    for (const char* key : {"console", "overflow", "requests", "shows"}) {
+        std::vector<std::string>& into = std::string(key) == "console" ? found.console : std::string(key) == "overflow" ? found.overflow : std::string(key) == "shows" ? found.shows : found.requests;
         for (const json& item : object.value(key, json::array())) {
             if (item.is_string() && std::find(into.begin(), into.end(), item.get<std::string>()) == into.end()) into.push_back(item.get<std::string>());
         }
@@ -659,7 +740,9 @@ Render render(const Workspace& workspace, const std::string& page, int width, in
             w = std::clamp(object["region"].value("w", width), 1, width);
             h = std::clamp(object["region"].value("h", height), 1, height);
         }
-        const std::string address = base + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h);
+        const bool cropped = object.contains("region") && object["region"].is_object();
+        const std::string address = base + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h) +
+                                    (cropped ? "&region=" + percent_encode(region) : "");
         // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
         bool made = false;
         for (int attempt = 0; attempt < 4 && !made; ++attempt) {

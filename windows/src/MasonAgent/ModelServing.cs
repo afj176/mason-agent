@@ -12,6 +12,8 @@ public sealed class ModelCudaUnavailableException(string message) : InvalidOpera
 
 public sealed record ServedModel(Guid Id, LocalModel Model, AiEndpointProfile Profile, IModelHost Owner, string Log, ModelLaunchOptions? Options=null)
 {
+    /// <summary>run-fixes.md §3: "Started at 64K: 128K did not fit in the graphics card's memory." when the start stepped down; else null.</summary>
+    public string? StartNote { get; init; }
     public override string ToString() => $"{Model.Name}\n{Model.Task} · {Profile.Endpoint} · {(!Owner.IsRunning ? "Stopped unexpectedly" : Owner.Embedded ? "Running inside Mason Agent" : "Running · owned by Mason Agent")}";
 }
 public sealed class ModelServing : IDisposable
@@ -98,19 +100,7 @@ public sealed class ModelServing : IDisposable
         return argv.ToArray();
     }
     /// <summary>The vision projector beside a GGUF: an exact "mmproj-&lt;file&gt;" match, else the closest name, preferring F16, BF16, then F32.</summary>
-    public static string? Projector(string modelPath)
-    {
-        var folder=Path.GetDirectoryName(modelPath)!;var file=Path.GetFileNameWithoutExtension(modelPath);
-        var candidates=Directory.EnumerateFiles(folder,"*mmproj*.gguf").Where(p=>!p.Equals(modelPath,StringComparison.OrdinalIgnoreCase)).ToArray();
-        if(candidates.FirstOrDefault(p=>Path.GetFileName(p).Equals("mmproj-"+Path.GetFileName(modelPath),StringComparison.OrdinalIgnoreCase)) is {} exact)return exact;
-        // A projector belongs to this model only if it is generic (mmproj-F16.gguf) or shares the model's name.
-        bool Generic(string p)=>System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileNameWithoutExtension(p),@"(?i)^mmproj(-model)?(-(BF16|F16|F32|Q\d\w*))?$");
-        candidates=candidates.Where(p=>Generic(p)||Shared(p)>=Math.Min(8,file.Length)).ToArray();
-        if(candidates.Length<=1)return candidates.FirstOrDefault();
-        int Shared(string p){var stem=System.Text.RegularExpressions.Regex.Replace(Path.GetFileNameWithoutExtension(p),"(?i)-?mmproj-?","");int n=0;while(n<stem.Length&&n<file.Length&&char.ToLowerInvariant(stem[n])==char.ToLowerInvariant(file[n]))n++;return n;}
-        int Precision(string p){var n=Path.GetFileNameWithoutExtension(p);return n.EndsWith("-F16",StringComparison.OrdinalIgnoreCase)?0:n.EndsWith("-BF16",StringComparison.OrdinalIgnoreCase)?1:n.EndsWith("-F32",StringComparison.OrdinalIgnoreCase)?2:3;}
-        return candidates.OrderByDescending(Shared).ThenBy(Precision).First();
-    }
+    public static string? Projector(string modelPath)=>ModelProjector.Find(modelPath);
     /// <summary>
     /// Starts a model and returns it only once it is ready for real: listed by the server, /health 200, and one warm-up
     /// reply answered. Until then it is not in <see cref="Running"/>. If any step fails the server it started is stopped
@@ -123,7 +113,31 @@ public sealed class ModelServing : IDisposable
         startCancel = cancel; lastFailure = null;
         string? log = null;
         void Phase(ModelStartupPhase p) { Stage(model, p, null); phase?.Invoke(p); }
-        try { return await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path); }
+        try
+        {
+            // run-fixes.md §3: a chat model that fails to start for memory (the failure is recorded at that size) starts
+            // again at half the size, down to 32K, and says so.
+            int asked = options?.ContextTokens ?? 0;
+            while (true)
+            {
+                try
+                {
+                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path);
+                    if (options != null && options.ContextTokens < asked)
+                    {
+                        var note = ModelLadder.StartedNote(options.ContextTokens, asked);
+                        progress?.Invoke(note);
+                        return served with { StartNote = note };
+                    }
+                    return served;
+                }
+                catch (ModelLoadException e) when (gpu && model.Task == "Chat" && options != null && ModelLadder.OutOfMemory(e.Message) && ModelLadder.StepDown(options.ContextTokens) is int smaller)
+                {
+                    progress?.Invoke($"{ModelLadder.Label(options.ContextTokens)} did not fit in the graphics card's memory · starting at {ModelLadder.Label(smaller)}");
+                    options = options with { ContextTokens = smaller };
+                }
+            }
+        }
         catch (OperationCanceledException) { throw; }
         catch (Exception e)
         {

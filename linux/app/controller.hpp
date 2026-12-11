@@ -143,6 +143,9 @@ public:
     void follow_up(const std::string& text, bool steer);
     /// Follow-ups sent during the current request that have not started yet.
     int waiting_follow_ups = 0;
+    /// Steering messages shown in the thread at once, with "Mason reads this at its next step" under them, until the
+    /// model is given them (docs/design/run-fixes.md §2).
+    live::Waiting waiting_steers;
     /// Runs the follow-ups a stopped or failed request left waiting.
     void run_queued();
     /// Answers the pending approval. A non-empty prefix also saves an always-allow rule for the project.

@@ -235,6 +235,8 @@ internal sealed partial class Interactive
             return false;
         }
         profile = served.Profile; key = ""; session.Model = profile.Id; store.Save(session);
+        // run-fixes.md §3: a start that stepped down for memory runs at the smaller size and says so.
+        if (served.StartNote is { } stepped) { Term.Line(Term.Paint(Term.Yellow, "  " + stepped)); tokens = served.Options?.ContextTokens ?? tokens; }
         servedTokens = tokens; servedGpu = onGpu; servedGiB = onGpu ? ModelMemory.Assess(memory, reading.Sample, tokens).HighGiB : null;
         try
         {
@@ -389,6 +391,10 @@ internal sealed partial class Interactive
         string folder = Downloads().Folder;
         Term.Line($"  {Term.Paint(Term.Bold, repository.Id)} · {variant.Name} · {HubFormat.Size(variant.Bytes)} · license {(repository.License.Length > 0 ? repository.License : "not stated")}");
         Term.Line(Term.Paint(Term.Dim, "  From huggingface.co, each file verified against its published hash, saved under " + folder));
+        // run-fixes.md §4: a vision build brings its projector (F16, else BF16, else F32) beside the weights.
+        bool reader = variant.Role == AgentRole.Vision;
+        if (reader && variant.Files.LastOrDefault(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)) is { } readerFile)
+            Term.Line(Term.Paint(Term.Dim, "  With its picture reader, " + Path.GetFileName(readerFile.Path) + " · " + HubFormat.Size(readerFile.Size) + ", so it can look at pages and pictures"));
         if (repository.Gated) Term.Line(Term.Paint(Term.Yellow, "  This repository has access terms. Accept them on its model page and add a read token in the desktop app if the download is refused."));
         if (!Confirm("Download it?")) return false;
         // The session's queue (Interactive.Downloads.cs): Esc pauses, Enter leaves it going in the background, and a
@@ -397,6 +403,7 @@ internal sealed partial class Interactive
         var job = queue.Enqueue(repository, variant, folder);
         if (job.State is "Paused" or "Needs attention") queue.Resume(job.Id);
         if (!await Finish(await FollowDownload(queue, job.Id))) return false;
+        if (reader) Term.Line(Term.Paint(Term.Green, "  ✓ Picture reader downloaded"));
         job = queue.Snapshot().First(j => j.Id == job.Id);
         var inventory = await Task.Run(() => ModelDiscovery.Scan([new ModelLocation("Downloaded · " + job.Repository, job.Folder)], CancellationToken.None));
         local = [];

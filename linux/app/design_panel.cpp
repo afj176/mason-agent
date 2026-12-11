@@ -307,6 +307,22 @@ void MainWindow::refresh_design() {
         body->set_justify(Gtk::Justification::CENTER);
         body->set_halign(Gtk::Align::CENTER);
         empty->append(*body);
+        // A way in (docs/design/run-fixes.md §6): Start a design, the primary button, beside Make a design system.
+        auto* ways = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        ways->set_halign(Gtk::Align::CENTER);
+        ways->set_margin_top(10);
+        auto* start = Gtk::make_managed<Gtk::Button>(design::kStartLabel);
+        start->add_css_class("suggested-action");
+        start->set_tooltip_text("Ask Mason to design a page, a screen, an app or a logo");
+        start->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { start_a_design(); }); });
+        auto* system = Gtk::make_managed<Gtk::Button>(design::kMakeSystemLabel);
+        system->add_css_class("header-button");
+        system->set_tooltip_text("Write design/DESIGN.md and design/tokens.css from what the project already uses");
+        system->set_sensitive(!controller_.running);
+        system->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.send(design::system_request()); }); });
+        ways->append(*start);
+        ways->append(*system);
+        empty->append(*ways);
         design_canvas_.append(*empty);
         zoom->set_visible(false);
         design_hint_.set_text(design::kCanvasHint);
@@ -759,10 +775,13 @@ void MainWindow::design_files_changed(const std::vector<std::string>& paths) {
     design::DesignState* state = controller_.design_state();
     if (!state) return;
     const auto snapshot = state->now();
-    // A run that writes a frame opens the tab, focused on that frame (only for frames).
-    if (controller_.running && !changes_toggle_.get_active()) {
+    // A run that writes a frame opens the tab, focused on that frame (only for frames). The run's first frame opens the
+    // Design tab even when the panel shows another tab (design-tools.md §4.7, run-fixes.md §6).
+    const bool first_of_run = changes_toggle_.get_active() && panel_ != "design" && design_opened_for_ != controller_.live_turn_id;
+    if (controller_.running && (!changes_toggle_.get_active() || first_of_run)) {
         for (const std::string& path : paths) {
             if (const design::Frame* frame = snapshot->find(path); frame && frame->variant_of.empty()) {
+                design_opened_for_ = controller_.live_turn_id;
                 open_design(frame->path);
                 return;
             }

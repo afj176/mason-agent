@@ -1112,8 +1112,12 @@ std::string variants_request(const std::string& frame_path, int count, const std
     return "Make " + std::to_string(count) + " variants of " + frame_path + (trim(direction).empty() ? "" : ": " + trim(direction)) + ".";
 }
 
+bool start_placeholder_shows(const std::string& draft) { return draft == kStartDraft; }
+
 bool about_design(const std::string& request) {
     const std::string text = to_lower(request);
+    // A request that starts with "Design", as Start a design writes it, is design work (docs/design/run-fixes.md §6).
+    if (starts_with(to_lower(trim(request)), "design ")) return true;
     if (text.find("design/") != std::string::npos || text.find("design system") != std::string::npos || text.find("view_design") != std::string::npos) return true;
     static const std::regex asked("\\b(design|redesign|mock ?up|mockup|prototype|draw|sketch|wireframe)\\w*\\b[^.?!\\n]*\\b(page|screen|slide|deck|logo|icon|landing|homepage|frame|mockup|layout|ui|banner|poster)s?\\b");
     return std::regex_search(text, asked);
@@ -1213,6 +1217,7 @@ std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot
 
 std::string View::text() const {
     std::string out = path + " · " + std::to_string(width) + "×" + std::to_string(height);
+    if (!region_note.empty()) out += "\n" + region_note;
     if (console.empty()) out += "\nConsole: none";
     else {
         out += "\nConsole:";
@@ -1223,6 +1228,10 @@ std::string View::text() const {
         for (const std::string& line : overflow) out += "\n" + line;
     }
     for (const std::string& url : blocked) out += "\nBlocked: " + url + " (frames load only local files)";
+    if (!shows.empty()) {
+        out += "\nWhat it shows:";
+        for (const std::string& line : shows) out += "\n  " + line;
+    }
     return out;
 }
 
@@ -1269,6 +1278,7 @@ View view(const Workspace& workspace, const std::string& path, const std::string
     const browser::Render rendered = browser::render(workspace, frame->path, view.width, view.height, trim(region), picture, 1, cancel);
     view.console = rendered.console;
     view.overflow = rendered.overflow;
+    view.shows = rendered.shows;
     for (const std::string& url : rendered.requests) {
         if (std::find(view.blocked.begin(), view.blocked.end(), url) == view.blocked.end()) view.blocked.push_back(url);
     }
@@ -1276,7 +1286,7 @@ View view(const Workspace& workspace, const std::string& path, const std::string
     view.console.erase(std::remove_if(view.console.begin(), view.console.end(), [&](const std::string& line) {
         return std::any_of(view.blocked.begin(), view.blocked.end(), [&](const std::string& url) { return line.find(url) != std::string::npos; }) || line.find("ERR_NAME_NOT_RESOLVED") != std::string::npos;
     }), view.console.end());
-    if (rendered.region_missing) view.console.push_back("Nothing in the frame matches " + trim(region) + ", so the whole frame is shown.");
+    if (rendered.region_missing) view.region_note = "No element matches " + trim(region) + ". Looked at the whole frame.";
     if (!picture.empty()) view.picture = picture;
     return view;
 }

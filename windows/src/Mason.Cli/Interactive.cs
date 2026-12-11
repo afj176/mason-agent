@@ -358,7 +358,7 @@ internal sealed partial class Interactive
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
         }, () => { }, error => failure = error) { ModelName = profile!.DisplayName, ComputerShots = Path.Combine(scope.Root, ".mason", "out") };
-        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
+        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var typed = new StringBuilder(); var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
         Term.Cursor(false);
@@ -378,13 +378,31 @@ internal sealed partial class Interactive
                     Term.Cursor(false);
                     continue;
                 }
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
+                // run-fixes.md §2: a line typed during the run is sent at Enter (the model reads it at its next step) and
+                // printed at once; Esc clears what is typed, or stops the run when nothing is.
+                while (Term.Interactive && Console.KeyAvailable)
+                {
+                    var key = Console.ReadKey(true);
+                    if (key.Key == ConsoleKey.Escape) { if (typed.Length > 0) typed.Clear(); else if (!stopping) cancellation.Cancel(); continue; }
+                    if (key.Key == ConsoleKey.Enter)
+                    {
+                        var line = typed.ToString().Trim(); typed.Clear();
+                        if (line.Length == 0 || stopping) continue;
+                        Pump(printer, ref shown); Term.Status("");
+                        try { engine.SendWhileRunning(session, line, steer: true); Term.Line("  " + Term.Paint(Term.Accent + Term.Bold, CodeSteer.CliLine(line)) + " " + Term.Paint(Term.Dim, CodeSteer.CliNote)); }
+                        catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException) { Term.Line(Term.Paint(Term.Yellow, "  " + error.Message)); }
+                        continue;
+                    }
+                    if (key.Key == ConsoleKey.Backspace) { if (typed.Length > 0) typed.Length--; continue; }
+                    if (!char.IsControl(key.KeyChar) && typed.Length < 16000) typed.Append(key.KeyChar);
+                }
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Pump(printer, ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 Pump(printer, ref shown);
                 if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
                 var live = session.Live?.Snapshot();
                 // computer-use.md §4.5 (board D): while Mason uses an app the status line says so.
-                if (CodeComputer.Current(session.Id) is { } usingApp) Term.Status("  " + Term.Paint(Term.Accent, CodeComputerText.StatusLine(usingApp)));
+                if (typed.Length > 0) Term.Status("  " + Term.Paint(Term.Accent + Term.Bold, "›") + " " + (typed.Length > Math.Max(20, Term.Width - 24) ? "…" + typed.ToString()[^(Math.Max(20, Term.Width - 24) - 1)..] : typed.ToString()) + Term.Paint(Term.Dim, "  · Enter sends"));
+                else if (CodeComputer.Current(session.Id) is { } usingApp) Term.Status("  " + Term.Paint(Term.Accent, CodeComputerText.StatusLine(usingApp)));
                 else Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
                 await Task.Delay(33);
             }
@@ -483,7 +501,7 @@ internal sealed partial class Interactive
     }
     static void Show(CodeSession owner, CodeActivity activity)
     {
-        if (activity.Tool == "context_compaction") { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
+        if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";

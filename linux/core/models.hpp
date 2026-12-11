@@ -20,7 +20,7 @@ struct LocalModel {
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     std::string verdict() const;
     bool startable() const;
-    /// The mmproj file beside a vision model, if any.
+    /// The mmproj file of a vision model, if any: beside it, else one folder up (projector_for).
     std::string projector() const;
     /// What it is to the agent, in a few words: "Coding agent", "Coding agent · vision", "Code search · embeddings".
     std::string role_label() const;
@@ -28,6 +28,12 @@ struct LocalModel {
     /// Hugging Face cache. Empty when not known.
     std::string repository() const;
 };
+
+/// The projector (mmproj) for GGUF weights: one beside them, as before; else, when the weights sit in a subfolder of a
+/// Hugging Face snapshot or in a folder named for a quantisation, one in the parent folder with a generic name
+/// (mmproj.gguf, mmproj-F16/BF16/F32.gguf, mmproj-model-…) or a name that shares the model's stem, F16 first
+/// (docs/design/run-fixes.md §4). Empty when there is none.
+std::string projector_for(const fs::path& weights);
 
 /// Runs a small helper program and returns what it printed, or nothing when it is missing or fails.
 std::string program_output(const std::vector<std::string>& arguments);
@@ -176,6 +182,9 @@ public:
     int context = 0;
     bool cpu_only = false;
     fs::path log;
+    /// Said once it started, when it started at a smaller size than asked: "Started at 64K: 128K did not fit in the
+    /// graphics card's memory." (docs/design/run-fixes.md §3).
+    std::string note;
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
@@ -272,6 +281,10 @@ struct HubRepository {
     /// first. Importance-matrix files are not models and are not listed.
     /// Best quality first; the first single-file build that fits the memory budget.
     std::optional<HubBuild> suggested(int64_t budget = memory_budget_bytes()) const;
+    /// The card's task is image-text-to-text: a download takes the projector along (docs/design/run-fixes.md §4).
+    bool reads_images() const { return pipeline_tag == "image-text-to-text"; }
+    /// The projector a download takes along: F16, else BF16, else F32, else the smallest. Nothing when there is none.
+    std::optional<HubBuild> projector() const;
 };
 
 /// A publisher whose GGUF conversions are widely used (Qwen, unsloth, bartowski, ggml-org …), from the repository id.

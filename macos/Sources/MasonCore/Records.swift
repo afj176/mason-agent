@@ -69,13 +69,16 @@ public struct ModelRecord: Codable, Equatable {
         /// Memory measured after the model loaded, when this computer can read it; null otherwise.
         public var memoryGiB: Double?
         public var runs = 0, peakPromptTokens = 0, compactions = 0, ranOutOfRoom = 0
+        /// Times clearing old tool results made room without a summary; `compactions` counts the summaries (run-fixes.md §3).
+        public var cleared = 0
         public init() {}
-        enum CodingKeys: String, CodingKey { case starts, startFailures, lastStartError, memoryGiB, runs, peakPromptTokens, compactions, ranOutOfRoom }
+        enum CodingKeys: String, CodingKey { case starts, startFailures, lastStartError, memoryGiB, runs, peakPromptTokens, compactions, ranOutOfRoom, cleared }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             starts = c.value(.starts, 0); startFailures = c.value(.startFailures, 0); lastStartError = c.value(.lastStartError, "")
             memoryGiB = (try? c.decodeIfPresent(Double.self, forKey: .memoryGiB)) ?? nil
             runs = c.value(.runs, 0); peakPromptTokens = c.value(.peakPromptTokens, 0); compactions = c.value(.compactions, 0); ranOutOfRoom = c.value(.ranOutOfRoom, 0)
+            cleared = c.value(.cleared, 0)
         }
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -83,6 +86,7 @@ public struct ModelRecord: Codable, Equatable {
             // Written as null when unknown, the same shape on every platform.
             if let memoryGiB { try c.encode(memoryGiB, forKey: .memoryGiB) } else { try c.encodeNil(forKey: .memoryGiB) }
             try c.encode(runs, forKey: .runs); try c.encode(peakPromptTokens, forKey: .peakPromptTokens); try c.encode(compactions, forKey: .compactions); try c.encode(ranOutOfRoom, forKey: .ranOutOfRoom)
+            try c.encode(cleared, forKey: .cleared)
         }
     }
     public var name = ""
@@ -224,11 +228,14 @@ public enum ModelRecords {
             }
             if let window = session.contextWindow, window > 0 {
                 var context = record.contexts[String(window)] ?? ModelRecord.Context()
-                // Compactions are thread lines now; older sessions kept them on the ledger.
-                let compactions = (turn.compacted?.count ?? 0) + caught.filter { $0.kind == "compaction" }.count
+                // Compactions are thread lines now; older sessions kept them on the ledger. Clearing old tool results
+                // without a summary is counted on its own (run-fixes.md §3).
+                let cleared = (turn.compacted ?? []).filter { $0.cleared == true }.count
+                let compactions = (turn.compacted?.count ?? 0) - cleared + caught.filter { $0.kind == "compaction" }.count
                 context.runs += 1
                 context.peakPromptTokens = max(context.peakPromptTokens, peakPromptTokens, session.promptTokens ?? 0)
                 context.compactions += compactions
+                context.cleared += cleared
                 if ranOutOfRoom(compactions: compactions, detail: session.detail) { context.ranOutOfRoom += 1 }
                 record.contexts[String(window)] = context
             }
@@ -446,16 +453,31 @@ public enum ContextAdvice {
         return nil
     }
 
-    /// True when a size is known or estimated to fit: the record shows it started, or the estimate says it likely fits.
+    /// True when the record shows a start or a run at this size.
+    static func started(_ context: ModelRecord.Context?) -> Bool { (context?.starts ?? 0) > 0 || (context?.runs ?? 0) > 0 }
+
+    /// True when the record shows starts at this size that failed and none that worked.
+    static func failed(_ context: ModelRecord.Context?) -> Bool { !started(context) && (context?.startFailures ?? 0) > 0 }
+
+    /// True when a size failed to start, or a smaller size did and this one never started (run-fixes.md §3).
+    static func failedAtOrBelow(_ tokens: Int, record: ModelRecord?) -> Bool {
+        guard let record else { return false }
+        if started(record.contexts[String(tokens)]) { return false }
+        return record.contexts.contains { key, context in (Int(key) ?? .max) <= tokens && failed(context) }
+    }
+
+    /// True when a size can be suggested (run-fixes.md §3): known to fit from Mason's record; else estimated to fit;
+    /// else, when the architecture has no estimate, not yet recorded as failing to start (it is measured when it
+    /// starts). A recorded start at a smaller size says that size fits, not that more does not.
     static func fits(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
-        if let context = record?.contexts[String(tokens)], context.starts > 0 || context.runs > 0 { return true }
-        if record?.contexts[String(tokens)].map({ $0.starts == 0 && $0.startFailures > 0 }) == true { return false }
-        guard !profile.isUnknown else { return false }
+        if started(record?.contexts[String(tokens)]) { return true }
+        if failedAtOrBelow(tokens, record: record) { return false }
+        guard !profile.isUnknown else { return true }
         return ModelMemory.assess(profile, memory: memory, context: tokens).state == .likelyFits
     }
 
-    /// The suggested size (harness-speed.md §4): the largest size of 16K or more that fits, up to the model's
-    /// declared maximum and at most 131,072; nil when none is known to.
+    /// The suggested size (harness-speed.md §4, run-fixes.md §3): the largest size of 16K or more that fits, up to the
+    /// model's declared maximum and at most 131,072; nil when none is known to.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
         sizes.filter { $0 >= agentMinimum && $0 <= ModelMemory.suggestionCap && fits($0, profile: profile, memory: memory, record: record) }.max()
     }

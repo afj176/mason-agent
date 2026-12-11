@@ -140,7 +140,14 @@ public static class ModelMemory
         object? Value(uint type,bool keep)
         {
             Bound();if(type==8)return Text(keep);
-            if(type==9){var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>1_000_000)throw new InvalidDataException();for(ulong j=0;j<length;j++)Value(element,false);return null;}
+            if(type==9)
+            {
+                var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>1_000_000)throw new InvalidDataException();
+                // A short array of numbers or flags (per-layer KV heads, which layers are recurrent) is kept as numbers.
+                bool numbers=keep&&length<=4096&&element is not 8;var kept=numbers?new double[length]:null;
+                for(ulong j=0;j<length;j++){var item=Value(element,false);if(kept!=null)kept[j]=item is bool flag?(flag?1:0):Convert.ToDouble(item,System.Globalization.CultureInfo.InvariantCulture);}
+                return kept;
+            }
             object v=type switch{0=>reader.ReadByte(),1=>reader.ReadSByte(),2=>reader.ReadUInt16(),3=>reader.ReadInt16(),4=>reader.ReadUInt32(),5=>reader.ReadInt32(),6=>reader.ReadSingle(),7=>reader.ReadBoolean(),10=>reader.ReadUInt64(),11=>reader.ReadInt64(),12=>reader.ReadDouble(),_=>throw new InvalidDataException()};Bound();return v;
         }
         for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size");
@@ -152,18 +159,21 @@ public static class ModelMemory
         int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):4096;
         // The weights are still known when the context cost is not, so a lower bound can be compared with free memory.
         ModelMemoryProfile Unavailable(string why)=>Unknown(why) with {MaxContext=capacity,ContextDeclared=contextDeclared,WeightBytes=SplitBytes(file,input.Length)};
-        if(architecture is not ("qwen35" or "llama" or "qwen2" or "qwen3" or "gemma" or "gemma2" or "gemma3" or "phi2" or "phi3" or "mistral" or "gptneox" or "gpt2" or "qwen2moe" or "qwen3moe"))return Unavailable("This GGUF architecture needs a runtime-specific memory estimate.");
-        double N(string key,double fallback=0){var v=values.GetValueOrDefault(architecture+"."+key);if(v==null || v is string or bool)return fallback;var n=Convert.ToDouble(v);return double.IsFinite(n)&&n>0?n:fallback;}
+        double N(string key,double fallback=0){var v=values.GetValueOrDefault(architecture+"."+key);if(v==null || v is string or bool or double[])return fallback;var n=Convert.ToDouble(v);return double.IsFinite(n)&&n>0?n:fallback;}
         var layers=N("block_count");var heads=N("attention.head_count");var kvHeads=N("attention.head_count_kv",heads);var hidden=N("embedding_length");
         var keyLength=N("attention.key_length",heads>0?hidden/heads:0);var valueLength=N("attention.value_length",keyLength);
         // The fixed allowance plus the larger compute buffer of the GPU micro-batch (ModelServing's -ub).
         var vocabulary=values.GetValueOrDefault("vocabulary") is double listed?listed:N("vocab_size",AssumedVocabulary);
         var working=GiB*.75+ComputeBufferBytes(vocabulary,hidden);
+        // run-fixes.md §3: these architectures keep their own, more exact formulas; any other is estimated from the header
+        // fields it has. The list no longer decides whether a model can have more than 32K.
+        bool exact=architecture is "qwen35" or "llama" or "qwen2" or "qwen3" or "gemma" or "gemma2" or "gemma3" or "phi2" or "phi3" or "mistral" or "gptneox" or "gpt2" or "qwen2moe" or "qwen3moe";
+        if(!exact || values.ContainsKey(architecture+".attention.recurrent_layers"))
+            return General(values,architecture,capacity,contextDeclared,SplitBytes(file,input.Length),working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts.");
         if(layers<=0 || layers>1000 || kvHeads<=0 || kvHeads>1024 || keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192)return Unavailable("GGUF attention metadata is insufficient for a fit estimate.");
         if(architecture=="qwen35")
         {
             // One request/slot, no speculative decoder. Include a second FP32 state allowance.
-            if(values.ContainsKey("qwen35.attention.recurrent_layers"))return Unavailable("Custom recurrent-layer maps need a dedicated estimate.");
             var mtp=N("nextn_predict_layers");var trunk=layers-mtp;var interval=N("full_attention_interval");
             var state=N("ssm.state_size");var inner=N("ssm.inner_size");var groups=N("ssm.group_count");var kernel=N("ssm.conv_kernel");var rank=N("ssm.time_step_rank");
             var geometry=new[]{layers,mtp,trunk,interval,state,inner,groups,kernel,rank};
@@ -174,7 +184,50 @@ public static class ModelMemory
         }
         return new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared);
     }
-    /// <summary>The bytes of every part of a split GGUF ("-00001-of-00003"), or the one file's size.</summary>
+    /// <summary>run-fixes.md §3: the context memory of any architecture from the header fields it has: the layers, the KV
+    /// heads (one number, or one per layer where 0 means no cache), the key and value lengths (or embedding length / heads),
+    /// and the recurrent or SSM layers, which keep a fixed state and no per-token cache. Null when the fields are missing.</summary>
+    internal static ModelMemoryProfile? General(IReadOnlyDictionary<string,object> values,string architecture,int capacity,bool contextDeclared,double weights,double working)
+    {
+        object? Raw(string key)=>values.GetValueOrDefault(architecture+"."+key);
+        double N(string key,double fallback=0){var v=Raw(key);if(v==null || v is string or bool or double[])return fallback;var n=Convert.ToDouble(v,System.Globalization.CultureInfo.InvariantCulture);return double.IsFinite(n)&&n>0?n:fallback;}
+        double[]? A(string key)=>Raw(key) as double[];
+        var layers=N("block_count");
+        if(layers<=0 || layers>1000 || layers!=Math.Floor(layers))return null;
+        int count=(int)layers;
+        var heads=N("attention.head_count");var hidden=N("embedding_length");
+        var kvList=A("attention.head_count_kv");var kvOne=N("attention.head_count_kv",kvList==null?heads:0);
+        var keyLength=N("attention.key_length",heads>0&&hidden>0?hidden/heads:0);var valueLength=N("attention.value_length",keyLength);
+        bool ssm=N("ssm.state_size")>0 || N("ssm.inner_size")>0;
+        var mtp=N("nextn_predict_layers");var interval=N("full_attention_interval");
+        // Which layers keep a per-token cache.
+        var cached=new bool[count];
+        if(A("attention.recurrent_layers") is {} recurrentMap&&recurrentMap.Length==count)for(int i=0;i<count;i++)cached[i]=recurrentMap[i]==0;
+        else if(ssm&&interval>=1&&mtp>=0&&mtp<count){int trunk=count-(int)mtp;for(int i=0;i<count;i++)cached[i]=i>=trunk || (i+1)%(int)interval==0;}
+        else if(ssm&&kvList==null&&kvOne<=0){}
+        else Array.Fill(cached,true);
+        double Heads(int layer)=>kvList is {} list?(layer<list.Length?list[layer]:0):kvOne;
+        int attention=0;double perToken=0;
+        for(int i=0;i<count;i++)
+        {
+            if(!cached[i] || Heads(i)<=0)continue;
+            attention++;perToken+=Heads(i)*(keyLength+valueLength)*2;
+        }
+        if(attention>0&&(keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192 || Enumerable.Range(0,count).Any(i=>cached[i]&&Heads(i)>1024)))return null;
+        if(attention==0&&!ssm)return null;
+        int recurrent=count-cached.Count(c=>c);
+        double stateBytes=0;
+        if(ssm&&recurrent>0)
+        {
+            var state=N("ssm.state_size");var inner=N("ssm.inner_size");var groups=N("ssm.group_count",1);var kernel=N("ssm.conv_kernel",4);
+            if(state>0&&inner>0&&state<=4096&&inner<=1_000_000&&kernel<=64)stateBytes=recurrent*(state*inner+(kernel-1)*(inner+2*groups*state))*4*2;
+        }
+        return new(weights,perToken,working+stateBytes,capacity,
+            $"Estimated from the GGUF header: {attention} layers with a per-token cache" + (recurrent>0?$", {recurrent} recurrent layers without one":"") + $". FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",
+            ContextDeclared:contextDeclared);
+    }
+    /// <summary>The bytes of every part of a split GGUF ("-00001-of-00003"), or the one file's size. A Hugging Face cache
+    /// keeps parts as links to blobs, so each part's size is its target's.</summary>
     static double SplitBytes(string file,long first)
     {
         var match=System.Text.RegularExpressions.Regex.Match(Path.GetFileName(file),@"^(?<stem>.+)-00001-of-(?<count>\d{5})\.gguf$",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -184,9 +237,17 @@ public static class ModelMemory
         {
             var path=Path.Combine(Path.GetDirectoryName(file)??"",$"{match.Groups["stem"].Value}-{part:00000}-of-{match.Groups["count"].Value}.gguf");
             if(!File.Exists(path))return first;
-            total+=new FileInfo(path).Length;
+            total+=FileBytes(path);
         }
         return total;
+    }
+    /// <summary>A file's size, following a link to its target.</summary>
+    internal static long FileBytes(string path)
+    {
+        var info=new FileInfo(path);
+        try{if(info.LinkTarget!=null&&info.ResolveLinkTarget(true) is FileInfo target&&target.Exists)return target.Length;}
+        catch(IOException){}
+        return info.Length;
     }
     public static ModelFit Assess(ModelMemoryProfile? profile,GpuSample? sample,int context,DateTimeOffset? now=null)
     {
@@ -218,7 +279,7 @@ public static class ModelMemory
     {
         var steps=ModelLadder.Steps(profile);
         bool? Fits(int tokens)=>Assess(profile,sample,tokens).State switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
-        var (pick,known)=ModelLadder.Suggest(steps,Fits,record);
+        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0});
         if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
         // No size of at least 16K is known to fit on the GPU.
         int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();
@@ -242,7 +303,7 @@ public static class ModelLadder
     /// <summary>The size to suggest: the largest usable size up to <see cref="SuggestedMax"/> that fits (<paramref name="fits"/>
     /// null: unknown). A recorded start at a size counts as fitting, a recorded failure to start as not fitting. When nothing
     /// is known to fit, the smallest size the agent can use, to be measured when started.</summary>
-    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null)
+    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null,bool measured=false)
     {
         bool? Fits(int t)
         {
@@ -254,10 +315,26 @@ public static class ModelLadder
             return fits(t);
         }
         var usable=sizes.Where(t=>Mason.Code.ContextAdvice.Usable(t,record)&&t<=SuggestedMax).OrderByDescending(t=>t).ToArray();
+        // run-fixes.md §3: with no estimate for the architecture, the largest size not recorded as failing to start or
+        // running out of room; a start at 32K says 32K fits, not that more does not. It is measured when it starts.
+        if(measured)
+            foreach(var t in usable)
+            {
+                if(record?.At(t) is {Runs:>0} ran&&ran.RanOutOfRoom==ran.Runs)continue;
+                if(Fits(t) is var known&&known!=false)return (t,known==true);
+            }
         foreach(var t in usable)if(Fits(t)==true)return (t,true);
         var floor=usable.Where(t=>Fits(t)!=false).OrderBy(t=>t).FirstOrDefault();
         return floor>0?(floor,false):(null,false);
     }
+    /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to this.</summary>
+    public const int StepDownFloor=32768;
+    /// <summary>The size to try after a start at <paramref name="tokens"/> ran out of memory: half, at least 32K; null at 32K or below.</summary>
+    public static int? StepDown(int tokens)=>tokens>StepDownFloor?Math.Max(StepDownFloor,tokens/2):null;
+    /// <summary>Whether a start failed for memory (out-of-memory or failed to allocate in the runtime log, in Mason's words or llama.cpp's).</summary>
+    public static bool OutOfMemory(string message)=>message.StartsWith("Not enough GPU memory",StringComparison.Ordinal) || System.Text.RegularExpressions.Regex.IsMatch(message,@"(?i)out of memory|failed to allocate|cudaMalloc failed|ErrorOutOfDeviceMemory");
+    /// <summary>What a start that stepped down says: "Started at 64K: 128K did not fit in the graphics card's memory."</summary>
+    public static string StartedNote(int started,int asked)=>$"Started at {Label(started)}: {Label(asked)} did not fit in the graphics card's memory.";
     /// <summary>Up to six context sizes: powers of two up to the declared capacity (32K when none is declared), plus the capacity itself when it is not one of them.</summary>
     public static int[] Steps(ModelMemoryProfile? profile)
     {

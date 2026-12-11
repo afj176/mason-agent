@@ -1807,43 +1807,60 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (compaction::full(session.prompt_tokens, window)) throw Error(compaction::kFullMessage);
             } else if (compaction::needed(session, window)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
-                emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
-                const std::string compacting = begin_check("Compacting the conversation");
                 // What the last accepted prompt held, and how much of it was not the messages (the tools, the template),
                 // so the size after is the messages left plus that.
                 const int tokens_before = session.prompt_tokens;
                 const int overhead = std::max(0, tokens_before - compaction::estimate_tokens(session.messages));
-                // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
-                // summary; if that fails too, the newest steps that fit are kept and the run goes on.
-                bool compacted = false;
-                bool kept_newest = false;
-                try {
-                    compacted = compaction::compact(session, model_, 6, cancel);
-                } catch (const Cancelled&) {
-                    throw;
-                } catch (const std::exception&) {
+                // docs/design/run-fixes.md §3, like Claude Code: old tool results are cleared first. When that leaves the
+                // prompt under 60% of the window, no summary is asked for.
+                bool enough = false;
+                if (compaction::clear_old_results(session.messages) > 0) {
+                    const int cleared_to = compaction::estimate_tokens(session.messages) + overhead;
+                    if (cleared_to < window * compaction::kClearedEnough) {
+                        const std::string clearing = begin_check("Compacting the conversation");
+                        end_check(&session, clearing, compaction::kClearedLine, kNoteState);
+                        session.prompt_tokens = cleared_to;
+                        if (!session.turns.empty()) session.turns.back().cleared++;
+                        store_.save(session);
+                        unchanged_reads.clear();
+                        enough = true;
+                    }
+                }
+                if (!enough) {
+                    emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
+                    const std::string compacting = begin_check("Compacting the conversation");
+                    // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
+                    // summary; if that fails too, the newest steps that fit are kept and the run goes on.
+                    bool compacted = false;
+                    bool kept_newest = false;
                     try {
-                        compacted = compaction::compact(session, model_, 6, cancel, true);
+                        compacted = compaction::compact(session, model_, 6, cancel);
                     } catch (const Cancelled&) {
                         throw;
                     } catch (const std::exception&) {
-                        kept_newest = compaction::keep_newest(session, window, 6);
+                        try {
+                            compacted = compaction::compact(session, model_, 6, cancel, true);
+                        } catch (const Cancelled&) {
+                            throw;
+                        } catch (const std::exception&) {
+                            kept_newest = compaction::keep_newest(session, window, 6);
+                        }
                     }
+                    // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
+                    // 26K → 14K", not a "Mason caught" entry.
+                    const int tokens_after = kept_newest || compacted ? compaction::estimate_tokens(session.messages) + overhead : 0;
+                    end_check(&session, compacting, compaction::line(tokens_before, tokens_after), kNoteState);
+                    if (kept_newest) {
+                        store_.save(session);
+                        unchanged_reads.clear();
+                    } else if (compacted) {
+                        session.turns.back().compactions++;
+                        store_.save(session);
+                        // The summary drops file contents, so reading a file again is now needed, not a loop.
+                        unchanged_reads.clear();
+                    }
+                    else session.prompt_tokens = 0;
                 }
-                // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
-                // 26K → 14K", not a "Mason caught" entry.
-                const int tokens_after = kept_newest || compacted ? compaction::estimate_tokens(session.messages) + overhead : 0;
-                end_check(&session, compacting, compaction::line(tokens_before, tokens_after), kNoteState);
-                if (kept_newest) {
-                    store_.save(session);
-                    unchanged_reads.clear();
-                } else if (compacted) {
-                    session.turns.back().compactions++;
-                    store_.save(session);
-                    // The summary drops file contents, so reading a file again is now needed, not a loop.
-                    unchanged_reads.clear();
-                }
-                else session.prompt_tokens = 0;
             }
             const std::vector<ToolSpec>& sent = run_offered;
             ModelReply reply = ask_model(session, sent, cancel);

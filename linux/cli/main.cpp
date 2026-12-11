@@ -567,7 +567,13 @@ private:
     std::optional<std::string> edit_line(const std::string& start) {
         std::string text = replace_all(start, "\n", " ");
         term::raw(true);
-        term::overwrite(prompt() + text);
+        // After /design new's "Design ", the placeholder shows dim after the cursor until more is typed.
+        auto draw = [&] {
+            if (!design::start_placeholder_shows(text)) { term::overwrite(prompt() + text); return; }
+            const std::string hint = design::kStartPlaceholder;
+            term::overwrite(prompt() + text + paint(term::dim, hint) + "\x1b[" + std::to_string(utf8_length(hint)) + "D");
+        };
+        draw();
         while (true) {
             if (g_ending) { term::raw(false); return std::nullopt; }
             const int pressed = term::read_key();
@@ -580,7 +586,7 @@ private:
                 while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) text.pop_back();
                 if (!text.empty()) text.pop_back();
             } else if (pressed >= 32 && pressed < 256) text += static_cast<char>(pressed);
-            term::overwrite(prompt() + text);
+            draw();
         }
         term::raw(false);
         term::line();
@@ -963,7 +969,9 @@ private:
                     term::set_status("");
                     try {
                         agent.send_while_running(text, steer);
-                        term::line(paint(term::dim, steer ? "  ↪ steering: " : "  ＋ queued: ") + term::clip(text, std::max(20, term::width() - 18)));
+                        // A steer prints at once as the user's line, with when Mason reads it (docs/design/run-fixes.md §2).
+                        if (steer) term::line("  › " + term::clip(text, std::max(20, term::width() - 44)) + " " + paint(term::dim, std::string("(") + live::kSteerCaption + ")"));
+                        else term::line(paint(term::dim, "  ＋ queued: ") + term::clip(text, std::max(20, term::width() - 18)));
                     } catch (const std::exception& error) {
                         term::line(paint(term::yellow, std::string("  ") + error.what()));
                     }
@@ -1812,6 +1820,12 @@ private:
             term::line("  " + std::string(design::kHelpRow));
             return;
         }
+        if (verb == "new") {
+            // Start a design (docs/design/run-fixes.md §6): the next line starts as "Design ", the cursor after it.
+            if (term::interactive) prefill_ = design::kStartDraft;
+            else term::line("  Type " + std::string(design::kStartDraft) + paint(term::dim, std::string("… ") + design::kStartPlaceholder));
+            return;
+        }
         if (verb == "open") {
             const std::string line = design::hand_off(store_, session_, words.size() > 1 ? words[1] : "");
             handed_off_ = true;
@@ -1891,7 +1905,7 @@ private:
             {"/commands", "List your custom slash commands"},
             {"/commands new NAME", "Make .mason/commands/NAME.md and open it"},
             {"/comment PATH:LINE NOTE", "Pin a note to a line, sent with your next request (see /comment help)"},
-            {design::kHelpRow, "Frames in design/: list them, open one in Mason Agent, make a design system, draw variants, export"},
+            {design::kHelpRow, "Frames in design/: list them, start a design, open one in Mason Agent, make a design system, draw variants, export"},
             {"/milestone", "A saved plan: milestones, the files each covers and how each is checked"},
             {"/bundle", "Install a folder of skills and documentation for every project to use (see /bundle help)"},
             {"/languages", "The languages in this project and the language server that checks each; install one (see /languages help)"},
@@ -3122,16 +3136,20 @@ private:
     void picker(const LocalModel& model, bool cpu_asked) {
         const MemoryProfile profile = profile_of(model);
         memory_ = read_memory();
-        const Recommendation suggestion = recommend(profile, memory_);
+        // docs/design/run-fixes.md §3: the record, the estimate, else the largest size not yet seen failing.
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
+        const Recommendation suggestion = records::suggest(profile, memory_, record ? &*record : nullptr);
         if (!term::interactive) {
             term::line(paint(term::dim, "  " + suggestion.text));
             start(model, suggestion.context, cpu_asked || !suggestion.gpu);
             return;
         }
-        const std::vector<int> steps = ladder_steps(profile);
-        // The agent needs 16K: 32K when it fits, else the largest size of at least 16K that fits.
-        const int agent = records::suggest_context(steps, [&](int tokens) { return assess(profile, memory_, tokens).fit == Fit::Likely; });
-        const int wanted = agent > 0 && suggestion.gpu ? agent : suggestion.context;
+        std::vector<int> steps = ladder_steps(profile);
+        if (std::find(steps.begin(), steps.end(), suggestion.context) == steps.end()) {
+            steps.push_back(suggestion.context);
+            std::sort(steps.begin(), steps.end());
+        }
+        const int wanted = suggestion.context;
         size_t chosen = 0;
         for (size_t i = 0; i < steps.size(); i++) {
             if (std::abs(steps[i] - wanted) < std::abs(steps[chosen] - wanted)) chosen = i;
@@ -3273,7 +3291,8 @@ private:
         const MemoryProfile profile = profile_of(model);
         if (context <= 0) {
             memory_ = read_memory();
-            const Recommendation suggestion = recommend(profile, memory_);
+            const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
+            const Recommendation suggestion = records::suggest(profile, memory_, record ? &*record : nullptr);
             context = suggestion.context;
             cpu_only = cpu_only || !suggestion.gpu;
         }
@@ -3336,6 +3355,8 @@ private:
         if (!host.empty() && host.back() == '/') host.pop_back();
         term::line("  " + paint(term::green, "✓ Ready") + paint(term::dim, " · " + host + " · ") + "this session now codes with " + model.name +
                    paint(term::dim, "  ·  stops when you leave mason"));
+        // Started at a smaller size than asked (docs/design/run-fixes.md §3).
+        if (!server_->note.empty()) term::line(paint(term::yellow, "  " + server_->note));
         return true;
     }
 
@@ -3457,8 +3478,13 @@ private:
         term::line("  " + paint(term::bold, repository.id) + " · " + build.file + " · " + byte_text(build.bytes) + " · license " + (repository.license.empty() ? "not stated" : repository.license));
         term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
         if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
+        // A repository whose card says image-text-to-text: its projector comes along, so the model reads pictures
+        // (docs/design/run-fixes.md §4).
+        std::optional<HubBuild> companion;
+        if (repository.reads_images() && !build.is_projector()) companion = repository.projector();
+        if (companion) term::line(paint(term::dim, "  With its picture reader, " + companion->file + " · " + byte_text(companion->bytes) + ", so it can look at pages and pictures"));
         if (!confirm("Download it?")) return false;
-        return run_download(downloads::prepare(repository, build));
+        return run_download(downloads::prepare(repository, build, companion));
     }
 
     /// Runs or resumes a download in this terminal. Esc pauses it and keeps what it has; /models resume continues it.
@@ -3482,6 +3508,7 @@ private:
             return false;
         }
         term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
+        if (std::any_of(download.files.begin(), download.files.end(), [](const HubBuild& part) { return part.is_projector(); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));
         listed_.clear();
         const LocalModel model{file.stem().string(), file.string(), download.files.front().bytes, "Mason downloads"};
         if (!model.startable() || !confirm("Start it now?")) return true;

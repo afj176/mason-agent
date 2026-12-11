@@ -462,7 +462,7 @@ static void test_design_agent_and_cli() {
     CHECK_THROWS(design::hand_off(store, session, "home.html"));
     setenv("PATH", saved_path.c_str(), 1);
     unsetenv("MASON_AGENT");
-    CHECK(std::string(design::kHelpRow) == "/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html");
+    CHECK(std::string(design::kHelpRow) == "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html");
 }
 
 /// A model whose requests wait at a gate until a second one is in flight, so a test can see helpers run side by side.

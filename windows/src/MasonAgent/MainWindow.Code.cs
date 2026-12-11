@@ -53,7 +53,7 @@ public sealed partial class MainWindow
         const double projectPanelWidth=232;
         ReviewDesk? reviewDesk = null;
         HyperlinkButton contextLink = null!; int runPeakPrompt = 0; TextBlock liveStrip = null!;
-        TextBox draft = null!;
+        TextBox draft = null!; Grid draftHost = null!; TextBlock designHint = null!;
     /// <summary>The answers panel on the message box (asks.md) and the ask the user closed with ✕, so it stays closed.</summary>
     ContentControl askHost = null!; CodeAsk? askClosed = null; FrameworkElement composerBox = null!;
         ComboBox reasoning = null!; Segmented agentMode = null!;
@@ -220,6 +220,7 @@ public sealed partial class MainWindow
         var noteViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
         var compactionViews = new Dictionary<Guid, UIElement>();
         var reasoningViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
+        var steerViews = new Dictionary<string, FrameworkElement>();
         var workedViews = new Dictionary<int, (string Key, FrameworkElement View)>(); var workedOpen = new HashSet<int>();
         string shownShape = ""; long shownLiveVersion = -1; long lastClock = 0, lastPhrase = 0; string shownPhrase = "";
         var runClock = System.Diagnostics.Stopwatch.StartNew(); CodeLiveTurn? clockFor = null;
@@ -558,7 +559,22 @@ public sealed partial class MainWindow
             part.Visibility = part.IsOpen ? Visibility.Visible : Visibility.Collapsed;
             part.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (bar, _) => ((InfoBar)bar).Visibility = ((InfoBar)bar).IsOpen ? Visibility.Visible : Visibility.Collapsed);
         }
-        composerBody.Children.Add(referencesRow); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
+        // run-fixes.md §6: after "Design " (Start a design) the box shows "a page, a screen, an app or a logo" as its
+        // placeholder, after the cursor, until something else is typed.
+        designHint = new TextBlock { Text = CodeDesign.Words.StartPlaceholder, IsHitTestVisible = false, Visibility = Visibility.Collapsed, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Top };
+        designHint.Foreground = (Brush)Application.Current.Resources["TextControlPlaceholderForeground"];
+        draftHost = new Grid(); draftHost.Children.Add(draft); draftHost.Children.Add(designHint);
+        double Width(string text) { var probe = new TextBlock { Text = text, FontSize = draft.FontSize, FontFamily = draft.FontFamily }; probe.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity)); return probe.DesiredSize.Width; }
+        void ShowDesignHint()
+        {
+            bool on = draft.Text == CodeDesign.Words.StartText;
+            designHint.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            if (!on) return;
+            designHint.FontSize = draft.FontSize; designHint.FontFamily = draft.FontFamily;
+            designHint.Margin = new Thickness(draft.Padding.Left + Width(CodeDesign.Words.StartText.TrimEnd() + " x") - Width("x"), draft.Padding.Top, draft.Padding.Right, 0);
+        }
+        draft.TextChanged += (_, _) => ShowDesignHint();
+        composerBody.Children.Add(referencesRow); composerBody.Children.Add(draftHost); composerBody.Children.Add(composerTools);
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
         askHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
         composerBox = composerSurface;
@@ -576,12 +592,12 @@ public sealed partial class MainWindow
             compactComposer = on;
             // Each part is taken out of every box it can live in. FrameworkElement.Parent is not reliable for this (it can
             // be null while the part is still a child), and adding a part that still has a parent crashes the window.
-            foreach (var part in new UIElement[] { draft, reviewButton, sendSlot })
+            foreach (var part in new UIElement[] { draftHost, reviewButton, sendSlot })
                 foreach (var host in new Panel[] { references, composerBody, composerTools, compactRow })
                     if (host.Children.IndexOf(part) is var at and >= 0) host.Children.RemoveAt(at);
             if (on)
             {
-                Grid.SetColumn(draft, 0); compactRow.Children.Add(draft);
+                Grid.SetColumn(draftHost, 0); compactRow.Children.Add(draftHost);
                 Grid.SetColumn(reviewButton, 1); reviewButton.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(reviewButton);
                 Grid.SetColumn(sendSlot, 2); sendSlot.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(sendSlot);
                 draft.MinHeight = 0; draft.Padding = new Thickness(14, 10, 4, 10); draft.PlaceholderText = "Ask for a change…";
@@ -591,12 +607,12 @@ public sealed partial class MainWindow
             else
             {
                 composerBody.Children.Remove(compactRow);
-                Grid.SetColumn(draft, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draft);
+                Grid.SetColumn(draftHost, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draftHost);
                 Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
                 draft.MinHeight = 52; draft.Padding = new Thickness(14, 12, 14, 0); draft.PlaceholderText = "Ask for a change, or @ a file";
                 composerTools.Visibility = Visibility.Visible;
             }
-            RenderReferences();
+            RenderReferences(); ShowDesignHint();
         }
         transcriptBody = new Grid { RowSpacing = 8, Padding = new Thickness(24, 0, 24, 18) };
         transcriptBody.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -822,7 +838,7 @@ public sealed partial class MainWindow
             request=>{if(session==null||codeOperation!=null)return;draft.Text=request;_=Send();},
             frame=>{variantsAskFor=frame;ShowAsk();},
             (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(IOException){}if(owner==session)RenderTranscript();},
-            ()=>codeOperation!=null));
+            ()=>codeOperation!=null){StartDesign=()=>{if(session==null)return;draft.Text=CodeDesign.Words.StartText;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
         panelBody.Children.Add(designPanel.View);
         WatchDesign(session); designPanel.Show(session);
         // design-tools.md §4.1: Open in Design on a reply's ```html block writes it to design/ as a new frame and focuses it.
@@ -1362,6 +1378,8 @@ public sealed partial class MainWindow
                 turn.Backdate(2);
             }
             if (stage == 2) { turn.ToolCallStarted("create_file"); turn.ToolArgs("index.html", 12_400, 412); turn.Backdate(3); }
+            // run-fixes.md §1, §2: the thought folded once it ended, and a message sent during the run with its caption.
+            if (stage == 3) { turn.ToolCallStarted("create_file"); turn.ToolArgs("index.html", 12_400, 412); turn.Backdate(3); turn.Steer("Make the table sortable too."); }
             var view = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)));
             view.Update(turn.Snapshot());
             if (livePreviewPanel != null) transcript.Children.Remove(livePreviewPanel);
@@ -1373,6 +1391,19 @@ public sealed partial class MainWindow
         extraCaptures.Add(("live-thinking", () => LivePreview(0)));
         extraCaptures.Add(("live-text", () => LivePreview(1)));
         extraCaptures.Add(("live-tool", () => LivePreview(2)));
+        extraCaptures.Add(("live-steer", () => LivePreview(3)));
+        // run-fixes.md §6: Start a design filled in the message box, and the empty Design tab's two ways in.
+        CodeSession EmptySession() { var empty = store.Sessions.FirstOrDefault(s => s.Workspace == session!.Workspace && s.Activities.Count == 0 && s.Turns.Count == 0) ?? NewSession(session!.Workspace); Select(empty, project); return empty; }
+        extraCaptures.Add(("code-start-design", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            EmptySession(); draft.Text = CodeDesign.Words.StartText; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length;
+        }));
+        extraCaptures.Add(("design-empty", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            EmptySession(); draft.Text = ""; OpenPanel("design");
+        }));
         // updates-models.md D: a model still loading, with a message held in the request box.
         extraCaptures.Add(("code-model-loading", () =>
         {
@@ -2322,7 +2353,7 @@ public sealed partial class MainWindow
             // between refreshes, so a message only animates in when it is new to this session's view, and streaming
             // only replaces the text inside the live message (its container, and its entrance, stay put).
             bool animateNew = shownSession == session;
-            if (!animateNew) { turnViews.Clear(); resultCards.Clear(); designCards.Clear(); noteViews.Clear(); reasoningViews.Clear(); workedViews.Clear(); workedOpen.Clear(); liveTurn = null; liveSource = null; }
+            if (!animateNew) { turnViews.Clear(); resultCards.Clear(); designCards.Clear(); noteViews.Clear(); reasoningViews.Clear(); steerViews.Clear(); workedViews.Clear(); workedOpen.Clear(); liveTurn = null; liveSource = null; }
             var keptViews = new Dictionary<int, (string Key, UIElement View)>();
             string previousRole = ""; bool activityShown = false; int segmentStart = 0, segmentEnd = session.Activities.Count;
             CodeTurn? requestTurn = null;
@@ -2386,7 +2417,7 @@ public sealed partial class MainWindow
                 liveSource = liveNow;
             }
             int liveFrom = liveNow?.FirstTurn ?? int.MaxValue;
-            int compactionScan = 0;
+            int compactionScan = 0, steerShownFrom = 0;
             for (int index = 0; index < session.Turns.Count; index++)
             {
                 var turn = session.Turns[index];
@@ -2403,12 +2434,23 @@ public sealed partial class MainWindow
                         }
                     compactionScan = Math.Max(compactionScan, turn.FirstActivity);
                 }
-                // The thinking stays in the conversation, open, above the reply it led to (even a reply with no words).
+                // run-fixes.md §2: a message the user sent during the run shows where the model was given it.
+                if (turn.Role == "assistant" && requestTurn?.Steering is { Count: > 0 } steering && !(liveNow != null && index >= liveFrom))
+                    for (int s = 0; s < steering.Count; s++)
+                    {
+                        int at = requestTurn.SteeringAt is { } given && s < given.Count ? given[s] : int.MaxValue;
+                        if (at > index || at < steerShownFrom) continue;
+                        string steerKey = requestTurn.Id + "|" + s;
+                        if (!steerViews.TryGetValue(steerKey, out var steerView)) steerViews[steerKey] = steerView = GivenSteer(steering[s]);
+                        desired.Add(steerView);
+                    }
+                if (turn.Role == "assistant") steerShownFrom = index + 1;
+                // The thinking stays in the conversation, folded, above the reply it led to (even a reply with no words).
                 if (turn.Role == "assistant" && turn.Reasoning.Length > 0)
                 {
                     if (!reasoningViews.TryGetValue(turn, out var thought) || thought.Key != turn.Reasoning)
                     {
-                        var (thinking, show) = ReasoningView(); show(CodeReasoning.Caption, turn.Reasoning);
+                        var (thinking, show) = ReasoningView(); show(CodeReasoning.Header(false, turn.ThoughtSeconds), turn.Reasoning);
                         reasoningViews[turn] = thought = (turn.Reasoning, thinking);
                     }
                     desired.Add(thought.View);

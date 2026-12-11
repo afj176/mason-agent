@@ -25,9 +25,11 @@ const char* const kUnreadable = "Model metadata could not be read safely. Check 
 struct Invalid {};
 
 struct Value {
-    enum class Kind { Number, Text, Flag } kind = Kind::Text;
+    enum class Kind { Number, Text, Flag, Numbers } kind = Kind::Text;
     double number = 0;
     std::string text;
+    /// A kept array of numbers, such as a per-layer head count (0 for a layer that keeps no cache).
+    std::vector<double> numbers;
 };
 
 /// Reads GGUF key/value metadata without ever touching tensor data, and never past the first 16 MiB.
@@ -62,7 +64,8 @@ public:
         bound();
         return "";
     }
-    /// One value of the given type. Arrays are skipped and come back as the text "unsupported array".
+    /// One value of the given type. A kept array of up to 4096 numbers comes back as Numbers; other arrays are skipped
+    /// and come back as the text "unsupported array".
     Value value(uint32_t type, bool keep, uint64_t limit = 1024) {
         bound();
         Value out;
@@ -74,6 +77,12 @@ public:
             const uint32_t element = get<uint32_t>();
             const uint64_t length = get<uint64_t>();
             if (element == 9 || length > 1'000'000) throw Invalid{};
+            const bool numeric = element != 8 && element != 7 && element <= 12;
+            if (keep && numeric && length <= 4096) {
+                out.kind = Value::Kind::Numbers;
+                for (uint64_t i = 0; i < length; i++) out.numbers.push_back(value(element, true).number);
+                return out;
+            }
             for (uint64_t i = 0; i < length; i++) value(element, false);
             out.text = "unsupported array";
             return out;
@@ -202,20 +211,28 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
             profile.unknown = why;
             return profile;
         };
-        static const std::set<std::string> supported = {"qwen35", "llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi2", "phi3", "mistral", "gptneox", "gpt2", "qwen2moe", "qwen3moe"};
-        if (!supported.count(architecture)) return unavailable("This GGUF architecture needs a runtime-specific memory estimate.");
+        // docs/design/run-fixes.md §3: context memory for any architecture, from the header fields that exist. No list of
+        // architectures decides whether a model has an estimate; the Qwen hybrid keeps its more exact formula.
+        const char* const insufficient = "GGUF attention metadata is insufficient for a fit estimate.";
         auto number = [&](const std::string& key, double fallback = 0) {
             const auto found = values.find(architecture + "." + key);
-            if (found == values.end() || found->second.kind != Value::Kind::Number) return fallback;
-            const double n = found->second.number;
+            if (found == values.end()) return fallback;
+            double n = found->second.kind == Value::Kind::Number ? found->second.number : 0;
+            // A per-layer array counts as its largest entry where one number is wanted.
+            if (found->second.kind == Value::Kind::Numbers) {
+                for (double each : found->second.numbers) n = std::max(n, std::isfinite(each) ? each : 0.0);
+            }
             return std::isfinite(n) && n > 0 ? n : fallback;
+        };
+        auto per_layer = [&](const std::string& key) -> const std::vector<double>* {
+            const auto found = values.find(architecture + "." + key);
+            return found != values.end() && found->second.kind == Value::Kind::Numbers ? &found->second.numbers : nullptr;
         };
         const double layers = number("block_count"), heads = number("attention.head_count"), kv_heads = number("attention.head_count_kv", heads), hidden = number("embedding_length");
         const double key_length = number("attention.key_length", heads > 0 ? hidden / heads : 0), value_length = number("attention.value_length", key_length);
-        if (layers <= 0 || layers > 1000 || kv_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192) {
-            return unavailable("GGUF attention metadata is insufficient for a fit estimate.");
-        }
+        if (layers <= 0 || layers > 1000) return unavailable(insufficient);
         if (architecture == "qwen35") {
+            if (kv_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192) return unavailable(insufficient);
             // One request at a time, no speculative decoder. A second FP32 state allowance is included.
             if (values.count("qwen35.attention.recurrent_layers")) return unavailable("Custom recurrent-layer maps need a dedicated estimate.");
             const double mtp = number("nextn_predict_layers"), trunk = layers - mtp, interval = number("full_attention_interval");
@@ -233,9 +250,42 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
                             " optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding";
             return profile;
         }
-        profile.kv_bytes_per_token = layers * kv_heads * (key_length + value_length) * 2;
-        profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer;
-        profile.basis = "GGUF file size, FP16 KV cache and bounded prompt batching";
+        // Which layers keep a per-token cache. A per-layer KV head count says it directly (0 for a recurrent layer);
+        // otherwise recurrent (SSM) fields with a full-attention interval say every Nth layer attends.
+        const std::string ssm_prefix = architecture + ".ssm.";
+        const bool recurrent = std::any_of(values.begin(), values.end(), [&](const auto& entry) { return starts_with(entry.first, ssm_prefix); });
+        double cached_heads = 0, attention_layers = 0;
+        const std::vector<double>* kv_map = per_layer("attention.head_count_kv");
+        if (kv_map && static_cast<double>(kv_map->size()) == layers) {
+            for (double count : *kv_map) {
+                if (std::isfinite(count) && count > 0) {
+                    cached_heads += count;
+                    attention_layers++;
+                }
+            }
+        } else if (recurrent) {
+            const double mtp = number("nextn_predict_layers"), interval = number("full_attention_interval"), trunk = layers - mtp;
+            if (interval >= 1 && trunk > 0) attention_layers = std::floor(trunk / interval) + mtp;
+            else if (!values.count(architecture + ".attention.head_count_kv") && heads <= 0) attention_layers = 0;  // all recurrent
+            else attention_layers = layers;  // the layout is not given: every layer is counted
+            cached_heads = attention_layers * kv_heads;
+        } else {
+            attention_layers = layers;
+            cached_heads = layers * kv_heads;
+        }
+        if (attention_layers > 0 && (cached_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192)) return unavailable(insufficient);
+        const double recurrent_layers = std::max(0.0, layers - attention_layers);
+        // A recurrent layer keeps a fixed state instead: counted when the header gives its size, in FP32, twice.
+        double state_bytes = 0;
+        if (recurrent_layers > 0) {
+            const double state = number("ssm.state_size"), inner = number("ssm.inner_size"), groups = number("ssm.group_count", 1), kernel = number("ssm.conv_kernel", 1);
+            if (state > 0 && state <= 4096 && inner > 0 && inner <= 1'000'000 && groups <= 1024 && kernel <= 64) state_bytes = recurrent_layers * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2;
+        }
+        profile.kv_bytes_per_token = cached_heads * (key_length + value_length) * 2;
+        profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
+        profile.basis = recurrent_layers > 0 || kv_map ? "GGUF header: " + fixed(attention_layers, 0) + " layers keep a per-token cache, " + fixed(recurrent_layers, 0) +
+                                                              " recurrent layers keep a fixed state. FP16 KV cache and bounded prompt batching"
+                                                        : "GGUF file size, FP16 KV cache and bounded prompt batching";
         return profile;
     } catch (const Invalid&) {
     } catch (const std::exception&) {

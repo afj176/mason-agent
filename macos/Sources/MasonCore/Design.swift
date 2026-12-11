@@ -71,7 +71,19 @@ public enum DesignWords {
     }
     public static func opened(_ name: String) -> String { "Opened \(name) in Mason Agent · this session, Design tab" }
     public static func saved(_ file: String, pages: Int? = nil) -> String { "Saved .mason/out/\(file)" + (pages.map { " · \($0) pages" } ?? "") }
-    public static let helpRow = "/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html"
+    public static let helpRow = "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html"
+    // Starting a design (run-fixes.md §6).
+    public static let startDesign = "Start a design"
+    /// What Start a design and `/design new` put in the message box, with the cursor after it.
+    public static let startDraft = "Design "
+    /// The placeholder after `Design `.
+    public static let startPlaceholder = "a page, a screen, an app or a logo"
+
+    /// True when a draft that Start a design began is still a design request: it starts with `Design` and says more.
+    public static func stillDesign(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.lowercased().hasPrefix(startDraft.lowercased()) && trimmed.count > startDraft.count
+    }
 }
 
 /// A frame: one .html or .svg file under design/ (§2).

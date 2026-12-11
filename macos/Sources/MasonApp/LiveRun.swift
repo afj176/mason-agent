@@ -138,10 +138,11 @@ struct LiveItemView: View, Equatable {
     }
 }
 
-/// `Thinking · 12s` while the model thinks, `Thought for 12s` after; it is open from the start, and the header folds it.
+/// `Thinking · 12s` while the model thinks, `Thought for 12s` after; it starts folded, and the header opens it
+/// (run-fixes.md §1). The choice lasts for this row until the thread is rebuilt.
 struct ThinkingRow: View {
     let item: LiveItem
-    @State private var open = true
+    @State private var open = Reasoning.startsOpen
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -160,6 +161,7 @@ struct ThinkingRow: View {
             }
             .buttonStyle(.plain)
             .disabled(item.text.isEmpty)
+            .help(open ? "Fold the thinking" : "Show the thinking")
             if open, !item.text.isEmpty {
                 Text(item.text)
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).lineSpacing(3)
@@ -171,18 +173,20 @@ struct ThinkingRow: View {
     }
 }
 
-/// A finished reply's thinking, open above the reply under a quiet `Thought` header (Codex and Claude show it in the
-/// conversation). The header folds it.
+/// A finished reply's thinking above the reply, folded under a quiet `Thought for 12s` header (Codex and Claude show it
+/// in the conversation this way). The header opens it; the choice lasts until the thread is rebuilt.
 struct ThoughtView: View {
     let text: String
-    @State private var open = true
+    /// How long the model thought, when it is known.
+    var seconds: Double? = nil
+    @State private var open = Reasoning.startsOpen
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
-                    Text(Reasoning.caption)
+                    Text(Reasoning.header(seconds: seconds)).monospacedDigit()
                 }
                 .font(.system(size: 12))
                 .foregroundStyle(Brand.muted)

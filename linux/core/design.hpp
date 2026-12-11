@@ -272,6 +272,10 @@ struct View {
     std::string path;
     int width = 0, height = 0;
     std::vector<std::string> console, overflow, blocked;
+    /// "What it shows": the frame's parts, or the region's element first and what is inside it.
+    std::vector<std::string> shows;
+    /// "No element matches .hero__machine. Looked at the whole frame." when the region matched nothing.
+    std::string region_note;
     fs::path picture;  ///< a PNG, when one was made
     std::string text() const;
 };
@@ -305,7 +309,7 @@ fs::path downloads_folder();
 std::string listing(const Snapshot& snapshot);
 /// "Drew design/home.html · 1440×900 · picture: .mason/out/home.png".
 std::string drew_line(const Frame& frame, const std::string& picture);
-constexpr const char* kHelpRow = "/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html";
+constexpr const char* kHelpRow = "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html";
 /// The app's launch arguments for the hand-off (§9.4).
 std::vector<std::string> open_arguments(const std::string& session_file, const std::string& frame);
 /// Mason Agent's program: beside this program, else on PATH ($MASON_AGENT names one). Empty when there is none.
@@ -326,6 +330,15 @@ constexpr const char* kFocusedHint = "Click an element to comment · Edit text: 
 constexpr const char* kExportHint = "Build it asks Mason to build this frame into the app with the project's own components";
 constexpr const char* kEmptyTitle = "No designs yet";
 constexpr const char* kEmptyBody = "Ask Mason to design a page, a screen or a slide deck, and it appears here.";
+// docs/design/run-fixes.md §6: a way into a new design, from the new session, the empty Design tab and /design new.
+constexpr const char* kStartLabel = "Start a design";
+constexpr const char* kMakeSystemLabel = "Make a design system";
+/// What Start a design puts in the message box, with the cursor after it. A request that starts with it is design work.
+constexpr const char* kStartDraft = "Design ";
+/// The placeholder after kStartDraft while nothing more is typed.
+constexpr const char* kStartPlaceholder = "a page, a screen, an app or a logo";
+/// The message box still holds only kStartDraft, so kStartPlaceholder shows after it.
+bool start_placeholder_shows(const std::string& draft);
 std::string variants_hint(const std::string& frame);
 std::string tab_label(size_t frames);
 

@@ -39,6 +39,11 @@ extension CLI {
         switch DesignCommand.parse(rest) {
         case .list:
             say(DesignCommand.listing(state))
+        case .new:
+            // The next line starts as `Design `, and the request is marked as design work (run-fixes.md §6).
+            Term.line(Term.paint(Term.dim, "  " + DesignWords.startDraft + "… " + DesignWords.startPlaceholder))
+            typeAhead = DesignWords.startDraft
+            session.designNext = true
         case .help(let text):
             say(text)
         case .open(let name):

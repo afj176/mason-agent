@@ -180,6 +180,82 @@ public enum Compaction {
         return true
     }
 
+    // MARK: clearing old tool results first (run-fixes.md §3)
+
+    /// The newest tool results that are never cleared.
+    public static let clearKeep = 8
+    /// Only results longer than this many characters are cleared.
+    public static let clearLonger = 300
+    /// When clearing brings the prompt under this share of the context, no summary is written.
+    public static let clearEnough = 0.6
+    /// The thread's line when clearing alone made room.
+    public static let clearedLine = "Cleared old tool results to make room"
+    /// Edits and writes keep their one-line result.
+    static let changeTools: Set<String> = ["edit_file", "write_file", "apply_edits", "apply_patch", "multi_edit", "replace_in_file"]
+    /// The plan is never cleared.
+    static let keptTools: Set<String> = ["update_plan"]
+    static let clearedPrefix = "[Cleared to save room:"
+
+    /// `[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need it.]`
+    public static func clearedNote(tool: String, argument: String?, lines: Int) -> String {
+        let named = argument.map { tool + " " + $0 } ?? tool
+        return "\(clearedPrefix) \(named), \(lines) line\(lines == 1 ? "" : "s"). Run it again if you need it.]"
+    }
+
+    /// The call's main argument: its path, command, query, address, pattern or selector.
+    static func mainArgument(_ call: ToolCall?) -> String? {
+        guard let call, let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] else { return nil }
+        for key in ["path", "command", "query", "url", "pattern", "selector", "name", "file"] {
+            if let value = arguments[key] as? String {
+                let flat = value.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+                if !flat.isEmpty { return flat.count > 80 ? String(flat.prefix(79)) + "…" : flat }
+            }
+        }
+        return nil
+    }
+
+    /// Replaces each tool result older than the newest `clearKeep` and longer than `clearLonger` characters with a line
+    /// naming the tool and its main argument; an edit or write keeps its first line. The user's messages, the model's
+    /// words and the plan are never touched. Returns how many results were cleared.
+    @discardableResult
+    public static func clearOldToolResults(_ session: inout Session) -> Int {
+        var calls: [String: ToolCall] = [:]
+        for message in session.messages { for call in message.toolCalls ?? [] { calls[call.id] = call } }
+        let results = session.messages.indices.filter { session.messages[$0].role == "tool" }
+        var cleared = 0
+        for index in results.dropLast(clearKeep) {
+            let message = session.messages[index]
+            guard message.content.count > clearLonger, !message.content.hasPrefix(clearedPrefix) else { continue }
+            let call = message.toolCallId.flatMap { calls[$0] }
+            let tool = call?.name ?? "a tool"
+            if keptTools.contains(tool) { continue }
+            if changeTools.contains(tool) {
+                let first = message.content.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+                guard first.count < message.content.count else { continue }
+                session.messages[index].content = first
+            } else {
+                session.messages[index].content = clearedNote(tool: tool, argument: mainArgument(call), lines: message.content.components(separatedBy: "\n").count)
+            }
+            cleared += 1
+        }
+        return cleared
+    }
+
+    /// Makes room when the context is nearly full, as Codex and Claude Code do: old tool results are cleared first; when
+    /// that brings the prompt under 60% of the context, no summary is asked for and this returns "cleared". Otherwise the
+    /// usual compaction runs (summary plus the kept recent turns) and this returns what it did.
+    public static func makeRoom(_ session: inout Session, model: ChatModel, keep: Int, window: Int?) async throws -> String {
+        let before = session.promptTokens, textBefore = textSize(session.messages)
+        if clearOldToolResults(&session) > 0, let window, window > 0,
+           let after = Compacted.estimate(before: before, textBefore: textBefore, textAfter: textSize(session.messages)),
+           Double(after) < Double(window) * clearEnough {
+            // The estimate stands in until the model counts the next prompt.
+            session.promptTokens = after
+            return "cleared"
+        }
+        return try await compactOrTrim(&session, model: model, keep: keep, window: window)
+    }
+
     /// Compaction that never ends a run (agent-loop.md §17): the usual summary, then a smaller one, then, when the
     /// model could not summarise at all, the newest steps that fit with the older ones archived. Only Stop cancels it.
     /// Returns what happened: "summarized", "smaller", "trimmed" or "" when there was nothing to do.
