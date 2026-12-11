@@ -201,3 +201,133 @@ headless browser Mason already uses for `browse_page`. Linux builds without WebK
 2. **No PPTX or Canva export**; PDF covers decks (§4.6).
 3. **Design is a tab in the side panel**, not a separate page as Claude Design is, because Mason's designs live in the
    project beside the code.
+
+## 9. Build contract
+
+Exact shapes and words for the three builders. Anything the user or the model reads is copied word for word.
+
+### 9.1 Design state (core library, one per platform)
+
+`DesignState` lives in the core library (Windows `Mason.Code.Core`, macOS `MasonCore`, Linux `core`) and is used by
+the app and `mason` alike. It is rebuilt from files; nothing in it is a second source of truth.
+
+- `frames`: every `.html` and `.svg` under `design/` except `design/old/`, `design/assets/` and `design/ds*/`, sorted
+  by path. Each: `path` (relative to the project), `width`, `height`, `kind` (`page`, `slide`, `svg`), `deck` (the
+  folder for slides, else none), `variantOf` (for `name.vN.html`). Size: `<meta name="mason:frame" content="WxH">`,
+  else the SVG `viewBox`/`width`/`height`, else a slide in a deck folder is 1920×1080, else 1440×900.
+- `system`: the design system in use: `design/DESIGN.md` + `design/tokens.css`, or `design/<name>/…` picked in the
+  tab (saved per project); its display name is DESIGN.md's first `# ` heading without "design system" repeated, else
+  the folder name. Open Design and doop files are read as they are.
+- `tokens`: CSS custom properties in `tokens.css`, each `{name, value, kind: color|length|number|other}`.
+- `knobs(frame)`: the frame's own `--name: value; /* knob: Label, min–max */` declarations plus colour and length
+  tokens; each `{label, variable, value, kind, min, max, source: frame|tokens}`.
+- `comments`: `{id, frame, selector, text (first 80 chars of the element's text), description, x, y, note}`.
+  Saved in the session (like review comments) so they ride with the session, rewind and the hand-off.
+- `focus`: the focused frame or none; `drawing`: frames being written right now (with the partial text if the
+  platform streams it); `variants`: running variant helpers `{frame, file, helperId, state}`.
+- Watching: the core watches `design/` (FileSystemWatcher / FSEvents / GFileMonitor), debounced to 80 ms, and raises
+  one `designChanged(paths)` event. Model writes raise it directly as well, so a write shows even before the watcher
+  fires. Every view (tab, cards, chips, CLI) listens to this one event.
+
+### 9.2 Model tools and skills
+
+- `view_design` (Design tool group, also offered whenever the project has `design/` or `Facts` says the request is
+  about design):
+  - description: "Render a design frame from design/ in a sandboxed browser and look at it: returns a picture (if you
+    read images) or a description, plus console errors and anything that overflows the frame. Use it on every frame
+    you write before you finish."
+  - parameters: `path` (string, required: a frame under design/), `size` (string, optional: `WxH`, default the frame's
+    size), `region` (string, optional: a CSS selector to crop to).
+  - result text: `"{path} · {W}×{H}"` then `"Console: none"` or the console lines, then `"Overflow: none"` or one line
+    per element (`"{selector} is {N}px wider than the frame"`); frames that fetch the network get
+    `"Blocked: {url} (frames load only local files)"`.
+- `browse_page` gains the step `{"action":"capture","selector":"…"}`: returns the element's HTML with computed styles
+  inlined; pictures it uses are saved under `design/assets/` and the HTML points at them. Result line:
+  `"Captured {selector}: {N} elements, {M} pictures saved to design/assets/"`.
+- Fix while here: `browse_page` is offered wherever a browser is installed on every platform (it is still gated on
+  "about a page" on macOS; Linux was fixed in #140).
+- Built-in skill `design` (added when `design/` exists and the request or touched files concern design, or the
+  request asks to design/mock up/prototype/draw a page, screen, slide, deck, logo or icon). Text:
+
+  > Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with
+  > <meta name="mason:frame" content="1440x900"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080).
+  > A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw
+  > colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. Frames
+  > load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting
+  > /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you
+  > finish, and fix what it reports.
+
+- Built-in skill `design-system` (added for Make a design system):
+
+  > Make the project's design system from what it already uses. Read its stylesheets, theme files and main components
+  > (buttons, cards, inputs, navigation) and any pictures or documents attached. Write design/DESIGN.md (purpose,
+  > voice, colours with names and uses, type scale, spacing, radius, components with their states) and
+  > design/tokens.css (the same as CSS variables: --color-*, --font-*, --text-*, --space-*, --radius-*). Use the
+  > values the code really uses; name what you inferred as inferred.
+
+### 9.3 On-screen words
+
+Panel and canvas (boards A–D):
+- Tab: `Design` then the frame count (e.g. `Design 2`). Tab row actions: `Export ⌄`, `Build it` (primary).
+- Second row: segmented `All frames` · `Desktop` · `Phone`; tools `Comment` · `Edit text` · `Knobs` · `Variants`;
+  zoom percent. Focused: `‹ All frames` then the frame name.
+- Under a frame: `{name} · {W}×{H}`; while written: `{name} · drawing` (accent).
+- Hint rows: canvas `Frames in design/ · redraws as Mason writes · Ctrl+wheel to zoom · F to fit` (macOS: `⌘+scroll`);
+  focused `Click an element to comment · Edit text: click text and type · Knobs change the frame live`; variants
+  `Keep this one replaces {frame}; the others move to design/old/`; with Export open
+  `Build it asks Mason to build this frame into the app with the project's own components`.
+- Empty tab (no frames): `No designs yet` / `Ask Mason to design a page, a screen or a slide deck, and it appears here.`
+- Comment popover: `Comment on {description}`, buttons `Cancel`, `Add`. Pins are numbered in the accent colour.
+- Message box chip: `{N} comment · {frame} ×` / `{N} comments · {frame} ×` (several frames: `{N} comments on {M}
+  frames ×`); placeholder while chips are present: `Add anything else, or send the comments`.
+- Edit text: changes write back; the thread gets a note `You changed text in {frame}: "{old}" → "{new}"`. Ambiguous:
+  `Couldn't tell which "{text}" to change: sent as a comment` and it becomes a comment chip.
+- Knobs column: `Knobs`; buttons `Reset`, `Keep`.
+- Variants ask (message-box answer card, like other asks): `How many variants of {frame}?` choices `2`, `3`, `4`, plus
+  `Direction (optional)`; header `Variants of {frame}`, right side `{N} helpers · same model`; button
+  `Keep this one`.
+- Export menu: segmented `This frame` · `All` · `Deck`; rows `PNG` `1× · 2×`, `PDF` `a page per slide`, `SVG`
+  `SVG frames only` (disabled for HTML), `Standalone HTML` `one file`. After saving: `Saved {file} to Downloads` with
+  `Show in folder` (macOS: `Show in Finder`).
+- Build it sends: `Build design/{frame} into the app using the project's own components.` When that run ends with
+  changes, Preview opens on the built page.
+
+Thread cards (same component as Ready to review):
+- Frames drawn: headline `Drew {N} frames` / `Drew 1 frame`, line `design/ · {system name} design system` (or
+  `design/` with no system), rows `{name}` + `{W}×{H}`, action `Open in Design` (primary). Shown when a run wrote
+  frames; if it also changed other files, Ready to review shows as well, below it.
+- Design system made: headline `Made the {name} design system`, line `design/DESIGN.md · design/tokens.css`, body
+  swatches (up to 5 colours with names), type line (`Display` · `Heading` · `Body` + family), up to 3 component
+  samples, action `Open`.
+
+CLI (board E):
+- After a run that wrote frames, per frame: `Drew {path} · {W}×{H} · picture: .mason/out/{name}.png`.
+- `/design` lists `design/ · {system} design system` then frames with sizes (`{N} slides · 1920×1080` for decks).
+- `/design open NAME` → `Opened {name} in Mason Agent · this session, Design tab`.
+- `/design system`, `/design variants NAME N`, `/design export NAME png|pdf|svg|html` →
+  `Saved .mason/out/{file}` (`· {N} pages` for PDF).
+- Help row: `/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html`.
+
+### 9.4 Hand-off from `mason` to the app
+
+`/design open NAME` saves the session, exports it with the existing session transfer (Windows
+`CodeSessionTransfer.Export`, macOS `SessionTransfer`, Linux the same), and starts or activates Mason Agent with
+`--open-session <file> --design <frame>`:
+- Windows: launch `MasonAgent.exe` with the arguments; a running instance gets them through `AppInstance` redirection
+  and reads them in `Activated` (today it only focuses).
+- macOS: `open -b <bundle id> --args …`, read in the app delegate (and a running app via
+  `NSWorkspace.OpenConfiguration` arguments or an `NSDistributedNotificationCenter` post).
+- Linux: `Gtk::Application` with `HANDLES_COMMAND_LINE`; a second `mason-agent --open-session …` reaches the running
+  app.
+
+The app imports the session (an id it already has is opened, not duplicated), selects it, opens the Design tab and
+focuses the frame. From there the session continues in the app; design comments are session state, so they travel
+with it.
+
+### 9.5 Parity and checks
+
+Every item above lands on Windows, macOS and Linux in this change, with checks in each platform's suite: state from
+files (sizes, decks, variants, systems, tokens, knobs), watcher → one event, `view_design` result text and network
+block, capture step, both skills' tests and texts, cards built from a run, comment → request text, text edit write-back
+and ambiguity fallback, knob Keep writes `tokens.css`, variants Keep moves the rest, exports (PNG size, PDF pages,
+standalone HTML has no external references), CLI `/design` outputs, hand-off arguments parsed.
