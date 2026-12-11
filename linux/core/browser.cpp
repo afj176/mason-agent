@@ -587,7 +587,15 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
         object = result_of(dom);
         if (object.is_object() || !stopped) break;
     }
-    if (object.is_object() && !screenshot.empty()) launch(true);
+    // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
+    if (object.is_object() && !screenshot.empty()) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
+            launch(true);
+            std::error_code missing;
+            if (fs::exists(screenshot, missing) && fs::file_size(screenshot, missing) > 0) break;
+        }
+    }
     if (!object.is_object()) {
         throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
     }
