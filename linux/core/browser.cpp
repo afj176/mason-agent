@@ -660,12 +660,15 @@ Render render(const Workspace& workspace, const std::string& page, int width, in
             h = std::clamp(object["region"].value("h", height), 1, height);
         }
         const std::string address = base + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h);
-        // A headless browser now and then ends without its picture on a busy computer: one more try.
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
+        bool made = false;
+        for (int attempt = 0; attempt < 4 && !made; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
             launch_browser(program, address, {"--window-size=" + std::to_string(w) + "," + std::to_string(h), "--hide-scrollbars", "--force-device-scale-factor=" + std::to_string(std::clamp(scale, 1, 4)), "--screenshot=" + picture.string()}, true, cancel);
             std::error_code missing;
-            if (fs::exists(picture, missing) && fs::file_size(picture, missing) > 0) break;
+            made = fs::exists(picture, missing) && fs::file_size(picture, missing) > 0;
         }
+        if (!made) throw Error("The browser did not make the picture of " + page + ".");
     }
     return found;
 }
