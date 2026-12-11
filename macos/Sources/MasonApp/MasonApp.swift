@@ -51,6 +51,7 @@ struct MasonAgentApp: App {
                 .keyboardShortcut("d", modifiers: [.command, .option])
                 .disabled(model.session == nil)
                 Button("Show Preview") { model.pane = .code; model.openPreview() }.disabled(model.session == nil)
+                Button("Show Design") { model.pane = .code; model.openDesign() }.disabled(model.session == nil)
                 Divider()
                 // New Chat keeps ⌘⇧N, so Notes is ⌥⌘N.
                 Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }

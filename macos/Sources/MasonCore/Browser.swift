@@ -25,8 +25,17 @@ public enum BrowserCheck {
         public var console: [String] = []
         /// A step asked for a picture of the page.
         public var wantsScreenshot = false
+        /// What capture steps took: each element's HTML with its styles inlined, and its pictures as data.
+        public var captures: [Capture] = []
         /// True when every step did what it was asked and the page raised no script error.
         public var passed: Bool { errors.isEmpty && steps.allSatisfy(\.ok) }
+    }
+    public struct Capture: Equatable {
+        public var selector: String
+        public var html: String
+        public var elements: Int
+        /// Each picture's address and its data: URL ("" when it could not be read).
+        public var pictures: [[String: String]]
     }
 
     /// Where Chromium-family browsers are usually installed. `MASON_BROWSER` names one explicitly.
@@ -80,6 +89,7 @@ public enum BrowserCheck {
     static let harness = """
         <!doctype html><meta charset="utf-8"><title>Mason check</title>
         <iframe id="f" style="width:1280px;height:800px;border:0"></iframe><pre id="mason-result"></pre>
+        <script>\(DesignRender.captureScript)</script>
         <script>
         (async function () {
           var q = new URLSearchParams(location.search), out = { steps: [], errors: [], title: '', text: '' }, f = document.getElementById('f');
@@ -121,6 +131,11 @@ public enum BrowserCheck {
                 else if (s.action === 'expect_heading') { var want = String(s.text).trim(); r.ok = Array.prototype.slice.call(doc().querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).some(function (e) { return e.getClientRects().length > 0 && String(e.innerText || '').trim() === want; }); if (!r.ok) r.detail = 'no visible heading reads exactly that'; }
                 else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
                 else if (s.action === 'screenshot') { out.screenshot = true; r.ok = true; }
+                else if (s.action === 'capture') {
+                  if (!s.selector) throw new Error('capture needs a selector');
+                  var cap = await __masonCapture(doc(), String(s.selector));
+                  (out.captures = out.captures || []).push(cap); r.ok = true; r.detail = cap.elements + ' elements';
+                }
                 else if (s.action === 'scroll') {
                   if (s.selector || s.text) { var se = find(s); if (!se) throw new Error('nothing on the page matches'); se.scrollIntoView({ block: 'center' }); }
                   else f.contentWindow.scrollBy(0, Number(s.y) || 600);
@@ -202,7 +217,7 @@ public enum BrowserCheck {
                     r.ok = true; r.detail = actual.slice(0, 160);
                   }
                 }
-                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_canvas, wait, scroll, press, hover or screenshot');
+                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_canvas, wait, scroll, press, hover, screenshot or capture');
               } catch (error) { r.detail = String(error && error.message || error); }
               out.steps.push(r);
               if (!r.ok) break;
@@ -244,6 +259,7 @@ public enum BrowserCheck {
     static func respond(to target: String, workspace: Workspace) -> (Int, String, Data) {
         let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
         if path == "/__mason/harness" { return (200, "text/html; charset=utf-8", Data(harness.utf8)) }
+        if let page = DesignRender.page(path) { return (200, "text/html; charset=utf-8", Data(page.utf8)) }
         var relative = (path.removingPercentEncoding ?? path).drop { $0 == "/" }.description
         if relative.isEmpty || relative.hasSuffix("/") { relative += "index.html" }
         guard let data = try? workspace.data(relative) else { return (404, "text/plain; charset=utf-8", Data("Not in the project.".utf8)) }
@@ -396,6 +412,10 @@ public enum BrowserCheck {
         result.controls = object["controls"] as? [String] ?? []
         result.console = object["console"] as? [String] ?? []
         result.wantsScreenshot = object["screenshot"] as? Bool ?? false
+        result.captures = (object["captures"] as? [[String: Any]] ?? []).map { item in
+            Capture(selector: item["selector"] as? String ?? "", html: item["html"] as? String ?? "", elements: item["elements"] as? Int ?? 0,
+                    pictures: (item["pictures"] as? [[String: Any]] ?? []).map { ["url": $0["url"] as? String ?? "", "data": $0["data"] as? String ?? ""] })
+        }
         result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
         if let screenshot {
             // A picture that hangs the same way gets one fresh browser too, on the same terms as above. That second browser

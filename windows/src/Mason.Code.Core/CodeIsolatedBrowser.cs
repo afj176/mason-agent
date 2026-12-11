@@ -7,7 +7,7 @@ namespace Mason.Code;
 /// calls (check_page, browse_page). Only files of the workspace, or a preview server's responses, reach the page.</summary>
 internal static class CodeIsolatedBrowser
 {
-    const string Origin = "https://workspace.mason.invalid";
+    internal const string Origin = "https://workspace.mason.invalid";
     const string Policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'; sandbox allow-scripts allow-same-origin";
     static readonly Dictionary<string, string> Types = new(StringComparer.OrdinalIgnoreCase)
     {

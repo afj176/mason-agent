@@ -81,10 +81,13 @@ public sealed partial class MainWindow
                 if (flyout && popup.Item1 is Microsoft.UI.Xaml.Controls.Panel shown) shown.ClearValue(Microsoft.UI.Xaml.Controls.Panel.BackgroundProperty);
                 if (flyout) popup.Item2?.Hide();
                 var pixels = await bitmap.GetPixelsAsync();
+                var bytes = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels);
+                // A web view is not part of a render either: the Design canvas is drawn in from its own picture.
+                if (!flyout && captureWebView != null && await captureWebView() is { } web) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, web.View, web.Png);
                 var path = Path.Combine(folder, named ? $"{name}-{family.Slug}-{theme.ToString().ToLowerInvariant()}.png" : $"{name}-{theme.ToString().ToLowerInvariant()}.png");
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
                 var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-                encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels));
+                encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, bytes);
                 await encoder.FlushAsync();
                 stream.Seek(0);
                 using var file = File.Create(path);
@@ -92,5 +95,34 @@ public sealed partial class MainWindow
             }
         }
         Application.Current.Exit();
+    }
+
+    /// <summary>The Design canvas's picture, for captures (set by the session page).</summary>
+    Func<Task<(FrameworkElement View, byte[] Png)?>>? captureWebView;
+
+    /// <summary>Draws a web view's own picture over its place in a window render (premultiplied BGRA, source over).</summary>
+    async Task Overlay(byte[] target, int width, int height, FrameworkElement view, byte[] png)
+    {
+        if (view.ActualWidth <= 0 || root.ActualWidth <= 0) return;
+        double k = width / root.ActualWidth;
+        var at = view.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point(0, 0));
+        int x0 = (int)Math.Round(at.X * k), y0 = (int)Math.Round(at.Y * k), w = (int)Math.Round(view.ActualWidth * k), h = (int)Math.Round(view.ActualHeight * k);
+        if (w <= 0 || h <= 0) return;
+        using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        await stream.WriteAsync(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(png)); stream.Seek(0);
+        var decoder = await BitmapDecoder.CreateAsync(stream);
+        var data = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, new BitmapTransform { ScaledWidth = (uint)w, ScaledHeight = (uint)h, InterpolationMode = BitmapInterpolationMode.Fant }, ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+        var source = data.DetachPixelData();
+        for (int y = 0; y < h; y++)
+        {
+            int ty = y0 + y; if (ty < 0 || ty >= height) continue;
+            for (int x = 0; x < w; x++)
+            {
+                int tx = x0 + x; if (tx < 0 || tx >= width) continue;
+                int s = (y * w + x) * 4, t = (ty * width + tx) * 4;
+                int a = source[s + 3];
+                for (int c = 0; c < 4; c++) target[t + c] = (byte)Math.Min(255, source[s + c] + target[t + c] * (255 - a) / 255);
+            }
+        }
     }
 }

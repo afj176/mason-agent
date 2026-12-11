@@ -19,6 +19,7 @@ struct SidePanel: View {
                 tab(changedCount > 0 ? "Changes \(changedCount)" : "Changes", "changes")
                 tab("Preview", "website")
                 tab("Files", "files")
+                DesignTabButton(design: model.design, workspace: session.workspace)
                 if model.panel == "plan" { tab("Plan", "plan") }
                 if model.panel == "commit" { tab("Commit", "commit") }
                 Spacer(minLength: 8)
@@ -29,6 +30,7 @@ struct SidePanel: View {
                     Button(filter.keepTitle) { filter == .thisRun ? model.keepFiles(ChangesFilter.latestPaths(session)) : model.keepAllFiles() }
                         .buttonStyle(ShellButtonStyle(primary: true, height: Size.toolbarControl, size: 13)).disabled(model.running || filter == .notCommitted)
                 }
+                if model.panel == "design" { DesignHeaderButtons(design: model.design) }
                 Button { model.showChanges = false } label: {
                     Image(systemName: "xmark").font(.system(size: 12)).foregroundStyle(Brand.muted)
                         .frame(width: Size.toolbarControl, height: Size.toolbarControl).contentShape(Rectangle())
@@ -45,6 +47,7 @@ struct SidePanel: View {
                 case "files": FilesPanel(session: session)
                 case "plan": MilestonesView(session: session)
                 case "commit": CommitPanel(session: session)
+                case "design": DesignPanel(design: model.design, session: session)
                 default: ChangesReview(session: session)
                 }
             }

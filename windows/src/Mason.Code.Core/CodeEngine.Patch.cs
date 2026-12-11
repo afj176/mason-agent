@@ -103,6 +103,7 @@ public sealed partial class CodeEngine
             var edited = before != null ? scope.ApplyEdits(path, before.Sha256, [new CodeReplacement(before.Content, after)], (_, _) => { }, Journal)
                 : scope.Create(path, after, () => Journal(null, after));
             change.After = edited.Content; change.AfterHash = edited.Sha256; change.AfterMissing = false;
+            if (CodeDesign.InDesign(edited.Path)) CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]);
             session.Seen[edited.Path] = edited.Content;
             firstWritten ??= edited.Path; if (firstWritten == edited.Path) firstCreated = before == null;
             report.Add(CodeEdits.Result(edited.Path, before?.Content, edited.Content, false));

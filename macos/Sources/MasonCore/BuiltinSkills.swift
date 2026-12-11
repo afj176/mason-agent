@@ -17,7 +17,31 @@ public enum BuiltinSkills {
         Skill(name: "browser-javascript", when: "the project has .html with .js, and no build tool config",
               text: "For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior."),
         Skill(name: "node-loader", when: "NODE_OPTIONS is set by Mason's Auto runtime", text: "Preserve Auto's NODE_OPTIONS loader settings."),
+        // Design in Mason (design-tools.md §9.2): the frame rules, word for word, so small models get them without a
+        // bigger prompt for everyone else.
+        Skill(name: "design", when: "the project has design/ and the request concerns design, or the request asks to design, mock up, prototype or draw a page, screen, slide, deck, logo or icon",
+              text: "Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080). A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."),
+        Skill(name: "design-system", when: "the request is to make the project's design system",
+              text: "Make the project's design system from what it already uses. Read its stylesheets, theme files and main components (buttons, cards, inputs, navigation) and any pictures or documents attached. Write design/DESIGN.md (purpose, voice, colours with names and uses, type scale, spacing, radius, components with their states) and design/tokens.css (the same as CSS variables: --color-*, --font-*, --text-*, --space-*, --radius-*). Use the values the code really uses; name what you inferred as inferred."),
     ]
+
+    /// The request asks to design, mock up, prototype or draw a page, screen, slide, deck, logo or icon.
+    public static func asksForDesign(_ request: String) -> Bool {
+        request.range(of: #"\b(design|redesign|mock[ -]?up|prototype|wireframe|draw|sketch)\w*\b[^\n]{0,80}?\b(pages?|screens?|slides?|decks?|logos?|icons?|landing|frames?|banners?|posters?|mockups?)\b"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The request is about design work: frames, the design system, tokens, knobs, variants, or a file under design/.
+    public static func concernsDesign(_ request: String) -> Bool {
+        request.range(of: #"\b(design|designs|frames?|mock[ -]?ups?|prototypes?|wireframes?|slides?|decks?|tokens?|knobs?|variants?|colou?rs?|fonts?|typography|spacing|layout|logo|icon)\b"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The request is to make (or remake) the project's design system.
+    public static func asksForSystem(_ request: String) -> Bool {
+        request.range(of: #"\bdesign[ -]system\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            && request.range(of: #"\b(make|create|build|write|generate|extract|set up|update|redo|refresh)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
     /// What the tests look at, so tests can give them without a real project.
     public struct Facts {
@@ -55,6 +79,9 @@ public enum BuiltinSkills {
         if winui { found.append("winui-project") }
         if html && script && !built { found.append("browser-javascript") }
         if facts.nodeOptionsByAuto { found.append("node-loader") }
+        let designFolder = facts.files.contains { $0.hasPrefix("design/") || $0.hasPrefix("designs/") }
+        if asksForDesign(facts.request) || asksForSystem(facts.request) || (designFolder && concernsDesign(facts.request)) { found.append("design") }
+        if asksForSystem(facts.request) { found.append("design-system") }
         return found
     }
 

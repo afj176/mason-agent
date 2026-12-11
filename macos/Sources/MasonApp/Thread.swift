@@ -223,13 +223,20 @@ struct ThreadTurn: View {
                     // The model's final message is the answer, always; a status is shown beside it, never in its place (agent-loop.md §11).
                     if !live, !turn.answer.isEmpty {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)
+                        // ```svg blocks drawn as still pictures; ```html blocks get Open in Design (design-tools.md §4.1).
+                        if ["```svg", "```xml", "```html"].contains(where: { turn.answer.contains($0) }) { DesignInlineBlocks(answer: turn.answer, live: false) }
                     }
                     // Pages, PDFs, pictures and CSV files the reply made or names, each with Open (rich-replies.md §5).
                     if !live, case let files = ReplyFile.rows(answer: turn.answer, changes: turn.undone ? [] : turn.changes), !files.isEmpty {
                         ReplyFileRows(files: files)
                     }
                     if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id { NoteSuggestionCard(suggestion: suggestion) }
-                    if let card { ResultCard(turn: turn, card: card) } else if !live, turn.undone, !turn.changes.isEmpty { UndoneLine() }
+                    // Frames drawn or a design system made: their own card; Ready to review follows only when the run
+                    // also changed other files (design-tools.md §4.6).
+                    let designCards = live ? [] : DesignThread.cards(turn, model: model)
+                    ForEach(Array(designCards.enumerated()), id: \.offset) { _, designCard in DesignResultCard(card: designCard) }
+                    if let card, designCards.isEmpty || DesignCard.otherChanges(turn, state: model.design.state) { ResultCard(turn: turn, card: card) }
+                    else if !live, turn.undone, !turn.changes.isEmpty { UndoneLine() }
                     if !live, last, let session = model.session, let ending = session.ending, RunEnding.carded.contains(ending.code), let style = ending.style {
                         EndingCard(session: session, ending: ending, style: style)
                     }
@@ -670,7 +677,7 @@ struct ThreadComposer: View {
     /// One line: the message, the comments going with it, and Send.
     var oneLine: some View {
         HStack(spacing: 8) {
-            TextField("Ask for a change…", text: $model.draft, axis: .vertical)
+            TextField(designCommented ? DesignWords.chipPlaceholder : "Ask for a change…", text: $model.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: Size.chat))
                 .lineLimit(1...5)
@@ -695,6 +702,9 @@ struct ThreadComposer: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
+    /// Comments on frames are waiting: the box says `Add anything else, or send the comments`.
+    var designCommented: Bool { (session.comments ?? []).contains(where: \.isDesign) }
+
     /// `Esc Esc to rewind` shows in an empty box of a session that has requests, while nothing runs.
     var rewindHint: Bool { !newSession && model.draft.isEmpty && !session.turns.isEmpty && !model.running }
     /// `Shift+Tab to switch` is hidden when Esc Esc to rewind shows and when the row is already crowded.
@@ -714,7 +724,7 @@ struct ThreadComposer: View {
                 .padding(.horizontal, newSession ? 11 : 9).padding(.top, newSession ? 14 : 10)
                 .overlay(alignment: .topLeading) {
                     if model.draft.isEmpty {
-                        Text(newSession ? "Describe a change, ask about the repo, or @ a file" : "Ask for a change, or @ a file")
+                        Text(newSession ? "Describe a change, ask about the repo, or @ a file" : designCommented ? DesignWords.chipPlaceholder : "Ask for a change, or @ a file")
                             .font(.system(size: Size.chat)).foregroundStyle(Brand.muted.opacity(0.8))
                             .padding(.horizontal, newSession ? 16 : 14).padding(.top, newSession ? 14 : 10).allowsHitTesting(false)
                     }
@@ -894,6 +904,15 @@ struct CommentsPill: View {
     @State private var open = false
 
     var body: some View {
+        // Comments on frames: `{N} comment · {frame} ×` (design-tools.md §4.2); line comments keep their pill.
+        let design = comments.filter(\.isDesign), lines = comments.filter { !$0.isDesign }
+        HStack(spacing: 6) {
+            if !design.isEmpty { DesignCommentsChip(comments: design) }
+            if !lines.isEmpty { pill(lines) }
+        }
+    }
+
+    func pill(_ comments: [ReviewComment]) -> some View {
         Button { open = true } label: {
             Text("\(comments.count) comment\(comments.count == 1 ? "" : "s") attached")
                 .font(.system(size: 11)).foregroundStyle(Brand.muted)

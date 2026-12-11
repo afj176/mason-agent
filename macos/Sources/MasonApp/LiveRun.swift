@@ -128,7 +128,10 @@ struct LiveItemView: View, Equatable {
     var body: some View {
         switch item.kind {
         case .thinking: ThinkingRow(item: item)
-        case .text: StreamingMarkdown(text: item.text, final: !item.open).font(.system(size: Size.chat)).lineSpacing(5)
+        case .text:
+            StreamingMarkdown(text: item.text, final: !item.open).font(.system(size: Size.chat)).lineSpacing(5)
+            // An ```svg block draws as it streams (design-tools.md §4.1).
+            if item.text.contains("```svg") || item.text.contains("```xml") { DesignInlineBlocks(answer: item.text, live: true) }
         case .tool, .check: LiveToolRow(item: item)
         case .marker: Text(item.text).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, alignment: .leading)
         }

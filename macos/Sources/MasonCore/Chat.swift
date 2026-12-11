@@ -428,7 +428,7 @@ public enum Chat {
             case .text(let piece): onEvent(.text(piece))
             case .reasoning(let piece): onEvent(.reasoning(piece))
             case .toolCallStarted(let index, let name): onEvent(.toolCallStarted(index: index, name: name))
-            case .toolArgs(let index, let bytes, let lines, let subject): onEvent(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject))
+            case .toolArgs(let index, let bytes, let lines, let subject, _): onEvent(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject))
             }
         }
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -18,6 +18,8 @@ public static class CodeSchema
         names.Add("search_next");
         // Using a page is offered in every mode; outside Auto each visit is approved first.
         names.Add("browse_page");
+        // design-tools.md §9.2: view_design whenever the project has design/; otherwise the Design group loads it.
+        if(CodeDesignTools.Offered(session))names.Add(CodeDesignTools.ViewTool);
         // Meaning-based code search is offered whenever the host has a code search model connected.
         if(CodeSemanticIndex.Available)names.Add("semantic_search");
         if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)
@@ -55,9 +57,10 @@ public static class CodeSchema
         "repository_map"=>"Find ranked definitions, callers, import and test references by identifier or qualified name. C# references are compiler bound. Exact JavaScript, TypeScript and Python declarations can include language-service references. Other matches are labelled as candidates.",
         "semantic_search"=>"Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Uses the connected embeddings model, and its reranker when one is connected. Returns ranked line ranges to read next.",
         "inspect_symbol"=>"Resolve definitions, references or diagnostics at a 1-based source position. TypeScript, JavaScript and Python are answered by services that ship with Mason; other languages by the language server installed for them, which the user is asked about before it starts.",
-        "enable_tools"=>"Load specialized tools for code (Git status and read-only helper questions), workflows (named tasks and skills), jobs (background processes), mcp (registered tools), docs (registered documentation) or web (read HTTPS pages and search the web, when the session has internet).",
+        "enable_tools"=>"Load specialized tools for code (Git status and read-only helper questions), workflows (named tasks and skills), jobs (background processes), mcp (registered tools), docs (registered documentation), web (read HTTPS pages and search the web, when the session has internet) or design (view_design, to look at design frames in design/).",
         "find_symbol"=>"Find where a name is defined or used, its related tests, or compiler diagnostics. kind is definition, references, tests or diagnostics. Give name to search the project for it (path narrows it to a folder or file), or path and line to ask the language's own tools about the name on that line. C# is compiler bound; other languages return labelled candidates.",
-        "browse_page"=>"Load a project HTML page in offline Edge, carry out steps in order and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), console messages, its controls as selector | kind | label, the visible text and a canvas sample. url is the page's workspace path, such as index.html. Each step is {\"action\":…}: load, look, click (text or selector), type (selector or text, and value), scroll (dy, or text/selector to scroll to), press (key, such as Enter), hover (text or selector), screenshot, console, wait (ms), expect_text, expect_no_text, expect_heading (text) or expect_canvas. Leave steps out to only load the page.",
+        "browse_page"=>"Load a project HTML page in offline Edge, carry out steps in order and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), console messages, its controls as selector | kind | label, the visible text and a canvas sample. url is the page's workspace path, such as index.html. Each step is {\"action\":…}: load, look, click (text or selector), type (selector or text, and value), scroll (dy, or text/selector to scroll to), press (key, such as Enter), hover (text or selector), screenshot, console, wait (ms), expect_text, expect_no_text, expect_heading (text), expect_canvas, or capture (selector: returns that element's HTML with its computed styles inlined and saves its pictures under design/assets/, so a design frame can match it). Leave steps out to only load the page.",
+        CodeDesignTools.ViewTool=>CodeDesignTools.ViewDescription,
         CodeComputer.Tool=>CodeComputerText.ComputerDescription,
         CodeComputer.FindTool=>CodeComputerText.FindDescription,
         CodeComputer.ActTool=>CodeComputerText.ActDescription,
@@ -198,7 +201,10 @@ public static class CodeSchema
         tools.Add(Tool("delegate_task",new{type="object",properties=new Dictionary<string,object>{["task"]=new{type="string",minLength=1,maxLength=2000},["files"]=new{type="array",minItems=1,maxItems=12,items=Text()},["check"]=new{type="string",maxLength=500}},required=new[]{"task","files"},additionalProperties=false}));
         tools.Add(Tool("delegate_readonly",Fields(("question",Text()),("paths",new{type="array",minItems=1,maxItems=8,items=Text()}))));
         tools.Add(Tool("read_lines",Fields(("path",Text()),("start",integer),("count",new{type="integer",minimum=1,maximum=200}))));
-        tools.Add(Tool("enable_tools",Fields(("group",new{type="string",@enum=new[]{"code","workflows","jobs","browser","mcp","docs","web"}}))));
+        tools.Add(Tool("enable_tools",Fields(("group",new{type="string",@enum=new[]{"code","workflows","jobs","browser","mcp","docs","web",CodeDesignTools.Group}}))));
+        tools.Add(Tool(CodeDesignTools.ViewTool,Optional([("path",new{type="string",description="A frame under design/, such as design/home.html."})],
+            ("size",new{type="string",description="Optional: WxH, such as 390x844. Default: the frame's own size."}),
+            ("region",new{type="string",description="Optional: a CSS selector to crop the picture to."}))));
         tools.Add(Tool("inspect_symbol",Fields(("path",Text()),("line",integer),("column",integer),("mode",new{type="string",@enum=new[]{"definitions","references","diagnostics"}}))));
         // §3: browse_page covers every check_page step; the older {path, task} form is still read.
         tools.Add(Tool("browse_page",Optional([("url",Text())],("steps",new{type="array",maxItems=CodePageCheck.MaxSteps,items=Optional([("action",new{type="string",@enum=CodePageCheck.Offered})],

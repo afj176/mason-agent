@@ -1336,7 +1336,7 @@ final class MasonCoreTests: XCTestCase {
         reading.askOnly = true
         // browse_page is offered wherever a browser is installed, which depends on the computer.
         let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "browse_page" }
-        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "ask_user", "request_access", "suggest_note", "find_symbol", "read_skill"], "a read-only session gets no editing, job or workflow tools")
+        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "ask_user", "request_access", "suggest_note", "find_symbol", "view_design", "read_skill"], "a read-only session gets no editing, job or workflow tools; it may still look at design frames")
         try "{\"version\": 2}".write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ProjectWorkflows.load(workspace))
     }

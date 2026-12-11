@@ -145,7 +145,7 @@ extension Keeping {
 /// The side panel's value: changes, website (Preview), files, plan or commit. Moments is gone (steps-and-rewind.md §1).
 public enum SidePanelChoice {
     public static let standard = "changes"
-    static let known: Set<String> = ["changes", "website", "files", "plan", "commit"]
+    static let known: Set<String> = ["changes", "website", "files", "plan", "commit", "design"]
 
     /// A saved panel value as it opens now: "moments", "moment" and "activity" open Changes, and so does anything unknown.
     public static func migrate(_ saved: String?) -> String {

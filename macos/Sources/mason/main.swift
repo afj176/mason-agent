@@ -418,7 +418,10 @@ final class CLI {
 
     // MARK: running a request
 
-    func send(_ input: String) async {
+    func send(_ input: String, variants: (frame: String, count: Int)? = nil) async {
+        // What was done in Mason Agent on this session since (comments, knob keeps, Build it) is part of it: the
+        // terminal goes on from the session as saved (design-tools.md §4.7).
+        if let latest = store.reload(session.id), latest.updated > session.updated { session = latest }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
             Term.line(Term.paint(Term.dim, "  /models lists the ones on this computer; /models setup finds one to download."))
@@ -450,7 +453,13 @@ final class CLI {
         let using = Box<String?>(nil)
         agent.computerPresence = { using.value = $0 }
         agent.shotFolder = workspace.root.appendingPathComponent(".mason/out")
-        let task = Task { var working = box.value; await agent.run(&working, request: input); box.value = working; feed.done = true }
+        let task = Task {
+            var working = box.value
+            // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.5).
+            if let variants { await agent.designVariants(&working, frame: variants.frame, count: variants.count, direction: "") }
+            else { await agent.run(&working, request: input) }
+            box.value = working; feed.done = true
+        }
         current.value = task
         Term.line()
         Term.raw(true)
@@ -495,7 +504,8 @@ final class CLI {
         for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
         modelAnswered = !["model_unavailable", "model_dropped"].contains(session.ending?.code ?? "")
-        outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered)
+        let drew = await drawnFrames(turnsBefore: turnsBefore)
+        outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered, drew: drew)
         offerSuggestedNote(turnsBefore: turnsBefore)
     }
 
@@ -592,15 +602,24 @@ final class CLI {
         return out
     }
 
-    func outcome(firstActivity: Int, turnsBefore: Int, seconds: TimeInterval, answerShown: Bool = false) {
+    func outcome(firstActivity: Int, turnsBefore: Int, seconds: TimeInterval, answerShown: Bool = false, drew: [(frame: DesignFrame, picture: String?)] = []) {
         let turn = session.turns.count > turnsBefore ? session.turns.last : nil
         // The answer streamed into the output as it was written; only an answer that did not is printed here.
         if !answerShown, let answer = turn?.answer, !answer.isEmpty {
             Term.line()
             for line in Term.reply(answer, root: workspace.root) { Term.line("  " + line) }
         }
-        // The run's result card in words (docs/design/asks.md §3), only when files changed.
-        if let turn, let card = RunCard.build(turn: turn, mode: session.changes) {
+        // Frames the run drew, each with its rendered picture, since a terminal cannot show it (design-tools.md §5).
+        if !drew.isEmpty {
+            Term.line()
+            for item in drew { Term.line("  " + DesignWords.drewLine(item.frame, picture: item.picture)) }
+            if drew.contains(where: { $0.picture == nil }), BrowserCheck.findBrowser() == nil { Term.line(Term.paint(Term.dim, "  " + DesignRender.noBrowser)) }
+        }
+        // A reply's finished ```svg blocks are saved as pictures, since a terminal cannot draw them (design-tools.md §4.1).
+        for line in savedReplyPictures(turn) { Term.line("  " + line) }
+        // The run's result card in words (docs/design/asks.md §3), only when files changed; after frames, only when
+        // the run also changed other files.
+        if let turn, let card = RunCard.build(turn: turn, mode: session.changes), drew.isEmpty || DesignCard.otherChanges(turn, state: DesignState.load(workspace, home: home)) {
             Term.line()
             Term.line(Term.paint(Term.dim, "  " + WorkLine.text(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)))))
             CLI.resultCard(card)
@@ -1126,6 +1145,7 @@ final class CLI {
             let said = try await Delivery.command(rest, workspace: workspace)
             for line in said.text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             if let request = said.request { await send(request) }
+        case "/design": try await design(rest)
         case "/comment", "/comments":
             if rest.lowercased() == "send" {
                 if (session.comments ?? []).isEmpty { Term.line(Term.paint(Term.dim, "  No comments are waiting.")) } else { await send(" ") }
@@ -1290,6 +1310,7 @@ final class CLI {
             ("/commands", "List your custom slash commands"),
             ("/commands new NAME", "Make .mason/commands/NAME.md and open it"),
             ("/comment PATH:LINE NOTE", "Pin a note to a line, sent with your next request (see /comment help)"),
+            ("/design", "The frames in design/ with their sizes; " + DesignWords.helpRow.replacingOccurrences(of: "/design · ", with: "")),
             ("/milestone", "A saved plan: milestones, the files each covers and how each is checked"),
             ("/bundle", "Install a folder of skills and documentation for every project to use (see /bundle help)"),
             ("/skills", "Every skill: on, off or hidden, where it comes from and what it is for"),

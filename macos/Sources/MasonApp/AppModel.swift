@@ -206,6 +206,13 @@ final class AppModel: ObservableObject {
     @Published var toolsRevision = 0
 
     var store: SessionStore?
+    /// design/ of the shown session's project: the Design tab, the cards and the chip read it (design-tools.md).
+    let design = DesignModel()
+    /// Variants to run instead of a request, while Send starts them: the frame, how many and the direction.
+    var designRun: (frame: String, count: Int, direction: String)?
+    /// Build it is running: when it ends with changes, Preview opens on the built page.
+    var designBuilding = false
+    var handOffObserver: NSObjectProtocol?
     private var runTask: Task<Void, Never>?
     var modelTask: Task<Void, Never>?
 
@@ -257,6 +264,8 @@ final class AppModel: ObservableObject {
         modelWatchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in await self?.watchModelServers() } }
         refreshBackground()
         backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
+        // `mason`'s /design open: --open-session FILE --design FRAME at launch, or a notification while running.
+        listenForHandOff()
     }
 
     // MARK: background runs
@@ -684,6 +693,12 @@ final class AppModel: ObservableObject {
                 return
             }
         }
+        // /design: the same command as the command line's, shown in the Design tab (design-tools.md §5).
+        if word == "/design" {
+            draft = ""
+            designCommand(String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
+            return
+        }
         if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
@@ -723,6 +738,10 @@ final class AppModel: ObservableObject {
         var shown = current
         var asked = Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count)
         asked.started = started
+        // The comments went with the request: the chip goes, and design pins stay until the run ends (design-tools.md §4.7).
+        let answering = DesignState.comments(current)
+        asked.answering = answering.isEmpty ? nil : answering
+        shown.comments = nil
         // Continue goes on with the paused request rather than showing a new one.
         if !(Agent.isContinue(text) && Agent.continuable(current)) { shown.turns.append(asked) }
         shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
@@ -741,6 +760,8 @@ final class AppModel: ObservableObject {
                 // The stream goes straight to the live turn, flushed once per frame; only what changes the window hops
                 // to the main actor.
                 live.push(event)
+                // A frame being written draws from its text so far (design-tools.md §9.2).
+                if case .toolArgs(_, _, _, let subject?, let text?) = event { Task { @MainActor in self?.design.drafted(subject, text) } }
                 if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
             agent.choose = { [weak self] request in
@@ -764,7 +785,13 @@ final class AppModel: ObservableObject {
             }
             self.activeAgent = agent
             var working = current
-            await agent.run(&working, request: text)
+            // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.4).
+            if let variants = self.designRun {
+                self.designRun = nil
+                await agent.designVariants(&working, frame: variants.frame, count: variants.count, direction: variants.direction)
+            } else {
+                await agent.run(&working, request: text)
+            }
             self.activeAgent = nil
             self.finish(working)
         }
@@ -798,6 +825,7 @@ final class AppModel: ObservableObject {
             liveActivities.append(activity)
         case .activityFinished(let activity):
             if let index = liveActivities.firstIndex(where: { $0.id == activity.id }) { liveActivities[index] = activity }
+            frameWritten(activity)
         case .followUp(let state, let text):
             // The previous request is finished: show it as it ended, and the follow-up as the request now running.
             var shown = state
@@ -840,6 +868,7 @@ final class AppModel: ObservableObject {
         runTask = nil
         // The request may have changed a file a note is about.
         reloadNotes()
+        designRunFinished(result)
     }
 
     func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) }; if let pending = choice { choose(pending, nil) } }

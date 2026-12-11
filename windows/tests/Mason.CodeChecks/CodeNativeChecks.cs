@@ -11,7 +11,7 @@ static class CodeNativeChecks
         "create_file","replace_file","run_command","run_shell","open_preview","ask_user","request_access","enable_tools",
         "inspect_symbol","browse_page","computer","app_find","app_act","request_app_access","start_job","poll_job","stop_job","run_workflow",
         "repository_map","start_terminal","terminal_input","terminal_status","terminal_stop","mcp_resources","mcp_read","read_documentation",
-        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","delegate_readonly","delegate_task","semantic_search","suggest_note","update_plan","web_fetch","web_search","check_page","find_symbol"
+        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","delegate_readonly","delegate_task","semantic_search","suggest_note","update_plan","web_fetch","web_search","check_page","find_symbol","view_design"
     };
     public static async Task Replay(string original,string destination)
     {
