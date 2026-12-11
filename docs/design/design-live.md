@@ -32,6 +32,8 @@ Research basis (2026-12-11):
 - It has a thin accent outline and a moving progress bar along its top edge.
 - A label in the frame's caption reads `Drawing home.html · 212 lines`.
 - The canvas scrolls to keep the growing frame in view, unless the user scrolls the canvas themselves.
+- While the part written so far shows nothing yet (only the head and styles), the frame shows a centred muted note
+  `Writing the styles · 34 lines` (in the thread thumbnail too), so it never looks blank or stuck.
 
 **Thread.**
 - The live row reads `Drawing home.html · 212 lines`, with a small live thumbnail of the frame (96×60, also redrawn
