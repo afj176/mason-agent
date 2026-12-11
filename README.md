@@ -44,15 +44,22 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Your own models.** Mason runs GGUF models through llama.cpp and starts it for you. Transformers weights and any OpenAI-compatible server on localhost work too.
 - **Models that fit your computer.** Picks for this PC come from Hugging Face and are matched to your memory. Mason's coding test shows how well each of your models does.
 - **Uses your apps.** Turn on computer use in Settings and Mason can see the screen and click, type and scroll in apps on your computer. It asks before using each app: **Allow for this session**, **Always allow** or **Deny**. Browsers are view only and terminals click only, other apps are hidden while it works, and Esc stops it.
+- **Design.** Ask Mason to design a page, a screen or a design system and it draws them as HTML and SVG frames in `design/`, so Git, review and Undo cover them like any other file. The Design tab beside Changes, Preview and Files shows the frames redrawing as Mason writes them. Click an element to comment on it, change text in place, try values with knobs, or ask for variants side by side. Export a frame as PNG, PDF, SVG or a standalone HTML page, or choose **Build it** to have Mason build it into your app. Drawings in Mason's replies show inline.
 - **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
 - **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
-
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
+
+
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/computer-dark.png"><img src="docs/images/computer-light.png" alt="A session that used Paint: Used Paint · 5 steps opened to Took a screenshot, Clicked Rectangle, Dragged on the canvas, Pressed Ctrl+S and Typed toolbar-icon.png, with the next ask below: Let Mason use Paint? Allow for this session, Always allow, Deny"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
-
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/design-dark.png"><img src="docs/images/design-light.png" alt="A design session: the Drew 2 frames card and a logo drawn inline in the conversation, and the Design tab with home.html open, two numbered comment pins on it, and the chip 2 comments · home.html above the message box"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
+
+
+
 ### Also
 
 - **Your files.** A file tree beside the conversation, `@` in the message box to attach a file, and Ctrl+K (⌘K) to search sessions, projects and files.
@@ -139,6 +146,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/access plan\|ask\|edits\|auto\|full` | Set what Mason may do: Plan, Ask before changes, Edit files, Auto or Full access |
 | `/changes review\|keep` | Review changes when a run is done, or keep them |
 | `/computer` | Computer use: `on` or `off`, and which apps are always allowed or denied (`forget NAME`, `deny NAME`) |
+| `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
 | `/models` | The model in use; `picks`, `library`, `test`, `start`, `search`, `download` and `setup` do the rest |
