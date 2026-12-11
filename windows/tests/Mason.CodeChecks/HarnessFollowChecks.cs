@@ -50,12 +50,12 @@ static class HarnessFollowChecks
 
         // harness-like-codex-claude.md §1 step limit: shared by Settings › General and /steps; none by default, 1 to 500 when set.
         var data = Path.Combine(root, "data"); Directory.CreateDirectory(data);
-        check(CodeStepLimit.Saved(data) == null && CodeStepLimit.ForRun(data, unattended: false) == null && CodeStepLimit.ForRun(data, unattended: true) == 200,
-            "no step limit until the user chooses one; unattended runs stop at the 200-step backstop");
+        check(CodeStepLimit.Saved(data) == null && CodeStepLimit.ForRun(data) == null,
+            "no step limit until the user chooses one, for attended and unattended runs alike");
         File.WriteAllText(Path.Combine(data, CodeStepLimit.FileName), "200");
         check(CodeStepLimit.Saved(data) == null && CodeStepLimit.Words(CodeStepLimit.Saved(data)) == "Step limit: none", "a saved step-limit.txt holding exactly 200 (the old default) reads as no limit");
         CodeStepLimit.Save(data, 350);
-        check(CodeStepLimit.Saved(data) == 350 && CodeStepLimit.ForRun(data, unattended: false) == 350 && CodeStepLimit.ForRun(data, unattended: true) == 350 && CodeStepLimit.Words(350) == "Step limit: 350" &&
+        check(CodeStepLimit.Saved(data) == 350 && CodeStepLimit.ForRun(data) == 350 && CodeStepLimit.Words(350) == "Step limit: 350" &&
               CodeStepLimit.Parse("350") == 350 && CodeStepLimit.Parse("0") == null && CodeStepLimit.Parse("501") == null && CodeStepLimit.Parse("ten") == null, "/steps N saves 1 to 500 for every run and refuses anything else");
         CodeStepLimit.Save(data, 200);
         check(CodeStepLimit.Saved(data) == 200, "a 200 the user chose is kept as a limit");

@@ -336,7 +336,7 @@ final class HarnessSpeedTests: XCTestCase {
     // MARK: §8 the step limit
 
     func testTheStepLimitIsSettableAndContinueResumesWithAFreshBudget() async throws {
-        XCTAssertEqual(Agent.actionLimit, 200)
+        XCTAssertEqual(Agent.oldDefaultStepLimit, 200)
         XCTAssertEqual(Agent.stepRange, 1...500)
         try write("a.txt", "a\n")
         var (store, session) = try session()

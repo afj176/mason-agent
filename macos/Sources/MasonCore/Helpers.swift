@@ -46,8 +46,8 @@ public struct HelperTrace: Codable, Equatable {
 
 /// The helper's words, shared by the app's card and the command line.
 public enum HelperWords {
-    /// A helper is unattended: it stops at the user's step limit, or the 200-step backstop (harness-like-codex-claude.md §1).
-    public static var stepLimit: Int { Agent.savedStepLimit() ?? Agent.actionLimit }
+    /// A helper has no step limit unless the user set one (harness-like-codex-claude.md §1); nil is none.
+    public static var stepLimit: Int? { Agent.savedStepLimit() }
     public static let fileLimit = 12
 
     /// The first line of a task, clipped.
@@ -217,7 +217,7 @@ extension Agent {
             }
         })
         child.helperScope = files
-        // The limit this run works to, or none: a helper with none stops at the backstop.
+        // The main run's step limit, or none: a helper has no cap unless the user set one.
         child.stepLimit = stepLimit
         child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
         child.computer = computer; child.seer = seer; child.semantic = semantic

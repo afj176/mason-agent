@@ -5796,7 +5796,7 @@ static void test_caught_ledger() {
     CHECK(has("format") && has("recovered_call") && has("path") && has("escaped_write") && has("stale_edit") && has("loop"));
     CHECK(std::count(kinds.begin(), kinds.end(), "format") == 2);  // the empty reply and the repaired arguments
     CHECK(heard == kinds && session.turns.back().caught.size() == session.caught.size());
-    CHECK(session.repeat_stop && session.turns.back().steps_saved == Agent::kActionLimit - 11);
+    CHECK(session.repeat_stop && session.turns.back().steps_saved == 0);  // no step limit, so no steps counted as saved
     CHECK(!progress.empty() && progress.back().caught == static_cast<int>(kinds.size()));
     CHECK(session.activities[1].state == "completed" && session.activities[1].subject == "index.html");  // the repaired call ran
     // Saved with the session, and in the outcome's words.
@@ -5864,13 +5864,13 @@ static void test_helpers() {
             const std::vector<ChatMessage>& fresh = model.seen[1];
             CHECK(fresh.size() == 2 && fresh[0].role == "system" && fresh[0].content.find("You are a helper of Mason Agent") != std::string::npos);
             CHECK(fresh[0].content.find("--- calc.py\ndef add(a, b):\n    return a - b\n") != std::string::npos);  // the listed file as it is now
-            // Nobody watches a helper, so it reads the 200-step backstop (docs/design/harness-like-codex-claude.md §1).
-            CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.\n\nLimits: step 1 of 200.");
+            // No step limit unless the user set one, so no limits line (docs/design/harness-like-codex-claude.md §1).
+            CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.");
             CHECK(fresh[1].content.find("Fix add with a helper.") == std::string::npos);  // nothing of the parent's conversation
             for (const std::string& name : model.seen_tools[1]) CHECK(name != "delegate_task" && name != "ask_user" && name != "suggest_note");
             CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "delegate_task") != model.seen_tools[0].end());  // the parent's first step offers it
-            CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.\n\nLimits: step 2 of 200.");                         // depth 1
-            CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.\n\nLimits: step 3 of 200.");             // the exact refusal
+            CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.");                         // depth 1
+            CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.");             // the exact refusal
             CHECK(model.seen[5].back().role == "tool");  // the parent's next turn sees the report as a tool result
         }
         const json report = helper_report(session);
@@ -5936,7 +5936,7 @@ static void test_helpers() {
         refused.replies = {call("delegate_task", {{"task", "Fix add"}, {"files", {"calc.py"}}}), say("Read only.")};
         Agent(store, refused, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(reading, "Fix add.");
         CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n" && reading.activities.size() == 1 && reading.activities[0].state == "failed");
-        // A helper that runs out of steps says why. It has the run's step limit (here 16), or the 200-step backstop.
+        // A helper that runs out of steps says why. It has the run's step limit (here 16), or none.
         Session limited = store.create(workspace.root(), Permission::WorkspaceEdits);
         ScriptedModel busy;
         busy.replies = {call("delegate_task", {{"task", "Read forever"}, {"files", {"calc.py"}}})};
@@ -8147,7 +8147,7 @@ static void test_harness_speed() {
 
     // §8 the step limit: 200 by default, 1–500 by choice; Continue resumes the same request with a fresh budget.
     {
-        CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(0, true) == 200 && Agent::step_limit(1) == 1 && Agent::step_limit(500) == 500 && Agent::step_limit(900) == 500 && Agent::step_limit(-4) == 0);
+        CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(200) == 0 && Agent::step_limit(1) == 1 && Agent::step_limit(500) == 500 && Agent::step_limit(900) == 500 && Agent::step_limit(-4) == 0);
         Session session = store.create(root, Permission::WorkspaceEdits);
         ScriptedModel model;
         for (int i = 0; i < 4; i++) model.replies.push_back(call("read_file", {{"path", "ten.txt"}, {"offset", i + 1}, {"limit", 1}}));
@@ -9094,10 +9094,9 @@ static void test_harness_like_codex_claude() {
         return names;
     };
 
-    // §1 Step limit: none by default when attended, 200 unattended; an old saved 200 reads as none.
-    CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(0, true) == 200);
-    CHECK(Agent::step_limit(200) == 0 && Agent::step_limit(200, true) == 200);
-    CHECK(Agent::step_limit(50) == 50 && Agent::step_limit(50, true) == 50 && Agent::step_limit(900) == 500);
+    // §1 Step limit: none by default for every run; an old saved 200 reads as none; the user may set 1–500.
+    CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(-3) == 0 && Agent::step_limit(200) == 0);
+    CHECK(Agent::step_limit(50) == 50 && Agent::step_limit(1) == 1 && Agent::step_limit(900) == 500);
     {
         ScriptedModel model;
         Agent agent(store, model, never, [](const AgentEvent&) {});
@@ -9111,30 +9110,36 @@ static void test_harness_like_codex_claude() {
     CHECK(Agent::limits_line(5, 0, minutes(4), minutes(10)) == "Limits: 4 of 10 minutes.");
     CHECK(Agent::limits_line(180, 200, minutes(1), minutes(10)) == "Limits: step 180 of 200 · 1 of 10 minutes. Close to the limit: finish the current part and summarise what is left.");
     CHECK(Agent::limits_line(3, 0, minutes(9), minutes(10)) == "Limits: 9 of 10 minutes. Close to the limit: finish the current part and summarise what is left.");
-    // An attended run with no limit goes past 200 steps; the model never sees a limits line.
-    {
+    // With no limit a run goes past 200 steps, watched or not (mason exec, background agents, schedules); the model
+    // never sees a limits line.
+    for (const bool unattended : {false, true}) {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         ScriptedModel model;
         for (int i = 1; i <= 230; i++) model.replies.push_back(call("list_files", {{"limit", i}}));
         model.replies.push_back(say("Listed."));
-        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "List a lot");
+        Agent agent(store, model, never, [](const AgentEvent&) {});
+        agent.unattended = unattended;
+        agent.action_limit = Agent::step_limit(0);
+        agent.run(session, "List a lot");
         CHECK(session.state == "Completed" && session.ending && session.ending->code == "done" && session.activities.size() == 230);
         CHECK(std::none_of(model.seen.begin(), model.seen.end(), [](const std::vector<ChatMessage>& sent) { return sent.back().content.find("Limits:") != std::string::npos; }));
     }
-    // Unattended: the 200-step backstop pauses the run with Continue.
+    // A limit the user set (Settings, /steps, mason exec --max-steps 50) pauses the run with Continue.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         ScriptedModel model;
-        for (int i = 1; i <= 205; i++) model.replies.push_back(call("list_files", {{"limit", i}}));
+        for (int i = 1; i <= 55; i++) model.replies.push_back(call("list_files", {{"limit", i}}));
         Agent agent(store, model, never, [](const AgentEvent&) {});
         agent.unattended = true;
-        agent.action_limit = Agent::step_limit(0, true);
+        agent.action_limit = Agent::step_limit(50);
         agent.run(session, "List a lot");
-        CHECK(session.ending && session.ending->code == "step_limit" && model.seen.size() == 200 && session.detail == "Mason paused after 200 steps, its limit for one request.");
-        // The model saw where it stood on each step, and the 90% sentence from step 180; nothing of it is saved.
-        CHECK(model.seen[0].back().content.size() > 0 && ends_with(model.seen[0].back().content, "Limits: step 1 of 200."));
-        CHECK(ends_with(model.seen[179].back().content, "Limits: step 180 of 200. Close to the limit: finish the current part and summarise what is left."));
-        CHECK(ends_with(model.seen[178].back().content, "Limits: step 179 of 200."));
+        CHECK(session.ending && session.ending->code == "step_limit" && model.seen.size() == 50 && session.detail == "Mason paused after 50 steps, its limit for one request.");
+        // The model saw where it stood on each step, and the 90% sentence from step 45; nothing of it is saved.
+        if (model.seen.size() == 50) {
+            CHECK(ends_with(model.seen[0].back().content, "Limits: step 1 of 50."));
+            CHECK(ends_with(model.seen[44].back().content, "Limits: step 45 of 50. Close to the limit: finish the current part and summarise what is left."));
+            CHECK(ends_with(model.seen[43].back().content, "Limits: step 44 of 50."));
+        }
         CHECK(std::none_of(session.messages.begin(), session.messages.end(), [](const ChatMessage& message) { return message.content.find("Limits:") != std::string::npos; }));
     }
 

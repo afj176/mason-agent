@@ -14,15 +14,15 @@ internal sealed partial class Interactive
           approval it would need is reported and declined. Without --endpoint and --model it uses the model interactive mason uses: the first saved
           connection that is answering. The prompt is the first plain argument, --prompt, --prompt-file PATH, or stdin.
           --output-schema FILE asks for a final answer that is JSON following the schema; -o FILE writes the final message to
-          a file; -i attaches an image. Each exec keeps its own journal, or the one in --profile. Nobody watches an exec run,
-          so it stops at 200 steps, or at the step limit set with /steps or in Settings; --max-steps N (1 to 500) sets it for this run.
+          a file; -i attaches an image. Each exec keeps its own journal, or the one in --profile.
+          exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.
         """;
 
-    /// <summary>harness-like-codex-claude.md §1: --max-steps N for this run, else the saved step limit, else the 200-step backstop.</summary>
+    /// <summary>harness-like-codex-claude.md §1: --max-steps N for this run, else the saved step limit, else none.</summary>
     public static int? ExecSteps(IReadOnlyDictionary<string, string> values, string host) =>
         values.TryGetValue("max-steps", out var given)
             ? CodeStepLimit.Parse(given) ?? throw new ArgumentException($"--max-steps takes a number from {CodeStepLimit.Min} to {CodeStepLimit.Max}.")
-            : CodeStepLimit.ForRun(host, unattended: true);
+            : CodeStepLimit.ForRun(host);
 
     /// <summary>The connection interactive mason would pick for a new session: the first saved one that is answering, with its key.</summary>
     public static async Task<(AiEndpointProfile Profile, string Key)?> ExecModel(string host)

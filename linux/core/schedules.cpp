@@ -180,8 +180,8 @@ std::optional<Session> run(const Schedule& schedule, const fs::path& home, Sessi
         session.title = "Scheduled: " + schedule.name;
         session.ask_only = !schedule.automatic;
         Agent agent(store, *model, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
-        // A scheduled run is unattended (§1): the 200-step backstop, or the saved limit.
-        agent.action_limit = Agent::step_limit(Preferences::load().step_limit, true);
+        // A scheduled run is unattended, with no step limit unless the user set one (§1).
+        agent.action_limit = Agent::step_limit(Preferences::load().step_limit);
         agent.unattended = true;
         agent.run(session, schedule.prompt, cancel);
         outcome = session.state + (session.detail.empty() ? "" : ": " + session.detail);

@@ -298,9 +298,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         CodeAction? lastAction = null;
         // Results of the identical calls in a row ending with the latest one, and whether each was a patient wait.
         var streak = new List<(string Result, bool Waited)>();
-        // harness-like-codex-claude.md §1: no step limit when someone is watching unless the user set one; a 200-step
+        // harness-like-codex-claude.md §1: no step limit unless the user set one, whether or not someone is watching.
         // backstop (or the user's limit) when nobody is. Helpers get theirs from the parent (CodeHelpers).
-        int? stepLimit = session.ActionLimit ?? (Unattended ? CodeStepLimit.ForRun(store.SettingsRoot, unattended: true) : null);
+        int? stepLimit = session.ActionLimit ?? (Unattended ? CodeStepLimit.ForRun(store.SettingsRoot) : null);
         // §4: files whose call failed in the current response; a later call of the same response on that file is not run.
         var failedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // Read-only calls since the workspace last changed, by operation: the last result and how many times in a row it came back the same.

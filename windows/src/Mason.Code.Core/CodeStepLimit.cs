@@ -1,17 +1,18 @@
 namespace Mason.Code;
 
-/// <summary>The step limit (docs/design/harness-like-codex-claude.md §1). Attended runs (the app and interactive mason)
-/// have no limit unless the user sets one from 1 to 500 in Settings › General or with the CLI's /steps. Unattended runs
-/// (background agents, helpers, mason exec) stop at a 200-step backstop, or at the user's limit when one is set, or at
-/// exec's --max-steps. Shared by the desktop app and the CLI through step-limit.txt in the data folder.</summary>
+/// <summary>The step limit (docs/design/harness-like-codex-claude.md §1). No run has a step limit by default, as in
+/// Claude Code and Codex: not the app, interactive mason, background agents, helpers, schedules or mason exec. The user
+/// may set one from 1 to 500 in Settings › General or with the CLI's /steps, and mason exec takes --max-steps N. Shared by the desktop app and the CLI through step-limit.txt in the data folder.</summary>
 public static class CodeStepLimit
 {
-    public const int Min = 1, Max = CodeSession.MaxActionLimit, Backstop = CodeSession.DefaultActionLimit;
+    public const int Min = 1, Max = CodeSession.MaxActionLimit;
+    /// <summary>The step limit every request had before there was no default; a file holding just this was never chosen.</summary>
+    const int OldDefault = 200;
     public const string FileName = "step-limit.txt";
     /// <summary>The words for no limit, in Settings and the CLI.</summary>
     public const string NoLimit = "No limit";
     /// <summary>The line under the setting in the app.</summary>
-    public const string Note = "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. Background agents, helpers and mason exec stop at 200 steps unless you set a limit here.";
+    public const string Note = "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. A limit set here applies to background agents, helpers and mason exec too.";
     /// <summary>What a saved file adds after a number the user chose, so a chosen 200 is told apart from the old default.</summary>
     const string Chosen = "chosen";
 
@@ -24,16 +25,15 @@ public static class CodeStepLimit
             var path = Path.Combine(dataHome, FileName);
             if (!File.Exists(path)) return null;
             var text = File.ReadAllText(path).Trim();
-            if (text == Backstop.ToString(System.Globalization.CultureInfo.InvariantCulture)) return null;
+            if (text == OldDefault.ToString(System.Globalization.CultureInfo.InvariantCulture)) return null;
             if (text.EndsWith(Chosen, StringComparison.Ordinal)) text = text[..^Chosen.Length].Trim();
             return Parse(text);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    /// <summary>The limit a run gets: the user's limit, else none when someone is watching and the 200-step backstop when
-    /// nobody is.</summary>
-    public static int? ForRun(string dataHome, bool unattended) => Saved(dataHome) ?? (unattended ? Backstop : null);
+    /// <summary>The limit a run gets, attended or not: the user's limit, or none.</summary>
+    public static int? ForRun(string dataHome) => Saved(dataHome);
 
     /// <summary>Saves a limit from 1 to 500, or null for no limit (the file is removed).</summary>
     public static int? Save(string dataHome, int? steps)

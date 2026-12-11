@@ -1415,7 +1415,7 @@ private:
             }
             const int limit = Agent::step_limit(preferences.step_limit);
             term::line("  Step limit: " + (limit > 0 ? std::to_string(limit) : std::string("none")) +
-                       paint(term::dim, limit > 0 ? "  ·  /steps off · /continue resumes a paused request" : "  ·  /steps 1–500 sets one · mason exec stops at 200"));
+                       paint(term::dim, limit > 0 ? "  ·  /steps off · /continue resumes a paused request" : "  ·  /steps 1–500 sets one"));
             return true;
         }
         if (name == "/timelimit") {

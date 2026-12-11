@@ -244,12 +244,12 @@ public sealed class CodeSession
     /// <summary>Custom agent from .mason/agents whose instructions apply to this session, or null.</summary>
     public string? Agent { get; set; }
     /// <summary>Model responses one request may use before it pauses (harness-like-codex-claude.md §1): null for no limit,
-    /// else 1–500. Hosts set it before each run (<see cref="CodeStepLimit.ForRun"/>); a null in an unattended engine reads
-    /// as the 200-step backstop. <see cref="CodeEngine.Continue"/> resumes a paused request with a fresh budget.</summary>
+    /// else 1–500. Hosts set it before each run (<see cref="CodeStepLimit.ForRun"/>); an unattended engine reads the saved
+    /// limit itself when it is null. <see cref="CodeEngine.Continue"/> resumes a paused request with a fresh budget.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? ActionLimit { get; set; }
-    /// <summary>The backstop for unattended runs, and the most a user may set.</summary>
-    public const int DefaultActionLimit = 200, MaxActionLimit = 500;
+    /// <summary>The most a user may set.</summary>
+    public const int MaxActionLimit = 500;
     public string State { get; set; } = "Ready";
     public string Detail { get; set; } = "";
     /// <summary>Set when the latest request ended because the model asked for the same tool call three times in a row.</summary>

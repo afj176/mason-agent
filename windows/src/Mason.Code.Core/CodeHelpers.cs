@@ -40,7 +40,9 @@ public sealed class CodeHelperRun
     public CodePermission Permission { get; set; }
     /// <summary>Tokens in the helper's fresh context when it started (measured, or estimated from its prompt).</summary>
     public int ContextTokens { get; set; }
-    public int StepLimit { get; set; } = CodeStepLimit.Backstop;
+    /// <summary>The user's step limit when the helper started; null (the default) for none.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? StepLimit { get; set; }
     public string State { get; set; } = "Running";
     public string Detail { get; set; } = "";
     public int Step { get; set; }
@@ -69,7 +71,7 @@ public static class CodeHelpers
 {
     /// <summary>harness-like-codex-claude.md §1: a helper runs unattended, so it stops at the 200-step backstop (or the
     /// user's step limit); its file scope already bounds it.</summary>
-    public const int StepLimit = CodeStepLimit.Backstop, MaxFiles = 12, MaxTask = 2000, MaxCheck = 500, SummaryLimit = 600;
+    public const int MaxFiles = 12, MaxTask = 2000, MaxCheck = 500, SummaryLimit = 600;
 
     /// <summary>The exact refusal for a write outside the helper's files.</summary>
     public static string Refusal(IEnumerable<string> files) => "Not written: this helper may only change " + string.Join(", ", files) + ".";
@@ -170,7 +172,7 @@ public sealed partial class CodeEngine
         var files = given.Select(p => scope.Relative(scope.ResolveAgentCreate(p, directory: false)).Replace('\\', '/')).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         // A helper's work lands in the parent's ledger and changes, so the parent's request turn is where it is recorded.
         var parentTurn = session.Turns.Last(t => t.Role == "user");
-        int steps = CodeStepLimit.ForRun(store.SettingsRoot, unattended: true) ?? CodeHelpers.StepLimit;
+        int? steps = CodeStepLimit.ForRun(store.SettingsRoot);
         var helper = new CodeHelperRun { ActivityId = activity.Id, Task = task, Files = files, Check = check, Model = ModelName, Permission = session.Permission, StepLimit = steps };
         var child = new CodeSession
         {

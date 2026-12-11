@@ -429,7 +429,7 @@ void SettingsPage::build_changes() {
     // Runs nobody watches (background agents, helpers, mason exec) stop at 200 unless a number is set here.
     GtkWidget* steps = adw_spin_row_new_with_range(0, Agent::kMaxActionLimit, 1);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steps), "Step limit");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "No limit, or the model steps one request may take before Mason pauses it (1–500); Continue resumes it with a fresh budget. Background runs, helpers and mason exec stop at 200 unless you set a number.");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. A limit set here applies to background agents, helpers and mason exec too.");
     g_signal_connect(steps, "output", G_CALLBACK(+[](AdwSpinRow* row, gpointer) -> gboolean {
         const int value = static_cast<int>(adw_spin_row_get_value(row));
         if (value > 0) return FALSE;

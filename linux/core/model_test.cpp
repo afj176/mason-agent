@@ -13,6 +13,9 @@ namespace mason::model_test {
 
 namespace {
 
+/// The coding test's own step budget, so runs of it compare across models (not a default for anyone's work).
+constexpr int kTestSteps = 200;
+
 /// The fixture's scenarios: for each, a page and the steps that show a requirement holds.
 constexpr const char* kScenarios = "mason.acceptance.json";
 const int kWidths[] = {390, 1280};
@@ -141,8 +144,8 @@ models_view::TestRecord run(ChatModel& model, const std::string& key, const std:
         if (event.kind == AgentEvent::Kind::ActivityStarted) progress(replace_all(event.activity.tool, "_", " ") + " " + event.activity.subject);
         else if (event.kind == AgentEvent::Kind::Status) progress(event.text);
     });
-    // Nobody watches the test (§1): the 200-step backstop.
-    agent.action_limit = Agent::kActionLimit;
+    // The coding test is Mason's own fixed measurement, not a user's run: it keeps its 200-step budget.
+    agent.action_limit = kTestSteps;
     const auto started = std::chrono::steady_clock::now();
     try {
         const RequestPurpose purpose("test");  // X-Mason-Purpose: test

@@ -200,18 +200,19 @@ public struct ApprovalRules {
 
 /// One bounded, sequential agent loop: ask the model, run the tool it calls, hand the result back, until it answers in text.
 public final class Agent {
-    /// The backstop of an unattended run (background agents, helpers, `mason exec`) when the user set no step limit
-    /// (docs/design/harness-like-codex-claude.md §1). Attended runs have no step limit by default.
-    public static let actionLimit = 200
+    /// No run has a step limit by default, attended or not, as in Claude Code and Codex
+    /// (docs/design/harness-like-codex-claude.md §1). 200 was the old default limit: a saved 200 the user never chose
+    /// reads as none.
+    public static let oldDefaultStepLimit = 200
     public static let stepRange = 1...500
     /// The steps one request may take before it pauses: the user's saved limit, or nil for none; tests set their own.
-    /// An unattended run with none stops at `actionLimit`.
+    /// It applies to every run (background agents, helpers, mason exec and schedules too); none means none.
     public var stepLimit: Int? = Agent.savedStepLimit()
     /// The step limit the user saved (Preferences.stepLimit), kept within 1–500, or nil for no limit. A saved 200 is the
     /// old default the user never chose, so it reads as no limit.
     public static func savedStepLimit() -> Int? {
         let preferences = Preferences.load()
-        guard let saved = preferences.stepLimit, saved > 0, saved != actionLimit || preferences.stepLimitChosen == true else { return nil }
+        guard let saved = preferences.stepLimit, saved > 0, saved != oldDefaultStepLimit || preferences.stepLimitChosen == true else { return nil }
         return min(stepRange.upperBound, max(stepRange.lowerBound, saved))
     }
     /// Saves the step limit for every later request (the app's settings and the CLI's /steps); kept within 1–500.
@@ -229,10 +230,10 @@ public final class Agent {
         }
         return steps
     }
-    /// The limit a run works to: the one set, or for an unattended run the backstop; nil is none.
-    var effectiveStepLimit: Int? { stepLimit ?? (unattended || helperScope != nil ? Agent.actionLimit : nil) }
+    /// The limit a run works to: the one set, attended or not; nil is none. A loop still ends an unattended run (§5).
+    var effectiveStepLimit: Int? { stepLimit }
     /// What Settings says under Step limit.
-    public static let stepLimitNote = "No limit by default: Stop ends a request. Background runs, helpers and mason exec stop at \(actionLimit) steps unless you set a limit. With a limit, Continue on the pause card goes on with a fresh budget."
+    public static let stepLimitNote = "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. A limit set here applies to background agents, helpers and mason exec too."
     /// The words for the step limit, for Settings and the CLI: "Step limit: none" or "Step limit: 120".
     public static func stepLimitWords(_ limit: Int?) -> String { "Step limit: " + (limit.map(String.init) ?? "none") }
     /// The line the model sees at the end of each step's context when a limit applies (§1), or nil when none does:

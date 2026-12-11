@@ -55,29 +55,36 @@ final class HarnessLikeCodexClaudeTests: XCTestCase {
 
     // MARK: §1 the step limit
 
-    func testThereIsNoStepLimitAttendedAndA200BackstopUnattended() async throws {
+    func testThereIsNoStepLimitByDefaultAttendedOrNot() async throws {
         let store = try SessionStore(home: home)
         let agent = Agent(store: store, model: ScriptedModel([]), approve: { _ in true }, emit: { _ in })
         XCTAssertNil(agent.stepLimit, "nothing saved: no limit")
         XCTAssertNil(agent.effectiveStepLimit)
         agent.unattended = true
-        XCTAssertEqual(agent.effectiveStepLimit, 200, "mason exec, background and scheduled runs")
+        XCTAssertNil(agent.effectiveStepLimit, "mason exec, background and scheduled runs have none either")
         agent.unattended = false; agent.helperScope = ["calc.py"]
-        XCTAssertEqual(agent.effectiveStepLimit, 200, "helpers move from 16 to the backstop")
-        XCTAssertEqual(HelperWords.stepLimit, 200)
+        XCTAssertNil(agent.effectiveStepLimit, "nor do helpers")
+        XCTAssertNil(HelperWords.stepLimit)
         agent.stepLimit = 30
-        XCTAssertEqual(agent.effectiveStepLimit, 30, "the same setting changes the backstop")
+        XCTAssertEqual(agent.effectiveStepLimit, 30, "a limit the user sets applies")
+        Agent.saveStepLimit(40)
+        XCTAssertEqual(HelperWords.stepLimit, 40, "a helper works to the user's limit")
+        Agent.saveStepLimit(nil)
+        XCTAssertFalse(Agent.stepLimitNote.contains("200"))
+        XCTAssertTrue(Agent.stepLimitNote.hasPrefix("No limit by default"))
 
-        // 220 steps run without pausing when nobody set a limit.
+        // 220 steps run without pausing when nobody set a limit, attended or not.
         let replies = (0..<220).map { index in step(tc("search_files", ["pattern": "q\(index)"])) } + [ModelReply(text: "Searched a lot.")]
         let (session, model, _) = try await run(replies)
         XCTAssertEqual(session.ending?.code, "done")
         XCTAssertEqual(model.seen.count, 221)
         XCTAssertFalse(model.seen.contains { $0.contains { $0.content.contains("Limits: ") } }, "no limits line without a limit")
-        // Unattended, the same script stops at 200.
-        let (stopped, _, _) = try await run(replies) { $0.unattended = true }
+        let (unattended, _, _) = try await run(replies) { $0.unattended = true }
+        XCTAssertEqual(unattended.ending?.code, "done")
+        // With a limit, an unattended run pauses at it.
+        let (stopped, _, _) = try await run(replies) { $0.unattended = true; $0.stepLimit = 50 }
         XCTAssertEqual(stopped.ending?.code, "step_limit")
-        XCTAssertEqual(stopped.detail, "Paused after 200 steps. Continue goes on with a fresh step budget.")
+        XCTAssertEqual(stopped.detail, "Paused after 50 steps. Continue goes on with a fresh step budget.")
     }
 
     func testAnOldSaved200ReadsAsNoLimitAndStepsOffClearsIt() throws {

@@ -344,8 +344,8 @@ internal sealed partial class Interactive
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
         AttachMentions(input);
-        // harness-like-codex-claude.md §1: someone is watching, so no step limit unless one is set with /steps.
-        session.ActionLimit = CodeStepLimit.ForRun(DataHome(), unattended: false);
+        // harness-like-codex-claude.md §1: no step limit unless one is set with /steps.
+        session.ActionLimit = CodeStepLimit.ForRun(DataHome());
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
         int shown = session.Activities.Count, first = shown, turns = session.Turns.Count;
         Exception? failure = null;

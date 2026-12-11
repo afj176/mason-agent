@@ -52,8 +52,8 @@ const char* const kUsage =
     "  reported and declined. Without --endpoint and --model it uses the model interactive mason last used, else the first\n"
     "  one running. The prompt is the first plain argument, --prompt, --prompt-file PATH, or stdin. --output-schema FILE\n"
     "  asks for a final answer that is JSON following the schema; -o FILE writes the final message to a file; -i attaches an image.\n"
-    "  Each exec keeps its own journal, or the one in --profile. Nobody watches it, so it stops after 200 steps, or the step\n"
-    "  limit set with /steps or in Settings, or --max-steps N (1-500).\n"
+    "  Each exec keeps its own journal, or the one in --profile.\n"
+    "  exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
     "  compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.\n"
@@ -380,8 +380,8 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         }
         {
             const Preferences chosen = Preferences::load();
-            // mason exec is unattended (§1): the 200-step backstop, or the saved limit, or --max-steps N.
-            agent.action_limit = Agent::step_limit(chosen.step_limit, true);
+            // mason exec (§1): no step limit unless the user saved one, or gives --max-steps N.
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
             if (values.count("max-steps")) {
                 const std::string given = trim(values["max-steps"]);
                 if (given.empty() || given.size() > 3 || given.find_first_not_of("0123456789") != std::string::npos || std::stoi(given) < Agent::kMinActionLimit || std::stoi(given) > Agent::kMaxActionLimit) throw Error("--max-steps takes a number from 1 to 500.");

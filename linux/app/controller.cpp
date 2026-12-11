@@ -968,7 +968,7 @@ void Controller::send(const std::string& text) {
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
-            // Settings › Step limit: 200 unless the user chose 1–500. Settings › Time limit: none unless the user set one.
+            // Settings › Step limit: none unless the user chose 1–500. Settings › Time limit: none unless the user set one.
             const Preferences chosen = Preferences::load();
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);

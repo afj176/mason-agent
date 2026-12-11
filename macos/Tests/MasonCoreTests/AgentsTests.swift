@@ -84,9 +84,9 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(trace.files, ["calc.py"])
         XCTAssertEqual(trace.caught, ["path"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("other.py").path))
-        // A helper has a step limit, so each of its steps ends with the limits line; the results come before it.
+        // A helper has no step limit, but its 20-minute limit puts the limits line at the end of each step; the results come before it.
         let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last { $0.role == "tool" }?.content }
-        XCTAssertTrue(model.seen[2].last?.content.hasPrefix("Limits: step 2 of 200 · ") == true)
+        XCTAssertEqual(model.seen[2].last?.content, "Limits: 0 of 20 minutes.")
         XCTAssertEqual(helperResults[0], "Error: Not written: this helper may only change calc.py.")
         XCTAssertEqual(helperResults[1], "Error: " + HelperWords.nested)
         XCTAssertEqual(HelperWords.row(trace.steps[4]), "Edited calc.py +1 −1")
@@ -123,14 +123,17 @@ final class HelperTests: XCTestCase {
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
         var replies = [tool("delegate_task", #"{"task":"Look around","files":["calc.py"]}"#)]
-        replies += (1...HelperWords.stepLimit).map { call("search_files", ["query": "q\($0)"]) }
+        // A helper has no cap of its own: it works to the step limit the user set (here 6).
+        replies += (1...6).map { call("search_files", ["query": "q\($0)"]) }
         replies.append(ModelReply(text: "The helper ran out of steps."))
         let model = ScriptedModel(replies)
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Go")
+        let main = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        main.stepLimit = 6
+        await main.run(&session, request: "Go")
         let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.activities[0].result.utf8)) as? [String: Any])
         XCTAssertEqual(report["done"] as? Bool, false)
         XCTAssertEqual(report["stopped_because"] as? String, "step limit")
-        XCTAssertEqual(report["steps"] as? Int, HelperWords.stepLimit)
+        XCTAssertEqual(report["steps"] as? Int, 6)
         XCTAssertEqual(session.activities[0].state, .failed)
         XCTAssertEqual(HelperWords.line(try XCTUnwrap(session.activities[0].helper)), "↳ helper · Look around · calc.py only · stopped: step limit")
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.jobs.helper.done, 0)

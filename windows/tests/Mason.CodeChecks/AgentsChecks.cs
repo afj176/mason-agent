@@ -100,7 +100,7 @@ internal static class AgentsChecks
             (_, _) => Task.FromResult(true), () => { }).Run(ask, "Change a.txt.", default);
         check(ask.Activities.Single().State == "Denied" && ask.Helpers.Count == 0, "a run that cannot edit cannot start a helper");
         check(CodeHelpers.StoppedBecause(new CodeRunEnding(CodeRunEnding.StepLimit, 0), "Stopped") == "step limit" && CodeHelpers.StoppedBecause(new CodeRunEnding(CodeRunEnding.ModelLoop, 0), "Stopped") == "loop" &&
-              CodeHelpers.StepLimit == 200, "a helper that stops early says why (step limit, loop); it runs unattended, so it stops at the 200-step backstop (harness-like-codex-claude §1)");
+              new CodeHelperRun().StepLimit == null, "a helper that stops early says why (step limit, loop); it has no step limit unless the user set one (harness-like-codex-claude §1)");
     }
 
     // ── B background runs ──────────────────────────────────────────────────────────────────────────────────────────

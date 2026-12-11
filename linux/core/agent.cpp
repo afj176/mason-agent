@@ -639,7 +639,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     }
     const bool read_only = session.ask_only || session.permission == Permission::ReadOnly;
     if (!read_only) {
-        list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands at this run's access level, and stops after 200 steps unless the user set another step limit. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
+        list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands at this run's access level, and has no step limit unless the user set one. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
                         schema({{"task", {{"type", "string"}, {"minLength", 1}, {"description", "What to do and what done looks like."}}},
                                 {"files", {{"type", "array"}, {"items", text}, {"minItems", 1}, {"maxItems", 12}, {"description", "Project paths the helper may edit (it may create them)."}}},
                                 {"check", {{"type", "string"}, {"description", "Optional: how to verify the work, such as a page to check or a command to run."}}}},
@@ -1981,8 +1981,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         emit_({AgentEvent::Kind::ActivityFinished, "", skipped});
                         session.messages.push_back({"tool", skipped.result, {}, call.id});
                         session.repeat_stop = RepeatStop{skipped.tool, skipped.subject, repeat_times, model_display_name(model_.name())};
-                        // The steps the loop would have used up to the step limit (the backstop when there is none).
-                        session.turns.back().steps_saved = std::max(0, (action_limit > 0 ? action_limit : kActionLimit) - step - 1);
+                        // The steps the loop would have used up to the user's step limit; none counted without one.
+                        session.turns.back().steps_saved = action_limit > 0 ? std::max(0, action_limit - step - 1) : 0;
                         note(session, "loop", "Stopped " + skipped.tool + " " + skipped.subject + " after " + std::to_string(repeat_times) + " identical calls.", skipped.id);
                         store_.save(session);
                         answer_rest(call_index + 1);
@@ -2577,8 +2577,8 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     helper.scope_ = files;
     helper.helper_prompt_ = prompt;
     helper.given_ = std::move(given);
-    // Nobody watches a helper (§1): the run's own limit when there is one, else the 200-step backstop.
-    helper.action_limit = action_limit > 0 ? action_limit : kActionLimit;
+    // A helper has the run's own step limit: none unless the user set one (§1).
+    helper.action_limit = action_limit;
     helper.unattended = true;
     helper.time_limit = time_limit;
     helper.hooks_need_sandbox_ = hooks_need_sandbox_;

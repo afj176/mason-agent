@@ -578,7 +578,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                     });
         {
             const Preferences chosen = Preferences::load();
-            agent.action_limit = Agent::step_limit(chosen.step_limit, true);
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
             agent.unattended = true;
         }

@@ -63,7 +63,8 @@ static class HarnessCodexClaudeChecks
                 var unattended = backstop.New(workspace); unattended.Mode = "ask";
                 var many = new StepModel((_, step) => Tool("list_files", new { path = ".", limit = 10 + step }));
                 await new CodeEngine(backstop, many, (_, _) => Task.FromResult(true), () => { }) { Unattended = true }.Run(unattended, "Look around.", default).ContinueWith(_ => { });
-                check(many.Seen.Count > 0 && many.Seen[0].Last().Content.Contains("Limits: step 1 of 200."), "§1 an unattended run (background, helper, exec) runs under the 200-step backstop and is told so");
+                check(unattended.Activities.Count > 40 && unattended.Ending?.Code != CodeRunEnding.StepLimit && many.Seen.All(m => !m.Any(x => x.Content.Contains("Limits: "))),
+                    "§1 an unattended run (background, helper, exec) has no step limit by default either, and sees no Limits line");
                 CodeStepLimit.Save(data, 5);
                 var chosen = backstop.New(workspace); chosen.Mode = "ask";
                 var five = new StepModel((_, step) => Tool("list_files", new { path = ".", limit = 10 + step }));

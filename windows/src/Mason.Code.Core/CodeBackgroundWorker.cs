@@ -83,6 +83,8 @@ public sealed class BackgroundWorker(LocalTasks tasks, Guid task)
         var current = session ?? throw new InvalidOperationException("Begin the run first.");
         try
         {
+            // harness-like-codex-claude.md §1: no step limit unless the user set one (a session saved earlier may carry the old 200).
+            current.ActionLimit = CodeStepLimit.ForRun(store.SettingsRoot);
             await new CodeEngine(store, model, Approve, Progress) { ModelName = modelName, Unattended = true }.Run(current, prompt, stop);
             Progress();
             Write(s => s with { GpuWait = false, WaitingFor = null, Ending = stop.IsCancellationRequested ? CodeRunEnding.Stopped : current.Ending?.Code });

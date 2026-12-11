@@ -119,15 +119,16 @@ struct UndoResult {
 
 class Agent {
 public:
-    /// The step limit (docs/design/harness-like-codex-claude.md §1): none by default for a run someone watches (the app,
-    /// interactive mason), and a 200-step backstop for one nobody watches (background agents, helpers, mason exec).
-    /// The user may set 1–500 for both. 0 is no limit.
-    static constexpr int kActionLimit = 200;
+    /// The step limit (docs/design/harness-like-codex-claude.md §1): none by default for every run, watched or not (the
+    /// app, interactive mason, background agents, helpers, schedules, mason exec), as in Claude Code and Codex. The user
+    /// may set 1–500. 0 is no limit.
     static constexpr int kMinActionLimit = 1, kMaxActionLimit = 500;
-    /// The saved choice as a limit: 0 (nothing saved) is the default, and so is exactly 200, the old default the user
-    /// never chose; anything else is kept within 1–500. The default is no limit (0), or the backstop when unattended.
-    static int step_limit(int saved, bool unattended = false) {
-        if (saved <= 0 || saved == kActionLimit) return unattended ? kActionLimit : 0;
+    /// The old default, 200, saved by earlier versions though the user never chose it.
+    static constexpr int kOldDefaultLimit = 200;
+    /// The saved choice as a limit: 0 (nothing saved) is no limit, and so is exactly 200, the old default the user
+    /// never chose; anything else is kept within 1–500.
+    static int step_limit(int saved) {
+        if (saved <= 0 || saved == kOldDefaultLimit) return 0;
         return std::clamp(saved, kMinActionLimit, kMaxActionLimit);
     }
     /// What the model reads at the end of a step's context when a limit applies (§1), or nothing when none does:
@@ -139,8 +140,8 @@ public:
     /// (1, 2, 4, 8, 16 of them). Tests make the unit small.
     static constexpr int kModelRetries = 5;
     std::chrono::duration<double> retry_unit = std::chrono::seconds(1);
-    /// How many model steps one request may take before it pauses at the step limit; 0 is no limit, the default for an
-    /// attended run (§1). Callers set it with step_limit(saved, unattended). Tests make it small.
+    /// How many model steps one request may take before it pauses at the step limit; 0 is no limit, the default (§1).
+    /// Callers set it with step_limit(saved). Tests make it small.
     int action_limit = 0;
     /// What resumes a request paused at its step or time limit, with a fresh step budget: the Continue button and /continue.
     static constexpr const char* kContinue = "/continue";
