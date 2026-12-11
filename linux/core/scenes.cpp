@@ -1,4 +1,5 @@
 #include "scenes.hpp"
+#include "computer.hpp"
 
 #include <algorithm>
 #include <map>
@@ -15,7 +16,8 @@ const std::set<std::string> kRead = {"delegate_readonly", "read_file", "open_fil
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
                                         "terminal_stop", "run_workflow"};
-const std::set<std::string> kPage = {"open_preview", "check_page", "desktop_visual", "desktop_observe", "desktop_act"};
+const std::set<std::string> kPage = {"open_preview", "check_page", "browse_page"};
+const std::set<std::string> kComputer = {"computer", "app_find", "app_act", "request_app_access"};
 /// The calls whose subject is the project path they worked on (call_subject puts a path before a query).
 const std::set<std::string> kPathTools = {"read_file", "open_file", "read_lines", "list_files", "edit_file", "write_file", "apply_edits", "inspect_symbol", "open_preview", "check_page"};
 /// The calls that start a program: their scene is labelled "Ran …".
@@ -109,6 +111,7 @@ Kind kind_of(const std::string& tool) {
     if (kEdit.count(tool)) return Kind::Edit;
     if (kCommand.count(tool)) return Kind::Command;
     if (kPage.count(tool)) return Kind::Page;
+    if (kComputer.count(tool)) return Kind::Computer;
     if (tool == "delegate_task") return Kind::Helper;
     return Kind::Other;
 }
@@ -192,11 +195,38 @@ std::string label(const Scene& scene, const std::vector<Activity>& activities) {
             }
             return "Ran " + clip(line, 48);
         }
+        case Kind::Computer: {
+            std::vector<Activity> calls;
+            for (const Activity* item : items) calls.push_back(*item);
+            return computer::used_label(computer_app(calls), computer_steps(calls).size());
+        }
         case Kind::Page: return items.size() == 1 ? "Checked the page" : "Checked the page " + std::to_string(items.size()) + " times";
         case Kind::Helper: return "Helper · " + clip(trim(replace_all(items[0]->subject, "\n", " ")), 60);
         case Kind::Other: break;
     }
     return items.size() == 1 ? replace_all(items[0]->tool, "_", " ") : std::to_string(items.size()) + " other steps";
+}
+
+std::vector<std::string> computer_steps(const std::vector<Activity>& calls) {
+    std::vector<std::string> lines;
+    for (const Activity& call : calls) {
+        if (!kComputer.count(call.tool)) continue;
+        const std::vector<std::string> parts = split(call.subject, '\n');
+        for (size_t i = 1; i < parts.size(); i++) {
+            if (!trim(parts[i]).empty()) lines.push_back(parts[i]);
+        }
+        if (parts.size() <= 1 && call.state == "running") lines.push_back("Working…");
+    }
+    return lines;
+}
+
+std::string computer_app(const std::vector<Activity>& calls) {
+    for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+        if (!kComputer.count(it->tool)) continue;
+        const std::string app = trim(split(it->subject, '\n').empty() ? "" : split(it->subject, '\n').front());
+        if (!app.empty()) return app;
+    }
+    return "";
 }
 
 CommandSummary command(const Activity& activity) {

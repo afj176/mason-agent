@@ -753,6 +753,8 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
+            // Computer use shows "Mason is using {App} · Esc to stop" at the top of the screen while it works.
+            agent.computerPresence = { app in Task { @MainActor in ComputerStrip.shared.show(app) } }
             // The model may show the user a file at a line, or one of the project's pages.
             agent.present = { [weak self] kind, path, line in
                 Task { @MainActor in

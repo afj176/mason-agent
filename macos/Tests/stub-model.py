@@ -9,6 +9,11 @@ A request "In the window, press NAME" reads the attached window and presses the 
 A request "In the window, look and TASK" looks at a picture of the window; the stand-in then answers as the vision
 model too, with the picture's size and, when STUB_CLICK is "x,y", a click at that point.
 
+Computer use (docs/design/computer-use.md): "On the computer, take a screenshot" calls computer with one screenshot;
+"On the computer, use APP: ACTIONS" first asks for the app with request_app_access, then calls computer with ACTIONS
+(a JSON array such as [{"action": "left_click", "coordinate": [100, 200]}]), then answers "Used APP.". The older
+"In the window" requests still name the tools they did, for checks that have not moved yet.
+
 A request that mentions "importer" plays a short, realistic session instead (read a file, fix it, add a test, run
 the tests, explain), for screenshots of the apps. It expects the project made by Scripts/demo-project.sh.
 """
@@ -56,11 +61,25 @@ DEMO_ANSWER = (
 
 
 def decide(messages):
-    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    # A user message that only carries pictures (read_file's images, computer's screenshot) is not a new request.
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user" and not isinstance(m.get("content"), list)), default=-1)
     done = sum(1 for m in messages[last_user + 1:] if m.get("role") == "tool")
     if last_user >= 0 and "importer" in str(messages[last_user].get("content", "")).rsplit("\n\n", 1)[-1].lower():
         return DEMO_STEPS[done] if done < len(DEMO_STEPS) else DEMO_ANSWER
     typed = str(messages[last_user].get("content", "")).rsplit("\n\n", 1)[-1].strip() if last_user >= 0 else ""
+    if typed.lower().startswith("on the computer, take a screenshot"):
+        return ("computer", {"actions": [{"action": "screenshot"}]}) if not done else "Looked."
+    if typed.lower().startswith("on the computer, use "):
+        app, _, rest = typed[len("on the computer, use "):].partition(":")
+        try:
+            steps = json.loads(rest.strip() or "[]")
+        except ValueError:
+            return "The actions after the colon are not a JSON array."
+        if done == 0:
+            return "request_app_access", {"app": app.strip(), "reason": "The request asks to use " + app.strip() + "."}
+        if done == 1:
+            return ("computer", {"actions": steps}) if steps else "Allowed " + app.strip() + "."
+        return "Used " + app.strip() + "."
     if typed.lower().startswith("in the window, look and "):
         # Asks the vision model (this same stand-in) about a picture of the attached window.
         return ("desktop_visual", {"task": typed[len("in the window, look and "):]}) if not done else "Looked."
@@ -102,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
         # A picture: answer without streaming, with the picture's size read from the PNG itself and, when
         # STUB_CLICK is "x,y", a click there.
         last = (request.get("messages") or [{}])[-1].get("content")
-        if isinstance(last, list):
+        if isinstance(last, list) and not request.get("tools"):
             url = next((part["image_url"]["url"] for part in last if part.get("type") == "image_url"), "")
             png = base64.b64decode(url.split(",", 1)[-1])
             width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
@@ -110,6 +129,13 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("STUB_CLICK"):
                 x, y = os.environ["STUB_CLICK"].split(",")
                 decision.update(action="click", x=int(x), y=int(y))
+            # Computer use asks the visual model in a JSON schema: "screen" for a description, "point" to find a thing.
+            schema = ((request.get("response_format") or {}).get("json_schema") or {}).get("name")
+            if schema == "screen":
+                decision = {"description": decision["observation"]}
+            elif schema == "point":
+                x, y = (os.environ.get("STUB_CLICK") or ",").split(",")
+                decision = {"found": bool(x), "x": int(x or 0), "y": int(y or 0)}
             body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(decision)}, "finish_reason": "stop"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

@@ -1,4 +1,5 @@
 #include "abilities.hpp"
+#include "computer.hpp"
 #include "model_memory.hpp"
 #include "roles.hpp"
 
@@ -780,7 +781,7 @@ std::string tool_family(const std::string& tool) {
     if (edit.count(tool)) return "edit";
     if (command.count(tool)) return "command";
     if (page.count(tool)) return "page";
-    if (starts_with(tool, "desktop_")) return "desktop";
+    if (computer::is_tool(tool)) return "computer";
     if (starts_with(tool, "web_")) return "web";
     return "other";
 }
@@ -798,13 +799,18 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
     else delta.coding.stopped = 1;
     for (size_t i = turn.first_activity; i < end && i < session.activities.size(); i++) {
         const Activity& activity = session.activities[i];
+        // Each action of a computer call is a step (computer-use.md §8): its lines after the app, ✕ for one that failed.
+        if (computer::is_tool(activity.tool) && activity.state != "running" && activity.state != "skipped") {
+            const std::vector<std::string> lines = split(activity.subject, '\n');
+            for (size_t line = 1; line < lines.size(); line++) {
+                if (trim(lines[line]).empty()) continue;
+                delta.computer_use.steps++;
+                if (!starts_with(lines[line], "✕")) delta.computer_use.worked++;
+            }
+        }
         if (activity.state != "completed" && activity.state != "failed") continue;
         ToolTally& tally = delta.tools[tool_family(activity.tool)];
         (activity.state == "completed" ? tally.ok : tally.failed)++;
-        if (starts_with(activity.tool, "desktop_")) {
-            delta.computer_use.steps++;
-            if (activity.state == "completed") delta.computer_use.worked++;
-        }
     }
     for (const Caught& entry : turn.caught) delta.caught[entry.kind]++;
     if (window > 0) {

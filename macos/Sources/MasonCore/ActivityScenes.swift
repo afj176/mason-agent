@@ -73,7 +73,9 @@ public enum ActivityScenes {
     static let edits: Set<String> = ["edit_file", "write_file", "apply_edits", "apply_patch"]
     static let commands: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input",
                                         "terminal_status", "terminal_stop"]
-    static let pages: Set<String> = ["check_page", "open_preview", "desktop_observe", "desktop_visual", "desktop_act"]
+    static let pages: Set<String> = ["check_page", "open_preview", "browse_page", "computer", "app_find", "app_act", "request_app_access"]
+    /// The computer-use tools: their calls make a step of their own, "Used Paint · 4 steps".
+    public static let computerTools: Set<String> = ["computer", "app_find", "app_act", "request_app_access"]
     static let searches: Set<String> = ["search_files", "search_next", "semantic_search", "list_files"]
     /// The tools whose activity subject is a path in the project.
     static let pathTools: Set<String> = ["read_file", "read_lines", "list_files", "repository_map", "inspect_symbol", "navigate_code", "open_file", "semantic_search",
@@ -96,7 +98,8 @@ public enum ActivityScenes {
         for (index, activity) in activities.enumerated() {
             let sort = kind(of: activity.tool)
             // A helper is one card of its own, never grouped with the calls around it.
-            if let last = scenes.last, last.kind == sort, last.count < maxSceneLength, activity.tool != "delegate_task", activities[last.last].tool != "delegate_task" {
+            if let last = scenes.last, last.kind == sort, last.count < maxSceneLength, activity.tool != "delegate_task", activities[last.last].tool != "delegate_task",
+               computerTools.contains(activity.tool) == computerTools.contains(activities[last.last].tool) {
                 scenes[scenes.count - 1] = ActivityScene(kind: sort, first: last.first, count: last.count + 1)
             } else {
                 scenes.append(ActivityScene(kind: sort, first: index, count: 1))
@@ -162,6 +165,9 @@ public enum ActivityScenes {
                 return (call.tool == "start_job" || call.tool == "start_terminal" ? "Started " : "Ran ") + line
             }
         case .page:
+            if items.contains(where: { computerTools.contains($0.tool) }) {
+                return ComputerWords.used(items.compactMap(\.app).last ?? "the computer", steps: items.reduce(0) { $0 + ($1.computer?.count ?? 0) })
+            }
             return items.count == 1 ? "Checked the page" : "Checked the page \(items.count) times"
         case .other:
             return items.count == 1 ? Activity.label(items[0].tool) : "\(items.count) other steps"

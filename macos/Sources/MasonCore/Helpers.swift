@@ -218,7 +218,7 @@ extension Agent {
         child.helperScope = files
         child.stepLimit = HelperWords.stepLimit
         child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
-        child.desktop = desktop; child.vision = vision; child.semantic = semantic
+        child.computer = computer; child.seer = seer; child.semantic = semantic
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
         var helper = Session(workspace: session.workspace)

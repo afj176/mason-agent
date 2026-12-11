@@ -97,7 +97,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
             "docs"=>["read_documentation"],
             "workflows"=>auto?["read_skill","run_workflow"]:["read_skill"],
             "jobs" when auto=>["start_job","poll_job","stop_job","start_terminal","terminal_input","terminal_status","terminal_stop"],
-            "browser" when auto=>["computer_use"],
+            "browser" when auto=>["browse_page"],
             "mcp" when auto=>["mcp_tools","mcp_call","mcp_resources","mcp_read"],
             // Reading the web changes nothing here, so it is offered in every mode; every new host still asks.
             "web" when CodeNetworkSettings.WebOffered(session)=>["web_fetch","web_search"],

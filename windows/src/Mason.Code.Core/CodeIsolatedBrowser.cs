@@ -4,7 +4,7 @@ using Microsoft.Playwright;
 namespace Mason.Code;
 
 /// <summary>A project page in a disposable offline headless Edge with a fresh profile, for the browser tools the model
-/// calls (check_page, computer_use). Only files of the workspace, or a preview server's responses, reach the page.</summary>
+/// calls (check_page, browse_page). Only files of the workspace, or a preview server's responses, reach the page.</summary>
 internal static class CodeIsolatedBrowser
 {
     const string Origin = "https://workspace.mason.invalid";
@@ -54,14 +54,14 @@ internal static class CodeIsolatedBrowser
 
     /// <summary>Opens the page at 1280 px and hands it to <paramref name="act"/>. With <paramref name="scriptErrors"/>,
     /// the page's errors are collected there instead of ending the visit.</summary>
-    internal static async Task<string> Interact(CodeWorkspace scope,string path,Func<IPage,CancellationToken,Task<string>> act,CancellationToken ct,CodePreviewServer? live=null,List<string>? scriptErrors=null)
+    internal static async Task<string> Interact(CodeWorkspace scope,string path,Func<IPage,CancellationToken,Task<string>> act,CancellationToken ct,CodePreviewServer? live=null,List<string>? scriptErrors=null,List<string>? console=null)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromMinutes(4));
         using var driver=await Playwright.CreateAsync();
         using var stop=deadline.Token.Register(driver.Dispose);
         await using var browser=await Launch(driver);
-        return await Visit(browser,scope,path,1280,act,deadline.Token,live,scriptErrors);
+        return await Visit(browser,scope,path,1280,act,deadline.Token,live,scriptErrors,console);
     }
 
     internal static Task<IBrowser> Launch(IPlaywright driver)
@@ -79,7 +79,7 @@ internal static class CodeIsolatedBrowser
     }
 
     /// <summary>One visit of a page in a fresh offline context at the given width.</summary>
-    internal static async Task<string> Visit(IBrowser browser, CodeWorkspace scope, string path, int width, Func<IPage,CancellationToken,Task<string>> act, CancellationToken ct, CodePreviewServer? live=null, List<string>? scriptErrors=null)
+    internal static async Task<string> Visit(IBrowser browser, CodeWorkspace scope, string path, int width, Func<IPage,CancellationToken,Task<string>> act, CancellationToken ct, CodePreviewServer? live=null, List<string>? scriptErrors=null, List<string>? console=null)
     {
         var url=live!=null && path=="/"?Origin+"/":Url(scope,path);
         var allScript=new ConcurrentQueue<string>();
@@ -152,6 +152,9 @@ internal static class CodeIsolatedBrowser
         };
         await runtime.SendAsync("Runtime.enable");
         page.PageError+=(_,message)=>Record("JavaScript error: "+message);
+        // computer-use.md §6: check_page reports the page's console messages too.
+        // Edge's notice about Mason's own sandbox policy (Policy above) is not the page's; everything else is reported.
+        if(console!=null)page.Console+=(_,message)=>{if(message.Type=="warning" && message.Text.Contains("sandbox attribute",StringComparison.Ordinal))return;lock(console)if(console.Count<40)console.Add(message.Type+": "+(message.Text.Length>300?message.Text[..300]+"…":message.Text));};
         page.Popup += (_, _) => Record("Unexpected popup in the isolated browser.");
         page.SetDefaultTimeout(2200);
         try { await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.Load, Timeout = 15000 }); }

@@ -330,7 +330,7 @@ public enum ToolRows {
             Group(id: "commands", tools: ToolCatalogue.entries.filter { commandTools.contains($0.name) }.map(\.name), name: "Run commands", detail: ""),
             Group(id: "web", tools: members("web"), name: "Web search and pages", detail: ""),
             Group(id: "browser", tools: members("browser"), name: "Browser preview", detail: "Open and check pages of your app"),
-            Group(id: "desktop", tools: members("desktop"), name: "Desktop windows", detail: "Read and, with your OK, operate another app"),
+            Group(id: "computer", tools: members("computer"), name: ComputerWords.groupName, detail: ComputerWords.groupDetail),
             Group(id: "code", tools: members("code"), name: "Code", detail: "Map, navigate and inspect the project's code"),
             Group(id: "docs", tools: members("docs"), name: "Documentation", detail: "Look things up in project and bundle docs"),
             Group(id: "workflows", tools: members("workflows"), name: "Workflows and skills", detail: "Read a skill's instructions"),

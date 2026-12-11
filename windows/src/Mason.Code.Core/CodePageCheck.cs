@@ -8,11 +8,17 @@ namespace Mason.Code;
 public static class CodePageCheck
 {
     public const int MaxSteps = 40, MaxControls = 60, MaxText = 4000;
-    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait"];
+    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait", "scroll", "press", "hover", "screenshot"];
 
-    public sealed record Step(string Action, string? Text, string? Selector, string? Value, int? Ms);
+    public sealed record Step(string Action, string? Text, string? Selector, string? Value, int? Ms, string? Key = null, int? Dy = null);
     public sealed record StepResult(string Action, bool Ok, string Detail);
-    public sealed record Result(bool Passed, IReadOnlyList<StepResult> Steps, IReadOnlyList<string> Errors, IReadOnlyList<string> Controls, string Title, string Text, string? Canvas);
+    public sealed record Result(bool Passed, IReadOnlyList<StepResult> Steps, IReadOnlyList<string> Errors, IReadOnlyList<string> Controls, string Title, string Text, string? Canvas)
+    {
+        /// <summary>computer-use.md §6: the page's console messages (log, warning, error…).</summary>
+        public IReadOnlyList<string> Console { get; init; } = [];
+        /// <summary>computer-use.md §6: the last screenshot step's picture, base64 PNG, for a model that reads images.</summary>
+        public string? Screenshot { get; init; }
+    }
 
     /// <summary>Reads steps_json: a JSON array of steps, each {"action":...} with text or selector, value or ms as the action needs.</summary>
     public static Step[] ParseSteps(string? json)
@@ -31,10 +37,13 @@ public static class CodePageCheck
             {
                 if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String) throw new ArgumentException(Shape);
                 var name = action.GetString()!;
-                if (!Actions.Contains(name)) throw new ArgumentException("Unknown check_page action \"" + name + "\". Use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas or wait.");
+                if (!Actions.Contains(name)) throw new ArgumentException("Unknown check_page action \"" + name + "\". Use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas, wait, scroll, press, hover or screenshot.");
                 string? Text(string key) => item.TryGetProperty(key, out var v) ? v.ValueKind switch { JsonValueKind.String => v.GetString(), JsonValueKind.Number => v.GetRawText(), _ => null } : null;
                 int? ms = item.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var value) ? value : null;
-                var step = new Step(name, Text("text"), Text("selector"), Text("value"), ms);
+                int? dy = item.TryGetProperty("dy", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetInt32(out var down) ? down : null;
+                var step = new Step(name, Text("text"), Text("selector"), Text("value"), ms, Text("key"), dy);
+                if (name == "press" && string.IsNullOrWhiteSpace(step.Key)) throw new ArgumentException("The press step needs key, such as Enter, Tab or Control+A.");
+                if (name == "hover" && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector)) throw new ArgumentException("The hover step needs text or selector to name the element.");
                 if (name is ("click" or "fill") && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector))
                     throw new ArgumentException($"The {name} step needs text or selector to name the element.");
                 if (name is ("expect_text" or "expect_no_text" or "expect_heading") && string.IsNullOrEmpty(step.Text))
@@ -74,6 +83,12 @@ public static class CodePageCheck
               if (!r.ok) r.detail = 'no visible heading reads exactly that';
             }
             else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
+            else if (s.action === 'scroll') {
+              const e = (s.text || s.selector) ? find() : null;
+              if ((s.text || s.selector) && !e) throw new Error('nothing on the page matches');
+              if (e) e.scrollIntoView({ block: 'center' }); else window.scrollBy(0, Number(s.dy) || 600);
+              await sleep(200); r.ok = true; r.detail = 'at ' + Math.round(window.scrollY) + ' px';
+            }
             else throw new Error('unknown action');
           } catch (e) { r.detail = String(e && e.message || e); }
           return JSON.stringify(r);
@@ -102,13 +117,32 @@ public static class CodePageCheck
         string title = "", text = "", canvas = "";
         string[] controls = [];
         bool canvasMeasured = false;
+        string? shot = null;
+        var console = new List<string>();
         await CodeIsolatedBrowser.Interact(scope, relative, async (page, token) =>
         {
             foreach (var step in steps)
             {
                 token.ThrowIfCancellationRequested();
                 StepResult done;
-                if (step.Action == "expect_canvas")
+                if (step.Action == "press")
+                {
+                    try { await page.Keyboard.PressAsync(step.Key!); await page.WaitForTimeoutAsync(200); done = new(step.Action, true, step.Key!); }
+                    catch (Microsoft.Playwright.PlaywrightException e) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
+                }
+                else if (step.Action == "hover")
+                {
+                    var target = step.Selector is { Length: > 0 } css ? page.Locator(css).First : page.GetByText(step.Text!).First;
+                    try { await target.HoverAsync(new() { Timeout = 2200 }); await page.WaitForTimeoutAsync(200); done = new(step.Action, true, ""); }
+                    catch (Microsoft.Playwright.PlaywrightException) { done = new(step.Action, false, "nothing on the page matches"); }
+                }
+                else if (step.Action == "screenshot")
+                {
+                    var png = await page.ScreenshotAsync(new() { Type = Microsoft.Playwright.ScreenshotType.Png });
+                    shot = Convert.ToBase64String(png);
+                    done = new(step.Action, true, "1280 px wide");
+                }
+                else if (step.Action == "expect_canvas")
                 {
                     var (ok, detail) = await Canvas(page);
                     canvasMeasured = true; canvas = detail;
@@ -129,9 +163,10 @@ public static class CodePageCheck
             controls = state.RootElement.GetProperty("controls").EnumerateArray().Select(c => c.GetString() ?? "").Take(MaxControls).ToArray();
             if (!canvasMeasured && state.RootElement.GetProperty("canvases").GetInt32() > 0) canvas = (await Canvas(page)).Detail;
             return "";
-        }, ct, scriptErrors: errors);
+        }, ct, scriptErrors: errors, console: console);
         if (text.Length > MaxText) text = text[..MaxText] + "…";
-        return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas);
+        string[] messages; lock (console) messages = console.ToArray();
+        return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas) { Console = messages, Screenshot = shot };
     }
 
     static async Task<(bool Ok, string Detail)> Canvas(Microsoft.Playwright.IPage page)
@@ -156,6 +191,7 @@ public static class CodePageCheck
                 .Append(step.Ok ? "ok" + (step.Detail.Length > 0 ? " (" + step.Detail + ")" : "") : "FAILED" + (step.Detail.Length > 0 ? " (" + step.Detail + ")" : "")).Append('\n');
         }
         if (result.Errors.Count > 0) { lines.Append("Script errors:\n"); foreach (var e in result.Errors) lines.Append("  ").Append(e).Append('\n'); }
+        if (result.Console.Count > 0) { lines.Append("Console:\n"); foreach (var c in result.Console) lines.Append("  ").Append(c).Append('\n'); }
         if (result.Controls.Count > 0) { lines.Append("Controls (selector | kind | label):\n"); foreach (var c in result.Controls) lines.Append("  ").Append(c).Append('\n'); }
         if (result.Canvas != null) lines.Append("Canvas: ").Append(result.Canvas).Append('\n');
         lines.Append("What the page shows:\n").Append(result.Text.Trim().Length == 0 ? "  (nothing)" : result.Text.Trim());

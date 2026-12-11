@@ -169,6 +169,7 @@ struct SettingsView: View {
             ApprovalsPane().tabItem { Label("Approvals", systemImage: "hand.raised") }.tag("approvals")
             AgentsPane().tabItem { Label("Agents", systemImage: "person.crop.rectangle") }.tag("agents")
             ToolsPane().tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }.tag("tools")
+            ComputerUsePane().tabItem { Label(ComputerWords.page, systemImage: "cursorarrow.rays") }.tag("computer")
             SchedulesPane().tabItem { Label("Schedules", systemImage: "clock") }.tag("schedules")
             ProjectPane().tabItem { Label("Project", systemImage: "folder.badge.gearshape") }.tag("project")
             RolesPane().tabItem { Label("Roles", systemImage: "person.2") }.tag("roles")

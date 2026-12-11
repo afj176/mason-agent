@@ -458,8 +458,12 @@ extension Agent {
         }
         // The browser check is offered only when the request is about a page (agent-loop.md §5).
         if aboutPage, BrowserCheck.findBrowser() != nil {
-            tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
+            tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}, {\"action\":\"scroll\",\"y\":600} (or with text or selector to scroll it into view), {\"action\":\"press\",\"key\":\"Enter\"} (to the focused element, or one named by text or selector), {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"} (a picture of the page after the steps). Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The result also lists the page's console messages. The page has no network beyond this computer.",
                                   parameters: schema(["path": text, "steps_json": text], required: ["path", "steps_json"])))
+            if !session.askOnly, session.permission != .readOnly {
+                tools.append(ToolSpec(name: "browse_page", description: "Carry out a task on one of the project's HTML pages in a real browser, one step at a time (click and fill, up to 16 steps), then answer from what the page shows. A separate check reads the answer against the final page. The page has no network beyond this computer.",
+                                      parameters: schema(["path": text, "task": text], required: ["path", "task"])))
+            }
         }
         if Bundles.hasDocuments(home: home, workspace: workspace) {
             tools.append(ToolSpec(name: "read_documentation", description: "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", parameters: schema(["query": text], required: ["query"])))
@@ -566,8 +570,40 @@ extension Agent {
                 }
             }
             emit(.status("Checking \(path) in a browser"))
-            let result = try await BrowserCheck.run(workspace, page: path, steps: steps)
-            return (result.passed ? .completed : .failed, BrowserCheck.report(result, page: path))
+            // A screenshot step takes a picture after the steps; a model that reads images gets it after the results.
+            let wantsPicture = steps.contains { ($0["action"] as? String) == "screenshot" }
+            let picture = wantsPicture ? FileManager.default.temporaryDirectory.appendingPathComponent("mason-page-\(UUID().uuidString).png") : nil
+            defer { if let picture { try? FileManager.default.removeItem(at: picture) } }
+            let result = try await BrowserCheck.run(workspace, page: path, steps: steps, screenshot: picture)
+            var report = BrowserCheck.report(result, page: path)
+            if let picture {
+                if let data = try? Data(contentsOf: picture), !data.isEmpty {
+                    if await readsImages() { stepImages.append((path: path + " (screenshot)", url: "data:image/png;base64," + data.base64EncodedString())); report += "\nThe screenshot follows as an image." }
+                    else { report += "\nA screenshot was taken, but this model does not read images." }
+                } else { report += "\nThe browser did not make a screenshot." }
+            }
+            return (result.passed ? .completed : .failed, report)
+
+        case "browse_page":
+            guard let path = text("path") else { throw MasonError("browse_page needs the path of an HTML file in the project.") }
+            guard let task = text("task")?.trimmingCharacters(in: .whitespacesAndNewlines), (1...4000).contains(task.count) else { throw MasonError("browse_page needs a task of up to 4,000 characters.") }
+            if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("Operating a page")) }
+            if session.permission != .auto {
+                let detail = "Opens \(path) in a headless browser with a fresh profile and no network beyond this computer, and lets the model click and fill it for up to 16 steps."
+                if !(await allowed(ApprovalRequest(tool: call.name, title: "Use \(path) in a browser", detail: detail, subject: path), session: &session)) {
+                    return (.denied, "The user declined. Do not retry it; ask what they want instead.")
+                }
+            }
+            emit(.status("Working on \(path) in a browser"))
+            // The final picture goes to the visual model when one is chosen; otherwise the reviewer reads the page's text.
+            let visual = Roles.load(home: home).visual.flatMap { try? OpenAIClient($0) }
+            let outcome = try await Browse.run(workspace, page: path, task: task, model: model, limit: 16, reviewer: visual ?? Roles.reviewer(main: model, workspace: workspace, home: home), picture: visual != nil)
+            var lines = ["\(outcome.completed ? "DONE" : "NOT DONE"): \(path) after \(outcome.steps.count) step\(outcome.steps.count == 1 ? "" : "s")"]
+            for (index, step) in outcome.steps.enumerated() { lines.append("\(index + 1). " + step.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: ", ")) }
+            if !outcome.errors.isEmpty { lines.append("Script errors:"); lines += outcome.errors.map { "  " + $0 } }
+            if !outcome.review.isEmpty { lines.append("Check: " + outcome.review) }
+            lines.append("Answer: " + outcome.answer)
+            return (outcome.completed ? .completed : .failed, lines.joined(separator: "\n"))
 
         case "git_status":
             guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else { return (.completed, "This project is not a Git repository.") }

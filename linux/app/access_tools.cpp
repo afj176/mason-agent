@@ -526,8 +526,8 @@ void MainWindow::fill_tools() {
                         controller_.notice.emit(error.what());
                     }
                     // Checking pages by sight and operating windows need a model that reads images.
-                    if (toggle->get_active() && (row.id == "browser" || row.id == "desktop")) {
-                        const std::string job = row.id == "desktop" ? "computerUse" : "visual";
+                    if (toggle->get_active() && (row.id == "browser" || row.id == "computer")) {
+                        const std::string job = row.id == "computer" ? "computerUse" : "visual";
                         Glib::signal_idle().connect_once([this, job] { advise_images(tools_list_, controller_, job); });
                     }
                     // Counted again once the switch's own handling is over; Settings shows the change too.

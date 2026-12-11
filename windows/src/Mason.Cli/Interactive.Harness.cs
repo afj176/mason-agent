@@ -154,7 +154,7 @@ internal sealed partial class Interactive
             case "on" or "off":
                 Term.Line(Term.Paint(Term.Dim, "  " + CodeToolRows.SwitchCommand(host, session, request.Target!, request.Verb == "on")));
                 // Computer use looks at pages: say so when the model that would look does not read images.
-                if (request.Verb == "on" && request.Target is "browser" or "computer_use" or "desktop" or "desktop_visual") await ExplainImages(LookingModel(), "computerUse");
+                if (request.Verb == "on" && request.Target is "browser" or "browse_page" or "computer") await ExplainImages(LookingModel(), "computerUse");
                 return;
         }
         string? Ask(string label)

@@ -7,7 +7,8 @@ namespace mason::scenes {
 
 /// What kind of work a run of tool calls was, which picks how its step row opens.
 /// A helper (delegate_task) is a scene of its own: one card, never grouped with the next.
-enum class Kind { Read, Edit, Command, Page, Helper, Other };
+/// Computer: computer use (computer, app_find, app_act, request_app_access), shown as "Used Paint · 3 steps".
+enum class Kind { Read, Edit, Command, Page, Helper, Computer, Other };
 
 /// Consecutive calls of one kind. `first` is the index of the first call in the session's activities.
 struct Scene {
@@ -47,6 +48,10 @@ bool failed(const Activity& activity);
 std::string command_text(const Activity& activity);
 /// A short label for a scene, written the way a person would say it: "Read 2 files, searched 1 time", "Edited app.py".
 std::string label(const Scene& scene, const std::vector<Activity>& activities);
+/// The step lines of computer use calls (computer-use.md §11.4), in order: a call's subject is its app, then its lines.
+std::vector<std::string> computer_steps(const std::vector<Activity>& calls);
+/// The app the latest of the calls worked in.
+std::string computer_app(const std::vector<Activity>& calls);
 /// Reads a command call's result for its exit code, test counts and the lines that name failures.
 CommandSummary command(const Activity& activity);
 /// A command call that failed: its state, or an exit code other than 0.

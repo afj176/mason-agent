@@ -55,8 +55,8 @@ printf '{"path": "cart.py", "line": 4, "column": 7, "mode": "definitions", "part
   | python3 -I -B "/Applications/Mason Agent.app/Contents/Resources/language-tools/python-symbols.py" | tee "$WORK/jedi.txt"
 grep -q '"line": 1' "$WORK/jedi.txt" || { echo "Jedi did not find where total is defined."; exit 1; }
 
-echo "--- command line, windows of other apps (reported only: it needs the Accessibility permission) ---"
-printf '/window\n/exit\n' | mason --resume --auto --endpoint "http://127.0.0.1:$PORT" --model stub 2>&1 | tail -8 || true
+echo "--- command line, computer use (reported only: using apps needs the Accessibility and Screen Recording permissions) ---"
+printf '/computer\n/window\n/exit\n' | mason --resume --auto --endpoint "http://127.0.0.1:$PORT" --model stub 2>&1 | tail -8 || true
 
 # Hand the same session to the app in Review edits, so its next edit has to be approved.
 printf '/exit\n' | mason --resume --review --endpoint "http://127.0.0.1:$PORT" --model stub >/dev/null

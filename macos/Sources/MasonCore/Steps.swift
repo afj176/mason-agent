@@ -38,6 +38,8 @@ public enum StepOpened: Equatable {
     case page([String])
     /// Anything else: what it said.
     case text([String])
+    /// Computer use: one line per action, each with its screenshot when one was saved.
+    case computer([ComputerStep])
 }
 
 /// One file of a step that edited several, with its counts.
@@ -141,7 +143,12 @@ public enum Steps {
             }
             return make(">_", ActivityScenes.label(scene, activities), "", figure)
         case .page:
-            return make("◎", calls.contains { $0.tool.hasPrefix("desktop") } ? "Checked the app" : "Checked in a browser", "", pageFigure(calls))
+            if calls.contains(where: { ActivityScenes.computerTools.contains($0.tool) }) {
+                let steps = calls.reduce(0) { $0 + ($1.computer?.count ?? 0) }
+                let app = calls.compactMap(\.app).last ?? "the computer"
+                return make("◎", ComputerWords.used(app, steps: steps), "", failed ? "Failed" : "")
+            }
+            return make("◎", "Checked in a browser", "", pageFigure(calls))
         case .other:
             let label = calls.count == 1 ? sentence(Activity.label(calls[0].tool)) : ActivityScenes.label(scene, activities)
             return make("·", label, calls.count == 1 ? clip(calls[0].subject, 60) : "", failed ? "Failed" : "")
@@ -197,6 +204,9 @@ public enum Steps {
             return .reads(calls.map { call in
                 ActivityScenes.isSearch(call.tool) && ActivityScenes.path(of: call) == nil ? "Searched “\(clip(call.subject, 60))”" : (ActivityScenes.path(of: call) ?? call.subject)
             }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } })
+        case .page where calls.contains(where: { ActivityScenes.computerTools.contains($0.tool) }):
+            let steps = calls.flatMap { $0.computer ?? [] }
+            return .computer(Array(steps.prefix(full ? fullLines : 40)))
         case .page:
             var lines: [String] = []
             for call in calls {

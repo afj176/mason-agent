@@ -30,6 +30,9 @@ namespace mason::app {
 /// record for `job` ("visual" or "computerUse") and a Use button that starts it. Nothing when the model reads images.
 void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job);
 
+/// An app's mark for computer use: its icon (an icon-theme name or a PNG path), else its first letter in a square of
+/// the accent colour.
+Gtk::Widget* app_mark(const std::string& icon, const std::string& name, int size);
 /// A branch mark drawn in the widget's colour, for Background (changes_card.cpp).
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
@@ -78,6 +81,8 @@ private:
     /// The sections the session bar's chips open. Owned by the page; reset whenever it is rebuilt.
     GtkWidget* delivery_group_ = nullptr;
     GtkWidget* task_group_ = nullptr;
+    /// Settings › Computer use, for show_section("computer-use").
+    GtkWidget* computer_group_ = nullptr;
     /// What the Background group last showed, so the page is rebuilt only when a run moved on.
     std::string background_shown_;
     /// The files left unticked in each Done card, by run, kept across rebuilds.
@@ -484,10 +489,14 @@ private:
     /// The notes waiting to go with the next request, above the request box.
     Gtk::Box comments_{Gtk::Orientation::VERTICAL, 4};
     /// Attaches a window of another app to the session.
-    Gtk::MenuButton window_button_;
-    Gtk::Popover window_popover_;
-    Gtk::Box window_list_{Gtk::Orientation::VERTICAL, 4};
-    void fill_window_list();
+    /// Computer use's strip (docs/design/computer-use.md §4.5, board C): "Mason is using Paint · Esc to stop", a small
+    /// window kept above the others at the top of the screen while Mason uses an app. Mason's own windows are
+    /// covered in its screenshots.
+    Gtk::Window* strip_ = nullptr;
+    Gtk::Label* strip_label_ = nullptr;
+    void show_strip(const std::string& app);
+    /// The ask "Let Mason use Paint?" (board A): the reason, the limit, the warning in amber, and three answers.
+    Gtk::Widget* app_access_card(const ApprovalRequest& request);
     /// Asks where to save a session, or which exported session to add to a project.
     void choose_export(const std::string& id, const std::string& title, bool sanitize);
     void choose_import(const std::string& workspace);

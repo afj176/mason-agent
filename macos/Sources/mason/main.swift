@@ -440,6 +440,10 @@ final class CLI {
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
         agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
+        // Computer use (board D): the status line says which app Mason is using; screenshots go to .mason/out.
+        let using = Box<String?>(nil)
+        agent.computerPresence = { using.value = $0 }
+        agent.shotFolder = workspace.root.appendingPathComponent(".mason/out")
         let task = Task { var working = box.value; await agent.run(&working, request: input); box.value = working; feed.done = true }
         current.value = task
         Term.line()
@@ -449,7 +453,8 @@ final class CLI {
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
         var typed: [UInt8] = []
         while !feed.done {
-            feed.screen.tick(extras: feed.caughtCount > 0 ? ["Mason caught \(feed.caughtCount)", "Esc to stop · type to queue"] : ["Esc to stop · type to queue"],
+            let usingApp = using.value.map { [ComputerWords.statusLine($0)] } ?? []
+            feed.screen.tick(extras: usingApp + (feed.caughtCount > 0 ? ["Mason caught \(feed.caughtCount)", "Esc to stop · type to queue"] : ["Esc to stop · type to queue"]),
                              draft: String(decoding: typed, as: UTF8.self))
             for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
@@ -544,6 +549,19 @@ final class CLI {
         case .denied: mark = Term.paint(Term.yellow, "⊘")
         case .running: mark = Term.paint(Term.dim, "·")
         case .skipped: mark = Term.paint(Term.yellow, "↻")
+        }
+        // Computer use: "Used Paint · 3 steps", then one line per action, with where its screenshot was saved.
+        if let steps = activity.computer, !steps.isEmpty {
+            let app = activity.app ?? "the computer"
+            out.append("  \(mark) " + Term.paint(Term.accent, ComputerWords.used(app, steps: steps.count)))
+            for step in steps.suffix(16) {
+                let shot = step.shot.map { path -> String in
+                    let root = workspace.root.path + "/"
+                    return "  " + (path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path)
+                } ?? ""
+                out.append(Term.paint(step.ok ? Term.dim : Term.yellow, "      " + Term.clip(step.line, max(20, Term.width - 10 - shot.count))) + Term.paint(Term.dim, shot))
+            }
+            return out
         }
         if activity.tool == "delegate_task", let trace = activity.helper {
             out.append("  \(mark) " + Term.paint(Term.accent, Term.clip(HelperWords.line(trace), max(20, Term.width - 6))))
@@ -744,9 +762,18 @@ final class CLI {
         for (index, line) in request.title.split(separator: "\n").prefix(6).enumerated() {
             Term.line(bar + (index == 0 ? Term.paint(Term.bold, String(line)) : Term.clip(String(line), Term.width - 6)))
         }
-        for line in request.detail.split(separator: "\n").prefix(12) { Term.line(bar + Term.paint(Term.dim, Term.clip(String(line), Term.width - 6))) }
+        for line in request.detail.split(separator: "\n").prefix(12) {
+            // The app ask's warning is amber (board D).
+            let warning = request.tool == "request_app_access" && ComputerWords.warnings.contains(String(line))
+            Term.line(bar + Term.paint(warning ? Term.yellow : Term.dim, Term.clip(String(line), Term.width - 6)))
+        }
         guard Term.interactive, !request.choices.isEmpty else { Term.line(bar + "Kept blocked: there is no terminal to ask."); return nil }
-        Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1)") + " " + $0.element }.joined(separator: "   ") + "  › ")
+        if request.tool == "request_app_access" {
+            // Board D: "1. Allow for this session  2. Always allow  3. Deny".
+            Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1).") + " " + $0.element }.joined(separator: "  ") + "  › ")
+        } else {
+            Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1)") + " " + $0.element }.joined(separator: "   ") + "  › ")
+        }
         Term.drainKeys()
         while true {
             if current.value?.isCancelled == true { Term.line("cancelled"); return nil }
@@ -1038,7 +1065,7 @@ final class CLI {
             if case .add(let command, let more) = ToolRows.parse(rest) { return try await self.command(command + " " + more) }
             for line in try ToolRows.command(rest, session: session, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             // Computer use and page checks by looking need a model that reads images.
-            if case .set(let name, true) = ToolRows.parse(rest), ["browser", "desktop", "browser preview", "desktop windows"].contains(name.lowercased()) { try await adviseImages() }
+            if case .set(let name, true) = ToolRows.parse(rest), ["browser", "computer", "browser preview", "computer use"].contains(name.lowercased()) { try await adviseImages() }
         case "/update":
             // /update install shows its download as one line that keeps changing.
             let said = await UpdateCheck.command(rest, home: home, executable: Bundle.main.executableURL) { step in
@@ -1149,8 +1176,9 @@ final class CLI {
             session = try SessionTransfer.importSession(data, store: store, workspace: workspace.root.path)
             Term.line("  " + session.detail + Term.paint(Term.dim, "  ·  \(session.turns.count) requests"))
         case "/window", "/windows":
-            for line in try Desktop.command(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-            try store.save(session)
+            Term.line("  Use /computer.")
+        case "/computer":
+            for line in try ComputerCommand.run(rest, home: home, session: session.id).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/embeddings":
             for line in try await EmbeddingSettings.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/mcp": try await mcp(rest)
@@ -1281,7 +1309,8 @@ final class CLI {
             ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),
             ("/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"),
             ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
-            ("/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"),
+            ("/computer [on|off]", "Let Mason use apps on this computer; lists the always-allowed and denied apps"),
+            ("/computer forget|deny NAME", "Take an app off the lists, or never ask about it again"),
             ("/embeddings [URL MODEL]", "Choose an embeddings server so Mason can search code by meaning"),
             ("/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"),
             ("/mcp", "List your MCP servers and the tools Mason may call"),

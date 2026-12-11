@@ -89,6 +89,7 @@ public sealed partial class MainWindow
                 CodeSceneKind.Edit => (step.Tool == "create_file" || step.Tool == "write_file" && step.Result.StartsWith("Created ", StringComparison.Ordinal) ? "Created " : "Changed ") + (path ?? ""),
                 CodeSceneKind.Command => "Ran " + CodeActivityText.Command(step),
                 CodeSceneKind.Page => "Checked " + (path ?? "the page"),
+                CodeSceneKind.Computer => CodeComputerResult.Read(step.Result) is { } used ? string.Join(" · ", used.Steps.Select(s => s.Words)) : "Asked to use an app",
                 _ => step.Tool.Replace('_', ' ')
             };
             var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };

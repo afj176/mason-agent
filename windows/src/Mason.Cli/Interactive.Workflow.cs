@@ -22,7 +22,8 @@ internal sealed partial class Interactive
         ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),
         ("/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"),
         ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
-        ("/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"),
+        ("/computer [on|off]", "Computer use: whether Mason may use apps on this computer, and the apps always allowed or denied"),
+        ("/computer forget NAME · deny NAME", "Take an app off the lists, or never let Mason ask about it"),
         ("/embeddings [URL MODEL]", "Choose an embeddings server so Mason can search code by meaning"),
         ("/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"),
         ("/sessions delete NUMBER", "Delete one of this folder's sessions, after you confirm"),
@@ -563,22 +564,46 @@ internal sealed partial class Interactive
 
     // ---- windows and embeddings --------------------------------------------------------------------------------
 
-    void Window(string rest)
+    /// <summary>computer-use.md §4.1: /window is retired; /computer replaces it.</summary>
+    void Window(string rest) => Lines("Use /computer.");
+
+    /// <summary>computer-use.md §11.4 (board D): /computer, /computer on|off, /computer forget NAME, /computer deny NAME.</summary>
+    void Computer(string rest)
     {
-        var word = rest.Trim().ToLowerInvariant();
-        if (word is "off" or "none" or "detach") { session.Desktop = null; Lines("No window is attached to this session."); return; }
-        var open = CodeDesktop.Windows();
-        if (word.Length == 0)
+        var root = store.SettingsRoot;
+        var words = rest.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string verb = words.Length > 0 ? words[0].ToLowerInvariant() : "";
+        string name = words.Length > 1 ? words[1] : "";
+        switch (verb)
         {
-            var text = string.Concat(open.Select((w, i) => $"{i + 1}. {w}\n"));
-            if (open.Count == 0) text += "No windows of other apps are open.\n";
-            Lines(text + (session.Desktop is { } attached ? "Attached: " + attached.Target + ". /window off detaches it."
-                : "Attach one with /window NUMBER. Mason then reads that window's controls, and asks before pressing or changing anything."));
-            return;
+            case "":
+                var shown = CodeComputerSettings.Load(root).Describe();
+                var session = CodeComputerAllows.For(this.session.Id);
+                if (session.Count > 0) shown += "\nAllowed this session: " + string.Join(", ", session.Select(a => a.Name));
+                Lines(shown + "\n/computer on|off · /computer forget NAME · /computer deny NAME");
+                return;
+            case "on" or "off":
+                CodeComputerSettings.SetEnabled(root, verb == "on");
+                Lines("Computer use: " + verb + (verb == "on" ? ". Mason asks before using each app." : "."));
+                return;
+            case "forget" when name.Length > 0:
+                Lines(CodeComputerSettings.Forget(root, name) ? "Forgot " + name + ". Mason asks again before using it." : "No app called " + name + " is in Always allowed or Denied.");
+                return;
+            case "deny" when name.Length > 0:
+            {
+                var app = CodeComputer.Match(CodeComputerWindows.Shared.RunningApps(), name) ?? CodeComputerWindows.Shared.Installed(name);
+                var settings = CodeComputerSettings.Load(root);
+                var stored = settings.AlwaysAllowed.Concat(settings.Denied).FirstOrDefault(a => a.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (app == null && stored == null) { Lines("No app called " + name + " is open or installed."); return; }
+                var denied = app?.App ?? stored!;
+                CodeComputerSettings.Deny(root, denied);
+                Lines("Denied " + denied.Name + ". Mason never asks for it.");
+                return;
+            }
+            default:
+                Lines("Use /computer, /computer on|off, /computer forget NAME or /computer deny NAME.");
+                return;
         }
-        if (!int.TryParse(word, out var number) || number < 1 || number > open.Count) throw new ArgumentException("Give the number of a window. /window lists them.");
-        session.Desktop = new CodeDesktop(open[number - 1]);
-        Lines("Attached " + open[number - 1] + ". Mason can read its controls, and asks before pressing or changing anything.");
     }
 
     const string EmbeddingsHelp =

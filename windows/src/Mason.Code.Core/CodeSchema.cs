@@ -15,13 +15,11 @@ public static class CodeSchema
         names.Add("enable_tools");
         // harness-parity §10: the plan tool, in every mode.
         names.Add(CodePlanStep.Tool);
-        if(session.Desktop!=null)names.Add("desktop_visual");
         names.Add("search_next");
         // Checking a page is offered in every mode; outside Auto each check is approved first.
         names.Add("check_page");
         // Meaning-based code search is offered whenever the host has a code search model connected.
         if(CodeSemanticIndex.Available)names.Add("semantic_search");
-        if(session.Desktop!=null){names.Add("desktop_observe");if(session.Mode=="build"&&session.Permission!=CodePermission.ReadOnly)names.Add("desktop_act");}
         if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)
         {
             // docs/design/asks.md §2: at Plan the run can ask the user for more access; a helper cannot.
@@ -56,11 +54,12 @@ public static class CodeSchema
         "repository_map"=>"Find ranked definitions, callers, import and test references by identifier or qualified name. C# references are compiler bound. Exact JavaScript, TypeScript and Python declarations can include language-service references. Other matches are labelled as candidates.",
         "semantic_search"=>"Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Uses the connected embeddings model, and its reranker when one is connected. Returns ranked line ranges to read next.",
         "inspect_symbol"=>"Resolve definitions, references or diagnostics at a 1-based source position. TypeScript, JavaScript and Python are answered by services that ship with Mason; other languages by the language server installed for them, which the user is asked about before it starts.",
-        "enable_tools"=>"Load specialized tools for code (repository map, semantic code search when a search model is connected, and symbol navigation), workflows (named tasks and skills), jobs (background processes), browser (interactive project Edge), mcp (registered tools), docs (registered documentation) or web (read HTTPS pages and search the web, when the session has internet).",
-        "computer_use"=>"Operate the project page in disposable offline Edge using a fresh accessibility observation after each click or fill. Supply a workspace HTML path and task.",
-        "desktop_observe"=>"Read the control names and available actions from the native window the user attached for this session.",
-        "desktop_visual"=>"Inspect the attached window with a local vision model. For a canvas operation specify one requested click or drag. Every action needs approval and a fresh matching frame.",
-        "desktop_act"=>"Ask the user to invoke or set a control from the most recent attached-window observation. Receives a fresh observation.",
+        "enable_tools"=>"Load specialized tools for code (repository map, semantic code search when a search model is connected, and symbol navigation), workflows (named tasks and skills), jobs (background processes), browser (browse_page: use a project page in Edge), mcp (registered tools), docs (registered documentation) or web (read HTTPS pages and search the web, when the session has internet).",
+        "browse_page"=>"Operate the project page in disposable offline Edge using a fresh accessibility observation after each click or fill, up to 16 steps. Supply a workspace HTML path and task.",
+        CodeComputer.Tool=>CodeComputerText.ComputerDescription,
+        CodeComputer.FindTool=>CodeComputerText.FindDescription,
+        CodeComputer.ActTool=>CodeComputerText.ActDescription,
+        CodeComputer.AccessTool=>CodeComputerText.AccessDescription,
         "start_job"=>"Start a long-running executable for this run; the user is asked first. Returns a job ID. Read output with poll_job, stop a service before finishing.",
         "poll_job"=>"Read a background job's current output or collect its exit status.",
         "stop_job"=>"Stop this run's owned background job and collect the result.",
@@ -96,7 +95,7 @@ public static class CodeSchema
         "apply_edits"=>"Make several replacements in one file at once: 1–32 {old_text,new_text,replace_all} edits. Nothing is written unless every edit applies. Returns the changed lines, numbered.",
         "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. The user is asked before it runs unless a saved rule allows it.",
         "run_command"=>"Run a program (an .exe, or a .cmd script on PATH such as npm) with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output. The user is asked before it runs unless a saved rule allows it.",
-        "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
+        "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}, {\"action\":\"scroll\",\"dy\":600} (or text/selector to scroll to), {\"action\":\"press\",\"key\":\"Enter\"}, {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"}. The report lists the page's console messages. Use [] to only load the page.",
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
         "suggest_note"=>"Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
         "ask_user"=>CodeAsks.AskDescription,
@@ -187,10 +186,12 @@ public static class CodeSchema
         tools.Add(Tool("read_lines",Fields(("path",Text()),("start",integer),("count",new{type="integer",minimum=1,maximum=200}))));
         tools.Add(Tool("enable_tools",Fields(("group",new{type="string",@enum=new[]{"code","workflows","jobs","browser","mcp","docs","web"}}))));
         tools.Add(Tool("inspect_symbol",Fields(("path",Text()),("line",integer),("column",integer),("mode",new{type="string",@enum=new[]{"definitions","references","diagnostics"}}))));
-        tools.Add(Tool("computer_use",Fields(("path",Text()),("task",Text()))));
-        tools.Add(Tool("desktop_observe",Fields()));
-        tools.Add(Tool("desktop_visual",Fields(("task",Text()))));
-        tools.Add(Tool("desktop_act",Fields(("operation",new{type="string",@enum=new[]{"invoke","set"}}),("id",Text()),("value",Text()))));
+        tools.Add(Tool("browse_page",Fields(("path",Text()),("task",Text()))));
+        // computer-use.md §11.2: the same four tools on every platform.
+        tools.Add(Tool(CodeComputer.Tool,CodeComputer.Schema()));
+        tools.Add(Tool(CodeComputer.FindTool,Optional([("app",Text())],("query",Text()))));
+        tools.Add(Tool(CodeComputer.ActTool,Optional([("id",Text()),("operation",new{type="string",@enum=new[]{"press","set"}})],("value",Text()))));
+        tools.Add(Tool(CodeComputer.AccessTool,Fields(("app",Text()),("reason",new{type="string",minLength=1}))));
         tools.Add(Tool("start_job",Fields(("executable",Text()),("arguments",new{type="array",items=Text(),maxItems=40}),("directory",existingDirectory))));
         tools.Add(Tool("poll_job",Fields(("id",Text()),("wait_ms",new{type="integer",minimum=0,maximum=10000}))));
         tools.Add(Tool("stop_job",Fields(("id",Text()))));

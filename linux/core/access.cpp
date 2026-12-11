@@ -231,7 +231,7 @@ const std::vector<BuiltIn>& built_in() {
         {"docs", "", ""},
         {"workflows", "", ""},
         {"browser", "Browser preview", "Open and check pages of your app"},
-        {"desktop", "Desktop windows", "Read and, with your OK, operate another app"},
+        {"computer", "Computer use", "See and use apps you allow"},
         {"mcp", "", ""},
         {"web", "Web search and pages", ""},
     };

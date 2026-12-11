@@ -57,7 +57,8 @@ public sealed partial class MainWindow
     /// <summary>The answers panel on the message box (asks.md) and the ask the user closed with ✕, so it stays closed.</summary>
     ContentControl askHost = null!; CodeAsk? askClosed = null; FrameworkElement composerBox = null!;
         ComboBox reasoning = null!; Segmented agentMode = null!;
-        var approvalHost = new ContentControl();
+        // Approval cards line up with the message box under them: the same 720 px column, the same left edge.
+        var approvalHost = new ContentControl { MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         TaskCompletionSource<bool>? pendingApproval = null;
         Grid transcriptBody = null!;
         ProgressRing spinner = null!;
@@ -1120,6 +1121,57 @@ public sealed partial class MainWindow
             });
         }
         extraCaptures.Add(("code-checks", () => { CaptureViewer(null); ShowLatestCard(); }));
+        // computer-use.md boards A and C: the ask card for Paint, for Windows Terminal (Click only and its warning), and
+        // the thread's "Used Paint · 4 steps" opened to its lines.
+        // The ordinary approval card in the same host, to compare its alignment with the message box.
+        extraCaptures.Add(("approval-card", () =>
+        {
+            CaptureViewer(null);
+            // The real card (Approve builds it); the capture never answers it.
+            _ = Approve(new CodeApproval("edit_file", "Edit catalog.py", "Adds a cursor parameter to catalog() and keeps the offset API.") { Subject = "catalog.py" }, CancellationToken.None);
+        }));
+        extraCaptures.Add(("computer-ask-paint", () =>
+        {
+            CaptureViewer(null);
+            approvalHost.Content = ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Paint"), "To draw the toolbar icon and save it into the project.")
+                { Title = CodeComputerText.AskTitle("Paint"), Choices = CodeComputerText.Choices, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\mspaint.exe").ToLowerInvariant() }, _ => { });
+        }));
+        extraCaptures.Add(("computer-ask-terminal", () =>
+        {
+            CaptureViewer(null);
+            approvalHost.Content = ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Windows Terminal"), "To read the build output in the open tab.")
+                { Title = CodeComputerText.AskTitle("Windows Terminal"), Choices = CodeComputerText.Choices, Limit = CodeComputer.LimitLine(CodeComputerTier.ClickOnly, "Windows Terminal"), Warning = CodeComputerText.WarnCommands, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe").ToLowerInvariant() }, _ => { });
+        }));
+        extraCaptures.Add(("computer-thread", () =>
+        {
+            approvalHost.Content = null;
+            CaptureViewer(null); if (session == null) return;
+            var used = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Title == "Toolbar icon in Paint") ?? ComputerCaptureSession(session.Workspace);
+            preferences = preferences with { FullStepDetails = true }; workedOpen.Add(0); Select(used, project);
+        }));
+        extraCaptures.Add(("computer-strip", () =>
+        {
+            CaptureViewer(null); approvalHost.Content = null;
+            var strip = new StackPanel { Padding = new Thickness(24), RequestedTheme = root.ActualTheme }; strip.Children.Add(ComputerStripContent("Paint", () => { }, out _));
+            var flyout = new Flyout { Content = strip }; flyout.ShowAt(draft); captureFlyout = (strip, flyout);
+        }));
+        // A session that used Paint: asked, then four actions in two computer calls, then the reply.
+        CodeSession ComputerCaptureSession(string workspace)
+        {
+            var made = NewSession(workspace); made.Title = "Toolbar icon in Paint";
+            var at = DateTimeOffset.UtcNow.AddMinutes(-3);
+            string Steps(params (string Action, string Words)[] steps) => new CodeComputerResult("Paint", steps.Select(s => new CodeComputerStep(s.Action, s.Action + ": " + s.Words, s.Words, CodeComputerStep.Done, "Paint")).ToArray()).Json();
+            made.Turns.Add(new CodeTurn { Role = "user", Text = "Draw a rounded square toolbar icon in Paint and save it as toolbar-icon.png in the project.", FirstActivity = 0 });
+            made.Activities.Add(new CodeActivity { Tool = CodeComputer.AccessTool, At = at, State = "Completed", Arguments = "{\"app\":\"Paint\",\"reason\":\"To draw the toolbar icon.\"}",
+                Result = new CodeComputerResult("Paint", [new(CodeComputer.AccessTool, "request_app_access Paint: allowed for this session (Full)", "Allowed Paint for this session", CodeComputerStep.Done, "Paint")]).Json() });
+            made.Activities.Add(new CodeActivity { Tool = CodeComputer.Tool, At = at.AddSeconds(4), State = "Completed", Arguments = "{\"actions\":[]}",
+                Result = Steps(("screenshot", "Took a screenshot"), ("left_click", "Clicked Rectangle"), ("left_click_drag", "Dragged on the canvas")) });
+            made.Activities.Add(new CodeActivity { Tool = CodeComputer.Tool, At = at.AddSeconds(11), State = "Completed", Arguments = "{\"actions\":[]}",
+                Result = Steps(("key", "Pressed Ctrl+S"), ("type", "Typed toolbar-icon.png")) });
+            made.Turns.Add(new CodeTurn { Role = "assistant", Text = "Drew the icon in Paint and saved it as toolbar-icon.png.", FirstActivity = 3 });
+            made.State = "Completed"; Save();
+            return made;
+        }
         extraCaptures.Add(("code-result", () => { CaptureViewer(null); ShowLatestCard(); }));
         // The review side panel on the Changes tab, the first file selected.
         extraCaptures.Add(("code-review-panel", () => { CaptureViewer(null); OpenPanel("changes"); }));
@@ -1680,7 +1732,7 @@ public sealed partial class MainWindow
                             try { CodeToolRows.Switch(Store.Root, owner.Workspace, row, toggle.IsOn); }
                             catch (Exception error) { state.Text = error.Message; }
                             DispatcherQueue.TryEnqueue(RenderTools);
-                            if (toggle.IsOn && row.Kind == CodeToolRowKind.BuiltIn && row.Tools?.Any(t => t is "computer_use" or "desktop_visual") == true) _ = ExplainLooking(owner, "computerUse");
+                            if (toggle.IsOn && row.Kind == CodeToolRowKind.BuiltIn && row.Tools?.Any(t => t is "browse_page" or "computer") == true) _ = ExplainLooking(owner, "computerUse");
                         };
                         control = toggle;
                     }
@@ -1736,7 +1788,7 @@ public sealed partial class MainWindow
                             case "list": Show(CodeToolRows.Render(CodeToolRows.Groups(Store.Root, owner))); break;
                             case "on" or "off":
                                 Show(CodeToolRows.SwitchCommand(Store.Root, owner, request.Target!, request.Verb == "on")); CountTools();
-                                if (request.Verb == "on" && request.Target is "browser" or "computer_use" or "desktop" or "desktop_visual") _ = ExplainLooking(owner, "computerUse");
+                                if (request.Verb == "on" && request.Target is "browser" or "browse_page" or "computer") _ = ExplainLooking(owner, "computerUse");
                                 break;
                             default:
                                 if (request.Target == null) { Show(CodeToolRows.AddList()); break; }
@@ -2560,6 +2612,17 @@ public sealed partial class MainWindow
             var owner = liveOwner ?? session;
             // Elsewhere: another session, or a background run's thread open in the viewer beside this run.
             bool elsewhere = owner != null && (owner != session || session?.SelectedTab?.StartsWith("run:", StringComparison.Ordinal) == true && session.ViewerVisible);
+            // computer-use.md board A: one app per card, Allow for this session · Always allow · Deny.
+            if (request.Tool == CodeComputer.AccessTool && CodeApprovalChoices.Of(request).Length == 3)
+            {
+                var askCard = ComputerAskCard(request, index => completion.TrySetResult(CodeApprovalChoices.Choose(request, index, 3)));
+                approvalHost.Content = askCard; FadeIn(askCard);
+                var askWindow = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                TaskbarStatus.Show(askWindow, TaskbarStatus.Kind.NeedsYou);
+                Notifications.Show("Mason needs your OK", (owner?.Title ?? "Coding session") + " · " + (CodeApprovalChoices.Title(request) ?? request.Description), askWindow, PoseApproval);
+                try { return await completion.Task; }
+                finally { approvalHost.Content = null; pendingApproval = null; TaskbarStatus.Show(askWindow, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
+            }
             // small-model-harness.md §4: a command shows as the model wrote it, in a monospace box that wraps and scrolls
             // past about eight lines, with where it runs on one small line under it.
             bool isCommand = request.Tool is "run_command" or "run_shell";

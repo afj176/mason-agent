@@ -77,7 +77,6 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
 
 std::string export_session(const Session& session, bool sanitize) {
     Session copy = session;
-    copy.desktop.reset();
     copy.pending_input.clear();
     if (sanitize) {
         const std::string root = session.workspace;

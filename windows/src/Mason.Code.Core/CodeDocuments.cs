@@ -55,7 +55,13 @@ public static class CodeDocuments
         return found;
     }
     public static string RequestImagesNote(IEnumerable<string> paths) => "[The request names images (" + string.Join(", ", paths.Select(Path.GetFileName)) + "), but this model does not declare that it can see images.]";
-    public static string ImagesMessage(IEnumerable<string> paths) => "The images read_file returned: " + string.Join(", ", paths) + ".";
+    public static string ImagesMessage(IEnumerable<string> paths)
+    {
+        var all = paths.ToArray();
+        // computer-use.md §3: a screenshot from computer or check_page is named as one, not as a file read_file returned.
+        if (all.Length > 0 && all.All(p => p is "computer screenshot" or "page screenshot")) return all.Length == 1 ? "The " + all[0] + " (latest)." : "The screenshots: " + string.Join(", ", all) + ".";
+        return "The images read_file returned: " + string.Join(", ", all) + ".";
+    }
 
     /// <summary>Text with numbered lines, from offset for limit lines (2,000 by default), saying how to read on.</summary>
     public static string Numbered(string text, int? offset, int? limit)

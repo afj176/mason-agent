@@ -11,7 +11,7 @@ public sealed record CodeToolInfo(string Name, string Group, string Line, bool C
 /// nobody has to type a tool name. A check fails when the engine can offer a tool that is missing here.</summary>
 public static class CodeToolCatalog
 {
-    public static readonly string[] Groups = ["core", "code", "docs", "workflows", "jobs", "browser", "desktop", "mcp", "web"];
+    public static readonly string[] Groups = ["core", "code", "docs", "workflows", "jobs", "browser", "computer", "mcp", "web"];
 
     public static readonly IReadOnlyList<CodeToolInfo> All =
     [
@@ -56,10 +56,11 @@ public static class CodeToolCatalog
         new("terminal_status", "jobs", "Reads a terminal's recent output"),
         new("terminal_stop", "jobs", "Stops a terminal"),
         new("check_page", "browser", "Loads a project page in a private copy of Edge and checks it"),
-        new("computer_use", "browser", "Uses the project's page in a private copy of Edge"),
-        new("desktop_observe", "desktop", "Reads the controls of the window you attached"),
-        new("desktop_visual", "desktop", "Looks at the window you attached with a vision model"),
-        new("desktop_act", "desktop", "Asks to press or fill a control in the window you attached", Changes: true),
+        new("browse_page", "browser", "Uses the project's page in a private copy of Edge"),
+        new("computer", "computer", "Sees the screen and clicks, types and scrolls in apps you allow", Changes: true),
+        new("app_find", "computer", "Lists the controls of an app you allow"),
+        new("app_act", "computer", "Presses or fills a control of an app you allow", Changes: true),
+        new("request_app_access", "computer", "Asks you before using each app"),
         new("mcp_tools", "mcp", "Lists the tools an MCP server allows"),
         new("mcp_call", "mcp", "Calls an allowed MCP tool, after you approve", Changes: true),
         new("mcp_resources", "mcp", "Lists an MCP server's resources"),

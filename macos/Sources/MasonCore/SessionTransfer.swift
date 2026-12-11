@@ -85,7 +85,7 @@ public enum SessionTransfer {
 
     public static func export(_ session: Session, sanitize: Bool) throws -> Data {
         var copy = session
-        copy.desktop = nil
+
         copy.pendingInput = nil
         if sanitize {
             let root = session.workspace

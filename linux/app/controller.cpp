@@ -172,6 +172,10 @@ void Controller::flush_feed() {
                 state = true;
                 break;
             case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); state = true; break;
+            case AgentEvent::Kind::Computer:
+                computer_app = event.text;
+                computer_changed.emit(computer_app);
+                break;
             case AgentEvent::Kind::Progress: live_progress = event.progress; break;
             case AgentEvent::Kind::Steered: {
                 // A steering message joined the running request: it shows under the request, which keeps running.
@@ -392,25 +396,40 @@ void Controller::import_session(const std::string& path, const std::string& work
     changed.emit();
 }
 
-std::vector<DesktopWindow> Controller::open_windows() {
-    const std::shared_ptr<DesktopAutomation> automation = desktop::system();
+computer::Settings Controller::computer_settings() const { return computer::Settings::load((home().empty() ? data_home() : home())); }
+
+void Controller::set_computer_enabled(bool on) {
     try {
-        if (!automation) throw Error("This build cannot operate windows on this computer.");
-        if (const std::string problem = automation->unavailable(); !problem.empty()) throw Error(problem);
-        return automation->windows();
+        computer::Settings settings = computer_settings();
+        settings.enabled = on;
+        settings.save((home().empty() ? data_home() : home()));
     } catch (const std::exception& error) {
         notice.emit(error.what());
-        return {};
     }
+    changed.emit();
 }
 
-void Controller::attach_window(const std::optional<DesktopWindow>& window) {
-    const Session* current = session();
-    if (!current || !store_ || running) return;
-    Session updated = *current;
-    updated.desktop = window;
-    keep(updated);
-    notice.emit(window ? "Attached " + desktop::label(*window) + ". Mason asks before pressing or changing anything in it." : "No window is attached.");
+void Controller::set_show_hidden_after(bool on) {
+    try {
+        computer::Settings settings = computer_settings();
+        settings.show_hidden_after = on;
+        settings.save((home().empty() ? data_home() : home()));
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
+}
+
+void Controller::forget_computer_app(const std::string& id, bool denied) {
+    try {
+        computer::Settings settings = computer_settings();
+        auto& list = denied ? settings.denied : settings.always_allowed;
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const computer::Settings::Entry& entry) { return entry.id == id; }), list.end());
+        settings.save((home().empty() ? data_home() : home()));
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
 }
 
 void Controller::keep(Session& session) {
@@ -966,6 +985,10 @@ void Controller::send(const std::string& text) {
         if (!*alive) return;
         post([this, working] {
             approval.reset();
+            if (!computer_app.empty()) {
+                computer_app.clear();
+                computer_changed.emit("");
+            }
             replace(working);
             const std::optional<EndingStyle> look = working.ending ? ending_style(working.ending->code) : std::nullopt;
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));

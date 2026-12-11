@@ -282,7 +282,6 @@ public sealed class CodeSession
     [JsonIgnore] public string LiveMessage { get; set; } = "";
     /// <summary>The run in progress, as live rows (live-runs.md). Not saved: a finished turn renders from messages and activities.</summary>
     [JsonIgnore] public CodeLiveTurn? Live { get; set; }
-    [JsonIgnore] public CodeDesktop? Desktop {get;set;}
     /// <summary>harness-speed §3: each file's text as the model last saw it in the current request (read, write or edit
     /// result). An edit or overwrite is refused only when the file changed on disk since then. Kept across Continue.</summary>
     [JsonIgnore] internal Dictionary<string,string> Seen { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -553,6 +552,10 @@ public interface ICodeModel
     Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation);
 }
 public sealed record CodeApproval(string Tool, string Description, string Detail){public string? Jpeg {get;init;}
+    /// <summary>computer-use.md board A: the app's limit ("View only: …", "Click only: …"), shown under the reason.</summary>
+    public string? Limit {get;init;}
+    /// <summary>computer-use.md board A: a warning in amber ("Can run commands on your computer.").</summary>
+    public string? Warning {get;init;}
     /// <summary>What an approval rule matches: the command line, relative path or MCP server/tool. Defaults to the description.</summary>
     public string? Subject {get;init;}
     public string RuleSubject => Subject ?? Description;

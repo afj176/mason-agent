@@ -50,6 +50,7 @@ public sealed partial class MainWindow : Window
         // Every animation checks the Windows animation setting and this app preference (MainWindow.Chrome.cs, Fluent.cs).
         Fluent.ReducedMotion = () => preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement();
+        WatchComputerUse(); extraCaptures.Add(("settings-computer-use", OpenComputerSettings));
 
         // docs/design/thread-first.md §1: a 40 px title bar, then the sidebar beside the page in the centre.
         root.RowDefinitions.Add(new() { Height = GridLength.Auto });

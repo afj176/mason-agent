@@ -283,11 +283,16 @@ public:
     void export_session(const std::string& id, const std::string& path, bool sanitize);
     void import_session(const std::string& path, const std::string& workspace);
 
-    // ---- an attached window ----
-    /// The windows of other apps, or none when the accessibility service is not answering.
-    std::vector<DesktopWindow> open_windows();
-    /// Attaches a window to the session, or detaches with nothing.
-    void attach_window(const std::optional<DesktopWindow>& window);
+    // ---- computer use (docs/design/computer-use.md) ----
+    /// The app Mason is using now, for the strip "Mason is using Paint · Esc to stop"; empty when it is not.
+    std::string computer_app;
+    sigc::signal<void(const std::string&)> computer_changed;
+    /// Settings › Computer use, stored in computer-use.json.
+    computer::Settings computer_settings() const;
+    void set_computer_enabled(bool on);
+    void set_show_hidden_after(bool on);
+    /// Removes an app from Always-allowed apps or Denied apps.
+    void forget_computer_app(const std::string& id, bool denied);
 
     // ---- chat ----
     const std::vector<ChatConversation>& chats() const { return chats_; }

@@ -15,6 +15,7 @@
 #include "navigation.hpp"
 #include "planning.hpp"
 #include "roles.hpp"
+#include "browse.hpp"
 #include "bundles.hpp"
 #include "chat.hpp"
 #include "notes.hpp"
@@ -492,81 +493,87 @@ const std::vector<ToolSpec>& Agent::mcp_tools() {
     return list;
 }
 
-std::vector<ToolSpec> Agent::desktop_tools(const Session& session, bool available) {
-    if (!available || !session.desktop) return {};
-    const json text = {{"type", "string"}};
-    std::vector<ToolSpec> list = {{"desktop_observe", "Read the control names and available actions from the window the user attached to this session.",
-                                   json{{"type", "object"}, {"properties", json::object()}, {"required", json::array()}, {"additionalProperties", false}}}};
-    list.push_back({"desktop_visual", "Look at a picture of the attached window with the vision model, for things its controls do not name: a canvas, a chart, a drawing. Describe what to look for, or one click or drag to make; a click or drag asks the user first and happens only if the window still looks the same.",
-                    json{{"type", "object"}, {"properties", {{"task", text}}}, {"required", {"task"}}, {"additionalProperties", false}}});
-    if (session.ask_only || session.permission == Permission::ReadOnly) return list;
-    list.push_back({"desktop_act", "Ask the user to invoke (press) or set a control from the most recent observation of the attached window. Returns a fresh observation. value is the text to set; use an empty string with invoke.",
-                    json{{"type", "object"}, {"properties", {{"operation", {{"type", "string"}, {"enum", {"invoke", "set"}}}}, {"id", text}, {"value", text}}}, {"required", {"operation", "id", "value"}}, {"additionalProperties", false}}});
-    return list;
+std::vector<ToolSpec> Agent::computer_tools(const Session& session, const fs::path& home, bool available) {
+    if (!available) return {};
+    return computer::tools(computer::Settings::load(home).enabled, session.ask_only || session.permission == Permission::ReadOnly);
 }
 
-std::optional<std::pair<std::string, std::string>> Agent::perform_desktop(const ToolCall& call, const json& arguments, Session& session, const CancelToken& cancel) {
-    using Outcome = std::pair<std::string, std::string>;
-    if (call.name != "desktop_observe" && call.name != "desktop_act" && call.name != "desktop_visual") return std::nullopt;
-    if (!session.desktop) throw Error("No window is attached to this session.");
-    const std::shared_ptr<DesktopAutomation> automation = desktop_automation();
-    if (!automation) throw Error("This build cannot operate windows on this computer.");
-    if (const std::string problem = automation->unavailable(); !problem.empty()) throw Error(problem);
-    const DesktopWindow window = *session.desktop;
-    if (call.name == "desktop_visual") {
-        const std::string task = trim(arguments.contains("task") && arguments["task"].is_string() ? arguments["task"].get<std::string>() : "");
-        if (task.empty() || utf8_length(task) > 2000) throw Error("desktop_visual needs a task of up to 2,000 characters.");
-        std::shared_ptr<DesktopVision> seer = vision_;
-        if (!seer) {
-            // The model chosen for pictures, or else the one doing the work.
-            const std::optional<ModelEndpoint> chosen = roles::load(store_.home()).visual;
-            if (const std::optional<ModelEndpoint> endpoint = chosen ? chosen : roles::endpoint_of(model_)) seer = std::make_shared<ModelVision>(*endpoint);
+std::string Agent::perform_computer(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state) {
+    const bool plan = session.ask_only || session.permission == Permission::ReadOnly;
+    // The thread's step lines (docs/design/computer-use.md §11.4): the app on the first line, then one line a step.
+    const auto steps = [&](const std::string& app, const std::vector<std::string>& lines) { activity.subject = app + "\n" + join(lines, "\n"); };
+    computer_session_ = &session;
+    try {
+        if (!computer::Settings::load(store_.home()).enabled) {
+            state = "failed";
+            steps("", {std::string("✕ ") + computer::kOff});
+            return computer::kOff;
         }
-        if (!seer) throw Error("No vision model is available to look at the window.");
-        const std::optional<DesktopFrame> frame = automation->frame(window);
-        if (!frame) throw Error("This computer cannot take a picture of that window.");
-        emit_({AgentEvent::Kind::Status, "Looking at " + window.app, {}});
-        const PixelDecision decision = seer->see(task, *frame, cancel);
-        if (decision.action == "none") return Outcome{"completed", "Seen in " + desktop::label(window) + ": " + decision.observation};
-        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Clicking in the attached window") + access_tools::kNeedsChanges + " The model saw: " + decision.observation);
-        const std::string at = "(" + std::to_string(decision.x) + ", " + std::to_string(decision.y) + ")";
-        const std::string what = decision.action == "click" ? "Click at " + at : "Drag from " + at + " to (" + std::to_string(decision.end_x) + ", " + std::to_string(decision.end_y) + ")";
-        if (!approve_({call.name, what + " in " + desktop::label(window), "The vision model saw: " + decision.observation + "\nThis acts on another app's window, outside the project and outside the sandbox.", "window " + window.app})) {
-            return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
+        const std::shared_ptr<computer::Driver> driver = computer_driver();
+        if (!driver) throw Error("This build of Mason cannot use apps on this computer.");
+        if (!computer_run_) {
+            const CancelToken stop = caller_cancel_ ? caller_cancel_ : cancel;
+            computer_run_ = std::make_unique<computer::Run>(
+                driver, store_.home(), session.id,
+                [this](const std::string& title, const std::string& detail, const std::vector<std::string>& choices) -> int {
+                    if (unattended || !computer_session_) return -1;
+                    ApprovalRequest request{"request_app_access", title, detail, title};
+                    request.choices = choices;
+                    request.chosen = std::make_shared<int>(-1);
+                    request.heading = title;
+                    if (computer_run_) request.icon = computer_run_->asking_icon;
+                    const bool answered = allowed(request, *computer_session_);
+                    // Esc, Stop or a bare no from an approver that knows nothing of choices is the last choice.
+                    if (*request.chosen < 0) return answered ? 0 : static_cast<int>(choices.size()) - 1;
+                    return *request.chosen;
+                },
+                [this](const std::string& app) { emit_({AgentEvent::Kind::Computer, app, {}}); });
+            computer_run_->on_escape = [stop] { if (stop) stop->store(true); };
         }
-        // The point was chosen on one picture; it is only used while the window still shows that picture.
-        const std::optional<DesktopFrame> again = automation->frame(window);
-        if (!again || again->hash() != frame->hash()) return Outcome{"failed", "The window changed before the " + decision.action + " could be made, so nothing was done. Look again."};
-        automation->pointer(window, decision.action, decision.x, decision.y, decision.end_x, decision.end_y);
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        try {
-            last_observation_ = automation->observe(window);
-        } catch (const std::exception&) {
-            last_observation_.clear();
+        computer_run_->shots_folder = !computer_shots_.empty() ? computer_shots_ : store_.home() / "computer-shots" / session.id;
+        computer::Run& run = *computer_run_;
+        if (call.name == "computer") {
+            std::shared_ptr<computer::Seer> seer = seer_;
+            if (!seer) {
+                if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) seer = std::make_shared<computer::ModelSeer>(*visual);
+            }
+            const bool images = model_reads_images();
+            emit_({AgentEvent::Kind::Status, "Using the computer", {}});
+            const computer::Outcome out = run.computer(arguments, plan, images, seer.get(), cancel);
+            if (images && !out.png.empty()) {
+                pending_images_.push_back("data:image/png;base64," + computer::base64(out.png));
+                pending_image_names_.push_back("screenshot.png");
+            }
+            if (!out.png.empty()) activity.image = run.last_shot;
+            steps(out.app, out.steps);
+            state = out.failed > 0 ? "failed" : "completed";
+            if (out.stopped && cancel) cancel->store(true);
+            return out.text;
         }
-        return Outcome{"completed", what + " was made. Before it, the model saw: " + decision.observation + "\n" + desktop::report(window, last_observation_)};
+        std::string step, app;
+        std::string said;
+        if (call.name == "request_app_access") {
+            said = run.request(arguments, unattended, step, app);
+            state = starts_with(said, "Refused") ? "denied" : "completed";
+        } else if (call.name == "app_find") {
+            said = run.find(arguments);
+            app = run.using_app();
+            step = "Read the controls of " + app;
+            state = "completed";
+        } else {
+            said = run.act(arguments, plan, step);
+            app = run.using_app();
+            state = "completed";
+        }
+        steps(app, {step});
+        return said;
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception& error) {
+        state = "failed";
+        steps(arguments.is_object() && arguments.contains("app") && arguments["app"].is_string() ? arguments["app"].get<std::string>() : "", {std::string("✕ ") + error.what()});
+        return error.what();
     }
-    if (call.name == "desktop_act") {
-        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Acting on the attached window") + access_tools::kNeedsChanges);
-        const auto field = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
-        const std::string operation = field("operation"), id = field("id"), value = field("value");
-        if ((operation != "invoke" && operation != "set") || id.empty()) throw Error("desktop_act needs an operation (invoke or set) and the id of a control from the latest observation.");
-        if (utf8_length(value) > 1200) throw Error("A value can be up to 1,200 characters.");
-        const auto control = std::find_if(last_observation_.begin(), last_observation_.end(), [&](const DesktopControl& each) { return each.id == id; });
-        if (control == last_observation_.end()) throw Error("Observe the window first, then use the id of a control from that observation.");
-        if (operation == "invoke" ? !control->can_press : !control->can_set) throw Error(id + " does not accept " + operation + ".");
-        // Acting on another app is outside the project and the sandbox, so it asks every time, in every mode.
-        const std::string named = control->role + " " + (control->name.empty() ? id : "“" + control->name + "”");
-        const std::string what = operation == "invoke" ? "Press " + named : "Set " + named + " to “" + utf8_prefix(value, 200) + "”";
-        if (!approve_({call.name, what + " in " + desktop::label(window), "This acts on another app's window, outside the project and outside the sandbox.", "window " + window.app})) {
-            return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
-        }
-        automation->act(window, id, operation, value);
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    }
-    emit_({AgentEvent::Kind::Status, "Reading " + window.app, {}});
-    last_observation_ = automation->observe(window);
-    return Outcome{"completed", desktop::report(window, last_observation_)};
 }
 
 std::shared_ptr<SemanticModels> Agent::semantic_models() const {
@@ -651,8 +658,13 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
                         schema({{"query", text}, {"path", {{"type", "string"}, {"description", "Folder to search, relative to the project. Use . for the whole project."}}}}, {"query", "path"})});
     }
     if (!browser::find().empty()) {
-        list.push_back({"check_page", "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
+        list.push_back({"check_page", "Load one of the project's HTML pages in a real browser and report what it shows, its console messages and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}, {\"action\":\"scroll\",\"selector\":\"#list\"} or {\"action\":\"scroll\",\"y\":400}, {\"action\":\"press\",\"key\":\"Enter\"} (to the focused element, or one named by text or selector), {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"} (a picture of the page after the steps, for a model that reads images). Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                         schema({{"path", text}, {"steps_json", text}}, {"path", "steps_json"})});
+        // Windows' page task tool, on Linux too (computer-use.md §6). Auto and Full access only, as on Windows.
+        if (!session.ask_only && (session.permission == Permission::Auto || session.permission == Permission::FullAccess)) {
+            list.push_back({"browse_page", "Carry out a task on one of the project's HTML pages in a real browser, a step at a time (at most 16), and say what came of it. path is the page; task says what to do and what to check. The final picture of the page goes to the visual model, which checks the answer.",
+                            schema({{"path", text}, {"task", text}}, {"path", "task"})});
+        }
     }
     if (bundles::has_documents(home, workspace)) list.push_back({"read_documentation", "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", schema({{"query", text}}, {"query"})});
     if (!skills::list(workspace, home).empty()) list.push_back({"read_skill", "Read the project's instructions for one kind of work, by skill name.", schema({{"name", text}}, {"name"})});
@@ -674,8 +686,11 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
     std::vector<ToolSpec> offered = tools();
     const std::vector<ToolSpec> extra = extra_tools(session, workspace, semantic_models() != nullptr, static_cast<bool>(present_), store_.home());
     offered.insert(offered.end(), extra.begin(), extra.end());
-    const std::vector<ToolSpec> window = desktop_tools(session, desktop_automation() != nullptr);
-    offered.insert(offered.end(), window.begin(), window.end());
+    // Computer use (docs/design/computer-use.md §11.2): only when it is on, and never for a helper.
+    if (depth_ == 0) {
+        const std::vector<ToolSpec> computer = computer_tools(session, store_.home(), computer_driver() != nullptr);
+        offered.insert(offered.end(), computer.begin(), computer.end());
+    }
     if (const std::vector<McpServer> servers = mcp::enabled(store_.home()); !servers.empty()) {
         offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
         // docs/design/harness-parity.md §11: each allowed MCP tool is also a native function with the server's schema.
@@ -830,8 +845,42 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             if (!allowed({call.name, "Check " + *path + " in a browser", detail, *path}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
         }
         emit_({AgentEvent::Kind::Status, "Checking " + *path + " in a browser", {}});
-        const browser::Result result = browser::run(workspace, *path, steps, cancel);
-        return Outcome{result.passed() ? "completed" : "failed", browser::report(result, *path)};
+        // A screenshot step returns the page as a picture to a model that reads images (computer-use.md §6).
+        const bool picture = browser::wants_screenshot(steps);
+        const fs::path shot = picture ? fs::temp_directory_path() / ("mason-page-" + new_id().substr(0, 12) + ".png") : fs::path();
+        const browser::Result result = browser::run(workspace, *path, steps, cancel, shot);
+        std::string said = browser::report(result, *path);
+        if (picture) {
+            std::error_code failure;
+            if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 4 * 1024 * 1024) {
+                if (model_reads_images()) {
+                    pending_images_.push_back("data:image/png;base64," + computer::base64(read_file(shot)));
+                    pending_image_names_.push_back(*path + ".png");
+                    said += "\nThe picture of the page goes with this result.";
+                } else {
+                    said += "\nThis model does not read images, so the picture of the page is not shown.";
+                }
+            }
+            fs::remove(shot, failure);
+        }
+        return Outcome{result.passed() ? "completed" : "failed", said};
+    }
+    if (call.name == "browse_page") {
+        // The page task tool (computer-use.md §6; Windows' former computer_use): the same model works the page step by
+        // step in a headless browser, and the final picture goes to the visual model, which judges the answer.
+        if (session.permission != Permission::Auto && session.permission != Permission::FullAccess) throw Error("This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.");
+        const auto path = text("path");
+        const std::string task = trim(text("task").value_or(""));
+        if (!path || task.empty()) throw Error("browse_page needs the path of an HTML file in the project and a task.");
+        emit_({AgentEvent::Kind::Status, "Working on " + *path + " in a browser", {}});
+        const ModelRoles chosen_roles = roles::load(store_.home());
+        std::unique_ptr<OpenAIClient> visual = chosen_roles.visual ? std::make_unique<OpenAIClient>(*chosen_roles.visual) : nullptr;
+        const BrowseOutcome outcome = browse::run(workspace, *path, task, model_, 16, cancel, visual.get(), visual != nullptr);
+        std::string said = std::string(outcome.completed ? "Done" : "Not done") + " in " + std::to_string(outcome.turns) + (outcome.turns == 1 ? " step" : " steps") + ": " + outcome.answer;
+        if (outcome.reviewed) said += "\nThe visual model " + std::string(outcome.supported ? "found the answer supported by the page." : "did not find the answer supported by the page.") + (outcome.review.empty() ? "" : " " + outcome.review);
+        if (!outcome.steps.empty()) said += "\nSteps: " + outcome.steps.dump();
+        if (!outcome.errors.empty()) said += "\nScript errors:\n  " + join(outcome.errors, "\n  ");
+        return Outcome{outcome.completed ? "completed" : "failed", said};
     }
     if (call.name == "git_status") {
         std::error_code failure;
@@ -1148,7 +1197,15 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             }
         });
         const size_t turns_before = session.turns.size();
-        run_turn(session, input, turn);
+        caller_cancel_ = cancel;
+        {
+            // Other apps come back, the Esc watch and the strip end, when the request ends (computer-use.md §11.5).
+            struct EndComputer {
+                Agent* agent;
+                ~EndComputer() { agent->computer_run_.reset(); agent->computer_session_ = nullptr; }
+            } end_computer{this};
+            run_turn(session, input, turn);
+        }
         finished.store(true);
         relay.join();
         // What the model has read carries to the session's next request, even on a new agent.
@@ -1368,7 +1425,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     policy_ = policies::load(store_.home(), workspace->root());
     std::vector<ToolSpec> offered = offered_tools(session, *workspace);
     // The browser check only when the request is about a page (agent-loop.md §5), so its description is not in every request.
-    if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page"; }), offered.end());
+    if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page" || tool.name == "browse_page"; }), offered.end());
     // A tool the user's policy switches off is not offered at all.
     if (policy_) {
         offered.erase(std::remove_if(offered.begin(), offered.end(), [&](const ToolSpec& tool) { return std::find(policy_->disabled_tools.begin(), policy_->disabled_tools.end(), tool.name) != policy_->disabled_tools.end(); }),
@@ -1407,7 +1464,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // folders' files join the first time the model works there.
     instructions_seen_.clear();
     if (const std::string layered = instructions::context(workspace->root(), home_dir(), &instructions_seen_); !layered.empty()) prompt += "\n\n" + layered;
-    last_observation_.clear();
     // The system message stays the same for the whole session (docs/design/agent-loop.md §3), so a follow-up only
     // processes its new message. What changes per request (notes, the plan, milestones, an attached window) goes at the
     // start of that request's user message instead.
@@ -1415,7 +1471,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     if (const std::string notes = project_notes::context(store_.home(), *workspace); !notes.empty()) request_context += notes + "\n";
     if (!session.plan_steps.empty()) request_context += "Your plan so far (update it with update_plan):\n" + plan_text(session.plan_steps) + "\n";
     if (!session.milestones.empty()) request_context += milestones::context(*workspace, session.milestones) + "\n";
-    if (session.desktop && desktop_automation()) request_context += "The user attached a window of another app: " + desktop::label(*session.desktop) + ". Read it with desktop_observe; use desktop_visual for what its controls do not name. Acting on it asks the user each time.\n";
+    // Computer use (§2): the order Claude uses, or where to turn it on.
+    if (depth_ == 0 && computer_driver()) {
+        if (computer::Settings::load(store_.home()).enabled) request_context += "To use apps on this computer, prefer your own tools first, then commands, then the browser tools (check_page, browse_page); use computer only for apps nothing else can reach. Call request_app_access before the first action in an app, then take a screenshot.\n";
+        else if (const std::string asked = to_lower(request); asked.find("computer") != std::string::npos || asked.find(" app") != std::string::npos || asked.find("window") != std::string::npos) request_context += std::string(computer::kOff) + "\n";
+    }
     if (!session.messages.empty() && session.messages.front().role == "system") session.messages.front().content = prompt;
     else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
     // Hooks (docs/design/harness-parity.md §12): the user's run as they are; the project's are asked about once, and
@@ -2124,6 +2184,7 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
 }
 
 bool Agent::model_reads_images() {
+    if (reads_images_override) return *reads_images_override;
     try {
         const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model_);
         if (!endpoint) return false;
@@ -2486,6 +2547,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     Activity activity;
     activity.tool = call.name;
     activity.subject = call_subject(arguments);
+    // A computer use step's subject is its app, then its step lines when it ends (computer-use.md §11.4).
+    if (computer::is_tool(call.name)) activity.subject = arguments.contains("app") && arguments["app"].is_string() ? arguments["app"].get<std::string>() : "";
     session.activities.push_back(activity);
     const size_t slot = session.activities.size() - 1;
     emit_({AgentEvent::Kind::ActivityStarted, "", activity});
@@ -2998,13 +3061,17 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const std::string said = perform_web(call, arguments, session, activity, cancel, state);
             return finish(state, said);
         }
+        if (computer::is_tool(call.name)) {
+            std::string state;
+            const std::string said = perform_computer(call, arguments, session, activity, cancel, state);
+            return finish(state, said);
+        }
         stepped_out_ = false;
         if (const auto extra = perform_extra(call, arguments, workspace, session, cancel)) {
             // run_command that ran outside the sandbox with the user's OK says so on its step.
             if (stepped_out_) activity.subject = step_out::receipt(activity.subject);
             return finish(extra->first, extra->second);
         }
-        if (const auto window = perform_desktop(call, arguments, session, cancel)) return finish(window->first, window->second);
         throw Error("Unknown tool " + call.name + ". Use one of: " + join(offered_names_, ", "));
     } catch (const Cancelled&) {
         finish("failed", timed_out_ ? "Stopped at the request's time limit." : "Stopped by the user.");
