@@ -691,6 +691,12 @@ public enum DesignRecord {
                 session.turns[last].changes.append(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil))
             }
             changed.append(path)
+            // A user change of a frame is a version of it, and the frame is not checked until Mason looks again
+            // (design-live.md §1, §5).
+            if let new, DesignState.isFramePath(path, root: DesignState.root(workspace)) {
+                DesignVersions.save(workspace, frame: path, content: new, who: "you", request: note)
+                DesignChecks.wrote(&session, path)
+            }
         }
         if !changed.isEmpty { DesignHub.shared.post(workspace: session.workspace, paths: changed) }
         return changed
@@ -727,6 +733,8 @@ public enum DesignRecord {
         guard let original = state.frame(pick)?.variantOf else { throw MasonError("\(pick) is not a variant.") }
         let involved = [original] + state.frames.filter { $0.variantOf == original }.map(\.path)
         let before = read(workspace, involved)
+        // What Keep this one replaces is saved as versions first, so nothing a variant did is lost (design-live.md §5).
+        for path in involved { if let text = before[path] ?? nil { DesignVersions.save(workspace, frame: path, content: text, who: path == pick ? "mason" : "you", request: DesignWords.keepThisOne) } }
         let moves = try DesignVariants.keep(workspace, chosen: pick, state: state)
         let paths = involved + moves.map(\.to).filter { !involved.contains($0) }
         record(&session, workspace: workspace, before: before, paths: paths, note: DesignWords.keepThisOne + ": " + DesignState.name(of: pick))
@@ -911,8 +919,13 @@ public enum DesignVariants {
 /// The design cards at the end of a run: "Drew N frames" and "Made the … design system". Built from the run's changes
 /// and the design state, so the card, the tab and `/design` agree.
 public struct DesignCard: Equatable, Sendable {
-    public enum Kind: String, Sendable { case frames, system }
-    public struct Row: Equatable, Sendable { public var path: String; public var name: String; public var size: String }
+    public enum Kind: String, Sendable { case frames, system, review }
+    public struct Row: Equatable, Sendable {
+        public var path: String; public var name: String; public var size: String
+        /// `✓ Checked`, `2 issues` or `Not checked` (design-live.md §1); nil when this session has no record of the frame.
+        public var check: String? = nil
+        public var caption: DesignFrameCheck.Caption? = nil
+    }
     public struct Swatch: Equatable, Sendable { public var name: String; public var value: String }
     public var kind: Kind
     public var headline: String
@@ -939,13 +952,21 @@ public struct DesignCard: Equatable, Sendable {
         turn.changes.contains { !DesignState.isFramePath($0.path, root: state.root) }
     }
 
-    public static func cards(_ turn: Turn, state: DesignState, workspace: Workspace?) -> [DesignCard] {
+    public static func cards(_ turn: Turn, state: DesignState, workspace: Workspace?, session: Session? = nil) -> [DesignCard] {
         var cards: [DesignCard] = []
         let frames = framesWritten(turn, state: state)
         if !frames.isEmpty {
             var card = DesignCard(kind: .frames, headline: DesignWords.drew(frames.count), line: DesignWords.systemLine(state.system?.name), action: DesignWords.openInDesign)
-            card.rows = frames.map { Row(path: $0.path, name: $0.name, size: $0.size) }
+            card.rows = frames.map { frame in
+                let check = DesignChecks.caption(session, frame: frame.path)
+                return Row(path: frame.path, name: frame.name, size: frame.size, check: check?.captionText, caption: check?.caption)
+            }
             card.focus = frames.first?.path
+            cards.append(card)
+        }
+        // A design system read from the project waits for its review (design-live.md §4).
+        if !turn.undone, let workspace, turn.changes.contains(where: { $0.path.hasPrefix(DesignProposal.folder + "/") && !$0.deleted }),
+           let card = DesignProposal.reviewCard(workspace, session: session) {
             cards.append(card)
         }
         if !turn.undone, let system = state.systems.first(where: { system in
@@ -1116,21 +1137,94 @@ public enum DesignFrameScript {
           }
           function text(element) { return String(element.innerText || element.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 200); }
           function post(message) { try { window.webkit.messageHandlers.mason.postMessage(JSON.stringify(message)); } catch (e) {} }
+          var markColor = '#e8590c';
           function mark(element) {
             if (!element) { if (box) box.style.display = 'none'; return; }
             if (!box) {
               box = document.createElement('div');
-              box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #e8590c;border-radius:2px;box-sizing:border-box';
+              box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid ' + markColor + ';border-radius:2px;box-sizing:border-box';
               (document.body || document.documentElement).appendChild(box);
             }
             var place = element.getBoundingClientRect();
             box.style.display = 'block';
             box.style.left = place.left + 'px'; box.style.top = place.top + 'px'; box.style.width = place.width + 'px'; box.style.height = place.height + 'px';
           }
+          // Select (design-live.md §3): the element's short name, its computed values and the tokens they come from.
+          var props = ['font-family','font-size','font-weight','line-height','color','width','height','padding','margin','gap','border-radius','border','background-color','box-shadow','opacity','display','flex-direction','align-items','justify-content'];
+          function short(e) {
+            if (!e || e.nodeType !== 1) return '';
+            if (e.id) return '#' + e.id;
+            var cls = typeof e.className === 'string' ? e.className.trim().split(/\s+/).filter(Boolean)[0] : '';
+            return e.tagName.toLowerCase() + (cls ? '.' + cls : '');
+          }
+          function tokensOf(e) {
+            var found = {}, sheets = document.styleSheets;
+            function look(style) { for (var i = 0; i < props.length; i++) { var v = style.getPropertyValue(props[i]); var m = /var\(\s*(--[\w-]+)/.exec(v || ''); if (m) found[props[i]] = m[1]; } }
+            for (var s = 0; s < sheets.length; s++) {
+              var rules; try { rules = sheets[s].cssRules; } catch (x) { continue; }
+              for (var r = 0; rules && r < rules.length; r++) { var rule = rules[r]; try { if (rule.selectorText && e.matches(rule.selectorText)) look(rule.style); } catch (x) {} }
+            }
+            look(e.style);
+            return found;
+          }
+          function selected(e) {
+            var cs = getComputedStyle(e), styles = {}, b = e.getBoundingClientRect();
+            for (var i = 0; i < props.length; i++) styles[props[i]] = cs.getPropertyValue(props[i]);
+            return { selector: selector(e), label: short(e), tag: e.tagName.toLowerCase(), id: e.id || '', text: text(e).slice(0, 80), styles: styles, tokens: tokensOf(e),
+                     x: Math.round(b.left + window.scrollX), y: Math.round(b.top + window.scrollY), w: Math.round(b.width), h: Math.round(b.height) };
+          }
+          var chosen = [], outlines = [], drag = null, band = null, dragged = false;
+          function outline(list) {
+            outlines.forEach(function (o) { o.remove(); }); outlines = [];
+            list.forEach(function (e) {
+              var b = e.getBoundingClientRect(), o = document.createElement('div');
+              o.style.cssText = 'position:absolute;pointer-events:none;z-index:2147483646;border:2px solid ' + markColor + ';box-sizing:border-box;left:' + (b.left + window.scrollX) + 'px;top:' + (b.top + window.scrollY) + 'px;width:' + b.width + 'px;height:' + b.height + 'px';
+              var tag = document.createElement('span');
+              tag.textContent = short(e) + ' · ' + Math.round(b.width) + '×' + Math.round(b.height);
+              tag.style.cssText = 'position:absolute;left:100%;top:0;margin-left:6px;white-space:nowrap;font:600 11px ui-monospace,monospace;background:' + markColor + ';color:#fff;padding:2px 5px;border-radius:3px';
+              o.appendChild(tag);
+              (document.body || document.documentElement).appendChild(o); outlines.push(o);
+            });
+          }
+          document.addEventListener('mousedown', function (event) {
+            if (tool !== 'select') return;
+            drag = { x: event.clientX, y: event.clientY }; dragged = false;
+          }, true);
+          document.addEventListener('mousemove', function (event) {
+            if (tool !== 'select' || !drag) return;
+            var w = event.clientX - drag.x, h = event.clientY - drag.y;
+            if (!dragged && Math.abs(w) + Math.abs(h) < 6) return;
+            dragged = true;
+            if (!band) { band = document.createElement('div'); band.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:1px dashed ' + markColor + ';background:transparent'; (document.body || document.documentElement).appendChild(band); }
+            band.style.left = Math.min(drag.x, event.clientX) + 'px'; band.style.top = Math.min(drag.y, event.clientY) + 'px';
+            band.style.width = Math.abs(w) + 'px'; band.style.height = Math.abs(h) + 'px';
+          }, true);
+          document.addEventListener('mouseup', function (event) {
+            if (tool !== 'select' || !drag) return;
+            var start = drag; drag = null;
+            if (band) { band.remove(); band = null; }
+            if (!dragged) return;
+            var left = Math.min(start.x, event.clientX), right = Math.max(start.x, event.clientX), top = Math.min(start.y, event.clientY), bottom = Math.max(start.y, event.clientY);
+            var all = document.body ? document.body.querySelectorAll('*') : [], picked = [];
+            for (var i = 0; i < all.length && picked.length < 20; i++) {
+              var e = all[i], b = e.getBoundingClientRect();
+              if (b.width < 1 || b.height < 1 || b.left < left || b.right > right || b.top < top || b.bottom > bottom) continue;
+              if (picked.some(function (p) { return p.contains(e); })) continue;
+              picked.push(e);
+            }
+            if (picked.length) { chosen = picked; outline(picked); post({ kind: 'select', items: picked.map(selected) }); }
+          }, true);
           document.addEventListener('mouseover', function (event) { if (tool !== 'none') mark(event.target); }, true);
           document.addEventListener('click', function (event) {
             if (tool === 'none') return;
             var element = event.target;
+            if (tool === 'select') {
+              event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
+              if (dragged) { dragged = false; return; }
+              chosen = [element]; outline(chosen); mark(null);
+              post({ kind: 'select', items: [selected(element)] });
+              return;
+            }
             if (tool === 'text' && element.isContentEditable) return;
             event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
             var x = Math.round(event.clientX + window.scrollX), y = Math.round(event.clientY + window.scrollY);
@@ -1154,9 +1248,28 @@ public enum DesignFrameScript {
             if (event.key === 'Enter' && !event.shiftKey && document.activeElement && document.activeElement.isContentEditable) { event.preventDefault(); document.activeElement.blur(); }
           }, true);
           window.__masonDesign = {
-            use: function (name) { tool = name; if (name === 'none') mark(null); },
+            use: function (name) { tool = name; if (name === 'none') mark(null); if (name !== 'select') outline([]); },
             set: function (name, value) { document.documentElement.style.setProperty(name, value); },
-            reset: function (name) { document.documentElement.style.removeProperty(name); }
+            reset: function (name) { document.documentElement.style.removeProperty(name); },
+            // Select's adjustments, live on the frame and never written to it.
+            style: function (sel, name, value) { try { var e = document.querySelector(sel); if (e) { e.style.setProperty(name, value); if (chosen.indexOf(e) >= 0) outline(chosen); } } catch (x) {} },
+            unstyle: function (sel, name) { try { var e = document.querySelector(sel); if (e) e.style.removeProperty(name); } catch (x) {} },
+            // Draw: the frame's visible elements with their selector, own text and box (frame CSS pixels), so the host
+            // names a mark by the same rule on every platform.
+            elements: function () {
+              var all = document.body ? document.body.querySelectorAll('*') : [], out = [];
+              for (var i = 0; i < all.length && out.length < 3000; i++) {
+                var e = all[i], b = e.getBoundingClientRect();
+                if (b.width < 1 || b.height < 1) continue;
+                var own = '';
+                for (var c = e.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) own += c.nodeValue;
+                out.push({ selector: selector(e), text: own.replace(/\s+/g, ' ').trim().slice(0, 80),
+                           x: b.left + window.scrollX, y: b.top + window.scrollY, w: b.width, h: b.height });
+              }
+              return out;
+            },
+            // The theme's light-mode accent, for Select's outline (design-live.md §3).
+            accent: function (color) { markColor = color; if (chosen.length) outline(chosen); }
           };
         })();
         """#
@@ -1167,11 +1280,23 @@ public enum DesignFrameScript {
         case pick(selector: String, text: String, description: String, x: Double, y: Double)
         /// Edit text: an element's text was changed in place.
         case text(selector: String, description: String, old: String, new: String, x: Double, y: Double)
+        /// Select: one element clicked, or several dragged around (design-live.md §3).
+        case select([DesignSelection])
+        /// Play: a link was followed (§8).
+        case follow(href: String)
     }
 
     public static func message(_ json: String) -> Message? {
-        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any], let selector = object["selector"] as? String,
-              !selector.isEmpty, selector.count <= 1000 else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+        if object["kind"] as? String == "select" {
+            let items = (object["items"] as? [[String: Any]] ?? []).prefix(20).compactMap(DesignSelection.init(object:))
+            return items.isEmpty ? nil : .select(Array(items))
+        }
+        if object["kind"] as? String == "follow" {
+            guard let href = object["href"] as? String, !href.isEmpty, href.count <= 2000 else { return nil }
+            return .follow(href: href)
+        }
+        guard let selector = object["selector"] as? String, !selector.isEmpty, selector.count <= 1000 else { return nil }
         func string(_ key: String, _ limit: Int = 200) -> String { String((object[key] as? String ?? "").prefix(limit)) }
         func number(_ key: String) -> Double { (object[key] as? NSNumber)?.doubleValue ?? 0 }
         switch object["kind"] as? String {
@@ -1186,6 +1311,15 @@ public enum DesignFrameScript {
     /// Sets a knob's CSS variable on the frame, live.
     public static func set(_ variable: String, _ value: String) -> String { "window.__masonDesign && window.__masonDesign.set(\(quoted(variable)), \(quoted(value)));" }
     public static func reset(_ variable: String) -> String { "window.__masonDesign && window.__masonDesign.reset(\(quoted(variable)));" }
+    /// The colour of Select's outlines: the theme family's light-mode accent, in both app themes.
+    public static func accent(_ color: String) -> String { "window.__masonDesign && window.__masonDesign.accent(\(quoted(color)));" }
+    /// Select's adjustments shown live on the element; the file is not changed.
+    public static func style(_ selector: String, _ property: String, _ value: String) -> String {
+        "window.__masonDesign && window.__masonDesign.style(\(quoted(selector)), \(quoted(property)), \(quoted(value)));"
+    }
+    public static func unstyle(_ selector: String, _ property: String) -> String {
+        "window.__masonDesign && window.__masonDesign.unstyle(\(quoted(selector)), \(quoted(property)));"
+    }
 
     /// Read before a frame redraws, and given back after: a redraw keeps the scroll (§4.1).
     public static let readScroll = "[window.scrollX || 0, window.scrollY || 0]"

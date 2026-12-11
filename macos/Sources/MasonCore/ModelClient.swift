@@ -196,7 +196,10 @@ public struct StreamAssembler {
                 // A frame under design/ being written comes with its text so far, every kilobyte or so, so the Design
                 // tab draws it as it streams (design-tools.md §4.1).
                 var draft: String?
-                if DesignDraft.wanted(tool: partial[index]?.name ?? "", path: meter.subject), meter.bytes - (drafted[index] ?? 0) >= 1024 {
+                // The first piece of a frame's text goes at once, so the Design tab opens on the first streamed bytes
+                // (design-live.md §0); then every half kilobyte, which the tab redraws at most every 250 ms.
+                if DesignDraft.wanted(tool: partial[index]?.name ?? "", path: meter.subject),
+                   drafted[index] == nil ? (DesignDraft.partialContent(partial[index]?.arguments ?? "")?.isEmpty == false) : meter.bytes - (drafted[index] ?? 0) >= 512 {
                     drafted[index] = meter.bytes
                     draft = DesignDraft.partialContent(partial[index]?.arguments ?? "")
                 }

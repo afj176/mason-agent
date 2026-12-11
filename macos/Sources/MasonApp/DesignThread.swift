@@ -23,11 +23,13 @@ struct DesignResultCard: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
             seam
-            if card.kind == .frames { rows } else { system }
+            if card.kind == .frames { rows } else if card.kind == .review { review } else { system }
             seam
             HStack(spacing: 8) {
                 Spacer(minLength: 8)
-                Button(card.action) { model.openDesign(card.focus) }
+                Button(card.action) {
+                    if card.kind == .review { model.openDesignReview() } else { model.openDesign(card.focus) }
+                }
                     .buttonStyle(ShellButtonStyle(primary: true, height: 30, size: 13, padding: 12))
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
@@ -50,6 +52,8 @@ struct DesignResultCard: View {
                         Image(systemName: "rectangle.on.rectangle").font(.system(size: 11)).foregroundStyle(Brand.muted)
                         Text(row.name).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.ink).lineLimit(1)
                         Spacer(minLength: 8)
+                        // What Mason checked (design-live.md §1): ✓ Checked, N issues or Not checked.
+                        if let check = row.check { DesignCheckCaption(caption: row.caption, text: check) }
                         Text(row.size).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                     }
                     .padding(.horizontal, 14).frame(height: Size.row).contentShape(Rectangle())
@@ -59,6 +63,13 @@ struct DesignResultCard: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    /// The proposal to review (design-live.md §4): only kept items are written.
+    var review: some View {
+        Text(DesignWords.onlyKept).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
     /// Swatches with their names, the type line, and up to three components in the system's own sample tokens.
@@ -104,7 +115,25 @@ enum DesignThread {
     static func cards(_ turn: Turn, model: AppModel) -> [DesignCard] {
         guard let session = model.session, !turn.changes.isEmpty, !turn.undone, let workspace = try? Workspace(path: session.workspace) else { return [] }
         let state = model.design.workspace == session.workspace ? model.design.state : DesignState.load(workspace, home: model.dataHome)
-        return DesignCard.cards(turn, state: state, workspace: workspace)
+        return DesignCard.cards(turn, state: state, workspace: workspace, session: session)
+    }
+}
+
+/// `✓ Checked` in green, `N issues` in the caution colour, `Not checked` muted (design-live.md §1).
+struct DesignCheckCaption: View {
+    let caption: DesignFrameCheck.Caption?
+    let text: String
+
+    var body: some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(color).lineLimit(1)
+    }
+
+    var color: Color {
+        switch caption {
+        case .checked?: return Brand.success
+        case .issues?: return Brand.caution
+        case .notChecked?, nil: return Brand.muted
+        }
     }
 }
 

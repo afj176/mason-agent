@@ -40,12 +40,47 @@ extension CLI {
         case .list:
             say(DesignCommand.listing(state))
         case .new:
-            // The next line starts as `Design `, and the request is marked as design work (run-fixes.md §6).
-            Term.line(Term.paint(Term.dim, "  " + DesignWords.startDraft + "… " + DesignWords.startPlaceholder))
-            typeAhead = DesignWords.startDraft
+            // A short numbered prompt with the Start a design panel's choices (design-live.md §6); without a terminal
+            // to answer it, the next line starts as `Design ` as before (run-fixes.md §6).
+            guard Term.interactive else {
+                Term.line(Term.paint(Term.dim, "  " + DesignWords.startDraft + "… " + DesignWords.startPlaceholder))
+                typeAhead = DesignWords.startDraft
+                session.designNext = true
+                return
+            }
+            var picked: [String] = []
+            for question in DesignStart.questions(state) {
+                var answer: String?
+                while answer == nil {
+                    Term.write("  " + DesignStart.line(question) + "  › ")
+                    answer = DesignStart.pick(readLine() ?? "", from: question.options)
+                    if answer == nil { Term.line(Term.paint(Term.dim, "  Type a number from 1 to \(question.options.count), or Enter for the first.")) }
+                }
+                picked.append(answer!)
+            }
+            // Make one first: the design system is made before anything is drawn.
+            if picked[2] == DesignWords.makeOneFirst { await send(DesignWords.makeSystemRequest); return }
+            Term.write("  " + DesignWords.describeIt + ": " + Term.paint(Term.dim, DesignWords.describePlaceholder) + "\n  › ")
+            let described = readLine() ?? ""
+            let choices = DesignStartChoices(what: picked[0], look: picked[1], system: picked[2] == DesignWords.noneYet ? nil : picked[2])
             session.designNext = true
+            await send(DesignStart.request(choices, describe: described))
         case .help(let text):
             say(text)
+        case .review(let words):
+            // The proposal read from the project: keep or drop each item, then Done writes only kept ones (design-live.md §4).
+            guard DesignProposal.exists(workspace) else { say("No design system waits for review. Make one with /design system."); return }
+            if words.lowercased() == "done" {
+                let written = try DesignProposal.finish(&session, workspace: workspace)
+                try store.save(session)
+                say(written.isEmpty ? DesignWords.onlyKept : "Wrote " + written.joined(separator: ", ") + ".")
+                return
+            }
+            if !words.isEmpty {
+                guard DesignProposal.choose(words, session: &session, workspace: workspace) else { say("Use /design review keep N, drop N, keep all or done."); return }
+                try store.save(session)
+            }
+            say(DesignProposal.listing(workspace, session: session))
         case .open(let name):
             guard let frame = state.find(name) else { throw MasonError("\(name) is not a frame in design/. /design lists them.") }
             try openInApp(frame: frame)

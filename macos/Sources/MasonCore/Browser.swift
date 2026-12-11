@@ -430,11 +430,11 @@ public enum BrowserCheck {
 
     /// One browser run, with a fresh profile, that dumps the page. Returns what the browser wrote and whether it was
     /// stopped at the 45-second limit.
-    static func dumpPage(browser: String, address: String) async throws -> (String, Bool) {
+    static func dumpPage(browser: String, address: String, extra: [String] = []) async throws -> (String, Bool) {
         let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
         defer { removeIfPresent(profile) }
         let began = Date()
-        let arguments = browserArguments(profile: profile) + ["--dump-dom", address]
+        let arguments = browserArguments(profile: profile) + extra + ["--dump-dom", address]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: browser)
         process.arguments = arguments

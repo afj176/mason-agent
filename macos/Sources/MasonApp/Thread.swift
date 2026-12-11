@@ -18,6 +18,16 @@ struct SessionView: View {
 
     /// At least 420 points of thread and 360 of panel, whatever was dragged or saved.
     var besideWidth: CGFloat {
+        // Opened by a frame being drawn in a window under 1200 points: the panel takes half (design-live.md §0).
+        if beside == nil, model.design.halfWidth, model.panel == "design", available > 0, Double(available) < DesignLive.narrowWindow {
+            let panel = CGFloat(DesignLive.panelWidth(window: Double(available), current: Double(available - savedBesideWidth)))
+            return max(420, available - PanelSeam.width - panel)
+        }
+        return savedBesideWidth
+    }
+
+    /// The thread's width as dragged or saved.
+    var savedBesideWidth: CGFloat {
         let wanted = beside ?? CGFloat(savedBeside)
         let width = wanted > 0 ? wanted : Size.threadBeside
         let most = available > 0 ? max(420, available - PanelSeam.width - 360) : .infinity
@@ -45,7 +55,7 @@ struct SessionView: View {
                     .frame(maxWidth: showChanges ? besideWidth : .infinity)
                     if showChanges {
                         PanelSeam(label: "Resize side panel",
-                                  moved: { change in beside = besideWidth + change },
+                                  moved: { change in let from = besideWidth; model.design.halfWidth = false; beside = from + change },
                                   finished: { savedBeside = Double(besideWidth); beside = nil },
                                   reset: { beside = nil; savedBeside = 0 })
                         SidePanel(session: session).frame(maxWidth: .infinity)
@@ -649,7 +659,9 @@ struct ThreadComposer: View {
     /// The new-session screen's composer is 680 points wide with a taller field; a session's is 720.
     var width: CGFloat { newSession ? 680 : Size.thread }
 
-    var nothingToSend: Bool { model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (session.comments ?? []).isEmpty }
+    var nothingToSend: Bool {
+        model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (session.comments ?? []).isEmpty && session.designState.marks.isEmpty
+    }
 
     /// Beside the side panel the composer is the one-line box from the Review board.
     var compact: Bool { model.showChanges && !newSession }
@@ -665,6 +677,9 @@ struct ThreadComposer: View {
             if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
             if asking, let ask = session.ask {
                 AskPanel(session: session, ask: ask).id(model.askKey(session))
+            } else {
+                // Start a design, and Select's pending adjustments (design-live.md §6, §3).
+                DesignComposerExtras(design: model.design, session: session)
             }
             if case let picks = mentionPicks, !picks.isEmpty {
                 MentionPicker(paths: picks, marks: FileMentions.marks(session), chosen: min(mentionChoice, picks.count - 1)) { pickMention($0) }
@@ -722,6 +737,7 @@ struct ThreadComposer: View {
                 .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
+            if !session.designState.marks.isEmpty { DesignMarksChip(marks: session.designState.marks) }
             if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -749,7 +765,8 @@ struct ThreadComposer: View {
                 .padding(.horizontal, newSession ? 11 : 9).padding(.top, newSession ? 14 : 10)
                 .overlay(alignment: .topLeading) {
                     if model.draft.isEmpty {
-                        Text(newSession ? "Describe a change, ask about the repo, or @ a file" : designCommented ? DesignWords.chipPlaceholder : "Ask for a change, or @ a file")
+                        Text(model.design.startShown ? DesignWords.describePlaceholder
+                             : newSession ? "Describe a change, ask about the repo, or @ a file" : designCommented ? DesignWords.chipPlaceholder : "Ask for a change, or @ a file")
                             .font(.system(size: Size.chat)).foregroundStyle(Brand.muted.opacity(0.8))
                             .padding(.horizontal, newSession ? 16 : 14).padding(.top, newSession ? 14 : 10).allowsHitTesting(false)
                     } else if model.designStarting, model.draft == DesignWords.startDraft {
@@ -782,6 +799,7 @@ struct ThreadComposer: View {
                 if model.commandsAllowed(session) { CommandsAllowedPill(session: session) }
                 Spacer(minLength: 6)
                 if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
+                if !session.designState.marks.isEmpty { DesignMarksChip(marks: session.designState.marks) }
                 if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.system(size: 11)).foregroundStyle(Brand.muted) }
                 if rewindHint {
                     Text("Esc Esc to rewind").font(.system(size: 11)).foregroundStyle(Brand.muted)

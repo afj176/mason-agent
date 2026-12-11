@@ -106,7 +106,10 @@ final class AppModel: ObservableObject {
     private var activeObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
     /// Whether the side panel (Changes, Preview, Files) is open beside the thread. Closed by default.
-    @Published var showChanges = false
+    @Published var showChanges = false {
+        // Closed while a request draws: the Design tab does not open again for that request (design-live.md §0).
+        didSet { if oldValue, !showChanges { design.panelClosed(running: runningHere) } }
+    }
     /// The sidebar folded to its 52 point rail by the user. It also folds while the side panel is open.
     @Published var railFolded = false
     /// The file shown in the Changes panel.
@@ -680,9 +683,15 @@ final class AppModel: ObservableObject {
             }
             followUp(steer: false); return
         }
+        // Start a design's panel: its choices go with what is typed as the request (design-live.md §6).
+        if design.startShown, !draft.hasPrefix("/") {
+            draft = DesignStart.request(design.startChoices, describe: draft.trimmingCharacters(in: .whitespacesAndNewlines))
+            designStarting = true
+            design.startShown = false
+        }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // Comments pinned to lines are a request of their own, with or without typed text.
-        guard let current = session, let store, !text.isEmpty || !(current.comments ?? []).isEmpty else { return }
+        guard let current = session, let store, !text.isEmpty || !(current.comments ?? []).isEmpty || !current.designState.marks.isEmpty else { return }
         // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
         if text.lowercased() == "/compact" { draft = ""; compact(); return }
         if text.lowercased() == "/mcp" { draft = ""; showMcpServers(); return }
@@ -739,6 +748,11 @@ final class AppModel: ObservableObject {
         // Start a design marked this request as design work while it still reads `Design …` (run-fixes.md §6).
         let designMarked = designStarting && DesignWords.stillDesign(text)
         designStarting = false
+        // The project's design state is watched from the start, so a first frame in a project with no design/ shows live.
+        design.use(current.workspace)
+        design.beginRequest()
+        // Marks drawn on a frame go with the message, described by element, with a picture (design-live.md §7).
+        let (sent, markPictures) = designMarksSent(text)
         draft = ""; running = true; runningSession = current.id; liveActivities = []; liveCaught = []
         let started = Date()
         live.begin(started: started)
@@ -746,7 +760,7 @@ final class AppModel: ObservableObject {
         closeNotes()
         // Show the request at once; the engine's copy replaces it when the run ends.
         var shown = current
-        var asked = Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count)
+        var asked = Turn(request: Review.request(sent, comments: current.comments ?? []), firstActivity: current.activities.count)
         asked.started = started
         // The comments went with the request: the chip goes, and design pins stay until the run ends (design-tools.md §4.7).
         let answering = DesignState.comments(current)
@@ -771,7 +785,10 @@ final class AppModel: ObservableObject {
                 // to the main actor.
                 live.push(event)
                 // A frame being written draws from its text so far (design-tools.md §9.2).
-                if case .toolArgs(_, _, _, let subject?, let text?) = event { Task { @MainActor in self?.design.drafted(subject, text) } }
+                // Its first bytes open the Design tab, once per request (design-live.md §0).
+                if case .toolArgs(_, _, let lines, let subject?, let text?) = event {
+                    Task { @MainActor in if self?.design.drafted(subject, text, lines: lines) == true { self?.designDrawing() } }
+                }
                 if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
             agent.choose = { [weak self] request in
@@ -796,12 +813,13 @@ final class AppModel: ObservableObject {
             self.activeAgent = agent
             var working = current
             if designMarked { working.designNext = true }
+            if !markPictures.isEmpty { working.pendingImages = (working.pendingImages ?? []) + markPictures }
             // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.4).
             if let variants = self.designRun {
                 self.designRun = nil
                 await agent.designVariants(&working, frame: variants.frame, count: variants.count, direction: variants.direction)
             } else {
-                await agent.run(&working, request: text)
+                await agent.run(&working, request: sent)
             }
             self.activeAgent = nil
             self.finish(working)

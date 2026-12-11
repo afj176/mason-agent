@@ -1059,6 +1059,8 @@ public final class Agent {
             var finished = false, asked = false
             // What Mason finds hands the work back at most once a request.
             var handedBack = false
+            // Frames the model was asked to look at in this request, and whether Build it's compare ran (design-live.md).
+            var lookAsked: Set<String> = [], compared = false
             pendingAsk = nil
             noteSuggested = false
             runAnswers.clear()
@@ -1226,6 +1228,39 @@ public final class Agent {
                             session.messages.append(ChatMessage(role: "user", content: "A Stop hook asked you to keep going: " + (stop.reason.isEmpty ? "it did not say why." : stop.reason)))
                             persist(session)
                             continue
+                        }
+                    }
+                    // Frames this request wrote or changed and the model has not looked at since: one more step, at most
+                    // once per frame per request, as Claude Code's autoVerify does (design-live.md §1).
+                    if !session.askOnly, offeredNames.contains("view_design") {
+                        let unchecked = DesignChecks.needsLook(session, workspace: workspace, asked: lookAsked)
+                        if !unchecked.isEmpty {
+                            lookAsked.formUnion(unchecked)
+                            heldAnswer = reply.text; answered = nil
+                            session.messages.append(ChatMessage(role: "user", content: DesignWords.lookAtFrames(unchecked.map { DesignState.name(of: $0) })))
+                            persist(session)
+                            continue
+                        }
+                    }
+                    // Build it proves the result (design-live.md §2): the built page is compared with the approved frame,
+                    // and the differences are the run's check, given once.
+                    if helperScope == nil, !compared, !session.askOnly, let named = DesignCompare.builtFrame(input), BrowserCheck.findBrowser() != nil {
+                        compared = true
+                        let state = DesignState.load(workspace, home: home)
+                        let changed = session.turns.last?.changes.filter { !$0.deleted }.map(\.path) ?? []
+                        if let frame = state.find(named), let page = DesignCompare.page(answer: reply.text, changes: changed, frame: frame.path, root: state.root) {
+                            emit(.check(DesignWords.compareHeader(frame.name, page: DesignCompare.route(page))))
+                            let comparison = await DesignCompare.run(workspace, frame: frame, page: page, address: DesignCompare.runningAddress(workspace, page: page))
+                            emit(.checkFinished(passed: comparison.failed || comparison.differences.isEmpty))
+                            var design = session.designState
+                            design.compare = comparison
+                            session.designState = design
+                            if !comparison.failed, !comparison.differences.isEmpty {
+                                heldAnswer = reply.text; answered = nil
+                                session.messages.append(ChatMessage(role: "user", content: DesignCompare.check(comparison)))
+                                persist(session)
+                                continue
+                            }
                         }
                     }
                     // What Mason reports once the model answers (agent-loop.md §2): what the language servers found on
@@ -2068,8 +2103,19 @@ public final class Agent {
             session.turns[turn].changes[index].afterBlob = nil
             session.turns[turn].changes[index].afterMissing = nil
         } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: after)) }
+        designWrote(path, text: after, session: &session)
         // A write by the model raises the design change at once, before the folder watcher hears of it (§9.1).
         DesignHub.shared.post(workspace: session.workspace, paths: [path])
+    }
+
+    /// A finished write of a frame by the run (design-live.md §1, §5): a version of it is saved, and it is not checked
+    /// until the model looks at it again.
+    func designWrote(_ path: String, text: String, session: inout Session) {
+        guard let workspace = try? Workspace(path: session.workspace) else { return }
+        let clean = DesignState.normalize(path)
+        guard DesignState.isFramePath(clean, root: DesignState.root(workspace)) else { return }
+        DesignChecks.wrote(&session, clean)
+        DesignVersions.save(workspace, frame: clean, content: text, who: "mason", request: session.turns.last?.request ?? "")
     }
 
     /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an
@@ -2099,6 +2145,7 @@ public final class Agent {
                                                               afterMissing: change.after == nil ? true : nil, byCommand: true))
             }
             paths.append(change.path)
+            if let text = new.text, change.after != nil { designWrote(change.path, text: text, session: &session) }
         }
         // What the model saw of a file a command changed is no longer its text; the result names the file instead.
         for path in paths { seen[path] = nil }
