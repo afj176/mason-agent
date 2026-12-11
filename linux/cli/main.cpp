@@ -50,6 +50,8 @@
 #include "file_mentions.hpp"
 #include "search_settings.hpp"
 #include "web.hpp"
+#include "design.hpp"
+#include "browser.hpp"
 
 #include <termios.h>
 #include <unistd.h>
@@ -855,6 +857,14 @@ private:
             term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
             return;
         }
+        // After /design open the session went on in Mason Agent too: read it again, and say what was done there.
+        if (handed_off_) {
+            SessionStore::flush();
+            if (const std::optional<Session> latest = store_.reload(session_.id)) {
+                for (size_t i = session_.turns.size(); i < latest->turns.size(); i++) term::line(paint(term::dim, "  In Mason Agent: ") + term::clip(replace_all(latest->turns[i].request, "\n", " "), std::max(20, term::width() - 20)));
+                session_ = *latest;
+            }
+        }
         // Files named as @path join the session's references, so the model gets their contents (at most six).
         if (input.find('@') != std::string::npos) {
             try {
@@ -879,7 +889,17 @@ private:
         agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
         agent.set_computer_shots(fs::path(workspace_.root()) / ".mason" / "out");   // computer-use.md §11.4
         std::thread worker([&] {
-            agent.run(session_, input, cancel);
+            // /design variants: the host starts the helpers itself (design-tools.md §4.5).
+            if (host_work_) {
+                try {
+                    host_work_(agent, cancel);
+                } catch (const std::exception& error) {
+                    session_.state = "Failed";
+                    session_.detail = error.what();
+                }
+            } else {
+                agent.run(session_, input, cancel);
+            }
             std::lock_guard<std::mutex> guard(feed.lock);
             feed.done = true;
         });
@@ -1029,6 +1049,14 @@ private:
             term::line();
             for (const std::string& line : term::markdown(turn->answer)) term::line("  " + line);
         }
+        // A terminal can't draw a reply's SVG: each finished block is saved as .mason/out/reply-N.svg.
+        if (turn && !turn->answer.empty()) {
+            try {
+                for (const std::string& line : design::save_reply_pictures(workspace_, turn->answer, static_cast<int>(session_.turns.size()))) term::line("  " + paint(term::accent, "◆") + " " + line);
+            } catch (const std::exception& error) {
+                term::line(paint(term::dim, std::string("  ") + error.what()));
+            }
+        }
         if (turn && !turn->changes.empty()) {
             term::line();
             for (size_t i = 0; i < turn->changes.size() && i < 30; i++) {
@@ -1040,6 +1068,7 @@ private:
                 term::line("  " + mark + " " + change.path + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
             }
             term::line(paint(term::dim, "  /diff shows the changes · /undo puts the files back"));
+            drew_lines(*turn);
         }
         term::line();
         // How the request ended, from the one table of endings; a session saved before endings shows its state.
@@ -1059,7 +1088,10 @@ private:
             // The changes card (docs/design/thread-first.md §4): the same headline and files figure as the app.
             std::vector<Activity> steps(session_.activities.begin() + static_cast<std::ptrdiff_t>(std::min(turn->first_activity, session_.activities.size())), session_.activities.end());
             changes_card::RunFacts facts;
+            // A run that drew frames: Ready to review counts only the files outside design/ (the Drew lines cover those).
+            const bool drew = design::frames_card(*turn, design::read(workspace_.root())).has_value();
             for (const keep::File& file : keep::files_of(session_, store_.home(), turn->id)) {
+                if (drew && design::in_design(file.path)) continue;
                 facts.files++;
                 facts.added += file.added;
                 facts.removed += file.removed;
@@ -1589,6 +1621,7 @@ private:
             if (!said.request.empty()) send(said.request);
             return true;
         }
+        if (name == "/design") { design_command(rest); return true; }
         if (name == "/comment" || name == "/comments") {
             if (to_lower(rest) == "send") {
                 if (session_.comments.empty()) term::line(paint(term::dim, "  No comments are waiting."));
@@ -1733,6 +1766,104 @@ private:
         return true;
     }
 
+    // ---- design (docs/design/design-tools.md §5, board E) ------------------------------------------------------
+
+    /// Set while /design variants runs: what the worker does in place of a request.
+    std::function<void(Agent&, const CancelToken&)> host_work_;
+    /// Set once the session was handed to Mason Agent: the next request reads it again, with what was done there.
+    bool handed_off_ = false;
+
+    /// After a run that wrote frames: one line a frame, with its picture rendered into .mason/out (§9.3).
+    void drew_lines(const Turn& turn) {
+        const design::Snapshot snapshot = design::read(workspace_.root());
+        const std::optional<design::FramesCard> card = design::frames_card(turn, snapshot);
+        if (!card) return;
+        const bool browser = !browser::find().empty();
+        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
+        for (const std::string& path : card->paths) {
+            const design::Frame* frame = snapshot.find(path);
+            if (!frame) continue;
+            std::string picture = ".mason/out/" + frame->stem() + ".png";
+            if (browser) {
+                try {
+                    std::error_code failure;
+                    fs::create_directories(out, failure);
+                    browser::render(workspace_, frame->path, frame->width, frame->height, "", out / (frame->stem() + ".png"));
+                } catch (const std::exception&) {
+                    picture = "none (the browser could not draw it)";
+                }
+            } else {
+                picture = "none (no Chrome or Chromium to draw it)";
+            }
+            term::line("  " + paint(term::accent, "◆") + " " + design::drew_line(*frame, picture));
+        }
+    }
+
+    void design_command(const std::string& rest) {
+        const std::vector<std::string> words = split(trim(rest), ' ', false);
+        const std::string verb = words.empty() ? "" : to_lower(words[0]);
+        const design::Snapshot snapshot = design::read(workspace_.root(), design::chosen_system(store_.home(), workspace_.root()));
+        if (verb.empty() || verb == "list") {
+            const std::vector<std::string> lines = split(design::listing(snapshot), '\n');
+            for (size_t i = 0; i < lines.size(); i++) term::line("  " + (i == 0 ? paint(term::bold, lines[i]) : lines[i]));
+            return;
+        }
+        if (verb == "help") {
+            term::line("  " + std::string(design::kHelpRow));
+            return;
+        }
+        if (verb == "open") {
+            const std::string line = design::hand_off(store_, session_, words.size() > 1 ? words[1] : "");
+            handed_off_ = true;
+            term::line("  " + line);
+            return;
+        }
+        if (verb == "system") {
+            send(design::system_request());
+            return;
+        }
+        if (verb == "variants") {
+            if (words.size() < 2) throw Error("Use /design variants NAME N, with N from 2 to 4.");
+            const design::Frame* frame = snapshot.find(words[1]);
+            if (!frame) throw Error("No frame named " + words[1] + " in " + snapshot.folder + "/. /design lists them.");
+            const int count = words.size() > 2 ? std::atoi(words[2].c_str()) : 3;
+            if (count < 2 || count > 4) throw Error("Ask for 2, 3 or 4 variants.");
+            std::string direction;
+            for (size_t i = 3; i < words.size(); i++) direction += (direction.empty() ? "" : " ") + words[i];
+            const std::string original = frame->path;
+            host_work_ = [this, original, count, direction](Agent& agent, const CancelToken& cancel) { agent.run_variants(session_, original, count, direction, cancel); };
+            try {
+                send(design::variants_request(original, count, direction));
+            } catch (...) {
+                host_work_ = nullptr;
+                throw;
+            }
+            host_work_ = nullptr;
+            return;
+        }
+        if (verb == "export") {
+            if (words.size() < 3) throw Error("Use /design export NAME png|pdf|svg|html (NAME is a frame, a deck or all).");
+            const std::string name = words[1], format = to_lower(words[2]);
+            std::vector<design::Frame> frames;
+            std::string file_name;
+            if (to_lower(name) == "all") frames = snapshot.frames;
+            else if (const design::Frame* frame = snapshot.find(name)) frames = {*frame};
+            else {
+                const std::string deck = snapshot.folder + "/" + (ends_with(name, "/") ? name.substr(0, name.size() - 1) : name);
+                frames = snapshot.deck(deck);
+                file_name = fs::path(deck).filename().string();
+            }
+            if (frames.empty()) throw Error("No frame or deck named " + name + " in " + snapshot.folder + "/. /design lists them.");
+            const std::string shown_format = format == "png" && words.size() > 3 && (words[3] == "2x" || words[3] == "2×") ? "png2x" : format;
+            const std::vector<design::Saved> saved = busy<std::vector<design::Saved>>("Exporting", [&](const auto&, const CancelToken& cancel) {
+                return design::export_frames(workspace_, frames, shown_format, fs::path(workspace_.root()) / ".mason" / "out", ".mason/out", file_name, cancel);
+            });
+            for (const design::Saved& item : saved) term::line("  " + item.line());
+            return;
+        }
+        throw Error(std::string("Use ") + design::kHelpRow + ".");
+    }
+
     void help() {
         const std::pair<const char*, const char*> rows[] = {
             {"/new [request]", "Start a separate session, optionally with its first request"},
@@ -1760,6 +1891,7 @@ private:
             {"/commands", "List your custom slash commands"},
             {"/commands new NAME", "Make .mason/commands/NAME.md and open it"},
             {"/comment PATH:LINE NOTE", "Pin a note to a line, sent with your next request (see /comment help)"},
+            {design::kHelpRow, "Frames in design/: list them, open one in Mason Agent, make a design system, draw variants, export"},
             {"/milestone", "A saved plan: milestones, the files each covers and how each is checked"},
             {"/bundle", "Install a folder of skills and documentation for every project to use (see /bundle help)"},
             {"/languages", "The languages in this project and the language server that checks each; install one (see /languages help)"},

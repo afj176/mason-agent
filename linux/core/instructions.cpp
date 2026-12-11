@@ -1,4 +1,6 @@
 #include "instructions.hpp"
+#include "design.hpp"
+#include <algorithm>
 
 #include <regex>
 
@@ -139,6 +141,15 @@ const std::vector<Skill>& all() {
         {"browser-javascript", "the project has .html with .js, and no build tool config",
          "For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior."},
         {"node-loader", "NODE_OPTIONS is set by Mason's Auto runtime", "Preserve Auto's NODE_OPTIONS loader settings."},
+        // docs/design/design-tools.md §9.2, word for word.
+        {"design", "the request is design work or touches design/",
+         "Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080). "
+         "A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. "
+         "Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."},
+        {"design-system", "the request is Make a design system",
+         "Make the project's design system from what it already uses. Read its stylesheets, theme files and main components (buttons, cards, inputs, navigation) and any pictures or documents attached. "
+         "Write design/DESIGN.md (purpose, voice, colours with names and uses, type scale, spacing, radius, components with their states) and design/tokens.css (the same as CSS variables: --color-*, --font-*, --text-*, --space-*, --radius-*). "
+         "Use the values the code really uses; name what you inferred as inferred."},
     };
     return list;
 }
@@ -182,6 +193,18 @@ std::vector<std::string> matching(const Facts& facts) {
     if (winui) found.push_back("winui-project");
     if (html && script && !built) found.push_back("browser-javascript");
     if (facts.node_options_by_auto) found.push_back("node-loader");
+    // Design (design-tools.md §9.2): the request asks for design work, or the project has design/ and the request or
+    // the files it names concern it.
+    const bool has_design = std::any_of(facts.files.begin(), facts.files.end(), [](const std::string& path) { return design::in_design(path); });
+    bool touches = design::about_design(facts.request) || std::any_of(facts.touched.begin(), facts.touched.end(), [](const std::string& path) { return design::in_design(path); });
+    if (!touches && has_design) {
+        const std::string asked = to_lower(facts.request);
+        touches = asked.find("design") != std::string::npos || std::any_of(facts.files.begin(), facts.files.end(), [&](const std::string& path) {
+            return (design::is_frame_path(path, "design") || design::is_frame_path(path, "designs")) && asked.find(to_lower(fs::path(path).filename().string())) != std::string::npos;
+        });
+    }
+    if (touches) found.push_back("design");
+    if (facts.design_system || design::about_design_system(facts.request)) found.push_back("design-system");
     return found;
 }
 

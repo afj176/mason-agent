@@ -3,6 +3,7 @@
 #pragma once
 #include <gtkmm.h>
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,6 +29,7 @@ Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table =
 class StreamingText {
 public:
     explicit StreamingText(TableRenderer table = table_grid);
+    ~StreamingText() { svg_timer_.disconnect(); }
     Gtk::Box& widget() { return *box_; }
     /// Shows `text`. It must start with what was shown before (text only grows). `final` closes the last block.
     void set(const std::string& text, bool final);
@@ -43,6 +45,9 @@ private:
     Gtk::Label* tail_label_ = nullptr;
     std::string tail_kind_, tail_text_;
     std::string line_before_;
+    /// A streaming SVG repaints at most every 250 ms.
+    std::chrono::steady_clock::time_point svg_painted_{};
+    sigc::connection svg_timer_;
 };
 
 class LiveView {

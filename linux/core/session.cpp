@@ -269,7 +269,15 @@ json to_json(const Session& session) {
     if (!session.comments.empty()) {
         result["comments"] = json::array();
         for (const ReviewComment& item : session.comments) {
-            result["comments"].push_back({{"id", item.id}, {"path", item.path}, {"revision", item.revision}, {"original", item.original}, {"line", item.line}, {"quote", item.quote}, {"note", item.note}});
+            json saved = {{"id", item.id}, {"path", item.path}, {"revision", item.revision}, {"original", item.original}, {"line", item.line}, {"quote", item.quote}, {"note", item.note}};
+            // A comment on an element of a design frame (docs/design/design-tools.md §9.1).
+            if (item.design()) {
+                saved["selector"] = item.selector;
+                saved["description"] = item.description;
+                saved["x"] = item.x;
+                saved["y"] = item.y;
+            }
+            result["comments"].push_back(std::move(saved));
         }
     }
     if (!session.milestones.empty()) {
@@ -352,7 +360,13 @@ Session session_from_json(const json& value) {
         if (!ask.text.empty() || ask.access()) session.ask = std::move(ask);
     }
     for (const json& item : value.value("comments", json::array())) {
-        if (item.is_object()) session.comments.push_back({item.value("id", new_id()), item.value("path", ""), item.value("revision", ""), item.value("original", false), item.value("line", 0), item.value("quote", ""), item.value("note", "")});
+        if (!item.is_object()) continue;
+        ReviewComment comment{item.value("id", new_id()), item.value("path", ""), item.value("revision", ""), item.value("original", false), item.value("line", 0), item.value("quote", ""), item.value("note", "")};
+        comment.selector = item.value("selector", "");
+        comment.description = item.value("description", "");
+        comment.x = item.value("x", 0.0);
+        comment.y = item.value("y", 0.0);
+        session.comments.push_back(std::move(comment));
     }
     for (const json& item : value.value("planSteps", json::array())) {
         if (item.is_object()) session.plan_steps.push_back({item.value("step", ""), item.value("status", "pending")});

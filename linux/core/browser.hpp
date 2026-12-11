@@ -1,6 +1,7 @@
 // Checking a page of the project in a real browser.
 #pragma once
 #include <map>
+#include <tuple>
 
 #include "workspace.hpp"
 
@@ -17,7 +18,16 @@ struct Step {
     std::string detail;
 };
 
+/// What a capture step took from the page (docs/design/design-tools.md §3): the element's HTML with its computed
+/// styles inlined, pointing its pictures at assets/NAME, and those pictures as data: addresses.
+struct Capture {
+    std::string selector, html;
+    int elements = 0;
+    std::vector<std::pair<std::string, std::string>> pictures;  ///< name, data: address
+};
+
 struct Result {
+    std::vector<Capture> captures;
     std::string title, text;
     std::vector<std::string> errors;
     std::vector<Step> steps;
@@ -54,6 +64,23 @@ bool wants_screenshot(const json& steps);
 /// text is the value when it names its element by selector), and load, look and console are dropped, since every check
 /// loads the page and reports what it shows and its console. check_page's own steps pass through as they are.
 json offered_steps(const json& steps);
+
+/// What rendering a design frame found (docs/design/design-tools.md §9.2).
+struct Render {
+    std::vector<std::string> console;   ///< script errors, then other console lines
+    std::vector<std::string> overflow;  ///< "{selector} is {N}px wider than the frame"
+    std::vector<std::string> requests;  ///< addresses the frame asked for beyond this computer
+    bool region_missing = false;
+};
+/// Renders `page` (a project-relative HTML or SVG file) at width × height in a fresh headless browser and reports what
+/// it found. With `picture`, a PNG is written there too: the whole frame, or only `region` (a CSS selector), at
+/// `scale` (1 or 2).
+Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale = 1, const CancelToken& cancel = nullptr);
+/// Prints pages into one PDF, each page its frame's size: {path, width, height}.
+void print_pdf(const Workspace& workspace, const std::vector<std::tuple<std::string, int, int>>& pages, const fs::path& pdf, const CancelToken& cancel = nullptr);
+/// Saves a capture's pictures under the project's design/assets/ and says so: "Captured #hero: 12 elements, 2 pictures
+/// saved to design/assets/". The HTML already points at them.
+std::string save_capture(const Workspace& workspace, const Capture& capture);
 
 /// Serves the project's files on 127.0.0.1 for as long as it is kept, for the Website tab.
 class PageServer {

@@ -8,6 +8,7 @@
 #include "patch.hpp"
 #include "review.hpp"
 #include "browser.hpp"
+#include "design.hpp"
 #include "keep.hpp"
 #include "abilities.hpp"
 #include "access.hpp"
@@ -671,8 +672,15 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     if (!browser::find().empty()) {
         // One browser tool (§3): browse_page covers every check_page step; check_page and the older {path, task}
         // form of browse_page are accepted but not offered.
-        list.push_back({"browse_page", "Load one of the project's HTML pages in a real browser, carry out steps in order, and report what it shows, its console messages and any script errors. url is the page's path in the project, such as index.html. steps is a list, each one of: {\"action\":\"load\"}, {\"action\":\"look\"}, {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"type\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"scroll\",\"selector\":\"#list\"} or {\"action\":\"scroll\",\"y\":400}, {\"action\":\"press\",\"key\":\"Enter\"} (to the focused element, or one named by text or selector), {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"} (a picture of the page after the steps, for a model that reads images), {\"action\":\"console\"}, {\"action\":\"wait\",\"ms\":500}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours). Use text or selector to name an element. Leave steps out to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
+        list.push_back({"browse_page", "Load one of the project's HTML pages in a real browser, carry out steps in order, and report what it shows, its console messages and any script errors. url is the page's path in the project, such as index.html. steps is a list, each one of: {\"action\":\"load\"}, {\"action\":\"look\"}, {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"type\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"scroll\",\"selector\":\"#list\"} or {\"action\":\"scroll\",\"y\":400}, {\"action\":\"press\",\"key\":\"Enter\"} (to the focused element, or one named by text or selector), {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"} (a picture of the page after the steps, for a model that reads images), {\"action\":\"capture\",\"selector\":\"#hero\"} (that element's HTML with its computed styles inlined and its pictures saved under design/assets/, so a design frame can match it), {\"action\":\"console\"}, {\"action\":\"wait\",\"ms\":500}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours). Use text or selector to name an element. Leave steps out to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                         schema({{"url", text}, {"steps", {{"type", "array"}, {"items", {{"type", "object"}}}, {"maxItems", 64}}}}, {"url"})});
+        // Design (docs/design/design-tools.md §9.2): looking at a frame the model wrote. It is in the Design group, which
+        // starts loaded when the project has design/ or the request is about design.
+        list.push_back({"view_design", kViewDesignDescription,
+                        schema({{"path", {{"type", "string"}, {"description", "A frame under design/, such as design/home.html."}}},
+                                {"size", {{"type", "string"}, {"description", "Optional: WxH, such as 390x844. Default: the frame's own size."}}},
+                                {"region", {{"type", "string"}, {"description", "Optional: a CSS selector to crop the picture to."}}}},
+                               {"path"})});
     }
     if (bundles::has_documents(home, workspace)) list.push_back({"read_documentation", "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", schema({{"query", text}}, {"query"})});
     if (!skills::list(workspace, home).empty()) list.push_back({"read_skill", "Read the project's instructions for one kind of work, by skill name.", schema({{"name", text}}, {"name"})});
@@ -886,6 +894,49 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         inner.arguments = asked.dump();
         return perform_extra(inner, asked, workspace, session, cancel);
     }
+    if (call.name == "view_design") {
+        // docs/design/design-tools.md §9.2: the frame in a headless browser at its size, with no network, as a picture
+        // for a model that reads images, or described by the visual role for one that does not.
+        const std::string path = trim(text("path").value_or(""));
+        if (path.empty()) throw Error("view_design needs path, a frame under design/.");
+        // The frame's scripts run in a browser outside the command sandbox, so outside Auto and Full access this asks
+        // once for the session's frames, like browse_page.
+        if (!auto_or_full(session.permission)) {
+            if (!allowed({call.name, "Look at the design frames in a browser", "Opens frames from design/ in a headless browser with a fresh profile and no network beyond this computer.", "design/"}, session))
+                return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
+        }
+        emit_({AgentEvent::Kind::Status, "Looking at " + path, {}});
+        const fs::path shot = fs::temp_directory_path() / ("mason-frame-" + new_id().substr(0, 12) + ".png");
+        const design::View seen = design::view(workspace, path, text("size").value_or(""), text("region").value_or(""), shot, cancel);
+        std::string said = seen.text();
+        std::error_code failure;
+        if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 6 * 1024 * 1024) {
+            const std::string png = read_file(shot);
+            if (model_reads_images()) {
+                pending_images_.push_back("data:image/png;base64," + computer::base64(png));
+                pending_image_names_.push_back(fs::path(seen.path).filename().string() + ".png");
+                said += "\nThe picture of the frame goes with this result.";
+            } else {
+                std::shared_ptr<computer::Seer> seer = seer_;
+                if (!seer) {
+                    if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) seer = std::make_shared<computer::ModelSeer>(*visual);
+                }
+                std::string described;
+                if (seer) {
+                    try {
+                        const auto size = design::png_size(png);
+                        described = trim(seer->describe(png, size ? size->first : seen.width, size ? size->second : seen.height, cancel));
+                    } catch (const Cancelled&) {
+                        throw;
+                    } catch (const std::exception&) {
+                    }
+                }
+                said += described.empty() ? "\nThis model does not read images and no visual model is set, so the picture is not shown." : "\nWhat the frame shows:\n" + described;
+            }
+        }
+        fs::remove(shot, failure);
+        return Outcome{"completed", said};
+    }
     // browse_page with steps (§3; check_page before), and check_page itself.
     if (call.name == "check_page" || (call.name == "browse_page" && !(arguments.contains("task") && !arguments.contains("steps") && !arguments.contains("url")))) {
         const auto path = call.name == "check_page" ? text("path") : text("url") ? text("url") : text("path");
@@ -906,6 +957,22 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         const fs::path shot = picture ? fs::temp_directory_path() / ("mason-page-" + new_id().substr(0, 12) + ".png") : fs::path();
         const browser::Result result = browser::run(workspace, *path, steps, cancel, shot);
         std::string said = browser::report(result, *path);
+        // A capture step (design-tools.md §9.2): its pictures go under design/assets/, which is a change to the project.
+        for (const browser::Capture& capture : result.captures) {
+            if (read_only && !capture.pictures.empty()) {
+                said += "\nCaptured " + capture.selector + ": " + std::to_string(capture.elements) + " elements; its pictures were not saved at this access level.\n" + capture.html;
+                continue;
+            }
+            std::vector<std::pair<std::string, std::optional<std::string>>> before;
+            for (const auto& picture : capture.pictures) {
+                const std::string asset = "design/assets/" + picture.first;
+                before.emplace_back(asset, workspace.exists(asset) ? workspace.data(asset) : std::nullopt);
+            }
+            said += "\n" + browser::save_capture(workspace, capture) + "\n" + capture.html;
+            for (const auto& [asset, earlier] : before) {
+                if (const std::optional<std::string> now = workspace.data(asset); now && is_valid_utf8(*now)) design::record(session, asset, earlier, *now);
+            }
+        }
         if (picture) {
             std::error_code failure;
             if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 4 * 1024 * 1024) {
@@ -1526,6 +1593,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     enabled_groups_.clear();
     if (!mcp::enabled(store_.home()).empty()) enabled_groups_.insert("mcp");
     if (!skills::list(*workspace, store_.home()).empty()) enabled_groups_.insert("workflows");
+    // view_design starts loaded when the project has design/ or the request is about design (design-tools.md §9.2).
+    if (design::read(workspace->root()).exists || design::about_design(input)) enabled_groups_.insert("design");
     std::string prompt = depth_ > 0 && !helper_prompt_.empty() ? helper_prompt_ : system_prompt(session);
     readonly_asked_ = 0;
     {
@@ -1577,6 +1646,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             }
         };
         facts.request = input;
+        facts.touched = session.references;
         added_skills = builtin_skills::matching(facts);
         request_context += builtin_skills::context(added_skills);
     }
@@ -2490,6 +2560,134 @@ std::string Agent::ask_readonly(const json& arguments, const Workspace& workspac
     return answer.empty() ? "The files do not answer this question." : answer;
 }
 
+void Agent::run_variants(Session& session, const std::string& frame, int count, const std::string& direction, const CancelToken& cancel) {
+    const Workspace workspace(session.workspace);
+    const std::string original = workspace.relative_form(frame);
+    if (!design::is_frame_path(original, design::folder_of(workspace.root())) || !workspace.exists(original)) throw Error(original + " is not a frame under design/.");
+    if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Drawing variants") + access_tools::kNeedsChanges);
+    count = std::clamp(count, 2, 4);
+    const std::vector<std::string> files = design::next_variants(workspace, original, count);
+    // One request in the session, with one helper step per variant, as delegate_task's are (§4.5).
+    const std::string request = design::variants_request(original, count, direction);
+    Turn turn;
+    turn.request = request;
+    turn.first_activity = session.activities.size();
+    turn.started = now_iso();
+    session.turns.push_back(std::move(turn));
+    session.state = "Running";
+    session.detail.clear();
+    session.ending.reset();
+    std::vector<json> tasks;
+    std::vector<size_t> slots;
+    std::vector<design::VariantRun> runs;
+    for (const std::string& file : files) {
+        tasks.push_back({{"task", design::variant_task(original, file, direction)}, {"files", json::array({file})}, {"check", "Look at " + file + " with view_design."}});
+        Activity activity;
+        activity.tool = "delegate_task";
+        activity.subject = call_subject(tasks.back());
+        session.activities.push_back(activity);
+        slots.push_back(session.activities.size() - 1);
+        emit_({AgentEvent::Kind::ActivityStarted, "", activity});
+        runs.push_back({original, file, activity.id, "running"});
+    }
+    store_.save(session);
+    design::announce_variants(workspace.root(), runs);
+
+    // The helpers run side by side: each has a model client of its own on the same model and server, a host agent and
+    // a copy of the session of its own, and writes only its own variant file. What they share with this run (its
+    // events, its approvals and its session) goes through helpers_lock_, one at a time.
+    struct Outcome {
+        Session copy;
+        Activity activity;
+        std::string result;
+        bool done = false;
+    };
+    const Session base = session;
+    std::vector<Outcome> outcomes(files.size());
+    auto work = [&](size_t index, ChatModel& model) {
+        Outcome& outcome = outcomes[index];
+        outcome.copy = base;
+        outcome.activity = base.activities[slots[index]];
+        try {
+            Agent host(store_, model, approve_, [this](const AgentEvent& event) {
+                const std::lock_guard<std::mutex> hold(helpers_lock_);
+                if (emit_) emit_(event);
+            });
+            host.helper_approve_ = [this, &session](const ApprovalRequest& asked) {
+                const std::lock_guard<std::mutex> hold(helpers_lock_);
+                return allowed(asked, session);
+            };
+            host.action_limit = action_limit;
+            host.unattended = unattended;
+            host.time_limit = time_limit;
+            host.hooks_need_sandbox_ = hooks_need_sandbox_;
+            host.web_resolve_ = web_resolve_;
+            host.web_fetch_ = web_fetch_;
+            host.semantic_ = semantic_;
+            outcome.result = host.run_helper(tasks[index], workspace, outcome.copy, outcome.activity, slots[index], cancel);
+            outcome.done = true;
+        } catch (const std::exception& error) {
+            outcome.result = error.what();
+        } catch (...) {
+            outcome.result = "The helper stopped.";
+        }
+    };
+    std::vector<std::unique_ptr<ChatModel>> clients;
+    for (size_t i = 0; i < files.size(); i++) clients.push_back(model_.clone());
+    if (std::all_of(clients.begin(), clients.end(), [](const std::unique_ptr<ChatModel>& client) { return client != nullptr; })) {
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < files.size(); i++) threads.emplace_back(work, i, std::ref(*clients[i]));
+        for (std::thread& thread : threads) thread.join();
+    } else {
+        // A model that cannot make a second client of itself takes one request at a time.
+        for (size_t i = 0; i < files.size(); i++) work(i, model_);
+    }
+
+    // What the helpers changed belongs to this request, so Changes and Undo cover it.
+    Turn& mine = session.turns.back();
+    size_t done = 0;
+    for (size_t i = 0; i < files.size(); i++) {
+        const Outcome& outcome = outcomes[i];
+        if (!outcome.copy.turns.empty()) {
+            for (const FileChange& change : outcome.copy.turns.back().changes) {
+                const auto existing = std::find_if(mine.changes.begin(), mine.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+                if (existing == mine.changes.end()) mine.changes.push_back(change);
+                else *existing = change;
+                seen_.erase(seen_key(workspace, change.path));
+            }
+        }
+        Activity activity = outcome.copy.activities.size() > slots[i] ? outcome.copy.activities[slots[i]] : outcome.activity;
+        activity.state = outcome.done ? "completed" : "failed";
+        activity.result = outcome.result.size() > 8000 ? utf8_prefix(outcome.result, 8000) : outcome.result;
+        session.activities[slots[i]] = activity;
+        emit_({AgentEvent::Kind::ActivityFinished, "", activity});
+        runs[i].state = outcome.done && workspace.exists(files[i]) ? "done" : "failed";
+        if (runs[i].state == "done") done++;
+    }
+    std::vector<std::string> written;
+    for (const design::VariantRun& item : runs) {
+        if (item.state == "done") written.push_back(item.file);
+    }
+    mine.answer = written.empty() ? "No variant was written." : "Drew " + std::to_string(written.size()) + " variants of " + original + ": " + join(written, ", ") + ". Pick one with Keep this one.";
+    mine.finished = now_iso();
+    // The model hears of them with its next request.
+    session.messages.push_back({"user", request, {}, ""});
+    session.messages.push_back({"assistant", mine.answer, {}, ""});
+    if (!written.empty()) emit_({AgentEvent::Kind::Text, mine.answer, {}});
+    const bool stopped = cancel && cancel->load();
+    if (stopped) {
+        session.state = "Stopped";
+        session.detail = "Stopped. Completed edits are kept.";
+        end_run(session, "stopped");
+    } else {
+        session.state = done > 0 ? "Completed" : "Failed";
+        session.detail = done == files.size() ? "" : std::to_string(files.size() - done) + " of " + std::to_string(files.size()) + " helpers did not finish.";
+        end_run(session, done > 0 ? "done" : "failed");
+    }
+    store_.save(session);
+    design::announce_variants(workspace.root(), runs);
+}
+
 std::string Agent::run_helper(const json& arguments, const Workspace& workspace, Session& session, Activity& activity, size_t slot, const CancelToken& cancel) {
     if (depth_ > 0) throw Error("A helper cannot start another helper.");
     if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Handing work to a helper") + access_tools::kNeedsChanges);
@@ -2549,7 +2747,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     child.title = helpers::title(card);
     std::map<std::string, size_t> rows;
     Agent helper(
-        *private_store, model_, [this, &session](const ApprovalRequest& request) { return allowed(request, session); },
+        *private_store, model_, [this, &session](const ApprovalRequest& request) { return helper_approve_ ? helper_approve_(request) : allowed(request, session); },
         [&](const AgentEvent& event) {
             if (event.kind == AgentEvent::Kind::ActivityStarted) {
                 card.step++;
@@ -2613,6 +2811,9 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     card.step = report.steps;
     show();
     try {
+        // Variant helpers end side by side and share the record file: one writes at a time.
+        static std::mutex records_lock;
+        const std::lock_guard<std::mutex> hold(records_lock);
         records::record_helper(store_.home(), abilities::key_for(model_), model_display_name(model_.name()), child, report.done);
     } catch (const std::exception&) {
         // A record that cannot be written never changes the report.
@@ -2745,6 +2946,17 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     session.activities.push_back(activity);
     const size_t slot = session.activities.size() - 1;
     emit_({AgentEvent::Kind::ActivityStarted, "", activity});
+    // A write to a design frame (docs/design/design-tools.md §9.1): every view of the design state hears it at once,
+    // before the folder watcher does, and shows the frame as being drawn until the step ends.
+    std::string drawn;
+    if (call.name == "write_file" || call.name == "edit_file" || call.name == "apply_edits" || call.name == "create_file" || call.name == "replace_file") {
+        try {
+            const std::string path = workspace.relative_form(text("path").value_or(""));
+            if (design::in_design(path)) drawn = path;
+            if (design::is_frame_path(path, design::folder_of(workspace.root()))) design::announce_partial(workspace.root(), path, "");
+        } catch (const std::exception&) {
+        }
+    }
     allowed_note_.clear();
     auto finish = [&](const std::string& state, const std::string& result) {
         // A step nobody was asked about says why: "Allowed by Full access" or "Allowed for this session".
@@ -2754,6 +2966,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         activity.result = result.size() > 8000 ? utf8_prefix(result, 8000) : result;
         session.activities[slot] = activity;
         emit_({AgentEvent::Kind::ActivityFinished, "", activity});
+        if (!drawn.empty()) design::announce_done(workspace.root(), drawn);
         // A command that ran and exited nonzero is a normal result: the model sees "exit N" first, not an error.
         return state == "completed" || starts_with(result, "exit ") ? result : "Error: " + result;
     };
@@ -3493,6 +3706,19 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
         event.lines = lines;
         emit_(event);
     };
+    // A design frame written in one write_file call fills in on the canvas as the call streams (design-tools.md §4.1),
+    // at most every 150 ms.
+    std::map<size_t, Clock::time_point> partial_shown;
+    sink.tool_partial = [&](size_t index, const std::string& name, const std::string& arguments) {
+        if (name != "write_file" && name != "create_file" && name != "replace_file") return;
+        const Clock::time_point now = Clock::now();
+        const auto last = partial_shown.find(index);
+        if (last != partial_shown.end() && now - last->second < std::chrono::milliseconds(150)) return;
+        partial_shown[index] = now;
+        const auto partial = design::partial_write(arguments);
+        if (!partial || !design::is_frame_path(partial->first, design::folder_of(session.workspace))) return;
+        design::announce_partial(session.workspace, partial->first, partial->second);
+    };
     // docs/design/harness-parity.md §2: a drop, a cut-off stream, a 5xx or a 429 asks for the same step again after
     // 1, 2, 4, 8 and 16 seconds (the server's Retry-After wins), throwing away what came before; then the run pauses.
     // §1: the limits line ends this step's context. It goes with this request only and is never saved, so every
@@ -3661,6 +3887,7 @@ const std::vector<Group>& all() {
         {"jobs", "background programs and terminals", {"start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"}},
         {"mcp", "the user's MCP servers", {"mcp_tools", "mcp_call", "mcp_resources", "mcp_read"}},
         {"web", "reading web pages and searching the web", {"web_fetch", "web_search"}},
+        {"design", "looking at the design frames you write in design/", {"view_design"}},
     };
     return groups;
 }

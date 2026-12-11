@@ -3,6 +3,7 @@
 #include <gtkmm.h>
 
 #include "controller.hpp"
+#include "design.hpp"
 #include "gpu_lock.hpp"
 #include "window.hpp"
 
@@ -11,7 +12,9 @@ int main(int argc, char** argv) {
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     // The app's requests take their turn on the GPU ahead of background runs.
     mason::gpu_lock::configure(mason::data_home(), false);
-    auto application = Gtk::Application::create("site.masonagent.MasonAgent");
+    // It reads its command line (`--open-session FILE --design FRAME`, docs/design/design-tools.md §9.4); a second
+    // `mason-agent …` hands its arguments to the one already running.
+    auto application = Gtk::Application::create("site.masonagent.MasonAgent", Gio::Application::Flags::HANDLES_COMMAND_LINE);
     std::unique_ptr<mason::app::Controller> controller;
     std::unique_ptr<mason::app::MainWindow> window;
 
@@ -29,6 +32,22 @@ int main(int argc, char** argv) {
         }
         window->present();
     });
+    application->signal_command_line().connect([&](const Glib::RefPtr<Gio::ApplicationCommandLine>& line) {
+        int count = 0;
+        char** given = line->get_arguments(count);
+        std::vector<std::string> arguments;
+        for (int i = 1; i < count; i++) arguments.emplace_back(given[i] ? given[i] : "");
+        g_strfreev(given);
+        application->activate();
+        const mason::design::OpenRequest open = mason::design::parse_open_arguments(arguments);
+        if (!open.session_file.empty() && controller && window) {
+            // The session from the terminal is selected (an id already here is not copied), then Design opens on the frame.
+            if (controller->open_handed_off(open.session_file)) window->open_design(open.frame);
+        } else if (!open.frame.empty() && window) {
+            window->open_design(open.frame);
+        }
+        return 0;
+    }, false);
     const int status = application->run(argc, argv);
     // The window goes first; the controller then stops any run and the model it started.
     window.reset();

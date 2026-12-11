@@ -136,6 +136,9 @@ Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table, 
         }
         // A chart or a diagram is drawn; any other code sits in a card with its file or language, Copy and Open file.
         const std::string language = visuals::fence_language(block.text);
+        // A reply's SVG is drawn; its HTML gets Open in Design (design-tools.md §4.1).
+        if (svg_fence(block.text)) return svg_block(fence_body(block.text));
+        if (language == "html") return html_block(block.text, line_before);
         if (language == "chart") return chart_block(fence_body(block.text));
         if (language == "mermaid") return diagram_block(fence_body(block.text));
         return code_block(block.text, line_before);
@@ -232,8 +235,11 @@ void StreamingText::set(const std::string& text, bool final) {
 }
 
 void StreamingText::set_tail(const live::Block* block) {
-    const std::string kind = !block ? "" : block->kind == "code" || block->kind == "table" || block->kind == "list" ? block->kind : "prose";
+    std::string kind = !block ? "" : block->kind == "code" || block->kind == "table" || block->kind == "list" ? block->kind : "prose";
+    // An SVG still streaming is drawn as it comes, at most every 250 ms.
+    if (kind == "code" && svg_fence(block->text)) kind = "svg";
     if (kind != tail_kind_ && tail_) {
+        svg_timer_.disconnect();
         box_->remove(*tail_);
         tail_ = nullptr;
         tail_label_ = nullptr;
@@ -243,6 +249,29 @@ void StreamingText::set_tail(const live::Block* block) {
     if (!block) return;
     if (block->text == tail_text_ && tail_) return;
     tail_text_ = block->text;
+    if (kind == "svg") {
+        if (!tail_) {
+            tail_ = svg_block("");
+            tail_label_ = nullptr;
+            box_->append(*tail_);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - svg_painted_).count();
+        if (since >= 250) {
+            svg_painted_ = now;
+            paint_svg(*tail_, fence_body(tail_text_));
+        } else if (!svg_timer_.connected()) {
+            // The latest part is painted when the 250 ms are up; the finished block gets one final paint.
+            svg_timer_ = Glib::signal_timeout().connect([this] {
+                if (tail_ && tail_kind_ == "svg") {
+                    svg_painted_ = std::chrono::steady_clock::now();
+                    paint_svg(*tail_, fence_body(tail_text_));
+                }
+                return false;
+            }, static_cast<unsigned>(250 - since));
+        }
+        return;
+    }
     if (kind == "list") {
         // An open list is laid out again as it grows: it is small, and it is the only part read again.
         Gtk::Widget* made = list_widget(block->text);

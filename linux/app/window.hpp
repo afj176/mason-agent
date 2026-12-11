@@ -322,7 +322,8 @@ private:
     int new_screen_ = -1;  ///< 1 while the new-session screen shows, 0 while the thread does, -1 before either.
     /// One request in the thread: the request bubble, the folded "Worked …" line, the reply and the result card.
     Gtk::Widget* worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live);
-    Gtk::Widget* changes_card(const Turn& turn, const std::vector<Activity>& activities);
+    /// With `outside_design`, only files outside design/ count (a Drew card above shows the frames).
+    Gtk::Widget* changes_card(const Turn& turn, const std::vector<Activity>& activities, bool outside_design = false);
     std::set<std::string> worked_open_;
     /// The steps under an opened "Worked …" line (steps_view.cpp, docs/design/steps-and-rewind.md §2): one row per
     /// step, each opening in place. `steps_open_` holds "<turn id>|<first call>" of the rows opened.
@@ -568,6 +569,60 @@ private:
     PreviewItem preview_item_;
     bool preview_source_ = false;
     void show_in_preview(const PreviewItem& item);
+
+    // ---- the Design tab (design_panel.cpp, docs/design/design-tools.md §4) ----
+public:
+    /// `mason-agent --design FRAME` and Open in Design: opens the tab with that frame focused (empty: the canvas).
+    void open_design(const std::string& frame);
+private:
+    struct DesignTile {
+        GtkWidget* view = nullptr;   ///< The frame's web view (WebKit), or a picture without it.
+        Gtk::Overlay* overlay = nullptr;
+        Gtk::Label* caption = nullptr;
+        Gtk::Box* box = nullptr;
+        std::string path;
+        int width = 0, height = 0;
+        std::string loaded;  ///< "file" or the partial text last shown
+        /// Serves design/ to this frame alone: each frame has an origin of its own (its own port).
+        std::shared_ptr<browser::PageServer> pages;
+    };
+    std::map<std::string, DesignTile> design_tiles_;
+    Gtk::Box design_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Box design_row_{Gtk::Orientation::HORIZONTAL, 4};
+    Gtk::ScrolledWindow design_scroll_;
+    Gtk::Box design_canvas_{Gtk::Orientation::VERTICAL, 16};
+    Gtk::Label design_hint_;
+    double design_fit_ = 1;
+    /// Lays the frames out again a moment after the panel's width settles.
+    sigc::connection design_relayout_;
+    void relayout_design();
+    bool design_was_running_ = false;
+    /// Gone when the window goes: work on other threads checks it before touching the tab.
+    std::shared_ptr<bool> design_alive_ = std::make_shared<bool>(true);
+    std::string design_shown_;       ///< What the canvas was built for.
+    std::string design_focus_;       ///< The focused frame, or empty for the canvas.
+    std::string design_filter_ = "all";  ///< all, desktop or phone
+    std::string design_tool_;        ///< "", comment, text, knobs or variants
+    double design_zoom_ = 0;         ///< 0 is Fit
+    std::string design_export_scope_ = "frame";  ///< frame, all or deck
+    bool design_export_open_ = false;
+    std::string design_build_turn_;  ///< The turn Build it started, to open Preview when it ends with changes.
+    int design_listener_ = -1;
+
+
+    Gtk::Box design_ask_{Gtk::Orientation::VERTICAL, 0};  ///< The Variants ask, over the message box.
+    Gtk::Button design_chip_clear_;
+    void build_design();
+    void refresh_design();
+    void design_files_changed(const std::vector<std::string>& paths);
+    Gtk::Widget* design_tile(const design::Frame& frame, double scale, bool focused);
+    void load_design_tile(DesignTile& tile, const std::string& partial);
+    void design_message(const std::string& message);
+    void show_design_ask(const std::string& frame);
+    void design_export(const std::string& format);
+    Gtk::Widget* design_cards(const Turn& turn);
+    void design_run_ended();
+    std::string design_mode_script() const;
     /// What the thread last marked "Showing in Preview"; when Preview closes or shows something else the thread is
     /// drawn again so the mark follows it.
     std::string showing_key_;

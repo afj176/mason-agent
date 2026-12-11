@@ -37,6 +37,8 @@ gboolean decide(WebKitWebView*, WebKitPolicyDecision* decision, WebKitPolicyDeci
     return TRUE;
 }
 
+}  // namespace
+
 /// A web view for the project's pages: it navigates only on this computer, and a page's own requests to other
 /// hosts are blocked too.
 GtkWidget* project_web_view(WebKitUserContentManager* manager) {
@@ -58,6 +60,8 @@ GtkWidget* project_web_view(WebKitUserContentManager* manager) {
     g_bytes_unref(rules);
     return view;
 }
+
+namespace {
 #endif
 
 }  // namespace

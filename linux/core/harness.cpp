@@ -351,7 +351,7 @@ std::optional<std::string> BlobStore::get(const std::string& name) const {
 namespace customization {
 namespace {
 
-const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help", "continue", "steps"};
+const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help", "continue", "steps", "design"};
 const std::vector<std::string> kAgentFolders = {".mason/agents", ".agents/agents", ".claude/agents"};
 const std::vector<std::string> kCommandFolders = {".mason/commands", ".claude/commands", ".opencode/command", ".opencode/commands"};
 constexpr size_t kMaxBody = 8000, kMaxFiles = 64;

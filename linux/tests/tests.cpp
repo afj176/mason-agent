@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 
 #include "notes.hpp"
 #include "palette.hpp"
@@ -75,6 +76,8 @@
 #include "ignore.hpp"
 #include "instructions.hpp"
 #include "patch.hpp"
+#include "design.hpp"
+#include "catalogue.hpp"
 
 using namespace mason;
 
@@ -2175,9 +2178,9 @@ static void test_extra_tools() {
 
         Session reading = store.create(workspace.root(), Permission::ReadOnly);
         reading.ask_only = true;
-        // browse_page is offered wherever a browser is installed, which depends on the computer.
+        // browse_page and view_design are offered wherever a browser is installed, which depends on the computer.
         std::vector<std::string> offered = names(reading);
-        offered.erase(std::remove(offered.begin(), offered.end(), "browse_page"), offered.end());
+        offered.erase(std::remove_if(offered.begin(), offered.end(), [](const std::string& name) { return name == "browse_page" || name == "view_design"; }), offered.end());
         CHECK(offered == (std::vector<std::string>{"git_status", "delegate_readonly", "ask_user", "request_access", "suggest_note", "find_symbol", "read_skill", "web_fetch", "web_search"}));  // no editing, job or workflow tools; reading the web changes nothing
         box.write("mason.workflows.json", "{\"version\": 2}");
         CHECK_THROWS(workflows::load(workspace));
@@ -10380,6 +10383,8 @@ static void test_small_model_harness() {
     }
 }
 
+#include "design_tests.inc"
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -10392,6 +10397,7 @@ int main(int argc, char** argv) {
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},
+        {"design: state from files", test_design_state}, {"design: the watcher", test_design_watcher}, {"design: comments, text, knobs and variants", test_design_edits}, {"design: cards and skills", test_design_cards_and_skills}, {"design: rendering and export", test_design_render_and_export}, {"design: the agent and the CLI", test_design_agent_and_cli}, {"design: variants side by side", test_design_variants_side_by_side},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

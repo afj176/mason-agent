@@ -722,7 +722,7 @@ Outcome undo_these(Session& session, const fs::path& home, const std::vector<std
 
 std::string panel_from_saved(const std::string& saved) {
     const std::string text = to_lower(trim(saved));
-    if (text == "changes" || text == "files" || text == "plan" || text == "website") return text;
+    if (text == "changes" || text == "files" || text == "plan" || text == "website" || text == "design") return text;
     if (text == "preview") return "website";
     return "changes";
 }

@@ -27,6 +27,7 @@
 #include "downloads.hpp"
 #include "live.hpp"
 #include "file_mentions.hpp"
+#include "design.hpp"
 
 namespace mason::app {
 
@@ -261,6 +262,33 @@ public:
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.
     bool add_comment(const std::string& path, const DiffLine& row, const std::string& note);
     void remove_comment(const std::string& id);
+
+    // ---- design (docs/design/design-tools.md §4) ----
+    /// The design state of the session's project, made on first use and watched while the app runs; nothing when
+    /// there is no session. The tab, the thread cards and the message box chips all read it.
+    design::DesignState* design_state();
+    /// Emitted on the main thread with the paths under design/ that changed (a write, a partial write, a file moved
+    /// outside Mason, or variants starting and ending).
+    sigc::signal<void(const std::vector<std::string>&)> design_changed;
+    /// Pins a comment to an element of a frame; it goes with the next request like a line comment.
+    bool add_design_comment(const std::string& frame, const std::string& selector, const std::string& text, const std::string& description, double x, double y, const std::string& note);
+    /// Edit text: writes the change back, or makes it a comment when the old text is there more than once.
+    void design_text_edit(const std::string& frame, const std::string& before, const std::string& after);
+    /// Knobs › Keep: writes the value into the frame or tokens.css.
+    void keep_design_knob(const std::string& file, const std::string& variable, const std::string& value);
+    /// Variants › Keep this one.
+    void keep_design_variant(const std::string& original, const std::string& chosen);
+    /// True (and says so) while a run works on the session in view: the tab's changes wait for it to end.
+    bool design_busy();
+    /// Open in Design on a reply's ```html block: saves it as a new frame and returns its path, or "".
+    std::string open_reply_page(const std::string& html, int reply);
+    /// The design comments the running request answers: their pins stay until the run ends.
+    std::vector<ReviewComment> answering_pins;
+    /// Variants: one helper per variant on the same model, as a request in this session.
+    void run_design_variants(const std::string& frame, int count, const std::string& direction);
+    /// Opens a session handed over by `mason` (`--open-session FILE`): an id already here is selected, not copied.
+    /// Returns false when the file could not be read.
+    bool open_handed_off(const std::string& file);
     /// Answers the note Mason suggested with the latest answer: "remember" keeps it, "dismiss" records it so it is
     /// not suggested again, and "edit" only clears it (the user finishes it in the Notes tray). Returns false when it failed.
     bool answer_suggestion(const std::string& choice);
@@ -509,6 +537,10 @@ private:
     /// The engine working on the current request, set and cleared by the run thread under the lock.
     std::mutex agent_lock_;
     Agent* active_agent_ = nullptr;
+    /// Work the next run does instead of a plain request (Variants), then cleared.
+    std::function<void(Agent&, Session&, const CancelToken&)> run_work_;
+    /// One design state per project, kept while the app runs; each listener posts to the main thread.
+    std::map<std::string, std::unique_ptr<design::DesignState>> design_states_;
     CancelToken chat_cancel_;
     /// Sessions listed from the index are partial until opened: session() reads the selected one whole.
     mutable std::vector<Session> sessions_;

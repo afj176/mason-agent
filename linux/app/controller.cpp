@@ -22,6 +22,7 @@
 #include "step_out.hpp"
 
 #include <gio/gio.h>
+#include <fstream>
 #include <set>
 
 #include <algorithm>
@@ -61,6 +62,8 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    // The design watchers stop before anything they post to goes.
+    design_states_.clear();
     if (review_thread_.joinable()) review_thread_.join();
     SessionStore::flush();  // every save is on disk before Mason closes
     if (update_cancel_ && update.stage == UpdateStage::Downloading) update_cancel_->store(true);
@@ -465,6 +468,157 @@ void Controller::remove_comment(const std::string& id) {
     Session updated = *current;
     updated.comments.erase(std::remove_if(updated.comments.begin(), updated.comments.end(), [&](const ReviewComment& item) { return item.id == id; }), updated.comments.end());
     keep(updated);
+}
+
+design::DesignState* Controller::design_state() {
+    const Session* current = session();
+    if (!current || current->workspace.empty() || !store_) return nullptr;
+    try {
+        const std::string project = Workspace(current->workspace).root();
+        auto& slot = design_states_[project];
+        if (!slot) {
+            slot = std::make_unique<design::DesignState>(project, store_->home());
+            const auto alive = alive_;
+            // The watcher calls on its own thread; the views hear it on the main thread.
+            slot->listen([this, alive](const std::vector<std::string>& paths) {
+                if (!*alive) return;
+                post([this, paths] { design_changed.emit(paths); }, false);
+            });
+        }
+        return slot.get();
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+bool Controller::add_design_comment(const std::string& frame, const std::string& selector, const std::string& text, const std::string& description, double x, double y, const std::string& note) {
+    const Session* current = session();
+    if (!current || !store_ || trim(note).empty()) return false;
+    try {
+        if (current->comments.size() >= review::kLimit) throw Error("At most " + std::to_string(review::kLimit) + " comments can wait at once.");
+        Session updated = *current;
+        updated.comments.push_back(design::comment(frame, selector, text, description, x, y, trim(note)));
+        keep(updated);
+        return true;
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return false;
+    }
+}
+
+bool Controller::design_busy() {
+    const Session* current = session();
+    if (!running || !current || current->id != running_session) return false;
+    notice.emit(design::kBusy);
+    return true;
+}
+
+std::string Controller::open_reply_page(const std::string& html, int reply) {
+    const Session* current = session();
+    if (!current || !store_ || design_busy()) return "";
+    try {
+        Session updated = *current;
+        const std::string path = design::save_reply_page(Workspace(updated.workspace), updated, html, reply);
+        keep(updated);
+        if (design::DesignState* state = design_state()) state->reload({path});
+        return path;
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return "";
+    }
+}
+
+void Controller::design_text_edit(const std::string& frame, const std::string& before, const std::string& after) {
+    const Session* current = session();
+    if (!current || !store_ || before == after) return;
+    if (design_busy()) return;
+    try {
+        Session updated = *current;
+        const design::TextEdit done = design::edit_text(Workspace(updated.workspace), updated, frame, before, after);
+        if (!done.written) {
+            // Couldn't tell which: the change goes as a comment on the frame instead.
+            updated.comments.push_back(design::comment(frame, "body", before, "\"" + before + "\"", 0, 0, "Change \"" + before + "\" to \"" + after + "\""));
+            notice.emit(done.note);
+        }
+        keep(updated);
+        if (design::DesignState* state = design_state()) state->reload({frame});
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+}
+
+void Controller::keep_design_knob(const std::string& file, const std::string& variable, const std::string& value) {
+    const Session* current = session();
+    if (!current || !store_) return;
+    if (design_busy()) return;
+    try {
+        Session updated = *current;
+        design::keep_knob(Workspace(updated.workspace), updated, file, variable, value);
+        keep(updated);
+        if (design::DesignState* state = design_state()) state->reload({file});
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+}
+
+void Controller::keep_design_variant(const std::string& original, const std::string& chosen) {
+    const Session* current = session();
+    if (!current || !store_ || design_busy()) return;
+    try {
+        Session updated = *current;
+        const std::vector<std::string> moved = design::keep_variant(Workspace(updated.workspace), updated, original, chosen);
+        keep(updated);
+        if (design::DesignState* state = design_state()) {
+            state->set_variants({});
+            state->reload(moved);
+        }
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+}
+
+void Controller::run_design_variants(const std::string& frame, int count, const std::string& direction) {
+    if (running || !session()) return;
+    run_work_ = [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); };
+    send(design::variants_request(frame, count, direction));
+    // A send that did not start (no model yet) leaves nothing behind for the next request.
+    if (!running) run_work_ = nullptr;
+}
+
+bool Controller::open_handed_off(const std::string& file) {
+    if (!store_) return false;
+    try {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) throw Error("Cannot read " + file + ".");
+        const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const json parsed = json::parse(data, nullptr, false);
+        std::string id;
+        if (parsed.is_object()) {
+            const json& inner = parsed.contains("session") && parsed["session"].is_object() ? parsed["session"] : parsed;
+            if (inner.contains("id") && inner["id"].is_string()) id = inner["id"].get<std::string>();
+        }
+        relist();
+        const bool known = !id.empty() && std::any_of(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+        if (!known) {
+            std::string workspace;
+            if (parsed.is_object()) {
+                const json& inner = parsed.contains("session") && parsed["session"].is_object() ? parsed["session"] : parsed;
+                if (inner.contains("workspace") && inner["workspace"].is_string()) workspace = inner["workspace"].get<std::string>();
+            }
+            Session made = transfer::import_session(data, *store_, workspace);
+            replace(made);
+            id = made.id;
+        } else if (std::optional<Session> fresh = store_->load(id)) {
+            // The terminal saved it last: read it again so the app shows what it said.
+            replace(*fresh);
+        }
+        selection.clear();
+        select(id);
+        return true;
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return false;
+    }
 }
 
 bool Controller::answer_suggestion(const std::string& choice) {
@@ -934,6 +1088,7 @@ void Controller::send(const std::string& text) {
         } else {
             Turn turn;
             turn.request = review::request(input, shown.comments);
+            answering_pins = design::comments(shown);
             turn.first_activity = shown.activities.size();
             live_turn_id = turn.id;
             shown.turns.push_back(std::move(turn));
@@ -952,7 +1107,10 @@ void Controller::send(const std::string& text) {
     // Models › In use › Thinking, kept per model; a session's own reasoning level, when it has one, is applied after it and wins.
     const std::optional<LocalModel> file = server() && server()->endpoint == target ? std::optional<LocalModel>(server()->model) : std::nullopt;
     const std::string thinking_choice = models_view::thinking_for(models_view::thinking_choice_for(target, file, store_->home()), working.permission, working.ask_only);
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_choice]() mutable {
+    // Variants (or other host work) replace the plain request for this one run.
+    auto work = std::move(run_work_);
+    run_work_ = nullptr;
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_choice, work]() mutable {
         try {
             OpenAIClient model(target);
             Agent::apply_thinking(thinking_choice, model);
@@ -973,7 +1131,8 @@ void Controller::send(const std::string& text) {
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
-            agent.run(working, input, cancel);
+            if (work) work(agent, working, cancel);
+            else agent.run(working, input, cancel);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }
         } catch (const std::exception& error) {
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }
@@ -996,6 +1155,8 @@ void Controller::send(const std::string& text) {
             waiting_follow_ups = 0;
             live.finish();
             live_turn_id.clear();
+            // The pins the run answered clear with it.
+            answering_pins.clear();
             live_activities.clear();
         });
     });
