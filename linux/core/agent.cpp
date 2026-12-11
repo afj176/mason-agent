@@ -1512,8 +1512,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     if (session.title == "New session") session.title = utf8_length(input) > 55 ? utf8_prefix(input, 55) + "…" : input;
     policy_ = policies::load(store_.home(), workspace->root());
     std::vector<ToolSpec> offered = offered_tools(session, *workspace);
-    // The browser check only when the request is about a page (agent-loop.md §5), so its description is not in every request.
-    if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page" || tool.name == "browse_page"; }), offered.end());
+    // browse_page is offered wherever a browser is installed (harness-like-codex-claude.md §3); only the older check_page
+    // stays tied to a request about a page.
+    if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page"; }), offered.end());
     // A tool the user's policy switches off is not offered at all.
     if (policy_) {
         offered.erase(std::remove_if(offered.begin(), offered.end(), [&](const ToolSpec& tool) { return std::find(policy_->disabled_tools.begin(), policy_->disabled_tools.end(), tool.name) != policy_->disabled_tools.end(); }),
