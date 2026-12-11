@@ -43,11 +43,14 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
 - **Your own models.** Mason runs GGUF models through llama.cpp and starts it for you. Transformers weights and any OpenAI-compatible server on localhost work too.
 - **Models that fit your computer.** Picks for this PC come from Hugging Face and are matched to your memory. Mason's coding test shows how well each of your models does.
+- **Uses your apps.** Turn on computer use in Settings and Mason can see the screen and click, type and scroll in apps on your computer. It asks before using each app: **Allow for this session**, **Always allow** or **Deny**. Browsers are view only and terminals click only, other apps are hidden while it works, and Esc stops it.
 - **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
 - **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
 
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/computer-dark.png"><img src="docs/images/computer-light.png" alt="A session that used Paint: Used Paint · 5 steps opened to Took a screenshot, Clicked Rectangle, Dragged on the canvas, Pressed Ctrl+S and Typed toolbar-icon.png, with the next ask below: Let Mason use Paint? Allow for this session, Always allow, Deny"></picture>
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
 
 ### Also
@@ -56,7 +59,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Long work.** Queue a follow-up while Mason works, or steer it to do something else. A request pauses after 200 steps and **Continue** carries on. Older messages are summarized when the context fills.
 - **Background agents.** Run a request in its own copy of the project, then review and apply what it did.
 - **Pull requests.** Build a draft pull request from the changes you choose and publish it with the GitHub CLI.
-- **A browser and the web.** The model can open a project page in a browser and click through it, read a web page and search the web. It asks before each new site. Searches go to DuckDuckGo unless you choose SearXNG, Brave Search or Tavily in Settings.
+- **A browser and the web.** The model can open a project page in a browser, click, type and scroll through it, take screenshots and read the console, read a web page and search the web. It asks before each new site. Searches go to DuckDuckGo unless you choose SearXNG, Brave Search or Tavily in Settings.
 - **Agents, commands, skills and MCP servers.** Write them as Markdown files in `.mason/`. Mason also reads the ones you keep in `.claude/` and `.opencode/`. MCP tools are used only when you switch them on.
 - **Notes.** Keep short facts about a project in Notes. Mason reads them with every request, and can suggest new ones.
 - **More than one model.** Use a second model to review changes and one that can see pictures.
@@ -135,6 +138,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
 | `/access plan\|ask\|edits\|auto\|full` | Set what Mason may do: Plan, Ask before changes, Edit files, Auto or Full access |
 | `/changes review\|keep` | Review changes when a run is done, or keep them |
+| `/computer` | Computer use: `on` or `off`, and which apps are always allowed or denied (`forget NAME`, `deny NAME`) |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
 | `/models` | The model in use; `picks`, `library`, `test`, `start`, `search`, `download` and `setup` do the rest |
