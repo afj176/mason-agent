@@ -69,8 +69,8 @@ public sealed class CodeHelperRun
 
 public static class CodeHelpers
 {
-    /// <summary>harness-like-codex-claude.md §1: a helper runs unattended, so it stops at the 200-step backstop (or the
-    /// user's step limit); its file scope already bounds it.</summary>
+    /// <summary>harness-like-codex-claude.md §1: a helper has no step limit unless the user set one (like Claude Code and
+    /// Codex); its file scope bounds it and the loop guard ends repeats.</summary>
     public const int MaxFiles = 12, MaxTask = 2000, MaxCheck = 500, SummaryLimit = 600;
 
     /// <summary>The exact refusal for a write outside the helper's files.</summary>
