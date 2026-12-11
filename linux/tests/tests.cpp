@@ -10385,6 +10385,8 @@ static void test_small_model_harness() {
 
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
+#include <cmath>
+#include "design_live_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10402,6 +10404,9 @@ int main(int argc, char** argv) {
         {"run fixes: thoughts folded", test_run_fixes_thoughts}, {"run fixes: steer shown at once", test_run_fixes_steer}, {"run fixes: context and KV estimate", test_run_fixes_context},
         {"run fixes: clearing old tool results", test_run_fixes_clearing}, {"run fixes: projector one folder up", test_run_fixes_projector}, {"run fixes: view_design", test_run_fixes_view_design},
         {"run fixes: starting a design", test_run_fixes_start_design},
+        {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
+        {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
+        {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

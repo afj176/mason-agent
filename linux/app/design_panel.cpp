@@ -21,6 +21,30 @@ namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
 GtkWidget* project_web_view(WebKitUserContentManager* manager);
+
+/// A frame's web view at its true size, shown scaled. WebKit's own zoom keeps text above a smallest size (about 9px
+/// on screen), so a 16px button read 27px at a third of the size; laid out at the frame's width and scaled by GTK,
+/// the page renders and reads exactly as the frame is at any zoom, media queries included. Input is scaled too.
+void set_frame_scale(GtkWidget* view, int width, int height, double scale) {
+    GtkWidget* fixed = gtk_widget_get_parent(view);
+    if (!fixed || !GTK_IS_FIXED(fixed)) return;
+    webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(view), 1.0);
+    gtk_widget_set_size_request(view, std::max(1, width), std::max(1, height));
+    GskTransform* shrink = gsk_transform_scale(nullptr, static_cast<float>(scale), static_cast<float>(scale));
+    gtk_fixed_set_child_transform(GTK_FIXED(fixed), view, shrink);
+    gsk_transform_unref(shrink);
+    gtk_widget_set_size_request(fixed, std::max(1, static_cast<int>(std::lround(width * scale))), std::max(1, static_cast<int>(std::lround(height * scale))));
+}
+
+GtkWidget* scaled_frame_view(GtkWidget* view, int width, int height, double scale) {
+    GtkWidget* fixed = gtk_fixed_new();
+    gtk_fixed_put(GTK_FIXED(fixed), view, 0, 0);
+    gtk_widget_set_overflow(fixed, GTK_OVERFLOW_HIDDEN);
+    gtk_widget_set_halign(fixed, GTK_ALIGN_START);
+    gtk_widget_set_valign(fixed, GTK_ALIGN_START);
+    set_frame_scale(view, width, height, scale);
+    return fixed;
+}
 #endif
 
 namespace {
@@ -146,21 +170,76 @@ void MainWindow::build_design() {
     design_hint_.set_ellipsize(Pango::EllipsizeMode::END);
     // Ctrl+wheel zooms; F fits.
     auto scroll = Gtk::EventControllerScroll::create();
-    scroll->set_flags(Gtk::EventControllerScroll::Flags::VERTICAL);
+    scroll->set_flags(Gtk::EventControllerScroll::Flags::BOTH_AXES);
     scroll->set_propagation_phase(Gtk::PropagationPhase::CAPTURE);
-    scroll->signal_scroll().connect([this, controller = scroll.get()](double, double dy) {
-        if ((controller->get_current_event_state() & Gdk::ModifierType::CONTROL_MASK) != Gdk::ModifierType::CONTROL_MASK) return false;
+    scroll->signal_scroll().connect([this, controller = scroll.get()](double dx, double dy) {
+        const Gdk::ModifierType held = controller->get_current_event_state();
+        if ((held & Gdk::ModifierType::CONTROL_MASK) != Gdk::ModifierType::CONTROL_MASK) {
+            // design-live.md §0: once the user scrolls the canvas, it no longer follows the frame being drawn.
+            if (controller_.running) design_user_scrolled_ = controller_.live_turn_id;
+            // Zoomed in, a frame fills the canvas and its page would take the wheel: the canvas pans first (Shift
+            // pans sideways), and the frame's own page scrolls once the canvas is at its edge.
+            if ((held & Gdk::ModifierType::SHIFT_MASK) == Gdk::ModifierType::SHIFT_MASK && dx == 0) std::swap(dx, dy);
+            bool moved = false;
+            const auto pan = [&moved](const Glib::RefPtr<Gtk::Adjustment>& along, double delta) {
+                if (!along || delta == 0) return;
+                const double page = along->get_page_size();
+                const double step = delta * std::pow(std::max(1.0, page), 2.0 / 3.0);
+                const double top = along->get_upper() - page;
+                const double to = std::clamp(along->get_value() + step, along->get_lower(), std::max(along->get_lower(), top));
+                if (std::abs(to - along->get_value()) < 0.5) return;
+                along->set_value(to);
+                moved = true;
+            };
+            pan(design_scroll_.get_vadjustment(), dy);
+            pan(design_scroll_.get_hadjustment(), dx);
+            return moved;
+        }
+        if (dy == 0) return true;
         const double now = design_zoom_ > 0 ? design_zoom_ : design_fit_;
-        design_zoom_ = std::clamp(now * (dy < 0 ? 1.1 : 1 / 1.1), 0.1, 2.0);
+        const double next = std::clamp(now * (dy < 0 ? 1.1 : 1 / 1.1), 0.1, 2.0);
+        // A step across 100% stops on it, so true size is one wheel step away.
+        design_zoom_ = (now < 1 && next > 1) || (now > 1 && next < 1) ? 1.0 : next;
         Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
         return true;
     }, false);
     design_.add_controller(scroll);
     auto keys = Gtk::EventControllerKey::create();
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType state) {
-        if ((key == GDK_KEY_f || key == GDK_KEY_F) && (state & (Gdk::ModifierType::CONTROL_MASK | Gdk::ModifierType::ALT_MASK)) == Gdk::ModifierType{}) {
+        const bool plain = (state & (Gdk::ModifierType::CONTROL_MASK | Gdk::ModifierType::ALT_MASK)) == Gdk::ModifierType{};
+        // Ctrl+0: 100%, as on Windows.
+        const bool control_only = (state & (Gdk::ModifierType::CONTROL_MASK | Gdk::ModifierType::ALT_MASK)) == Gdk::ModifierType::CONTROL_MASK;
+        if ((key == GDK_KEY_0 || key == GDK_KEY_KP_0) && control_only) {
+            design_zoom_ = 1;
+            Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
+            return true;
+        }
+        if ((key == GDK_KEY_f || key == GDK_KEY_F) && plain) {
             design_zoom_ = 0;
             Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
+            return true;
+        }
+        // design-live.md §3 and §7: S selects, D draws (on the focused frame, or the first one).
+        if ((key == GDK_KEY_s || key == GDK_KEY_S || key == GDK_KEY_d || key == GDK_KEY_D) && plain && !design_play_ && !design_comparing_) {
+            const std::string tool = key == GDK_KEY_s || key == GDK_KEY_S ? "select" : "draw";
+            Glib::signal_idle().connect_once([this, tool] {
+                design::DesignState* state = controller_.design_state();
+                if (!state) return;
+                const auto snapshot = state->now();
+                if (snapshot->frames.empty()) return;
+                if (design_focus_.empty()) design_focus_ = snapshot->frames.front().path;
+                design_tool_ = design_tool_ == tool ? "" : tool;
+                design_shown_.clear();
+                refresh_design();
+            });
+            return true;
+        }
+        // Esc leaves Play and Compare.
+        if (key == GDK_KEY_Escape && (design_play_ || design_comparing_)) {
+            Glib::signal_idle().connect_once([this] {
+                if (design_play_) leave_play();
+                else if (design::DesignState* state = controller_.design_state()) state->set_comparison(std::nullopt);
+            });
             return true;
         }
         return false;
@@ -197,27 +276,58 @@ void MainWindow::refresh_design() {
         return;
     }
     const auto snapshot = state->now();
-    if (!design_focus_.empty() && !snapshot->find(design_focus_)) design_focus_.clear();
     const std::map<std::string, std::string> drawing = state->drawing();
+    if (!design_focus_.empty() && !snapshot->find(design_focus_) && !drawing.count(design_focus_)) design_focus_.clear();
     const std::vector<design::VariantRun> runs = state->variants();
     const std::vector<ReviewComment> comments = design::comments(*session);
+    const std::map<std::string, design::FrameCheck> checks = state->checks();
+    const std::optional<design::Comparison> comparison = state->comparison();
+    const std::vector<design::Proposal> proposal = state->proposal();
     std::string print = session->id + "|" + design_focus_ + "|" + design_filter_ + "|" + design_tool_ + "|" + std::to_string(design_zoom_) + "|" +
-                        std::to_string(side_.get_width()) + "|" + (design_export_open_ ? "x" : "-") + (snapshot->system ? snapshot->system->name : "") + "|";
+                        std::to_string(side_.get_width()) + "|" + (design_export_open_ ? "x" : "-") + (snapshot->system ? snapshot->system->name : "") + "|" +
+                        (design_history_ ? "h" + design_version_ + (design_version_before_ ? "b" : "") : "-") + (design_play_ ? "p" : "-") + design_pen_ + design_compare_mode_ + "|";
     for (const design::Frame& frame : snapshot->frames) print += frame.path + ":" + frame.size() + ",";
     print += "|";
-    for (const auto& [path, partial] : drawing) print += path + (partial.empty() ? "" : "+") + ",";
+    // A frame being drawn redraws itself; the canvas is rebuilt only when one starts or ends.
+    for (const auto& [path, partial] : drawing) print += path + ",";
     print += "|";
     for (const design::VariantRun& run : runs) print += run.file + run.state + ",";
     for (const ReviewComment& item : comments) print += item.id;
     for (const ReviewComment& item : controller_.answering_pins) print += item.id;
+    for (const auto& [path, check] : checks) print += path + design::check_state(&check) + std::to_string(check.issues().size());
+    if (comparison) print += "c" + comparison->frame + comparison->page + std::to_string(comparison->list.size()) + comparison->error;
+    print += design_review_open_ ? "R" : "-";
+    for (const design::Proposal& item : proposal) print += item.kept ? "k" : "d";
+    for (const auto& [frame, marks] : state->marks()) print += frame + std::to_string(marks.size());
+    print += std::to_string(state->adjustments().size()) + (state->showing_before() ? "B" : "A");
+    for (const json& item : design_selected_) print += item.value("selector", "");
     if (print == design_shown_) return;
     design_shown_ = print;
     design_tiles_.clear();
+    design_progress_.clear();
     clear(design_row_);
     clear(design_canvas_);
+    design_comparing_ = comparison.has_value();
+    // The other modes of the tab: Compare, the system review and Play.
+    if (comparison) {
+        build_compare_view();
+        return;
+    }
+    if (!proposal.empty() && design_review_open_) {
+        build_system_review();
+        return;
+    }
+    if (design_play_) {
+        build_play_view();
+        return;
+    }
 
     // The second row: All frames · Desktop · Phone, or ‹ All frames and the frame's name; the tools; the zoom.
-    const design::Frame* focused = design_focus_.empty() ? nullptr : snapshot->find(design_focus_);
+    const std::vector<design::Frame> all_frames = design_frames(*snapshot);
+    const design::Frame* focused = nullptr;
+    for (const design::Frame& frame : all_frames) {
+        if (!design_focus_.empty() && frame.path == design_focus_) focused = &frame;
+    }
     if (focused) {
         auto* back = Gtk::make_managed<Gtk::Button>("‹ All frames");
         back->add_css_class("flat");
@@ -227,6 +337,9 @@ void MainWindow::refresh_design() {
             Glib::signal_idle().connect_once([this] {
                 design_focus_.clear();
                 design_tool_.clear();
+                design_history_ = false;
+                design_version_.clear();
+                design_selected_.clear();
                 if (design::DesignState* now = controller_.design_state()) now->set_focus("");
                 design_shown_.clear();
                 refresh_design();
@@ -251,17 +364,19 @@ void MainWindow::refresh_design() {
         }
         design_row_.append(*segments);
     }
-    auto* gap = Gtk::make_managed<Gtk::Box>();
-    gap->set_hexpand(true);
-    design_row_.append(*gap);
-    for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{{"comment", "Comment"}, {"text", "Edit text"}, {"knobs", "Knobs"}, {"variants", "Variants"}}) {
+    // The tools, in the board's order (design-live.md): Select · Comment · Edit text · Draw · Knobs · Variants; History
+    // at the right of a focused frame.
+    for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{
+             {"select", "Select"}, {"comment", "Comment"}, {"text", "Edit text"}, {"draw", "Draw"}, {"knobs", "Knobs"}, {"variants", "Variants"}}) {
         auto* button = Gtk::make_managed<Gtk::ToggleButton>(text);
         button->add_css_class("panel-tab");
         if (design_tool_ == key) button->add_css_class("panel-tab-selected");
         button->set_active(design_tool_ == key);
         button->set_sensitive(!snapshot->frames.empty() && (key != "variants" || !controller_.running));
-        button->set_tooltip_text(key == "comment"   ? "Click an element in the frame to comment on it"
+        button->set_tooltip_text(key == "select"    ? "Click an element, or drag to select several · S"
+                                 : key == "comment" ? "Click an element in the frame to comment on it"
                                  : key == "text"    ? "Click text in the frame and type; the change is written back"
+                                 : key == "draw"    ? "Pen, arrow, box and eraser over the frame · D"
                                  : key == "knobs"   ? "Sliders and colours for the frame's knobs and the design system's tokens"
                                                     : "Draw other versions of this frame, each by a helper on the same model");
         button->signal_clicked().connect([this, key, first = snapshot->frames.empty() ? std::string() : snapshot->frames.front().path] {
@@ -269,12 +384,33 @@ void MainWindow::refresh_design() {
                 // A tool works on one frame: the first one when none is focused.
                 if (design_focus_.empty()) design_focus_ = first;
                 design_tool_ = design_tool_ == key ? "" : key;
+                if (design_tool_ != "select") design_selected_.clear();
                 if (design_tool_ == "variants") show_design_ask(design_focus_);
                 design_shown_.clear();
                 refresh_design();
             });
         });
         design_row_.append(*button);
+    }
+    auto* gap = Gtk::make_managed<Gtk::Box>();
+    gap->set_hexpand(true);
+    design_row_.append(*gap);
+    if (focused) {
+        auto* history = Gtk::make_managed<Gtk::ToggleButton>("History");
+        history->add_css_class("panel-tab");
+        if (design_history_) history->add_css_class("panel-tab-selected");
+        history->set_active(design_history_);
+        history->set_tooltip_text("Every version of this frame, newest first");
+        history->signal_clicked().connect([this] {
+            Glib::signal_idle().connect_once([this] {
+                design_history_ = !design_history_;
+                design_version_.clear();
+                design_version_before_ = false;
+                design_shown_.clear();
+                refresh_design();
+            });
+        });
+        design_row_.append(*history);
     }
     auto* zoom = Gtk::make_managed<Gtk::Button>();
     zoom->add_css_class("flat");
@@ -284,13 +420,13 @@ void MainWindow::refresh_design() {
 
     // The frames to show and the scale: Fit makes a frame about 300 px wide on the canvas, or fills the panel when focused.
     std::vector<design::Frame> frames;
-    for (const design::Frame& frame : snapshot->frames) {
+    for (const design::Frame& frame : all_frames) {
         if (focused) continue;
         if (!frame.variant_of.empty()) continue;
         if (shown_by(frame, design_filter_)) frames.push_back(frame);
     }
     const int available = std::max(320, (side_.get_width() > 0 ? side_.get_width() : 720) - 40);
-    if (snapshot->frames.empty()) {
+    if (all_frames.empty()) {
         // The empty tab.
         auto* empty = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
         empty->set_valign(Gtk::Align::CENTER);
@@ -321,6 +457,15 @@ void MainWindow::refresh_design() {
         system->set_sensitive(!controller_.running);
         system->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.send(design::system_request()); }); });
         ways->append(*start);
+        if (design::has_code(Workspace(session->workspace).root())) {
+            // design-live.md §4: with code in the project, the first step is "Read it from this project".
+            auto* read = Gtk::make_managed<Gtk::Button>(design::kReadFromProject);
+            read->add_css_class("header-button");
+            read->set_tooltip_text("Propose colours, type, spacing, radius, shadows and components from the project's own styles; keep or drop each");
+            read->set_sensitive(!controller_.running);
+            read->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { design_read_system(); }); });
+            ways->append(*read);
+        }
         ways->append(*system);
         empty->append(*ways);
         design_canvas_.append(*empty);
@@ -332,7 +477,7 @@ void MainWindow::refresh_design() {
         const std::vector<std::string> variants = design::variants_of(*snapshot, focused->path);
         const bool showing_variants = design_tool_ == "variants" && !variants.empty();
         const bool knobs = design_tool_ == "knobs";
-        const int room = available - (knobs ? 240 : 0);
+        const int room = available - (knobs || design_tool_ == "select" ? 280 : 0);
         if (showing_variants) {
             // Variants of {frame} with "{N} helpers · same model"; the original and each variant side by side.
             auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
@@ -375,7 +520,15 @@ void MainWindow::refresh_design() {
             const double scale = design_zoom_ > 0 ? design_zoom_ : std::min(1.0, static_cast<double>(room) / focused->width);
             design_fit_ = std::min(1.0, static_cast<double>(room) / focused->width);
             auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
-            body->append(*design_tile(*focused, scale, true));
+            auto* stage = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
+            // design-live.md §5: a version shown from History has its header over the frame; §7: Draw has its tools.
+            if (design_history_ && !design_version_.empty()) stage->append(*design_version_header(*focused));
+            if (design_tool_ == "draw") stage->append(*design_draw_tools());
+            design_draw_scale_ = scale;
+            stage->append(*design_tile(*focused, scale, true));
+            if (design_history_) stage->append(*design_history_strip(*focused));
+            body->append(*stage);
+            if (design_tool_ == "select") body->append(*design_properties());
             if (knobs) {
                 // Knobs: a slider or colour for each knob of the frame and each main token; Reset and Keep.
                 auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
@@ -483,7 +636,11 @@ void MainWindow::refresh_design() {
                 body->append(*column);
             }
             design_canvas_.append(*body);
-            design_hint_.set_text(design_export_open_ ? design::kExportHint : design::kFocusedHint);
+            design_hint_.set_text(design_export_open_                ? design::kExportHint
+                                  : design_tool_ == "select"         ? "Select: click an element, or drag to select several · S · changes apply live and stay pending"
+                                  : design_tool_ == "draw"           ? "Draw: pen, arrow, box and eraser · D · marks go with your next message and clear when the run ends"
+                                  : design_history_                  ? "History: click a version to show it · Restore writes it back as your change · named versions are kept"
+                                                                     : design::kFocusedHint);
         }
         zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
     } else {
@@ -516,9 +673,15 @@ void MainWindow::refresh_design() {
             }
             grid->append(*design_tile(frame, scale, false));
         }
-        design_canvas_.append(*grid);
+        // design-live.md §8: the links between frames are drawn as thin arrows over the grid.
+        design_links_ = design::links(*snapshot, Workspace(session->workspace).root());
+        design_canvas_.append(*design_links_layer(*grid));
         zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
-        design_hint_.set_text(design_export_open_ ? design::kExportHint : design::kCanvasHint);
+        const bool checked = std::any_of(checks.begin(), checks.end(), [](const auto& item) { return item.second.viewed; });
+        design_hint_.set_text(design_export_open_       ? design::kExportHint
+                              : !design_links_.empty()  ? "Frames in design/ · arrows are the links between frames · Play opens " + design::frame_name(design::start_frame(*snapshot)) + " full size"
+                              : checked                 ? "Frames in design/ · captions show what Mason checked · Ctrl+wheel to zoom · F to fit"
+                                                        : design::kCanvasHint);
     }
     zoom->set_tooltip_text("Fit, or 100%");
     zoom->signal_clicked().connect([this] {
@@ -560,8 +723,7 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
     WebKitSettings* settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view));
     webkit_settings_set_allow_file_access_from_file_urls(settings, FALSE);
     webkit_settings_set_allow_universal_access_from_file_urls(settings, FALSE);
-    webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(view), scale);
-    gtk_widget_set_size_request(view, tile.width, tile.height);
+    GtkWidget* shown = scaled_frame_view(view, frame.width, frame.height, scale);
     // Only the focused frame takes clicks; on the canvas a click focuses the frame.
     gtk_widget_set_can_target(view, focused ? TRUE : FALSE);
     // A redraw keeps the frame's scroll position: it was put aside before the reload and is put back here.
@@ -590,7 +752,7 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
     clip->set_vexpand(false);
     clip->set_halign(Gtk::Align::START);
     clip->set_valign(Gtk::Align::START);
-    clip->set_child(*Glib::wrap(view));
+    clip->set_child(*Glib::wrap(shown));
     overlay->set_child(*clip);
 #else
     auto* picture = Gtk::make_managed<Gtk::Picture>();
@@ -630,10 +792,42 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
         overlay->add_controller(click);
         overlay->set_cursor(Gdk::Cursor::create("pointer"));
     }
+    if (being_drawn) {
+        // design-live.md §0: a moving progress bar along the frame's top edge while it is written.
+        auto* progress = Gtk::make_managed<Gtk::ProgressBar>();
+        progress->add_css_class("design-progress");
+        progress->set_valign(Gtk::Align::START);
+        progress->set_pulse_step(0.08);
+        progress->set_can_target(false);
+        overlay->add_overlay(*progress);
+        design_progress_.push_back(progress);
+        // Until the streamed part draws something, a muted note says what is being written, never a blank frame.
+        auto* note = Gtk::make_managed<Gtk::Label>();
+        note->add_css_class("dim-label");
+        note->add_css_class("design-writing-note");
+        note->set_halign(Gtk::Align::CENTER);
+        note->set_valign(Gtk::Align::CENTER);
+        note->set_can_target(false);
+        const auto written = drawing.find(frame.path);
+        const std::string so_far = written == drawing.end() ? "" : written->second;
+        note->set_text(design::writing_styles_label(design::count_lines(so_far)));
+        note->set_visible(design::nothing_visible_yet(design::partial_frame(so_far)));
+        overlay->add_overlay(*note);
+        tile.note = note;
+        if (!design_pulse_.connected()) {
+            design_pulse_ = Glib::signal_timeout().connect([this] {
+                for (Gtk::ProgressBar* bar : design_progress_) bar->pulse();
+                return !design_progress_.empty();
+            }, 120);
+        }
+    }
+    // §7: the marks sit over the frame, in a layer of their own.
+    if (focused && design_tool_ == "draw") overlay->add_overlay(*design_draw_layer(frame, scale));
     box->append(*overlay);
-    // "{name} · {W}×{H}", or "{name} · drawing" in the accent colour while it is written.
-    auto* caption = design_words(being_drawn ? frame.name() + " · drawing" : frame.name() + " · " + frame.size(), being_drawn ? "design-caption-drawing" : "design-caption");
-    box->append(*caption);
+    // "{name} · {W}×{H} · ✓ Checked", or "Drawing {name} · 212 lines" in the accent colour while it is written.
+    const auto partial_now = drawing.find(frame.path);
+    Gtk::Label* caption = nullptr;
+    box->append(*design_caption(frame, being_drawn, partial_now == drawing.end() ? 0 : design::count_lines(partial_now->second), &caption));
     tile.overlay = overlay;
     tile.caption = caption;
     tile.box = box;
@@ -649,23 +843,42 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     const std::string folder = design::folder_of(session->workspace);
     const std::string root = (fs::path(Workspace(session->workspace).root()) / folder).string();
 #ifdef MASON_HAVE_WEBKIT
-    if (!tile.pages) {
+    WebKitWebView* web = WEBKIT_WEB_VIEW(tile.view);
+    std::error_code failure;
+    if (!tile.pages && fs::is_directory(root, failure)) {
         // design/ alone is served, and to this frame alone: no files outside design/, a fresh origin per frame.
-        std::error_code failure;
-        if (!fs::is_directory(root, failure)) return;
         tile.pages = std::make_shared<browser::PageServer>(Workspace(root));
+    }
+    // design-live.md §0: what was written so far, cut at its last whole tag. In a project with no design/ yet the
+    // first bytes show before the folder exists; the frame's own address is used once it does.
+    const std::string cut = design::partial_frame(partial);
+    if (!tile.pages) {
+        if (!cut.empty() && cut != tile.loaded) {
+            webkit_web_view_load_html(web, cut.c_str(), nullptr);
+            tile.loaded = cut;
+        }
+        return;
     }
     const std::string inside = tile.path.substr(std::min(tile.path.size(), folder.size() + 1));
     const std::string address = tile.pages->address_of(inside);
-    WebKitWebView* web = WEBKIT_WEB_VIEW(tile.view);
     const char* now = webkit_web_view_get_uri(web);
     const bool shown = now && address == now;
     if (shown) webkit_web_view_evaluate_javascript(web, kSaveScroll, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!partial.empty()) {
         // A long write streams: the part written so far, with the frame's own address for its links.
-        webkit_web_view_load_html(web, partial.c_str(), address.c_str());
-        tile.loaded = partial;
+        if (!cut.empty() && cut != tile.loaded) webkit_web_view_load_html(web, cut.c_str(), address.c_str());
+        tile.loaded = cut.empty() ? tile.loaded : cut;
         return;
+    }
+    // A version from History is shown in place of the file (and the file again for Before/After).
+    if (design_history_ && !design_version_.empty() && tile.path == design_focus_ && !design_version_before_) {
+        try {
+            const std::string text = design::version_text(Workspace(session->workspace).root(), tile.path, design_version_);
+            webkit_web_view_load_html(web, text.c_str(), address.c_str());
+            tile.loaded = "version";
+            return;
+        } catch (const std::exception&) {
+        }
     }
     if (tile.loaded == "file" && shown) webkit_web_view_reload(web);
     else webkit_web_view_load_uri(web, address.c_str());
@@ -694,8 +907,10 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
 }
 
 std::string MainWindow::design_mode_script() const {
-    const std::string mode = design_tool_ == "comment" ? "comment" : design_tool_ == "text" ? "text" : "";
+    const std::string mode = design_tool_ == "comment" ? "comment" : design_tool_ == "text" ? "text" : design_tool_ == "select" ? "select" : "";
     std::string script = replace_all(kDesignScript, "MODE", json_text(mode));
+    // design-live.md §3: Select, and the adjustments shown live (not while Before is shown).
+    script += ";" + design_adjust_script();
     // Knob values not kept yet stay applied when the frame redraws.
     if (design::DesignState* state = controller_.design_state(); state && !design_focus_.empty()) {
         const auto snapshot = state->now();
@@ -716,6 +931,22 @@ void MainWindow::design_message(const std::string& message) {
     const std::string kind = parsed.value("kind", "");
     if (kind == "text") {
         controller_.design_text_edit(design_focus_, parsed.value("before", ""), parsed.value("after", ""));
+        return;
+    }
+    if (kind == "select") {
+        // design-live.md §3: the elements picked with Select (shift adds), each with its computed values and tokens.
+        if (!parsed.value("add", false)) design_selected_.clear();
+        if (parsed.contains("items") && parsed["items"].is_array()) {
+            for (const json& item : parsed["items"]) {
+                if (!item.is_object()) continue;
+                const std::string selector = item.value("selector", "");
+                design_selected_.erase(std::remove_if(design_selected_.begin(), design_selected_.end(), [&](const json& kept) { return kept.value("selector", "") == selector; }),
+                                       design_selected_.end());
+                design_selected_.push_back(item);
+            }
+        }
+        design_shown_.clear();
+        refresh_design();
         return;
     }
     if (kind != "comment") return;
@@ -775,32 +1006,46 @@ void MainWindow::design_files_changed(const std::vector<std::string>& paths) {
     design::DesignState* state = controller_.design_state();
     if (!state) return;
     const auto snapshot = state->now();
-    // A run that writes a frame opens the tab, focused on that frame (only for frames). The run's first frame opens the
-    // Design tab even when the panel shows another tab (design-tools.md §4.7, run-fixes.md §6).
-    const bool first_of_run = changes_toggle_.get_active() && panel_ != "design" && design_opened_for_ != controller_.live_turn_id;
-    if (controller_.running && (!changes_toggle_.get_active() || first_of_run)) {
+    const std::map<std::string, std::string> drawing = state->drawing();
+    // design-live.md §0: a run's frame opens the Design tab on its first streamed bytes (§9.1 Drawing), focused on that
+    // frame, once per request, even in a project with no design/ yet and even when the panel was closed earlier.
+    if (controller_.running) {
         for (const std::string& path : paths) {
-            if (const design::Frame* frame = snapshot->find(path); frame && frame->variant_of.empty()) {
-                design_opened_for_ = controller_.live_turn_id;
-                open_design(frame->path);
-                return;
+            static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
+            if (drawing.count(path) && !std::regex_search(path, variant)) {
+                design_drawing_started(path);
+                break;
             }
         }
     }
     surface_shown_.clear();
     if (changes_toggle_.get_active()) refresh_surface();
+    refresh_design_thumbs();
+    refresh_adjust_bar();
     if (!changes_toggle_.get_active() || panel_ != "design") return;
     const std::string before = design_shown_;
     refresh_design();
-    if (design_shown_ != before) return;
+    if (design_shown_ != before) {
+        for (const std::string& path : paths) {
+            if (drawing.count(path)) design_keep_in_view(path);
+        }
+        return;
+    }
     // The same frames: only the ones that changed redraw (a tokens file redraws them all).
-    const std::map<std::string, std::string> drawing = state->drawing();
     const bool tokens = std::any_of(paths.begin(), paths.end(), [](const std::string& path) { return fs::path(path).extension() == ".css"; });
     for (auto& [path, tile] : design_tiles_) {
         const bool changed = tokens || std::find(paths.begin(), paths.end(), path) != paths.end();
         if (!changed) continue;
         const auto partial = drawing.find(path);
         load_design_tile(tile, partial == drawing.end() ? "" : partial->second);
+        // "Drawing home.html · 212 lines" counts up as the frame streams.
+        if (partial != drawing.end() && tile.caption) tile.caption->set_text(design::drawing_label(design::frame_name(path), design::count_lines(partial->second)));
+        if (tile.note) {
+            const bool empty = partial != drawing.end() && design::nothing_visible_yet(design::partial_frame(partial->second));
+            tile.note->set_visible(empty);
+            if (empty) tile.note->set_text(design::writing_styles_label(design::count_lines(partial->second)));
+        }
+        if (partial != drawing.end()) design_keep_in_view(path);
     }
 }
 
@@ -811,20 +1056,39 @@ void MainWindow::design_run_ended() {
     if (running) return;
     if (design::DesignState* state = controller_.design_state()) {
         for (const auto& [path, partial] : state->drawing()) state->end_drawing(path);
+        // design-live.md §7: drawings clear when the answering run ends, as comment pins do.
+        if (!design_marks_sent_.empty()) state->clear_marks(design_marks_sent_);
     }
+    design_marks_sent_.clear();
     design_shown_.clear();
-    // Build it: when its run ends with changes, Preview opens on the built page.
+    // Build it (design-live.md §2): when its run ends with changes, Compare opens: the frame and the built page.
     if (!design_build_turn_.empty()) {
         const std::string turn_id = design_build_turn_;
         design_build_turn_.clear();
         if (const Session* session = controller_.session()) {
             for (const Turn& turn : session->turns) {
                 if (turn.id != turn_id && !(turn_id == "latest" && &turn == &session->turns.back())) continue;
+                const std::string frame = design::build_frame(turn.request);
+                std::string page;
+                bool changed = false;
                 for (const FileChange& change : turn.changes) {
-                    if (change.deleted() || design::in_design(change.path) || !visuals::opens_in_preview(change.path)) continue;
-                    show_in_preview(PreviewItem{"page", change.path, change.path});
-                    return;
+                    if (change.deleted() || design::in_design(change.path)) continue;
+                    changed = true;
+                    if (page.empty() && visuals::opens_in_preview(change.path)) page = change.path;
                 }
+                if (!changed || frame.empty()) return;
+                // The page the run named in Preview wins; else the frame's name decides (design::built_page).
+                std::string named;
+                if (preview_item_.kind == "page" || starts_with(preview_item_.source, "http://")) named = preview_item_.source;
+                if (named.empty()) {
+                    // No page named: the one whose path matches the frame's name, else the page the run changed.
+                    const Workspace workspace(session->workspace);
+                    const auto snapshot = controller_.design_state() ? controller_.design_state()->now() : nullptr;
+                    const design::Frame* found = snapshot ? snapshot->find(frame) : nullptr;
+                    if (!found || design::built_page(workspace, *found, "", design::launch_address(workspace.root())).empty()) named = page;
+                }
+                design_compare(frame, named);
+                return;
             }
         }
     }
@@ -1107,6 +1371,17 @@ Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
             auto* measure = design_words(size, "result-files");
             measure->set_valign(Gtk::Align::CENTER);
             row->append(*measure);
+            // design-live.md §1: each frame with its check state, as on the canvas.
+            const std::map<std::string, design::FrameCheck> checks = state->checks();
+            const auto check = checks.find(folder + "/" + name);
+            const std::string said = design::check_state(check == checks.end() ? nullptr : &check->second);
+            if (!said.empty()) {
+                auto* status = design_words(said, said == design::kChecked ? "design-check-ok" : said == design::kNotChecked ? "design-check-none" : "design-check-issues");
+                status->set_valign(Gtk::Align::CENTER);
+                status->set_size_request(84, -1);
+                status->set_xalign(1);
+                row->append(*status);
+            }
             list->append(*row);
         }
         const std::string first = frames->paths.empty() ? "" : frames->paths.front();

@@ -56,7 +56,7 @@ public sealed partial class MainWindow
         foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
         {
             if (family != ThemePalette.Current) ApplyThemeFamily(family);
-            root.RequestedTheme = theme;
+            root.RequestedTheme = theme; brushDark = theme == ElementTheme.Dark;
             // Settings opens in the centre now, so it is captured as a page.
             var settingsShot = Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_ONLY") is { Length: > 0 } listed && !listed.Contains("settings", StringComparison.OrdinalIgnoreCase)
                 ? shots : shots.Append(("settings", () => Navigate("Settings")));
@@ -69,7 +69,8 @@ public sealed partial class MainWindow
                 if (name is not ("models-discover-quants" or "models-downloads")) downloadsPreview = null;
                 captureFlyout = null;
                 try { go(); } catch (Exception error) { File.WriteAllText(Path.Combine(folder, name + "-error.txt"), error.ToString()); continue; }
-                await Task.Delay(900);
+                // The Design canvas loads its frames (and Compare renders its pictures) before the shot.
+                await Task.Delay(name == "design-compare" ? 9000 : name.StartsWith("design-") ? 2500 : 900);
                 var bitmap = new RenderTargetBitmap();
                 // A popup is not part of the window's render: the appearance flyout, or one a capture opened, is drawn alone.
                 var popup = name == "appearance" && appearancePanel != null ? (appearancePanel, appearanceButton?.Flyout) : captureFlyout is { } opened ? (opened.Panel, opened.Flyout) : ((FrameworkElement?)null, (Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase?)null);
@@ -84,6 +85,8 @@ public sealed partial class MainWindow
                 var bytes = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels);
                 // A web view is not part of a render either: the Design canvas is drawn in from its own picture.
                 if (!flyout && captureWebView != null && await captureWebView() is { } web) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, web.View, web.Png);
+                if (!flyout) foreach (var thumb in await ThumbPictures()) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, thumb.View, thumb.Png);
+                if (!flyout && captureFloating?.Invoke() is { } floating) await OverlayElement(bytes, bitmap.PixelWidth, bitmap.PixelHeight, floating);
                 var path = Path.Combine(folder, named ? $"{name}-{family.Slug}-{theme.ToString().ToLowerInvariant()}.png" : $"{name}-{theme.ToString().ToLowerInvariant()}.png");
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
                 var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
@@ -99,6 +102,26 @@ public sealed partial class MainWindow
 
     /// <summary>The Design canvas's picture, for captures (set by the session page).</summary>
     Func<Task<(FrameworkElement View, byte[] Png)?>>? captureWebView;
+
+    /// <summary>The Design tab's floating controls, for captures (set by the session page).</summary>
+    Func<FrameworkElement?>? captureFloating;
+
+    /// <summary>Draws a XAML element that floats over a web view on top of the web view's picture.</summary>
+    async Task OverlayElement(byte[] target, int width, int height, FrameworkElement element)
+    {
+        if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.XamlRoot == null) return;
+        var bitmap = new RenderTargetBitmap();
+        await bitmap.RenderAsync(element);
+        if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0) return;
+        var pixels = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(await bitmap.GetPixelsAsync());
+        using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels);
+        await encoder.FlushAsync();
+        var png = new byte[stream.Size]; stream.Seek(0);
+        using (var reader = new Windows.Storage.Streams.DataReader(stream)) { await reader.LoadAsync((uint)stream.Size); reader.ReadBytes(png); reader.DetachStream(); }
+        await Overlay(target, width, height, element, png);
+    }
 
     /// <summary>Draws a web view's own picture over its place in a window render (premultiplied BGRA, source over).</summary>
     async Task Overlay(byte[] target, int width, int height, FrameworkElement view, byte[] png)

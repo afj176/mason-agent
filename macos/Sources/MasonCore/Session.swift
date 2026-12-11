@@ -361,6 +361,9 @@ public struct Session: Codable, Identifiable {
     /// The next request is design work: set by Start a design and `/design new`, so the design skill and view_design
     /// are offered from its first step (run-fixes.md §6). Cleared when that request starts.
     public var designNext: Bool?
+    /// The session's part of the design state (design-live.md): frame checks, pending adjustments, drawn marks, the
+    /// last Compare and the design system review. Read and written through `designState`.
+    public var design: DesignSessionState?
     /// A note the model suggested with suggest_note, until the user remembers or dismisses it.
     public var suggestedNote: NoteSuggestion?
     /// Set when the latest request ended because the model repeated one call; cleared when the next request starts.

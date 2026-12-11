@@ -4,6 +4,8 @@
 #pragma once
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 
 #include "session.hpp"
 #include "workspace.hpp"
@@ -98,6 +100,13 @@ void choose_system(const fs::path& home, const std::string& project, const std::
 
 // ---- the one state ---------------------------------------------------------------------------------------------
 
+struct View;
+struct FrameCheck;
+struct Adjustment;
+struct Mark;
+struct Proposal;
+struct Comparison;
+
 /// One design state per project (§9.1). It watches the design folder (inotify, debounced to 80 ms) and raises one
 /// change event with the paths that changed; a model's write raises it directly too (announce). Listeners are called
 /// on the thread that noticed the change: the app moves to its main loop itself.
@@ -133,7 +142,41 @@ public:
     void set_variants(std::vector<VariantRun> runs);
     void choose_system(const std::string& folder);
 
+    // ---- round 2 (docs/design/design-live.md): each change raises the one change event with no paths ----
+    /// §1: what Mason found when it last looked at each frame written or viewed while the app ran.
+    std::map<std::string, FrameCheck> checks() const;
+    void wrote(const std::string& path);
+    void looked(const View& view, const std::string& verdict);
+    /// The session shown: adjustments and marks belong to it, since they go with its next message. Each session keeps
+    /// its own while another is shown.
+    std::string session() const;
+    void set_session(const std::string& id);
+    /// §3: adjustments shown live and not written yet; Before/After shows the frame without them.
+    std::vector<Adjustment> adjustments() const;
+    void adjust(const Adjustment& adjustment);
+    void undo_adjustment();
+    void clear_adjustments();
+    bool showing_before() const;
+    void show_before(bool before);
+    /// §7: the marks drawn over each frame; they go with the next message and clear when its run ends.
+    std::map<std::string, std::vector<Mark>> marks() const;
+    void add_mark(const std::string& frame, const Mark& mark);
+    void erase_mark(const std::string& frame, size_t index);
+    /// The marks of the session in view, or of the session named (a run that ends after the user switched away).
+    void clear_marks(const std::optional<std::string>& session = std::nullopt);
+    /// §4: a design system read from the project, under review (empty when none is).
+    std::vector<Proposal> proposal() const;
+    std::string proposal_sources() const;
+    void set_proposal(const std::vector<Proposal>& items, const std::string& sources);
+    void keep_item(size_t index, bool kept);
+    /// §2: the open comparison of a frame and its built page.
+    std::optional<Comparison> comparison() const;
+    void set_comparison(const std::optional<Comparison>& comparison);
+
 private:
+    struct Round;  ///< defined in design_live.cpp
+    static std::shared_ptr<Round> make_round();
+    std::shared_ptr<Round> round_ = make_round();
     std::string project_;
     fs::path home_;
     mutable std::mutex lock_;
@@ -147,6 +190,8 @@ private:
     struct Watcher;
     std::unique_ptr<Watcher> watcher_;
     void emit(const std::vector<std::string>& paths);
+    /// A proposal left in .mason/design-proposal/ is under review again when the project opens.
+    void load_proposal_from_disk();
 };
 
 /// Every live DesignState of `project` reloads and raises its event: a model's write, a text edit, a knob kept.
@@ -276,6 +321,10 @@ struct View {
     std::vector<std::string> shows;
     /// "No element matches .hero__machine. Looked at the whole frame." when the region matched nothing.
     std::string region_note;
+    /// design-live.md §4: colours and fonts the frame uses that the design system does not have, "#ff4d9d (2 elements)".
+    std::vector<std::string> off_system;
+    /// design-live.md §8: links to frames that are not there, "Link to checkout.html: no such frame".
+    std::vector<std::string> missing_links;
     fs::path picture;  ///< a PNG, when one was made
     std::string text() const;
 };
@@ -310,6 +359,8 @@ std::string listing(const Snapshot& snapshot);
 /// "Drew design/home.html · 1440×900 · picture: .mason/out/home.png".
 std::string drew_line(const Frame& frame, const std::string& picture);
 constexpr const char* kHelpRow = "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html";
+/// The round-2 commands (docs/design/design-live.md §2 and §5), on a second help row.
+constexpr const char* kHelpRowLive = "/design compare NAME [PAGE] · /design fix NAME · /design history NAME · /design restore NAME N · /design name NAME N TEXT";
 /// The app's launch arguments for the hand-off (§9.4).
 std::vector<std::string> open_arguments(const std::string& session_file, const std::string& frame);
 /// Mason Agent's program: beside this program, else on PATH ($MASON_AGENT names one). Empty when there is none.
@@ -341,5 +392,307 @@ constexpr const char* kStartPlaceholder = "a page, a screen, an app or a logo";
 bool start_placeholder_shows(const std::string& draft);
 std::string variants_hint(const std::string& frame);
 std::string tab_label(size_t frames);
+
+// =================================================================================================================
+// Round 2 (docs/design/design-live.md, boards F–N): live, checked, compared, adjusted, versioned, drawn on and played.
+// Everything here is part of the one design state per project (DesignState) or a pure rule the views share.
+// =================================================================================================================
+
+// ---- §0 live side by side ----------------------------------------------------------------------------------------
+
+/// "Drawing home.html · 212 lines" (no line count while it is 0).
+std::string drawing_label(const std::string& name, size_t lines);
+/// "Drew home.html".
+std::string drew_label(const std::string& name);
+/// The CLI's one line after the first frame: "See it live: /design open home.html".
+std::string see_it_live(const std::string& name);
+/// The tab's label: "Design 3", and "Design ● 3" while Mason draws.
+std::string live_tab_label(size_t frames, bool drawing);
+size_t count_lines(const std::string& text);
+/// A frame part-written: cut at its last whole tag, so a redraw never shows half a tag (§0).
+std::string partial_frame(const std::string& text);
+/// True while what streamed so far draws nothing: only the head, styles and scripts, no element or words in the body
+/// yet. The frame then shows writing_styles_label instead of a blank page (§0).
+bool nothing_visible_yet(const std::string& partial);
+/// "Writing the styles · 34 lines".
+std::string writing_styles_label(size_t lines);
+/// A frame being drawn that is not on disk yet, read from what was written so far.
+Frame drawing_frame(const std::string& path, const std::string& partial);
+/// A frame's name from its path: "design/home.html" → "home.html".
+std::string frame_name(const std::string& path);
+/// How often a drawing frame and its thumbnail redraw, at most.
+constexpr int kRedrawMs = 250;
+/// The thread's live thumbnail.
+constexpr int kThumbWidth = 96, kThumbHeight = 60;
+constexpr const char* kFocusInDesign = "Click to focus it in Design";
+/// The side panel's width when a live design opens it: half the window when the window is narrower than 1200 px,
+/// else `current`.
+int live_panel_width(int window_width, int current);
+/// The once-per-request rule (§0): the tab opens on the first streamed bytes of a request's first frame, even when the
+/// user closed the panel earlier in the session, but once per request; closed again during that request, it stays
+/// closed.
+class LiveOpen {
+public:
+    /// A frame started streaming in `request`. True when the panel should open on the Design tab now.
+    bool should_open(const std::string& request, bool showing_design);
+    /// The user closed the panel while `request` runs.
+    void closed(const std::string& request);
+    const std::string& opened_for() const { return opened_; }
+
+private:
+    std::string opened_, closed_;
+};
+
+// ---- §1 checked frames -------------------------------------------------------------------------------------------
+
+/// What Mason found when it last looked at a frame (§1). Kept in the design state, not on disk.
+struct FrameCheck {
+    int writes = 0;
+    bool viewed = false;   ///< viewed after the last write
+    bool picture = false;  ///< the model was given the picture (or a description of it)
+    std::vector<std::string> overflow, console, blocked, off_system, missing_links, verdict_issues;
+    std::string verdict;   ///< "ok", the issues as given, or empty when the model gave none
+    std::string looked_at; ///< "3:44 PM"
+    /// The open issues, each as a line: overflow, console errors, verdict issues, off-system colours and fonts.
+    std::vector<std::string> issues() const;
+};
+/// A caption's state: "✓ Checked", "2 issues", "1 issue", or "Not checked"; empty without a record.
+std::string check_state(const FrameCheck* check);
+constexpr const char* kChecked = "✓ Checked";
+constexpr const char* kNotChecked = "Not checked";
+/// The popover over a frame's issues: "2 issues · pricing.html".
+std::string issues_title(const FrameCheck& check, const std::string& name);
+/// "From Mason's last look, 3:44 PM".
+std::string issues_line(const FrameCheck& check);
+/// The verdict parameter of view_design: "ok", or issues one per line (a leading "- " or "• " is dropped).
+std::vector<std::string> verdict_issues(const std::string& verdict);
+/// The extra step's words (§1).
+std::string look_step(const std::vector<std::string>& names);
+/// The host's look-before-you-finish rule for one request: frames written and not viewed since, each asked about once.
+class LookRule {
+public:
+    void wrote(const std::string& path);
+    void viewed(const std::string& path);
+    /// The step to give the model now, or nothing (no unviewed frame, or each was asked about already).
+    std::optional<std::string> step();
+    void reset();
+
+private:
+    std::vector<std::string> written_;
+    std::set<std::string> viewed_, asked_;
+};
+
+// ---- §2 compare ---------------------------------------------------------------------------------------------------
+
+/// A decoded picture: 8-bit RGBA, rows top to bottom.
+struct Picture {
+    int width = 0, height = 0;
+    std::string rgba;
+};
+std::optional<Picture> decode_png(const std::string& png);
+std::string encode_png(const Picture& picture);
+struct Region {
+    int x = 0, y = 0, width = 0, height = 0;
+    double amount = 0;  ///< mean difference, 0–255
+};
+/// The regions where two pictures differ: cells of `cell` px whose mean difference passes `threshold`, joined where
+/// they touch, largest first. The smaller picture's size is compared; the rest of the larger one counts as changed.
+std::vector<Region> diff_regions(const Picture& a, const Picture& b, int cell = 16, double threshold = 18);
+/// The Difference picture: `b` over a faded `a`, the changed regions tinted.
+Picture difference_picture(const Picture& a, const Picture& b, const std::vector<Region>& regions);
+/// An element of a rendered page, with its box and colours (from the browser).
+struct Element {
+    std::string selector;  ///< short: "a.cta", ".hero h1"
+    std::string text;
+    int x = 0, y = 0, width = 0, height = 0;
+    std::string color, background, font;
+};
+std::vector<Element> elements_of(const json& list);
+struct Difference {
+    std::string selector, text;
+    std::string kind;    ///< position, size, colour or missing
+    std::string detail;  ///< "18px lower than the frame", "#3b5bdb in the frame, #6d5ce7 built", "Not on the built page"
+    Region region;
+};
+/// Up to `most` differences: each region named by the frame's element there and the kind of difference.
+std::vector<Difference> differences(const std::vector<Region>& regions, const std::vector<Element>& frame, const std::vector<Element>& built, size_t most = 8);
+/// A colour as #rrggbb from rgb()/rgba()/#rgb text; the text itself otherwise.
+std::string hex_colour(const std::string& css);
+struct Comparison {
+    std::string frame, page;  ///< "design/home.html", "/index.html" or "http://127.0.0.1:5173/index.html"
+    fs::path frame_png, built_png, difference_png;
+    int width = 0, height = 0;
+    std::vector<Difference> list;
+    std::string error;  ///< set when the built page could not be opened
+    std::string header() const;  ///< "Compare · home.html with /index.html"
+    std::string line() const;    ///< "Compared home.html with /index.html · 4 differences"
+    std::string text() const;    ///< the line, then one numbered line a difference
+};
+constexpr const char* kCompareEmpty = "Mason could not open the built page. Set it in Preview, then Compare again.";
+constexpr const char* kFixDifferences = "Fix the differences";
+constexpr const char* kLooksRight = "Looks right";
+/// The project's launch file (.mason/launch.json, else .claude/launch.json): the first configuration's address,
+/// "http://127.0.0.1:5173" (a "url" wins over "port"). Empty when there is none.
+std::string launch_address(const std::string& project);
+/// The built page for a frame: `named` when given (a project path or an address), else the page whose path matches the
+/// frame's name (home.html → index.html for home), under the launch address when there is one. Empty when none.
+std::string built_page(const Workspace& workspace, const Frame& frame, const std::string& named, const std::string& address);
+/// The frame named in a Build it request ("Build design/home.html into the app …"), or empty.
+std::string build_frame(const std::string& request);
+/// Renders the frame and the built page at the frame's size into `folder` and lists the differences. A page that cannot
+/// be opened gives a Comparison with error set.
+Comparison compare(const Workspace& workspace, const std::string& frame, const std::string& page, const fs::path& folder, const CancelToken& cancel = nullptr);
+/// Fix the differences: the request text (the pictures go with it).
+std::string fix_request(const Comparison& comparison);
+
+// ---- §3 select and adjust ----------------------------------------------------------------------------------------
+
+struct Property {
+    const char* group;  ///< Text, Box or Layout
+    const char* label;  ///< "Size"
+    const char* css;    ///< "font-size"
+};
+const std::vector<Property>& properties();
+/// The tokens a property offers first: colour tokens for colours, length tokens for sizes.
+std::vector<Token> tokens_for(const std::string& css_property, const std::vector<Token>& tokens);
+struct Adjustment {
+    std::string frame, selector, text, property, before, after;
+};
+/// The bar over the message box: "3 adjustments · home.html", "1 adjustment · home.html".
+std::string adjustments_bar(const std::vector<Adjustment>& list);
+/// Send to Mason: each element (selector and text) and each property old → new.
+std::string adjustments_request(const std::vector<Adjustment>& list);
+/// The first opening tag in `html` for an element: by id (#id), else by its text (once), else by its class. Returns the
+/// tag's start and end (one past '>').
+std::optional<std::pair<size_t, size_t>> find_element(const std::string& html, const std::string& selector, const std::string& text);
+/// The tag with one style property set (in its style attribute).
+std::string with_style(const std::string& tag, const std::string& property, const std::string& value);
+struct Applied {
+    std::vector<std::string> written, skipped;  ///< "a.cta font-size", …
+};
+/// Apply myself (§3): inline styles in the frame, or a token's value in tokens.css when the property is a variable.
+/// A user change: recorded, noted for the model, versioned.
+Applied apply_adjustments(const Workspace& workspace, Session& session, const std::vector<Adjustment>& list);
+/// Link to… (§8): the element links to `target` (an <a> gets its href; anything else is wrapped in one).
+void link_element(const Workspace& workspace, Session& session, const std::string& frame, const std::string& selector, const std::string& text, const std::string& target);
+
+// ---- §4 a design system read from the code ----------------------------------------------------------------------
+
+constexpr const char* kReadFromProject = "Read it from this project";
+struct Proposal {
+    std::string kind;  ///< colour, type, spacing, radius, shadow, component, logo
+    std::string name, token, value, detail;
+    bool kept = true;
+};
+/// True when the project has code or styles outside design/ (so the system can be read from it).
+bool has_code(const std::string& project);
+/// Reads the project's stylesheets, theme files, components, fonts and logo and proposes the items of a system.
+std::vector<Proposal> read_system_from(const std::string& project, std::string* sources = nullptr);
+/// "14 of 15 kept".
+std::string kept_line(const std::vector<Proposal>& items);
+/// DESIGN.md in the open layout (purpose, colours, type, spacing, components, do and don't) from the kept items.
+std::string design_md(const std::string& name, const std::vector<Proposal>& kept);
+std::string tokens_css(const std::vector<Proposal>& kept);
+/// The proposal under review, on disk where Git and design/ do not see it (the same on every platform):
+/// .mason/design-proposal/DESIGN.md and tokens.css, every item as proposed.
+constexpr const char* kProposalFolder = ".mason/design-proposal";
+/// The thread's card while a proposal waits: "Design system to review" · Open review.
+constexpr const char* kSystemToReview = "Design system to review";
+constexpr const char* kOpenReview = "Open review";
+
+/// For screen captures only (MASON_DESIGN_CAPTURE_SEED, like the Windows app's capture fixtures): puts check records,
+/// a comparison and a proposal from a JSON file into the state, so the boards can be pictured without a model or a
+/// browser. {"checks": {"design/home.html": "ok" | "- issue\n- issue" | ""}, "comparison": {frame, page, frame_png,
+/// built_png, difference_png, width, height, list: [{selector, text, kind, detail, x, y, width, height}]},
+/// "proposal": {"sources": "...", "items": [{kind, name, token, value, detail, kept}]}}. A path in the file is relative
+/// to the file's folder.
+void seed_capture(DesignState& state, const fs::path& seed);
+/// Also writes proposal.json there (each item with its Keep/Drop choice, and the sources line), so a restart shows the
+/// same review.
+void save_proposal(const std::string& project, const std::vector<Proposal>& items, const std::string& name, const std::string& sources = "");
+/// The proposal waiting in .mason/design-proposal/ when a project opens: proposal.json, or, when only DESIGN.md and
+/// tokens.css are there (written by another platform), the tokens of tokens.css as items. Nothing when there is none.
+std::optional<std::pair<std::vector<Proposal>, std::string>> load_proposal(const std::string& project);
+/// Done: writes only the kept items to design/DESIGN.md and design/tokens.css, as a user change, and removes the
+/// proposal folder. Returns the paths.
+std::vector<std::string> write_system(const Workspace& workspace, Session& session, const std::vector<Proposal>& items, const std::string& name);
+/// Colours and fonts in a frame that the tokens do not have: "#ff4d9d (2 elements)", "font Comic Sans".
+std::vector<std::string> off_system(const std::string& frame_text, const std::vector<Token>& tokens);
+std::string off_system_line(const std::vector<std::string>& found);
+
+// ---- §5 versions -------------------------------------------------------------------------------------------------
+
+struct Version {
+    std::string file, at, who, request;
+    std::optional<std::string> name;
+};
+constexpr size_t kVersionsKept = 50;
+/// ".mason/design-versions/design__home.html".
+std::string versions_folder(const std::string& frame);
+/// Saves a version of a frame (who: "mason" or "you"), keeps the 50 newest plus the named ones. Nothing is saved when
+/// the content equals the newest version. Returns the file name, or empty.
+std::string save_version(const std::string& project, const std::string& frame, const std::string& content, const std::string& who, const std::string& request);
+/// Newest first.
+std::vector<Version> versions(const std::string& project, const std::string& frame);
+std::string version_text(const std::string& project, const std::string& frame, const std::string& file);
+void name_version(const std::string& project, const std::string& frame, const std::string& file, const std::string& name);
+/// Restore: writes the version back as a user change (recorded, noted, versioned).
+void restore_version(const Workspace& workspace, Session& session, const std::string& frame, const std::string& file);
+/// "Mason · 3:42 PM · Design the home page", "You · 3:51 PM · Edit text on the hero".
+std::string version_title(const Version& version);
+/// "History · newest first · 24 versions".
+std::string history_line(size_t count);
+
+// ---- §6 a guided start ------------------------------------------------------------------------------------------
+
+struct StartChoices {
+    std::string what = "page";      ///< page, app, slides, logo, other
+    std::string look = "finished";  ///< sketch or finished
+    std::string system;             ///< a system folder, or empty for none
+    std::string system_name;
+    std::vector<std::string> references;  ///< project paths
+};
+/// The What choices: {key, words}.
+const std::vector<std::pair<std::string, std::string>>& start_whats();
+/// The request Send makes: the choices first, then what the user described.
+std::string start_request(const StartChoices& choices, const std::string& describe);
+constexpr const char* kDescribePlaceholder = "What should it be for, and who will use it?";
+constexpr const char* kStartFootnote = "Send passes these choices with the request; Mason skips the questions they answer.";
+/// /design new's numbered prompt, one question at a time.
+std::vector<std::string> start_prompt(const std::string& question, const std::vector<std::string>& systems);
+
+// ---- §7 draw -----------------------------------------------------------------------------------------------------
+
+struct Mark {
+    std::string kind;  ///< pen, arrow or box
+    std::vector<std::pair<double, double>> points;  ///< frame coordinates
+};
+/// The marks by element, for models without vision: "circle around .hero h1; arrow from a.cta to footer".
+std::string describe_marks(const std::vector<Mark>& marks, const std::vector<Element>& elements);
+/// "Drawing · home.html ×".
+std::string drawing_chip(const std::string& frame);
+/// The frame's picture with the marks drawn on it in the accent colour.
+Picture with_marks(const Picture& frame, const std::vector<Mark>& marks, double scale = 1, uint32_t ink = 0x3b5bdb);
+
+// ---- §8 links and Play -------------------------------------------------------------------------------------------
+
+struct Link {
+    std::string from, to, label;  ///< frame paths; the link's words
+    bool missing = false;
+};
+/// The links between frames: <a href> to another .html/.svg in the design folder.
+std::vector<Link> links(const Snapshot& snapshot, const std::string& project);
+/// "Link to checkout.html: no such frame".
+std::string missing_link_line(const std::string& target);
+/// Play's start frame: home.html (or index.html), else the first frame.
+std::string start_frame(const Snapshot& snapshot);
+/// "home → shop → sign-in".
+std::string play_trail(const std::vector<std::string>& visited);
+
+// ---- the round-2 state, kept per project in DesignState (see the accessors there) -----------------------------
+
+/// Every DesignState of the project records the run's write of a frame / the model's look at it (§1).
+void announce_wrote(const std::string& project, const std::string& path);
+void announce_looked(const std::string& project, const View& view, const std::string& verdict);
 
 }  // namespace mason::design

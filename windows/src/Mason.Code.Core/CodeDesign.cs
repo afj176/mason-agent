@@ -59,7 +59,20 @@ public sealed class DesignState
     public string? Focus { get; init; }
     public IReadOnlyDictionary<string, string> Drawing { get; init; } = new Dictionary<string, string>();
     public IReadOnlyList<DesignVariant> Variants { get; init; } = [];
+    /// <summary>design-live.md §1: what Mason saw when it last looked at each frame written or viewed in this session.</summary>
+    public IReadOnlyDictionary<string, DesignCheck> Checks { get; init; } = new Dictionary<string, DesignCheck>();
+    /// <summary>§3: adjustments shown live and not written yet.</summary>
+    public IReadOnlyList<DesignAdjustment> Adjustments { get; init; } = [];
+    /// <summary>§7: marks drawn over frames, by frame.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<DesignMark>> Marks { get; init; } = new Dictionary<string, IReadOnlyList<DesignMark>>();
+    /// <summary>§2: the latest Compare.</summary>
+    public DesignCompareResult? Compare { get; init; }
+    /// <summary>§4: a design system read from the project, waiting for Keep or Drop.</summary>
+    public DesignProposal? Proposal { get; init; }
     public bool Exists => Folder != null;
+    /// <summary>The caption state of a frame ("checked", "issues", "unchecked"), or null when Mason has not written or
+    /// looked at it in this session.</summary>
+    public DesignCheck? CheckOf(string path) => Checks.GetValueOrDefault(CodeDesign.Normalize(path));
 
     public DesignFrame? Frame(string? path) => path == null ? null : Frames.FirstOrDefault(f => f.Path.Equals(CodeDesign.Normalize(path), StringComparison.OrdinalIgnoreCase));
 
@@ -86,8 +99,13 @@ public sealed class DesignState
         var folder = CodeDesign.FolderOf(workspace);
         var live = session == null ? null : CodeDesign.Live(session.Id);
         var comments = session == null ? [] : session.DesignComments.Concat(CodeDesign.Pending(session)).ToArray();
+        var checks = live?.Checks() ?? new Dictionary<string, DesignCheck>();
+        var adjustments = live?.Adjustments() ?? [];
+        var marks = live?.Marks() ?? new Dictionary<string, IReadOnlyList<DesignMark>>();
+        var proposal = DesignProposal.Load(workspace);
         if (folder == null)
-            return new() { Workspace = workspace, Comments = comments, Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? [] };
+            return new() { Workspace = workspace, Comments = comments, Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? [],
+                Checks = checks, Adjustments = adjustments, Marks = marks, Compare = live?.Compare, Proposal = proposal };
         var root = Path.Combine(workspace, folder);
         var frames = new List<DesignFrame>();
         foreach (var file in SafeFiles(root))
@@ -110,7 +128,8 @@ public sealed class DesignState
         return new()
         {
             Workspace = workspace, Folder = folder, Frames = frames, System = system, Systems = systems, Tokens = tokens, Comments = comments,
-            Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? []
+            Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? [],
+            Checks = checks, Adjustments = adjustments, Marks = marks, Compare = live?.Compare, Proposal = proposal
         };
     }
 
@@ -123,7 +142,7 @@ public sealed class DesignState
 
 /// <summary>Per-session state that is not in files: the focused frame, frames being written right now (with their
 /// partial text while a write streams) and running variant helpers.</summary>
-public sealed class DesignLive
+public sealed partial class DesignLive
 {
     readonly object gate = new();
     readonly Dictionary<string, string> drawing = new(StringComparer.OrdinalIgnoreCase);
@@ -147,7 +166,7 @@ public sealed class DesignLive
 
 /// <summary>Design in Mason (docs/design/design-tools.md): frames are files under design/. Parsing, the one change event,
 /// the watcher, write-backs (text edits, knobs, variants) and the words every surface uses.</summary>
-public static class CodeDesign
+public static partial class CodeDesign
 {
     public const string Folder = "design";
     public const int DesktopWidth = 1440, DesktopHeight = 900, SlideWidth = 1920, SlideHeight = 1080;
@@ -160,7 +179,9 @@ public static class CodeDesign
     public static void Raise(string workspace, IReadOnlyList<string> paths)
     {
         if (paths.Count == 0) return;
-        try { Changed?.Invoke(Path.GetFullPath(workspace), paths); } catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException) { }
+        var full = Path.GetFullPath(workspace);        // Each view on its own: one that fails (a closed window's thumbnail) must not keep the others from the event.
+        foreach (var view in Changed?.GetInvocationList() ?? [])
+            try { ((Action<string, IReadOnlyList<string>>)view)(full, paths); } catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException or System.Runtime.InteropServices.COMException) { }
     }
 
     static readonly ConcurrentDictionary<Guid, DesignLive> lives = new();
@@ -421,6 +442,13 @@ public static class CodeDesign
             return target;
         }
         var originalFull = Full(workspace, original);
+        // design-live.md §5: the versions Keep this one replaces are saved in the frame's history, so nothing is lost.
+        try
+        {
+            if (File.Exists(originalFull)) DesignVersions.Save(workspace, original, File.ReadAllText(originalFull), "mason", "Before Keep this one");
+            foreach (var other in rest) DesignVersions.Save(workspace, original, File.ReadAllText(Full(workspace, other)), "mason", "Variant " + Path.GetFileName(other));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         if (File.Exists(originalFull)) { var to = OldPath(original); File.Move(originalFull, to); changed.Add(original); changed.Add(Normalize(Path.GetRelativePath(workspace, to))); }
         File.Move(Full(workspace, chosen), originalFull);
         changed.Add(chosen);
@@ -491,6 +519,8 @@ public static class CodeDesign
             if (bytes != null) change.AfterHash = CodeProtocol.Hash(bytes);
         }
         catch (IOException) { }
+        // design-live.md §5: every user change to a frame saves a version (who: you, the action as its title).
+        if (after != null && IsFrame(path, FolderOf(session.Workspace) ?? Folder)) DesignVersions.Save(session.Workspace, path, after, "you", action);
         store.Save(session);
     }
 
@@ -636,7 +666,7 @@ public static class CodeDesign
         request.Trim().StartsWith(SystemRequest[..30], StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(request, @"\b(make|create|build|write|extract|generate)\b[^.\n]{0,40}\bdesign\s+system\b", RegexOptions.IgnoreCase);
 
     // ── on-screen words (§9.3), shared by the app and mason ─────────────────────────────────────────
-    public static class Words
+    public static partial class Words
     {
         public const string Tab = "Design", Export = "Export ⌄", BuildIt = "Build it", AllFrames = "All frames", Desktop = "Desktop", Phone = "Phone",
             Comment = "Comment", EditText = "Edit text", Knobs = "Knobs", Variants = "Variants", Back = "‹ All frames",
@@ -828,7 +858,10 @@ public sealed class DesignWatcher : IDisposable
     void Note(string full)
     {
         var relative = Path.GetRelativePath(Workspace, full).Replace('\\', '/');
-        if (!CodeDesign.InDesign(relative) && !relative.Equals(CodeDesign.Folder, StringComparison.OrdinalIgnoreCase) && !relative.Equals(".mason/design.json", StringComparison.OrdinalIgnoreCase)) return;
+        if (!CodeDesign.InDesign(relative) && !relative.Equals(CodeDesign.Folder, StringComparison.OrdinalIgnoreCase) && !relative.Equals(".mason/design.json", StringComparison.OrdinalIgnoreCase)
+            && !DesignProposal.Within(relative)) return;
+        // The proposal and the session's own state redraw views without reloading frames.
+        if (DesignProposal.Within(relative)) relative = CodeDesign.LivePath;
         lock (gate) pending.Add(relative);
         timer.Change(80, Timeout.Infinite);
     }

@@ -45,8 +45,9 @@ void MainWindow::refresh_surface() {
         frame_count = design_now->frames.size();
     }
     const bool design_shown = design_now && (design_now->exists || frame_count > 0);
+    const bool design_drawing = design_state && controller_.running && !design_state->drawing().empty();
     std::string print = panel_ + "|" + (session ? session->id : "") + "|" + keep::filter_key(filter) + "|" + std::to_string(files.size()) + "|" + std::to_string(undecided) + (controller_.running ? "|run" : "|idle") +
-                        "|" + (design_shown ? std::to_string(frame_count) : "-") + design_export_scope_ + design_focus_;
+                        "|" + (design_shown ? std::to_string(frame_count) : "-") + (design_drawing ? "d" : "") + design_export_scope_ + design_focus_;
     if (print == surface_shown_) return;
     surface_shown_ = print;
     clear(surface_);
@@ -64,10 +65,27 @@ void MainWindow::refresh_surface() {
     tab("changes", files.empty() ? "Changes" : "Changes " + std::to_string(files.size()), "The files this session changed");
     tab("website", "Preview", "The project's pages: look at one, and pick an element to tell Mason about");
     tab("files", "Files", "The project's files, to read");
-    if (design_shown || panel_ == "design") tab("design", design::tab_label(frame_count), "The frames in design/, drawn as Mason writes them");
+    // design-live.md §0: "Design ● 3" while Mason draws.
+    if (design_shown || panel_ == "design" || design_drawing) tab("design", design::live_tab_label(frame_count, design_drawing), "The frames in design/, drawn as Mason writes them");
     auto* gap = Gtk::make_managed<Gtk::Box>();
     gap->set_hexpand(true);
     surface_.append(*gap);
+    if (panel_ == "design" && frame_count > 0) {
+        // design-live.md §8: Play opens the start frame full size; links move between frames.
+        auto* play = Gtk::make_managed<Gtk::Button>("Play");
+        play->add_css_class("header-button");
+        play->set_valign(Gtk::Align::CENTER);
+        play->set_tooltip_text("Open " + design::frame_name(design::start_frame(*design_now)) + " full size · links move between frames · Esc to leave");
+        play->signal_clicked().connect([this] {
+            Glib::signal_idle().connect_once([this] {
+                design_play_ = true;
+                design_play_trail_.clear();
+                design_shown_.clear();
+                refresh_design();
+            });
+        });
+        surface_.append(*play);
+    }
     if (panel_ == "design" && frame_count > 0) {
         // Export ⌄: This frame · All · Deck, then PNG, PDF, SVG and Standalone HTML.
         auto* export_button = Gtk::make_managed<Gtk::MenuButton>();
@@ -140,7 +158,8 @@ void MainWindow::refresh_surface() {
         });
         export_button->set_popover(*popover);
         surface_.append(*export_button);
-        // Build it: one request in this session; Preview opens on the built page when it ends with changes.
+        // Build it: one request in this session; Compare opens on the frame and the built page when it ends with changes
+        // (design-live.md §2).
         auto* build = Gtk::make_managed<Gtk::Button>("Build it");
         build->add_css_class("suggested-action");
         build->add_css_class("header-button");

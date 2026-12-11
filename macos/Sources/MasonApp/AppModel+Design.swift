@@ -37,6 +37,45 @@ final class DesignModel: ObservableObject {
     /// What was saved by Export, for `Saved … to Downloads` and Show in Finder.
     @Published var saved: URL?
     @Published var note = ""
+    // Round 2 (docs/design/design-live.md). What the run and the user did to frames (checks, adjustments, marks, the
+    // comparison, the review) lives in the session's DesignSessionState; these are only what the panel shows now.
+    /// Lines written so far of each frame being drawn, for `Drawing home.html · 212 lines`.
+    @Published var draftLines: [String: Int] = [:]
+    /// The frame drawn last, which the canvas scrolls to unless the user scrolled.
+    @Published var lastDrafted: String?
+    var userScrolled = false
+    /// Select: the elements picked in the focused frame.
+    @Published var selection: [DesignSelection] = []
+    /// Before/After: the adjustments taken off the frame while held.
+    @Published var showingBefore = false
+    /// Draw: the shape drawn next, or the eraser.
+    @Published var drawKind: DesignMark.Kind = .pen
+    @Published var erasing = false
+    /// Compare (§2): open over the panel, with its mode and the overlay's opacity.
+    @Published var comparing = false
+    @Published var compareMode = DesignWords.sideBySide
+    @Published var compareOpacity = 0.5
+    @Published var comparison: DesignComparison?
+    @Published var compareRunning = false
+    /// The design system review (§4).
+    @Published var reviewing = false
+    @Published var proposalWaiting = false
+    /// History (§5): the strip, the version shown, and Before/After between it and now.
+    @Published var historyShown = false
+    @Published var historyFile: String?
+    @Published var historyNow = false
+    @Published var naming = false
+    /// Start a design (§6): the panel above the message box and its choices.
+    @Published var startShown = false
+    @Published var startChoices = DesignStartChoices()
+    /// Play (§8).
+    @Published var trail: DesignPlay.Trail?
+    @Published var playNote = ""
+    /// The once-per-request rule for opening the tab on the first streamed bytes (§0).
+    var opener = DesignLive.Opener()
+    /// The picture of each frame with its marks, made when a mark is drawn, sent with the next message (§7).
+    var markPictures: [String: String] = [:]
+
     /// The focused frame's web view, for knobs and tools.
     weak var focusedView: FrameWebView?
     /// The scale last drawn, which ⌘+scroll zooms from when the panel fits.
@@ -70,6 +109,8 @@ final class DesignModel: ObservableObject {
         pages?.stop(); pages = nil
         workspace = folder
         focus = nil; drafts = [:]; revisions = [:]; knobValues = [:]; picking = nil; variantsOf = nil; saved = nil; note = ""
+        draftLines = [:]; lastDrafted = nil; selection = []; comparing = false; comparison = nil; reviewing = false
+        historyShown = false; historyFile = nil; trail = nil
         guard let project = try? Workspace(path: folder) else { state = DesignState(); return }
         watcher = DesignWatcher(workspace: project)
         pages = try? PagePreview(workspace: project)
@@ -80,20 +121,50 @@ final class DesignModel: ObservableObject {
         guard let project = try? Workspace(path: workspace) else { return }
         let loaded = DesignState.load(project, home: home)
         state = loaded
+        // A proposal in .mason/design-proposal/ is read back whenever the project is loaded, so its review card shows
+        // again after the app starts (design-live.md §4).
+        proposalWaiting = DesignProposal.exists(project)
         if let focus, loaded.frame(focus) == nil { self.focus = nil }
         if let shown = variantsOf, loaded.frame(shown) == nil || loaded.frames.allSatisfy({ $0.variantOf != shown }) { variantsOf = nil }
     }
 
     private func heard(_ folder: String, _ paths: [String]) {
         guard URL(fileURLWithPath: folder).standardizedFileURL.path == URL(fileURLWithPath: workspace).standardizedFileURL.path else { return }
-        for path in paths { revisions[path, default: 0] += 1; drafts[path] = nil }
+        for path in paths { revisions[path, default: 0] += 1; drafts[path] = nil; draftLines[path] = nil }
         reload()
     }
 
-    /// The model's frame text so far; the frame draws from it until the file is written.
-    func drafted(_ path: String, _ text: String) {
+    /// The model's frame text so far; the frame draws from it, cut at its last whole tag, until the file is written.
+    /// True when this is a frame's first streamed bytes.
+    @discardableResult
+    func drafted(_ path: String, _ text: String, lines: Int = 0) -> Bool {
         let path = DesignState.normalize(path)
-        drafts[path] = text
+        guard DesignState.isFramePath(path, root: state.root) else { return false }
+        let first = drafts[path] == nil
+        drafts[path] = DesignLive.partial(text)
+        draftLines[path] = max(lines, text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } + 1)
+        lastDrafted = path
+        return first
+    }
+
+    /// `Writing the styles · 34 lines` while a frame's part written so far draws nothing yet (§0); nil otherwise.
+    func stylesNote(_ path: String) -> String? {
+        guard let draft = drafts[path], DesignLive.nothingVisible(draft) else { return nil }
+        return DesignWords.writingStyles(draftLines[path] ?? 0)
+    }
+
+    /// A new request: the canvas follows the growing frame again.
+    func beginRequest() { request = UUID(); userScrolled = false; selection = []; showingBefore = false }
+
+    /// The request now running, for the once-per-request rule.
+    private(set) var request = UUID()
+    /// Opened by a frame's first bytes in a window under 1200 points: the panel takes half (§0).
+    var halfWidth = false
+
+    /// The user closed the side panel: during a request that drew, it stays closed for that request.
+    func panelClosed(running: Bool) {
+        halfWidth = false
+        if running { opener.userClosed(request: request) }
     }
 
     /// The address a frame is served at, on this computer.
@@ -121,6 +192,29 @@ final class DesignModel: ObservableObject {
     func open(_ frame: String?) {
         focus = frame.flatMap { state.frame($0)?.path ?? state.find($0)?.path }
         tool = "none"; knobValues = [:]; picking = nil; variantsOf = nil; preset = nil
+        selection = []; showingBefore = false; historyFile = nil; historyNow = false; erasing = false
+    }
+
+    /// The frames the drafts are drawing, newest last, and whether any is being drawn (the tab's dot).
+    var drawing: Bool { !drafts.isEmpty }
+
+    /// The focused frame's adjustments shown live on it, or taken off for Before.
+    func showAdjustments(_ list: [DesignAdjustment]) {
+        guard let view = focusedView, let frame = focus else { return }
+        for change in list where change.frame == frame {
+            view.run(showingBefore ? DesignFrameScript.unstyle(change.selector, change.property) : DesignFrameScript.style(change.selector, change.property, change.written))
+        }
+    }
+
+    /// A version's text, for History.
+    func versionText(_ file: String) -> String? {
+        guard let frame = focus, let project = try? Workspace(path: workspace) else { return nil }
+        return DesignVersions.content(project, frame: frame, file: file)
+    }
+
+    func versions() -> [DesignVersions.Entry] {
+        guard let frame = focus, let project = try? Workspace(path: workspace) else { return [] }
+        return DesignVersions.list(project, frame: frame)
     }
 
     /// The design system the project uses, when several live side by side; remembered per project.
@@ -179,8 +273,13 @@ extension AppModel {
         guard DesignState.isFramePath(path, root: design.state.root) else { return }
         design.use(session.workspace)
         DesignHub.shared.post(workspace: session.workspace, paths: [path])
-        if !(panel == "design" && showChanges) { panel = "design"; showChanges = true }
-        if design.variantsOf == nil { design.open(path) }
+        // The once-per-request rule (design-live.md §0): closed during this request, the panel stays closed.
+        if !(panel == "design" && showChanges) {
+            guard design.opener.drawing(request: design.request) else { return }
+            panel = "design"; showChanges = true
+        }
+        // The canvas keeps showing the frames as they are drawn; a frame written alone is focused.
+        if design.variantsOf == nil, design.drafts.isEmpty, design.focus == nil, design.state.frames.count <= 1 { design.open(path) }
     }
 
     /// Adds a comment on an element of a frame: a numbered pin there and a chip on the message box (§4.2).
@@ -283,20 +382,344 @@ extension AppModel {
     /// `Design ` with the cursor after it and the placeholder `a page, a screen, an app or a logo`, and the request is
     /// marked as design work, so the design skill and view_design are offered from its first step (run-fixes.md §6).
     func startDesign() {
-        draft = DesignWords.startDraft
-        designStarting = true
+        // The Start a design panel sits above the message box (design-live.md §6); what is typed is Describe it.
+        design.startChoices = DesignStartChoices(system: design.state.system?.name)
+        design.startShown = true
+        if draft == DesignWords.startDraft { draft = "" }
         focusComposer += 1
     }
 
-    /// After a run: Build it's page opens in Preview.
+    /// After a run: marks drawn for it clear; Build it's page opens in Preview and Compare opens beside it (design-live.md §2).
     func designRunFinished(_ result: Session) {
+        // A frame the run never finished writing stops drawing; a proposal the run wrote is read back.
+        design.drafts = [:]; design.draftLines = [:]
+        design.reload()
+        if !result.designState.marks.isEmpty {
+            var cleared = result
+            cleared.designState.marks = []
+            save(cleared)
+            design.markPictures = design.markPictures.filter { !$0.key.hasPrefix(result.id.uuidString + "|") }
+        }
         guard designBuilding else { return }
         designBuilding = false
-        guard let turn = result.turns.last, !turn.undone else { return }
-        let page = turn.changes.map(\.path).first { path in
-            ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) && !DesignState.isFramePath(path, root: design.state.root)
-        }
+        guard let turn = result.turns.last, !turn.undone, !turn.changes.isEmpty else { return }
+        let frame = DesignCompare.builtFrame(turn.request)
+        let page = frame.flatMap { DesignCompare.page(answer: turn.answer, changes: turn.changes.map(\.path), frame: $0, root: design.state.root) }
+            ?? turn.changes.map(\.path).first { path in
+                ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) && !DesignState.isFramePath(path, root: design.state.root)
+            }
         if let page { openPreview(page) }
+        // The run's own comparison when the host made one; otherwise the app makes it now.
+        if let made = result.designState.compare, made.frame == frame || frame == nil {
+            showComparison(made)
+        } else if let frame, let page {
+            compareDesign(frame: frame, page: page)
+        }
+    }
+
+    // MARK: live drawing (design-live.md §0)
+
+    /// A frame's first bytes arrived: the Design tab opens on the canvas, once per request, at half a narrow window.
+    func designDrawing() {
+        guard runningHere else { return }
+        if !(panel == "design" && showChanges) {
+            guard design.opener.drawing(request: design.request) else { return }
+            if let session { design.use(session.workspace) }
+            design.halfWidth = true
+            panel = "design"
+            showChanges = true
+        }
+        // The canvas shows every frame; the growing one is outlined and scrolled to.
+        if design.variantsOf == nil, design.trail == nil, let focus = design.focus, design.drafts[focus] == nil { design.open(nil) }
+    }
+
+    // MARK: Compare (§2)
+
+    func showComparison(_ comparison: DesignComparison) {
+        design.comparison = comparison
+        design.comparing = true
+        design.compareRunning = false
+        openDesign()
+    }
+
+    /// Compare again, or the first time: both pictures and the differences, made in the background.
+    func compareDesign(frame path: String, page: String) {
+        guard let session, let workspace = try? Workspace(path: session.workspace), let frame = design.state.frame(path) else { return }
+        design.compareRunning = true
+        design.comparing = true
+        design.comparison = DesignComparison(frame: path, page: DesignCompare.route(page))
+        openDesign()
+        Task {
+            let made = await DesignCompare.run(workspace, frame: frame, page: page)
+            self.showComparison(made)
+        }
+    }
+
+    /// Fix the differences: one request that lists them, with both pictures.
+    func fixDesignDifferences() {
+        guard let comparison = design.comparison, var current = session else { return }
+        let pictures = [comparison.framePicture, comparison.builtPicture].compactMap { $0 }.map { URL(fileURLWithPath: current.workspace).appendingPathComponent($0).path }
+        if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; save(current) }
+        design.comparing = false
+        draft = DesignCompare.fixRequest(comparison)
+        send()
+    }
+
+    // MARK: Select and adjust (§3)
+
+    /// The session's pending adjustments.
+    var designAdjustments: [DesignAdjustment] { session?.designState.adjustments ?? [] }
+
+    /// A property changed in the Properties column: one adjustment per element and property, live on the frame.
+    func adjustDesign(_ selection: DesignSelection, property: String, value: String, token: String? = nil) {
+        guard var current = session, let frame = design.focus else { return }
+        var state = current.designState
+        DesignAdjust.set(&state.adjustments, selection.adjustment(frame: frame, property: property, new: value, token: token))
+        current.designState = state
+        save(current)
+        design.showingBefore = false
+        design.focusedView?.run(DesignFrameScript.style(selection.selector, property, token.map { "var(\($0))" } ?? value))
+        if !state.adjustments.contains(where: { $0.selector == selection.selector && $0.property == property }) {
+            design.focusedView?.run(DesignFrameScript.unstyle(selection.selector, property))
+        }
+    }
+
+    func undoDesignAdjustment() {
+        guard var current = session else { return }
+        var state = current.designState
+        guard let undone = DesignAdjust.undo(&state.adjustments) else { return }
+        current.designState = state
+        save(current)
+        design.focusedView?.run(DesignFrameScript.unstyle(undone.selector, undone.property))
+    }
+
+    func clearDesignAdjustments() {
+        guard var current = session else { return }
+        for change in current.designState.adjustments { design.focusedView?.run(DesignFrameScript.unstyle(change.selector, change.property)) }
+        var state = current.designState
+        state.adjustments = []
+        current.designState = state
+        save(current)
+        design.showingBefore = false
+    }
+
+    /// Before/After: the frame without the adjustments, then with them again.
+    func toggleDesignBefore() {
+        design.showingBefore.toggle()
+        design.showAdjustments(designAdjustments)
+    }
+
+    /// Apply myself: written into the frames as the user's change; what cannot be placed stays pending.
+    func applyDesignAdjustments() {
+        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        do {
+            _ = try DesignAdjust.applyMyself(&current, workspace: workspace)
+            save(current)
+            reviewRevision += 1
+        } catch { notice = describe(error) }
+    }
+
+    /// Send to Mason: each element and property `old → new`, with pictures of the frame before and after.
+    func sendDesignAdjustments() {
+        let list = designAdjustments
+        guard !list.isEmpty, let view = design.focusedView else {
+            if !list.isEmpty { draft = DesignAdjust.request(list) + (draft.isEmpty ? "" : "\n\n" + draft); clearPendingAdjustments(); send() }
+            return
+        }
+        let name = (design.focus.map(DesignState.name(of:)) ?? "frame") as NSString
+        design.showingBefore = true
+        design.showAdjustments(list)
+        DesignSnapshot.take(view, name: name.deletingPathExtension + "-before") { [weak self] before in
+            guard let self else { return }
+            self.design.showingBefore = false
+            self.design.showAdjustments(list)
+            DesignSnapshot.take(view, name: name.deletingPathExtension + "-after") { [weak self] after in
+                guard let self, var current = self.session else { return }
+                let pictures = [before, after].compactMap { $0 }
+                if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; self.save(current) }
+                self.draft = DesignAdjust.request(list) + (self.draft.isEmpty ? "" : "\n\n" + self.draft)
+                self.clearPendingAdjustments()
+                self.send()
+            }
+        }
+    }
+
+    /// Sent: the adjustments leave the bar; the frame keeps showing them until Mason writes it.
+    private func clearPendingAdjustments() {
+        guard var current = session else { return }
+        var state = current.designState
+        state.adjustments = []
+        current.designState = state
+        save(current)
+    }
+
+    /// Link to…: the element points at another frame, written as the user's change.
+    func linkDesign(_ selection: DesignSelection, to target: String) {
+        guard !designBusy(), var current = session, let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
+        do {
+            try DesignSource.link(&current, workspace: workspace, frame: frame, tag: selection.tag, id: selection.elementId.isEmpty ? nil : selection.elementId,
+                                  text: selection.text, label: selection.label, to: target)
+            save(current)
+            reviewRevision += 1
+        } catch { notice = describe(error) }
+    }
+
+    // MARK: Draw (§7)
+
+    /// A mark drawn on the focused frame: named by the elements under it, kept with the session, and drawn into the
+    /// picture that goes with the next message.
+    func addDesignMark(_ mark: DesignMark) {
+        guard let id = session?.id else { return }
+        guard let view = design.focusedView else { keepMark(mark, in: id); return }
+        // The frame's elements, named by the shared rule (DesignMarks.describe).
+        view.evaluateJavaScript(DesignMarks.elementsScript) { [weak self] value, _ in
+            let words = DesignMarks.describe(mark, elements: DesignMarkElement.list(value))
+            Task { @MainActor in
+                var named = mark
+                named.described = words
+                self?.keepMark(named, in: id)
+            }
+        }
+    }
+
+    /// Marks belong to the session they were drawn in, and go with that session's next message.
+    private func keepMark(_ mark: DesignMark, in id: UUID) {
+        guard var current = sessions.first(where: { $0.id == id }) else { return }
+        var state = current.designState
+        state.marks.append(mark)
+        current.designState = state
+        save(current)
+        pictureMarks(on: mark.frame, in: current)
+    }
+
+    func eraseDesignMark(frame: String, at point: CGPoint) {
+        guard var current = session else { return }
+        var state = current.designState
+        DesignMarks.erase(&state.marks, frame: frame, at: (Double(point.x), Double(point.y)))
+        current.designState = state
+        save(current)
+        pictureMarks(on: frame, in: current)
+    }
+
+    /// Clear, or × on the chip: this session's marks go.
+    func clearDesignMarks() {
+        guard var current = session else { return }
+        var state = current.designState
+        state.marks = []
+        current.designState = state
+        save(current)
+        design.markPictures = design.markPictures.filter { !$0.key.hasPrefix(current.id.uuidString + "|") }
+    }
+
+    /// The key of a session's marked picture of a frame: pictures belong to the session, like its marks.
+    static func markKey(_ session: Session, _ frame: String) -> String { session.id.uuidString + "|" + frame }
+
+    /// The frame as it shows, with the marks drawn over it in the theme's light-mode accent.
+    private func pictureMarks(on frame: String, in session: Session) {
+        let key = AppModel.markKey(session, frame)
+        let marks = session.designState.marks.filter { $0.frame == frame }
+        guard !marks.isEmpty else { design.markPictures[key] = nil; return }
+        guard let view = design.focusedView, design.focus == frame, let shown = design.state.frame(frame) else { return }
+        DesignSnapshot.take(view, name: (DesignState.name(of: frame) as NSString).deletingPathExtension + "-marks", marks: marks, frameWidth: Double(shown.width)) { [weak self] path in
+            self?.design.markPictures[key] = path
+        }
+    }
+
+    /// The message with this session's marks described by element (after what was typed), and their pictures (§7).
+    func designMarksSent(_ text: String) -> (String, [String]) {
+        guard let current = session, case let marks = current.designState.marks, !marks.isEmpty else { return (text, []) }
+        let frames = marks.reduce(into: [String]()) { if !$0.contains($1.frame) { $0.append($1.frame) } }
+        let described = DesignMarks.request(marks)
+        return ((text.isEmpty ? "" : text + "\n\n") + described, frames.compactMap { design.markPictures[AppModel.markKey(current, $0)] })
+    }
+
+    // MARK: the design system review (§4)
+
+    /// Open review: the proposal's items on the Design tab.
+    func openDesignReview() {
+        openDesign()
+        design.reviewing = true
+    }
+
+    /// Make a design system › Read it from this project.
+    func readDesignSystem() {
+        draft = DesignWords.readSystemRequest
+        send()
+    }
+
+    func keepProposalItem(_ id: String, _ keep: Bool) {
+        guard var current = session else { return }
+        var state = current.designState
+        state.proposal[id] = keep
+        current.designState = state
+        save(current)
+    }
+
+    func keepAllProposal() {
+        guard var current = session else { return }
+        var state = current.designState
+        state.proposal = [:]
+        current.designState = state
+        save(current)
+    }
+
+    /// Done: only kept items are written to design/DESIGN.md and design/tokens.css.
+    func finishProposal() {
+        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        do {
+            _ = try DesignProposal.finish(&current, workspace: workspace)
+            save(current)
+            reviewRevision += 1
+            design.reviewing = false
+            design.reload()
+        } catch { notice = describe(error) }
+    }
+
+    // MARK: History (§5)
+
+    func restoreDesignVersion(_ file: String) {
+        guard !designBusy(), var current = session, let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
+        do {
+            try DesignVersions.restore(&current, workspace: workspace, frame: frame, file: file)
+            save(current)
+            reviewRevision += 1
+            design.historyFile = nil
+        } catch { notice = describe(error) }
+    }
+
+    func nameDesignVersion(_ file: String, _ name: String) {
+        guard let session, let frame = design.focus, let workspace = try? Workspace(path: session.workspace) else { return }
+        do {
+            try DesignVersions.name(workspace, frame: frame, file: file, name: name)
+            design.objectWillChange.send()
+        } catch { notice = describe(error) }
+    }
+
+    // MARK: Play (§8)
+
+    func startPlay() {
+        guard let first = DesignPlay.start(design.state) else { return }
+        design.open(nil)
+        design.trail = DesignPlay.Trail(start: first.path)
+        design.playNote = ""
+    }
+
+    func followPlay(_ href: String) {
+        guard var trail = design.trail else { return }
+        if let next = DesignPlay.follow(href, from: trail.current, state: design.state) {
+            trail.go(next)
+            design.trail = trail
+            design.playNote = ""
+        } else if !href.hasPrefix("#"), !href.lowercased().hasPrefix("http") {
+            design.playNote = DesignWords.missingLink(href)
+        }
+    }
+
+    /// Back, or Esc at the start: leaves Play.
+    func backPlay() {
+        guard var trail = design.trail else { return }
+        if trail.back() == nil { design.trail = nil } else { design.trail = trail }
+        design.playNote = ""
     }
 
     /// `mason` handed this session over (§9.4): it is opened, or imported when it is new here, then shown on the
@@ -326,6 +749,7 @@ extension AppModel {
             guard let frame = state.find(name) else { notice = "\(name) is not a frame in design/."; return }
             openDesign(frame.path)
         case .system: makeDesignSystem()
+        case .review: openDesignReview()
         case .variants(let name, let count):
             guard let frame = state.find(name) else { notice = "\(name) is not a frame in design/."; return }
             openDesign(frame.path)

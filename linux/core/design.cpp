@@ -507,6 +507,7 @@ struct DesignState::Watcher {
 
 DesignState::DesignState(const std::string& project, const fs::path& home, bool watch) : project_(normal_project(project)), home_(home) {
     snapshot_ = std::make_shared<const Snapshot>(read(project_, chosen_system(home_, project_)));
+    load_proposal_from_disk();
     {
         std::lock_guard<std::mutex> guard(registry_lock);
         registry().push_back(this);
@@ -584,7 +585,9 @@ std::map<std::string, std::string> DesignState::drawing() const {
 void DesignState::set_drawing(const std::string& path, const std::string& partial) {
     {
         std::lock_guard<std::mutex> guard(lock_);
-        drawing_[path] = partial;
+        // The write step starting keeps what already streamed in (design-live.md §0: the frame never blanks).
+        auto& shown = drawing_[path];
+        if (!partial.empty() || shown.empty()) shown = partial;
     }
     emit({path});
 }
@@ -710,6 +713,14 @@ void announce_done(const std::string& project, const std::string& path) {
 
 void announce_variants(const std::string& project, const std::vector<VariantRun>& runs) {
     each_state(project, [&](DesignState& state) { state.set_variants(runs); });
+}
+
+void announce_wrote(const std::string& project, const std::string& path) {
+    each_state(project, [&](DesignState& state) { state.wrote(path); });
+}
+
+void announce_looked(const std::string& project, const View& view, const std::string& verdict) {
+    each_state(project, [&](DesignState& state) { state.looked(view, verdict); });
 }
 
 std::optional<std::pair<std::string, std::string>> partial_write(const std::string& arguments) {
@@ -912,6 +923,7 @@ std::string save_reply_page(const Workspace& workspace, Session& session, const 
     workspace.write(path, html);
     record(session, path, std::nullopt, html, false, "Saved " + path + " from the reply");
     note_change(session, "Saved the page from your reply as " + path);
+    save_version(workspace.root(), path, html, "you", "Open in Design");
     announce(workspace.root(), {path});
     return path;
 }
@@ -1002,6 +1014,7 @@ TextEdit edit_text(const Workspace& workspace, Session& session, const std::stri
     // Only Edit text also leaves a note in the thread.
     session.turns.back().notes.push_back({"check", edit.note, session.activities.size(), 0, kNoteState});
     note_change(session, edit.note);
+    save_version(workspace.root(), frame_path, changed, "you", "Edit text: \"" + utf8_prefix(new_text, 40) + "\"");
     announce(workspace.root(), {frame_path});
     return edit;
 }
@@ -1030,6 +1043,7 @@ std::string keep_knob(const Workspace& workspace, Session& session, const std::s
     workspace.write(file, after);
     record(session, file, before, after, false, "Set " + variable + " in " + file);
     note_change(session, "Set " + variable + " to " + trim(value) + " in " + file);
+    if (is_frame_path(file, folder_of(workspace.root()))) save_version(workspace.root(), file, after, "you", "Knobs: " + variable.substr(std::min<size_t>(2, variable.size())));
     announce(workspace.root(), {file});
     return file;
 }
@@ -1075,6 +1089,16 @@ std::vector<std::string> keep_variant(const Workspace& workspace, Session& sessi
     const std::optional<std::string> before = workspace.exists(original) ? std::optional<std::string>(workspace.read(original)) : std::nullopt;
     const std::string kept = workspace.read(chosen);
     const std::string action = "Kept " + chosen + " as " + original;
+    // design-live.md §5: Keep this one saves what it replaces, and each variant, as versions of the original.
+    if (before) save_version(workspace.root(), original, *before, "mason", "Before " + frame_name(chosen) + " was kept");
+    for (const std::string& other : variants) {
+        if (other == chosen) continue;
+        try {
+            save_version(workspace.root(), original, workspace.read(other), "mason", "Variant " + frame_name(other));
+        } catch (const std::exception&) {
+        }
+    }
+    save_version(workspace.root(), original, kept, "you", "Kept " + frame_name(chosen));
     workspace.write(original, kept);
     record(session, original, before, kept, false, action);
     changed.push_back(original);
@@ -1228,6 +1252,8 @@ std::string View::text() const {
         for (const std::string& line : overflow) out += "\n" + line;
     }
     for (const std::string& url : blocked) out += "\nBlocked: " + url + " (frames load only local files)";
+    if (!off_system.empty()) out += "\n" + off_system_line(off_system);
+    for (const std::string& line : missing_links) out += "\n" + line;
     if (!shows.empty()) {
         out += "\nWhat it shows:";
         for (const std::string& line : shows) out += "\n  " + line;
@@ -1288,6 +1314,11 @@ View view(const Workspace& workspace, const std::string& path, const std::string
     }), view.console.end());
     if (rendered.region_missing) view.region_note = "No element matches " + trim(region) + ". Looked at the whole frame.";
     if (!picture.empty()) view.picture = picture;
+    // design-live.md §4 and §8: what is not in the design system, and links to frames that are not there.
+    if (snapshot.system && !snapshot.tokens.empty()) view.off_system = off_system(workspace.read(frame->path), snapshot.tokens);
+    for (const Link& link : links(snapshot, workspace.root())) {
+        if (link.from == frame->path && link.missing) view.missing_links.push_back(missing_link_line(frame_name(link.to)));
+    }
     return view;
 }
 
@@ -1537,6 +1568,6 @@ OpenRequest parse_open_arguments(const std::vector<std::string>& arguments) {
 
 std::string variants_hint(const std::string& frame) { return "Keep this one replaces " + frame + "; the others move to design/old/"; }
 
-std::string tab_label(size_t frames) { return frames == 0 ? "Design" : "Design " + std::to_string(frames); }
+std::string tab_label(size_t frames) { return live_tab_label(frames, false); }
 
 }  // namespace mason::design

@@ -613,6 +613,13 @@ extension Agent {
             if !reads, visual == nil, !view.text.isEmpty {
                 report += "\nThis model does not read images. The frame's text:\n" + String(view.text.prefix(2000))
             }
+            // What Mason saw, and the model's own verdict, are recorded on the frame (design-live.md §1).
+            let verdict = text("verdict")
+            DesignChecks.viewed(&session, view: view, verdict: verdict)
+            if let verdict, !verdict.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let issues = DesignChecks.verdict(verdict)
+                report += "\nVerdict recorded: " + (issues.isEmpty ? "ok" : DesignWords.issues(issues.count))
+            }
             return (.completed, report)
 
         case "browse_page":

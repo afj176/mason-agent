@@ -64,6 +64,12 @@ public:
     /// What "Search settings" under a failed web_search does (search-providers.md §4). Set before the first update;
     /// without it the failed search shows its words only in its result.
     void on_search_settings(std::function<void()> open) { search_settings_ = std::move(open); }
+    /// A frame being written (docs/design/design-live.md §0): its row becomes `Drawing home.html · 212 lines` with a
+    /// live 96×60 thumbnail made by `thumbnail`, and clicking it calls `focus` with the frame's path.
+    void on_frame_rows(std::function<Gtk::Widget*(const std::string& path)> thumbnail, std::function<void(const std::string& path)> focus) {
+        frame_thumbnail_ = std::move(thumbnail);
+        frame_focus_ = std::move(focus);
+    }
 
 private:
     struct Row {
@@ -80,6 +86,12 @@ private:
         std::string shown_state;
         /// A web_search row: why it failed and the Search settings link, filled once it fails.
         Gtk::Box* search_note = nullptr;
+        /// A write row: the frame card shown in place of the plain row once its path is a frame.
+        Gtk::Box* frame_card = nullptr;
+        Gtk::Label* frame_label = nullptr;
+        Gtk::Label* frame_time = nullptr;
+        Gtk::Spinner* frame_spinner = nullptr;
+        std::string frame_path;
     };
     Row make(const live::Item& item);
     void refresh(Row& row, const live::Item& item);
@@ -94,6 +106,8 @@ private:
     std::map<std::string, Row> rows_;
     size_t made_ = 0;
     std::function<void()> search_settings_;
+    std::function<Gtk::Widget*(const std::string&)> frame_thumbnail_;
+    std::function<void(const std::string&)> frame_focus_;
 };
 
 }  // namespace mason::app

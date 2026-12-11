@@ -227,11 +227,15 @@ final class DesignTests: XCTestCase {
         let design = BuiltinSkills.all.first { $0.name == "design" }!.text
         // The ask-first words lead it (run-fixes.md §6); the frame rules follow.
         XCTAssertTrue(design.hasPrefix(BuiltinSkills.askFirst + " Design work in this project lives in design/. A frame is one self-contained .html or .svg file;"))
-        XCTAssertTrue(design.hasSuffix("Look at every frame you write with view_design before you finish, and fix what it reports."))
+        XCTAssertTrue(design.contains("Look at every frame you write with view_design before you finish, and fix what it reports."))
+        // design-live.md §1, §6, §8: the verdict, real links, and the questions Start a design answered.
+        XCTAssertTrue(design.contains("pass verdict to view_design"))
+        XCTAssertTrue(design.contains("Link screens with real links"))
         XCTAssertTrue(design.contains("Declare a knob by putting /* knob: Label, min–max */ after a CSS variable."))
         let system = BuiltinSkills.all.first { $0.name == "design-system" }!.text
         XCTAssertTrue(system.hasPrefix("Make the project's design system from what it already uses."))
-        XCTAssertTrue(system.hasSuffix("Use the values the code really uses; name what you inferred as inferred."))
+        XCTAssertTrue(system.contains("Use the values the code really uses; name what you inferred as inferred."))
+        XCTAssertTrue(system.contains(".mason/design-proposal/DESIGN.md"), "read from the project, it writes a proposal to review (design-live.md §4)")
         XCTAssertTrue(BuiltinSkills.context(["design"]).hasPrefix("Built-in skill design (added because"))
     }
 

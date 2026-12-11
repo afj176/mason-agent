@@ -96,11 +96,14 @@ public enum DesignCommand: Equatable {
     case variants(String, Int)
     case export(String, DesignExport.Format)
     case help(String)
+    /// `/design review [keep N | drop N | keep all | done]`: the design system read from the project (design-live.md §4).
+    case review(String)
 
     public static func parse(_ rest: String) -> DesignCommand {
         let words = rest.split(separator: " ").map(String.init)
         guard let verb = words.first?.lowercased() else { return .list }
         switch verb {
+        case "review": return .review(words.dropFirst().joined(separator: " "))
         case "new" where words.count == 1: return .new
         case "open" where words.count == 2: return .open(words[1])
         case "system" where words.count == 1: return .system

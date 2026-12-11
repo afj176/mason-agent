@@ -516,7 +516,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         }
         draft_.get_buffer()->set_text("");
         if (notes_open()) open_notes(false);
-        controller_.send(text);
+        // design-live.md §6 and §7: the start panel's choices and the drawing on a frame go with the message.
+        controller_.send(design_compose(text));
     });
     stop_.signal_clicked().connect([this] { controller_.stop(); });
     // While a request runs, the request box sends follow-ups: queued for afterwards, or steering it now.
@@ -709,6 +710,15 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         refresh_composer();
     });
     pill_row->append(images_pill_);
+    // design-live.md §7: "Drawing · home.html ×": the marks go with the next message; × drops them.
+    design_draw_chip_.add_css_class("comments-pill");
+    design_draw_chip_.set_halign(Gtk::Align::START);
+    design_draw_chip_.set_visible(false);
+    design_draw_chip_.set_tooltip_text("Remove the drawing");
+    design_draw_chip_.signal_clicked().connect([this] {
+        if (design::DesignState* state = controller_.design_state()) state->clear_marks();
+    });
+    pill_row->append(design_draw_chip_);
     references_.set_visible(false);
     pill_row->append(references_);
     // While a model loads: the held-message line and Cancel, in a box of their own above the request box
@@ -754,6 +764,14 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_stack->append(gate_row_);
     build_asks();
     composer_stack->append(design_ask_);
+    // design-live.md §6 and §3: Start a design's panel and the adjustments bar sit on top of the message box.
+    design_start_.set_visible(false);
+    composer_stack->append(design_start_);
+    design_adjust_bar_.set_visible(false);
+    composer_stack->append(design_adjust_bar_);
+    // §4: a design system read from the project waits for review in a card at the foot of the thread.
+    design_proposal_card_.set_visible(false);
+    composer_stack->append(design_proposal_card_);
     composer_stack->append(asks_panel_);
     composer_stack->append(*composer_card);
     GtkWidget* composer_clamp = adw_clamp_new();
@@ -1056,6 +1074,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
 
     changes_toggle_.signal_toggled().connect([this] {
         const bool open = changes_toggle_.get_active();
+        // design-live.md §0: closed while a request draws, the panel stays closed for the rest of that request.
+        if (!open && controller_.running) design_live_open_.closed(controller_.live_turn_id);
         side_.set_visible(open);
         // The thread shrinks to 520 px (or the width the seam was dragged to) and the sidebar folds to the rail while
         // the panel is open.
@@ -1439,7 +1459,16 @@ void MainWindow::refresh() {
         design_tool_.clear();
         design_shown_.clear();
         design_ask_.set_visible(false);
+        design_history_ = false;
+        design_version_.clear();
+        design_play_ = false;
+        design_review_open_ = false;
+        design_selected_.clear();
+        design_start_open_ = false;
+        design_start_.set_visible(false);
         if (changes_toggle_.get_active()) changes_toggle_.set_active(false);
+        // Adjustments and marks are the session's own: the bar and the drawing chip show this session's.
+        refresh_adjust_bar();
     }
     refresh_transcript();
     // Whether there is a model to answer, read once per change (the composer is refreshed on every key too).
@@ -2058,9 +2087,13 @@ Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
 Gtk::Widget* MainWindow::answer_widget(const std::string& text) { return answer_view(text); }
 
 void MainWindow::start_a_design() {
+    // design-live.md §6 (board L): a small panel over the message box; the message box is "Describe it".
+    design_start_choices_ = design::StartChoices{};
+    design_start_open_ = true;
+    refresh_start_panel();
     auto buffer = draft_.get_buffer();
-    buffer->set_text(design::kStartDraft);
-    buffer->place_cursor(buffer->end());
+    if (trim(buffer->get_text()) == trim(design::kStartDraft)) buffer->set_text("");
+    refresh_composer();
     draft_.grab_focus();
 }
 
@@ -2502,6 +2535,7 @@ void MainWindow::refresh_transcript() {
         if (live) {
             view.live = std::make_unique<LiveView>(true);
             view.live->on_search_settings([this] { open_settings(); });
+            view.live->on_frame_rows([this](const std::string& path) { return design_thumbnail(path); }, [this](const std::string& path) { open_design(path); });
         }
         view.widget = turn_widget(turn, activities, view.live.get(), &view.has_card);
         if (view.live) view.live->update(controller_.live);
@@ -2721,8 +2755,9 @@ void MainWindow::refresh_composer() {
     if (composer_placeholder_) {
         const bool design_chips = session && !design::comments(*session).empty();
         composer_placeholder_->set_ellipsize(Pango::EllipsizeMode::END);
-        if (design_chips) composer_placeholder_->set_text(design::kChipPlaceholder);
-        else if (composer_placeholder_->get_text() == design::kChipPlaceholder)
+        if (design_start_open_) composer_placeholder_->set_text(design::kDescribePlaceholder);
+        else if (design_chips) composer_placeholder_->set_text(design::kChipPlaceholder);
+        else if (composer_placeholder_->get_text() == design::kChipPlaceholder || composer_placeholder_->get_text() == design::kDescribePlaceholder)
             composer_placeholder_->set_text(composer_card_ && composer_card_->has_css_class("composer-compact") ? "Ask for a change…" : "Ask for a change, or ask about the project");
     }
     // A fork leaves its request here to be edited and sent again.

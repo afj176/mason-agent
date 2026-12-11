@@ -37,6 +37,7 @@
 #include "access.hpp"
 #include "asks.hpp"
 #include "visuals.hpp"
+#include "documents.hpp"
 #include "updates.hpp"
 #include "chat.hpp"
 #include "abilities.hpp"
@@ -193,6 +194,16 @@ public:
     }
     /// The phase the status names: Getting ready, Thinking, Writing, Working, Checking. Never a row's label or counts.
     std::string doing(Clock::time_point now) { return turn_.phrase(now); }
+    /// A frame streaming in (docs/design/design-live.md §0): "Drawing home.html · 212 lines", for the status line.
+    std::string drawing() const {
+        for (const live::Item& item : turn_.items) {
+            if (!item.running() || item.kind != live::ItemKind::Tool) continue;
+            if (item.tool != "write_file" && item.tool != "create_file" && item.tool != "replace_file") continue;
+            const std::string path = trim(item.subject);
+            if (design::is_frame_path(path, "design") || design::is_frame_path(path, "designs")) return live::tool_label(item.tool, path, item.lines);
+        }
+        return "";
+    }
     /// The words the last text item streamed, so the end of the run does not print the answer again.
     std::string last_text() const {
         for (auto it = turn_.items.rbegin(); it != turn_.items.rend(); ++it) {
@@ -231,7 +242,7 @@ private:
                     if (item.running()) break;
                     printed_.insert(item.id);
                     if (item.activity) show_(*item.activity);
-                    else term::line("  " + paint(term::red, "✗") + " " + paint(term::bold, live::tool_label(item.tool, item.subject, item.lines, false)));
+                    else term::line("  " + paint(term::red, "✗") + " " + paint(term::bold, live::tool_label(item.tool, item.subject, item.lines, true)));
                     break;
                 case live::ItemKind::Check: {
                     if (item.running()) break;
@@ -467,7 +478,13 @@ struct RunFeed {
 
 class Cli {
 public:
-    Cli(SessionStore& store, Workspace workspace, Session session) : store_(store), workspace_(std::move(workspace)), session_(std::move(session)) {}
+    Cli(SessionStore& store, Workspace workspace, Session session) : store_(store), workspace_(std::move(workspace)), session_(std::move(session)) {
+        // The project's one design state, without a watcher: it records what Mason checked (design-live.md §1).
+        try {
+            design_state_ = std::make_unique<design::DesignState>(workspace_.root(), store_.home(), false);
+        } catch (const std::exception&) {
+        }
+    }
 
     std::optional<ModelEndpoint> endpoint;
     std::string endpoint_name;
@@ -992,7 +1009,8 @@ private:
             const std::vector<std::string> rows = printer.rows(now);
             term::set_rows(rows);
             const std::string helper = feed.helper_doing();
-            const std::string doing = !helper.empty() ? helper : printer.doing(now);
+            const std::string drawing = printer.drawing();
+            const std::string doing = !drawing.empty() ? drawing : !helper.empty() ? helper : printer.doing(now);
             const std::string strip = feed.strip();
             const int room = std::max(20, term::width() - 44 - static_cast<int>(utf8_length(strip)));
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
@@ -1030,6 +1048,12 @@ private:
                 term::line("  " + (refused ? paint(term::red, steps[i]) : paint(term::green, "✓") + " " + steps[i]) + (where.empty() ? "" : paint(term::dim, "  · " + where)));
             }
             if (steps.empty()) term::line("  " + paint(term::dim, "· " + label_of(activity.tool)));
+            return;
+        }
+        // A frame written (design-live.md §0): "✓ Drew home.html", as the thread's row reads when it is done.
+        if (activity.state == "completed" && (activity.tool == "write_file" || activity.tool == "create_file" || activity.tool == "replace_file") &&
+            design::is_frame_path(activity.subject, design::folder_of(workspace_.root()))) {
+            term::line("  " + paint(term::green, "✓") + " " + paint(term::bold, live::tool_label(activity.tool, activity.subject, 0, false)));
             return;
         }
         // A command that ran and exited nonzero reads "exit N", a result; ✗ is for calls that could not run.
@@ -1780,6 +1804,145 @@ private:
     std::function<void(Agent&, const CancelToken&)> host_work_;
     /// Set once the session was handed to Mason Agent: the next request reads it again, with what was done there.
     bool handed_off_ = false;
+    /// The project's design state (no watcher): the checks Mason made of each frame.
+    std::unique_ptr<design::DesignState> design_state_;
+    /// "See it live: /design open home.html" is printed once, after the first frame.
+    bool said_live_ = false;
+
+    /// A frame named on the command line: in the design folder, else an error that says how to list them.
+    const design::Frame& frame_named(const design::Snapshot& snapshot, const std::string& name) const {
+        const design::Frame* frame = snapshot.find(name);
+        if (!frame) throw Error("No frame named " + name + " in " + snapshot.folder + "/. /design lists them.");
+        return *frame;
+    }
+
+    /// /design compare NAME [PAGE] (design-live.md §2): the frame and the built page, and what differs.
+    void design_compare(const design::Snapshot& snapshot, const std::vector<std::string>& words) {
+        if (words.size() < 2) throw Error("Use /design compare NAME [PAGE].");
+        const design::Frame& frame = frame_named(snapshot, words[1]);
+        const std::string page = design::built_page(workspace_, frame, words.size() > 2 ? words[2] : "", design::launch_address(workspace_.root()));
+        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
+        const design::Comparison result = busy<design::Comparison>("Comparing", [&](const auto&, const CancelToken& cancel) { return design::compare(workspace_, frame.path, page, out, cancel); });
+        if (!result.error.empty()) {
+            term::line("  " + result.error);
+            return;
+        }
+        term::line("  " + paint(term::bold, result.header()));
+        for (const std::string& line : split(result.text(), '\n')) {
+            if (line != result.line()) term::line("  " + line);
+        }
+        term::line(paint(term::dim, "  Pictures: .mason/out/" + frame.stem() + "-frame.png · -built.png · -difference.png"));
+        if (!result.list.empty()) term::line(paint(term::dim, "  Ask Mason to fix them: /design fix " + frame.name()));
+        if (design_state_) design_state_->set_comparison(result);
+    }
+
+    /// /design history NAME, /design restore NAME N and /design name NAME N TEXT (design-live.md §5).
+    void design_versions(const std::string& verb, const design::Snapshot& snapshot, const std::vector<std::string>& words) {
+        if (words.size() < 2) throw Error("Use /design history NAME.");
+        const design::Frame& frame = frame_named(snapshot, words[1]);
+        const std::vector<design::Version> list = design::versions(workspace_.root(), frame.path);
+        if (verb == "history") {
+            term::line("  " + paint(term::bold, design::history_line(list.size())));
+            for (size_t i = 0; i < list.size(); i++) {
+                const design::Version& version = list[i];
+                term::line("  " + paint(term::dim, term::right_align(std::to_string(i + 1), 3)) + "  " + design::version_title(version) + (version.name ? paint(term::accent, "  ★ " + *version.name) : "") +
+                           (i == 0 ? paint(term::dim, "  now") : ""));
+            }
+            if (!list.empty()) term::line(paint(term::dim, "  /design restore " + frame.name() + " N · /design name " + frame.name() + " N TEXT"));
+            return;
+        }
+        if (words.size() < 3) throw Error("Use /design " + verb + " NAME N" + (verb == "name" ? " TEXT" : "") + ".");
+        const int number = std::atoi(words[2].c_str());
+        if (number < 1 || static_cast<size_t>(number) > list.size()) throw Error("No version " + words[2] + " of " + frame.name() + ". /design history " + frame.name() + " lists them.");
+        const design::Version& version = list[static_cast<size_t>(number - 1)];
+        if (verb == "name") {
+            std::string text;
+            for (size_t i = 3; i < words.size(); i++) text += (text.empty() ? "" : " ") + words[i];
+            if (trim(text).empty()) throw Error("Use /design name NAME N TEXT.");
+            design::name_version(workspace_.root(), frame.path, version.file, trim(text));
+            term::line("  Named version " + std::to_string(number) + " of " + frame.name() + ": " + trim(text));
+            return;
+        }
+        design::restore_version(workspace_, session_, frame.path, version.file);
+        store_.save(session_);
+        term::line("  Restored " + frame.name() + " to " + design::version_title(version) + paint(term::dim, "  · /undo puts it back"));
+    }
+
+    /// /design system with code in the project (design-live.md §4): the proposal, numbered; numbers to drop; then
+    /// only the kept items are written.
+    bool design_system_from_code() {
+        if (!term::interactive) return false;
+        std::string sources;
+        std::vector<design::Proposal> items;
+        // A proposal left in .mason/design-proposal/ (read when the project opened) is reviewed again first.
+        if (design_state_ && !design_state_->proposal().empty()) {
+            items = design_state_->proposal();
+            sources = design_state_->proposal_sources();
+            term::write("  " + std::string(design::kSystemToReview) + " · " + design::kept_line(items) + ". " + design::kOpenReview + "? Y/n ");
+            const std::string again = to_lower(trim(read_line().value_or("")));
+            if (again == "n" || again == "no") items.clear();
+        }
+        if (items.empty()) {
+            if (!design::has_code(workspace_.root())) return false;
+            term::write("  " + std::string(design::kReadFromProject) + "? Y/n ");
+            const std::string answer = to_lower(trim(read_line().value_or("")));
+            if (answer == "n" || answer == "no") return false;
+            items = busy<std::vector<design::Proposal>>("Reading the project", [&](const auto&, const CancelToken&) { return design::read_system_from(workspace_.root(), &sources); });
+            if (items.empty()) {
+                term::line("  Mason found no colours, type or spacing to read in this project.");
+                return false;
+            }
+            design::save_proposal(workspace_.root(), items, fs::path(workspace_.root()).filename().string(), sources);
+            if (design_state_) design_state_->set_proposal(items, sources);
+        }
+        term::line("  " + paint(term::dim, sources + " · proposal in " + design::kProposalFolder + "/"));
+        for (size_t i = 0; i < items.size(); i++) {
+            const design::Proposal& item = items[i];
+            term::line("  " + paint(term::dim, term::right_align(std::to_string(i + 1), 3)) + "  " + item.kind + "  " + paint(term::bold, item.name) + (item.token.empty() ? "" : "  " + paint(term::accent, item.token)) + "  " +
+                       item.value + (item.detail.empty() ? "" : paint(term::dim, "  " + item.detail)) + (item.kept ? "" : paint(term::dim, "  dropped")));
+        }
+        term::write("  Numbers to drop (Enter keeps the rest): ");
+        for (const std::string& part : split(replace_all(read_line().value_or(""), ",", " "), ' ', false)) {
+            const int number = std::atoi(part.c_str());
+            if (number >= 1 && static_cast<size_t>(number) <= items.size()) items[static_cast<size_t>(number - 1)].kept = false;
+        }
+        const std::vector<std::string> written = design::write_system(workspace_, session_, items, fs::path(workspace_.root()).filename().string());
+        store_.save(session_);
+        if (design_state_) design_state_->set_proposal({}, "");
+        term::line("  " + design::kept_line(items) + " · wrote " + join(written, ", "));
+        return true;
+    }
+
+    /// /design new (design-live.md §6): the start panel's choices as a short numbered prompt, then the request.
+    void design_new(const design::Snapshot& snapshot) {
+        design::StartChoices choices;
+        const auto pick = [&](const std::string& question) -> int {
+            for (const std::string& line : design::start_prompt(question, snapshot.systems)) term::write("  " + line + "  › ");
+            return std::atoi(trim(read_line().value_or("")).c_str());
+        };
+        if (const int what = pick("what"); what >= 1 && static_cast<size_t>(what) <= design::start_whats().size()) choices.what = design::start_whats()[static_cast<size_t>(what - 1)].first;
+        if (pick("look") == 1) choices.look = "sketch";
+        if (!snapshot.systems.empty()) {
+            const int system = pick("system");
+            if (system >= 1 && static_cast<size_t>(system) <= snapshot.systems.size()) {
+                choices.system = snapshot.systems[static_cast<size_t>(system - 1)];
+                choices.system_name = snapshot.system && snapshot.system->folder == choices.system ? snapshot.system->name : choices.system;
+            }
+        } else {
+            for (const std::string& line : design::start_prompt("system", snapshot.systems)) term::line("  " + paint(term::dim, line));
+        }
+        term::write("  References (paths, Enter for none)  › ");
+        for (const std::string& part : split(read_line().value_or(""), ' ', false)) {
+            if (!trim(part).empty()) choices.references.push_back(trim(part));
+        }
+        term::write("  " + std::string(design::kDescribePlaceholder) + "  › ");
+        const std::string describe = trim(read_line().value_or(""));
+        if (describe.empty()) {
+            term::line(paint(term::dim, "  Nothing sent."));
+            return;
+        }
+        send(design::start_request(choices, describe));
+    }
 
     /// After a run that wrote frames: one line a frame, with its picture rendered into .mason/out (§9.3).
     void drew_lines(const Turn& turn) {
@@ -1803,7 +1966,19 @@ private:
             } else {
                 picture = "none (no Chrome or Chromium to draw it)";
             }
-            term::line("  " + paint(term::accent, "◆") + " " + design::drew_line(*frame, picture));
+            // design-live.md §1: each frame with what Mason found when it looked.
+            std::string state;
+            if (design_state_) {
+                const std::map<std::string, design::FrameCheck> checks = design_state_->checks();
+                const auto check = checks.find(frame->path);
+                state = design::check_state(check == checks.end() ? nullptr : &check->second);
+            }
+            term::line("  " + paint(term::accent, "◆") + " " + design::drew_line(*frame, picture) + (state.empty() ? "" : " · " + state));
+        }
+        // After the first frame, once: "See it live: /design open home.html" (design-live.md §0).
+        if (!said_live_ && !card->paths.empty()) {
+            said_live_ = true;
+            term::line("  " + paint(term::dim, design::see_it_live(design::frame_name(card->paths.front()))));
         }
     }
 
@@ -1814,16 +1989,48 @@ private:
         if (verb.empty() || verb == "list") {
             const std::vector<std::string> lines = split(design::listing(snapshot), '\n');
             for (size_t i = 0; i < lines.size(); i++) term::line("  " + (i == 0 ? paint(term::bold, lines[i]) : lines[i]));
+            // design-live.md §8: links to frames that are not there.
+            for (const design::Link& link : design::links(snapshot, workspace_.root())) {
+                if (link.missing) term::line("  " + paint(term::yellow, "! ") + design::frame_name(link.from) + ": " + design::missing_link_line(design::frame_name(link.to)));
+            }
+            // The thread card's words: a proposal waits in .mason/design-proposal/.
+            if (design_state_ && !design_state_->proposal().empty()) {
+                term::line("  " + paint(term::accent, design::kSystemToReview) + paint(term::dim, " · " + design::kept_line(design_state_->proposal()) + " · /design system"));
+            }
             return;
         }
         if (verb == "help") {
             term::line("  " + std::string(design::kHelpRow));
+            term::line("  " + std::string(design::kHelpRowLive));
             return;
         }
         if (verb == "new") {
-            // Start a design (docs/design/run-fixes.md §6): the next line starts as "Design ", the cursor after it.
-            if (term::interactive) prefill_ = design::kStartDraft;
-            else term::line("  Type " + std::string(design::kStartDraft) + paint(term::dim, std::string("… ") + design::kStartPlaceholder));
+            // Start a design (design-live.md §6): the same choices as the app's panel, as a short numbered prompt.
+            if (term::interactive) {
+                design_new(snapshot);
+            } else {
+                for (const char* question : {"what", "look", "system"}) {
+                    for (const std::string& line : design::start_prompt(question, snapshot.systems)) term::line("  " + line);
+                }
+                term::line("  Type " + std::string(design::kStartDraft) + paint(term::dim, std::string("… ") + design::kStartPlaceholder));
+            }
+            return;
+        }
+        if (verb == "compare") {
+            design_compare(snapshot, words);
+            return;
+        }
+        if (verb == "fix") {
+            // Fix the differences the last /design compare found, with both pictures.
+            const std::optional<design::Comparison> last = design_state_ ? design_state_->comparison() : std::nullopt;
+            if (!last || last->list.empty() || (words.size() > 1 && design::frame_name(last->frame) != words[1] && last->frame != words[1])) throw Error("Compare first: /design compare NAME.");
+            for (const fs::path& picture : {last->frame_png, last->built_png}) session_.pending_images.push_back(documents::data_url(picture.string(), read_file(picture)));
+            send(design::fix_request(*last));
+            design_state_->set_comparison(std::nullopt);
+            return;
+        }
+        if (verb == "history" || verb == "restore" || verb == "name") {
+            design_versions(verb, snapshot, words);
             return;
         }
         if (verb == "open") {
@@ -1833,6 +2040,8 @@ private:
             return;
         }
         if (verb == "system") {
+            // With code in the project, the first step is "Read it from this project" (design-live.md §4).
+            if (design_system_from_code()) return;
             send(design::system_request());
             return;
         }

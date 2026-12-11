@@ -10,6 +10,7 @@
 #include <mutex>
 #include "language.hpp"
 #include "computer.hpp"
+#include "design.hpp"
 #include "harness.hpp"
 #include "mcp.hpp"
 #include "network.hpp"
@@ -388,6 +389,10 @@ private:
     bool hook_allows_ = false, hook_denied_ = false;
     std::string hook_context_;
     int stop_blocks_ = 0;
+    /// docs/design/design-live.md §1: frames this request wrote and has not looked at since; each asked about once.
+    design::LookRule look_rule_;
+    /// §2: a Build it request's compare was given to the model (once a request).
+    bool compared_ = false;
     std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<SemanticModels> semantic_;

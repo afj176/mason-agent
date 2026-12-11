@@ -402,6 +402,43 @@ button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_co
 .design-variants-header { padding: 0 0 4px 0; }
 .design-swatch { border-radius: 4px; border: 1px solid @mason_seam; }
 .design-swatch-value { font-family: monospace; font-size: 11px; color: @mason_muted; }
+/* Design round 2 (docs/design/design-live.md, boards F–N): Mason's own tokens around the frames. */
+progressbar.design-progress > trough { min-height: 3px; background: transparent; border-radius: 0; }
+progressbar.design-progress > trough > progress { min-height: 3px; background: @accent_bg_color; border-radius: 0; }
+.design-live-row { padding: 8px 10px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
+.design-live-row:hover { background: alpha(@view_fg_color, 0.035); }
+.design-live-title { font-weight: 500; }
+.design-thumb { border: 1px solid @mason_seam; border-radius: 3px; background: @view_bg_color; }
+.design-writing-note { font-size: 0.95em; background: @view_bg_color; border-radius: 6px; padding: 4px 10px; }
+.design-writing-note-small { font-size: 0.6em; background: @view_bg_color; border-radius: 3px; padding: 1px 3px; }
+.design-check-ok { font-size: 12px; color: @success_color; }
+.design-check-none { font-size: 12px; color: @mason_muted; }
+.design-check-issues { font-size: 12px; color: @warning_color; }
+button.design-issues { min-height: 20px; padding: 0 8px; border-radius: 999px; font-size: 12px; color: @warning_color; background: alpha(@warning_color, 0.12); box-shadow: none; }
+.design-missing-link { font-size: 12px; color: @warning_color; }
+.design-bar { padding: 8px 10px; border: 1px solid @mason_seam; border-radius: 10px; background: @card_bg_color; }
+.design-bar-title { font-weight: 600; }
+.design-section { font-size: 11px; font-weight: 600; color: @mason_muted; letter-spacing: 0.04em; }
+.design-prop-name { font-size: 12px; color: @mason_muted; }
+.design-prop-value { font-family: monospace; font-size: 12px; }
+.design-prop-old { font-family: monospace; font-size: 11px; color: @mason_muted; text-decoration-line: line-through; }
+.design-token { font-family: monospace; font-size: 12px; color: @accent_color; }
+.design-number { min-width: 20px; min-height: 20px; border-radius: 10px; background: @accent_bg_color; color: @accent_fg_color; font-size: 11px; font-weight: 600; }
+.design-kind { padding: 0 8px; border-radius: 999px; font-size: 11px; background: alpha(@view_fg_color, 0.06); color: @mason_muted; }
+.design-kind-colour { background: alpha(@accent_bg_color, 0.14); color: @accent_color; }
+.design-kind-missing { background: alpha(@error_color, 0.12); color: @error_color; }
+.design-kind-size, .design-kind-position { background: alpha(@warning_color, 0.14); color: @warning_color; }
+.design-diff-row { padding: 6px 4px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
+.design-review-row { padding: 6px 2px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
+.design-review-dropped { opacity: 0.45; }
+.design-version { padding: 4px; border: 1px solid @mason_seam; border-radius: 6px; background: @card_bg_color; }
+.design-version-selected { border: 2px solid @accent_bg_color; }
+.design-now { padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; background: @accent_bg_color; color: @accent_fg_color; }
+.design-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: alpha(@view_fg_color, 0.2); }
+.design-dot-here { background: @accent_bg_color; }
+.design-choice { min-height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; }
+.design-choice-on { background: alpha(@accent_bg_color, 0.14); color: @accent_color; box-shadow: inset 0 0 0 1px @accent_bg_color; }
+.design-pen-on { background: alpha(@accent_bg_color, 0.14); color: @accent_color; }
 /* A reply's SVG on a white sheet, so a picture drawn for paper reads in dark mode too. */
 .svg-sheet { background: white; border: 1px solid @mason_seam; border-radius: 4px; box-shadow: 0 1px 3px alpha(black, 0.12); padding: 0; }
 /* Steps under the "Worked …" line (board S1). */

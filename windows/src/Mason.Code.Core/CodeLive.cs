@@ -36,6 +36,8 @@ public enum CodeLiveKind { Ready, Thinking, Text, Tool, Check, Steer }
 /// <summary>One row of a live turn, copied out for the UI or the terminal.</summary>
 public sealed record CodeLiveView(int Id, CodeLiveKind Kind, string Label, string Text, double Seconds, bool Done, bool Failed, int? TurnIndex, Guid? Activity)
 {
+    /// <summary>design-live.md §0: the design frame this row writes ("design/home.html"), for its live thumbnail; else null.</summary>
+    public string? Frame { get; init; }
     /// <summary>The words on the row: "Thinking · 12s" while live, "Thought for 12s" when done; tool and check labels as they are.</summary>
     public string Caption => Kind switch
     {
@@ -273,7 +275,8 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 if (i.Activity is { } a && !done && a.State is not ("Pending" or "Running")) { i.Ended = now; i.Failed = Failed(a); done = true; failed = i.Failed; version++; }
                 double seconds = Seconds(i.Started, i.Ended ?? now);
                 string label = i.Activity is { } linked && done ? CodeLiveLabels.Done(linked, i.Label) : i.Label;
-                return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking or CodeLiveKind.Steer ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id);
+                return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking or CodeLiveKind.Steer ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id)
+                    { Frame = CodeLiveLabels.FrameOf(i.Tool, i.Path ?? (i.Activity is { } act ? CodeLiveLabels.PathOf(act) : null)) };
             }).ToList();
         }
     }
@@ -328,9 +331,36 @@ public static class CodeLiveLabels
     public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or "commit_run")
         && !tool.StartsWith("workflow_", StringComparison.Ordinal);
     static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
+    /// <summary>design-live.md §0: the design frame a write tool writes, or null.</summary>
+    public static string? FrameOf(string tool, string? path)
+    {
+        if (tool is not ("create_file" or "replace_file" or "write_file")) return null;
+        return FramePath(path);
+    }
+    /// <summary>The design frame a path names, relative to the project ("design/home.html"), or null.</summary>
+    public static string? FramePath(string? path)
+    {
+        if (path is not { Length: > 0 }) return null;
+        var p = CodeDesign.Normalize(path);
+        int at = p.LastIndexOf("/" + CodeDesign.Folder + "/", StringComparison.OrdinalIgnoreCase);
+        // An absolute path into the project's design/ (or /workspace/design/…) still names the frame.
+        if (at > 0 && (Path.IsPathRooted(path) || path.StartsWith("/", StringComparison.Ordinal))) p = p[(at + 1)..];
+        return CodeDesign.IsFrame(p) ? p : null;
+    }
+    public static string? PathOf(CodeActivity activity)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(activity.Arguments.Length == 0 ? "{}" : activity.Arguments);
+            return json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
     public static string For(string tool, string? path, string? command, int lines)
     {
         string target = path is { Length: > 0 } ? " " + path : "";
+        // A frame being written reads "Drawing home.html · 212 lines".
+        if (FrameOf(tool, path) is { } frame) return CodeDesign.Words.DrawingLine(Path.GetFileName(frame), lines);
         return tool switch
         {
             "create_file" or "replace_file" or "write_file" => "Writing" + (target.Length > 0 ? target : " a file") + Lines(lines),
@@ -379,6 +409,8 @@ public static class CodeLiveLabels
     }
     /// <summary>A finished row keeps its words; a failed command says so.</summary>
     public static string Done(CodeActivity activity, string label) =>
+        // A frame finished: "Drew home.html".
+        activity.State == "Completed" && FrameOf(activity.Tool, PathOf(activity)) is { } frame ? CodeDesign.Words.DrewFrame(Path.GetFileName(frame)) :
         activity.Tool is CodeComputer.Tool or CodeComputer.FindTool or CodeComputer.ActTool && CodeComputerResult.Read(activity.Result) is { } used ? CodeComputerText.Used(used.App ?? "the computer", used.Steps.Count(s => s.State != CodeComputerStep.NotRun)) :
         activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
     public static int CountLines(string text) => text.Length == 0 ? 0 : text.Count(c => c == '\n') + (text.EndsWith('\n') ? 0 : 1);
@@ -577,7 +609,7 @@ public sealed class CodeActionStream
             if (!argumentsOnly && keyPath is "tool.name" or "tools.name")
             {
                 // Version 2 may hold several calls: each complete name starts a new row.
-                if (done && (!started || keyPath == "tools.name") && piece.Length + nameSoFar.Length > 0) { started = true; path = null; characters = lines = 0; sink.ToolCallStarted(nameSoFar + piece); }
+                if (done && (!started || keyPath == "tools.name") && piece.Length + nameSoFar.Length > 0) { started = true; path = null; characters = lines = 0; content.Clear(); sink.ToolCallStarted(nameSoFar + piece); }
                 else if (!done) nameSoFar += piece;
                 if (done) nameSoFar = "";
                 return;
@@ -585,10 +617,11 @@ public sealed class CodeActionStream
             string prefix = argumentsOnly ? "" : keyPath.StartsWith("tools.", StringComparison.Ordinal) ? "tools.arguments." : "tool.arguments.";
             if (!keyPath.StartsWith(prefix, StringComparison.Ordinal) || !started) return;
             var field = keyPath[prefix.Length..];
-            if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; content.Clear(); sink.ToolArgs(path, characters, lines); } return; }
+            // design-live.md §0: content that streams before the path is kept, and shown as soon as the path names a frame.
+            if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; sink.ToolArgs(path, characters, lines); if (content.Length > 0 && CodeLiveLabels.FramePath(path) is { } named) sink.ToolContent(named, content.ToString()); } return; }
             characters += piece.Length; foreach (var ch in piece) if (ch == '\n') lines++;
             // A frame written in one call fills in as it streams (design-tools.md §4.1).
-            if (field == "content" && path != null && CodeDesign.IsFrame(path)) { content.Append(piece); sink.ToolContent(CodeDesign.Normalize(path), content.ToString()); }
+            if (field == "content") { content.Append(piece); if (CodeLiveLabels.FramePath(path) is { } frame) sink.ToolContent(frame, content.ToString()); }
             sink.ToolArgs(path, characters, lines + (characters > 0 ? 1 : 0));
         });
     }

@@ -1,5 +1,6 @@
 #include "live.hpp"
 #include "computer.hpp"
+#include "design.hpp"
 #include "step_out.hpp"
 
 #include <algorithm>
@@ -294,6 +295,11 @@ std::string tool_label(const std::string& tool, const std::string& subject, size
         std::string label = app.empty() ? "Using the computer" : "Using " + app;
         if (!step.empty()) label += " · " + step;
         return utf8_length(label) > 90 ? utf8_prefix(label, 89) + "…" : label;
+    }
+    // A design frame being written (docs/design/design-live.md §0): "Drawing home.html · 212 lines", then "Drew home.html".
+    if (tool == "write_file" || tool == "create_file" || tool == "replace_file") {
+        const std::string path = trim(subject);
+        if (design::is_frame_path(path, "design") || design::is_frame_path(path, "designs")) return running ? design::drawing_label(design::frame_name(path), lines) : design::drew_label(design::frame_name(path));
     }
     std::string shown = replace_all(replace_all(trim(subject), "\r", ""), "\n", " ");
     if (utf8_length(shown) > 80) shown = utf8_prefix(shown, 79) + "…";

@@ -679,7 +679,9 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
         list.push_back({"view_design", kViewDesignDescription,
                         schema({{"path", {{"type", "string"}, {"description", "A frame under design/, such as design/home.html."}}},
                                 {"size", {{"type", "string"}, {"description", "Optional: WxH, such as 390x844. Default: the frame's own size."}}},
-                                {"region", {{"type", "string"}, {"description", "Optional: a CSS selector to crop the picture to."}}}},
+                                {"region", {{"type", "string"}, {"description", "Optional: a CSS selector to crop the picture to."}}},
+                                // docs/design/design-live.md §1: what the model concluded after looking.
+                                {"verdict", {{"type", "string"}, {"description", "Optional: what you concluded after looking last time: ok, or the issues you still see, one per line."}}}},
                                {"path"})});
     }
     if (bundles::has_documents(home, workspace)) list.push_back({"read_documentation", "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", schema({{"query", text}}, {"query"})});
@@ -908,6 +910,9 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         emit_({AgentEvent::Kind::Status, "Looking at " + path, {}});
         const fs::path shot = fs::temp_directory_path() / ("mason-frame-" + new_id().substr(0, 12) + ".png");
         const design::View seen = design::view(workspace, path, text("size").value_or(""), text("region").value_or(""), shot, cancel);
+        // design-live.md §1: the look is recorded per frame in the design state, with the model's own verdict.
+        design::announce_looked(workspace.root(), seen, text("verdict").value_or(""));
+        look_rule_.viewed(seen.path);
         std::string said = seen.text();
         std::error_code failure;
         if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 6 * 1024 * 1024) {
@@ -1775,6 +1780,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         int path_errors = 0;
         int empty_replies = 0, unreadable_calls = 0;
         stop_blocks_ = 0;
+        look_rule_.reset();
+        compared_ = false;
         std::string stuck;
         static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "apply_patch", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"};
         pending_ask_.reset();
@@ -1928,6 +1935,41 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     }
                     turn.answer += std::string(trim(turn.answer).empty() ? "" : "\n\n") + kSummaryCutShort;
                     note(session, "format", "The model's closing summary reached the output limit and was cut short.");
+                }
+                // docs/design/design-live.md §1: frames written and not looked at since get one more step, once each.
+                if (depth_ == 0 && !session.ask_only) {
+                    if (const std::optional<std::string> look = look_rule_.step()) {
+                        note(session, "check", "Mason asked the model to look at the frames it changed.");
+                        session.messages.push_back({"user", *look, {}, ""});
+                        store_.save(session);
+                        continue;
+                    }
+                }
+                // §2: a Build it request that changed the app compares the built page with the frame, once.
+                if (depth_ == 0 && !compared_ && !browser::find().empty()) {
+                    const std::string frame = design::build_frame(session.turns.back().request);
+                    const bool built = std::any_of(session.turns.back().changes.begin(), session.turns.back().changes.end(), [](const FileChange& change) { return !design::in_design(change.path); });
+                    if (!frame.empty() && built) {
+                        compared_ = true;
+                        try {
+                            const design::Snapshot now = design::read(workspace->root());
+                            if (const design::Frame* found = now.find(frame)) {
+                                const std::string page = design::built_page(*workspace, *found, "", design::launch_address(workspace->root()));
+                                emit_({AgentEvent::Kind::Status, "Comparing " + found->name() + " with the built page", {}});
+                                const design::Comparison compared = design::compare(*workspace, found->path, page, fs::temp_directory_path() / ("mason-compare-" + new_id().substr(0, 12)), cancel);
+                                if (compared.error.empty() && !compared.list.empty()) {
+                                    note(session, "check", compared.line());
+                                    session.messages.push_back({"user", compared.text() + "\nFix what differs from the frame, then answer again.", {}, ""});
+                                    store_.save(session);
+                                    continue;
+                                }
+                                if (compared.error.empty()) note(session, "check", compared.line());
+                            }
+                        } catch (const Cancelled&) {
+                            throw;
+                        } catch (const std::exception&) {
+                        }
+                    }
                 }
                 // A Stop hook may send the model back to work, with its reason (at most three times a request).
                 if (!hooks_.empty() && stop_blocks_ < 3) {
@@ -2983,7 +3025,20 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         activity.result = result.size() > 8000 ? utf8_prefix(result, 8000) : result;
         session.activities[slot] = activity;
         emit_({AgentEvent::Kind::ActivityFinished, "", activity});
-        if (!drawn.empty()) design::announce_done(workspace.root(), drawn);
+        if (!drawn.empty()) {
+            // design-live.md §1 and §5: a finished write of a frame is recorded as not looked at yet, and versioned.
+            if (state == "completed" && design::is_frame_path(drawn, design::folder_of(workspace.root()))) {
+                design::announce_wrote(workspace.root(), drawn);
+                look_rule_.wrote(drawn);
+                try {
+                    if (const std::optional<std::string> now = workspace.data(drawn)) {
+                        design::save_version(workspace.root(), drawn, *now, "mason", session.turns.empty() ? "" : utf8_prefix(trim(split(session.turns.back().request, '\n').front()), 60));
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+            design::announce_done(workspace.root(), drawn);
+        }
         // A command that ran and exited nonzero is a normal result: the model sees "exit N" first, not an error.
         return state == "completed" || starts_with(result, "exit ") ? result : "Error: " + result;
     };
@@ -3725,15 +3780,17 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
     };
     // A design frame written in one write_file call fills in on the canvas as the call streams (design-tools.md §4.1),
     // at most every 150 ms.
-    std::map<size_t, Clock::time_point> partial_shown;
+    // design-live.md §0 (the same on every platform): the first bytes at once, then about every 512 bytes, redrawn at
+    // most every 250 ms.
+    std::map<size_t, std::pair<Clock::time_point, size_t>> partial_shown;
     sink.tool_partial = [&](size_t index, const std::string& name, const std::string& arguments) {
         if (name != "write_file" && name != "create_file" && name != "replace_file") return;
         const Clock::time_point now = Clock::now();
         const auto last = partial_shown.find(index);
-        if (last != partial_shown.end() && now - last->second < std::chrono::milliseconds(150)) return;
-        partial_shown[index] = now;
+        if (last != partial_shown.end() && (now - last->second.first < std::chrono::milliseconds(design::kRedrawMs) || arguments.size() < last->second.second + 512)) return;
         const auto partial = design::partial_write(arguments);
         if (!partial || !design::is_frame_path(partial->first, design::folder_of(session.workspace))) return;
+        partial_shown[index] = {now, arguments.size()};
         design::announce_partial(session.workspace, partial->first, partial->second);
     };
     // docs/design/harness-parity.md §2: a drop, a cut-off stream, a 5xx or a 429 asks for the same step again after

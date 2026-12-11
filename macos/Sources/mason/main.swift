@@ -74,6 +74,8 @@ final class CLI {
     let current = Box<Task<Void, Never>?>(nil)
     /// Whether the model server answered the last request, so the next one need not ask it first.
     var modelAnswered = false
+    /// `See it live: /design open NAME` is printed once, after the first frame (design-live.md §0).
+    var seeItLiveShown = false
     let lastInterrupt = Box<Date>(.distantPast)
     /// The files the last "/files TEXT" listed, for "/files show N".
     var fileMatches: [String] = []
@@ -216,6 +218,10 @@ final class CLI {
         if endpoint == nil { await firstRun() }
         // A resumed session still waiting on an ask shows its answers again.
         if resumed { showAsk() }
+        // A design system proposal read from the project still waits for review (design-live.md §4).
+        if let card = DesignProposal.reviewCard(workspace, session: session) {
+            Term.line(Term.paint(Term.dim, "  " + card.headline + " · " + card.line + " · /design review"))
+        }
         while true {
             guard let input = readRequest() else { Term.line(); return }
             if input.isEmpty { continue }
@@ -594,7 +600,9 @@ final class CLI {
         }
         // The same words the row had while it ran, now with how it ended.
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
-        let words = LiveWords.tool(activity.tool, subject: activity.subject.components(separatedBy: .newlines).joined(separator: " "), lines: written)
+        let subject = activity.subject.components(separatedBy: .newlines).joined(separator: " ")
+        // A finished frame reads `Drew home.html` (design-live.md §0).
+        let words = LiveWords.finished(activity.tool, subject: subject, state: activity.state) ?? LiveWords.tool(activity.tool, subject: subject, lines: written)
         out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
         guard activity.state != .skipped, ["run_shell", "run_command"].contains(activity.tool) || activity.state == .failed else { return out }
         let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -616,6 +624,11 @@ final class CLI {
             Term.line()
             for item in drew { Term.line("  " + DesignWords.drewLine(item.frame, picture: item.picture)) }
             if drew.contains(where: { $0.picture == nil }), BrowserCheck.findBrowser() == nil { Term.line(Term.paint(Term.dim, "  " + DesignRender.noBrowser)) }
+            // Once, after the first frame (design-live.md §0).
+            if !seeItLiveShown, let first = drew.first {
+                seeItLiveShown = true
+                Term.line(Term.paint(Term.dim, "  " + DesignWords.seeItLive(first.frame.name)))
+            }
         }
         // A reply's finished ```svg blocks are saved as pictures, since a terminal cannot draw them (design-tools.md §4.1).
         for line in savedReplyPictures(turn) { Term.line("  " + line) }

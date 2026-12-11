@@ -385,7 +385,7 @@ final class RunFixesTests: XCTestCase {
     func testTheDesignSkillAsksFirst() {
         let design = BuiltinSkills.all.first { $0.name == "design" }!.text
         XCTAssertTrue(design.hasPrefix("When the request is a new design and does not already say who it is for, how it should feel, and which pages or screens to draw, ask first: one short message with two or three questions, each with offered answers (use the ask tool). For example: who it is for; the look (offer three directions in a few words each, such as \"bright and playful\", \"clean and calm\", \"bold and editorial\"); which pages or screens. If the user says to just go, or the request already answers these, start drawing. Draw the first frame early so the user sees it in the Design tab. Design work in this project lives in design/."), design)
-        XCTAssertTrue(design.hasSuffix("Look at every frame you write with view_design before you finish, and fix what it reports."))
+        XCTAssertTrue(design.contains("Look at every frame you write with view_design before you finish, and fix what it reports."))
     }
 
     func testStartADesignFillsTheMessageBoxAndMarksTheRequestAsDesignWork() async throws {

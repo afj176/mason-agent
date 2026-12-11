@@ -46,7 +46,8 @@ public sealed partial class MainWindow
         });
     }
 
-    sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Func<Guid, (string Key, Func<FrameworkElement> Build)?>? detail = null, Func<bool>? full = null)
+    sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Func<Guid, (string Key, Func<FrameworkElement> Build)?>? detail = null, Func<bool>? full = null,
+        Func<string, FrameworkElement>? thumb = null, Action<string>? focusFrame = null)
     {
         public StackPanel Panel { get; } = new() { Spacing = 14 };
         readonly Dictionary<int, Action<CodeLiveView>> rows = [];
@@ -139,11 +140,38 @@ public sealed partial class MainWindow
                 holder.Children.Add(button); view = holder;
             }
             bool wasDone = false; string lastLabel = "", lastTime = "";
-            return (view, item =>
+            // design-live.md §0: a frame being written shows as a card with its live thumbnail; clicking focuses it in Design.
+            var outer = new StackPanel { Spacing = 6 }; outer.Children.Add(view);
+            TextBlock? cardLabel = null;
+            void FrameCard(string frame)
+            {
+                var title = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+                var words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+                words.Children.Add(title); words.Children.Add(new TextBlock { Text = CodeDesign.Words.FocusIt, Style = Token("MasonCaptionTertiary") });
+                // Board F: the ring, the 96×60 live thumbnail, the label and "Click to focus it in Design", the time at the right.
+                var line = new Grid { ColumnSpacing = 12 };
+                foreach (var w in new[] { GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto }) line.ColumnDefinitions.Add(new() { Width = w });
+                grid.Children.Remove(icon); grid.Children.Remove(time);
+                icon.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(icon);
+                var picture = thumb!(frame); picture.VerticalAlignment = VerticalAlignment.Center;
+                var pictureFrame = new Border { Child = picture, BorderThickness = new Thickness(1), BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"], CornerRadius = new CornerRadius(3), VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(pictureFrame, 1); line.Children.Add(pictureFrame);
+                Grid.SetColumn(words, 2); line.Children.Add(words);
+                time.VerticalAlignment = VerticalAlignment.Top; Grid.SetColumn(time, 3); line.Children.Add(time);
+                var card = new Button { Content = new Border { Child = line, Padding = new Thickness(10, 8, 12, 8) }, Style = Token("MasonQuietButton"), Height = double.NaN, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0) };
+                card.Click += (_, _) => focusFrame?.Invoke(frame);
+                ToolTipService.SetToolTip(card, CodeDesign.Words.FocusIt);
+                outer.Children.Add(new Border { Child = card, Style = Token("MasonInsetCard"), Padding = new Thickness(0), MaxWidth = 432, HorizontalAlignment = HorizontalAlignment.Stretch });
+                cardLabel = title;
+                view.Visibility = Visibility.Collapsed;
+            }
+            return (outer, item =>
             {
                 if (detail != null && (chosen ?? full?.Invoke() == true)) Refresh();
                 if (item.Kind == CodeLiveKind.Ready && item.Done) { view.Visibility = Visibility.Collapsed; return; }
+                if (item.Frame is { } frame && cardLabel == null && thumb != null) FrameCard(frame);
                 string words = item.Kind == CodeLiveKind.Ready ? "Getting ready" : item.Label;
+                if (cardLabel != null && cardLabel.Text != words) { cardLabel.Text = words; AutomationProperties.SetName(outer, words); }
                 if (words != lastLabel) { label.Text = words; lastLabel = words; AutomationProperties.SetName(view, words); }
                 string clock = CodeLiveTurn.Elapsed(item.Seconds);
                 if (clock != lastTime) { time.Text = clock; lastTime = clock; }

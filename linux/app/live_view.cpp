@@ -1,5 +1,6 @@
 #include "live_view.hpp"
 
+#include "design.hpp"
 #include "rich_view.hpp"
 #include "window.hpp"
 #include "step_out.hpp"
@@ -378,6 +379,17 @@ LiveView::Row LiveView::make(const live::Item& item) {
             column->append(*row.search_note);
             row.root = column;
         }
+        if (item.kind == live::ItemKind::Tool && frame_thumbnail_ && (item.tool == "write_file" || item.tool == "create_file" || item.tool == "replace_file")) {
+            // A frame being written (design-live.md §0, board F): a card with its live thumbnail takes the row's place
+            // once the path is known to be a frame.
+            auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+            column->append(*row.root);
+            row.frame_card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+            row.frame_card->add_css_class("design-live-row");
+            row.frame_card->set_visible(false);
+            column->append(*row.frame_card);
+            row.root = column;
+        }
     } else {
         row.root = header;
     }
@@ -388,6 +400,7 @@ LiveView::Row LiveView::make(const live::Item& item) {
 void LiveView::times(Row& row, const live::Item& item) {
     if (!row.time) return;
     const int seconds = item.seconds();
+    if (row.frame_time && !row.frame_path.empty()) row.frame_time->set_text(item.running() || seconds > 0 ? live::elapsed(seconds) : "");
     std::string shown;
     if (item.kind == live::ItemKind::Thinking) {
         row.label->set_text(live::thinking_header(item));
@@ -430,6 +443,51 @@ void LiveView::refresh(Row& row, const live::Item& item) {
         }
         case live::ItemKind::Tool: {
             const std::string subject = item.activity ? item.activity->subject : item.subject;
+            if (row.frame_card && (design::is_frame_path(trim(subject), "design") || design::is_frame_path(trim(subject), "designs"))) {
+                if (row.frame_path.empty()) {
+                    // The card: the thumbnail, the label and "Click to focus it in Design", the time at the right.
+                    row.frame_path = trim(subject);
+                    row.frame_spinner = Gtk::make_managed<Gtk::Spinner>();
+                    row.frame_spinner->set_size_request(16, 16);
+                    row.frame_spinner->set_valign(Gtk::Align::CENTER);
+                    row.frame_card->append(*row.frame_spinner);
+                    if (Gtk::Widget* thumbnail = frame_thumbnail_(row.frame_path)) row.frame_card->append(*thumbnail);
+                    auto* words = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+                    words->set_valign(Gtk::Align::CENTER);
+                    words->set_hexpand(true);
+                    row.frame_label = Gtk::make_managed<Gtk::Label>();
+                    row.frame_label->set_xalign(0);
+                    row.frame_label->add_css_class("design-live-title");
+                    row.frame_label->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
+                    auto* hint = Gtk::make_managed<Gtk::Label>(design::kFocusInDesign);
+                    hint->set_xalign(0);
+                    hint->add_css_class("dim-label");
+                    hint->add_css_class("caption");
+                    words->append(*row.frame_label);
+                    words->append(*hint);
+                    row.frame_card->append(*words);
+                    row.frame_time = Gtk::make_managed<Gtk::Label>();
+                    row.frame_time->add_css_class("dim-label");
+                    row.frame_time->add_css_class("tabular");
+                    row.frame_time->set_valign(Gtk::Align::START);
+                    row.frame_card->append(*row.frame_time);
+                    auto click = Gtk::GestureClick::create();
+                    click->signal_released().connect([focus = frame_focus_, path = row.frame_path](int, double, double) {
+                        if (focus) Glib::signal_idle().connect_once([focus, path] { focus(path); });
+                    });
+                    row.frame_card->add_controller(click);
+                    row.frame_card->set_cursor(Gdk::Cursor::create("pointer"));
+                    row.frame_card->set_tooltip_text(design::kFocusInDesign);
+                    if (row.expander) row.expander->set_visible(false);
+                    row.frame_card->set_visible(true);
+                }
+                row.frame_label->set_text(live::tool_label(item.tool, row.frame_path, item.activity ? 0 : item.lines, running));
+                row.frame_spinner->set_visible(running);
+                if (running) row.frame_spinner->start();
+                else row.frame_spinner->stop();
+                const int seconds = item.seconds();
+                row.frame_time->set_text(running || seconds > 0 ? live::elapsed(seconds) : "");
+            }
             row.label->set_markup(escape(live::tool_label(item.tool, subject, item.activity ? 0 : item.lines, running)) +
                                   (item.state == "denied" ? "  <span alpha=\"60%\">· declined</span>" : item.state == "skipped" ? "  <span alpha=\"60%\">· skipped, repeated</span>" : ""));
             if (item.activity && !running) row.body->set_text(item.activity->result.empty() ? "No output." : utf8_prefix(item.activity->result, 6000));

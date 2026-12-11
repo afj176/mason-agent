@@ -51,10 +51,18 @@ public enum LiveWords {
     public static let reviewing = "Having the reviewer read the changes"
     public static let compacting = "Compacting the conversation"
 
+    /// A finished row's words when they differ from the running ones: a written frame reads `Drew home.html`.
+    public static func finished(_ name: String, subject: String, state: Activity.State?) -> String? {
+        guard state == .completed, DesignLive.isFrameWrite(tool: name, path: subject) else { return nil }
+        return DesignWords.drewLive(DesignState.name(of: DesignState.normalize(subject)))
+    }
+
     public static func tool(_ name: String, subject: String, lines: Int = 0) -> String {
         let about = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         let file = about.isEmpty ? "a file" : about
         let size = lines > 1 ? " · \(lines) lines" : ""
+        // A frame being written reads `Drawing home.html · 212 lines` (design-live.md §0).
+        if DesignLive.isFrameWrite(tool: name, path: about) { return DesignWords.drawingLive(DesignState.name(of: DesignState.normalize(about)), lines: lines) }
         switch name {
         case "write_file": return "Writing \(file)\(size)"
         case "edit_file", "apply_edits", "apply_patch": return "Editing \(about.isEmpty ? "a file" : about)\(size)"
@@ -163,6 +171,8 @@ public struct LiveTurn: Equatable {
             guard let row = items.firstIndex(where: { $0.activity == activity.id }) else { return }
             items[row].state = activity.state
             items[row].ended = now
+            // The finished frame's row reads `Drew home.html`.
+            if let drew = LiveWords.finished(activity.tool, subject: activity.subject, state: activity.state) { items[row].text = drew }
             status = LiveWords.working
         case .activityOutput(let id, let chunk):
             guard let row = items.firstIndex(where: { $0.activity == id }) else { return }
@@ -228,7 +238,8 @@ public struct LiveTurn: Equatable {
             let position = turn.firstActivity + offset
             while marked < marks.count, marks[marked].at <= position { add(.marker, marks[marked].line, at: activity.at); marked += 1 }
             while used < notes.count, notes[used].at <= position { add(.text, notes[used].text, at: activity.at); used += 1 }
-            add(.tool, LiveWords.tool(activity.tool, subject: activity.subject), at: activity.at, state: activity.state, activity: activity)
+            add(.tool, LiveWords.finished(activity.tool, subject: activity.subject, state: activity.state) ?? LiveWords.tool(activity.tool, subject: activity.subject),
+                at: activity.at, state: activity.state, activity: activity)
         }
         while marked < marks.count { add(.marker, marks[marked].line, at: turn.finished ?? start); marked += 1 }
         while used < notes.count { add(.text, notes[used].text, at: turn.finished ?? start); used += 1 }

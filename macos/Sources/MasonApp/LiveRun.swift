@@ -224,6 +224,10 @@ struct LiveToolRow: View {
             .font(.system(size: 12))
             .foregroundStyle(Brand.ink.opacity(0.85))
             .frame(height: 22)
+            // A frame being drawn: its picture, 96×60, growing as it is written; a click focuses it (design-live.md §0).
+            if let tool = item.tool, DesignLive.isFrameWrite(tool: tool, path: item.subject), item.state != .failed {
+                DesignLiveThumbnail(path: DesignState.normalize(item.subject)).padding(.leading, 22)
+            }
             if item.open, let tail = LiveToolRow.tail(item.output) {
                 Text(tail)
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted)

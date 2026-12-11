@@ -29,6 +29,11 @@ public struct DesignView: Equatable {
     public var picture: Data?
     /// Set when no browser was found, so only the frame's source was read.
     public var noBrowser = false
+    /// Colours and fonts the frame uses that the design system does not have: `#ff4d9d (2 elements)`, `font Comic Sans`
+    /// (design-live.md §4).
+    public var offSystem: [String] = []
+    /// `Link to checkout.html: no such frame` for each link to a frame that is not there (design-live.md §8).
+    public var missingLinks: [String] = []
 
     /// The result text the model reads (§9.2).
     public var report: String {
@@ -36,6 +41,8 @@ public struct DesignView: Equatable {
         if let regionMissing { lines.append(DesignRender.noMatch(regionMissing)) }
         lines.append(console.isEmpty ? "Console: none" : "Console:\n" + console.map { "  " + $0 }.joined(separator: "\n"))
         lines.append(overflow.isEmpty ? "Overflow: none" : "Overflow:\n" + overflow.map { "  " + $0 }.joined(separator: "\n"))
+        if !offSystem.isEmpty { lines.append(DesignWords.offSystem(offSystem)) }
+        lines += missingLinks
         for url in blocked { lines.append("Blocked: \(url) (frames load only local files)") }
         if noBrowser { lines.append(DesignRender.noBrowser) }
         if !shows.isEmpty { lines.append("What it shows:\n" + shows.map { "  " + $0 }.joined(separator: "\n")) }
@@ -60,6 +67,7 @@ public enum DesignRender {
                 "path": string.merging(["description": "A frame under design/, such as design/home.html."]) { $1 },
                 "size": string.merging(["description": "Optional: WxH, such as 390x844. Default: the frame's own size."]) { $1 },
                 "region": string.merging(["description": "Optional: a CSS selector to crop the picture to."]) { $1 },
+                "verdict": string.merging(["description": "Optional: what you concluded from the last look at this frame: ok, or the issues you still see, one per line. Mason shows it on the frame's caption."]) { $1 },
             ] as [String: Any],
         ])
     }
@@ -118,7 +126,13 @@ public enum DesignRender {
         let (width, height) = DesignRender.size(size) ?? (frame.width, frame.height)
         var view = DesignView(path: path, width: width, height: height)
         view.blocked = external(workspace, path: path, source: source)
-        guard let browser = BrowserCheck.findBrowser() else { view.noBrowser = true; return view }
+        view.missingLinks = DesignLinks.missing(source, from: path, workspace: workspace)
+        let tokens = DesignState.load(workspace).tokens
+        guard let browser = BrowserCheck.findBrowser() else {
+            view.noBrowser = true
+            view.offSystem = DesignSystemCheck.offSystem(source: source, tokens: tokens)
+            return view
+        }
         let server = try BrowserCheck.Server(workspace: workspace)
         defer { server.stop() }
         var query = URLComponents()
@@ -135,6 +149,9 @@ public enum DesignRender {
         for url in object["external"] as? [String] ?? [] where !view.blocked.contains(url) { view.blocked.append(url) }
         view.text = object["text"] as? String ?? ""
         view.shows = object["shows"] as? [String] ?? []
+        // Colours and fonts outside the design system, counted by the elements that use them (design-live.md §4).
+        func counts(_ key: String) -> [String: Int] { (object[key] as? [String: Any] ?? [:]).mapValues { ($0 as? NSNumber)?.intValue ?? 1 } }
+        view.offSystem = DesignSystemCheck.offSystem(colors: counts("colors"), fonts: counts("fonts"), tokens: tokens)
         // A region that matches nothing is said once, and the whole frame is looked at (run-fixes.md §5).
         if let region, !region.isEmpty, object["region"] == nil { view.regionMissing = region }
         guard picture else { return view }
@@ -319,6 +336,22 @@ public enum DesignRender {
               if (target) { var b = target.getBoundingClientRect(); out.region = { x: b.left + (win.scrollX || 0), y: b.top + (win.scrollY || 0), w: b.width, h: b.height }; }
               else out.regionMissing = true;
             }
+            // The colours and fonts the frame's visible elements use, counted per element (design-live.md §4). Text in the
+            // browser's own black is the default, not a choice; a transparent fill is no colour.
+            out.colors = {}; out.fonts = {};
+            var every = doc.body ? doc.body.querySelectorAll('*') : [];
+            for (var k = 0; k < every.length && k < 3000; k++) {
+              var el = every[k], tg = el.tagName.toLowerCase(); if (/^(script|style|meta|link|head)$/.test(tg)) continue;
+              if (!visible(el, win)) continue;
+              var cs = win.getComputedStyle(el), own = false;
+              for (var n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && n.textContent.trim()) own = true;
+              var used = {};
+              if (own && cs.color !== 'rgb(0, 0, 0)') used[cs.color] = true;
+              if (cs.backgroundColor && !/rgba\\(0, 0, 0, 0\\)|transparent/.test(cs.backgroundColor)) used[cs.backgroundColor] = true;
+              if (parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none') used[cs.borderTopColor] = true;
+              for (var u in used) out.colors[u] = (out.colors[u] || 0) + 1;
+              if (own) out.fonts[cs.fontFamily] = (out.fonts[cs.fontFamily] || 0) + 1;
+            }
             out.shows = shows(target || doc.body || doc.documentElement, win);
             out.text = String(((target || doc.body) && (target || doc.body).innerText) || doc.documentElement.textContent || '').replace(/\\s+\\n/g, '\\n').slice(0, 3000);
           } catch (error) { out.errors.push('The frame could not be read: ' + String(error && error.message || error)); }
@@ -344,6 +377,7 @@ public enum DesignRender {
         switch path {
         case "/__mason/design-view": return viewHarness
         case "/__mason/design-crop": return cropHarness
+        case "/__mason/design-compare": return DesignCompare.harness
         default: return nil
         }
     }

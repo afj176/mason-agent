@@ -150,7 +150,10 @@ const std::vector<Skill>& all() {
          "first frame early so the user sees it in the Design tab.\n"
          "Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080). "
          "A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. "
-         "Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."},
+         "Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."
+         // docs/design/design-live.md §1, §6 and §8.
+         " When you look again after a fix, give view_design your verdict: ok, or the issues you still see, one per line. Link screens with real links (<a href=\"shop.html\">) so the flow can be played. "
+         "When the request already gives the look (Sketch is a rough wireframe in greys; Finished), the design system or references, skip the questions it answers."},
         {"design-system", "the request is Make a design system",
          "Make the project's design system from what it already uses. Read its stylesheets, theme files and main components (buttons, cards, inputs, navigation) and any pictures or documents attached. "
          "Write design/DESIGN.md (purpose, voice, colours with names and uses, type scale, spacing, radius, components with their states) and design/tokens.css (the same as CSS variables: --color-*, --font-*, --text-*, --space-*, --radius-*). "

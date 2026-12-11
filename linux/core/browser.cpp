@@ -1,4 +1,5 @@
 #include "browser.hpp"
+#include "model.hpp"
 
 #include <algorithm>
 #include <tuple>
@@ -348,6 +349,32 @@ const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><
       });
     }
   } catch (error) { out.console.push('The frame could not be read: ' + String(error && error.message || error)); }
+  // design-live.md §2 and §7: every element you can see, with its box and colours, to compare pages and name marks.
+  try {
+    var dd = f.contentDocument, ww = f.contentWindow;
+    if (q.get('elements') === '1' && dd && dd.body) {
+      var first = function (e) { return String(e.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean)[0]; };
+      var short = function (e) {
+        var s = e.tagName.toLowerCase(), c = first(e);
+        if (e.id) return '#' + e.id;
+        if (c) return s + '.' + c;
+        for (var p = e.parentElement; p && p !== dd.body; p = p.parentElement) {
+          if (p.id) return '#' + p.id + ' ' + s;
+          if (first(p)) return '.' + first(p) + ' ' + s;
+        }
+        return s;
+      };
+      out.elements = [];
+      Array.prototype.forEach.call(dd.body.querySelectorAll('*'), function (e) {
+        if (out.elements.length >= 400 || /^(script|style|meta|link|br|title|head)$/i.test(e.tagName)) return;
+        var st = ww.getComputedStyle(e), r = e.getBoundingClientRect();
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0 || r.width <= 0 || r.height <= 0) return;
+        var own = Array.prototype.some.call(e.childNodes, function (n) { return n.nodeType === 3 && n.textContent.trim(); });
+        out.elements.push({ selector: short(e), text: own ? String(e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60) : '', x: Math.round(r.left + ww.scrollX), y: Math.round(r.top + ww.scrollY),
+          width: Math.round(r.width), height: Math.round(r.height), color: st.color, background: st.backgroundColor, font: String(st.fontFamily).split(',')[0].replace(/["']/g, '').trim() });
+      });
+    }
+  } catch (error) {}
   document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON';
 })();
 </script>
@@ -440,7 +467,9 @@ std::string content_type(const std::string& path) {
 /// A server on 127.0.0.1 that answers GET requests for project files until it is destroyed.
 class Server {
 public:
-    explicit Server(const Workspace& workspace) : workspace_(workspace) {
+    /// With `upstream` ("http://127.0.0.1:5173"), every path but the harness's is fetched from that server on this
+    /// computer, so a harness page can read a running preview as its own origin (design-live.md §2).
+    explicit Server(const Workspace& workspace, std::string upstream = "") : workspace_(workspace), upstream_(std::move(upstream)) {
         listener_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in address{};
         address.sin_family = AF_INET;
@@ -483,7 +512,7 @@ private:
         }
         const std::vector<std::string> parts = split(request.substr(0, request.find("\r\n")), ' ', false);
         Reply reply{405, "text/plain; charset=utf-8", "Only GET is served."};
-        if (parts.size() >= 2 && (parts[0] == "GET" || parts[0] == "HEAD")) reply = respond(parts[1], workspace_);
+        if (parts.size() >= 2 && (parts[0] == "GET" || parts[0] == "HEAD")) reply = upstream_.empty() || starts_with(parts[1], "/__mason/") ? respond(parts[1], workspace_) : relay(parts[1]);
         std::string wire = "HTTP/1.1 " + std::to_string(reply.status) + (reply.status >= 200 && reply.status < 400 ? " OK" : " Error") + "\r\nContent-Type: " + reply.content_type +
                            "\r\nContent-Length: " + std::to_string(reply.body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         if (parts.empty() || parts[0] != "HEAD") wire += reply.body;
@@ -495,7 +524,25 @@ private:
         }
     }
 
+    /// A page of the running preview: its body, typed by its path (a module without an extension is JavaScript, a
+    /// path without one is a page).
+    Reply relay(const std::string& target) const {
+        try {
+            const HttpResponse fetched = http_get(upstream_ + target, {}, 20);
+            const std::string path = target.substr(0, target.find('?'));
+            std::string kind = content_type(path);
+            const std::string extension = to_lower(fs::path(path).extension().string());
+            if (extension.empty() || path.back() == '/') kind = starts_with(path, "/@") || starts_with(path, "/node_modules/") ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8";
+            else if (extension == ".ts" || extension == ".tsx" || extension == ".jsx" || extension == ".vue" || extension == ".svelte") kind = "text/javascript; charset=utf-8";
+            if (starts_with(kind, "text/html") && is_valid_utf8(fetched.body)) return {static_cast<int>(fetched.status), kind, with_recorder(fetched.body)};
+            return {static_cast<int>(fetched.status), kind, fetched.body};
+        } catch (const std::exception&) {
+            return {502, "text/plain; charset=utf-8", "The preview did not answer."};
+        }
+    }
+
     Workspace workspace_;
+    std::string upstream_;
     int listener_ = -1, port_ = 0;
     std::atomic<bool> stopped_{false};
     std::thread thread_;
@@ -705,16 +752,39 @@ json result_of(const std::string& dom) {
     return end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
 }
 
+namespace {
+Render render_with(const Workspace& workspace, const std::string& upstream, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale,
+                   bool elements, const CancelToken& cancel);
+}  // namespace
+
 Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale, const CancelToken& cancel) {
+    return render_with(workspace, "", page, width, height, region, picture, scale, false, cancel);
+}
+
+Render render_page(const Workspace& workspace, const std::string& page, int width, int height, const fs::path& picture, const CancelToken& cancel) {
+    static const std::regex address("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/.*)?$", std::regex::icase);
+    std::smatch parts;
+    if (std::regex_match(page, parts, address)) {
+        const std::string host = to_lower(parts[1].str()) == "localhost" ? "127.0.0.1" : parts[1].str();
+        const std::string path = parts[3].matched && !parts[3].str().empty() ? parts[3].str() : "/";
+        return render_with(workspace, "http://" + host + parts[2].str(), path.substr(1), width, height, "", picture, 1, true, cancel);
+    }
+    if (starts_with(page, "http:") || starts_with(page, "https:")) throw Error(page + " is not on this computer: Compare opens the project's own preview.");
+    return render_with(workspace, "", starts_with(page, "/") ? page.substr(1) : page, width, height, "", picture, 1, true, cancel);
+}
+
+namespace {
+Render render_with(const Workspace& workspace, const std::string& upstream, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale,
+                   bool elements, const CancelToken& cancel) {
     const std::string program = find();
     if (program.empty()) throw Error("No Chrome, Chromium, Edge or Brave was found on this computer, so the frame cannot be rendered. Install one, or set MASON_BROWSER to its program.");
     const std::string kind = to_lower(fs::path(page).extension().string());
-    if (!workspace.exists(page) || (kind != ".html" && kind != ".htm" && kind != ".svg")) throw Error(page + " is not an HTML or SVG frame in the project.");
+    if (upstream.empty() && (!workspace.exists(page) || (kind != ".html" && kind != ".htm" && kind != ".svg"))) throw Error(page + " is not an HTML or SVG frame in the project.");
     width = std::clamp(width, 16, 7680);
     height = std::clamp(height, 16, 7680);
-    Server server(workspace);
+    Server server(workspace, upstream);
     const std::string base = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/design?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&w=" + std::to_string(width) +
-                             "&h=" + std::to_string(height);
+                             "&h=" + std::to_string(height) + (elements ? "&elements=1" : "");
     json object;
     bool stopped = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -753,8 +823,10 @@ Render render(const Workspace& workspace, const std::string& page, int width, in
         }
         if (!made) throw Error("The browser did not make the picture of " + page + ".");
     }
+    if (object.contains("elements") && object["elements"].is_array()) found.elements = object["elements"];
     return found;
 }
+}  // namespace
 
 void print_pdf(const Workspace& workspace, const std::vector<std::tuple<std::string, int, int>>& pages, const fs::path& pdf, const CancelToken& cancel) {
     const std::string program = find();

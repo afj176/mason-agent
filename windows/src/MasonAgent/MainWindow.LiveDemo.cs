@@ -90,9 +90,14 @@ public sealed partial class MainWindow
         var bitmap = new RenderTargetBitmap();
         await bitmap.RenderAsync(root);
         var pixels = await bitmap.GetPixelsAsync();
+        var bytes = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels);
+        // The Design canvas and the thread's live thumbnails are web views, drawn in from their own pictures.
+        if (captureWebView != null && await captureWebView() is { } web) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, web.View, web.Png);
+        foreach (var thumb in await ThumbPictures()) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, thumb.View, thumb.Png);
+        if (captureFloating?.Invoke() is { } floating) await OverlayElement(bytes, bitmap.PixelWidth, bitmap.PixelHeight, floating);
         using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels));
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, bytes);
         await encoder.FlushAsync();
         stream.Seek(0);
         using var file = File.Create(path);

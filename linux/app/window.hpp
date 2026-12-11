@@ -4,6 +4,7 @@
 #include <gtkmm.h>
 
 #include <array>
+#include <list>
 
 #include "gpu.hpp"
 #include "language.hpp"
@@ -579,6 +580,7 @@ private:
         GtkWidget* view = nullptr;   ///< The frame's web view (WebKit), or a picture without it.
         Gtk::Overlay* overlay = nullptr;
         Gtk::Label* caption = nullptr;
+        Gtk::Label* note = nullptr;  ///< "Writing the styles · 34 lines" while the streamed part draws nothing yet (§0).
         Gtk::Box* box = nullptr;
         std::string path;
         int width = 0, height = 0;
@@ -607,7 +609,7 @@ private:
     std::string design_export_scope_ = "frame";  ///< frame, all or deck
     bool design_export_open_ = false;
     std::string design_build_turn_;  ///< The turn Build it started, to open Preview when it ends with changes.
-    std::string design_opened_for_;  ///< The run whose first frame opened the Design tab.
+    std::string design_opened_for_;  ///< The frame a run's live opening focused (design-live.md §0).
     int design_listener_ = -1;
     /// Start a design (docs/design/run-fixes.md §6): the message box becomes "Design " with the cursor after it, and the
     /// placeholder after it reads "a page, a screen, an app or a logo".
@@ -627,6 +629,84 @@ private:
     Gtk::Widget* design_cards(const Turn& turn);
     void design_run_ended();
     std::string design_mode_script() const;
+
+    // ---- design round 2 (design_live.cpp, docs/design/design-live.md, boards F–N) ----
+    /// §0: the tab opens on a request's first streamed frame, once per request; closed again, it stays closed.
+    design::LiveOpen design_live_open_;
+    std::string design_user_scrolled_;  ///< the request during which the user scrolled the canvas themselves
+    bool design_scrolling_ = false;     ///< the canvas is being scrolled by Mason, not the user
+    sigc::connection design_pulse_;     ///< moves the progress bar on frames being drawn
+    std::vector<Gtk::ProgressBar*> design_progress_;
+    struct DesignThumb {
+        GtkWidget* view = nullptr;
+        GtkWidget* note = nullptr;  ///< "Writing the styles · 34 lines", over the picture until it draws something
+        std::string path, loaded;
+    };
+    std::list<DesignThumb> design_thumbs_;  ///< a list: each view's weak pointer points into its entry
+    /// The thread's live 96×60 picture of a frame being drawn.
+    Gtk::Widget* design_thumbnail(const std::string& path);
+    void refresh_design_thumbs();
+    /// A frame started streaming: opens the tab (once per request) and keeps the frame in view.
+    void design_drawing_started(const std::string& path);
+    void design_keep_in_view(const std::string& path);
+    /// The frames to show while some are being drawn that are not on disk yet.
+    std::vector<design::Frame> design_frames(const design::Snapshot& snapshot) const;
+    /// §1: "home.html · 1440×900 · ✓ Checked", the issues badge opening its list, or the drawing label.
+    Gtk::Widget* design_caption(const design::Frame& frame, bool drawing, size_t lines, Gtk::Label** label = nullptr);
+    void show_design_issues(Gtk::Widget& anchor, const std::string& path);
+    /// §8: link arrows between the frames on All frames.
+    Gtk::Widget* design_links_layer(Gtk::Widget& grid);
+    std::vector<design::Link> design_links_;
+    /// §2: Compare: side by side, overlay or difference.
+    std::string design_compare_mode_ = "side";
+    double design_overlay_ = 0.5;
+    bool design_comparing_ = false;
+    void design_compare(const std::string& frame, const std::string& page);
+    void build_compare_view();
+    /// §3: Select and its properties; the adjustments bar over the message box.
+    std::vector<json> design_selected_;
+    Gtk::Box design_adjust_bar_{Gtk::Orientation::VERTICAL, 6};
+    void refresh_adjust_bar();
+    Gtk::Widget* design_properties();
+    std::string design_adjust_script() const;
+    void design_send_adjustments();
+    /// §4: a design system read from the project, item by item.
+    void design_read_system();
+    void build_system_review();
+    /// §5: the History strip and the version shown.
+    bool design_history_ = false;
+    std::string design_version_;
+    bool design_version_before_ = false;
+    Gtk::Widget* design_history_strip(const design::Frame& frame);
+    Gtk::Widget* design_version_header(const design::Frame& frame);
+    /// §6: Start a design's panel over the message box.
+    Gtk::Box design_start_{Gtk::Orientation::VERTICAL, 10};
+    design::StartChoices design_start_choices_;
+    bool design_start_open_ = false;
+    void refresh_start_panel();
+    void design_capture_page();
+    /// The message as sent: the start panel's choices and the drawing go with it.
+    std::string design_compose(const std::string& text);
+    /// §7: Draw: the pen, arrow, box or eraser; the marks live in the design state.
+    std::string design_pen_ = "pen";
+    Gtk::Button design_draw_chip_;
+    std::string design_draw_png_;
+    std::string design_draw_elements_;
+    double design_draw_scale_ = 1;
+    Gtk::Box design_proposal_card_{Gtk::Orientation::HORIZONTAL, 10};  ///< "Design system to review" · Open review (§4)
+    std::string design_marks_sent_;  ///< the session whose marks went with its message, until that run ends
+    Gtk::Widget* design_draw_layer(const design::Frame& frame, double scale);
+    Gtk::Widget* design_draw_tools();
+    void design_capture_drawing();
+    /// §4: the system review shows on the tab while open; ‹ All frames leaves the proposal waiting (the card's Open
+    /// review comes back to it), as on Windows and macOS.
+    bool design_review_open_ = false;
+    /// §8: Play: the start frame full size; links move between frames.
+    bool design_play_ = false;
+    std::vector<std::string> design_play_trail_;
+    std::shared_ptr<browser::PageServer> design_play_pages_;
+    void build_play_view();
+    void leave_play();
     /// What the thread last marked "Showing in Preview"; when Preview closes or shows something else the thread is
     /// drawn again so the mark follows it.
     std::string showing_key_;

@@ -74,7 +74,8 @@ static class RunFixesChecks
             var cli = Read("Mason.Cli/Interactive.cs"); var cliDesign = Read("Mason.Cli/Interactive.Design.cs"); var printer = Read("Mason.Cli/Interactive.Live.cs");
             check(cli.Contains("engine.SendWhileRunning(session, line, steer: true)") && cli.Contains("CodeSteer.CliLine(line)") && cli.Contains("CodeSteer.CliNote") && printer.Contains("case CodeLiveKind.Steer:"),
                 "§2 the CLI sends a line typed during a run as steering and prints it at once with the dimmed note");
-            check(cliDesign.Contains("case \"new\":") && cliDesign.Contains("CodeDesign.Words.StartText.Select("), "§6 /design new starts the prompt line as \"Design \"");
+            // design-live.md §6 replaces the prefilled "Design " line with the same choices as the app's start panel.
+            check(cliDesign.Contains("case \"new\":") && cliDesign.Contains("DesignStartPrompt.Ask("), "§6 /design new asks the start choices as a numbered prompt (design-live.md §6)");
         }
         else check(false, "the source folder was found for the wiring checks");
 

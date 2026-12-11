@@ -1,5 +1,8 @@
 #include "search_settings.hpp"
 #include "web.hpp"
+
+#include <cstdlib>
+#include <iostream>
 #include "abilities.hpp"
 #include "sandbox.hpp"
 #include "generation.hpp"
@@ -488,7 +491,17 @@ design::DesignState* Controller::design_state() {
                 if (!*alive) return;
                 post([this, paths] { design_changed.emit(paths); }, false);
             });
+            // Screen captures only: a seeded check, comparison or proposal (core/design.hpp seed_capture).
+            if (const char* seed = std::getenv("MASON_DESIGN_CAPTURE_SEED"); seed && *seed) {
+                try {
+                    design::seed_capture(*slot, seed);
+                } catch (const std::exception& error) {
+                    std::cerr << error.what() << "\n";
+                }
+            }
         }
+        // Adjustments and marks are the session's own: the state shows the ones of the session in view.
+        slot->set_session(current->id);
         return slot.get();
     } catch (const std::exception&) {
         return nullptr;
@@ -515,6 +528,21 @@ bool Controller::design_busy() {
     if (!running || !current || current->id != running_session) return false;
     notice.emit(design::kBusy);
     return true;
+}
+
+bool Controller::design_change(const std::function<void(Session&)>& change) {
+    const Session* current = session();
+    if (!current || !store_ || design_busy()) return false;
+    try {
+        Session updated = *current;
+        change(updated);
+        keep(updated);
+        if (design::DesignState* state = design_state()) state->reload({});
+        return true;
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return false;
+    }
 }
 
 std::string Controller::open_reply_page(const std::string& html, int reply) {
