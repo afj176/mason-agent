@@ -14,7 +14,7 @@ public enum ToolCatalogue {
         public let alwaysOn: Bool
     }
 
-    public static let groups = ["core", "code", "docs", "workflows", "jobs", "browser", "computer", "mcp", "web"]
+    public static let groups = ["core", "code", "docs", "workflows", "jobs", "browser", "computer", "mcp", "web", "design"]
 
     static func tool(_ name: String, _ group: String, _ summary: String, changes: Bool = false, internet: Bool = false, alwaysOn: Bool = false) -> Entry {
         Entry(name: name, group: group, summary: summary, changes: changes, internet: internet, alwaysOn: alwaysOn)
@@ -61,6 +61,7 @@ public enum ToolCatalogue {
         tool("mcp_read", "mcp", "Reads a resource from an MCP server"),
         tool("web_fetch", "web", "Reads a web page over HTTPS, asking before each new host", internet: true),
         tool("web_search", "web", "Searches the web with the provider chosen in Settings › Web search", internet: true),
+        tool("view_design", "design", "Draws a design frame in a browser and looks at it"),
     ]
 
     /// The entry for a tool, by its name or an older name it is still accepted under.

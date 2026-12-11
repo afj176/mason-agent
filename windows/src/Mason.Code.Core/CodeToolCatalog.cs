@@ -11,7 +11,7 @@ public sealed record CodeToolInfo(string Name, string Group, string Line, bool C
 /// nobody has to type a tool name. A check fails when the engine can offer a tool that is missing here.</summary>
 public static class CodeToolCatalog
 {
-    public static readonly string[] Groups = ["core", "code", "docs", "workflows", "jobs", "browser", "computer", "mcp", "web"];
+    public static readonly string[] Groups = ["core", "code", "docs", "workflows", "jobs", "browser", "design", "computer", "mcp", "web"];
 
     public static readonly IReadOnlyList<CodeToolInfo> All =
     [
@@ -58,6 +58,7 @@ public static class CodeToolCatalog
         new("terminal_stop", "jobs", "Stops a terminal"),
         new("browse_page", "browser", "Loads a project page in a private copy of Edge, uses it and reports what it shows"),
         new("check_page", "browser", "Loads a project page in a private copy of Edge and checks it (older name)"),
+        new("view_design", "design", "Looks at a design frame in design/ in a sandboxed browser"),
         new("computer", "computer", "Sees the screen and clicks, types and scrolls in apps you allow", Changes: true),
         new("app_find", "computer", "Lists the controls of an app you allow"),
         new("app_act", "computer", "Presses or fills a control of an app you allow", Changes: true),

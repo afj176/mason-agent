@@ -9,7 +9,11 @@ public sealed record CodeBuiltInSkill(string Name, string When, string Text);
 /// small models need them.</summary>
 public static class CodeBuiltInSkills
 {
-    public const string WinUi = "winui-project", BrowserJavaScript = "browser-javascript", NodeLoader = "node-loader";
+    public const string WinUi = "winui-project", BrowserJavaScript = "browser-javascript", NodeLoader = "node-loader", Design = "design", DesignSystem = "design-system";
+
+    /// <summary>design-tools.md §9.2, word for word on every platform.</summary>
+    public const string DesignText = "Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080). A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports.";
+    public const string DesignSystemText = "Make the project's design system from what it already uses. Read its stylesheets, theme files and main components (buttons, cards, inputs, navigation) and any pictures or documents attached. Write design/DESIGN.md (purpose, voice, colours with names and uses, type scale, spacing, radius, components with their states) and design/tokens.css (the same as CSS variables: --color-*, --font-*, --text-*, --space-*, --radius-*). Use the values the code really uses; name what you inferred as inferred.";
 
     public static readonly IReadOnlyList<CodeBuiltInSkill> All =
     [
@@ -19,10 +23,13 @@ public static class CodeBuiltInSkills
             "For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior."),
         new(NodeLoader, "NODE_OPTIONS is set by Mason's Auto runtime",
             "Preserve Auto's NODE_OPTIONS loader settings."),
+        new(Design, "design/ exists and the request or the files it touches concern design, or the request asks to design a page, screen, slide, deck, logo or icon", DesignText),
+        new(DesignSystem, "the request makes a design system", DesignSystemText),
     ];
 
     /// <summary>What the tests look at, gathered once per request.</summary>
-    public sealed record Facts(bool WindowsAppSdk, bool RequestNamesWinUi, bool Html, bool JavaScript, bool BuildToolConfig, bool NodeOptionsFromMason);
+    public sealed record Facts(bool WindowsAppSdk, bool RequestNamesWinUi, bool Html, bool JavaScript, bool BuildToolConfig, bool NodeOptionsFromMason,
+        bool DesignWork = false, bool DesignSystemRequest = false);
 
     /// <summary>NODE_OPTIONS that Mason's Auto runtime sets for commands, or null. Windows runs commands with the user's own
     /// environment and sets none, so node-loader does not apply here; a host that does set it reports it through this.</summary>
@@ -57,7 +64,18 @@ public static class CodeBuiltInSkills
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { return false; }
         });
         return new(appSdk, System.Text.RegularExpressions.Regex.IsMatch(request, @"\bwin\s?ui\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            Has(".html", ".htm"), Has(".js", ".mjs"), built, !string.IsNullOrEmpty(AutoNodeOptions(session)));
+            Has(".html", ".htm"), Has(".js", ".mjs"), built, !string.IsNullOrEmpty(AutoNodeOptions(session)),
+            DesignWork(scope.Root, session, request), CodeDesign.AsksForSystem(request));
+    }
+
+    /// <summary>§9.2: design/ exists and the request (or what this session's earlier requests touched) concerns design,
+    /// or the request asks to design something.</summary>
+    public static bool DesignWork(string workspace, CodeSession session, string request)
+    {
+        if (CodeDesign.AsksToDesign(request) || CodeDesign.AsksForSystem(request)) return true;
+        if (CodeDesign.FolderOf(workspace) == null) return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(request, @"\b(design|frames?|mock\s?ups?|slides?|deck|wireframes?|knobs?|variants?|tokens|logo|icon)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+            || session.Turns.TakeLast(6).Any(t => t.Edits.Any(e => CodeDesign.InDesign(e.Path)) || t.SubmittedDesign is { Length: > 0 });
     }
 
     /// <summary>The skills whose test matches, in the order of <see cref="All"/>.</summary>
@@ -66,6 +84,8 @@ public static class CodeBuiltInSkills
         WinUi => facts.WindowsAppSdk || facts.RequestNamesWinUi,
         BrowserJavaScript => facts.Html && facts.JavaScript && !facts.BuildToolConfig,
         NodeLoader => facts.NodeOptionsFromMason,
+        Design => facts.DesignWork,
+        DesignSystem => facts.DesignSystemRequest,
         _ => false
     }).ToArray();
 

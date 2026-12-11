@@ -256,6 +256,9 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// Where the conversation was compacted during this request, each shown as one muted line in the thread
     /// (small-model-harness.md §6). Not a "Mason caught" entry.
     public var compacted: [Compacted]?
+    /// The comments on design frames this request answers: their pins stay on the frames while it runs and clear when
+    /// it ends (design-tools.md §4.7).
+    public var answering: [ReviewComment]?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

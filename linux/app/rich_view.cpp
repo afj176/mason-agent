@@ -2,6 +2,10 @@
 
 #include "style.hpp"
 #include "window.hpp"
+#include "design.hpp"
+
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <algorithm>
 
 #include <cmath>
 #include <memory>
@@ -589,6 +593,72 @@ Gtk::Widget* code_block(const std::string& block, const std::string& line_before
     card->append(*header);
     card->append(*code_body(code, info.language));
     return card;
+}
+
+// ---- SVG and HTML in a reply (docs/design/design-tools.md §4.1) ---------------------------------------------------
+
+bool svg_fence(const std::string& block) {
+    const std::string language = to_lower(visuals::fence_language(block));
+    if (language == "svg") return true;
+    if (language != "xml") return false;
+    const std::string body = to_lower(trim(visuals::fence_body(block)));
+    return body.rfind("<svg", 0) == 0 || (body.rfind("<?xml", 0) == 0 && body.find("<svg") != std::string::npos);
+}
+
+Gtk::Widget* svg_block(const std::string& source) {
+    // A white sheet with the frame's border and shadow, so a picture drawn for paper reads in dark mode too.
+    auto* sheet = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+    sheet->add_css_class("svg-sheet");
+    sheet->set_halign(Gtk::Align::START);
+    auto* picture = Gtk::make_managed<Gtk::Picture>();
+    picture->set_can_shrink(false);
+    picture->set_halign(Gtk::Align::START);
+    picture->set_alternative_text("A picture from the reply");
+    sheet->append(*picture);
+    paint_svg(*sheet, source);
+    return sheet;
+}
+
+void paint_svg(Gtk::Widget& block, const std::string& source) {
+    auto* picture = dynamic_cast<Gtk::Picture*>(block.get_first_child());
+    if (!picture) return;
+    const std::string safe = design::safe_svg(source);
+    if (safe.empty()) return;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new_with_mime_type("image/svg+xml", nullptr);
+    if (!loader) return;
+    // Fitted inside 560×420, never larger than its own size.
+    g_signal_connect(loader, "size-prepared", G_CALLBACK(+[](GdkPixbufLoader* self, int width, int height, gpointer) {
+        if (width <= 0 || height <= 0) return;
+        const double scale = std::min({1.0, 560.0 / width, 420.0 / height});
+        gdk_pixbuf_loader_set_size(self, std::max(1, static_cast<int>(width * scale)), std::max(1, static_cast<int>(height * scale)));
+    }), nullptr);
+    const bool written = gdk_pixbuf_loader_write(loader, reinterpret_cast<const guchar*>(safe.data()), safe.size(), nullptr);
+    const bool closed = gdk_pixbuf_loader_close(loader, nullptr);
+    if (written && closed) {
+        if (GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader)) {
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+            GdkTexture* texture = gdk_texture_new_for_pixbuf(pixbuf);
+            G_GNUC_END_IGNORE_DEPRECATIONS
+            gtk_picture_set_paintable(picture->gobj(), GDK_PAINTABLE(texture));
+            picture->set_size_request(gdk_pixbuf_get_width(pixbuf), gdk_pixbuf_get_height(pixbuf));
+            g_object_unref(texture);
+        }
+    }
+    g_object_unref(loader);
+}
+
+Gtk::Widget* html_block(const std::string& block, const std::string& line_before) {
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
+    box->append(*code_block(block, line_before));
+    if (!rich_host().open_in_design) return box;
+    auto* open = Gtk::make_managed<Gtk::Button>("Open in Design");
+    open->add_css_class("result-action");
+    open->set_halign(Gtk::Align::START);
+    open->set_tooltip_text("Save this page as a frame in design/ and open it in the Design tab");
+    const std::string html = visuals::fence_body(block);
+    open->signal_clicked().connect([html] { Glib::signal_idle().connect_once([html] { if (rich_host().open_in_design) rich_host().open_in_design(html); }); });
+    box->append(*open);
+    return box;
 }
 
 Gtk::Widget* picture_block(const visuals::Picture& picture) {

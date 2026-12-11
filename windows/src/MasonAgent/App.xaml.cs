@@ -29,9 +29,11 @@ public partial class App : Application
                 Environment.Exit(0);
                 return;
             }
-            instance.Activated += (_, _) => window?.DispatcherQueue.TryEnqueue(() =>
+            instance.Activated += (_, activated) => window?.DispatcherQueue.TryEnqueue(() =>
             {
                 if (window == null) return;
+                // `mason /design open` reaches a running app here (design-tools.md §9.4).
+                if (window is MainWindow open && LaunchArguments(activated) is { Length: > 0 } line) open.OpenDesignHandoff(Mason.Code.CodeDesignHandoff.Split(line));
                 var handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
                 if (IsIconic(handle)) ShowWindow(handle, 9); // SW_RESTORE
                 window.Activate(); SetForegroundWindow(handle);
@@ -39,9 +41,13 @@ public partial class App : Application
             // The theme palette goes in before Styles/Mason.xaml, whose styles use its keys; both before the first window.
             ThemePalette.Install(Mason.Code.ThemeFamilies.Saved(Store.Root));
             Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ms-appx:///Styles/Mason.xaml") });
-            var main = new MainWindow(); window = main; main.Activate(); if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 } capture) main.DispatcherQueue.TryEnqueue(async () => await main.CaptureForReview(capture)); else if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO") is "chat" or "code") main.DispatcherQueue.TryEnqueue(async () => await main.LiveDemo(Environment.GetEnvironmentVariable("MASON_LIVE_DEMO")!)); }
+            var main = new MainWindow(); window = main; main.Activate();
+            if (Mason.Code.CodeDesignHandoff.Parse(Environment.GetCommandLineArgs()).SessionFile != null) main.DispatcherQueue.TryEnqueue(() => main.OpenDesignHandoff(Environment.GetCommandLineArgs()));
+            if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 } capture) main.DispatcherQueue.TryEnqueue(async () => await main.CaptureForReview(capture)); else if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO") is "chat" or "code") main.DispatcherQueue.TryEnqueue(async () => await main.LiveDemo(Environment.GetEnvironmentVariable("MASON_LIVE_DEMO")!)); }
         catch (Exception error) { Directory.CreateDirectory(Store.Root); File.WriteAllText(Path.Combine(Store.Root, "crash.txt"), error.ToString()); throw; }
     }
+    static string? LaunchArguments(AppActivationArguments activated) =>
+        activated.Kind == ExtendedActivationKind.Launch && activated.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch ? launch.Arguments : null;
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);

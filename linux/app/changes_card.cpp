@@ -142,6 +142,9 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
         for (const TurnNote& note : turn.notes) {
             if (note.kind != "check" || note.state != kNoteState) continue;
             auto* line = Gtk::make_managed<Gtk::Label>(note.text);
+            // A long note (a text edit quotes the old and new text) wraps rather than widening the window.
+            line->set_wrap(true);
+            line->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
             line->set_xalign(0);
             line->add_css_class("dim-label");
             line->add_css_class("caption");
@@ -152,10 +155,12 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
     return box;
 }
 
-Gtk::Widget* MainWindow::changes_card(const Turn& turn, const std::vector<Activity>& activities) {
+Gtk::Widget* MainWindow::changes_card(const Turn& turn, const std::vector<Activity>& activities, bool outside_design) {
     const Session* session = controller_.session();
     if (!session) return nullptr;
-    const std::vector<keep::File> changed = controller_.changed_files(turn.id);
+    std::vector<keep::File> changed = controller_.changed_files(turn.id);
+    if (outside_design) changed.erase(std::remove_if(changed.begin(), changed.end(), [](const keep::File& file) { return design::in_design(file.path); }), changed.end());
+    if (outside_design && changed.empty()) return nullptr;
     mason::changes_card::RunFacts facts;
     for (const keep::File& file : changed) {
         facts.files++;

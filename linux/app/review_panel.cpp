@@ -36,7 +36,17 @@ void MainWindow::refresh_surface() {
     for (const keep::File& file : files) {
         if (file.state.empty() && !file.outside) undecided++;
     }
-    std::string print = panel_ + "|" + (session ? session->id : "") + "|" + keep::filter_key(filter) + "|" + std::to_string(files.size()) + "|" + std::to_string(undecided) + (controller_.running ? "|run" : "|idle");
+    // Design shows when the project has a design folder or a run writes one; its label carries the frame count.
+    design::DesignState* design_state = controller_.design_state();
+    const auto design_now = design_state ? design_state->now() : nullptr;
+    size_t frame_count = 0;
+    if (design_now) {
+        // The count includes variants, which show side by side rather than in the grid.
+        frame_count = design_now->frames.size();
+    }
+    const bool design_shown = design_now && (design_now->exists || frame_count > 0);
+    std::string print = panel_ + "|" + (session ? session->id : "") + "|" + keep::filter_key(filter) + "|" + std::to_string(files.size()) + "|" + std::to_string(undecided) + (controller_.running ? "|run" : "|idle") +
+                        "|" + (design_shown ? std::to_string(frame_count) : "-") + design_export_scope_ + design_focus_;
     if (print == surface_shown_) return;
     surface_shown_ = print;
     clear(surface_);
@@ -54,9 +64,98 @@ void MainWindow::refresh_surface() {
     tab("changes", files.empty() ? "Changes" : "Changes " + std::to_string(files.size()), "The files this session changed");
     tab("website", "Preview", "The project's pages: look at one, and pick an element to tell Mason about");
     tab("files", "Files", "The project's files, to read");
+    if (design_shown || panel_ == "design") tab("design", design::tab_label(frame_count), "The frames in design/, drawn as Mason writes them");
     auto* gap = Gtk::make_managed<Gtk::Box>();
     gap->set_hexpand(true);
     surface_.append(*gap);
+    if (panel_ == "design" && frame_count > 0) {
+        // Export ⌄: This frame · All · Deck, then PNG, PDF, SVG and Standalone HTML.
+        auto* export_button = Gtk::make_managed<Gtk::MenuButton>();
+        export_button->set_label("Export");
+        export_button->add_css_class("header-button");
+        export_button->set_valign(Gtk::Align::CENTER);
+        export_button->set_tooltip_text("Save frames as pictures, a PDF, SVG or one HTML file, in Downloads");
+        auto* popover = Gtk::make_managed<Gtk::Popover>();
+        auto* menu = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+        menu->set_margin(8);
+        auto* scopes = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+        scopes->add_css_class("segmented");
+        const design::Frame* focused = design_focus_.empty() ? nullptr : design_now->find(design_focus_);
+        const bool has_deck = std::any_of(design_now->frames.begin(), design_now->frames.end(), [](const design::Frame& frame) { return !frame.deck.empty(); });
+        for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{{"frame", "This frame"}, {"all", "All"}, {"deck", "Deck"}}) {
+            auto* scope = Gtk::make_managed<Gtk::ToggleButton>(text);
+            scope->add_css_class("segment");
+            scope->set_active(design_export_scope_ == key);
+            scope->set_sensitive(key != "deck" || has_deck);
+            scope->signal_clicked().connect([this, key] {
+                design_export_scope_ = key;
+                Glib::signal_idle().connect_once([this] { surface_shown_.clear(); refresh_surface(); });
+            });
+            scopes->append(*scope);
+        }
+        menu->append(*scopes);
+        // SVG is for SVG frames only: off when what would be exported holds none.
+        bool any_svg = false;
+        if (design_export_scope_ == "frame") any_svg = focused ? focused->kind == "svg" : (!design_now->frames.empty() && design_now->frames.front().kind == "svg");
+        else any_svg = std::any_of(design_now->frames.begin(), design_now->frames.end(), [](const design::Frame& frame) { return frame.kind == "svg"; });
+        const auto row = [this, menu, popover](const std::string& name, const std::string& detail, const std::string& format, bool on) {
+            auto* item = Gtk::make_managed<Gtk::Button>();
+            item->add_css_class("flat");
+            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+            auto* left = words(name, "");
+            left->set_hexpand(true);
+            line->append(*left);
+            line->append(*words(detail, "dim-label"));
+            item->set_child(*line);
+            item->set_sensitive(on);
+            item->signal_clicked().connect([this, popover, format] {
+                popover->popdown();
+                Glib::signal_idle().connect_once([this, format] { design_export(format); });
+            });
+            menu->append(*item);
+        };
+        auto* pngs = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 4);
+        auto* png_name = words("PNG", "");
+        png_name->set_hexpand(true);
+        png_name->set_margin_start(10);
+        pngs->append(*png_name);
+        for (const auto& [text, format] : std::vector<std::pair<std::string, std::string>>{{"1×", "png"}, {"2×", "png2x"}}) {
+            auto* scale = Gtk::make_managed<Gtk::Button>(text);
+            scale->add_css_class("flat");
+            scale->signal_clicked().connect([this, popover, format = format] {
+                popover->popdown();
+                Glib::signal_idle().connect_once([this, format] { design_export(format); });
+            });
+            pngs->append(*scale);
+        }
+        menu->append(*pngs);
+        row("PDF", "a page per slide", "pdf", true);
+        row("SVG", "SVG frames only", "svg", any_svg);
+        row("Standalone HTML", "one file", "html", true);
+        popover->set_child(*menu);
+        popover->signal_show().connect([this] { design_export_open_ = true; design_hint_.set_text(design::kExportHint); });
+        popover->signal_closed().connect([this] {
+            design_export_open_ = false;
+            Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
+        });
+        export_button->set_popover(*popover);
+        surface_.append(*export_button);
+        // Build it: one request in this session; Preview opens on the built page when it ends with changes.
+        auto* build = Gtk::make_managed<Gtk::Button>("Build it");
+        build->add_css_class("suggested-action");
+        build->add_css_class("header-button");
+        build->set_valign(Gtk::Align::CENTER);
+        build->set_tooltip_text(design::kExportHint);
+        build->set_sensitive(!controller_.running);
+        const std::string target = focused ? focused->path : design_now->frames.front().path;
+        build->signal_clicked().connect([this, target] {
+            Glib::signal_idle().connect_once([this, target] {
+                controller_.send(design::build_request(target));
+                if (controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
+            });
+        });
+        surface_.append(*build);
+    }
     if (panel_ == "changes" && undecided > 0) {
         // "Undo these" / "Keep these" act on the files This run shows; elsewhere on every file shown.
         const bool run = filter == keep::Filter::ThisRun;

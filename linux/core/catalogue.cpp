@@ -10,7 +10,7 @@ namespace mason::tool_catalogue {
 const std::vector<std::pair<std::string, std::string>>& groups() {
     static const std::vector<std::pair<std::string, std::string>> list = {
         {"core", "Core"}, {"code", "Code"}, {"docs", "Docs"}, {"workflows", "Workflows and skills"}, {"jobs", "Jobs and terminals"},
-        {"browser", "Browser"}, {"computer", "Computer use"}, {"mcp", "MCP"}, {"web", "Web"},
+        {"browser", "Browser"}, {"design", "Design"}, {"computer", "Computer use"}, {"mcp", "MCP"}, {"web", "Web"},
     };
     return list;
 }
@@ -48,6 +48,7 @@ const std::vector<CatalogueTool>& all() {
         {"terminal_status", "jobs", "Read a terminal's output.", false, false, false},
         {"terminal_stop", "jobs", "Stop a terminal.", false, false, false},
         {"browse_page", "browser", "Load one of the project's pages in a real browser and work it step by step.", true, false, false},
+        {"view_design", "design", "Render a design frame from design/ and look at it.", false, false, false},
         {"computer", "computer", "See the screen and click, type and press keys in apps you allow.", true, false, false},
         {"app_find", "computer", "List or find the controls of an app you allow.", false, false, false},
         {"app_act", "computer", "Press or set a control of an app you allow.", true, false, false},

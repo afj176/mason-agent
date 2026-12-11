@@ -40,6 +40,8 @@ struct Facts {
     std::function<std::string(const std::string&)> read;  ///< a project file's text, or empty
     std::string request;
     bool node_options_by_auto = false;  ///< Mason's Auto runtime sets NODE_OPTIONS for this run. Never on Linux today.
+    std::vector<std::string> touched = {};  ///< project files the request names or works on
+    bool design_system = false;             ///< the request is Make a design system (docs/design/design-tools.md §4.4)
 };
 /// The names of the skills whose test matches, in the order of all().
 std::vector<std::string> matching(const Facts& facts);

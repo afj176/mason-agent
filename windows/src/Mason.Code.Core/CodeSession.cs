@@ -49,6 +49,9 @@ public sealed class CodeTurn
     public int ActivityCount { get; set; }
     public DeveloperEvidence[] Evidence { get; set; } = [];
     public CodeReviewComment[] SubmittedReview { get; set; } = [];
+    /// <summary>Design comments sent with this request (design-tools.md §4.2); the tab keeps their pins until the run ends.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public CodeDesignComment[]? SubmittedDesign { get; set; }
     /// <summary>Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).</summary>
     public List<string>? Steering { get; set; }
     /// <summary>The built-in skills Mason added to this request's context (harness-like-codex-claude.md §2), so the run
@@ -215,6 +218,12 @@ public sealed class CodeSession
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<CodePlanStep>? PlanSteps { get; set; }
     public List<CodeReviewComment> ReviewComments { get; set; } = [];
+    /// <summary>Comments pinned on design frames, waiting to go with the next request (design-tools.md §4.2, §9.1).</summary>
+    public List<CodeDesignComment> DesignComments { get; set; } = [];
+    /// <summary>Changes the user made to design files in the app (Edit text) since the last request; the next request
+    /// tells the model, so it keeps them (design-tools.md §4.2).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? DesignNotes { get; set; }
     public List<CodeFollowUp> PendingInput {get;set;}=[];
     public int Version { get; set; } = 1;
     public Guid Id { get; set; } = Guid.NewGuid();

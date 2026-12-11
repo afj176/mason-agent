@@ -242,6 +242,18 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         return session ? session->workspace : std::string();
     };
     rich_host().showing = [this]() -> PreviewItem { return changes_toggle_.get_active() && panel_ == "website" && center_ == "code" ? preview_item_ : PreviewItem{}; };
+    // Open in Design on a reply's ```html block: a new frame from it, focused in the Design tab. The reply's number names
+    // it when the page has no <title>.
+    rich_host().open_in_design = [this](const std::string& html) {
+        const Session* session = controller_.session();
+        if (!session) return;
+        int reply = static_cast<int>(session->turns.size());
+        for (size_t i = 0; i < session->turns.size(); i++) {
+            if (session->turns[i].answer.find(html) != std::string::npos) reply = static_cast<int>(i) + 1;
+        }
+        const std::string path = controller_.open_reply_page(html, reply);
+        if (!path.empty()) open_design(path);
+    };
 
     window_ = ADW_APPLICATION_WINDOW(adw_application_window_new(application.gobj()));
     gtk_window_set_title(GTK_WINDOW(window_), "Mason Agent");
@@ -671,6 +683,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     pill_row->set_margin_start(10);
     pill_row->set_margin_top(8);
     pill_row->append(comments_pill_);
+    pill_row->append(design_chip_clear_);
     images_pill_.add_css_class("comments-pill");
     images_pill_.set_halign(Gtk::Align::START);
     images_pill_.set_visible(false);
@@ -724,6 +737,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_stack->append(held_row_);
     composer_stack->append(gate_row_);
     build_asks();
+    composer_stack->append(design_ask_);
     composer_stack->append(asks_panel_);
     composer_stack->append(*composer_card);
     GtkWidget* composer_clamp = adw_clamp_new();
@@ -769,6 +783,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     review_.set_vexpand(true);
     side_stack_.add(changes_scroll_, "panel");
     side_stack_.add(review_, "review");
+    build_design();
+    side_stack_.add(design_, "design");
     side_stack_.set_vexpand(true);
     side_.append(side_stack_);
     side_.set_size_request(360, -1);
@@ -795,6 +811,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     paned->property_position().signal_changed().connect([this] {
         if (!changes_toggle_.get_active()) return;
         fit_thread(true);
+        relayout_design();
         if (placing_seam_ || !(seam_pressed_ || session_paned_->has_focus())) return;
         thread_beside_ = std::max(420, session_paned_->get_position() - 48);
         if (seam_pressed_) seam_moved_ = true;
@@ -1401,6 +1418,11 @@ void MainWindow::refresh() {
         preview_item_ = {};
         preview_source_ = false;
         changes_shown_.clear();
+        // The design state follows the session: its tab starts on the canvas.
+        design_focus_.clear();
+        design_tool_.clear();
+        design_shown_.clear();
+        design_ask_.set_visible(false);
         if (changes_toggle_.get_active()) changes_toggle_.set_active(false);
     }
     refresh_transcript();
@@ -1410,6 +1432,8 @@ void MainWindow::refresh() {
     refresh_header();
     refresh_changes();
     refresh_chips(false);
+    // A run ending clears "drawing" in the Design tab, and Build it opens Preview on what it built.
+    design_run_ended();
     // Pages that are not shown are refreshed when they are opened, not on every change (Settings reads many files).
     if (center_ == "models") models_.refresh();
     if (center_ == "chat") chat_.refresh();
@@ -2116,7 +2140,10 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
     }
     if (Gtk::Widget* files = reply_files(turn)) box->append(*files);
     // The changes card, only when the run changed files (docs/design/asks.md §3).
-    if (Gtk::Widget* card = changes_card(turn, activities)) {
+    // A run that drew frames or made a design system ends with its card; Ready to review follows when it changed files.
+    Gtk::Widget* drawn = design_cards(turn);
+    if (drawn) box->append(*drawn);
+    if (Gtk::Widget* card = changes_card(turn, activities, drawn != nullptr)) {
         box->append(*card);
         const Session* session = controller_.session();
         if (has_card && session && !session->turns.empty() && session->turns.back().id == turn.id) *has_card = true;
@@ -2598,6 +2625,17 @@ void MainWindow::refresh_composer() {
         const size_t count = session ? session->comments.size() : 0;
         comments_pill_.set_visible(count > 0);
         comments_pill_.set_label(std::to_string(count) + (count == 1 ? " comment attached" : " comments attached"));
+        // Comments on design frames read "2 comments · home.html ×"; the × drops them, and with them the pins.
+        const std::vector<ReviewComment> on_frames = session ? design::comments(*session) : std::vector<ReviewComment>{};
+        const bool all_design = count > 0 && on_frames.size() == count;
+        design_chip_clear_.set_visible(all_design);
+        if (all_design) {
+            std::string chip = design::chip(on_frames);
+            if (chip.size() > 3 && chip.compare(chip.size() - 3, 3, " ×") == 0) chip.erase(chip.size() - 3);
+            comments_pill_.set_label(chip);
+        }
+        design_shown_.clear();
+        if (changes_toggle_.get_active() && panel_ == "design") Glib::signal_idle().connect_once([this] { refresh_design(); });
         if (session) {
             for (const ReviewComment& item : session->comments) {
                 auto* chip = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
@@ -2621,6 +2659,14 @@ void MainWindow::refresh_composer() {
         }
     }
     const bool has_comments = session && !session->comments.empty();
+    // While design comments wait: "Add anything else, or send the comments".
+    if (composer_placeholder_) {
+        const bool design_chips = session && !design::comments(*session).empty();
+        composer_placeholder_->set_ellipsize(Pango::EllipsizeMode::END);
+        if (design_chips) composer_placeholder_->set_text(design::kChipPlaceholder);
+        else if (composer_placeholder_->get_text() == design::kChipPlaceholder)
+            composer_placeholder_->set_text(composer_card_ && composer_card_->has_css_class("composer-compact") ? "Ask for a change…" : "Ask for a change, or ask about the project");
+    }
     // A fork leaves its request here to be edited and sent again.
     if (!controller_.forked_request.empty()) {
         draft_.get_buffer()->set_text(controller_.forked_request);
@@ -2843,7 +2889,8 @@ void MainWindow::refresh_changes() {
     if (!changes_toggle_.get_active()) return;
     refresh_surface();
     // Changes is the review panel; the others share the scrolled panel.
-    side_stack_.set_visible_child(panel_ == "changes" ? "review" : "panel");
+    side_stack_.set_visible_child(panel_ == "changes" ? "review" : panel_ == "design" ? "design" : "panel");
+    if (panel_ == "design") { refresh_design(); return; }
     if (panel_ == "changes") { refresh_review(); return; }
     if (panel_ == "plan") { refresh_plan(); return; }
     if (panel_ == "files") { refresh_files(); return; }

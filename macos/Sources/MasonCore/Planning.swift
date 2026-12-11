@@ -19,7 +19,17 @@ public struct ReviewComment: Codable, Equatable, Identifiable {
     public var line: Int
     public var quote: String
     public var note: String
-    public var location: String { "\(path) · \(original ? "original" : "updated") line \(line)" }
+    /// Set for a comment on an element of a design frame (design-tools.md §4.2, §9.1); path is then the frame.
+    public var selector: String?
+    /// The element's text, its first 80 characters.
+    public var element: String?
+    /// The element as a person names it: "Sign up button".
+    public var elementDescription: String?
+    /// Where the element is in the frame, in the frame's pixels.
+    public var x: Double?
+    public var y: Double?
+    public var isDesign: Bool { selector != nil }
+    public var location: String { isDesign ? "\(path) · \(elementDescription ?? selector ?? "")" : "\(path) · \(original ? "original" : "updated") line \(line)" }
 }
 
 public enum Review {
@@ -41,8 +51,10 @@ public enum Review {
     public static func request(_ draft: String, comments: [ReviewComment]) -> String {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !comments.isEmpty else { return typed }
-        let rows = comments.map { "\($0.location) (\($0.quote.trimmingCharacters(in: .whitespaces).prefix(160))) — \($0.note)" }
-        return ((typed.isEmpty ? ["Address these review comments."] : [typed]) + rows).joined(separator: "\n")
+        // Comments on design elements name each element by selector, text and position (design-tools.md §4.2).
+        let rows = comments.map { $0.isDesign ? DesignComments.row($0) : "\($0.location) (\($0.quote.trimmingCharacters(in: .whitespaces).prefix(160))) — \($0.note)" }
+        let lead = comments.allSatisfy(\.isDesign) ? "Address these comments on the design." : "Address these review comments."
+        return ((typed.isEmpty ? [lead] : [typed]) + rows).joined(separator: "\n")
     }
 
     /// What a reviewing model found in a change, kept only when it points at a real line.
@@ -99,6 +111,11 @@ public enum Review {
     /// A comment is only sent while the file is the one it was written on.
     public static func validate(_ workspace: Workspace, comments: [ReviewComment]) throws {
         for comment in comments {
+            // A frame changes while it is drawn and its pins stay put: only that it is still there is checked.
+            if comment.isDesign {
+                guard workspace.exists(comment.path) else { throw MasonError("\(comment.path) is missing. Remove its comment or restore the file.") }
+                continue
+            }
             guard let data = try? workspace.data(comment.path) else { throw MasonError("\(comment.path) is missing. Remove its comment or restore the file.") }
             guard sha256Hex(data) == comment.revision else { throw MasonError("\(comment.location) changed since the comment was written. Remove the comment or write it again.") }
         }

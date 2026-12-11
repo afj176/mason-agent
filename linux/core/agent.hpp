@@ -1,11 +1,13 @@
 // The agent loop: ask the model, run the tool it calls, hand the result back, until it answers in text.
 #pragma once
 #include <atomic>
+#include <deque>
 #include <chrono>
 #include <algorithm>
 #include <future>
 #include <map>
 #include <set>
+#include <mutex>
 #include "language.hpp"
 #include "computer.hpp"
 #include "harness.hpp"
@@ -117,6 +119,7 @@ struct UndoResult {
     std::vector<std::string> restored, skipped;
 };
 
+
 class Agent {
 public:
     /// The step limit (docs/design/harness-like-codex-claude.md §1): none by default for every run, watched or not (the
@@ -158,7 +161,12 @@ public:
     /// What enable_tools answers: the group's tools with their definitions as JSON, one a line. The tool list itself never
     /// changes during a run (docs/design/agent-loop.md §15), so the definitions come back as the call's result.
     static std::string loaded_text(const std::string& group, const std::vector<ToolSpec>& specs);
-    static constexpr const char* kNobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
+    /// view_design's description, word for word (docs/design/design-tools.md §9.2).
+    static constexpr const char* kViewDesignDescription = "Render a design frame from design/ in a sandboxed browser and look at it: returns a picture (if you read images) or a description, plus console errors and anything that overflows the frame. Use it on every frame you write before you finish.";
+    /// Variants (design-tools.md §4.5): runs one helper per variant on the same model, started by the host rather than
+    /// the model, as one request of the session that the thread shows like any other with its helpers' steps.
+    void run_variants(Session& session, const std::string& frame, int count, const std::string& direction, const CancelToken& cancel = nullptr);
+    static constexpr const char* kNobodyToAsk ="No one can answer during this run; decide yourself and say what you assumed.";
     /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
     static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
@@ -363,6 +371,10 @@ private:
     std::string perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::string network_note(size_t since);
     std::function<void(const std::string&, const std::string&, int)> present_;
+    /// For a variant helper run_variants started on a thread: its approvals go to the parent, one at a time.
+    std::function<bool(const ApprovalRequest&)> helper_approve_;
+    /// What variant helpers share with the parent while they run side by side: its events, approvals and session.
+    std::mutex helpers_lock_;
     struct Search {
         std::string query, path = ".", glob;
         bool regex = false, case_sensitive = false;

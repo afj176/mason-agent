@@ -799,6 +799,7 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
                     current.arguments += piece;
                     for (size_t at = current.arguments.find("\\n", from); at != std::string::npos; at = current.arguments.find("\\n", at + 2)) lines_[index]++;
                     if (sink && sink->tool_args && !piece.empty()) sink->tool_args(index, current.arguments.size(), lines_[index], current.arguments.substr(0, 400));
+                    if (sink && sink->tool_partial && !piece.empty()) sink->tool_partial(index, current.name, current.arguments);
                 }
             }
         }

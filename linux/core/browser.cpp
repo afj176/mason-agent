@@ -128,6 +128,45 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
           await sleep(200); r.ok = true;
         }
         else if (s.action === 'screenshot') { out.screenshot = true; r.ok = true; }
+        else if (s.action === 'capture') {
+          // The element with its computed styles inlined (only what differs from a plain element of its kind), and the
+          // pictures it uses, fetched as data so Mason can save them under design/assets/ (design-tools.md §3).
+          var ce = s.selector ? doc().querySelector(s.selector) : null; if (!ce) throw new Error('nothing on the page matches');
+          var cwin = f.contentWindow, clone = ce.cloneNode(true);
+          var from = [ce].concat(Array.prototype.slice.call(ce.querySelectorAll('*'))), into = [clone].concat(Array.prototype.slice.call(clone.querySelectorAll('*')));
+          var probe = document.createElement('div'); probe.style.cssText = 'position:absolute;left:-99999px;top:0'; document.body.appendChild(probe);
+          var plain = {}, pics = [], named = {};
+          var defaults = function (tag) { if (plain[tag]) return plain[tag]; var e = document.createElement(tag); probe.appendChild(e); var cs = getComputedStyle(e), m = {}; for (var k = 0; k < cs.length; k++) m[cs[k]] = cs.getPropertyValue(cs[k]); plain[tag] = m; return m; };
+          var picture = function (url) {
+            if (!url || /^data:/.test(url)) return url;
+            var abs = new URL(url, cwin.location.href).href; if (named[abs]) return named[abs];
+            var name = (abs.split('?')[0].split('#')[0].split('/').pop() || 'picture').replace(/[^A-Za-z0-9._-]/g, '-'), n = name, k = 2;
+            while (pics.some(function (p) { return p.name === n; })) n = (k++) + '-' + name;
+            named[abs] = 'assets/' + n; pics.push({ name: n, url: abs }); return named[abs];
+          };
+          for (var ci = 0; ci < from.length; ci++) {
+            var cs = cwin.getComputedStyle(from[ci]), base = defaults(from[ci].tagName.toLowerCase()), css = [];
+            for (var cj = 0; cj < cs.length; cj++) {
+              var key = cs[cj], v = cs.getPropertyValue(key); if (base[key] === v) continue;
+              if (/url\(/.test(v)) v = v.replace(/url\("?([^")]+)"?\)/g, function (m, u) { return 'url("' + picture(u) + '")'; });
+              css.push(key + ':' + v);
+            }
+            into[ci].setAttribute('style', css.join(';'));
+            if (from[ci].tagName === 'IMG') { into[ci].setAttribute('src', picture(from[ci].currentSrc || from[ci].src)); into[ci].removeAttribute('srcset'); }
+          }
+          probe.remove();
+          var saved = [];
+          for (var pi = 0; pi < pics.length; pi++) {
+            try {
+              var blob = await (await cwin.fetch(pics[pi].url)).blob();
+              if (blob.size > 1536 * 1024) continue;
+              var data = await new Promise(function (done) { var fr = new FileReader(); fr.onload = function () { done(fr.result); }; fr.onerror = function () { done(''); }; fr.readAsDataURL(blob); });
+              if (data) saved.push({ name: pics[pi].name, data: data });
+            } catch (e) {}
+          }
+          out.captures = (out.captures || []).concat([{ selector: s.selector, html: clone.outerHTML, elements: from.length, pictures: saved }]);
+          r.ok = true; r.detail = from.length + ' elements';
+        }
         else if (s.action === 'accept') {
           var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
           var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
@@ -166,7 +205,7 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
             r.ok = true; r.detail = actual.slice(0, 160);
           }
         }
-        else throw new Error('unknown action; use click, fill, scroll, press, hover, screenshot, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
+        else throw new Error('unknown action; use click, fill, scroll, press, hover, screenshot, capture, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
       } catch (error) { r.detail = String(error && error.message || error); }
       out.steps.push(r);
       if (!r.ok) break;
@@ -180,6 +219,76 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
     });
   } catch (error) { out.errors.push('The check could not run: ' + String(error && error.message || error)); }
   done();
+})();
+</script>
+)html";
+
+// The page that renders one design frame at its size (design-tools.md §9.2). Without shot it reports the frame's
+// console, what overflows its width, the requests that left this computer and where a region is; with shot it only
+// shows the frame (or the region of it) at the top left, for the picture.
+const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><title>Mason design</title>
+<style>html,body{margin:0;padding:0;overflow:hidden;background:#fff}#box{position:relative;overflow:hidden}#f{border:0;display:block;position:absolute;left:0;top:0;background:#fff}</style>
+<div id="box"><iframe id="f"></iframe></div><pre id="mason-result"></pre>
+<script>
+(async function () {
+  var q = new URLSearchParams(location.search), f = document.getElementById('f'), box = document.getElementById('box');
+  var w = Number(q.get('w')) || 1440, h = Number(q.get('h')) || 900, shot = q.get('shot') === '1';
+  var x = Number(q.get('x')) || 0, y = Number(q.get('y')) || 0, rw = Number(q.get('rw')) || w, rh = Number(q.get('rh')) || h;
+  box.style.width = (shot ? rw : w) + 'px'; box.style.height = (shot ? rh : h) + 'px';
+  f.style.width = w + 'px'; f.style.height = h + 'px';
+  if (shot) { f.style.left = -x + 'px'; f.style.top = -y + 'px'; document.getElementById('mason-result').style.display = 'none'; }
+  await new Promise(function (r) { f.onload = r; f.src = q.get('page'); });
+  await new Promise(function (r) { setTimeout(r, 400); });
+  if (shot) return;
+  var out = { console: [], overflow: [], requests: [], region: null };
+  try {
+    var win = f.contentWindow, d = f.contentDocument;
+    out.console = (win.__masonErrors || []).slice(0, 20).concat((win.__masonConsole || []).slice(0, 20));
+    function sel(e) {
+      var parts = [];
+      while (e && e.nodeType === 1 && e !== d.body && e !== d.documentElement) {
+        if (e.id) { parts.unshift('#' + e.id); break; }
+        var s = e.tagName.toLowerCase(), c = String(e.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean)[0];
+        if (c) s += '.' + c;
+        var same = e.parentElement ? Array.prototype.filter.call(e.parentElement.children, function (x) { return x.tagName === e.tagName; }) : [];
+        if (same.length > 1) s += ':nth-of-type(' + (same.indexOf(e) + 1) + ')';
+        parts.unshift(s); e = e.parentElement;
+      }
+      return parts.join(' > ') || 'body';
+    }
+    if (d.body) {
+      var over = [];
+      Array.prototype.forEach.call(d.body.querySelectorAll('*'), function (e) {
+        if (over.length >= 10 || over.some(function (o) { return o.contains(e); })) return;
+        var r = e.getBoundingClientRect();
+        if (r.width > 0 && r.right > w + 0.5) { over.push(e); out.overflow.push(sel(e) + ' is ' + Math.round(r.right - w) + 'px wider than the frame'); }
+      });
+    }
+    (win.performance && win.performance.getEntriesByType ? win.performance.getEntriesByType('resource') : []).forEach(function (entry) {
+      var u = String(entry.name || '');
+      if (/^https?:/i.test(u) && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/i.test(u)) out.requests.push(u);
+    });
+    var region = q.get('region');
+    if (region) {
+      var re = null; try { re = d.querySelector(region); } catch (e) {}
+      if (re) { var rr = re.getBoundingClientRect(); out.region = { x: Math.max(0, Math.floor(rr.left)), y: Math.max(0, Math.floor(rr.top)), w: Math.max(1, Math.ceil(rr.width)), h: Math.max(1, Math.ceil(rr.height)) }; }
+      else out.regionMissing = true;
+    }
+  } catch (error) { out.console.push('The frame could not be read: ' + String(error && error.message || error)); }
+  document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON';
+})();
+</script>
+)html";
+
+// The page Mason prints to PDF: each frame on its own page of its own size (design-tools.md §4.6).
+const char* const kPrintHarness = R"html(<!doctype html><meta charset="utf-8"><title>Mason export</title>
+<style>html,body{margin:0;padding:0}.mason-page{break-after:page;page-break-after:always;overflow:hidden}.mason-page:last-child{break-after:auto;page-break-after:auto}iframe{border:0;display:block}</style>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search), pages = JSON.parse(decodeURIComponent(escape(atob(q.get('pages') || 'W10=')))), rules = '';
+  pages.forEach(function (p, i) { rules += '@page p' + i + '{size:' + p.w + 'px ' + p.h + 'px;margin:0}'; });
+  document.write('<style>' + rules + '</style>');
+  pages.forEach(function (p, i) { document.write('<div class="mason-page" style="page:p' + i + ';width:' + p.w + 'px;height:' + p.h + 'px"><iframe src="' + encodeURI(p.p) + '" style="width:' + p.w + 'px;height:' + p.h + 'px"></iframe></div>'); });
 })();
 </script>
 )html";
@@ -321,6 +430,12 @@ private:
 
 }  // namespace
 
+/// One headless browser run of `address` with `extra` arguments: what it printed, and whether it was stopped. With
+/// `waits_for_exit` (a picture or a PDF), the browser is let finish writing before it is stopped.
+std::pair<std::string, bool> launch_browser(const std::string& program, const std::string& address, const std::vector<std::string>& extra, bool waits_for_exit, const CancelToken& cancel);
+/// The result a harness page wrote into itself, or null.
+json result_of(const std::string& dom);
+
 bool Result::passed() const {
     return errors.empty() && std::all_of(steps.begin(), steps.end(), [](const Step& step) { return step.ok; });
 }
@@ -353,6 +468,8 @@ std::string with_recorder(const std::string& html) {
 Reply respond(const std::string& target, const Workspace& workspace) {
     const std::string path = target.substr(0, target.find('?'));
     if (path == "/__mason/harness") return {200, "text/html; charset=utf-8", kHarness};
+    if (path == "/__mason/design") return {200, "text/html; charset=utf-8", kDesignHarness};
+    if (path == "/__mason/print") return {200, "text/html; charset=utf-8", kPrintHarness};
     std::string relative = percent_decode(path);
     relative.erase(0, relative.find_first_not_of('/'));
     if (relative.empty() || relative.back() == '/') relative += "index.html";
@@ -380,26 +497,82 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     if (!steps.is_array() || steps.size() > 40) throw Error("steps must be a list of at most 40 steps.");
 
     Server server(workspace);
-    struct Cleanup {
-        fs::path folder;
-        ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
-    };
     const std::string address = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/harness?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&steps=" +
                                 replace_all(replace_all(base64(steps.dump()), "+", "%2B"), "=", "%3D");
     // One headless browser run: the page's DOM with the result in it, or (picture) a PNG of the page after the steps.
+    // Chromium takes either the DOM or a picture in one run, so the picture is a second run of the same steps.
     const auto launch = [&](bool picture) -> std::pair<std::string, bool> {
+        return launch_browser(program, address, {"--window-size=1320,900", picture ? "--screenshot=" + screenshot.string() : std::string("--dump-dom")}, picture, cancel);
+    };
+    // A headless browser now and then hangs before it loads the page, more often on a busy computer. The project's
+    // files have no state to change, so one fresh browser is tried before the page is reported as not loading.
+    json object;
+    bool stopped = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::string dom;
+        std::tie(dom, stopped) = launch(false);
+        object = result_of(dom);
+        if (object.is_object() || !stopped) break;
+    }
+    if (object.is_object() && !screenshot.empty()) launch(true);
+    if (!object.is_object()) {
+        throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
+    }
+    Result result;
+    result.title = object.value("title", "");
+    result.text = object.value("text", "");
+    if (object.contains("errors") && object["errors"].is_array()) {
+        for (const json& item : object["errors"]) {
+            if (item.is_string()) result.errors.push_back(item.get<std::string>());
+        }
+    }
+    if (object.contains("controls") && object["controls"].is_array()) {
+        for (const json& item : object["controls"]) {
+            if (item.is_string()) result.controls.push_back(item.get<std::string>());
+        }
+    }
+    if (object.contains("steps") && object["steps"].is_array()) {
+        for (const json& item : object["steps"]) {
+            if (item.is_object()) result.steps.push_back({item.value("action", ""), item.value("ok", false), item.value("detail", "")});
+        }
+    }
+    if (object.contains("console") && object["console"].is_array()) {
+        for (const json& item : object["console"]) {
+            if (item.is_string()) result.console.push_back(item.get<std::string>());
+        }
+    }
+    if (object.contains("captures") && object["captures"].is_array()) {
+        for (const json& item : object["captures"]) {
+            if (!item.is_object()) continue;
+            Capture capture{item.value("selector", ""), item.value("html", ""), item.value("elements", 0), {}};
+            for (const json& picture : item.value("pictures", json::array())) {
+                if (picture.is_object()) capture.pictures.emplace_back(picture.value("name", ""), picture.value("data", ""));
+            }
+            result.captures.push_back(std::move(capture));
+        }
+    }
+    return result;
+}
+
+namespace {
+struct Cleanup {
+    fs::path folder;
+    ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
+};
+}  // namespace
+
+std::pair<std::string, bool> launch_browser(const std::string& program, const std::string& address, const std::vector<std::string>& extra, bool waits_for_exit, const CancelToken& cancel) {
+        const bool picture = waits_for_exit;
         const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
         const Cleanup cleanup{profile};
         // No profile, no extensions, no first-run screens, and no name resolves except this computer.
         std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
-                                              "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
+                                              "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                                               "--virtual-time-budget=20000",
                                               // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
                                               // Under virtual time animation frames are rare unless the frame rate is unlimited.
                                               "--enable-unsafe-swiftshader", "--disable-frame-rate-limit"};
-        // Chromium takes either the DOM or a picture in one run, so the picture is a second run of the same steps.
-        if (picture) arguments.push_back("--screenshot=" + screenshot.string());
-        else arguments.push_back("--dump-dom");
+        arguments.insert(arguments.end(), extra.begin(), extra.end());
         arguments.push_back(address);
         int out[2];
         if (pipe2(out, O_CLOEXEC) != 0) throw Error("The browser could not start.");
@@ -443,48 +616,89 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
         if (!ended) waitpid(child, &status, 0);
         check_cancel(cancel);
         return std::make_pair(dom, stopped);
+}
 
-    };
-    // A headless browser now and then hangs before it loads the page, more often on a busy computer. The project's
-    // files have no state to change, so one fresh browser is tried before the page is reported as not loading.
+json result_of(const std::string& dom) {
+    const size_t start = dom.find("MASON:");
+    const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
+    return end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+}
+
+Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale, const CancelToken& cancel) {
+    const std::string program = find();
+    if (program.empty()) throw Error("No Chrome, Chromium, Edge or Brave was found on this computer, so the frame cannot be rendered. Install one, or set MASON_BROWSER to its program.");
+    const std::string kind = to_lower(fs::path(page).extension().string());
+    if (!workspace.exists(page) || (kind != ".html" && kind != ".htm" && kind != ".svg")) throw Error(page + " is not an HTML or SVG frame in the project.");
+    width = std::clamp(width, 16, 7680);
+    height = std::clamp(height, 16, 7680);
+    Server server(workspace);
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/design?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&w=" + std::to_string(width) +
+                             "&h=" + std::to_string(height);
     json object;
     bool stopped = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::string dom;
-        std::tie(dom, stopped) = launch(false);
-        const size_t start = dom.find("MASON:");
-        const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
-        object = end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+        std::tie(dom, stopped) = launch_browser(program, base + (region.empty() ? "" : "&region=" + percent_encode(region)), {"--window-size=" + std::to_string(width) + "," + std::to_string(height), "--dump-dom"}, false, cancel);
+        object = result_of(dom);
         if (object.is_object() || !stopped) break;
     }
-    if (object.is_object() && !screenshot.empty()) launch(true);
-    if (!object.is_object()) {
-        throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
-    }
-    Result result;
-    result.title = object.value("title", "");
-    result.text = object.value("text", "");
-    if (object.contains("errors") && object["errors"].is_array()) {
-        for (const json& item : object["errors"]) {
-            if (item.is_string()) result.errors.push_back(item.get<std::string>());
+    if (!object.is_object()) throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : "."));
+    Render found;
+    for (const char* key : {"console", "overflow", "requests"}) {
+        std::vector<std::string>& into = std::string(key) == "console" ? found.console : std::string(key) == "overflow" ? found.overflow : found.requests;
+        for (const json& item : object.value(key, json::array())) {
+            if (item.is_string() && std::find(into.begin(), into.end(), item.get<std::string>()) == into.end()) into.push_back(item.get<std::string>());
         }
     }
-    if (object.contains("controls") && object["controls"].is_array()) {
-        for (const json& item : object["controls"]) {
-            if (item.is_string()) result.controls.push_back(item.get<std::string>());
+    found.region_missing = object.value("regionMissing", false);
+    if (!picture.empty()) {
+        int x = 0, y = 0, w = width, h = height;
+        if (object.contains("region") && object["region"].is_object()) {
+            x = object["region"].value("x", 0);
+            y = object["region"].value("y", 0);
+            w = std::clamp(object["region"].value("w", width), 1, width);
+            h = std::clamp(object["region"].value("h", height), 1, height);
         }
-    }
-    if (object.contains("steps") && object["steps"].is_array()) {
-        for (const json& item : object["steps"]) {
-            if (item.is_object()) result.steps.push_back({item.value("action", ""), item.value("ok", false), item.value("detail", "")});
+        const std::string address = base + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h);
+        // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
+        bool made = false;
+        for (int attempt = 0; attempt < 4 && !made; ++attempt) {
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(300 * attempt));
+            launch_browser(program, address, {"--window-size=" + std::to_string(w) + "," + std::to_string(h), "--hide-scrollbars", "--force-device-scale-factor=" + std::to_string(std::clamp(scale, 1, 4)), "--screenshot=" + picture.string()}, true, cancel);
+            std::error_code missing;
+            made = fs::exists(picture, missing) && fs::file_size(picture, missing) > 0;
         }
+        if (!made) throw Error("The browser did not make the picture of " + page + ".");
     }
-    if (object.contains("console") && object["console"].is_array()) {
-        for (const json& item : object["console"]) {
-            if (item.is_string()) result.console.push_back(item.get<std::string>());
-        }
+    return found;
+}
+
+void print_pdf(const Workspace& workspace, const std::vector<std::tuple<std::string, int, int>>& pages, const fs::path& pdf, const CancelToken& cancel) {
+    const std::string program = find();
+    if (program.empty()) throw Error("No Chrome, Chromium, Edge or Brave was found on this computer, so the PDF cannot be made. Install one, or set MASON_BROWSER to its program.");
+    if (pages.empty()) throw Error("There is nothing to print.");
+    json listed = json::array();
+    for (const auto& [path, width, height] : pages) {
+        if (!workspace.exists(path)) throw Error(path + " is not in the project.");
+        listed.push_back({{"p", "/" + path}, {"w", width}, {"h", height}});
     }
-    return result;
+    Server server(workspace);
+    const std::string address = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/print?pages=" + replace_all(replace_all(base64(listed.dump()), "+", "%2B"), "=", "%3D");
+    std::error_code ignored;
+    fs::remove(pdf, ignored);
+    launch_browser(program, address, {"--no-pdf-header-footer", "--print-to-pdf-no-header", "--print-to-pdf=" + pdf.string()}, true, cancel);
+    if (!fs::exists(pdf, ignored) || fs::file_size(pdf, ignored) == 0) throw Error("The browser did not make the PDF.");
+}
+
+std::string save_capture(const Workspace& workspace, const Capture& capture) {
+    int saved = 0;
+    for (const auto& [name, data] : capture.pictures) {
+        const size_t comma = data.find(',');
+        if (name.empty() || comma == std::string::npos || data.compare(0, 5, "data:") != 0 || data.substr(0, comma).find(";base64") == std::string::npos) continue;
+        workspace.write_data("design/assets/" + name, unbase64(data.substr(comma + 1)));
+        saved++;
+    }
+    return "Captured " + capture.selector + ": " + std::to_string(capture.elements) + " elements, " + std::to_string(saved) + " pictures saved to design/assets/";
 }
 
 json offered_steps(const json& steps) {

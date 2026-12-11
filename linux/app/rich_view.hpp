@@ -27,6 +27,8 @@ struct RichHost {
     std::function<std::string()> workspace;
     /// The item Preview shows now, so its block in the thread says "Showing in Preview".
     std::function<PreviewItem()> showing;
+    /// Open in Design on a reply's ```html block: saves it as a new frame and focuses it (design-tools.md §4.1).
+    std::function<void(const std::string& html)> open_in_design;
 };
 RichHost& rich_host();
 
@@ -42,6 +44,15 @@ Gtk::Widget* chart_block(const std::string& source);
 Gtk::Widget* diagram_block(const std::string& source);
 /// A fenced code block: the file and lines (or the language) · Copy · Open file, coloured by language.
 Gtk::Widget* code_block(const std::string& block, const std::string& line_before);
+/// True for a ```svg block, or an ```xml block that is an SVG picture.
+bool svg_fence(const std::string& block);
+/// A reply's SVG drawn inline on a white sheet, fitted inside 560×420 and never larger than its own size; scripts,
+/// foreignObject, handlers and javascript: links are taken out, and a part-written one is closed (design::safe_svg).
+Gtk::Widget* svg_block(const std::string& source);
+/// Paints `source` into a picture made by svg_block (again, as it streams).
+void paint_svg(Gtk::Widget& block, const std::string& source);
+/// A ```html block: the code card with Open in Design under it.
+Gtk::Widget* html_block(const std::string& block, const std::string& line_before);
 /// A Markdown picture: shown at most 480 px wide, with Open for full size.
 Gtk::Widget* picture_block(const visuals::Picture& picture);
 /// A file the reply made or names: badge, name, "new file · N lines", Open.

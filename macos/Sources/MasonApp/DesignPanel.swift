@@ -1,0 +1,738 @@
+import SwiftUI
+import WebKit
+import MasonCore
+
+// The Design tab of the side panel (docs/design/design-tools.md §4, board A): the frames in design/ on a canvas that
+// redraws as Mason writes, one frame focused with Comment, Edit text, Knobs and Variants, and Export and Build it.
+
+/// `Design {N}` in the side panel's tab row.
+struct DesignTabButton: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let workspace: String
+
+    var body: some View {
+        let on = model.panel == "design"
+        button(on).task(id: workspace) { design.use(workspace) }
+    }
+
+    func button(_ on: Bool) -> some View {
+        Button { model.openDesign() } label: {
+            Text(DesignWords.tab(design.state.frames.count))
+                .font(.system(size: Size.ui, weight: on ? .medium : .regular))
+                .foregroundStyle(on ? Brand.ink : Brand.muted)
+                .padding(.horizontal, 10)
+                .frame(height: Size.toolbarControl)
+                .background(on ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
+                .contentShape(RoundedRectangle(cornerRadius: Size.radius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// Export and Build it at the right of the tab row, while Design shows.
+struct DesignHeaderButtons: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+
+    var body: some View {
+        if !design.state.frames.isEmpty {
+            Button(DesignWords.export) { design.exportShown.toggle() }
+                .buttonStyle(ShellButtonStyle(height: Size.toolbarControl, size: 13))
+                .popover(isPresented: $design.exportShown, arrowEdge: .bottom) { DesignExportMenu(design: design).environmentObject(model) }
+            Button(DesignWords.buildIt) { if let frame = design.focused ?? design.frames.first { model.buildDesign(frame) } }
+                .buttonStyle(ShellButtonStyle(primary: true, height: Size.toolbarControl, size: 13))
+                .disabled(model.running)
+                .help(DesignWords.exportHint)
+        }
+    }
+}
+
+struct DesignPanel: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let session: Session
+    @State private var panelSize: CGSize = .zero
+    @State private var scrollMonitor: Any?
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !design.state.frames.isEmpty { toolRow }
+            ZStack {
+                if design.state.frames.isEmpty && design.drafts.isEmpty {
+                    empty
+                } else if let shown = design.variantsOf {
+                    DesignVariantsView(design: design, frame: shown, session: session)
+                } else if let own = design.focused {
+                    let frame = DesignFrame(path: own.path, width: design.preset?.width ?? own.width, height: design.preset?.height ?? own.height,
+                                            kind: own.kind, deck: own.deck, variantOf: own.variantOf)
+                    HStack(spacing: 0) {
+                        DesignFocusedFrame(design: design, frame: frame, session: session, scale: scale(for: [frame]))
+                        if design.knobsShown { DesignKnobsColumn(design: design) }
+                    }
+                } else {
+                    DesignCanvas(design: design, scale: scale(for: design.frames))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(GeometryReader { proxy in Color.clear.onAppear { panelSize = proxy.size }.onChange(of: proxy.size) { _, size in panelSize = size } })
+            if design.variantsAsking, let frame = design.focused { DesignVariantsAsk(design: design, frame: frame) }
+            hint
+        }
+        .onAppear { design.use(session.workspace); startMonitors() }
+        .onChange(of: session.workspace) { _, folder in design.use(folder) }
+        .onDisappear { stopMonitors() }
+    }
+
+    /// All frames · Desktop · Phone, the tools, and the zoom; focused: ‹ All frames and the frame's name.
+    var toolRow: some View {
+        HStack(spacing: 8) {
+            if design.focus != nil || design.variantsOf != nil {
+                Button(DesignWords.back) { design.open(nil) }.buttonStyle(LinkButtonStyle(size: 12))
+                if let frame = design.focused { Text(DesignWords.under(frame)).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1) }
+            } else {
+                FilterSegments(options: [DesignWords.allFrames, DesignWords.desktop, DesignWords.phone], chosen: design.segment, title: { $0 }) { design.segment = $0 }
+            }
+            Spacer(minLength: 8)
+            if design.focus != nil, design.variantsOf == nil {
+                toolButton(DesignWords.comment, "text.bubble", on: design.tool == "comment") { design.use(tool: "comment") }
+                toolButton(DesignWords.editText, "character.cursor.ibeam", on: design.tool == "text") { design.use(tool: "text") }
+                toolButton(DesignWords.knobs, "slider.horizontal.3", on: design.knobsShown) { design.knobsShown.toggle() }
+                toolButton(DesignWords.variants, "square.on.square", on: design.variantsAsking) { design.variantsAsking.toggle() }
+                    .disabled(model.running)
+            }
+            if let frame = design.focused, design.variantsOf == nil {
+                // The frame size preset: the frame drawn at another size, to see it there; the file is not changed.
+                Menu {
+                    Button("\(frame.size)") { design.preset = nil }
+                    Divider()
+                    ForEach(Array(DesignFrame.presets.enumerated()), id: \.offset) { _, preset in
+                        Button("\(preset.name) · \(preset.width)×\(preset.height)") { design.preset = (preset.width, preset.height) }
+                    }
+                } label: {
+                    Text(design.preset.map { "\($0.width)×\($0.height)" } ?? frame.size).font(.system(size: 12)).monospacedDigit()
+                }
+                .menuStyle(.borderlessButton).fixedSize().foregroundStyle(Brand.muted)
+                .help("Frame size")
+            }
+            Menu {
+                Button(DesignWords.makeSystem) { model.makeDesignSystem() }.disabled(model.running)
+                if design.state.systems.count > 1 {
+                    Divider()
+                    ForEach(design.state.systems, id: \.folder) { system in
+                        Button((design.state.system?.folder == system.folder ? "✓ " : "") + system.name) { design.choose(system.folder) }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 12))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(Brand.muted)
+            .help("Design system")
+            Menu {
+                Button("Fit") { design.zoom = 0 }
+                Button("50%") { design.zoom = 0.5 }
+                Button("100%") { design.zoom = 1 }
+                Button("200%") { design.zoom = 2 }
+            } label: {
+                Text("\(Int((design.zoom == 0 ? currentScale : design.zoom) * 100))%").font(.system(size: 12)).monospacedDigit()
+            }
+            .menuStyle(.borderlessButton).fixedSize().foregroundStyle(Brand.muted)
+            .help("Zoom")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .overlay(alignment: .bottom) { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
+    }
+
+    func toolButton(_ title: String, _ icon: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.system(size: 12)).labelStyle(.titleAndIcon)
+                .foregroundStyle(on ? Brand.ink : Brand.muted)
+                .padding(.horizontal, 8).frame(height: 26)
+                .background(on ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    var empty: some View {
+        VStack(spacing: 8) {
+            PoseImage(pose: .listening, height: 64)
+            Text(DesignWords.emptyTitle).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink)
+            Text(DesignWords.emptyBody).font(.system(size: 13)).foregroundStyle(Brand.muted).multilineTextAlignment(.center).frame(maxWidth: 300)
+            Button(DesignWords.makeSystem) { model.makeDesignSystem() }.buttonStyle(ShellButtonStyle()).disabled(model.running).padding(.top, 6)
+        }
+        .padding(24)
+    }
+
+    var hint: some View {
+        HStack(spacing: 8) {
+            if !design.note.isEmpty {
+                Text(design.note).foregroundStyle(Brand.ink)
+                if let saved = design.saved {
+                    Button(DesignWords.showInFolder) { NSWorkspace.shared.activateFileViewerSelecting([saved]) }.buttonStyle(LinkButtonStyle(size: 12))
+                }
+                Spacer(minLength: 4)
+                Button { design.note = ""; design.saved = nil } label: { Image(systemName: "xmark").font(.system(size: 10)) }
+                    .buttonStyle(.plain).foregroundStyle(Brand.muted).accessibilityLabel("Dismiss")
+            } else {
+                Text(hintText).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        }
+        .font(.system(size: 12)).foregroundStyle(Brand.muted)
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .overlay(alignment: .top) { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
+    }
+
+    var hintText: String {
+        if design.exportShown { return DesignWords.exportHint }
+        if let shown = design.variantsOf { return DesignWords.variantsHint(DesignState.name(of: shown)) }
+        if design.focus != nil { return DesignWords.focusedHint }
+        return DesignWords.canvasHint
+    }
+
+    // MARK: zoom
+
+    /// The scale that fits the frames shown in the panel: a focused frame fills its width, the canvas fits about two
+    /// desktop frames across.
+    func fit(_ frames: [DesignFrame]) -> Double {
+        let width = max(200, panelSize.width - (design.knobsShown && design.focus != nil ? 220 : 0) - 48)
+        let height = max(200, panelSize.height - 48)
+        if frames.count == 1, let frame = frames.first { return min(1, width / Double(frame.width), height / Double(frame.height)) }
+        let widest = Double(frames.map(\.width).max() ?? 1440)
+        return min(1, max(0.08, (width / 2 - 24) / widest))
+    }
+
+    func scale(for frames: [DesignFrame]) -> Double {
+        let shown = design.zoom == 0 ? fit(frames) : design.zoom
+        design.shownScale = shown
+        return shown
+    }
+    var currentScale: Double { scale(for: design.focused.map { [$0] } ?? design.frames) }
+
+    /// ⌘+scroll zooms and F fits, while the Design tab shows.
+    func startMonitors() {
+        guard scrollMonitor == nil else { return }
+        let app = model
+        // Local monitors run on the main thread.
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [design] event in
+            guard event.modifierFlags.contains(.command) else { return event }
+            let delta = event.scrollingDeltaY
+            let used: Bool = MainActor.assumeIsolated {
+                guard app.panel == "design", app.showChanges else { return false }
+                let base = design.zoom == 0 ? design.shownScale : design.zoom
+                design.zoom = min(4, max(0.05, base * (delta > 0 ? 1.1 : 1 / 1.1)))
+                return true
+            }
+            return used ? nil : event
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [design] event in
+            guard event.charactersIgnoringModifiers?.lowercased() == "f", event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
+            let used: Bool = MainActor.assumeIsolated {
+                guard app.panel == "design", app.showChanges, !(NSApp.keyWindow?.firstResponder is NSText),
+                      !(NSApp.keyWindow?.firstResponder is WKWebView) else { return false }
+                design.zoom = 0
+                return true
+            }
+            return used ? nil : event
+        }
+    }
+
+    func stopMonitors() {
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        scrollMonitor = nil; keyMonitor = nil
+    }
+}
+
+// MARK: canvas
+
+/// Every frame at the canvas scale, with its name and size under it; a click focuses one. Scrolls both ways to pan.
+struct DesignCanvas: View {
+    @ObservedObject var design: DesignModel
+    let scale: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView([.horizontal, .vertical]) {
+                FlowLayout(spacing: 24, width: proxy.size.width - 48) {
+                    ForEach(design.frames) { frame in tile(frame) }
+                    ForEach(drafting, id: \.self) { path in tile(DesignState.frame(path, text: design.drafts[path] ?? "", root: design.state.root)) }
+                }
+                .padding(24)
+            }
+        }
+        .background(Brand.background)
+    }
+
+    /// Frames still being written for the first time.
+    var drafting: [String] { design.drafts.keys.filter { design.state.frame($0) == nil }.sorted() }
+
+    func tile(_ frame: DesignFrame) -> some View {
+        let width = Double(frame.width) * scale, height = Double(frame.height) * scale
+        return VStack(alignment: .leading, spacing: 6) {
+            DesignFrameView(design: design, frame: frame, scale: scale, interactive: false)
+                .frame(width: width, height: height)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                // A thin accent outline while Mason draws the frame.
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(design.drafts[frame.path] != nil ? Brand.accent : Brand.seam, lineWidth: 1))
+                .overlay { Color.clear.contentShape(Rectangle()).onTapGesture { design.open(frame.path) } }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("\(frame.name), \(frame.size)")
+            Text(design.drafts[frame.path] != nil ? DesignWords.drawing(frame) : DesignWords.under(frame))
+                .font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
+                .frame(width: max(width, 120), alignment: .leading)
+        }
+    }
+}
+
+/// One frame alone, at the focused scale, with its numbered comment pins and the comment popover.
+struct DesignFocusedFrame: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let frame: DesignFrame
+    let session: Session
+    let scale: Double
+    @State private var note = ""
+
+    /// Waiting comments, and the ones the running request answers until it ends.
+    var pins: [ReviewComment] { DesignState.pins(session, frame: frame.path, running: model.runningHere) }
+
+    var body: some View {
+        ScrollView([.horizontal, .vertical]) {
+            DesignFrameView(design: design, frame: frame, scale: scale, interactive: true)
+                .frame(width: Double(frame.width) * scale, height: Double(frame.height) * scale)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Brand.seam, lineWidth: 1))
+                .overlay(alignment: .topLeading) {
+                    ZStack(alignment: .topLeading) {
+                        ForEach(Array(pins.enumerated()), id: \.element.id) { index, pin in
+                            pinView(index + 1).offset(x: (pin.x ?? 0) * scale - 10, y: (pin.y ?? 0) * scale - 10).help(pin.note)
+                        }
+                        if let pick = design.picking, pick.frame == frame.path {
+                            pinView(pins.count + 1).offset(x: pick.x * scale - 10, y: pick.y * scale - 10)
+                            popover(pick).offset(x: min(pick.x * scale + 14, max(0, Double(frame.width) * scale - 280)), y: pick.y * scale + 14)
+                        }
+                    }
+                }
+                .padding(24)
+        }
+        .background(Brand.background)
+    }
+
+    func pinView(_ number: Int) -> some View {
+        Text("\(number)").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.onAccent)
+            .frame(width: 20, height: 20).background(Brand.accent, in: Circle())
+            .overlay(Circle().stroke(Brand.surface, lineWidth: 1.5))
+    }
+
+    /// `Comment on {description}`, the note, Cancel and Add.
+    func popover(_ pick: DesignModel.Pick) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(DesignWords.commentOn(pick.description)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1)
+            TextField("", text: $note, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(1...4)
+                .onSubmit { add(pick) }
+            HStack(spacing: 8) {
+                Spacer()
+                Button(DesignWords.cancel) { note = ""; design.picking = nil }.buttonStyle(ShellButtonStyle())
+                Button(DesignWords.add) { add(pick) }.buttonStyle(ShellButtonStyle(primary: true))
+                    .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 260)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Brand.seam, lineWidth: 1))
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    }
+
+    func add(_ pick: DesignModel.Pick) {
+        model.addDesignComment(pick, note: note)
+        note = ""
+    }
+}
+
+// MARK: a frame in a sandboxed web view
+
+/// A frame drawn in its own web view, as Preview draws pages: nothing persists, nothing loads from anywhere but
+/// this computer. The page is laid out at the frame's size and zoomed to the scale.
+struct DesignFrameView: NSViewRepresentable {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let frame: DesignFrame
+    let scale: Double
+    let interactive: Bool
+
+    func makeNSView(context: Context) -> FrameWebView {
+        let view = FrameWebView(interactive: interactive)
+        view.onMessage = { [weak model] text in
+            guard let model, let message = DesignFrameScript.message(text) else { return }
+            switch message {
+            case .pick(let selector, let text, let description, let x, let y):
+                model.design.picking = DesignModel.Pick(frame: frame.path, selector: selector, text: text, description: description, x: x, y: y)
+            case .text(let selector, let description, let old, let new, let x, let y):
+                model.designTextChanged(frame: frame.path, selector: selector, description: description, old: old, new: new, x: x, y: y)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ view: FrameWebView, context: Context) {
+        view.pageZoom = max(0.05, scale)
+        if interactive {
+            design.focusedView = view
+            view.tool = design.tool
+            for knob in design.knobs() { if let value = design.knobValues[knob.id] { view.knobs[knob.variable] = value } }
+        }
+        if let draft = design.drafts[frame.path] {
+            view.show(draft: draft, base: design.address(of: frame.path))
+        } else if let address = design.address(of: frame.path) {
+            view.show(address)
+        }
+    }
+
+    static func dismantleNSView(_ view: FrameWebView, coordinator: ()) { view.stopLoading() }
+}
+
+/// The web view behind a frame. A canvas tile takes no clicks; the focused frame runs the Comment and Edit text
+/// script and the live knob values.
+final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegate {
+    var onMessage: ((String) -> Void)?
+    var tool = "none" { didSet { if tool != oldValue { run(DesignFrameScript.use(tool)) } } }
+    /// Knob values set live, applied again after each load.
+    var knobs: [String: String] = [:]
+    private let interactive: Bool
+    private var shown = ""
+    private var lastDraft = Date.distantPast
+
+    init(interactive: Bool) {
+        self.interactive = interactive
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.addUserScript(WKUserScript(source: DesignFrameScript.source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        super.init(frame: .zero, configuration: configuration)
+        configuration.userContentController.add(WeakHandler(self), name: "mason")
+        // A frame may load only from this computer (design-tools.md §6).
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
+            if let rules { self?.configuration.userContentController.add(rules) }
+        }
+        navigationDelegate = self
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    /// Tiles pass clicks to the canvas, which focuses the frame.
+    override func hitTest(_ point: NSPoint) -> NSView? { interactive ? super.hitTest(point) : nil }
+
+    func show(_ url: URL) {
+        guard url.absoluteString != shown else { return }
+        shown = url.absoluteString
+        redraw { [weak self] in _ = self?.load(URLRequest(url: url)) }
+    }
+
+    /// The frame's text so far, drawn at most a few times a second while the model writes it.
+    func show(draft: String, base: URL?) {
+        guard Date().timeIntervalSince(lastDraft) > 0.25 else { return }
+        lastDraft = Date()
+        shown = ""
+        redraw { [weak self] in _ = self?.loadHTMLString(draft, baseURL: base) }
+    }
+
+    /// Where the frame was scrolled, read before a redraw and given back when the new page has loaded (§4.1).
+    private var keptScroll: [Double] = []
+    private var hasPage = false
+
+    private func redraw(_ load: @escaping () -> Void) {
+        guard hasPage else { load(); return }
+        evaluateJavaScript(DesignFrameScript.readScroll) { [weak self] value, _ in
+            if let point = value as? [NSNumber] { self?.keptScroll = point.map(\.doubleValue) }
+            load()
+        }
+    }
+
+    func run(_ script: String) { evaluateJavaScript(script, completionHandler: nil) }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard interactive, let text = message.body as? String else { return }
+        onMessage?(text)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        hasPage = true
+        if let restore = DesignFrameScript.scroll(keptScroll) { run(restore) }
+        run(DesignFrameScript.use(tool))
+        for (name, value) in knobs { run(DesignFrameScript.set(name, value)) }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(navigationAction.request.url.map(WebsiteState.loopback) == true ? .allow : .cancel)
+    }
+}
+
+/// The message handler holds the web view weakly, so a frame's web view is freed when it goes.
+@MainActor
+private final class WeakHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}
+
+// MARK: knobs
+
+/// `Knobs`: the frame's knobs and the system's colour and size tokens, changed live; Reset and Keep.
+struct DesignKnobsColumn: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+
+    var body: some View {
+        let knobs = design.knobs()
+        VStack(alignment: .leading, spacing: 0) {
+            Text(DesignWords.knobs).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.ink).padding(12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(knobs) { knob in row(knob) }
+                }
+                .padding(.horizontal, 12).padding(.bottom, 12)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button(DesignWords.reset) { design.resetKnobs() }.buttonStyle(ShellButtonStyle()).disabled(design.knobValues.isEmpty)
+                Button(DesignWords.keep) { model.keepDesignKnobs() }
+                    .buttonStyle(ShellButtonStyle(primary: true)).disabled(design.knobValues.isEmpty)
+            }
+            .padding(12)
+            .overlay(alignment: .top) { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
+        }
+        .frame(width: 220)
+        .background(Brand.surface)
+        .overlay(alignment: .leading) { Rectangle().fill(Brand.seam).frame(width: 1) }
+    }
+
+    func value(_ knob: DesignKnob) -> String { design.knobValues[knob.id] ?? knob.value }
+
+    @ViewBuilder
+    func row(_ knob: DesignKnob) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(knob.label).font(.system(size: 12)).foregroundStyle(Brand.ink).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(value(knob)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted).lineLimit(1)
+            }
+            switch knob.kind {
+            case .color:
+                ColorPicker("", selection: Binding(get: { Color(hexString: value(knob)) ?? .clear }, set: { design.setKnob(knob, $0.hexString) }), supportsOpacity: false)
+                    .labelsHidden()
+            case .length, .number:
+                let unit = DesignState.unit(value(knob))
+                let low = knob.min ?? 0, high = knob.max ?? max(100, (DesignState.number(knob.value) ?? 0) * 4)
+                Slider(value: Binding(get: { DesignState.number(value(knob)) ?? 0 }, set: { design.setKnob(knob, Self.format($0) + unit) }), in: low...max(high, low + 1))
+                    .controlSize(.small)
+            case .other:
+                TextField("", text: Binding(get: { value(knob) }, set: { design.setKnob(knob, $0) })).textFieldStyle(.roundedBorder).font(.system(size: 12))
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(knob.label)
+    }
+
+    static func format(_ number: Double) -> String {
+        number.rounded() == number || abs(number) >= 10 ? String(Int(number.rounded())) : String(format: "%.2f", number)
+    }
+}
+
+extension Color {
+    /// A CSS colour written #rgb or #rrggbb.
+    init?(hexString: String) {
+        var text = hexString.trimmingCharacters(in: .whitespaces)
+        guard text.hasPrefix("#") else { return nil }
+        text.removeFirst()
+        if text.count == 3 { text = text.map { "\($0)\($0)" }.joined() }
+        guard text.count == 6, let value = Int(text, radix: 16) else { return nil }
+        self.init(red: Double((value >> 16) & 0xFF) / 255, green: Double((value >> 8) & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
+    }
+
+    var hexString: String {
+        let color = NSColor(self).usingColorSpace(.sRGB) ?? .black
+        return String(format: "#%02x%02x%02x", Int(round(color.redComponent * 255)), Int(round(color.greenComponent * 255)), Int(round(color.blueComponent * 255)))
+    }
+}
+
+// MARK: variants
+
+/// The Variants ask on the panel (like the message box's answer cards): how many, and a direction.
+struct DesignVariantsAsk: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let frame: DesignFrame
+    @State private var direction = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(DesignWords.variantsAsk(frame.name)).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
+                Spacer()
+                Button { design.variantsAsking = false } label: { Image(systemName: "xmark").font(.system(size: 11)) }
+                    .buttonStyle(.plain).foregroundStyle(Brand.muted).accessibilityLabel("Close")
+            }
+            TextField(DesignWords.direction, text: $direction).textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                ForEach(DesignWords.variantCounts, id: \.self) { count in
+                    Button(count) { model.runVariants(of: frame.path, count: Int(count) ?? 2, direction: direction.trimmingCharacters(in: .whitespaces)) }
+                        .buttonStyle(ShellButtonStyle(primary: count == "3", height: 30, size: 13, padding: 16))
+                        .disabled(model.running)
+                }
+            }
+        }
+        .padding(14)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
+        .padding(12)
+    }
+}
+
+/// `Variants of {frame}`: the frame and its variants side by side, each with Keep this one.
+struct DesignVariantsView: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    let frame: String
+    let session: Session
+
+    var shown: [DesignFrame] {
+        guard let original = design.state.frame(frame) else { return [] }
+        return [original] + design.state.frames.filter { $0.variantOf == frame }
+    }
+
+    var body: some View {
+        let variants = shown
+        let count = max(1, variants.count - 1)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(DesignWords.variantsHeader(DesignState.name(of: frame))).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
+                Spacer()
+                Text(DesignWords.helpers(count)).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            GeometryReader { proxy in
+                let widest = Double(variants.map(\.width).max() ?? 1440)
+                let scale = min(1, max(0.05, (proxy.size.width - 32 - Double(variants.count - 1) * 16) / Double(max(1, variants.count)) / widest))
+                ScrollView([.horizontal, .vertical]) {
+                    HStack(alignment: .top, spacing: 16) {
+                        ForEach(variants) { variant in
+                            VStack(alignment: .leading, spacing: 6) {
+                                DesignFrameView(design: design, frame: variant, scale: scale, interactive: false)
+                                    .frame(width: Double(variant.width) * scale, height: Double(variant.height) * scale)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Brand.seam, lineWidth: 1))
+                                Text(variant.name).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
+                                Button(DesignWords.keepThisOne) { model.keepVariant(variant.path) }
+                                    .buttonStyle(ShellButtonStyle(primary: variant.variantOf != nil))
+                                    .disabled(model.running)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .background(Brand.background)
+    }
+}
+
+// MARK: export
+
+/// Export: This frame · All · Deck, then PNG, PDF, SVG and Standalone HTML; saved to Downloads.
+struct DesignExportMenu: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var design: DesignModel
+    @State private var scope = DesignWords.thisFrame
+    @State private var busy = false
+
+    var frames: [DesignFrame] {
+        switch scope {
+        case DesignWords.all: return design.state.frames
+        case DesignWords.deck:
+            guard let deck = design.focused?.deck ?? design.state.decks.first else { return [] }
+            return design.state.slides(deck)
+        default: return design.focused.map { [$0] } ?? Array(design.frames.prefix(1))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            FilterSegments(options: [DesignWords.thisFrame, DesignWords.all, DesignWords.deck], chosen: scope, title: { $0 }) { scope = $0 }
+                .padding(.bottom, 6)
+            ForEach(Array(DesignWords.exportRows.enumerated()), id: \.offset) { _, row in
+                let svgOnly = row.0 == .svg && frames.contains { $0.kind != .svg }
+                HStack(spacing: 8) {
+                    Button { save(row.0) } label: {
+                        HStack {
+                            Text(row.1).font(.system(size: 13)).foregroundStyle(Brand.ink)
+                            Spacer(minLength: 12)
+                            Text(row.2).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                        }
+                        .padding(.horizontal, 8).frame(height: Size.row).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(svgOnly || busy || frames.isEmpty)
+                    if row.0 == .png {
+                        Button("2×") { save(.png2) }.buttonStyle(ShellButtonStyle(height: 24, size: 11, padding: 6)).disabled(busy || frames.isEmpty)
+                    }
+                }
+                .opacity(svgOnly ? 0.45 : 1)
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    func save(_ format: DesignExport.Format) {
+        busy = true
+        let chosen = frames
+        Task {
+            if let problem = await design.export(chosen, format: format) { model.notice = problem }
+            busy = false
+            design.exportShown = false
+        }
+    }
+}
+
+// MARK: layout
+
+/// Lays its children left to right, wrapping to a new row when the next one does not fit.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 16
+    /// The width to wrap at when the proposal has none (inside a scroll view).
+    var width: CGFloat = .infinity
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = min(proposal.width ?? .infinity, max(1, self.width))
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { y += row + spacing; x = 0; row = 0 }
+            x += size.width + spacing
+            row = max(row, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return CGSize(width: widest, height: y + row)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, row: CGFloat = 0
+        let edge = bounds.minX + (width.isFinite ? max(bounds.width, width) : bounds.width) + 0.5
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > edge { y += row + spacing; x = bounds.minX; row = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            row = max(row, size.height)
+        }
+    }
+}

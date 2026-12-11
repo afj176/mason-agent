@@ -30,7 +30,7 @@ public enum ModelDelta: Equatable, Sendable {
     /// The moment a tool call's name arrives, before its arguments.
     case toolCallStarted(index: Int, name: String)
     /// The running size of a tool call's arguments so far.
-    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?)
+    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?, draft: String? = nil)
 }
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
@@ -130,6 +130,8 @@ public struct StreamAssembler {
     var announced: Set<Int> = []
     /// The running size of each tool call's arguments, counted as they arrive rather than read again each time.
     var meters: [Int: ArgumentsMeter] = [:]
+    /// For a frame being written: the size of the arguments when its text was last sent.
+    var drafted: [Int: Int] = [:]
     /// Splits `<think>` blocks out of the answer text.
     var thinkTags = ThinkSplitter()
     /// The stream said it was done: `[DONE]` or a finish reason. A stream that stops without either was cut off.
@@ -191,7 +193,14 @@ public struct StreamAssembler {
                 out.append(.toolCallStarted(index: index, name: name))
             }
             if announced.contains(index), !arguments.isEmpty, let meter = meters[index] {
-                out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject))
+                // A frame under design/ being written comes with its text so far, every kilobyte or so, so the Design
+                // tab draws it as it streams (design-tools.md §4.1).
+                var draft: String?
+                if DesignDraft.wanted(tool: partial[index]?.name ?? "", path: meter.subject), meter.bytes - (drafted[index] ?? 0) >= 1024 {
+                    drafted[index] = meter.bytes
+                    draft = DesignDraft.partialContent(partial[index]?.arguments ?? "")
+                }
+                out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject, draft: draft))
             }
         }
         return out

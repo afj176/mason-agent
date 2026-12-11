@@ -390,6 +390,20 @@ button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_co
 .line-comment { font-size: 12px; margin: 2px 8px 4px 54px; padding: 6px 10px; border-left: 2px solid @accent_bg_color; background: alpha(@view_fg_color, 0.03); }
 .comment-box { margin: 4px 8px 8px 54px; padding: 8px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
 .review-hint { font-size: 11px; color: @mason_muted; padding: 8px 12px; border-top: 1px solid @mason_seam; }
+/* The Design tab (docs/design/design-tools.md §4): Mason's own parts around the frames; a frame's own colours stay inside it. */
+.design-row { padding: 4px 12px; min-height: 36px; border-bottom: 1px solid @mason_seam; }
+.design-frame-name { font-weight: 500; font-size: 13px; margin-left: 4px; }
+.design-frame { border: 1px solid @mason_seam; border-radius: 4px; background: @view_bg_color; }
+.design-frame-drawing { border: 2px solid @accent_bg_color; }
+.design-caption { font-size: 12px; color: @mason_muted; }
+.design-caption-drawing { font-size: 12px; color: @accent_color; }
+.design-pin { min-width: 20px; min-height: 20px; border-radius: 10px; background: @accent_bg_color; color: @accent_fg_color; font-size: 11px; font-weight: 600; }
+.design-knobs { padding: 4px 0 4px 12px; border-left: 1px solid @mason_seam; }
+.design-variants-header { padding: 0 0 4px 0; }
+.design-swatch { border-radius: 4px; border: 1px solid @mason_seam; }
+.design-swatch-value { font-family: monospace; font-size: 11px; color: @mason_muted; }
+/* A reply's SVG on a white sheet, so a picture drawn for paper reads in dark mode too. */
+.svg-sheet { background: white; border: 1px solid @mason_seam; border-radius: 4px; box-shadow: 0 1px 3px alpha(black, 0.12); padding: 0; }
 /* Steps under the "Worked …" line (board S1). */
 .worked-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; }
 .worked-card-header { min-height: 34px; padding: 0 6px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }

@@ -135,7 +135,7 @@ final class HarnessLikeCodexClaudeTests: XCTestCase {
         for booster in ["IMPORTANT", "MUST", "NEVER", "ALWAYS"] { XCTAssertFalse(prompt.contains(booster), booster) }
         // The moved text is kept, word for word, in the built-in skills.
         XCTAssertTrue(BuiltinSkills.all.contains { $0.text.contains("a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package") })
-        XCTAssertEqual(BuiltinSkills.all.map(\.name), ["winui-project", "browser-javascript", "node-loader"])
+        XCTAssertEqual(BuiltinSkills.all.map(\.name), ["winui-project", "browser-javascript", "node-loader", "design", "design-system"])
     }
 
     func testEachBuiltInSkillIsAddedWhenItsTestMatchesAndNotOtherwise() {

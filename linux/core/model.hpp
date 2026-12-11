@@ -1,6 +1,7 @@
 // Talking to a local model server, and the small HTTP layer under it.
 #pragma once
 #include <map>
+#include <memory>
 
 #include "session.hpp"
 
@@ -94,6 +95,8 @@ struct StreamSink {
     std::function<void(size_t index, const std::string& name)> tool_call_started;
     /// The running size of a tool call's arguments, and their first bytes (enough for a path or a command).
     std::function<void(size_t index, size_t bytes, size_t lines, const std::string& head)> tool_args;
+    /// A tool call's name and all of its arguments so far, as they stream: a design frame fills in as it is written.
+    std::function<void(size_t index, const std::string& name, const std::string& arguments)> tool_partial = nullptr;
 };
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
@@ -111,6 +114,9 @@ public:
     virtual int context_window() { return 0; }
     /// The markers the model's chat template writes around a tool call (§3), or none when the server does not say.
     virtual std::vector<std::pair<std::string, std::string>> template_markers() { return {}; }
+    /// A client of its own on the same model and server, for work that runs at the same time (variant helpers), or
+    /// nothing when this model cannot make one; that work then runs one after another.
+    virtual std::unique_ptr<ChatModel> clone() const { return nullptr; }
 };
 
 struct ModelEndpoint {
@@ -180,6 +186,7 @@ public:
     int context_window() override;
     /// From the chat template llama.cpp reports at /props (chat_template), asked once per client.
     std::vector<std::pair<std::string, std::string>> template_markers() override;
+    std::unique_ptr<ChatModel> clone() const override { return std::make_unique<OpenAIClient>(*this); }
     /// The model's chat template from wherever the server or the model file says it: llama.cpp's /props, Ollama's
     /// /api/show, or the GGUF's tokenizer.chat_template. Empty when nothing says.
     std::string chat_template_text();

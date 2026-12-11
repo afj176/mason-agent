@@ -18,6 +18,9 @@ public interface ICodeLiveSink
     void ToolCallStarted(string name);
     /// <summary>The tool call's arguments so far: its path when known, and the size of its largest text.</summary>
     void ToolArgs(string? path, int characters, int lines);
+    /// <summary>design-tools.md §4.1: the text written so far by a write_file call into a design frame, so the frame
+    /// fills in while the call streams. Only frames under design/ are reported.</summary>
+    void ToolContent(string path, string content) { }
 }
 
 /// <summary>The sink for the current run; it flows through async calls into every model call the run makes.</summary>
@@ -152,6 +155,10 @@ public sealed class CodeLiveTurn : ICodeLiveSink
             if (label != item.Label) { item.Label = label; version++; }
         }
     }
+
+    /// <summary>Where a design frame's streamed text goes (the engine points it at the session's design state).</summary>
+    public Action<string, string>? DesignContent { get; set; }
+    public void ToolContent(string path, string content) => DesignContent?.Invoke(path, content);
 
     /// <summary>A tool call that has no activity (Chat's tools) finished: its row turns ✓ or ✗ with these words.</summary>
     public void ToolFinished(bool failed, string? label = null)
@@ -553,11 +560,14 @@ public sealed class CodeActionStream
             string prefix = argumentsOnly ? "" : keyPath.StartsWith("tools.", StringComparison.Ordinal) ? "tools.arguments." : "tool.arguments.";
             if (!keyPath.StartsWith(prefix, StringComparison.Ordinal) || !started) return;
             var field = keyPath[prefix.Length..];
-            if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; sink.ToolArgs(path, characters, lines); } return; }
+            if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; content.Clear(); sink.ToolArgs(path, characters, lines); } return; }
             characters += piece.Length; foreach (var ch in piece) if (ch == '\n') lines++;
+            // A frame written in one call fills in as it streams (design-tools.md §4.1).
+            if (field == "content" && path != null && CodeDesign.IsFrame(path)) { content.Append(piece); sink.ToolContent(CodeDesign.Normalize(path), content.ToString()); }
             sink.ToolArgs(path, characters, lines + (characters > 0 ? 1 : 0));
         });
     }
     string nameSoFar = "", pathSoFar = "";
+    readonly StringBuilder content = new();
     public void Feed(string chunk) => scanner.Feed(chunk);
 }

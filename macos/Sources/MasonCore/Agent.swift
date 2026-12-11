@@ -39,7 +39,7 @@ public enum AgentEvent {
     /// The model began writing a tool call: the row shows before the call's arguments finish.
     case toolCallStarted(index: Int, name: String)
     /// The running size of a tool call's arguments.
-    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?)
+    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?, draft: String? = nil)
     /// A model call is starting (`step`, `planning`, `reviewer`, `compaction`): what streams next is a new item.
     case modelCallStarted(String)
     /// Output of the running command, as it arrives.
@@ -300,6 +300,11 @@ public final class Agent {
     public static let steeredCaption = "Steered while working"
 
     /// Whether the request, or the session's recent ones, is about a web page: then the browser check is offered.
+    /// view_design is offered from the start when the project has a design folder or the request is about design.
+    static func designOffered(_ request: String, workspace: Workspace) -> Bool {
+        workspace.isFolder("design") || workspace.isFolder("designs") || BuiltinSkills.asksForDesign(request) || BuiltinSkills.asksForSystem(request)
+    }
+
     static func aboutAPage(_ request: String, session: Session) -> Bool {
         let recent = ([request] + session.turns.suffix(3).map(\.request)).joined(separator: "\n")
         return recent.range(of: #"\.html?\b|\b(web ?pages?|pages?|websites?|sites?|browsers?|css|html|front ?end|landing|dom|canvas|button|layout)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
@@ -954,6 +959,8 @@ public final class Agent {
         enabledGroups = []
         if !servers.isEmpty { enabledGroups.insert("mcp") }
         if !skills.isEmpty { enabledGroups.insert("workflows") }
+        // view_design is offered from the start when the project has design/ or the request is about design (§3).
+        if Agent.designOffered(input, workspace: workspace) { enabledGroups.insert("design") }
         let loader = Agent.loaderTool(for: allowed, enabled: enabledGroups)
         offeredNames = allowed.map(\.name) + (loader == nil ? [] : ["enable_tools"])
         runOffered = Agent.offered(allowed, enabled: enabledGroups)
@@ -1036,6 +1043,8 @@ public final class Agent {
             var started = Turn(request: input, firstActivity: session.activities.count)
             started.started = Date()
             started.skills = builtin.isEmpty ? nil : builtin
+            let design = comments.filter(\.isDesign)
+            started.answering = design.isEmpty ? nil : design
             session.turns.append(started)
         }
         session.state = "Running"; session.detail = ""
@@ -1134,7 +1143,7 @@ public final class Agent {
                     case .text(let text): emit(.text(text))
                     case .reasoning(let text): emit(.reasoning(text))
                     case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
-                    case .toolArgs(let index, let bytes, let lines, let subject): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject))
+                    case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
                     }
                 }
                 if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
@@ -2051,6 +2060,8 @@ public final class Agent {
             session.turns[turn].changes[index].afterBlob = nil
             session.turns[turn].changes[index].afterMissing = nil
         } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: after)) }
+        // A write by the model raises the design change at once, before the folder watcher hears of it (§9.1).
+        DesignHub.shared.post(workspace: session.workspace, paths: [path])
     }
 
     /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an

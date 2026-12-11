@@ -170,6 +170,13 @@ public sealed partial class CodeEngine
         var given = a.GetProperty("files").EnumerateArray().Select(x => x.GetString() ?? throw new ArgumentException("files must be workspace paths.")).ToArray();
         if (given.Length is < 1 or > CodeHelpers.MaxFiles) throw new ArgumentException("Give the helper 1–12 files it may change.");
         var files = given.Select(p => scope.Relative(scope.ResolveAgentCreate(p, directory: false)).Replace('\\', '/')).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return await Helper(scope, session, activity, task, files, check, ct);
+    }
+
+    /// <summary>Runs one helper on the same model with a fresh context; its changes become the parent's. Used by
+    /// delegate_task and by the host (design variants, design-tools.md §4.5).</summary>
+    async Task<CodeToolResult> Helper(CodeWorkspace scope, CodeSession session, CodeActivity activity, string task, string[] files, string check, CancellationToken ct)
+    {
         // A helper's work lands in the parent's ledger and changes, so the parent's request turn is where it is recorded.
         var parentTurn = session.Turns.Last(t => t.Role == "user");
         int? steps = CodeStepLimit.ForRun(store.SettingsRoot);

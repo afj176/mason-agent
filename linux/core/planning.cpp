@@ -1,6 +1,7 @@
 #include "planning.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 
 #include "agent.hpp"
@@ -51,6 +52,12 @@ const char* const kHelp =
     "/comment send               Send the notes now, as a request of their own";
 
 std::string location(const ReviewComment& comment) {
+    // A comment on an element of a design frame names the element by selector, text and position (design-tools.md §4.2).
+    if (comment.design()) {
+        std::string where = comment.path + " · " + (comment.description.empty() ? comment.selector : comment.description) + " (" + comment.selector;
+        if (!trim(comment.quote).empty()) where += ", \"" + utf8_prefix(trim(comment.quote), 80) + "\"";
+        return where + ", at " + std::to_string(static_cast<int>(std::lround(comment.x))) + "," + std::to_string(static_cast<int>(std::lround(comment.y))) + ")";
+    }
     return comment.path + " · " + (comment.original ? "original" : "updated") + " line " + std::to_string(comment.line);
 }
 
@@ -78,13 +85,19 @@ ReviewComment comment(const Workspace& workspace, const std::string& path, int l
 std::string request(const std::string& draft, const std::vector<ReviewComment>& comments) {
     const std::string typed = trim(draft);
     if (comments.empty()) return typed;
-    std::vector<std::string> parts = {typed.empty() ? "Address these review comments." : typed};
-    for (const ReviewComment& item : comments) parts.push_back(location(item) + " (" + utf8_prefix(trim(item.quote), 160) + ") — " + item.note);
+    const bool design = std::all_of(comments.begin(), comments.end(), [](const ReviewComment& item) { return item.design(); });
+    std::vector<std::string> parts = {typed.empty() ? (design ? "Address these comments on the design." : "Address these review comments.") : typed};
+    for (const ReviewComment& item : comments) {
+        if (item.design()) parts.push_back(location(item) + " — " + item.note);
+        else parts.push_back(location(item) + " (" + utf8_prefix(trim(item.quote), 160) + ") — " + item.note);
+    }
     return join(parts, "\n");
 }
 
 void validate(const Workspace& workspace, const std::vector<ReviewComment>& comments) {
     for (const ReviewComment& item : comments) {
+        // A frame changes as it is drawn; its comment names the element, not a line, so it is sent as it is.
+        if (item.design()) continue;
         std::optional<std::string> data;
         try {
             data = workspace.data(item.path);

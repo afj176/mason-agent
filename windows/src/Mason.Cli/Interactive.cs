@@ -327,8 +327,10 @@ internal sealed partial class Interactive
 
     // ---- running a request -------------------------------------------------------------------------------------
 
-    async Task Send(string input, bool resume = false)
+    async Task Send(string input, bool resume = false, Func<CodeEngine, Task>? custom = null)
     {
+        // design-tools.md §4.7: what was done to this session in Mason Agent (comments, knob keeps, Build it) is here too.
+        TakeFromApp();
         if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
         // asks.md §5: a bare number answers the open question or access request with that answer.
         if (CodeAsks.Pick(session.Ask, input) is { } picked)
@@ -362,7 +364,7 @@ internal sealed partial class Interactive
         Term.Cursor(false);
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
         // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
-        var work = resume && CodeEngine.CanContinue(session) ? Task.Run(() => engine.Continue(session, cancellation.Token)) : Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: session.ReviewComments.Count > 0 && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
+        var work = custom != null ? Task.Run(() => custom(engine)) : resume && CodeEngine.CanContinue(session) ? Task.Run(() => engine.Continue(session, cancellation.Token)) : Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: (session.ReviewComments.Count > 0 || session.DesignComments.Count > 0) && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
         try
         {
             while (!work.IsCompleted)
@@ -528,6 +530,8 @@ internal sealed partial class Interactive
                 Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : "M")} {edit.Path}  {counts}");
             }
         }
+        // design-tools.md §5: each frame the run drew, with its picture saved, since a terminal can't show it.
+        if (request != null) DrewLines(request);
         // thread-first.md §4: the same headline as the app's result card.
         if (request != null && session.Mode == "build" && request.Edits.Count > 0)
         {
@@ -838,6 +842,7 @@ internal sealed partial class Interactive
             case "/milestone" or "/milestones": await Milestone(rest); return true;
             case "/deliver": await Deliver(rest); return true;
             case "/comment" or "/comments": await Comment(rest); return true;
+            case "/design" or "/designs": await Design(rest); return true;
             case "/window" or "/windows": Window(rest); return true;
             case "/computer": Computer(rest); return true;
             case "/embeddings": await Embeddings(rest); return true;
@@ -911,6 +916,7 @@ internal sealed partial class Interactive
             ("/steps [N|off]", "Pause each request after N steps (1 to 500); off, the default, means no limit"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),
+            (CodeDesign.Words.CliHelp, "Design frames in design/"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
         ];

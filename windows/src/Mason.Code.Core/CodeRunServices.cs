@@ -99,6 +99,8 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
             "workflows"=>auto?["read_skill","run_workflow"]:["read_skill"],
             "jobs" when auto=>["start_job","poll_job","stop_job","start_terminal","terminal_input","terminal_status","terminal_stop"],
             "browser" when auto=>["browse_page"],
+            // design-tools.md §3: looking at a frame changes nothing, so the Design group loads at every level.
+            CodeDesignTools.Group=>[CodeDesignTools.ViewTool],
             "mcp" when auto=>["mcp_tools","mcp_call","mcp_resources","mcp_read"],
             // Reading the web changes nothing here, so it is offered in every mode; every new host still asks.
             "web" when CodeNetworkSettings.WebOffered(session)=>["web_fetch","web_search"],

@@ -172,12 +172,18 @@ struct FileDecision {
 
 /// A note on one line of a file. `revision` is the file's SHA-256 when the note was made; a note on a line the
 /// request removed (`original`) quotes the old text and is located by its old line number.
+/// A note on an element of a design frame (docs/design/design-tools.md §9.1) is the same comment with `selector` set:
+/// `path` is the frame, `quote` the element's text (its first 80 characters), `description` how people name the
+/// element, and `x`, `y` where it is in the frame.
 struct ReviewComment {
     std::string id = new_id();
     std::string path, revision;
     bool original = false;
     int line = 0;
     std::string quote, note;
+    std::string selector = "", description = "";
+    double x = 0, y = 0;
+    bool design() const { return !selector.empty(); }
 };
 
 struct MilestoneReceipt {

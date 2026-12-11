@@ -8,10 +8,10 @@ namespace Mason.Code;
 public static class CodePageCheck
 {
     public const int MaxSteps = 40, MaxControls = 60, MaxText = 4000;
-    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait", "scroll", "press", "hover", "screenshot", "load", "look", "console"];
+    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait", "scroll", "press", "hover", "screenshot", "load", "look", "console", "capture"];
     /// <summary>The step actions browse_page offers (harness-like-codex-claude.md §3): every check_page step, with type as
-    /// the name for fill.</summary>
-    public static readonly string[] Offered = ["load", "look", "click", "type", "scroll", "press", "hover", "screenshot", "console", "wait", "expect_text", "expect_no_text", "expect_heading", "expect_canvas"];
+    /// the name for fill, and capture (design-tools.md §3).</summary>
+    public static readonly string[] Offered = ["load", "look", "click", "type", "scroll", "press", "hover", "screenshot", "console", "wait", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "capture"];
 
     public sealed record Step(string Action, string? Text, string? Selector, string? Value, int? Ms, string? Key = null, int? Dy = null);
     public sealed record StepResult(string Action, bool Ok, string Detail);
@@ -21,6 +21,8 @@ public static class CodePageCheck
         public IReadOnlyList<string> Console { get; init; } = [];
         /// <summary>computer-use.md §6: the last screenshot step's picture, base64 PNG, for a model that reads images.</summary>
         public string? Screenshot { get; init; }
+        /// <summary>design-tools.md §3: each capture step's result line and the element's HTML with its styles inlined.</summary>
+        public IReadOnlyList<(string Line, string Html)> Captured { get; init; } = [];
     }
 
     /// <summary>Reads steps_json: a JSON array of steps, each {"action":...} with text or selector, value or ms as the action needs.</summary>
@@ -55,6 +57,7 @@ public static class CodePageCheck
             if (name == "hover" && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector)) throw new ArgumentException("The hover step needs text or selector to name the element.");
             if (name is ("click" or "fill") && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector))
                 throw new ArgumentException($"The {(action.GetString() == "type" ? "type" : name)} step needs text or selector to name the element.");
+            if (name == "capture" && string.IsNullOrWhiteSpace(step.Selector)) throw new ArgumentException("The capture step needs selector: the CSS selector of the element to capture.");
             if (name is ("expect_text" or "expect_no_text" or "expect_heading") && string.IsNullOrEmpty(step.Text))
                 throw new ArgumentException($"The {name} step needs text.");
             parsed.Add(step);
@@ -115,8 +118,9 @@ public static class CodePageCheck
         }
         """;
 
-    public static async Task<Result> Run(CodeWorkspace scope, string path, IReadOnlyList<Step> steps, CancellationToken ct)
+    public static async Task<Result> Run(CodeWorkspace scope, string path, IReadOnlyList<Step> steps, CancellationToken ct, bool saveCaptures = true)
     {
+        var captured = new List<(string Line, string Html)>();
         if (Uri.TryCreate(path, UriKind.Absolute, out var address) && address.Scheme is "http" or "https")
             throw new ArgumentException("browse_page opens the project's own pages: give url as the page's workspace path, such as index.html.");
         if (Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm")) throw new ArgumentException("browse_page needs the path of an HTML file in the project, such as index.html.");
@@ -163,6 +167,19 @@ public static class CodePageCheck
                     var shows = (seen.RootElement.GetProperty("text").GetString() ?? "").Trim().ReplaceLineEndings(" ");
                     done = new(step.Action, true, "shows: " + (shows.Length == 0 ? "(nothing)" : shows.Length > 300 ? shows[..300] + "…" : shows));
                 }
+                else if (step.Action == "capture")
+                {
+                    using var got = JsonDocument.Parse(await page.EvaluateAsync<string>(CodeDesignRender.CaptureScript, step.Selector!));
+                    if (got.RootElement.TryGetProperty("error", out var problem)) done = new(step.Action, false, problem.GetString() ?? "");
+                    else
+                    {
+                        var (html, saved) = CodeDesignRender.SaveCaptured(scope, CodeIsolatedBrowser.Origin, got.RootElement.GetProperty("html").GetString() ?? "",
+                            got.RootElement.GetProperty("pictures").EnumerateArray().Select(p => p.GetString() ?? ""), saveCaptures);
+                        var line = $"Captured {step.Selector}: {got.RootElement.GetProperty("count").GetInt32()} elements, {saved} pictures saved to design/assets/";
+                        captured.Add((line, html.Length > 60_000 ? html[..60_000] + "…" : html));
+                        done = new(step.Action, true, line);
+                    }
+                }
                 else if (step.Action == "console")
                 {
                     string[] said; lock (console) said = console.ToArray();
@@ -192,7 +209,7 @@ public static class CodePageCheck
         }, ct, scriptErrors: errors, console: console);
         if (text.Length > MaxText) text = text[..MaxText] + "…";
         string[] messages; lock (console) messages = console.ToArray();
-        return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas) { Console = messages, Screenshot = shot };
+        return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas) { Console = messages, Screenshot = shot, Captured = captured };
     }
 
     static async Task<(bool Ok, string Detail)> Canvas(Microsoft.Playwright.IPage page)
@@ -220,6 +237,7 @@ public static class CodePageCheck
         if (result.Console.Count > 0) { lines.Append("Console:\n"); foreach (var c in result.Console) lines.Append("  ").Append(c).Append('\n'); }
         if (result.Controls.Count > 0) { lines.Append("Controls (selector | kind | label):\n"); foreach (var c in result.Controls) lines.Append("  ").Append(c).Append('\n'); }
         if (result.Canvas != null) lines.Append("Canvas: ").Append(result.Canvas).Append('\n');
+        foreach (var (line, html) in result.Captured) lines.Append(line).Append('\n').Append(html).Append('\n');
         lines.Append("What the page shows:\n").Append(result.Text.Trim().Length == 0 ? "  (nothing)" : result.Text.Trim());
         return lines.ToString();
     }

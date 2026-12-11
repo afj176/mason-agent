@@ -448,13 +448,17 @@ extension Agent {
             tools.append(ToolSpec(name: "semantic_search", description: "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
                                   parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
-        // The browser is offered only when the request is about a page (agent-loop.md §5).
-        if aboutPage, BrowserCheck.findBrowser() != nil {
+        // The browser is offered wherever one is installed, as on Windows and Linux (design-tools.md §9.2). `aboutPage`
+        // is kept for callers that still pass it.
+        if BrowserCheck.findBrowser() != nil {
             tools.append(ToolSpec(name: "browse_page", description: Agent.browseDescription,
                                   parameters: schema(["url": ["type": "string", "description": "The page's path in the project, such as index.html."],
                                                       "steps": ["type": "array", "maxItems": 40, "items": ["type": "object"] as [String: Any], "description": "The steps, in order. Use [] to only load the page."] as [String: Any]],
                                                      required: ["url", "steps"])))
         }
+        // Looking at design frames: in the Design group, loaded from the start when the project has design/ or the
+        // request is about design (design-tools.md §3).
+        tools.append(DesignRender.spec())
         if Bundles.hasDocuments(home: home, workspace: workspace) {
             tools.append(ToolSpec(name: "read_documentation", description: "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", parameters: schema(["query": text], required: ["query"])))
         }
@@ -566,6 +570,16 @@ extension Agent {
             defer { if let picture { try? FileManager.default.removeItem(at: picture) } }
             let result = try await BrowserCheck.run(workspace, page: path, steps: steps, screenshot: picture)
             var report = BrowserCheck.report(result, page: path)
+            // A capture step's pictures are saved under design/assets/ and its HTML points at them (design-tools.md §9.2).
+            if !result.captures.isEmpty {
+                let before = Snapshot.capture(workspace, previous: snapshot)
+                for capture in result.captures {
+                    let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: !readOnly)
+                    report += "\n" + DesignRender.capturedLine(capture.selector, elements: capture.elements, pictures: saved.saved) + "\n"
+                        + (saved.html.count > 16_000 ? String(saved.html.prefix(16_000)) + "\n[… the rest of the HTML was left out]" : saved.html)
+                }
+                if !readOnly { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session) }
+            }
             if let picture {
                 if let data = try? Data(contentsOf: picture), !data.isEmpty {
                     if await readsImages() { stepImages.append((path: path + " (screenshot)", url: "data:image/png;base64," + data.base64EncodedString())); report += "\nThe screenshot follows as an image." }
@@ -573,6 +587,33 @@ extension Agent {
                 } else { report += "\nThe browser did not make a screenshot." }
             }
             return (result.passed ? .completed : .failed, report)
+
+        case "view_design":
+            guard let path = text("path"), !path.isEmpty else { throw MasonError("view_design needs path: a frame under design/, such as design/home.html.") }
+            emit(.status("Looking at \(path)"))
+            let reads = await readsImages()
+            // A model that does not read images gets the visual role's description, when one is chosen in /roles.
+            let visual = reads ? nil : Roles.load(home: home).visual.flatMap { try? OpenAIClient($0) }
+            let view = try await DesignRender.view(workspace, path: path, size: text("size"), region: text("region"), picture: reads || visual != nil)
+            var report = view.report
+            if let picture = view.picture {
+                let url = "data:image/png;base64," + picture.base64EncodedString()
+                if reads {
+                    stepImages.append((path: view.path + " (drawn)", url: url))
+                    report += "\nThe picture follows as an image."
+                } else if let visual {
+                    var ask = ChatMessage(role: "user", content: "Describe this design frame, \(view.path) at \(view.width)×\(view.height), for a designer who cannot see it: its layout region by region from top to bottom, its colours and type, and anything that looks broken, cut off, overlapping or misaligned.")
+                    ask.images = [url]
+                    let described = (try? await visual.complete(messages: [ask], tools: [], onText: { _ in }))?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    report += described.isEmpty ? "\nThe visual model gave no description." : "\nWhat it shows (from the visual model):\n" + described
+                }
+            } else if !view.noBrowser, reads || visual != nil {
+                report += "\nThe browser did not make a picture."
+            }
+            if !reads, visual == nil, !view.text.isEmpty {
+                report += "\nThis model does not read images. The frame's text:\n" + String(view.text.prefix(2000))
+            }
+            return (.completed, report)
 
         case "browse_page":
             guard let path = text("path") else { throw MasonError("browse_page needs the path of an HTML file in the project.") }
@@ -780,6 +821,7 @@ extension Agent {
         ("jobs", "background programs and terminals", ["start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"]),
         ("mcp", "the user's MCP servers", ["mcp_tools", "mcp_call", "mcp_resources", "mcp_read"]),
         ("web", "reading a web page and searching the web over HTTPS; each new host asks the user first", ["web_fetch", "web_search"]),
+        ("design", "drawing a design frame from design/ in a browser and looking at it", ["view_design"]),
     ]
 
     static func group(of tool: String) -> String? { toolGroups.first { $0.tools.contains(tool) }?.name }

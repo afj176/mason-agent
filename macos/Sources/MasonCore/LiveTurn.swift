@@ -141,7 +141,7 @@ public struct LiveTurn: Equatable {
             closeStreams(now)
             append(.tool, LiveWords.tool(name, subject: ""), now: now, tool: name, callIndex: index)
             status = LiveWords.working
-        case .toolArgs(let index, let bytes, let lines, let subject):
+        case .toolArgs(let index, let bytes, let lines, let subject, _):
             guard let row = items.lastIndex(where: { $0.kind == .tool && $0.call == call && $0.callIndex == index && $0.activity == nil }) else { return }
             items[row].bytes = bytes; items[row].lines = lines
             if let subject { items[row].subject = subject }
