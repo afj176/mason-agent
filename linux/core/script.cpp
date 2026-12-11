@@ -4,7 +4,7 @@
 #include "agent.hpp"
 #include "background.hpp"
 #include "experiments.hpp"
-#include "desktop.hpp"
+#include "computer.hpp"
 #include "browse.hpp"
 #include "navigation.hpp"
 #include "preview.hpp"
@@ -375,7 +375,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
                     });
         if (values.count("visual-model")) {
-            agent.set_vision(std::make_shared<ModelVision>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
+            agent.set_seer(std::make_shared<computer::ModelSeer>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
         }
         {
             const Preferences chosen = Preferences::load();

@@ -176,7 +176,7 @@ public static class ModelRecords
         "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "apply_patch" or "replace_file" => "edit",
         "run_command" or "run_shell" or "run_workflow" or "start_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_stop" => "command",
         "open_preview" or "check_page" => "page",
-        "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
+        "computer_use" or "browse_page" or "computer" or "app_find" or "app_act" or "request_app_access" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
         "ask_user" or "request_access" or "suggest_note" or "update_plan" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
@@ -209,7 +209,9 @@ public static class ModelRecords
         foreach (var a in activities)
         {
             if (a.Tool == "context_compaction" && a.State == "Completed") compactions++;
-            if (a.Tool is "computer_use" or "desktop_act" && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
+            if (a.Tool is "computer_use" or "browse_page" && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
+            // computer-use.md §8: each action of a computer call counts (worked or failed).
+            if (a.Tool is "computer" or "app_act") { var (good, bad) = CodeComputer.Count(a); steps += good + bad; worked += good; }
             if (Family(a.Tool) is not { } family || a.State is not ("Completed" or "Failed")) continue;
             var (ok, failed) = tools.GetValueOrDefault(family);
             tools[family] = a.State == "Completed" ? (ok + 1, failed) : (ok, failed + 1);

@@ -1,6 +1,7 @@
 #include "browser.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,8 @@ const char* const kRecorder =
     "<script>window.__masonErrors=[];addEventListener('error',function(e){__masonErrors.push(String(e.message||e)+(e.filename?' at '+e.filename.split('/').pop()+':'+e.lineno:''))});"
     "addEventListener('unhandledrejection',function(e){__masonErrors.push('Unhandled rejection: '+String(e.reason))});"
     "(function(c){console.error=function(){__masonErrors.push(Array.prototype.map.call(arguments,String).join(' '));c.apply(console,arguments)}})(console.error);"
+    // The page's other console messages, for the result (docs/design/computer-use.md §6).
+    "window.__masonConsole=[];['log','info','warn','debug'].forEach(function(k){var o=console[k];console[k]=function(){if(__masonConsole.length<40)__masonConsole.push(k+': '+Array.prototype.map.call(arguments,String).join(' ').slice(0,300));o.apply(console,arguments)}});"
     "window.alert=function(m){__masonErrors.push('The page opened a dialog: '+m)};window.confirm=function(){return true};window.prompt=function(){return ''};"
     // WebGL keeps its last frame so a canvas check can read it back, and Mason notes whether WebGL was available at all.
     // The same script as Windows' CodeBrowserVerification.CanvasReadback.
@@ -107,6 +110,24 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
           r.ok = true; r.detail = name + ' draws ' + (best.colors >= 64 ? '64+' : String(best.colors)) + ' colours';
         }
         else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
+        else if (s.action === 'scroll') {
+          if (s.selector || s.text) { var se = find(s); if (!se) throw new Error('nothing on the page matches'); se.scrollIntoView({ block: 'center' }); }
+          else f.contentWindow.scrollBy(0, Number(s.y) || 400);
+          await sleep(150); r.ok = true;
+        }
+        else if (s.action === 'press') {
+          var key = String(s.key || 'Enter'), te = (s.selector || s.text) ? find(s) : (doc().activeElement || doc().body); if (!te) throw new Error('nothing on the page matches');
+          if (te.focus) te.focus();
+          ['keydown', 'keypress', 'keyup'].forEach(function (type) { te.dispatchEvent(new KeyboardEvent(type, { key: key, bubbles: true, cancelable: true })); });
+          if (key === 'Enter' && te.form && te.form.requestSubmit) te.form.requestSubmit();
+          await sleep(s.wait || 200); await settle(); r.ok = true;
+        }
+        else if (s.action === 'hover') {
+          var he = find(s); if (!he) throw new Error('nothing on the page matches');
+          ['mouseover', 'mouseenter', 'mousemove'].forEach(function (type) { he.dispatchEvent(new MouseEvent(type, { bubbles: type !== 'mouseenter' })); });
+          await sleep(200); r.ok = true;
+        }
+        else if (s.action === 'screenshot') { out.screenshot = true; r.ok = true; }
         else if (s.action === 'accept') {
           var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
           var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
@@ -145,13 +166,14 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
             r.ok = true; r.detail = actual.slice(0, 160);
           }
         }
-        else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
+        else throw new Error('unknown action; use click, fill, scroll, press, hover, screenshot, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
       } catch (error) { r.detail = String(error && error.message || error); }
       out.steps.push(r);
       if (!r.ok) break;
     }
     out.title = doc().title; out.text = String(doc().body.innerText || '').slice(0, 6000);
     out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
+    out.console = (f.contentWindow.__masonConsole || []).slice(0, 40);
     out.controls = Array.prototype.slice.call(doc().querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,textarea,[role=button]')).filter(function (e) { return e.getClientRects().length > 0; }).slice(0, 64).map(function (e) {
       var kind = e.tagName.toLowerCase(), selector = e.id ? '#' + e.id : kind + (e.name ? '[name="' + e.name + '"]' : '');
       return selector + ' | ' + kind + ' | ' + String(e.getAttribute('aria-label') || e.innerText || e.placeholder || e.value || e.name || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
@@ -364,64 +386,78 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     };
     const std::string address = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/harness?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&steps=" +
                                 replace_all(replace_all(base64(steps.dump()), "+", "%2B"), "=", "%3D");
+    // One headless browser run: the page's DOM with the result in it, or (picture) a PNG of the page after the steps.
+    const auto launch = [&](bool picture) -> std::pair<std::string, bool> {
+        const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
+        const Cleanup cleanup{profile};
+        // No profile, no extensions, no first-run screens, and no name resolves except this computer.
+        std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+                                              "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
+                                              "--virtual-time-budget=20000",
+                                              // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
+                                              // Under virtual time animation frames are rare unless the frame rate is unlimited.
+                                              "--enable-unsafe-swiftshader", "--disable-frame-rate-limit"};
+        // Chromium takes either the DOM or a picture in one run, so the picture is a second run of the same steps.
+        if (picture) arguments.push_back("--screenshot=" + screenshot.string());
+        else arguments.push_back("--dump-dom");
+        arguments.push_back(address);
+        int out[2];
+        if (pipe2(out, O_CLOEXEC) != 0) throw Error("The browser could not start.");
+        std::vector<char*> argv;
+        for (std::string& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        const pid_t child = fork();
+        if (child < 0) { close(out[0]); close(out[1]); throw Error("The browser could not start."); }
+        if (child == 0) {
+            setsid();
+            const int null = open("/dev/null", O_RDWR);
+            dup2(null, STDIN_FILENO);
+            dup2(out[1], STDOUT_FILENO);
+            dup2(null, STDERR_FILENO);
+            execv(argv[0], argv.data());
+            _exit(127);
+        }
+        close(out[1]);
+        std::string dom;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(browser_seconds());
+        bool stopped = false;
+        char buffer[8192];
+        while (true) {
+            pollfd waiting{out[0], POLLIN, 0};
+            if (poll(&waiting, 1, 200) > 0) {
+                const ssize_t count = read(out[0], buffer, sizeof buffer);
+                if (count <= 0) break;
+                if (dom.size() < 8 * 1024 * 1024) dom.append(buffer, static_cast<size_t>(count));
+            }
+            if (is_cancelled(cancel) || std::chrono::steady_clock::now() > deadline) { stopped = true; break; }
+        }
+        close(out[0]);
+        int status = 0;
+        // A picture is written after the browser closes its output: let it finish before it is stopped.
+        bool ended = false;
+        while (picture && !stopped && !is_cancelled(cancel) && std::chrono::steady_clock::now() < deadline) {
+            if (waitpid(child, &status, WNOHANG) == child) { ended = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        kill(-child, SIGKILL);
+        if (!ended) waitpid(child, &status, 0);
+        check_cancel(cancel);
+        return std::make_pair(dom, stopped);
+
+    };
     // A headless browser now and then hangs before it loads the page, more often on a busy computer. The project's
     // files have no state to change, so one fresh browser is tried before the page is reported as not loading.
     json object;
     bool stopped = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
-    const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
-    const Cleanup cleanup{profile};
-    // No profile, no extensions, no first-run screens, and no name resolves except this computer.
-    std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
-                                          "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
-                                          "--virtual-time-budget=20000",
-                                          // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
-                                          // Under virtual time animation frames are rare unless the frame rate is unlimited.
-                                          "--enable-unsafe-swiftshader", "--disable-frame-rate-limit"};
-    if (!screenshot.empty()) arguments.push_back("--screenshot=" + screenshot.string());
-    arguments.push_back("--dump-dom");
-    arguments.push_back(address);
-    int out[2];
-    if (pipe2(out, O_CLOEXEC) != 0) throw Error("The browser could not start.");
-    std::vector<char*> argv;
-    for (std::string& argument : arguments) argv.push_back(argument.data());
-    argv.push_back(nullptr);
-    const pid_t child = fork();
-    if (child < 0) { close(out[0]); close(out[1]); throw Error("The browser could not start."); }
-    if (child == 0) {
-        setsid();
-        const int null = open("/dev/null", O_RDWR);
-        dup2(null, STDIN_FILENO);
-        dup2(out[1], STDOUT_FILENO);
-        dup2(null, STDERR_FILENO);
-        execv(argv[0], argv.data());
-        _exit(127);
+        std::string dom;
+        std::tie(dom, stopped) = launch(false);
+        const size_t start = dom.find("MASON:");
+        const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
+        object = end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+        if (object.is_object() || !stopped) break;
     }
-    close(out[1]);
-    std::string dom;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(browser_seconds());
-    stopped = false;
-    char buffer[8192];
-    while (true) {
-        pollfd waiting{out[0], POLLIN, 0};
-        if (poll(&waiting, 1, 200) > 0) {
-            const ssize_t count = read(out[0], buffer, sizeof buffer);
-            if (count <= 0) break;
-            if (dom.size() < 8 * 1024 * 1024) dom.append(buffer, static_cast<size_t>(count));
-        }
-        if (is_cancelled(cancel) || std::chrono::steady_clock::now() > deadline) { stopped = true; break; }
-    }
-    close(out[0]);
-    kill(-child, SIGKILL);
-    int status = 0;
-    waitpid(child, &status, 0);
-    check_cancel(cancel);
-
-    const size_t start = dom.find("MASON:");
-    const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
-    object = end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
-    if (object.is_object() || !stopped) break;
-    }
+    if (object.is_object() && !screenshot.empty()) launch(true);
     if (!object.is_object()) {
         throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
     }
@@ -443,7 +479,17 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
             if (item.is_object()) result.steps.push_back({item.value("action", ""), item.value("ok", false), item.value("detail", "")});
         }
     }
+    if (object.contains("console") && object["console"].is_array()) {
+        for (const json& item : object["console"]) {
+            if (item.is_string()) result.console.push_back(item.get<std::string>());
+        }
+    }
     return result;
+}
+
+bool wants_screenshot(const json& steps) {
+    if (!steps.is_array()) return false;
+    return std::any_of(steps.begin(), steps.end(), [](const json& step) { return step.is_object() && step.value("action", "") == "screenshot"; });
 }
 
 std::string report(const Result& result, const std::string& page) {
@@ -455,6 +501,10 @@ std::string report(const Result& result, const std::string& page) {
     if (!result.errors.empty()) {
         text += "\nScript errors:";
         for (const std::string& error : result.errors) text += "\n  " + error;
+    }
+    if (!result.console.empty()) {
+        text += "\nConsole:";
+        for (const std::string& line : result.console) text += "\n  " + line;
     }
     if (!result.controls.empty()) {
         text += "\nControls (selector | kind | label):";

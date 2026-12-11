@@ -14,7 +14,7 @@ public enum ToolCatalogue {
         public let alwaysOn: Bool
     }
 
-    public static let groups = ["core", "code", "docs", "workflows", "jobs", "browser", "desktop", "mcp", "web"]
+    public static let groups = ["core", "code", "docs", "workflows", "jobs", "browser", "computer", "mcp", "web"]
 
     static func tool(_ name: String, _ group: String, _ summary: String, changes: Bool = false, internet: Bool = false, alwaysOn: Bool = false) -> Entry {
         Entry(name: name, group: group, summary: summary, changes: changes, internet: internet, alwaysOn: alwaysOn)
@@ -57,9 +57,11 @@ public enum ToolCatalogue {
         tool("terminal_stop", "jobs", "Stops that program"),
         tool("check_page", "browser", "Loads a project page in a browser and checks it"),
         tool("open_preview", "browser", "Shows you a project page in the Website tab"),
-        tool("desktop_observe", "desktop", "Reads the controls of a window you attached"),
-        tool("desktop_visual", "desktop", "Looks at a picture of that window"),
-        tool("desktop_act", "desktop", "Presses or sets a control in that window, asking first", changes: true),
+        tool("browse_page", "browser", "Carries out a task on a project page in a real browser, one step at a time"),
+        tool("computer", "computer", "Sees the screen and clicks, types and scrolls in apps you allowed", changes: true),
+        tool("app_find", "computer", "Lists or finds the controls of an app you allowed"),
+        tool("app_act", "computer", "Presses or sets a control of an app you allowed", changes: true),
+        tool("request_app_access", "computer", "Asks you to let Mason use one app"),
         tool("mcp_tools", "mcp", "Lists what an MCP server offers"),
         tool("mcp_call", "mcp", "Calls an allowed tool on an MCP server, asking first", changes: true, internet: true),
         tool("mcp_resources", "mcp", "Lists an MCP server's resources"),

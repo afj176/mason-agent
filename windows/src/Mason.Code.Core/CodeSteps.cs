@@ -3,7 +3,7 @@ using System.Globalization;
 namespace Mason.Code;
 
 /// <summary>What kind of step a row under "Worked …" is (docs/design/steps-and-rewind.md §2), which picks its glyph and what opens under it.</summary>
-public enum CodeStepKind { Read, Created, Edited, Command, Browser, Helper, Other }
+public enum CodeStepKind { Read, Created, Edited, Command, Browser, Helper, Other, Computer }
 
 /// <summary>One row under the "Worked …" line: label, the detail on the right, and the lines it added.</summary>
 public sealed record CodeStep(CodeScene Scene, CodeStepKind Kind, string Label, string? Command, string Detail, int Added, int Removed, bool Failed, bool Running, string[] Paths);
@@ -95,6 +95,13 @@ public static class CodeSteps
                     if (urls.Length > 0) parts.Add(Count(urls.Length, "page", "pages"));
                     if (!running) parts.Add(errors == 0 ? "no errors" : Count(errors, "error", "errors"));
                     rows.Add(new(scene, CodeStepKind.Browser, "Checked in a browser", null, string.Join(" · ", parts), 0, 0, errors > 0, running, urls));
+                    break;
+                }
+                case CodeSceneKind.Computer:
+                {
+                    // computer-use.md §11.4: "Used Paint · 4 steps"; each action opens as a line under it.
+                    var (_, _, bad) = CodeComputer.Summary(calls);
+                    rows.Add(new(scene, CodeStepKind.Computer, CodeScenes.Label(scene, all), null, running ? "Working…" : bad > 0 ? Count(bad, "step didn't work", "steps didn't work") : "", 0, 0, bad > 0, running, []));
                     break;
                 }
                 case CodeSceneKind.Helper:

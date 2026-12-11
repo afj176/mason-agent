@@ -49,7 +49,7 @@ public static partial class CodeSessionTransfer
     public static string Export(CodeSession session, bool sanitize)
     {
         var copy = Clone(session);
-        copy.Desktop = null; copy.Terminals = []; copy.Delivery = null; copy.Experiment = null;
+        copy.Terminals = []; copy.Delivery = null; copy.Experiment = null;
         if (sanitize)
         {
             var root = session.Workspace;

@@ -23,6 +23,8 @@ struct Result {
     std::vector<Step> steps;
     /// What can be clicked or filled, each as "selector | kind | label".
     std::vector<std::string> controls;
+    /// The page's console messages other than errors ("log: …", "warn: …"), at most 40.
+    std::vector<std::string> console;
     /// True when every step did what it was asked and the page raised no script error.
     bool passed() const;
 };
@@ -40,11 +42,14 @@ std::string find();
 /// What the page server answers for a request target. Only project files and the harness are served.
 Reply respond(const std::string& target, const Workspace& workspace);
 /// Loads `page` (a project-relative path to an HTML file) and carries out `steps`, a JSON array of objects such as
-/// {"action": "click", "text": "Add"} or {"action": "fill", "selector": "#name", "value": "Ada"}.
+/// {"action": "click", "text": "Add"} or {"action": "fill", "selector": "#name", "value": "Ada"}; also scroll, press (a key),
+/// hover and screenshot (a picture of the page after the steps, docs/design/computer-use.md §6).
 /// `screenshot`, when given, is where a picture of the page is written after the steps.
 Result run(const Workspace& workspace, const std::string& page, const json& steps = json::array(), const CancelToken& cancel = nullptr, const fs::path& screenshot = {});
 /// The result as the model reads it.
 std::string report(const Result& result, const std::string& page);
+/// Whether the steps ask for a picture of the page.
+bool wants_screenshot(const json& steps);
 
 /// Serves the project's files on 127.0.0.1 for as long as it is kept, for the Website tab.
 class PageServer {

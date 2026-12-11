@@ -255,7 +255,6 @@ json to_json(const Session& session) {
         result["pendingInput"] = json::array();
         for (const FollowUp& item : session.pending_input) result["pendingInput"].push_back({{"id", item.id}, {"text", item.text}, {"steer", item.steer}});
     }
-    if (session.desktop) result["desktop"] = {{"pid", session.desktop->pid}, {"app", session.desktop->app}, {"title", session.desktop->title}};
     if (session.repeat_stop) result["repeatStop"] = {{"tool", session.repeat_stop->tool}, {"subject", session.repeat_stop->subject}, {"times", session.repeat_stop->times}, {"model", session.repeat_stop->model}, {"kept", session.repeat_stop->kept}};
     if (session.ending) result["ending"] = {{"code", session.ending->code}, {"kept", session.ending->kept}};
     if (session.ask) {
@@ -329,7 +328,6 @@ Session session_from_json(const json& value) {
     for (const json& item : value.value("pendingInput", json::array())) {
         if (item.is_object()) session.pending_input.push_back({item.value("id", new_id()), item.value("text", ""), item.value("steer", false)});
     }
-    if (value.contains("desktop") && value["desktop"].is_object()) session.desktop = DesktopWindow{value["desktop"].value("pid", 0), value["desktop"].value("app", ""), value["desktop"].value("title", "")};
     if (value.contains("repeatStop") && value["repeatStop"].is_object()) {
         const json& stop = value["repeatStop"];
         session.repeat_stop = RepeatStop{stop.value("tool", ""), stop.value("subject", ""), stop.value("times", 3), stop.value("model", ""), stop.value("kept", false)};

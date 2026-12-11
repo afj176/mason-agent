@@ -37,7 +37,7 @@ public static class CodeToolRows
         new("documentation", "Docs", "Look up registered documentation", t => t.Group == "docs"),
         new("workflows", "Workflows", "Read the project's skills", t => t.Group == "workflows" && !CommandTools.Contains(t.Name)),
         new("browser", "Browser preview", "Open and check pages of your app", t => t.Group == "browser" || t.Name == "open_preview"),
-        new("desktop", "Desktop windows", "Read and, with your OK, operate another app", t => t.Group == "desktop"),
+        new("computer", "Computer use", "See and use apps you allow", t => t.Group == "computer"),
         new("mcp", "MCP", "List and call your connectors' allowed tools", t => t.Group == "mcp"),
         new("web", "Web search and pages", null, t => t.Group == "web"),
     ];

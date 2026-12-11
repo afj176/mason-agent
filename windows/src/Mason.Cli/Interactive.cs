@@ -354,7 +354,7 @@ internal sealed partial class Interactive
             token.Register(() => answer.TrySetCanceled(token));
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
-        }, () => { }, error => failure = error) { ModelName = profile!.DisplayName };
+        }, () => { }, error => failure = error) { ModelName = profile!.DisplayName, ComputerShots = Path.Combine(scope.Root, ".mason", "out") };
         var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
@@ -380,7 +380,9 @@ internal sealed partial class Interactive
                 Pump(printer, ref shown);
                 if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
                 var live = session.Live?.Snapshot();
-                Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
+                // computer-use.md §4.5 (board D): while Mason uses an app the status line says so.
+                if (CodeComputer.Current(session.Id) is { } usingApp) Term.Status("  " + Term.Paint(Term.Accent, CodeComputerText.StatusLine(usingApp)));
+                else Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
                 await Task.Delay(33);
             }
         }
@@ -433,6 +435,7 @@ internal sealed partial class Interactive
     static void ShowDetails(CodeSession owner, CodeActivity activity)
     {
         if (activity.Tool == "delegate_task") { ShowHelper(owner, activity); return; }
+        if (CodeComputer.IsTool(activity.Tool) && ShowComputer(activity)) return;
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
         var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
@@ -441,6 +444,27 @@ internal sealed partial class Interactive
         if (lines.Length > limit) output.Add(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
         output.AddRange(lines.TakeLast(limit).Select(line => Term.Paint(Term.Dim, "    │ " + Term.Clip(line, Term.Width - 8))));
         Term.Lines(output);
+    }
+    /// <summary>computer-use.md §11.4 (board D): one line per action under "Used Paint · n steps", the screenshot's path on
+    /// its line, refusals with ✕.</summary>
+    static bool ShowComputer(CodeActivity activity)
+    {
+        if (CodeComputerResult.Read(activity.Result) is not { } result) return false;
+        var lines = new List<string>();
+        foreach (var step in result.Steps)
+        {
+            if (step.State == CodeComputerStep.NotRun) { lines.Add(Term.Paint(Term.Dim, "    · " + step.Action + ": " + CodeComputerText.NotRun)); continue; }
+            var shot = step.Shot is { Length: > 0 } path ? "  " + Term.Paint(Term.Dim, RelativeShot(path)) : "";
+            lines.Add(step.State == CodeComputerStep.Failed ? "    " + Term.Paint(Term.Red, Term.Clip(step.Words, Term.Width - 8)) : "    " + Term.Clip(step.Words, Term.Width - 8) + shot);
+        }
+        if (result.Shot is { Length: > 0 } last && result.Steps.All(s => s.Shot != last)) lines.Add(Term.Paint(Term.Dim, "    Screenshot  " + RelativeShot(last)));
+        Term.Lines(lines);
+        return true;
+    }
+    static string RelativeShot(string path)
+    {
+        try { var relative = Path.GetRelativePath(Environment.CurrentDirectory, path); return relative.StartsWith("..", StringComparison.Ordinal) ? path : relative.Replace('\\', '/'); }
+        catch (ArgumentException) { return path; }
     }
     /// <summary>Prints each finished tool call once, in order. Stops at the first one still running.</summary>
     void Flush(ref int shown)
@@ -557,10 +581,29 @@ internal sealed partial class Interactive
 
     // ---- approvals ---------------------------------------------------------------------------------------------
 
+    /// <summary>computer-use.md board D: Let Mason use Paint? with the reason, the limit and the warning, then
+    /// 1. Allow for this session  2. Always allow  3. Deny.</summary>
+    bool AskApp(CodeApproval request, string[] choices, CancellationToken cancellation)
+    {
+        string bar = Term.Paint(Term.Yellow, "  ▌ ");
+        Term.Line();
+        Term.Line(bar + Term.Paint(Term.Bold, CodeApprovalChoices.Title(request) ?? request.Description));
+        foreach (var line in request.Detail.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
+        if (request.Limit is { Length: > 0 } limit) Term.Line(bar + Term.Paint(Term.Dim, limit));
+        if (request.Warning is { Length: > 0 } warning) Term.Line(bar + Term.Paint(Term.Yellow, warning));
+        if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length); }
+        Term.Write("  " + string.Join("  ", choices.Select((c, i) => Term.Paint(Term.Accent, (i + 1) + ".") + " " + c)) + "  › ");
+        char picked = Choose("123\x1b", cancellation);
+        int index = picked is >= '1' and <= '3' ? picked - '1' : choices.Length - 1;
+        Term.Line(picked == '\0' ? "cancelled" : choices[index]);
+        return CodeApprovalChoices.Choose(request, index, choices.Length);
+    }
+
     bool Approve(CodeApproval request, CancellationToken cancellation)
     {
         string tool = request.Tool.Replace('_', ' '), bar = Term.Paint(Term.Yellow, "  ▌ ");
         var choices = CodeApprovalChoices.Of(request);
+        if (request.Tool == CodeComputer.AccessTool && choices.Length == 3) return AskApp(request, choices, cancellation);
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, choices.Length >= 2 && CodeApprovalChoices.Title(request) is { } title ? title : "Review " + tool));
         foreach (var line in request.Description.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
@@ -794,6 +837,7 @@ internal sealed partial class Interactive
             case "/deliver": await Deliver(rest); return true;
             case "/comment" or "/comments": await Comment(rest); return true;
             case "/window" or "/windows": Window(rest); return true;
+            case "/computer": Computer(rest); return true;
             case "/embeddings": await Embeddings(rest); return true;
         }
         if (CodeCustomization.Expand(CodeCustomization.Commands(host, scope.Root), input) != null) return null;

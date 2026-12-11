@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "computer.hpp"
 
 #include <cctype>
 
@@ -282,6 +283,16 @@ Turn replay(const mason::Turn& turn, const std::vector<Activity>& activities) {
 
 std::string tool_label(const std::string& tool, const std::string& subject, size_t lines, bool running) {
     (void)running;
+    // Computer use: "Using Paint · Clicked Save", the app and its latest step (computer-use.md §11.4).
+    if (computer::is_tool(tool)) {
+        const std::vector<std::string> parts = split(subject, '\n');
+        const std::string app = parts.empty() ? "" : trim(parts.front());
+        const std::string step = parts.size() > 1 ? trim(parts.back()) : "";
+        if (tool == "request_app_access" && step.empty()) return app.empty() ? "Asking to use an app" : "Asking to use " + app;
+        std::string label = app.empty() ? "Using the computer" : "Using " + app;
+        if (!step.empty()) label += " · " + step;
+        return utf8_length(label) > 90 ? utf8_prefix(label, 89) + "…" : label;
+    }
     std::string shown = replace_all(replace_all(trim(subject), "\r", ""), "\n", " ");
     if (utf8_length(shown) > 80) shown = utf8_prefix(shown, 79) + "…";
     std::string verb, nothing;

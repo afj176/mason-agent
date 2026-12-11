@@ -21,6 +21,7 @@ struct SessionView: View {
                         SessionHeader(session: session, compact: showChanges)
                         ThreadView(session: session, narrow: showChanges)
                         if let pending = model.approval { ApprovalCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
+                        else if let pending = model.choice, pending.request.tool == "request_app_access" { AppAccessCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
                         else if let pending = model.choice { ChoiceCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
                         else if let run = model.backgroundRun(of: session), let asked = run.status.approval {
                             BackgroundApprovalCard(task: run.task, approval: asked).frame(maxWidth: Size.thread).frame(maxWidth: .infinity)
@@ -792,7 +793,6 @@ struct PlusButton: View {
                 .help("Notes Mason reads with every request (⌥⌘N)")
                 HStack(spacing: 8) {
                     ToolsChip(session: session)
-                    WindowMenu(session: session)
                     SessionStatusChips(session: session)
                 }
                 Divider()

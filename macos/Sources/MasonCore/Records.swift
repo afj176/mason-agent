@@ -26,12 +26,13 @@ public struct ModelRecord: Codable, Equatable {
             looks = c.value(.looks, 0); yes = c.value(.yes, 0); no = c.value(.no, 0); unsure = c.value(.unsure, 0)
         }
     }
+    /// Actions run, actions that worked and failed, and runs that used the computer and reached the goal.
     public struct ComputerUse: Codable, Equatable {
-        public var steps = 0, worked = 0
+        public var steps = 0, worked = 0, failed = 0, runs = 0, reached = 0
         public init() {}
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            steps = c.value(.steps, 0); worked = c.value(.worked, 0)
+            steps = c.value(.steps, 0); worked = c.value(.worked, 0); failed = c.value(.failed, 0); runs = c.value(.runs, 0); reached = c.value(.reached, 0)
         }
     }
     /// Tasks the main run handed to a helper with delegate_task, and how many the helper finished.
@@ -167,7 +168,7 @@ public enum ModelRecords {
         case "check_page", "open_preview": return "page"
         case "web_fetch", "web_search": return "web"
         default:
-            if tool.hasPrefix("desktop_") { return "desktop" }
+            if ActivityScenes.computerTools.contains(tool) { return "desktop" }
             if ToolRows.commandTools.contains(tool) { return "command" }
             if ActivityScenes.reads.contains(tool) { return "read" }
             return "other"
@@ -197,10 +198,15 @@ public enum ModelRecords {
                 case .failed: record.tools[family, default: ModelRecord.Tool()].failed += 1
                 default: break
                 }
-                if call.tool == "desktop_act", call.state == .completed || call.state == .failed {
+                // Computer use counts each action it ran, and the ones that worked (computer-use.md §8).
+                for step in call.computer ?? [] {
                     record.jobs.computerUse.steps += 1
-                    if call.state == .completed { record.jobs.computerUse.worked += 1 }
+                    if step.ok { record.jobs.computerUse.worked += 1 } else { record.jobs.computerUse.failed += 1 }
                 }
+            }
+            if calls.contains(where: { ActivityScenes.computerTools.contains($0.tool) }) {
+                record.jobs.computerUse.runs += 1
+                if session.ending?.code == "done" { record.jobs.computerUse.reached += 1 }
             }
             for entry in caught { record.caught[entry.kind, default: 0] += 1 }
             if let window = session.contextWindow, window > 0 {

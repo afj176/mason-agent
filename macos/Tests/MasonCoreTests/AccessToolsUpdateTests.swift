@@ -202,7 +202,7 @@ final class AccessToolsUpdateTests: XCTestCase {
         try Mcp.save([McpServer(name: "notes", endpoint: "http://127.0.0.1:9/mcp", tools: ["search", "add"], enabled: true)], home: home)
 
         var rows = ToolRows.rows(current, workspace: workspace, home: home)
-        XCTAssertEqual(Array(rows.filter { $0.kind == .builtIn }.map(\.name).prefix(5)), ["Files and search", "Run commands", "Web search and pages", "Browser preview", "Desktop windows"])
+        XCTAssertEqual(Array(rows.filter { $0.kind == .builtIn }.map(\.name).prefix(5)), ["Files and search", "Run commands", "Web search and pages", "Browser preview", "Computer use"])
         XCTAssertEqual(ToolRows.find("commands", in: rows)?.detail, "Runs in the sandbox")
         XCTAssertEqual(ToolRows.find("files", in: rows)?.detail, "Read, list and search this project")
         XCTAssertEqual(ToolRows.find("release", in: rows)?.detail, "Project skill")

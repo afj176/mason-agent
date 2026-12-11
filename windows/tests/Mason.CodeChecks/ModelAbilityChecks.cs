@@ -124,8 +124,8 @@ static class ModelAbilityChecks
         session.Activities.Add(new() { Tool = "run_command", State = "Completed" });
         session.Activities.Add(new() { Tool = "check_page", State = "Completed" });
         session.Activities.Add(new() { Tool = "model_response", State = "Failed" });
-        session.Activities.Add(new() { Tool = "computer_use", State = "Completed" });
-        session.Activities.Add(new() { Tool = "computer_use", State = "Failed" });
+        session.Activities.Add(new() { Tool = "browse_page", State = "Completed" });
+        session.Activities.Add(new() { Tool = "browse_page", State = "Failed" });
         var run = ModelRecords.FromRun(session, 0, peakPromptTokens: 21400, caughtKinds: [CodeCaught.Loop, CodeCaught.Loop, CodeCaught.ScriptError]);
         check(run.Outcome == "completed" && run.Tools["edit"] == (1, 1) && run.Tools["read"] == (1, 0) && run.Tools["page"] == (1, 0) && !run.Tools.ContainsKey("other")
               && run.ComputerSteps == 2 && run.ComputerWorked == 1 && run.PeakPromptTokens == 21400 && run.Caught[CodeCaught.Loop] == 2 && !run.RanOutOfRoom,

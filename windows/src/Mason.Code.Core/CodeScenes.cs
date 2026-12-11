@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace Mason.Code;
 
 /// <summary>What kind of work a run of tool calls was, which picks how the app's Live Viewer shows it.</summary>
-public enum CodeSceneKind { Read, Edit, Command, Page, Other, Helper }
+public enum CodeSceneKind { Read, Edit, Command, Page, Other, Helper, Computer }
 
 /// <summary>Consecutive tool calls of one kind, shown together as one step of a run.</summary>
 public sealed record CodeScene(CodeSceneKind Kind, int First, int Count)
@@ -30,7 +30,9 @@ public static partial class CodeScenes
         "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,
         "run_command" or "run_shell" or "start_job" or "poll_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_status"
             or "terminal_stop" or "run_workflow" => CodeSceneKind.Command,
-        "open_preview" or "desktop_visual" or "desktop_observe" or "desktop_act" or "computer_use" or "check_page" => CodeSceneKind.Page,
+        "open_preview" or "browse_page" or "computer_use" or "check_page" => CodeSceneKind.Page,
+        // computer-use.md §11.4: a run of computer calls is one step, "Used Paint · 4 steps".
+        "computer" or "app_find" or "app_act" or "request_app_access" => CodeSceneKind.Computer,
         _ => CodeSceneKind.Other
     };
 
@@ -97,6 +99,11 @@ public static partial class CodeScenes
             }
             case CodeSceneKind.Page:
                 return items.Length == 1 ? "Checked the page" : $"Checked the page {items.Length} times";
+            case CodeSceneKind.Computer:
+            {
+                var (app, steps, _) = CodeComputer.Summary(items);
+                return CodeComputerText.Used(app, steps);
+            }
             case CodeSceneKind.Helper:
                 return items.Length == 1 ? "Helper · " + (Argument(items[0], "task") is { } task ? task.ReplaceLineEndings("\n").Split('\n')[0] : "task") : $"{items.Length} helpers";
             default:

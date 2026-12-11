@@ -123,7 +123,7 @@ internal static class AccessToolsUpdateChecks
             "Files and search holds read_file, list_files and search");
         check(commands.Name == "Run commands" && new[] { "run_command", "run_shell", "run_workflow", "start_job", "start_terminal" }.All(commands.Tools!.Contains) && commands.Detail == "Asks before each run",
             "Run commands holds the command, workflow, job and terminal tools; they ask before each run at every level");
-        check(CodeToolRows.Find(groups, "browser")!.Tools!.Contains("open_preview") && CodeToolRows.Find(groups, "Desktop windows") != null, "Browser preview and Desktop windows rows");
+        check(CodeToolRows.Find(groups, "browser")!.Tools!.Contains("open_preview") && CodeToolRows.Find(groups, "Computer use") is { } computerRow && computerRow.Tools!.SequenceEqual(CodeComputer.Tools), "Browser preview and Computer use rows");
         check(CodeToolRows.Find(groups, "release-notes") is { Kind: CodeToolRowKind.Skill, Detail: "Project skill", On: true } &&
               CodeToolRows.Find(groups, "docs") is { Kind: CodeToolRowKind.Connector, Detail: "HTTP on this computer · 2 tools", On: true }, "Skill and connector rows with their details");
         int before = CodeToolRows.CountOn(groups);

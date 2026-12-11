@@ -328,6 +328,18 @@ menubutton.access-chip.access-full > button:hover { background: alpha(@warning_b
 .commands-pill button.commands-pill-close { min-height: 20px; min-width: 20px; padding: 0; border-radius: 999px; }
 .full-access-dialog button.suggested { background: @warning_bg_color; color: @warning_fg_color; }
 .access-hint { font-size: 11px; color: @mason_muted; }
+/* Computer use (docs/design/computer-use.md §7): the ask's reason, limit and amber warning (board A); the strip and the
+   step lines (board C). */
+.app-access-card .app-access-reason { color: @window_fg_color; }
+.app-access-card .app-access-limit { color: @mason_muted; }
+.app-access-card .app-access-warning { color: @warning_color; font-weight: 500; }
+window.computer-strip { background: alpha(@window_bg_color, 0.96); border: 1px solid alpha(@accent_bg_color, 0.6); border-radius: 999px; }
+.computer-strip-dot { color: @accent_color; font-size: 10px; }
+.computer-strip-text { font-weight: 600; font-size: 13px; }
+.computer-strip-hint { color: @mason_muted; font-size: 12px; }
+.computer-step { font-size: 12px; }
+.app-letter { background: @accent_bg_color; color: @accent_fg_color; border-radius: 7px; font-weight: 700; font-size: 15px; }
+.computer-step-refused { font-size: 12px; color: @error_color; }
 .access-menu button.level-row { padding: 6px 8px; border-radius: 6px; font-weight: normal; }
 .access-menu button.level-row.level-current { background: alpha(@accent_bg_color, 0.08); }
 .access-menu .level-check { color: @accent_color; }

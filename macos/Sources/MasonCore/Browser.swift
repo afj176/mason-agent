@@ -21,6 +21,10 @@ public enum BrowserCheck {
         public var steps: [Step] = []
         /// What can be clicked or filled, each as "selector | kind | label".
         public var controls: [String] = []
+        /// The page's console messages ("log: …", "warn: …"), at most 50.
+        public var console: [String] = []
+        /// A step asked for a picture of the page.
+        public var wantsScreenshot = false
         /// True when every step did what it was asked and the page raised no script error.
         public var passed: Bool { errors.isEmpty && steps.allSatisfy(\.ok) }
     }
@@ -59,6 +63,7 @@ public enum BrowserCheck {
         <script>window.__masonErrors=[];addEventListener('error',function(e){__masonErrors.push(String(e.message||e)+(e.filename?' at '+e.filename.split('/').pop()+':'+e.lineno:''))});\
         addEventListener('unhandledrejection',function(e){__masonErrors.push('Unhandled rejection: '+String(e.reason))});\
         (function(c){console.error=function(){__masonErrors.push(Array.prototype.map.call(arguments,String).join(' '));c.apply(console,arguments)}})(console.error);\
+        window.__masonConsole=[];['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){if(__masonConsole.length<50)__masonConsole.push(k+': '+Array.prototype.map.call(arguments,String).join(' ').slice(0,300));return o.apply(console,arguments)}});\
         window.alert=function(m){__masonErrors.push('The page opened a dialog: '+m)};window.confirm=function(){return true};window.prompt=function(){return ''};</script>
         <script>\(canvasReadback)</script>
         """
@@ -115,6 +120,25 @@ public enum BrowserCheck {
                 else if (s.action === 'expect_no_text') { r.ok = body().indexOf(String(s.text)) < 0; if (!r.ok) r.detail = 'the page shows it'; }
                 else if (s.action === 'expect_heading') { var want = String(s.text).trim(); r.ok = Array.prototype.slice.call(doc().querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).some(function (e) { return e.getClientRects().length > 0 && String(e.innerText || '').trim() === want; }); if (!r.ok) r.detail = 'no visible heading reads exactly that'; }
                 else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
+                else if (s.action === 'screenshot') { out.screenshot = true; r.ok = true; }
+                else if (s.action === 'scroll') {
+                  if (s.selector || s.text) { var se = find(s); if (!se) throw new Error('nothing on the page matches'); se.scrollIntoView({ block: 'center' }); }
+                  else f.contentWindow.scrollBy(0, Number(s.y) || 600);
+                  await sleep(150); r.ok = true;
+                }
+                else if (s.action === 'press') {
+                  var key = String(s.key || 'Enter'), pt = (s.selector || s.text) ? find(s) : (doc().activeElement || doc().body);
+                  if (!pt) throw new Error('nothing on the page matches');
+                  if (pt.focus) pt.focus();
+                  ['keydown', 'keypress', 'keyup'].forEach(function (type) { pt.dispatchEvent(new KeyboardEvent(type, { key: key, bubbles: true, cancelable: true })); });
+                  if (key === 'Enter' && pt.form && pt.form.requestSubmit) pt.form.requestSubmit();
+                  await sleep(150); await settle(); r.ok = true;
+                }
+                else if (s.action === 'hover') {
+                  var he = find(s); if (!he) throw new Error('nothing on the page matches');
+                  ['mouseover', 'mouseenter', 'mousemove'].forEach(function (type) { he.dispatchEvent(new MouseEvent(type, { bubbles: type !== 'mouseenter' })); });
+                  await sleep(200); r.ok = true;
+                }
                 else if (s.action === 'expect_canvas') {
                   // Give requestAnimationFrame loops time to draw, then count the colours (5 bits a channel, at most 64) each visible canvas shows.
                   await sleep(1500);
@@ -178,13 +202,14 @@ public enum BrowserCheck {
                     r.ok = true; r.detail = actual.slice(0, 160);
                   }
                 }
-                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_canvas or wait');
+                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_canvas, wait, scroll, press, hover or screenshot');
               } catch (error) { r.detail = String(error && error.message || error); }
               out.steps.push(r);
               if (!r.ok) break;
             }
             out.title = doc().title; out.text = String(doc().body.innerText || '').slice(0, 6000);
             out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
+            out.console = (f.contentWindow.__masonConsole || []).slice(0, 50);
             out.controls = Array.prototype.slice.call(doc().querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,textarea,[role=button]')).filter(function (e) { return e.getClientRects().length > 0; }).slice(0, 64).map(function (e) {
               var kind = e.tagName.toLowerCase(), selector = e.id ? '#' + e.id : kind + (e.name ? '[name="' + e.name + '"]' : '');
               return selector + ' | ' + kind + ' | ' + String(e.getAttribute('aria-label') || e.innerText || e.placeholder || e.value || e.name || e.type || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
@@ -369,6 +394,8 @@ public enum BrowserCheck {
         result.text = object["text"] as? String ?? ""
         result.errors = object["errors"] as? [String] ?? []
         result.controls = object["controls"] as? [String] ?? []
+        result.console = object["console"] as? [String] ?? []
+        result.wantsScreenshot = object["screenshot"] as? Bool ?? false
         result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
         if let screenshot {
             // A picture that hangs the same way gets one fresh browser too, on the same terms as above. That second browser
@@ -469,6 +496,7 @@ public enum BrowserCheck {
         var lines = ["\(result.passed ? "PASSED" : "FAILED"): \(page)" + (result.title.isEmpty ? "" : "  ·  title: \(result.title)")]
         for (index, step) in result.steps.enumerated() { lines.append("\(index + 1). \(step.action): \(step.ok ? "ok" : "FAILED" + (step.detail.isEmpty ? "" : " (" + step.detail + ")"))") }
         if !result.errors.isEmpty { lines.append("Script errors:"); lines += result.errors.map { "  " + $0 } }
+        if !result.console.isEmpty { lines.append("Console:"); lines += result.console.map { "  " + $0 } }
         if !result.controls.isEmpty { lines.append("Controls (selector | kind | label):"); lines += result.controls.map { "  " + $0 } }
         lines.append("What the page shows:")
         lines.append(result.text.isEmpty ? "  (nothing)" : result.text)

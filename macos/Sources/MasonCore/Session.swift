@@ -65,6 +65,10 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var clicked: [String]? = nil
     /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session".
     public var allowedBy: String? = nil
+    /// For computer, app_act and request_app_access: one line per action as the thread shows it.
+    public var computer: [ComputerStep]? = nil
+    /// The app those actions were in, for "Used Paint · 4 steps".
+    public var app: String? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }
@@ -309,8 +313,6 @@ public struct Session: Codable, Identifiable {
     public var seenFiles: [String: String]?
     /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
     public var pendingImages: [String]?
-    /// The window of another app the user attached, which Mason may read and, with approval, operate.
-    public var desktop: DesktopWindow?
     /// A note the model suggested with suggest_note, until the user remembers or dismisses it.
     public var suggestedNote: NoteSuggestion?
     /// Set when the latest request ended because the model repeated one call; cleared when the next request starts.

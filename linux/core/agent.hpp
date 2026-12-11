@@ -7,7 +7,7 @@
 #include <map>
 #include <set>
 #include "language.hpp"
-#include "desktop.hpp"
+#include "computer.hpp"
 #include "harness.hpp"
 #include "mcp.hpp"
 #include "network.hpp"
@@ -33,6 +33,8 @@ struct ApprovalRequest {
     /// sandbox?"), with `title` the command as the model wrote it and the first line of `detail` the shell and the
     /// folder ("bash · in src"). Empty for everything else, which is headed "Review <tool>".
     std::string heading = "";
+    /// Computer use's ask (computer-use.md, board A): the app's icon, an icon-theme name or a PNG path, or empty.
+    std::string icon = "";
 };
 
 /// The ask's words for a command (small-model-harness.md §4), the same as Windows.
@@ -61,7 +63,9 @@ struct AgentEvent {
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
     /// `text`, their first bytes). Check: a step Mason takes itself, such as compacting (`id`, `text` its label, `state` running/completed/failed).
     /// Steered: a steering message joined the running request (`text`), before its next model call.
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered } kind;
+    /// Computer: Mason is using an app (`text`, its name) or has stopped using the computer (`text` empty), for the strip
+    /// "Mason is using Paint · Esc to stop" and the CLI's status line (docs/design/computer-use.md §4.5).
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered, Computer } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
@@ -183,12 +187,16 @@ public:
     void set_web(web::Resolve resolve, web::Fetch fetch) { web_resolve_ = std::move(resolve); web_fetch_ = std::move(fetch); }
     void set_reviewer(ChatModel* reviewer) { reviewer_ = reviewer; }
     void set_presenter(std::function<void(const std::string& kind, const std::string& path, int line)> present) { present_ = std::move(present); }
-    /// What reads and operates the attached window. Left unset, it is this computer's accessibility interface.
-    void set_desktop(std::shared_ptr<DesktopAutomation> automation) { desktop_ = std::move(automation); }
-    /// What looks at a picture of the attached window. Left unset, it is the running model, which must take images.
-    void set_vision(std::shared_ptr<DesktopVision> vision) { vision_ = std::move(vision); }
-    /// The window tools a session is offered: none without an attached window, and no acting in a read-only session.
-    static std::vector<ToolSpec> desktop_tools(const Session& session, bool available);
+    /// What sees the screen and makes the input for computer use. Left unset, it is this computer's (X11 or Wayland).
+    void set_computer(std::shared_ptr<computer::Driver> driver) { computer_ = std::move(driver); }
+    /// What describes screenshots for a model that does not read images. Left unset, the Visual verifier role.
+    void set_seer(std::shared_ptr<computer::Seer> seer) { seer_ = std::move(seer); }
+    /// Where screenshots are saved (the CLI's .mason/out). Left unset, a folder of the session in Mason's data folder.
+    void set_computer_shots(const fs::path& folder) { computer_shots_ = folder; }
+    /// For tests: whether the coding model reads images, instead of asking its server.
+    std::optional<bool> reads_images_override;
+    /// The computer use tools a session is offered (docs/design/computer-use.md §11.2): none while it is off.
+    static std::vector<ToolSpec> computer_tools(const Session& session, const fs::path& home, bool available);
     /// What searches code by meaning. Left unset, it is the embeddings server saved in settings, if there is one.
     void set_semantic(std::shared_ptr<SemanticModels> models) { semantic_ = std::move(models); }
     /// True when no background job from the last request is still held.
@@ -339,12 +347,16 @@ private:
     std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<SemanticModels> semantic_;
-    std::shared_ptr<DesktopAutomation> desktop_;
-    std::shared_ptr<DesktopVision> vision_;
-    std::shared_ptr<DesktopAutomation> desktop_automation() const { return desktop_ ? desktop_ : desktop::system(); }
-    /// The controls from the latest observation of the attached window; an action must name one of them.
-    std::vector<DesktopControl> last_observation_;
-    std::optional<std::pair<std::string, std::string>> perform_desktop(const ToolCall& call, const json& arguments, Session& session, const CancelToken& cancel);
+    std::shared_ptr<computer::Driver> computer_;
+    std::shared_ptr<computer::Seer> seer_;
+    fs::path computer_shots_;
+    std::shared_ptr<computer::Driver> computer_driver() const { return computer_ ? computer_ : computer::system(); }
+    /// This request's use of the computer, made at its first computer call and finished when the request ends.
+    std::unique_ptr<computer::Run> computer_run_;
+    Session* computer_session_ = nullptr;
+    /// The caller's stop for the request in progress: Esc stops the run as the Stop button does.
+    CancelToken caller_cancel_;
+    std::string perform_computer(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::shared_ptr<SemanticModels> semantic_models() const;
     /// Follow-ups that arrive while a request runs. Everything here is read and changed under the lock.
     std::mutex inbox_lock_;

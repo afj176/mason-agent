@@ -326,7 +326,7 @@ public enum ScriptOperations {
                 // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true
                 if let visual = values["visual-model"] {
-                    agent.vision = ModelVision(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
+                    agent.seer = VisualRoleSeer(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
                 }
                 await agent.run(&session, request: schema.map { prompt + "\n\n" + ExecOutput.instruction($0) } ?? prompt)
                 var answer = session.turns.last?.answer ?? ""

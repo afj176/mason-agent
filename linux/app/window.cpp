@@ -508,17 +508,10 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     run_queued_.signal_clicked().connect([this] { controller_.run_queued(); });
     waiting_.add_css_class("dim-label");
     waiting_.add_css_class("caption");
-    // The access chip sits in the row; Tools and an attached window live in the "+" menu (access_tools.cpp builds the
-    // chip and Tools; docs/design/access.md).
+    // The access chip sits in the row; Tools lives in the "+" menu (access_tools.cpp builds the chip and Tools;
+    // docs/design/access.md). Computer use has no per-session window to attach: apps are allowed as they are needed.
     build_access();
     build_tools_chip();
-    window_button_.set_label("Window");
-    window_button_.set_tooltip_text("Attach a window of another app so Mason can read its controls and, with your approval each time, operate it");
-    window_list_.set_margin(8);
-    window_popover_.set_child(window_list_);
-    window_button_.set_popover(window_popover_);
-    // The list is read when the menu opens, so it shows the windows that are open now.
-    window_popover_.signal_show().connect([this] { fill_window_list(); });
     // ---- the request box (docs/design/thread-first.md §2): the message, then one row of 28 px controls ----
     {
         auto* menu = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
@@ -570,7 +563,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             Glib::signal_idle().connect_once([this] { choose_images(); });
         });
         menu->append(*image);
-        for (Gtk::MenuButton* chip : {&tools_button_, &window_button_}) {
+        for (Gtk::MenuButton* chip : {&tools_button_}) {
             chip->add_css_class("plus-row");
             chip->set_direction(Gtk::ArrowType::RIGHT);
             menu->append(*chip);
@@ -1105,6 +1098,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     adw_application_window_set_content(window_, GTK_WIDGET(toasts_));
 
     controller_.changed.connect([this] { refresh(); });
+    controller_.computer_changed.connect([this](const std::string& app) { show_strip(app); });
     // With no model to run, say so in a dialog that leads to Models, not in a toast where it is easy to miss.
     controller_.no_model.connect([this] { show_no_model(); });
     controller_.models_requested.connect([this] { show_center("models"); });
@@ -2011,6 +2005,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
 }
 
 Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
+    if (request.tool == "request_app_access" && !request.choices.empty()) return app_access_card(request);
     if (!request.choices.empty()) {
         // The sandbox question: what happened in one line, then one button per choice (docs/design/harness-speed.md §6).
         auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
@@ -2453,7 +2448,6 @@ void MainWindow::refresh_composer() {
     const Session* session = controller_.session();
     const bool was_updating = updating_;
     updating_ = true;
-    window_button_.set_visible(!controller_.running);
     // The context the latest request used, against the model's window when a run reported it: "16k / 32k".
     if (controller_.running && controller_.live_progress.window > 0) context_window_ = controller_.live_progress.window;
     int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
@@ -2512,8 +2506,6 @@ void MainWindow::refresh_composer() {
         draft_.get_buffer()->set_text(controller_.forked_request);
         controller_.forked_request.clear();
     }
-    window_button_.set_label(session && session->desktop ? session->desktop->app : "Window");
-    window_button_.set_sensitive(!controller_.running);
     stop_.set_visible(controller_.running);
     // Stop says what it stops when the running request is not the session in view.
     {
@@ -2562,22 +2554,6 @@ void MainWindow::choose_import(const std::string& workspace) {
             // Cancelled.
         }
     });
-}
-
-void MainWindow::fill_window_list() {
-    clear(window_list_);
-    const Session* session = controller_.session();
-    auto row = [this](const std::string& label, std::function<void()> action) {
-        auto* button = Gtk::make_managed<Gtk::Button>(label);
-        button->add_css_class("flat");
-        if (auto* text = dynamic_cast<Gtk::Label*>(button->get_child())) { text->set_xalign(0); text->set_ellipsize(Pango::EllipsizeMode::END); text->set_max_width_chars(48); }
-        button->signal_clicked().connect([this, action] { window_popover_.popdown(); action(); });
-        window_list_.append(*button);
-    };
-    if (session && session->desktop) row("Detach " + desktop::label(*session->desktop), [this] { controller_.attach_window(std::nullopt); });
-    const std::vector<DesktopWindow> open = controller_.open_windows();
-    if (open.empty()) window_list_.append(*dim_label("No windows of other apps are open."));
-    for (const DesktopWindow& window : open) row(desktop::label(window), [this, window] { controller_.attach_window(window); });
 }
 
 void MainWindow::refresh_plan() {

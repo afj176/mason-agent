@@ -9,9 +9,9 @@ static class CodeNativeChecks
     internal static readonly HashSet<string> PublicTools = new(StringComparer.Ordinal) {
         "list_files","search_files","write_file","search_text","navigate_code","read_file","open_file","create_directory","edit_file","apply_edits","apply_patch",
         "create_file","replace_file","run_command","run_shell","open_preview","ask_user","request_access","enable_tools",
-        "inspect_symbol","computer_use","desktop_observe","desktop_act","start_job","poll_job","stop_job","run_workflow",
+        "inspect_symbol","browse_page","computer","app_find","app_act","request_app_access","start_job","poll_job","stop_job","run_workflow",
         "repository_map","start_terminal","terminal_input","terminal_status","terminal_stop","mcp_resources","mcp_read","read_documentation",
-        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","desktop_visual","delegate_readonly","delegate_task","semantic_search","suggest_note","update_plan","web_fetch","web_search","check_page"
+        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","delegate_readonly","delegate_task","semantic_search","suggest_note","update_plan","web_fetch","web_search","check_page"
     };
     public static async Task Replay(string original,string destination)
     {

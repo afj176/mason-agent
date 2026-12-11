@@ -588,9 +588,13 @@ void SettingsPage::refresh() {
     for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + "|";
     for (const auto& [name, offered] : c.mcp_offered) print += name + std::to_string(offered.size()) + "|";
     for (const Schedule& schedule : all_schedules) print += schedule.id + (schedule.enabled ? "1" : "0") + schedule.last_outcome + std::to_string(schedule.last_run) + "|";
+    const computer::Settings computer_use = c.computer_settings();
+    print += std::string("cu:") + (computer_use.enabled ? "1" : "0") + (computer_use.show_hidden_after ? "1" : "0");
+    for (const auto& entry : computer_use.always_allowed) print += "a:" + entry.id + "|";
+    for (const auto& entry : computer_use.denied) print += "d:" + entry.id + "|";
     if (print == shown_) return;
     shown_ = print;
-    delivery_group_ = task_group_ = nullptr;
+    delivery_group_ = task_group_ = computer_group_ = nullptr;
     // A switch flipped on the page rebuilds it; the page stays where it was scrolled.
     const double scrolled = get_vadjustment()->get_value();
     clear(content_);
@@ -605,6 +609,39 @@ void SettingsPage::refresh() {
         c.changed.emit();
     };
     const std::string project = workspace.empty() ? "" : fs::path(workspace).filename().string();
+
+    // ---- computer use (docs/design/computer-use.md §4.1, board B) ----
+    {
+        AdwPreferencesGroup* computer_group = group(content_, "Computer use", "");
+        computer_group_ = GTK_WIDGET(computer_group);
+        AdwActionRow* on = row(computer_group, computer::kSettingsSwitch, computer::kSettingsDetail);
+        toggle(on, computer_use.enabled, computer::kSettingsSwitch, [&c](bool active) { Glib::signal_idle().connect_once([&c, active] { c.set_computer_enabled(active); }); });
+        AdwPreferencesGroup* always = group(content_, "Always-allowed apps", "");
+        if (computer_use.always_allowed.empty()) row(always, "No apps yet", "Choose Always allow when Mason asks to use an app.");
+        for (const auto& entry : computer_use.always_allowed) {
+            AdwActionRow* line = row(always, entry.name, "");
+            adw_action_row_add_prefix(line, GTK_WIDGET(app_mark(computer::icon_of(entry.id), entry.name, 24)->gobj()));
+            const std::string id = entry.id;
+            button(line, "Remove", [&c, id] { Glib::signal_idle().connect_once([&c, id] { c.forget_computer_app(id, false); }); });
+        }
+        AdwPreferencesGroup* denied = group(content_, "Denied apps", computer::kDeniedDetail);
+        if (computer_use.denied.empty()) row(denied, "No apps", "Add one with /computer deny NAME in mason.");
+        for (const auto& entry : computer_use.denied) {
+            AdwActionRow* line = row(denied, entry.name, "");
+            adw_action_row_add_prefix(line, GTK_WIDGET(app_mark(computer::icon_of(entry.id), entry.name, 24)->gobj()));
+            const std::string id = entry.id;
+            button(line, "Remove", [&c, id] { Glib::signal_idle().connect_once([&c, id] { c.forget_computer_app(id, true); }); });
+        }
+        AdwPreferencesGroup* hidden = group(content_, "", "");
+        AdwActionRow* again = row(hidden, computer::kShowHidden, computer::kShowHiddenDetail);
+        toggle(again, computer_use.show_hidden_after, computer::kShowHidden, [&c](bool active) { Glib::signal_idle().connect_once([&c, active] { c.set_show_hidden_after(active); }); });
+        // On Wayland the desktop's own screen-share and remote-control prompt appears the first time.
+        const char* type = std::getenv("XDG_SESSION_TYPE");
+        if (type && std::string(type) == "wayland") {
+            AdwPreferencesGroup* note = group(content_, "", "");
+            row(note, "Wayland", "The first time Mason uses an app, your desktop asks to share the screen and allow remote control. Its answer is kept.");
+        }
+    }
 
     // ---- saved approvals ----
     AdwPreferencesGroup* approvals = group(content_, "Saved approvals", workspace.empty() ? "Open a project to see the rules saved for it."
@@ -1337,7 +1374,7 @@ void SettingsPage::show_section(const std::string& section) {
     GtkWidget* page = GTK_WIDGET(page_.gobj());
     const Glib::RefPtr<Gtk::Adjustment> adjustment = get_vadjustment();
     add_tick_callback([this, section, page, adjustment, frames](const Glib::RefPtr<Gdk::FrameClock>&) {
-        GtkWidget* target = section == "background" ? task_group_ : delivery_group_;
+        GtkWidget* target = section == "background" ? task_group_ : section == "computer-use" ? computer_group_ : delivery_group_;
         graphene_rect_t bounds;
         if (target && adjustment->get_upper() > 0 && gtk_widget_compute_bounds(target, page, &bounds)) {
             adjustment->set_value(std::max(0.0, static_cast<double>(bounds.origin.y) + page_.get_margin_top() - 12));

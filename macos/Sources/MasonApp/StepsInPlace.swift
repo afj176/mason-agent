@@ -218,6 +218,8 @@ struct StepOpenedView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12).padding(.vertical, 10)
             .background(Color(red: 0.12, green: 0.11, blue: 0.10), in: RoundedRectangle(cornerRadius: 8))
+        case .computer(let steps):
+            ComputerStepsView(steps: steps)
         case .reads(let lines), .page(let lines), .text(let lines):
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, text in

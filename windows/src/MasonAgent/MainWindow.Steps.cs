@@ -62,6 +62,7 @@ public sealed partial class MainWindow
             CodeStepKind.Command => (">_", "TextFillColorSecondaryBrush", true),
             CodeStepKind.Browser => ("◎", "SystemFillColorSuccessBrush", false),
             CodeStepKind.Helper => ("◇", "TextFillColorSecondaryBrush", false),
+            CodeStepKind.Computer => ("▣", "TextFillColorSecondaryBrush", false),
             _ => ("•", "TextFillColorTertiaryBrush", false)
         };
         if (step.Failed) glyphBrush = "SystemFillColorCriticalBrush";
@@ -151,6 +152,8 @@ public sealed partial class MainWindow
                 if (searchFailure != null) lines.Add(searchFailure.Result);
                 return DetailLines(lines, searchFailure == null ? null : ("Search settings", () => openTab("settings", "web-search")));
             }
+            case CodeStepKind.Computer:
+                return ComputerStepDetail(calls);
             case CodeStepKind.Browser:
             {
                 var lines = step.Paths.Select(p => p).ToList();

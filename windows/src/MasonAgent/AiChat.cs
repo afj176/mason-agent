@@ -108,7 +108,7 @@ public sealed class ChatGenerationOptions
         body["messages"] = messages.Select(m =>
         {
             var message=new Dictionary<string,object?> { ["role"]=m.Role,["content"]=m.Content };
-            if(m.Jpeg!=null)message["content"]=new object[]{new{type="text",text=m.Content},new{type="image_url",image_url=new{url="data:image/jpeg;base64,"+m.Jpeg}}};
+            if(m.Jpeg!=null)message["content"]=new object[]{new{type="text",text=m.Content},new{type="image_url",image_url=new{url=(m.Jpeg.StartsWith("iVBOR",StringComparison.Ordinal)?"data:image/png;base64,":"data:image/jpeg;base64,")+m.Jpeg}}};
             // Pictures the coding run attached (read_file of an image, harness-parity §13), as data URLs.
             else if(m.Images is {Count:>0} images)message["content"]=new object[]{new{type="text",text=m.Content}}.Concat(images.Select(url=>(object)new{type="image_url",image_url=new{url}})).ToArray();
             if(m.ReasoningContent!=null)message["reasoning_content"]=m.ReasoningContent;

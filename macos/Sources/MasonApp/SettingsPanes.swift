@@ -215,7 +215,7 @@ struct ToolsPane: View {
         case "workflows": return "Workflows and skills"
         case "jobs": return "Background programs"
         case "browser": return "Browser"
-        case "desktop": return "Other apps' windows"
+        case "computer": return "Computer use"
         case "mcp": return "MCP"
         case "web": return "Web"
         default: return group

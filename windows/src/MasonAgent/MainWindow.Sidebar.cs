@@ -303,7 +303,7 @@ public sealed partial class MainWindow
 
     // ── Settings, in the centre ───────────────────────────────────────────────────────────────────────
 
-    /// <summary>Settings opens in the centre: Appearance and motion, Coding (when Mason changes files), Web search, then General.</summary>
+    /// <summary>Settings opens in the centre: Appearance and motion, Coding (when Mason changes files), Web search, Computer use, then General.</summary>
     FrameworkElement BuildSettingsPage()
     {
         var appearance = new StackPanel { Spacing = 8, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Left };
@@ -364,8 +364,10 @@ public sealed partial class MainWindow
         coding.Children.Add(limitWords);
 
         var webSearch = WebSearchSettings();
+        // computer-use.md board B: Settings › Computer use, after web search.
+        var computer = ComputerUseSettings();
         var general = GeneralSettings(); general.Margin = new Thickness(0, 16, 0, 0);
-        var page = SettingsPage(PageHeader("Settings", "Appearance, how Mason changes files, web search, and updates"), appearance, coding, webSearch, general);
+        var page = SettingsPage(PageHeader("Settings", "Appearance, how Mason changes files, web search, computer use, and updates"), appearance, coding, webSearch, computer, general);
         page.Margin = new Thickness(24, 16, 24, 12);
         return page;
     }

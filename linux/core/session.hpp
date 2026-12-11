@@ -178,12 +178,6 @@ struct ReviewComment {
     std::string quote, note;
 };
 
-/// A window of another app, as the user attached it to a session.
-struct DesktopWindow {
-    int pid = 0;
-    std::string app, title;
-};
-
 struct MilestoneReceipt {
     std::string id = new_id();
     std::string at = now_iso();
@@ -255,8 +249,6 @@ struct Session {
     std::vector<PlanStep> plan_steps;
     /// Pictures that go with the next request (mason exec -i), as data: addresses. Not saved.
     std::vector<std::string> pending_images;
-    /// The window of another app the user attached, which Mason may read and, with approval, operate.
-    std::optional<DesktopWindow> desktop;
     /// Set when the latest request ended because the model repeated a tool call.
     std::optional<RepeatStop> repeat_stop;
     /// How the latest request ended; empty while one runs and in sessions saved before endings existed.

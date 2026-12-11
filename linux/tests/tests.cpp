@@ -2252,6 +2252,22 @@ static void test_browser() {
     const browser::Result broken = browser::run(workspace, "site/broken.html");
     CHECK(!broken.passed() && broken.errors.size() == 1 && broken.errors[0].find("missing") != std::string::npos && broken.text.find("Shown") != std::string::npos);
 
+    // Scroll, press a key, hover, the console, and a picture of the page (computer-use.md §6).
+    box.write("site/keys.html", "<!DOCTYPE html><title>Keys</title><input id=\"q\"><p id=\"said\">none</p><button id=\"tip\">Tip</button><p id=\"hint\"></p>"
+                                "<div style=\"height:3000px\"></div><p id=\"end\">The end</p>"
+                                "<script>console.log('ready', 1);console.warn('careful');document.getElementById('q').addEventListener('keydown',function(e){document.getElementById('said').textContent='key '+e.key});"
+                                "document.getElementById('tip').addEventListener('mouseover',function(){document.getElementById('hint').textContent='hovered'});"
+                                "window.addEventListener('scroll',function(){document.title='Scrolled'})</script>");
+    const fs::path picture = box.base / "page.png";
+    const json more = json::array({{{"action", "press"}, {"selector", "#q"}, {"key", "Escape"}}, {{"action", "expect_text"}, {"text", "key Escape"}}, {{"action", "hover"}, {"selector", "#tip"}},
+                                   {{"action", "expect_text"}, {"text", "hovered"}}, {{"action", "scroll"}, {"selector", "#end"}}, {{"action", "screenshot"}}});
+    CHECK(browser::wants_screenshot(more) && !browser::wants_screenshot(steps));
+    const browser::Result keyed = browser::run(workspace, "site/keys.html", more, nullptr, picture);
+    CHECK(keyed.passed() && keyed.steps.size() == 6);
+    CHECK(keyed.console == (std::vector<std::string>{"log: ready 1", "warn: careful"}) && browser::report(keyed, "site/keys.html").find("Console:") != std::string::npos);
+    std::error_code no_picture;
+    CHECK(fs::exists(picture, no_picture) && read_file(picture).substr(1, 3) == "PNG");
+
     // The agent asks before opening a page outside Auto, and reports a failing page as failed.
     SessionStore store(box.home);
     Session session = store.create(workspace.root(), Permission::ReviewEdits);
@@ -2527,166 +2543,361 @@ static void test_transformers() {
     unsetenv("MASON_DATA_HOME");
 }
 
-/// A window with a text field, a button and a label that shows what was last saved.
-struct FakeDesktop : DesktopAutomation {
-    bool trusted = true;
-    std::string field, saved;
-    std::vector<std::string> acted;
-    DesktopWindow window{42, "Notes", "Shopping"};
-    std::string unavailable() override { return trusted ? "" : "The accessibility service is not answering."; }
-    std::vector<DesktopWindow> windows() override { return {DesktopWindow{43, "Calculator", "Calculator"}, window}; }
-    std::vector<DesktopControl> observe(const DesktopWindow&) override {
-        return {{"c1", "text", "Item", field, false, true}, {"c2", "push button", "Save", "", true, false}, {"c3", "label", "", saved.empty() ? "Nothing saved" : "Saved " + saved, false, false}};
+/// A screen of 2560 × 1600 with four apps side by side, for computer use: Paint (Full) on the left, a terminal (click
+/// only) top right, a browser (view only) bottom right, and a corner of Mason's own window.
+struct FakeComputer : computer::Driver {
+    struct Window {
+        computer::App app;
+        computer::Rect place;
+    };
+    std::vector<Window> windows;
+    computer::Image screen{2560, 1600, std::string(2560 * 1600 * 3, '\x80')};
+    std::vector<std::string> log;
+    std::string typed, clipboard;
+    std::string focus = "paint";
+    bool password = false, hidden = false, restored = false;
+    std::function<void()> escape;
+    FakeComputer() {
+        computer::App paint{"org.example.Paint.desktop", "Paint"};
+        paint.icon = "applications-graphics";
+        computer::App terminal{"org.example.Terminal.desktop", "Terminal"};
+        computer::classify(terminal, "System;TerminalEmulator;", "");
+        computer::App browser{"org.example.Browser.desktop", "Browser"};
+        computer::classify(browser, "Network;WebBrowser;", "x-scheme-handler/https;");
+        computer::App mason{"site.masonagent.MasonAgent.desktop", "Mason"};
+        mason.mason = true;
+        windows = {{paint, {0, 0, 1280, 1600}}, {terminal, {1280, 0, 1280, 800}}, {browser, {1280, 800, 1280, 800}}, {mason, {0, 1400, 400, 200}}};
     }
-    void act(const DesktopWindow&, const std::string& control, const std::string& operation, const std::string& value) override {
-        acted.push_back(operation + " " + control + " " + value);
-        if (control == "c1") field = value; else saved = field;
+    std::string unavailable() override { return ""; }
+    std::vector<computer::Display> displays() override {
+        computer::Display whole;
+        whole.width = 2560;
+        whole.height = 1600;
+        return {whole};
     }
-    /// The window's picture changes whenever something is drawn on its canvas.
-    int strokes = 0;
-    std::optional<DesktopFrame> frame(const DesktopWindow&) override { return DesktopFrame{200, 100, "picture " + std::to_string(strokes)}; }
-    void pointer(const DesktopWindow&, const std::string& action, int x, int y, int end_x, int end_y) override {
-        const std::string at = std::to_string(x) + "," + std::to_string(y);
-        acted.push_back(action == "drag" ? "drag " + at + " to " + std::to_string(end_x) + "," + std::to_string(end_y) : "click " + at);
-        strokes++;
+    computer::Image capture(const computer::Display&, const std::function<bool(const computer::App&)>& shown) override {
+        computer::Image out = screen;
+        for (const Window& window : windows) {
+            if (shown(window.app)) continue;
+            for (int y = window.place.y; y < window.place.y + window.place.height; y++) {
+                for (int x = window.place.x; x < window.place.x + window.place.width; x++) out.rgb[(static_cast<size_t>(y) * 2560 + x) * 3] = 0x3a;
+            }
+        }
+        return out;
+    }
+    std::optional<computer::App> app_at(int x, int y) override {
+        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+            if (it->place.contains(x, y)) return it->app;
+        }
+        return std::nullopt;
+    }
+    std::optional<computer::App> focused() override {
+        for (const Window& window : windows) {
+            if (to_lower(window.app.name) == focus) return window.app;
+        }
+        return std::nullopt;
+    }
+    std::optional<computer::App> find_app(const std::string& name) override {
+        for (const Window& window : windows) {
+            if (to_lower(window.app.name) == to_lower(name)) return window.app;
+        }
+        if (to_lower(name) == "mail") return computer::App{"org.example.Mail.desktop", "Mail"};
+        return std::nullopt;
+    }
+    std::pair<int, int> pointer() override { return {200, 300}; }
+    void move(int x, int y) override { log.push_back("move " + std::to_string(x) + "," + std::to_string(y)); }
+    void button(int which, bool down) override { log.push_back("button " + std::to_string(which) + (down ? " down" : " up")); }
+    void wheel(const std::string& direction, int notches) override { log.push_back("wheel " + direction + " " + std::to_string(notches)); }
+    void key(const std::string& keysym, bool down) override { log.push_back("key " + keysym + (down ? " down" : " up")); }
+    void type(const std::string& text) override {
+        typed += text;
+        if (text == "stop now" && escape) escape();
+    }
+    bool focus_is_password() override { return password; }
+    std::string name_at(int x, int y) override { return x >= 200 && x < 400 && y >= 200 && y < 400 ? "Rectangle" : ""; }
+    bool hide_except(const std::function<bool(const computer::App&)>&) override { hidden = true; return true; }
+    void restore() override { restored = true; }
+    std::string read_clipboard() override { return clipboard; }
+    void write_clipboard(const std::string& text) override { clipboard = text; }
+    bool watch_escape(std::function<void()> pressed) override { escape = std::move(pressed); return true; }
+    void unwatch_escape() override { escape = nullptr; }
+    std::vector<computer::Control> controls(const computer::App& app) override {
+        if (app.name != "Paint") return {};
+        computer::Control save{"c1", "push button", "Save", "", true, false, false, {800, 800, 200, 80}};
+        computer::Control secret{"c2", "password text", "Password", "hunter2", false, true, true, {800, 1000, 400, 60}};
+        return {save, secret};
+    }
+    void act(const computer::App&, const computer::Control& control, const std::string& operation, const std::string& value) override { log.push_back("act " + control.id + " " + operation + " " + value); }
+};
+
+/// Says what a screenshot shows and where a target is, for a model that does not read images.
+struct FakeSeer : computer::Seer {
+    std::vector<std::string> asked;
+    std::string describe(const std::string& png, int width, int height, const CancelToken&) override {
+        asked.push_back("describe " + std::to_string(width) + "x" + std::to_string(height) + (png.substr(1, 3) == "PNG" ? " png" : ""));
+        return "A drawing app with a Rectangle tool at the top left.";
+    }
+    std::optional<std::pair<int, int>> locate(const std::string&, int, int, const std::string& target, const CancelToken&) override {
+        asked.push_back("locate " + target);
+        if (target == "the Rectangle tool") return std::make_pair(150, 150);
+        return std::nullopt;
     }
 };
 
-/// Answers about a picture from a script. `draws` makes the window change while the model is looking.
-struct ScriptedVision : DesktopVision {
-    std::deque<std::string> replies;
-    FakeDesktop* draws = nullptr;
-    PixelDecision see(const std::string&, const DesktopFrame& frame, const CancelToken&) override {
-        if (draws) draws->strokes++;
-        const std::string reply = replies.front();
-        replies.pop_front();
-        return desktop::parse_decision(reply, frame);
-    }
-};
-
-static void test_desktop_vision() {
-    Sandbox box;
-    SessionStore store(box.home);
-    Session session = store.create(Workspace(box.project.string()).root(), Permission::Auto);
-    auto desktop = std::make_shared<FakeDesktop>();
-    session.desktop = desktop->window;
-    const DesktopFrame frame{200, 100, "x"};
+static void test_computer_use_engine() {
     using Names = std::vector<std::string>;
+    // Kinds of app come from the .desktop file's categories, never from a list of names (§4.2).
+    computer::App app{"x.desktop", "X"};
+    computer::classify(app, "Network;WebBrowser;", "");
+    CHECK(app.level == computer::Level::View && app.warning.empty() && computer::limit_line(app) == "View only: Mason can see X but not click or type.");
+    computer::classify(app, "System;TerminalEmulator;", "");
+    CHECK(app.level == computer::Level::Click && app.warning == computer::kWarnCommands && computer::limit_line(app) == "Click only: Mason can click and scroll here, not type.");
+    computer::classify(app, "Development;IDE;TextEditor;", "");
+    CHECK(app.level == computer::Level::Click);
+    computer::classify(app, "GNOME;GTK;Utility;TextEditor;", "text/plain;");
+    CHECK(app.level == computer::Level::Full && app.warning.empty() && computer::limit_line(app).empty());
+    computer::classify(app, "GNOME;GTK;Utility;Core;FileManager;", "inode/directory;application/x-7z-compressed;");
+    CHECK(app.level == computer::Level::Full && app.warning == computer::kWarnFiles);
+    computer::classify(app, "GTK;Settings;DesktopSettings;", "");
+    CHECK(app.warning == computer::kWarnSettings);
 
-    // The model's reply is read strictly: a point outside the picture is refused.
-    const PixelDecision read = desktop::parse_decision(R"(Sure: {"observation": "A red circle", "action": "click", "x": 40.4, "y": 20})", frame);
-    CHECK(read.action == "click" && read.x == 40 && read.y == 20 && read.observation == "A red circle");
-    CHECK_THROWS(desktop::parse_decision(R"({"action": "click", "x": 400, "y": 20, "observation": ""})", frame));
-    CHECK_THROWS(desktop::parse_decision(R"({"action": "drag", "x": 4, "y": 2, "endX": 4, "endY": 200, "observation": ""})", frame));
-    CHECK_THROWS(desktop::parse_decision(R"({"action": "type", "observation": ""})", frame));
-    CHECK_THROWS(desktop::parse_decision("I cannot see images.", frame));
-    CHECK(desktop::vision_prompt("Find the circle", frame).find("200 by 100 pixels") != std::string::npos);
+    // Keys read the same on every platform; on Linux cmd is Ctrl (§1).
+    CHECK(computer::keysyms("ctrl+s") == (Names{"Control_L", "s"}) && computer::keysyms("cmd+S") == (Names{"Control_L", "s"}) && computer::keysyms("Return") == (Names{"Return"}));
+    CHECK(computer::keysyms("shift+alt+F4") == (Names{"Shift_L", "Alt_L", "F4"}) && computer::keysyms("ctrl++") == (Names{"Control_L", "+"}) && computer::keysyms("pageup") == (Names{"Prior"}));
+    CHECK_THROWS(computer::keysyms(""));
+    CHECK(computer::key_label("ctrl+s") == "Ctrl+S" && computer::key_label("Return") == "Return" && computer::key_label("cmd+shift+z") == "Ctrl+Shift+Z");
 
-    // A picture is a real PNG: its signature, a header with the size, and the pixels stored whole.
-    const std::string png = desktop::encode_png(2, 1, std::string("\xff\x00\x00\x00\xff\x00", 6));
-    CHECK(png.substr(0, 8) == std::string("\x89PNG\r\n\x1a\n", 8) && png.substr(12, 4) == "IHDR" && png.substr(16, 8) == std::string("\0\0\0\x02\0\0\0\x01", 8));
-    CHECK(png.find(std::string("\x00\xff\x00\x00\x00\xff\x00", 7)) != std::string::npos && png.substr(png.size() - 8, 4) == "IEND");
+    // Pictures fit inside 1280 × 800 keeping their shape, never scaled up (§3); a PNG is a PNG.
+    const computer::Image big{2560, 1600, std::string(2560 * 1600 * 3, '\x10')};
+    const computer::Image fitted = computer::fit(big, 1280, 800);
+    CHECK(fitted.width == 1280 && fitted.height == 800 && fitted.rgb.size() == 1280u * 800 * 3 && fitted.rgb[0] == '\x10');
+    CHECK(computer::fit(computer::Image{3000, 1000, std::string(3000 * 1000 * 3, 'a')}, 1280, 800).height == 427);
+    CHECK(computer::fit(computer::Image{800, 600, std::string(800 * 600 * 3, 'a')}, 1280, 800).width == 800);
+    const std::string png = computer::encode_png(computer::Image{2, 1, std::string("\xff\x00\x00\x00\xff\x00", 6)});
+    CHECK(png.substr(0, 8) == std::string("\x89PNG\r\n\x1a\n", 8) && png.substr(12, 4) == "IHDR" && png.substr(16, 8) == std::string("\0\0\0\x02\0\0\0\x01", 8) && png.substr(png.size() - 8, 4) == "IEND");
+    computer::Image changed = fitted;
+    CHECK(computer::patch_difference(fitted, changed, 100, 100) == 0);
+    for (int y = 70; y < 130; y++) for (int x = 70; x < 130; x++) changed.rgb[(static_cast<size_t>(y) * 1280 + x) * 3] = '\xff';
+    CHECK(computer::patch_difference(fitted, changed, 100, 100) > 12 && computer::patch_difference(fitted, changed, 600, 600) == 0);
+    CHECK(computer::crop(big, 2500, 1500, 100, 200).width == 60 && computer::crop(big, 2500, 1500, 100, 200).height == 100);
 
-    const auto look = [](const char* task) { return call("desktop_visual", {{"task", task}}); };
-    auto vision = std::make_shared<ScriptedVision>();
-    vision->replies = {R"({"observation": "A chart with three bars", "action": "none"})", R"({"observation": "A canvas with a red circle at the left", "action": "click", "x": 40, "y": 20})",
-                       R"({"observation": "The circle", "action": "drag", "x": 40, "y": 20, "endX": 150, "endY": 60})", R"({"observation": "A Clear button", "action": "click", "x": 10, "y": 10})",
-                       R"({"observation": "The canvas", "action": "click", "x": 5, "y": 5})"};
-    ScriptedModel model;
-    model.replies = {look("What does the chart show?"), look("Click the red circle"), look("Drag the circle to the right"), look("Click Clear"), look("Click the corner"), say("Done.")};
-    Names asked;
-    std::deque<bool> answers = {true, true, false, true};
-    Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request.title + " | " + split(request.detail, '\n').front()); const bool answer = answers.front(); answers.pop_front(); return answer; },
-                [](const AgentEvent&) {});
-    agent.set_desktop(desktop);
-    agent.set_vision(vision);
-    agent.run(session, "Use the drawing app");
-    Names states;
-    for (const Activity& activity : session.activities) states.push_back(activity.state);
-    CHECK(states == (Names{"completed", "completed", "completed", "denied", "completed"}));
-    CHECK(session.activities[0].result == "Seen in Notes — Shopping: A chart with three bars");  // looking needs no approval
-    // Every click and drag asks, even in Auto.
-    CHECK(asked == (Names{"Click at (40, 20) in Notes — Shopping | The vision model saw: A canvas with a red circle at the left", "Drag from (40, 20) to (150, 60) in Notes — Shopping | The vision model saw: The circle",
-                          "Click at (10, 10) in Notes — Shopping | The vision model saw: A Clear button", "Click at (5, 5) in Notes — Shopping | The vision model saw: The canvas"}));
-    CHECK(desktop->acted == (Names{"click 40,20", "drag 40,20 to 150,60", "click 5,5"}));  // the declined click was not made
-    CHECK(starts_with(session.activities[1].result, "Click at (40, 20) was made.") && session.activities[1].result.find("c2 · push button · Save") != std::string::npos);
-
-    // A window that changed between the look and the approval is left alone.
-    const Names before = desktop->acted;
-    auto shifting = std::make_shared<ScriptedVision>();
-    shifting->replies = {R"({"observation": "A button", "action": "click", "x": 1, "y": 1})"};
-    shifting->draws = desktop.get();
-    ScriptedModel second;
-    second.replies = {look("Click the button"), say("It changed.")};
-    Agent changed(store, second, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
-    changed.set_desktop(desktop);
-    changed.set_vision(shifting);
-    changed.run(session, "Again");
-    CHECK(session.activities.back().state == "failed" && session.activities.back().result.find("The window changed before the click could be made") != std::string::npos);
-    CHECK(desktop->acted == before);  // nothing was clicked
-
-    // A read-only session may look, and is told what was seen, but may not click.
-    session.permission = Permission::ReadOnly;
-    session.ask_only = true;
-    auto last = std::make_shared<ScriptedVision>();
-    last->replies = {R"({"observation": "A big button", "action": "click", "x": 3, "y": 3})"};
-    ScriptedModel third;
-    third.replies = {look("Click it"), say("Read-only.")};
-    Agent reading(store, third, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
-    reading.set_desktop(desktop);
-    reading.set_vision(last);
-    reading.run(session, "Look");
-    CHECK(session.activities.back().state == "failed" && session.activities.back().result.find("The model saw: A big button") != std::string::npos && desktop->acted == before);
-}
-
-static void test_desktop() {
+    // The settings file (§11.1): a missing file is all defaults; /computer reads and changes it.
     Sandbox box;
-    SessionStore store(box.home);
-    Session session = store.create(Workspace(box.project.string()).root(), Permission::Auto);
-    auto desktop = std::make_shared<FakeDesktop>();
+    computer::Settings settings = computer::Settings::load(box.home);
+    CHECK(!settings.enabled && settings.always_allowed.empty() && settings.denied.empty() && settings.show_hidden_after);
+    CHECK(computer::command("", box.home) == "Computer use: off\nAlways allowed: none\nDenied: none");
+    CHECK(computer::command("on", box.home) == "Computer use: on" && computer::Settings::load(box.home).enabled);
+    settings = computer::Settings::load(box.home);
+    settings.always_allowed.push_back({"org.example.Paint.desktop", "Paint"});
+    settings.denied.push_back({"org.example.Mail.desktop", "Mail"});
+    settings.save(box.home);
+    const json stored = json::parse(read_file(box.home / "computer-use.json"));
+    CHECK(stored["enabled"] == true && stored["alwaysAllowed"][0]["id"] == "org.example.Paint.desktop" && stored["denied"][0]["name"] == "Mail" && stored["showHiddenAppsAfter"] == true);
+    CHECK(computer::command("", box.home) == "Computer use: on\nAlways allowed: Paint\nDenied: Mail");
+    CHECK(computer::command("forget paint", box.home) == "Forgot paint." && computer::Settings::load(box.home).always_allowed.empty());
+    CHECK_THROWS(computer::command("forget Nothing", box.home));
+    CHECK(computer::command("off", box.home) == "Computer use: off");
+
+    // The tools (§11.2): none while off, only looking at Plan.
     const auto names = [](const std::vector<ToolSpec>& tools) {
-        std::vector<std::string> found;
+        Names found;
         for (const ToolSpec& tool : tools) found.push_back(tool.name);
         return found;
     };
+    CHECK(computer::tools(false, false).empty());
+    CHECK(names(computer::tools(true, false)) == (Names{"computer", "app_find", "app_act", "request_app_access"}));
+    CHECK(names(computer::tools(true, true)) == (Names{"computer", "app_find", "request_app_access"}));
+    CHECK(computer::tools(true, true)[0].parameters["properties"]["actions"]["items"]["properties"]["action"]["enum"] == json({"screenshot", "zoom", "cursor_position", "switch_display"}));
+    CHECK(computer::tools(true, false)[0].description == "See the screen and use apps the user allowed: click, type, press keys, scroll. Coordinates are pixels of the latest screenshot.");
+    CHECK(computer::tools(true, false)[0].parameters["properties"]["actions"]["maxItems"] == 16);
+
+    // The lock (§4.5): held by a live process, freed when that process is gone.
+    CHECK(computer::take_lock(box.home, "s1") && computer::lock_holder(box.home)->session == "s1");
+    CHECK(computer::take_lock(box.home, "s1") && !computer::take_lock(box.home, "s2"));
+    computer::release_lock(box.home, "s1");
+    CHECK(!computer::lock_holder(box.home));
+    write_file_atomic(box.home / "computer-use.lock", json{{"pid", 999999}, {"session", "gone"}}.dump());
+    CHECK(!computer::lock_holder(box.home) && computer::take_lock(box.home, "s3"));
+    computer::release_lock(box.home, "s3");
+
+    // The words (§11.3).
+    CHECK(computer::not_allowed("Paint") == "Paint is not allowed this session. Call request_app_access first.");
+    CHECK(computer::screen_changed(4, 5) == "The screen changed under (4, 5). Take a new screenshot." && computer::outside(4, 5) == "(4, 5) is outside the screenshot.");
+    CHECK(computer::status_line("Paint") == "● Mason is using Paint · Esc to stop" && computer::used_label("Paint", 3) == "Used Paint · 3 steps" && computer::used_label("Paint", 1) == "Used Paint · 1 step");
+}
+
+static void test_computer_use_agent() {
     using Names = std::vector<std::string>;
+    Sandbox box;
+    SessionStore store(box.home);
+    Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
+    auto driver = std::make_shared<FakeComputer>();
+    std::vector<std::string> icons;
+    const auto run = [&](ScriptedModel& model, const std::string& request, std::deque<int> answers, Names* asked = nullptr, bool images = true) {
+        Agent agent(store, model,
+                    [&](const ApprovalRequest& request) {
+                        icons.push_back(request.icon);
+                        if (asked) asked->push_back(request.title + (request.detail.empty() ? "" : " | " + replace_all(request.detail, "\n", " | ")));
+                        const int answer = answers.empty() ? -1 : answers.front();
+                        if (!answers.empty()) answers.pop_front();
+                        if (request.chosen && answer >= 0) *request.chosen = answer;
+                        return answer >= 0 && answer + 1 < static_cast<int>(request.choices.size());
+                    },
+                    [](const AgentEvent&) {});
+        agent.set_computer(driver);
+        agent.reads_images_override = images;
+        agent.set_computer_shots(box.base / "shots");
+        agent.run(session, request);
+    };
+    const auto actions = [](json list) { return call("computer", {{"actions", list}}); };
+    const auto last = [&]() -> const Activity& { return session.activities.back(); };
 
-    // Attaching is the user's act; without a window the tools are not offered.
-    CHECK(Agent::desktop_tools(session, true).empty());
-    CHECK(starts_with(desktop::command("", session, desktop), "1. Calculator\n2. Notes — Shopping\nAttach one with /window NUMBER."));
-    CHECK_THROWS(desktop::command("9", session, desktop));
-    CHECK(starts_with(desktop::command("2", session, desktop), "Attached Notes — Shopping."));
-    CHECK(names(Agent::desktop_tools(session, true)) == (Names{"desktop_observe", "desktop_visual", "desktop_act"}) && Agent::desktop_tools(session, false).empty());
-    desktop->trusted = false;
-    CHECK_THROWS(desktop::command("", session, desktop));  // a missing service is said plainly
-    desktop->trusted = true;
-    store.save(session);
-    CHECK(SessionStore(box.home).sessions().front().desktop && SessionStore(box.home).sessions().front().desktop->title == "Shopping");
+    // While computer use is off the tools are not offered, and the model is told where to turn it on.
+    ScriptedModel off;
+    off.replies = {say("It is off.")};
+    run(off, "Use the drawing app on my computer", {});
+    CHECK(std::find(off.seen_tools[0].begin(), off.seen_tools[0].end(), "computer") == off.seen_tools[0].end());
+    CHECK(off.seen[0].back().content.find(computer::kOff) != std::string::npos);
 
-    const auto act = [](const char* operation, const char* id, const char* value) { return call("desktop_act", {{"operation", operation}, {"id", id}, {"value", value}}); };
-    ScriptedModel model;
-    model.replies = {act("set", "c1", "Milk"), call("desktop_observe", json::object()), act("set", "c1", "Milk"), act("invoke", "c2", ""), act("invoke", "c3", ""), act("invoke", "c2", ""), say("Saved.")};
-    std::vector<std::string> asked;
-    std::deque<bool> answers = {true, true, false};
-    Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request.title); const bool answer = answers.front(); answers.pop_front(); return answer; }, [](const AgentEvent&) {});
-    agent.set_desktop(desktop);
-    agent.run(session, "Add milk to the list");
-    CHECK(model.seen[0].back().content.find("The user attached a window of another app: Notes — Shopping.") != std::string::npos);
-    Names states;
-    for (const Activity& activity : session.activities) states.push_back(activity.state);
-    // An action needs an observation first, a control that accepts it, and the user's yes.
-    CHECK(states == (Names{"failed", "completed", "completed", "completed", "failed", "denied"}));
-    CHECK(session.activities[1].result.find("c1 · text · Item  [set]") != std::string::npos && session.activities[1].result.find("c2 · push button · Save  [invoke]") != std::string::npos);
-    // It asks every time, even in Auto.
-    CHECK(asked == (Names{"Set text “Item” to “Milk” in Notes — Shopping", "Press push button “Save” in Notes — Shopping", "Press push button “Save” in Notes — Shopping"}));
-    CHECK(desktop->acted == (Names{"set c1 Milk", "invoke c2 "}));
-    CHECK(session.activities[3].result.find("c3 · label = Saved Milk") != std::string::npos);  // each action returns a fresh observation
+    computer::command("on", box.home);
+    // The first use of an app asks, with the reason; Allow for this session lives in memory only (§4.1).
+    ScriptedModel first;
+    first.replies = {call("request_app_access", {{"app", "Paint"}, {"reason", "To draw the logo you asked for"}}), actions({{{"action", "screenshot"}}}),
+                     actions({{{"action", "left_click"}, {"coordinate", {150, 150}}}, {{"action", "type"}, {"text", "hello"}}, {{"action", "key"}, {"text", "ctrl+s"}}}),
+                     actions({{{"action", "left_click"}, {"coordinate", {700, 100}}}, {{"action", "type"}, {"text", "never"}}}),
+                     actions({{{"action", "left_click"}, {"coordinate", {1300, 10}}}}), say("Drew it.")};
+    Names asked;
+    run(first, "Draw a logo in Paint", {0}, &asked);
+    CHECK(std::find(first.seen_tools[0].begin(), first.seen_tools[0].end(), "computer") != first.seen_tools[0].end());
+    CHECK(asked == (Names{"Let Mason use Paint? | To draw the logo you asked for"}) && icons == (Names{"applications-graphics"}));
+    CHECK(computer::allowed_for_session(session.id, "org.example.Paint.desktop") && computer::Settings::load(box.home).always_allowed.empty());
+    const size_t base = session.activities.size() - 5;
+    CHECK(session.activities[base].state == "completed" && session.activities[base].subject == "Paint\nAllowed Paint for this session");
+    // The screenshot goes to a model that reads images; other apps were hidden at the first action.
+    CHECK(session.activities[base + 1].subject == "Paint\nTook a screenshot" && starts_with(session.activities[base + 1].result, "1. screenshot: done\nScreen 1280×800 (display 1 of 1). Front app: Paint."));
+    bool picture = false;
+    for (const ChatMessage& message : session.messages) picture = picture || (!message.images.empty() && starts_with(message.images[0], "data:image/png;base64,"));
+    CHECK(picture && driver->hidden && fs::exists(session.activities[base + 1].image) && fs::path(session.activities[base + 1].image).filename() == "shot-0001.png");
+    // Coordinates are the screenshot's pixels, mapped to the screen (×2 here); clicks name what they hit.
+    CHECK(std::find(driver->log.begin(), driver->log.end(), "move 300,300") != driver->log.end() && driver->typed == "hello");
+    CHECK(std::find(driver->log.begin(), driver->log.end(), "key Control_L down") != driver->log.end() && std::find(driver->log.begin(), driver->log.end(), "key s up") != driver->log.end());
+    CHECK(session.activities[base + 2].subject == "Paint\nClicked Rectangle\nTyped hello\nPressed Ctrl+S");
+    CHECK(starts_with(session.activities[base + 2].result, "1. left_click (150, 150) in Paint: done\n2. type in Paint: done\n3. key ctrl+s in Paint: done\nScreen 1280×800"));
+    // An app not allowed is refused, and the rest of the batch is not run (§11.3).
+    CHECK(session.activities[base + 3].state == "failed" && starts_with(session.activities[base + 3].result, "1. left_click in Terminal: failed — Terminal is not allowed this session. Call request_app_access first.\n2. type: not run (an earlier action failed)"));
+    CHECK(session.activities[base + 3].subject == "Paint\n✕ Terminal is not allowed this session. Call request_app_access first." && driver->typed == "hello");
+    CHECK(session.activities[base + 4].result.find("(1300, 10) is outside the screenshot.") != std::string::npos);
+    // The request ended: hidden apps came back, the lock is free, the strip ended.
+    CHECK(driver->restored && !computer::lock_holder(box.home));
+    // The thread groups the steps: "Used Paint · 8 steps".
+    const std::vector<scenes::Scene> grouped = scenes::group(std::vector<Activity>(session.activities.begin() + static_cast<long>(base), session.activities.end()));
+    CHECK(grouped.size() == 1 && grouped[0].kind == scenes::Kind::Computer && scenes::label(grouped[0], std::vector<Activity>(session.activities.begin() + static_cast<long>(base), session.activities.end())) == "Used Paint · 7 steps");
+    // Records count each action (§8).
+    session.ending = RunEnding{"done", 1};
+    const ModelRecord delta = records::from_turn(session, session.turns.size() - 1, 0, "Coder");
+    CHECK(delta.computer_use.steps == 7 && delta.computer_use.worked == 5);
 
-    // A read-only session may look but not touch.
+    // Levels (§4.2): a terminal is click only, a browser view only; Always allow is kept in Settings; Mason's own
+    // window, a password box and a changed screen are refused.
+    driver->restored = driver->hidden = false;
+    ScriptedModel levels;
+    levels.replies = {call("request_app_access", {{"app", "Terminal"}, {"reason", "Run the tests button"}}), actions({{{"action", "screenshot"}}, {{"action", "left_click"}, {"coordinate", {700, 100}}}}),
+                      actions({{{"action", "type"}, {"text", "ls"}}}), actions({{{"action", "right_click"}, {"coordinate", {700, 100}}}}),
+                      call("request_app_access", {{"app", "Browser"}, {"reason", "Read the page"}}), actions({{{"action", "left_click"}, {"coordinate", {700, 500}}}}),
+                      actions({{{"action", "left_click"}, {"coordinate", {50, 750}}}}), say("Done.")};
+    asked.clear();
+    driver->focus = "terminal";
+    run(levels, "Run the tests in the terminal", {1, 0}, &asked);
+    CHECK(asked == (Names{"Let Mason use Terminal? | Run the tests button | Click only: Mason can click and scroll here, not type. | Can run commands on your computer.",
+                          "Let Mason use Browser? | Read the page | View only: Mason can see Browser but not click or type."}));
+    CHECK(computer::Settings::load(box.home).always_allowed.size() == 1 && computer::Settings::load(box.home).always_allowed[0].name == "Terminal");
+    const size_t lv = session.activities.size() - 7;
+    CHECK(session.activities[lv + 1].state == "completed" && session.activities[lv + 1].subject == "Terminal\nTook a screenshot\nClicked at (700, 100)");
+    CHECK(session.activities[lv + 2].subject == "Terminal\n✕ Terminal is click only: Mason can click and scroll there, not type.");
+    CHECK(session.activities[lv + 3].result.find("Terminal is click only") != std::string::npos);
+    CHECK(session.activities[lv + 5].result.find("Browser is view only: Mason can look but not click or type there.") != std::string::npos);
+    CHECK(session.activities[lv + 6].result.find("Mason can't use its own window.") != std::string::npos);
+
+    // A password box, a changed screen, a denied app, and Esc.
+    driver->focus = "paint";
+    driver->password = true;
+    computer::Settings with_denied = computer::Settings::load(box.home);
+    with_denied.denied.push_back({"org.example.Mail.desktop", "Mail"});
+    with_denied.save(box.home);
+    ScriptedModel guarded;
+    guarded.on_request = [&](size_t n) {
+        // The screen under (150, 150) changes after the model's screenshot.
+        if (n == 4) for (int y = 260; y < 340; y++) for (int x = 260; x < 340; x++) driver->screen.rgb[(static_cast<size_t>(y) * 2560 + x) * 3 + 1] = '\x00';
+    };
+    guarded.replies = {actions({{{"action", "type"}, {"text", "secret"}}}), call("request_app_access", {{"app", "Mail"}, {"reason", "Send it"}}), actions({{{"action", "screenshot"}}}),
+                       actions({{{"action", "left_click"}, {"coordinate", {150, 150}}}}), say("Stopped.")};
+    asked.clear();
+    run(guarded, "Log in", {}, &asked);
+    const size_t gd = session.activities.size() - 4;
+    CHECK(session.activities[gd].result.find(computer::kPassword) != std::string::npos && driver->typed == "hello");
+    CHECK(asked.empty() && session.activities[gd + 1].state == "denied" && session.activities[gd + 1].result == "Refused: Mail is in the user's Denied apps. Don't use it.");
+    CHECK(session.activities[gd + 3].result.find("The screen changed under (150, 150). Take a new screenshot.") != std::string::npos);
+    driver->password = false;
+
+    ScriptedModel stopped;
+    stopped.replies = {actions({{{"action", "type"}, {"text", "stop now"}}, {{"action", "key"}, {"text", "Return"}}}), say("never")};
+    run(stopped, "Type it", {});
+    CHECK(session.activities.back().result.find("2. key: failed — Stopped: the user pressed Esc.") != std::string::npos);
+    CHECK(session.state != "Completed");
+
+    // A model that does not read images gets the controls and the visual model's words, and may name a target.
+    auto seer = std::make_shared<FakeSeer>();
+    ScriptedModel text_only;
+    text_only.replies = {actions({{{"action", "screenshot"}}}), actions({{{"action", "left_click"}, {"target", "the Rectangle tool"}}}), call("app_find", {{"app", "Paint"}}),
+                         call("app_act", {{"id", "c1"}, {"operation", "press"}}), call("app_act", {{"id", "c2"}, {"operation", "set"}, {"value", "x"}}), say("Done.")};
+    {
+        Agent agent(store, text_only, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
+        agent.set_computer(driver);
+        agent.set_seer(seer);
+        agent.reads_images_override = false;
+        agent.run(session, "Click the rectangle tool");
+    }
+    const size_t tx = session.activities.size() - 5;
+    CHECK(session.activities[tx].result.find("What the screen shows (from the visual model): A drawing app with a Rectangle tool at the top left.") != std::string::npos);
+    CHECK(session.activities[tx].result.find("c1 · push button · Save · (450, 420) · press") != std::string::npos && session.activities[tx].result.find("hunter2") == std::string::npos);
+    CHECK(session.activities[tx + 1].state == "completed" && seer->asked[1] == "locate the Rectangle tool" && std::find(driver->log.begin(), driver->log.end(), "move 300,300") != driver->log.end());
+    CHECK(session.activities[tx + 2].subject == "Paint\nRead the controls of Paint");
+    CHECK(session.activities[tx + 3].subject == "Paint\nPressed Save" && std::find(driver->log.begin(), driver->log.end(), "act c1 press ") != driver->log.end());
+    CHECK(session.activities[tx + 4].state == "failed" && session.activities[tx + 4].result == computer::kPassword);
+    bool no_picture = true;
+    for (size_t i = session.messages.size() - 6; i < session.messages.size(); i++) no_picture = no_picture && session.messages[i].images.empty();
+    CHECK(no_picture);
+
+    // At Plan the model may look but not act.
     session.permission = Permission::ReadOnly;
     session.ask_only = true;
-    CHECK(names(Agent::desktop_tools(session, true)) == (Names{"desktop_observe", "desktop_visual"}));
-    CHECK(desktop::command("off", session, desktop) == "No window is attached to this session." && !session.desktop);
+    ScriptedModel plan;
+    plan.replies = {actions({{{"action", "screenshot"}}, {{"action", "left_click"}, {"coordinate", {150, 150}}}}), say("Looked.")};
+    run(plan, "Look at Paint", {});
+    CHECK(std::find(plan.seen_tools[0].begin(), plan.seen_tools[0].end(), "app_act") == plan.seen_tools[0].end());
+    CHECK(session.activities.back().result.find("2. left_click: failed — At Plan Mason can look but not act.") != std::string::npos);
+
+    // Another session holding the computer is asked about: Wait or Stop it and continue (§4.5).
+    session.permission = Permission::WorkspaceEdits;
+    session.ask_only = false;
+    write_file_atomic(box.home / "computer-use.lock", json{{"pid", 1}, {"session", "other"}}.dump());
+    ScriptedModel busy;
+    busy.replies = {actions({{{"action", "screenshot"}}}), say("Busy.")};
+    asked.clear();
+    run(busy, "Look", {-1}, &asked);
+    CHECK(asked == (Names{std::string(computer::kBusy)}) && session.activities.back().result == computer::kBusy);
+    std::error_code ignored;
+    fs::remove(box.home / "computer-use.lock", ignored);
+
+    // A session saved with an attached window (before computer use) loads without it.
+    json saved = json::parse(read_file(box.home / "sessions" / (session.id + ".json")), nullptr, false);
+    if (saved.is_object()) {
+        saved["desktop"] = {{"pid", 7}, {"app", "Calculator"}, {"title", "Calculator"}};
+        write_file_atomic(box.home / "sessions" / (session.id + ".json"), saved.dump());
+        CHECK(!SessionStore(box.home).sessions().empty());
+    }
+    computer::forget_session(session.id);
+    CHECK(!computer::allowed_for_session(session.id, "org.example.Paint.desktop"));
 }
 
 /// The reviewer's findings, and the scenarios that score Mason's own model test, which a request cannot reach.
@@ -3612,11 +3823,10 @@ static void test_tool_catalogue() {
     box.write(".mason/docs/notes.md", "# Notes\nText.");
     box.write(".mason/skills/release/SKILL.md", "---\ndescription: Release\n---\nSteps.");
     Session session = store.create(workspace.root(), Permission::Auto);
-    session.desktop = DesktopWindow{7, "Calculator", "Calculator"};
     std::set<std::string> offered;
     for (const ToolSpec& tool : Agent::tools()) offered.insert(tool.name);
     for (const ToolSpec& tool : Agent::extra_tools(session, workspace, true, true, box.home)) offered.insert(tool.name);
-    for (const ToolSpec& tool : Agent::desktop_tools(session, true)) offered.insert(tool.name);
+    for (const ToolSpec& tool : computer::tools(true, false)) offered.insert(tool.name);
     for (const ToolSpec& tool : Agent::mcp_tools()) offered.insert(tool.name);
     for (const ToolSpec& tool : web::tools()) offered.insert(tool.name);
     // Tools that depend on what this computer has installed.
@@ -4426,7 +4636,7 @@ static void test_scenes() {
     CHECK(group({}).empty());
     // Linux's tool names map to the kinds.
     CHECK(kind_of("write_file") == Kind::Edit && kind_of("apply_edits") == Kind::Edit && kind_of("search_files") == Kind::Read && kind_of("semantic_search") == Kind::Read);
-    CHECK(kind_of("run_command") == Kind::Command && kind_of("start_terminal") == Kind::Command && kind_of("check_page") == Kind::Page && kind_of("desktop_act") == Kind::Page);
+    CHECK(kind_of("run_command") == Kind::Command && kind_of("start_terminal") == Kind::Command && kind_of("check_page") == Kind::Page && kind_of("browse_page") == Kind::Page && kind_of("computer") == Kind::Computer && kind_of("request_app_access") == Kind::Computer);
     CHECK(kind_of("ask_user") == Kind::Other && kind_of("enable_tools") == Kind::Other);
     // The latest request starts at its turn's first call.
     Session two;
@@ -4703,7 +4913,7 @@ static void test_access_and_tools() {
     CHECK(files && std::find(files->tools.begin(), files->tools.end(), "run_shell") == files->tools.end());
     CHECK(web_row && web_row->name == "Web search and pages" && web_row->detail == "Asks before each new site");
     CHECK(access_tools::find_row(rows, "browser") && access_tools::find_row(rows, "browser")->name == "Browser preview");
-    CHECK(access_tools::find_row(rows, "desktop") && access_tools::find_row(rows, "desktop")->name == "Desktop windows");
+    CHECK(access_tools::find_row(rows, "computer") && access_tools::find_row(rows, "computer")->name == "Computer use" && !access_tools::find_row(rows, "desktop"));
     const access_tools::ToolRow* skill = access_tools::find_row(rows, "RELEASE");
     CHECK(skill && skill->kind == access_tools::ToolRow::Kind::Skill && skill->detail == "Project skill" && skill->on);
     const int all_on = access_tools::tools_on(rows);
@@ -5408,8 +5618,8 @@ static void test_model_abilities_and_records() {
     session.activities.push_back({"a2", "apply_edits", "app.js", "failed", ""});
     session.activities.push_back({"a3", "run_shell", "npm test", "completed", ""});
     session.activities.push_back({"a4", "check_page", "index.html", "completed", ""});
-    session.activities.push_back({"a5", "desktop_act", "window", "completed", ""});
-    session.activities.push_back({"a6", "desktop_act", "window", "failed", ""});
+    session.activities.push_back({"a5", "computer", "Paint\nClicked Save", "completed", ""});
+    session.activities.push_back({"a6", "computer", "Paint\n✕ Paint is not allowed this session. Call request_app_access first.", "failed", ""});
     session.activities.push_back({"a7", "read_file", "x", "skipped", ""});
     session.ending = RunEnding{"done", 1};
     const ModelRecord delta = records::from_turn(session, 1, 32768, "Coder");
@@ -9866,7 +10076,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"computer use: the engine", test_computer_use_engine}, {"computer use: the agent", test_computer_use_agent}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},

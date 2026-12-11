@@ -156,14 +156,21 @@ static class EngineBuildChecks
         // ── A2 check_page ────────────────────────────────────────────────────────────────────────────
         var steps = CodePageCheck.ParseSteps("[{\"action\":\"click\",\"text\":\"Add\"},{\"action\":\"expect_text\",\"text\":\"Added\"},{\"action\":\"expect_heading\",\"text\":\"Shop\"}]");
         check(steps.Length == 3 && CodePageCheck.ParseSteps("[]").Length == 0 && Error(() => CodePageCheck.ParseSteps("{\"action\":\"click\"}")).StartsWith("steps_json must be a JSON array", StringComparison.Ordinal) &&
-              Error(() => CodePageCheck.ParseSteps("[{\"action\":\"hover\"}]")).Contains("Unknown check_page action"),
-            "check_page reads steps_json and refuses anything that is not a list of known steps");
+              Error(() => CodePageCheck.ParseSteps("[{\"action\":\"fly\"}]")).Contains("Unknown check_page action") &&
+              Error(() => CodePageCheck.ParseSteps("[{\"action\":\"hover\"}]")).Contains("needs text or selector") && Error(() => CodePageCheck.ParseSteps("[{\"action\":\"press\"}]")).Contains("needs key") &&
+              CodePageCheck.ParseSteps("[{\"action\":\"scroll\",\"dy\":400},{\"action\":\"press\",\"key\":\"Enter\"},{\"action\":\"screenshot\"}]") is [{ Dy: 400 }, { Key: "Enter" }, { Action: "screenshot" }],
+            "check_page reads steps_json (scroll, press, hover and screenshot too) and refuses anything that is not a list of known steps");
         File.WriteAllText(Path.Combine(project, "index.html"), "<!doctype html><title>Shop</title><h1>Shop</h1><button id=\"add\">Add</button><p id=\"out\"></p><script>document.getElementById('add').onclick=()=>{document.getElementById('out').textContent='Added';};</script>");
         var good = await CodePageCheck.Run(scope, "index.html", steps, default);
         var goodReport = CodePageCheck.Report(good, "index.html");
         check(good.Passed && goodReport.StartsWith("PASSED: index.html  ·  title: Shop\n1. click: ok\n2. expect_text: ok\n3. expect_heading: ok\n", StringComparison.Ordinal) &&
               goodReport.Contains("Controls (selector | kind | label):\n  #add | button | Add") && goodReport.Contains("What the page shows:\nShop"),
             "check_page carries out the steps in Edge and lists the controls and visible text");
+        // computer-use.md §6: scroll, press, hover and screenshot steps, and the page's console messages.
+        File.WriteAllText(Path.Combine(project, "keys.html"), "<!doctype html><title>Keys</title><h1>Keys</h1><div style=\"height:3000px\"></div><button id=\"menu\" onmouseover=\"document.getElementById('tip').textContent='Hovered'\">Menu</button><p id=\"tip\"></p><p id=\"key\"></p><script>console.log('page ready');document.addEventListener('keydown',e=>{document.getElementById('key').textContent='Key '+e.key;});</script>");
+        var keys = await CodePageCheck.Run(scope, "keys.html", CodePageCheck.ParseSteps("[{\"action\":\"scroll\",\"text\":\"Menu\"},{\"action\":\"hover\",\"text\":\"Menu\"},{\"action\":\"expect_text\",\"text\":\"Hovered\"},{\"action\":\"press\",\"key\":\"Enter\"},{\"action\":\"expect_text\",\"text\":\"Key Enter\"},{\"action\":\"screenshot\"}]"), default);
+        var keysReport = CodePageCheck.Report(keys, "keys.html");
+        check(keys.Passed && keys.Screenshot is { Length: > 100 } && keysReport.Contains("Console:\n  log: page ready\nControls"), "check_page scrolls, hovers, presses keys, takes a screenshot and lists console messages" + (keys.Passed ? "" : ": " + keysReport));
         File.WriteAllText(Path.Combine(project, "broken.html"), "<!doctype html><h1>Broken</h1><canvas id=\"c\" width=\"40\" height=\"40\"></canvas><script>\nconst ctx=document.getElementById('c').getContext('2d');ctx.fillStyle='#f00';ctx.fillRect(0,0,20,40);ctx.fillStyle='#00f';ctx.fillRect(20,0,20,40);\nmissingFunction();\n</script>");
         var broken = await CodePageCheck.Run(scope, "broken.html", CodePageCheck.ParseSteps("[{\"action\":\"expect_text\",\"text\":\"Nowhere\"}]"), default);
         var brokenReport = CodePageCheck.Report(broken, "broken.html");

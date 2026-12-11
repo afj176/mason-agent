@@ -317,6 +317,8 @@ public static class CodeLiveLabels
             "ask_user" => "Asking you",
             "request_access" => "Asking for access",
             "update_plan" => "Updating the plan",
+            "computer" => "Using the computer", "app_find" => "Reading an app's controls", "app_act" => "Using an app's control",
+            "request_app_access" => "Asking to use an app", "browse_page" => "Trying the page in a browser",
             _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
             _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target
         };
@@ -340,7 +342,9 @@ public static class CodeLiveLabels
         return For(activity.Tool, path, command, lines);
     }
     /// <summary>A finished row keeps its words; a failed command says so.</summary>
-    public static string Done(CodeActivity activity, string label) => activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
+    public static string Done(CodeActivity activity, string label) =>
+        activity.Tool is CodeComputer.Tool or CodeComputer.FindTool or CodeComputer.ActTool && CodeComputerResult.Read(activity.Result) is { } used ? CodeComputerText.Used(used.App ?? "the computer", used.Steps.Count(s => s.State != CodeComputerStep.NotRun)) :
+        activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
     public static int CountLines(string text) => text.Length == 0 ? 0 : text.Count(c => c == '\n') + (text.EndsWith('\n') ? 0 : 1);
 }
 

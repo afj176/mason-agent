@@ -10,7 +10,7 @@ namespace mason::tool_catalogue {
 const std::vector<std::pair<std::string, std::string>>& groups() {
     static const std::vector<std::pair<std::string, std::string>> list = {
         {"core", "Core"}, {"code", "Code"}, {"docs", "Docs"}, {"workflows", "Workflows and skills"}, {"jobs", "Jobs and terminals"},
-        {"browser", "Browser"}, {"desktop", "Desktop"}, {"mcp", "MCP"}, {"web", "Web"},
+        {"browser", "Browser"}, {"computer", "Computer use"}, {"mcp", "MCP"}, {"web", "Web"},
     };
     return list;
 }
@@ -54,9 +54,11 @@ const std::vector<CatalogueTool>& all() {
         {"terminal_status", "jobs", "Read a terminal's output.", false, false, false},
         {"terminal_stop", "jobs", "Stop a terminal.", false, false, false},
         {"check_page", "browser", "Load one of the project's pages in a real browser.", true, false, false},
-        {"desktop_observe", "desktop", "Read the controls of a window you attached.", false, false, false},
-        {"desktop_visual", "desktop", "Look at a picture of the attached window.", false, false, false},
-        {"desktop_act", "desktop", "Press or set a control in the attached window, asking first.", true, false, false},
+        {"browse_page", "browser", "Carry out a task on one of the project's pages, step by step.", true, false, false},
+        {"computer", "computer", "See the screen and click, type and press keys in apps you allow.", true, false, false},
+        {"app_find", "computer", "List or find the controls of an app you allow.", false, false, false},
+        {"app_act", "computer", "Press or set a control of an app you allow.", true, false, false},
+        {"request_app_access", "computer", "Ask you to let Mason use one app.", false, false, false},
         {"mcp_tools", "mcp", "List what an MCP server offers.", false, false, false},
         {"mcp_call", "mcp", "Call an allowed tool on an MCP server, asking first.", true, false, false},
         {"mcp_resources", "mcp", "List the resources an MCP server offers.", false, false, false},

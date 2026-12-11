@@ -877,6 +877,7 @@ private:
         const Preferences chosen = Preferences::load();
         agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
         agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
+        agent.set_computer_shots(fs::path(workspace_.root()) / ".mason" / "out");   // computer-use.md §11.4
         std::thread worker([&] {
             agent.run(session_, input, cancel);
             std::lock_guard<std::mutex> guard(feed.lock);
@@ -889,6 +890,8 @@ private:
         bool stopping = false;
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
         std::string typed;
+        // The app computer use is in, for the status line "● Mason is using Paint · Esc to stop".
+        std::string computer_app;
         while (true) {
             std::vector<AgentEvent> events;
             std::vector<std::string> helper_now;
@@ -911,6 +914,8 @@ private:
                     // What Mason caught is its own line, in the accent colour with a shield.
                     const Caught& entry = event.caught;
                     term::line("  " + paint(term::accent, "\u26e8 Mason caught: " + caught::label(entry.kind)) + paint(term::dim, entry.detail.empty() ? "" : "  " + term::clip(replace_all(entry.detail, "\n", " "), std::max(10, term::width() - 40))));
+                } else if (event.kind == AgentEvent::Kind::Computer) {
+                    computer_app = event.text;
                 } else if (event.kind == AgentEvent::Kind::FollowUp) {
                     term::line();
                     term::line(paint(term::accent, "  ▸ ") + term::clip(replace_all(event.text, "\n", " "), std::max(20, term::width() - 8)));
@@ -965,7 +970,9 @@ private:
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
             const std::string spin = rows.empty() ? LivePrinter::spinner(now) : " ";
             const std::string time = term::pad(live::elapsed(seconds), 6);
-            if (typed.empty()) {
+            if (!computer_app.empty() && typed.empty()) {
+                term::set_status("  " + paint(term::accent, computer::status_line(computer_app)) + paint(term::dim, "  · " + time));
+            } else if (typed.empty()) {
                 term::set_status("  " + spin + " " + (static_cast<int>(utf8_length(doing)) > room ? utf8_prefix(doing, static_cast<size_t>(room - 1)) + "…" : doing) + " · " + time + "  ·  " +
                                  (strip.empty() ? "" : paint(term::accent, strip) + "  ·  ") + "Esc to stop · type to queue");
             } else {
@@ -985,6 +992,18 @@ private:
 
     void show(const Activity& activity) {
         if (activity.tool == "delegate_task" && !activity.helper.empty()) return;
+        if (computer::is_tool(activity.tool)) {
+            // Computer use (computer-use.md §11.4): one line a step, refusals with ✕, the screenshot's path on its line.
+            const std::vector<std::string> steps = scenes::computer_steps({activity});
+            for (size_t i = 0; i < steps.size(); i++) {
+                const bool refused = starts_with(steps[i], "✕");
+                const bool shot = !activity.image.empty() && i + 1 == steps.size() && !refused;
+                std::string where = shot ? fs::relative(activity.image, workspace_.root()).string() : "";
+                term::line("  " + (refused ? paint(term::red, steps[i]) : paint(term::green, "✓") + " " + steps[i]) + (where.empty() ? "" : paint(term::dim, "  · " + where)));
+            }
+            if (steps.empty()) term::line("  " + paint(term::dim, "· " + label_of(activity.tool)));
+            return;
+        }
         // A command that ran and exited nonzero reads "exit N", a result; ✗ is for calls that could not run.
         const std::optional<int> exit = activity.state == "failed" ? scenes::command(activity).exit_code : std::nullopt;
         const bool exited = exit && *exit != 0;
@@ -1241,16 +1260,21 @@ private:
             term::line(paint(index == last ? term::yellow : term::green, request.choices[index]));
             return index != last;
         };
+        // Computer use's ask (computer-use.md §11.4, board D): the numbered choices with periods, the warning in amber.
+        const bool app_ask = request.tool == "request_app_access";
         term::line();
         term::line(bar + paint(term::bold, request.title));
-        for (const std::string& line : split(request.detail, '\n')) term::line(bar + term::clip(line, term::width() - 6));
+        for (const std::string& line : split(request.detail, '\n')) {
+            const bool warning = line == computer::kWarnCommands || line == computer::kWarnFiles || line == computer::kWarnSettings;
+            term::line(bar + (warning ? paint(term::yellow, term::clip(line, term::width() - 6)) : term::clip(line, term::width() - 6)));
+        }
         if (!term::interactive) {
             term::line(bar + "Kept blocked: there is no terminal to ask.");
             if (request.chosen) *request.chosen = static_cast<int>(last);
             return false;
         }
         std::string offered;
-        for (size_t i = 0; i < request.choices.size(); i++) offered += paint(term::accent, std::to_string(i + 1)) + " " + request.choices[i] + "   ";
+        for (size_t i = 0; i < request.choices.size(); i++) offered += paint(term::accent, std::to_string(i + 1) + (app_ask ? "." : "")) + " " + request.choices[i] + (app_ask ? "  " : "   ");
         term::write("  " + offered + "› ");
         term::drain_keys();
         while (true) {
@@ -1622,7 +1646,11 @@ private:
             return true;
         }
         if (name == "/window" || name == "/windows") {
-            for (const std::string& line : split(desktop::command(rest, session_), '\n')) term::line("  " + line);
+            term::line("  Use /computer.");
+            return true;
+        }
+        if (name == "/computer") {
+            for (const std::string& line : split(computer::command(rest, store_.home()), '\n')) term::line("  " + line);
             store_.save(session_);
             return true;
         }
@@ -1681,7 +1709,7 @@ private:
             }
             // Checking pages by sight and operating windows need a model that reads images.
             const std::vector<std::string> words = split(to_lower(trim(rest)), ' ', false);
-            if (words.size() >= 2 && words[0] == "on" && (words[1] == "browser" || words[1] == "desktop")) advise_images(words[1] == "desktop" ? "computerUse" : "visual");
+            if (words.size() >= 2 && words[0] == "on" && (words[1] == "browser" || words[1] == "computer")) advise_images(words[1] == "computer" ? "computerUse" : "visual");
             return true;
         }
         if (name == "/update" || name == "/updates") {
@@ -1763,7 +1791,7 @@ private:
             {"/rewind [NUMBER] [files|conversation|both]", "Go back to before one of your messages (also Esc Esc, then Enter); the message comes back to change and send"},
             {"/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"},
             {"/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"},
-            {"/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"},
+            {"/computer [on|off|forget NAME|deny NAME]", "Computer use: let Mason use apps you allow, and the apps it may use"},
             {"/embeddings [URL MODEL]", "Choose an embeddings server so Mason can search code by meaning"},
             {"/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"},
             {"/mcp", "List your MCP servers and the tools Mason may call"},

@@ -266,6 +266,17 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                 break;
             }
             case Kind::Helper: glyph = "⚑"; break;
+            case Kind::Computer: {
+                // "Used Paint · 3 steps" (computer-use.md §11.4); a refusal marks the row.
+                glyph = "▣";
+                glyph_css = "step-glyph-good";
+                std::vector<Activity> calls(activities.begin() + static_cast<long>(scene.first), activities.begin() + static_cast<long>(std::min(scene.last() + 1, activities.size())));
+                size_t refused = 0;
+                for (const std::string& step : scenes::computer_steps(calls)) refused += starts_with(step, "✕") ? 1 : 0;
+                failed = refused > 0;
+                if (refused > 0) detail = std::to_string(refused) + " refused";
+                break;
+            }
             case Kind::Other: break;
         }
         auto* mark = words(glyph, failed && scene.kind != Kind::Read ? "step-glyph-bad" : glyph_css);
@@ -380,6 +391,39 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                 body->append(*files);
                 break;
             }
+            case Kind::Computer:
+                // One line a step; a refusal in plain words with ✕; the screenshot on click (board C).
+                for (size_t i = scene.first; i <= scene.last() && i < activities.size(); i++) {
+                    const Activity& call = activities[i];
+                    for (const std::string& step : scenes::computer_steps({call})) {
+                        const bool refused = starts_with(step, "✕");
+                        auto* text = words(refused ? step : "✓ " + step, refused ? "computer-step-refused" : "computer-step");
+                        text->set_wrap(true);
+                        text->set_xalign(0);
+                        body->append(*text);
+                    }
+                    std::error_code missing;
+                    if (!call.image.empty() && fs::exists(call.image, missing)) {
+                        auto* holder = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+                        auto* show = Gtk::make_managed<Gtk::Button>("Show the screenshot");
+                        show->add_css_class("flat");
+                        show->add_css_class("note-text-button");
+                        show->set_halign(Gtk::Align::START);
+                        const std::string image = call.image;
+                        show->signal_clicked().connect([holder, show, image] {
+                            auto* picture = Gtk::make_managed<Gtk::Picture>();
+                            picture->set_filename(image);
+                            picture->set_can_shrink(true);
+                            picture->set_content_fit(Gtk::ContentFit::CONTAIN);
+                            picture->set_size_request(-1, 300);
+                            holder->append(*picture);
+                            show->set_visible(false);
+                        });
+                        holder->append(*show);
+                        body->append(*holder);
+                    }
+                }
+                break;
             default:
                 for (size_t i = scene.first; i <= scene.last(); i++) {
                     const Activity& call = activities[i];

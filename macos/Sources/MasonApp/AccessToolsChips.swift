@@ -432,7 +432,7 @@ struct ToolsPopover: View {
     func set(_ row: ToolRows.Row, _ on: Bool) {
         guard let workspace else { return }
         do { try ToolRows.set(row, on: on, workspace: workspace, home: model.dataHome) } catch { model.notice = model.describe(error) }
-        if on, row.kind == .builtIn, ["browser", "desktop"].contains(row.id) { adviseImages = true }
+        if on, row.kind == .builtIn, ["browser", "computer"].contains(row.id) { adviseImages = true }
         load()
         changed()
     }
