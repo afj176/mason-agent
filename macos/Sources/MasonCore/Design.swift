@@ -499,7 +499,8 @@ public final class DesignWatcher: @unchecked Sendable {
         for path in absolute {
             guard let base = bases.first(where: { path.hasPrefix($0 + "/") }) else { continue }
             let inside = String(path.dropFirst(base.count + 1))
-            if inside.hasPrefix("design/") || inside == "design" || inside.hasPrefix("designs/") { relative.append(inside) }
+            // The design folder itself is not a frame: FSEvents names it alongside the files that changed in it.
+            if inside.hasPrefix("design/") || inside.hasPrefix("designs/") { relative.append(inside) }
         }
         heard(relative)
     }

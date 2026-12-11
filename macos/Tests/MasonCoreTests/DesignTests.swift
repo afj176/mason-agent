@@ -107,12 +107,20 @@ final class DesignTests: XCTestCase {
         try write("design/home.html", "<p>")
         let hub = DesignHub()
         let heard = expectation(description: "designChanged")
+        heard.assertForOverFulfill = false
         let lock = NSLock()
         var events: [[String]] = []
-        hub.listen { _, paths in lock.lock(); events.append(paths); lock.unlock(); heard.fulfill() }
+        var listening = false
+        hub.listen { _, paths in
+            lock.lock(); defer { lock.unlock() }
+            // FSEvents may still report the setup write from just before the watcher started; count only the burst.
+            guard listening else { return }
+            events.append(paths); heard.fulfill()
+        }
         let watcher = DesignWatcher(workspace: workspace, hub: hub)
         defer { watcher.stop() }
         Thread.sleep(forTimeInterval: 0.5)
+        lock.lock(); listening = true; lock.unlock()
         try write("design/home.html", "<p>one")
         try write("design/about.html", "<p>two")
         wait(for: [heard], timeout: 5)
