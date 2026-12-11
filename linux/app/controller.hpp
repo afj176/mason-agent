@@ -283,6 +283,10 @@ public:
     void keep_design_variant(const std::string& original, const std::string& chosen);
     /// True (and says so) while a run works on the session in view: the tab's changes wait for it to end.
     bool design_busy();
+    /// A user change to the design files (docs/design/design-live.md: Apply myself, Link to…, Restore, Done in the system
+    /// review): runs `change` on a copy of the session, keeps it, and reloads the design state. Refused while a run works
+    /// on the session. False when it failed (the notice says why).
+    bool design_change(const std::function<void(Session&)>& change);
     /// Open in Design on a reply's ```html block: saves it as a new frame and returns its path, or "".
     std::string open_reply_page(const std::string& html, int reply);
     /// The design comments the running request answers: their pins stay until the run ends.

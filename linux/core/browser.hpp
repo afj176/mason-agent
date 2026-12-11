@@ -74,7 +74,13 @@ struct Render {
     /// parts inside, aria-hidden decoration marked "(decoration)" (docs/design/run-fixes.md §5).
     std::vector<std::string> shows;
     bool region_missing = false;
+    /// With render_page: every element you can see, {selector, text, x, y, width, height, color, background, font}.
+    json elements = json::array();
 };
+/// The same as render with the page's elements, for Compare and Draw (docs/design/design-live.md §2, §7). `page` is a
+/// project path, or an address on this computer (http://127.0.0.1:5173/index.html) that is fetched through the page
+/// server so the harness can read it as its own origin.
+Render render_page(const Workspace& workspace, const std::string& page, int width, int height, const fs::path& picture, const CancelToken& cancel = nullptr);
 /// Renders `page` (a project-relative HTML or SVG file) at width × height in a fresh headless browser and reports what
 /// it found. With `picture`, a PNG is written there too: the whole frame, or only `region` (a CSS selector), at
 /// `scale` (1 or 2).
