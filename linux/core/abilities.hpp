@@ -132,6 +132,9 @@ struct ModelRecord {
     std::map<std::string, ToolTally> tools;  ///< by family: read, search, edit, command, page, desktop, web, other
     std::map<std::string, int> caught;        ///< by ledger kind
     std::map<int, ContextRecord> contexts;    ///< by context size in tokens
+    /// Runs that had each built-in skill added to their context, and how many of them completed
+    /// (docs/design/harness-like-codex-claude.md §2), so we can see later whether small models need them.
+    std::map<std::string, ToolTally> skills;  ///< ok: completed, failed: did not
     /// Mason's coding test (docs/design/models-page.md), kept as jobs.test: {"runs", "finished", "seconds", "toolsRight",
     /// "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}. Null when the model was never tested.
     json test = nullptr;

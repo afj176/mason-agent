@@ -48,13 +48,25 @@ static class HarnessFollowChecks
         paused.State = "Completed"; paused.Ending = new(CodeRunEnding.Done, 0);
         check(!CodeContinue.Offered(paused) && CodeContinue.Request == CodeEngine.ContinueRequest, "a finished request offers no Continue; the words are the engine's");
 
-        // §8 step limit: shared by Settings › General and /steps, 1 to 500, 200 by default.
+        // harness-like-codex-claude.md §1 step limit: shared by Settings › General and /steps; none by default, 1 to 500 when set.
         var data = Path.Combine(root, "data"); Directory.CreateDirectory(data);
-        check(CodeStepLimit.Saved(data) == 200, "the step limit is 200 until the user chooses");
+        check(CodeStepLimit.Saved(data) == null && CodeStepLimit.ForRun(data, unattended: false) == null && CodeStepLimit.ForRun(data, unattended: true) == 200,
+            "no step limit until the user chooses one; unattended runs stop at the 200-step backstop");
+        File.WriteAllText(Path.Combine(data, CodeStepLimit.FileName), "200");
+        check(CodeStepLimit.Saved(data) == null && CodeStepLimit.Words(CodeStepLimit.Saved(data)) == "Step limit: none", "a saved step-limit.txt holding exactly 200 (the old default) reads as no limit");
         CodeStepLimit.Save(data, 350);
-        check(CodeStepLimit.Saved(data) == 350 && CodeStepLimit.Parse("350") == 350 && CodeStepLimit.Parse("0") == null && CodeStepLimit.Parse("501") == null && CodeStepLimit.Parse("ten") == null, "/steps N saves 1 to 500 and refuses anything else");
+        check(CodeStepLimit.Saved(data) == 350 && CodeStepLimit.ForRun(data, unattended: false) == 350 && CodeStepLimit.ForRun(data, unattended: true) == 350 && CodeStepLimit.Words(350) == "Step limit: 350" &&
+              CodeStepLimit.Parse("350") == 350 && CodeStepLimit.Parse("0") == null && CodeStepLimit.Parse("501") == null && CodeStepLimit.Parse("ten") == null, "/steps N saves 1 to 500 for every run and refuses anything else");
         CodeStepLimit.Save(data, 200);
-        check(CodeStepLimit.Saved(data) == 200 && !File.Exists(Path.Combine(data, CodeStepLimit.FileName)), "choosing 200 again goes back to the default");
+        check(CodeStepLimit.Saved(data) == 200, "a 200 the user chose is kept as a limit");
+        CodeStepLimit.Save(data, null);
+        check(CodeStepLimit.Saved(data) == null && !File.Exists(Path.Combine(data, CodeStepLimit.FileName)), "/steps off clears the limit");
+        check(CodeStepLimit.LimitsLine(37, null, TimeSpan.FromMinutes(4), null) == null &&
+              CodeStepLimit.LimitsLine(37, 200, TimeSpan.FromMinutes(4.5), TimeSpan.FromMinutes(10)) == "Limits: step 37 of 200 · 4 of 10 minutes." &&
+              CodeStepLimit.LimitsLine(37, 200, TimeSpan.Zero, null) == "Limits: step 37 of 200." &&
+              CodeStepLimit.LimitsLine(180, 200, TimeSpan.Zero, null) == "Limits: step 180 of 200. Close to the limit: finish the current part and summarise what is left." &&
+              CodeStepLimit.LimitsLine(3, null, TimeSpan.FromMinutes(9), TimeSpan.FromMinutes(10)) == "Limits: 9 of 10 minutes. Close to the limit: finish the current part and summarise what is left.",
+            "the model sees Limits: step S of N · U of L minutes only when a limit is set, and the 90% sentence once 90% is used");
 
         // §9 the session index: a lazy store opens from it and reads a session only when it is opened.
         var profile = Path.Combine(root, "index-profile"); var project = Path.Combine(root, "index-project"); Directory.CreateDirectory(project);

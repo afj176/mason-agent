@@ -141,6 +141,8 @@ models_view::TestRecord run(ChatModel& model, const std::string& key, const std:
         if (event.kind == AgentEvent::Kind::ActivityStarted) progress(replace_all(event.activity.tool, "_", " ") + " " + event.activity.subject);
         else if (event.kind == AgentEvent::Kind::Status) progress(event.text);
     });
+    // Nobody watches the test (§1): the 200-step backstop.
+    agent.action_limit = Agent::kActionLimit;
     const auto started = std::chrono::steady_clock::now();
     try {
         const RequestPurpose purpose("test");  // X-Mason-Purpose: test

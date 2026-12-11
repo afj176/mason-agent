@@ -154,7 +154,7 @@ bool matches(const std::string& matcher, const std::string& tool) {
     if (pattern.empty() || pattern == "*") return true;
     // Claude Code's names for Mason's tools match too, so hooks written for it carry over.
     static const std::map<std::string, std::vector<std::string>> aliases = {
-        {"run_shell", {"Bash"}}, {"read_file", {"Read"}}, {"edit_file", {"Edit"}}, {"apply_edits", {"Edit", "MultiEdit"}},
+        {"run_shell", {"Bash"}}, {"run_command", {"Bash"}}, {"read_file", {"Read"}}, {"edit_file", {"Edit", "MultiEdit"}}, {"apply_edits", {"Edit", "MultiEdit"}},
         {"write_file", {"Write"}}, {"apply_patch", {"Edit"}}, {"search_files", {"Grep"}}, {"list_files", {"Glob", "LS"}},
         {"web_fetch", {"WebFetch"}}, {"web_search", {"WebSearch"}}, {"update_plan", {"TodoWrite"}}};
     std::vector<std::string> names = {tool};

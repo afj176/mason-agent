@@ -1400,16 +1400,22 @@ private:
         }
         if (name == "/steps") {
             Preferences preferences = Preferences::load();
+            // docs/design/harness-like-codex-claude.md §1: no limit by default; /steps off clears a number.
             if (!rest.empty()) {
-                const std::string digits = trim(rest);
-                if (digits.empty() || digits.size() > 3 || digits.find_first_not_of("0123456789") != std::string::npos || std::stoi(digits) < Agent::kMinActionLimit || std::stoi(digits) > Agent::kMaxActionLimit) {
-                    throw Error("Use /steps with a number from 1 to 500.");
+                const std::string digits = to_lower(trim(rest));
+                if (digits == "off" || digits == "none") {
+                    preferences.step_limit = 0;
+                } else {
+                    if (digits.empty() || digits.size() > 3 || digits.find_first_not_of("0123456789") != std::string::npos || std::stoi(digits) < Agent::kMinActionLimit || std::stoi(digits) > Agent::kMaxActionLimit) {
+                        throw Error("Use /steps with a number from 1 to 500, or /steps off.");
+                    }
+                    preferences.step_limit = std::stoi(digits);
                 }
-                const int chosen = std::stoi(digits);
-                preferences.step_limit = chosen == Agent::kActionLimit ? 0 : chosen;
                 preferences.save();
             }
-            term::line("  Step limit: " + std::to_string(Agent::step_limit(preferences.step_limit)) + " model steps per request" + paint(term::dim, "  ·  /steps 1–500 · /continue resumes a paused request"));
+            const int limit = Agent::step_limit(preferences.step_limit);
+            term::line("  Step limit: " + (limit > 0 ? std::to_string(limit) : std::string("none")) +
+                       paint(term::dim, limit > 0 ? "  ·  /steps off · /continue resumes a paused request" : "  ·  /steps 1–500 sets one · mason exec stops at 200"));
             return true;
         }
         if (name == "/timelimit") {
@@ -1745,7 +1751,7 @@ private:
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
             {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
-            {"/steps [1-500]", "Show or set the step limit for one request (200 unless you choose)"},
+            {"/steps [1-500|off]", "Show or set the step limit for one request (none unless you choose)"},
             {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
             {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},

@@ -3,6 +3,7 @@
 #include "generation.hpp"
 #include "model_memory.hpp"
 #include "models.hpp"
+#include "policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -829,7 +830,9 @@ ModelReply StreamAssembler::finish() {
 }
 
 std::string text_tools(const std::vector<ToolSpec>& tools) {
-    std::string text = "To call a tool, reply with only a JSON object {\"name\": \"TOOL\", \"arguments\": {...}}, or a JSON array of such objects for several calls in order. "
+    // docs/design/harness-like-codex-claude.md §4: protocol version 2, several calls a reply.
+    std::string text = "To call tools, reply with only one JSON object: {\"version\":2,\"message\":\"A short update for the user.\",\"tools\":[{\"name\":\"TOOL\",\"arguments\":{...}}]}. "
+                       "Put every tool call this step needs in tools (1 to 8); they run in order. "
                        "Each result comes back in a message that starts with [Tool result]. To answer, reply in plain text. The tools:";
     for (const ToolSpec& tool : tools) text += "\n- " + tool.name + ": " + tool.description + " Arguments: " + tool.parameters.dump();
     return text;
@@ -858,9 +861,14 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         if (!native) {
             std::string content = message.content;
             if (&message == &messages.front() && message.role == "system") content += "\n\n" + text_tools(tools);
-            for (const ToolCall& call : message.tool_calls) {
-                const json arguments = json::parse(call.arguments, nullptr, false);
-                content += (content.empty() ? "" : "\n") + json{{"name", call.name}, {"arguments", arguments.is_discarded() ? json(call.arguments) : arguments}}.dump();
+            // A reply's calls as the protocol writes them (§4): one version 2 object with its message and tools.
+            if (!message.tool_calls.empty()) {
+                json calls = json::array();
+                for (const ToolCall& call : message.tool_calls) {
+                    const json arguments = json::parse(call.arguments, nullptr, false);
+                    calls.push_back({{"name", call.name}, {"arguments", arguments.is_discarded() ? json(call.arguments) : arguments}});
+                }
+                content = json{{"version", 2}, {"message", protocol_message(content).value_or(content)}, {"tools", calls}}.dump();
             }
             wire.push_back({{"role", message.role == "tool" ? "user" : message.role}, {"content", message.role == "tool" ? "[Tool result]\n" + content : content}});
             continue;
@@ -1079,8 +1087,32 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
 
 namespace {
 
+/// Offered, or accepted under an older name for an offered tool (§3: run_shell for run_command, check_page for browse_page).
 bool offered(const std::vector<ToolSpec>& tools, const std::string& name) {
-    return std::any_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name; });
+    const std::string now = canonical_tool(name);
+    return std::any_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name || tool.name == now; });
+}
+
+/// The protocol object's calls (§4): version 2's tools, or version 1's one tool. Nothing for another object.
+std::optional<std::vector<json>> protocol_calls(const json& value, std::string* why) {
+    if (!value.is_object() || !value.contains("version") || !(value.contains("tools") || value.contains("tool"))) return std::nullopt;
+    std::vector<json> calls;
+    if (value.contains("tools")) {
+        const json& listed = value["tools"];
+        if (listed.is_null()) return calls;
+        if (!listed.is_array()) {
+            if (why) *why = "tools must be a list of calls";
+            return calls;
+        }
+        if (listed.size() > kProtocolCalls) {
+            if (why) *why = "tools holds " + std::to_string(listed.size()) + " calls; send at most " + std::to_string(kProtocolCalls) + " in one reply";
+            return calls;
+        }
+        for (const json& item : listed) calls.push_back(item);
+        return calls;
+    }
+    if (value["tool"].is_object()) calls.push_back(value["tool"]);
+    return calls;
 }
 
 /// One call from a JSON object in any of the usual shapes: {"name", "arguments"}, {"function": {...}}, {"tool", "parameters"}.
@@ -1165,6 +1197,12 @@ std::vector<ToolCall> calls_in_body(const std::string& body, const std::vector<T
     if (body.find("<function=") != std::string::npos) return calls_from_parameters(body, tools, why);
     std::vector<ToolCall> calls;
     for (const json& value : json_values(body)) {
+        if (const std::optional<std::vector<json>> listed = protocol_calls(value, why)) {
+            for (const json& item : *listed) {
+                if (auto call = call_from_json(item, tools, why)) calls.push_back(*call);
+            }
+            continue;
+        }
         if (value.is_array()) {
             for (const json& item : value) {
                 if (auto call = call_from_json(item, tools, why)) calls.push_back(*call);
@@ -1259,6 +1297,23 @@ std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vec
     const std::string whole = trim(text);
     if (!whole.empty() && ((whole.front() == '{' && whole.back() == '}') || (whole.front() == '[' && whole.back() == ']'))) return calls_in_body(whole, tools, why);
     return {};
+}
+
+std::optional<std::string> protocol_message(const std::string& text) {
+    std::string body = trim(text);
+    // A fenced object reads the same.
+    if (starts_with(body, "```")) {
+        const size_t line = body.find('\n');
+        const size_t fence = body.rfind("```");
+        if (line == std::string::npos || fence == std::string::npos || fence <= line) return std::nullopt;
+        body = trim(body.substr(line + 1, fence - line - 1));
+    }
+    if (body.empty() || body.front() != '{' || body.back() != '}') return std::nullopt;
+    const json value = json::parse(body, nullptr, false);
+    if (!value.is_object() || !value.contains("version") || !value["version"].is_number_integer() || !(value.contains("tools") || value.contains("tool"))) return std::nullopt;
+    const int version = value["version"].get<int>();
+    if (version != 1 && version != 2) return std::nullopt;
+    return value.contains("message") && value["message"].is_string() ? value["message"].get<std::string>() : std::string();
 }
 
 std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools) {

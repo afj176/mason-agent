@@ -261,19 +261,24 @@ public sealed partial class MainWindow
         };
         var note = Muted(CodeUpdates.SettingNote, 12); note.TextWrapping = TextWrapping.Wrap; note.MaxWidth = 300;
         panel.Children.Add(check); panel.Children.Add(automatic); panel.Children.Add(note);
-        // How many model steps one request takes before it pauses (harness-speed §8), shared with the CLI's /steps.
+        // How many model steps one request takes before it pauses, shared with the CLI's /steps. harness-like-codex-claude.md §1:
+        // empty shows No limit, the default; a number from 1 to 500 sets one.
         var steps = new NumberBox
         {
             Header = "Step limit", Minimum = CodeStepLimit.Min, Maximum = CodeStepLimit.Max, SmallChange = 10, LargeChange = 50,
-            Value = CodeStepLimit.Saved(Store.Root), SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            Value = CodeStepLimit.Saved(Store.Root) ?? double.NaN, PlaceholderText = CodeStepLimit.NoLimit,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
             HorizontalAlignment = HorizontalAlignment.Left, MinWidth = 160, Margin = new Thickness(0, 8, 0, 0),
         };
         AutomationProperties.SetName(steps, "Step limit");
         steps.ValueChanged += async (_, e) =>
         {
-            if (double.IsNaN(e.NewValue)) { steps.Value = CodeStepLimit.Saved(Store.Root); return; }
-            int chosen = (int)Math.Clamp(Math.Round(e.NewValue), CodeStepLimit.Min, CodeStepLimit.Max);
-            if (chosen != e.NewValue) { steps.Value = chosen; return; }
+            int? chosen = null;
+            if (!double.IsNaN(e.NewValue))
+            {
+                chosen = (int)Math.Clamp(Math.Round(e.NewValue), CodeStepLimit.Min, CodeStepLimit.Max);
+                if (chosen != e.NewValue) { steps.Value = chosen.Value; return; }
+            }
             try { CodeStepLimit.Save(Store.Root, chosen); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
         };

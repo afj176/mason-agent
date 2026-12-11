@@ -16,7 +16,7 @@ std::string files_figure(int files, int added, int removed) {
 std::string preview_page(const std::vector<Activity>& activities, const std::string& changed_page) {
     if (!changed_page.empty()) return changed_page;
     for (const Activity& activity : activities) {
-        if (activity.tool != "check_page" && activity.tool != "open_preview") continue;
+        if (activity.tool != "check_page" && activity.tool != "browse_page" && activity.tool != "open_preview") continue;
         const std::string page = trim(replace_all(activity.subject, "\n", " "));
         if (!page.empty()) return page;
     }

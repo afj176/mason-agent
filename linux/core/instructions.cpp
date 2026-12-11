@@ -128,3 +128,71 @@ std::string for_path(const std::string& project, const std::string& relative, st
 }
 
 }  // namespace mason::instructions
+
+namespace mason::builtin_skills {
+
+const std::vector<Skill>& all() {
+    // The text of each is the built-in prompt's line as it was, word for word (§2: open models keep their scaffolding).
+    static const std::vector<Skill> list = {
+        {"winui-project", "the project has a .csproj referencing Microsoft.WindowsAppSDK, or the request names WinUI",
+         "Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload)."},
+        {"browser-javascript", "the project has .html with .js, and no build tool config",
+         "For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior."},
+        {"node-loader", "NODE_OPTIONS is set by Mason's Auto runtime", "Preserve Auto's NODE_OPTIONS loader settings."},
+    };
+    return list;
+}
+
+namespace {
+
+std::string extension(const std::string& path) {
+    const size_t slash = path.rfind('/'), dot = path.rfind('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return "";
+    return to_lower(path.substr(dot));
+}
+
+std::string base_name(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    return to_lower(slash == std::string::npos ? path : path.substr(slash + 1));
+}
+
+/// A file that sets up a JavaScript build: package.json, tsconfig.json, or a tool's *.config.js / .mjs / .cjs / .ts.
+bool build_config(const std::string& path) {
+    const std::string name = base_name(path);
+    if (name == "package.json" || name == "tsconfig.json") return true;
+    for (const char* ending : {".config.js", ".config.mjs", ".config.cjs", ".config.ts"}) {
+        if (ends_with(name, ending)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+std::vector<std::string> matching(const Facts& facts) {
+    std::vector<std::string> found;
+    bool winui = to_lower(facts.request).find("winui") != std::string::npos;
+    bool html = false, script = false, built = false;
+    for (const std::string& path : facts.files) {
+        const std::string kind = extension(path);
+        if (!winui && kind == ".csproj" && facts.read && facts.read(path).find("Microsoft.WindowsAppSDK") != std::string::npos) winui = true;
+        html = html || kind == ".html" || kind == ".htm";
+        script = script || kind == ".js" || kind == ".mjs";
+        built = built || build_config(path);
+    }
+    if (winui) found.push_back("winui-project");
+    if (html && script && !built) found.push_back("browser-javascript");
+    if (facts.node_options_by_auto) found.push_back("node-loader");
+    return found;
+}
+
+std::string context(const std::vector<std::string>& names) {
+    std::string text;
+    for (const std::string& name : names) {
+        for (const Skill& skill : all()) {
+            if (skill.name == name) text += "Built-in skill " + skill.name + " (added because " + skill.when + "):\n" + skill.text + "\n";
+        }
+    }
+    return text;
+}
+
+}  // namespace mason::builtin_skills

@@ -209,7 +209,8 @@ struct Preferences {
     std::string thinking;
     /// "Show full step details" in a session's ⋯ menu: every step under "Worked …" opens with its full output.
     bool full_step_details = false;
-    /// The step limit the user chose (1–500), or 0 for the default of 200 (Agent::step_limit).
+    /// The step limit the user chose (1–500), or 0 for the default: no limit when someone watches the run, 200 when
+    /// nobody does (Agent::step_limit, docs/design/harness-like-codex-claude.md §1). A saved 200 reads as 0.
     int step_limit = 0;
     /// The time limit for one request in minutes (docs/design/agent-loop.md §8); 0, the default, is none.
     int time_limit_minutes = 0;

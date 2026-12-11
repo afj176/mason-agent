@@ -69,7 +69,7 @@ public enum Hooks {
 
     /// Claude Code's names for Mason's tools, so hooks written for it carry over.
     static let aliases: [String: [String]] = [
-        "run_shell": ["Bash"], "read_file": ["Read"], "edit_file": ["Edit"], "apply_edits": ["Edit", "MultiEdit"], "write_file": ["Write"],
+        "run_shell": ["Bash"], "run_command": ["Bash"], "read_file": ["Read"], "edit_file": ["Edit"], "apply_edits": ["Edit", "MultiEdit"], "write_file": ["Write"],
         "apply_patch": ["Edit"], "search_files": ["Grep"], "list_files": ["Glob", "LS"], "web_fetch": ["WebFetch"], "web_search": ["WebSearch"],
         "update_plan": ["TodoWrite"],
     ]

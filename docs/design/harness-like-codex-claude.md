@@ -74,7 +74,7 @@ as `create_file`, `replace_file`, `search_text` are already accepted but not off
 | Read | `read_file` | `read_lines` |
 | Change part of a file | `edit_file {path, old_text, new_text, replace_all?}` or `{path, edits:[…1–32]}` — all edits apply or none | `apply_edits`, `apply_patch` |
 | Whole file | `write_file` | `create_file`, `replace_file`, `create_directory` |
-| Run | `run_command {command, directory?, timeout?}`: one command line, run by the user's shell (PowerShell on Windows, the login shell on macOS/Linux) | `run_shell`, the old `run_command {program, arguments}` form |
+| Run | `run_command {command, directory?, timeout?}`: one command line, run by the session's shell (on Windows the shell chosen for the session: Git Bash when installed, else cmd, as Claude Code does; bash on Linux; the login shell on macOS) | `run_shell`, the old `run_command {program, arguments}` form |
 | Find files / text | `list_files` (glob), `search_files` (text/regex), `search_next` | `search_text` |
 | Code symbols | `find_symbol {name? , path?, line?, kind: definition\|references\|tests\|diagnostics}` | `navigate_code`, `repository_map`, `inspect_symbol` |
 | Browser | `browse_page {url, steps:[…]}`: load, look, click, type, scroll, press, hover, screenshot, console | `check_page` |

@@ -40,7 +40,7 @@ public sealed class CodeHelperRun
     public CodePermission Permission { get; set; }
     /// <summary>Tokens in the helper's fresh context when it started (measured, or estimated from its prompt).</summary>
     public int ContextTokens { get; set; }
-    public int StepLimit { get; set; } = CodeHelpers.StepLimit;
+    public int StepLimit { get; set; } = CodeStepLimit.Backstop;
     public string State { get; set; } = "Running";
     public string Detail { get; set; } = "";
     public int Step { get; set; }
@@ -67,7 +67,9 @@ public sealed class CodeHelperRun
 
 public static class CodeHelpers
 {
-    public const int StepLimit = 16, MaxFiles = 12, MaxTask = 2000, MaxCheck = 500, SummaryLimit = 600;
+    /// <summary>harness-like-codex-claude.md §1: a helper runs unattended, so it stops at the 200-step backstop (or the
+    /// user's step limit); its file scope already bounds it.</summary>
+    public const int StepLimit = CodeStepLimit.Backstop, MaxFiles = 12, MaxTask = 2000, MaxCheck = 500, SummaryLimit = 600;
 
     /// <summary>The exact refusal for a write outside the helper's files.</summary>
     public static string Refusal(IEnumerable<string> files) => "Not written: this helper may only change " + string.Join(", ", files) + ".";
@@ -103,10 +105,10 @@ public static class CodeHelpers
 
     /// <summary>The checks a helper ran: commands and workflows by exit code, page checks by result.</summary>
     public static CodeHelperCheck[] Checks(IEnumerable<CodeActivity> activities) => activities
-        .Where(a => a.State is "Completed" or "Failed" && a.Tool is "run_command" or "run_shell" or "run_workflow" or "check_page")
+        .Where(a => a.State is "Completed" or "Failed" && a.Tool is "run_command" or "run_shell" or "run_workflow" or "check_page" or "browse_page")
         .Select(a => new CodeHelperCheck(a.Tool switch
         {
-            "check_page" => "check " + (CodeScenes.Argument(a, "path") ?? "page"),
+            "check_page" or "browse_page" => "check " + (CodeScenes.Argument(a, "url") ?? CodeScenes.Argument(a, "path") ?? "page"),
             _ => CodeActivityText.Command(a) is { Length: > 120 } long_ ? long_[..119] + "…" : CodeActivityText.Command(a)
         }, a.State == "Completed")).ToArray();
 
@@ -168,12 +170,13 @@ public sealed partial class CodeEngine
         var files = given.Select(p => scope.Relative(scope.ResolveAgentCreate(p, directory: false)).Replace('\\', '/')).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         // A helper's work lands in the parent's ledger and changes, so the parent's request turn is where it is recorded.
         var parentTurn = session.Turns.Last(t => t.Role == "user");
-        var helper = new CodeHelperRun { ActivityId = activity.Id, Task = task, Files = files, Check = check, Model = ModelName, Permission = session.Permission };
+        int steps = CodeStepLimit.ForRun(store.SettingsRoot, unattended: true) ?? CodeHelpers.StepLimit;
+        var helper = new CodeHelperRun { ActivityId = activity.Id, Task = task, Files = files, Check = check, Model = ModelName, Permission = session.Permission, StepLimit = steps };
         var child = new CodeSession
         {
             Title = "Helper · " + helper.Headline, Workspace = session.Workspace, Mode = "build", Permission = session.Permission,
             Shell = session.Shell, ShellExecutable = session.ShellExecutable, Network = session.Network, Reasoning = session.Reasoning,
-            ActionLimit = CodeHelpers.StepLimit, Model = session.Model, ContextTokens = session.ContextTokens, Agent = session.Agent,
+            ActionLimit = steps, Model = session.Model, ContextTokens = session.ContextTokens, Agent = session.Agent,
             EditScope = files, HelperParent = session, HelperRun = helper
         };
         var prompt = CodeHelpers.Prompt(scope, task, files, check);

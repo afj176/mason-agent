@@ -25,6 +25,10 @@ public enum ToolCallRecovery {
     /// Every call the text holds, and what was wrong when it looked like a call that could not be read.
     public static func recoverAll(from text: String, tools: [ToolSpec], markers: [CallMarkers] = []) -> (calls: [ToolCall], problem: String?) {
         let names = Set(tools.map(\.name))
+        // The fallback protocol takes 1 to 8 calls a reply (harness-like-codex-claude.md §4).
+        if let reply = protocolReply(text), reply.calls.count > maxCalls {
+            return ([], "Your reply put \(reply.calls.count) calls in tools. Put 1 to \(maxCalls) calls in one reply; they run in order.")
+        }
         var calls: [ToolCall] = []
         var problems: [String] = []
         let marked = segments(in: text, markers: markers + common)
@@ -114,10 +118,36 @@ public enum ToolCallRecovery {
         if let data = text.data(using: .utf8), let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             return array.compactMap(call)
         }
-        if let repaired = repair(text), let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any], let one = call(object) { return [one] }
+        if let repaired = repair(text), let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any] {
+            if let listed = protocolCalls(object) { return listed }
+            if let one = call(object) { return [one] }
+        }
         // "name {json}" or "name\n{json}".
         if let match = Rx.matches(#"(?s)^([A-Za-z_][A-Za-z0-9_.-]*)\s*(\{.*)$"#, in: text).first, match.count == 3, let arguments = repair(match[2]) { return [(match[1], arguments)] }
         return []
+    }
+
+    // MARK: the fallback protocol
+
+    /// The most calls one fallback reply may carry.
+    public static let maxCalls = 8
+
+    /// The calls of a fallback protocol reply: version 2's tools list, or version 1's one tool (null for none); nil when
+    /// the object is not one.
+    static func protocolCalls(_ object: [String: Any]) -> [(String, String)]? {
+        if let list = object["tools"] as? [[String: Any]] { return list.compactMap(call) }
+        guard object["version"] != nil, object.keys.contains("tool") || object.keys.contains("tools") else { return nil }
+        if let one = object["tool"] as? [String: Any] { return call(one).map { [$0] } ?? [] }
+        return []
+    }
+
+    /// A reply written in the fallback protocol: what it says to the user, and its calls. nil for any other text.
+    public static func protocolReply(_ text: String) -> (message: String, calls: [(String, String)])? {
+        var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if body.hasPrefix("```") { body = repairedFence(body) }
+        guard body.hasPrefix("{"), let repaired = repair(body), let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any],
+              object["version"] != nil || object["tools"] != nil, let calls = protocolCalls(object) else { return nil }
+        return ((object["message"] as? String) ?? "", calls)
     }
 
     /// {"name": …, "arguments": {…}}, the OpenAI shape {"function": {…}}, or "parameters" for the arguments.

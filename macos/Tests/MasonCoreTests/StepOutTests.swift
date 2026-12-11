@@ -60,7 +60,7 @@ final class StepOutTests: XCTestCase {
         let (_, made) = try session(.auto)
         let workspace = try Workspace(path: folder.path)
         let tools = (Agent.tools + Agent.extraTools(session: made, workspace: workspace, home: home)).filter { ["run_shell", "run_command"].contains($0.name) }
-        XCTAssertEqual(Set(tools.map(\.name)), ["run_shell", "run_command"])
+        XCTAssertEqual(Set(tools.map(\.name)), ["run_command"], "one command tool (harness-like-codex-claude.md §3)")
         for spec in tools {
             let properties = spec.parameters["properties"] as? [String: Any] ?? [:]
             let required = spec.parameters["required"] as? [String] ?? []
@@ -71,7 +71,8 @@ final class StepOutTests: XCTestCase {
         }
         let prompt = Agent.systemPrompt(made) + Agent.levelContext(made)
         XCTAssertTrue(prompt.contains("outside_sandbox"))
-        XCTAssertTrue(prompt.contains("Microsoft.WindowsAppSDK"), "a framework is a package, not a workload")
+        XCTAssertFalse(prompt.contains("Microsoft.WindowsAppSDK"), "the WinUI note is the winui-project built-in skill now")
+        XCTAssertTrue(BuiltinSkills.all.first { $0.name == "winui-project" }?.text.contains("Microsoft.WindowsAppSDK") == true, "a framework is a package, not a workload")
         XCTAssertTrue(prompt.contains("never offer that as the way forward"))
         XCTAssertTrue(prompt.contains("macOS sandbox"))
     }
@@ -85,7 +86,7 @@ final class StepOutTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { asked.append($0); return true }, emit: { _ in })
         await agent.run(&auto, request: "Restore the packages.")
-        let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
+        let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(asked.count, 1)
         XCTAssertTrue(asked.first?.title.hasPrefix(StepOut.title) ?? false)
         XCTAssertTrue(asked.first?.detail.contains("Why: The restore needs nuget.org.") ?? false)
@@ -114,7 +115,7 @@ final class StepOutTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in false }, emit: { _ in })
         await agent.run(&declined, request: "Restore the packages.")
-        let refused = try XCTUnwrap(declined.activities.first { $0.tool == "run_shell" })
+        let refused = try XCTUnwrap(declined.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(refused.state, .denied)
         XCTAssertFalse(refused.result.contains("should-not-run"), "a declined step-out runs nothing")
 
@@ -128,7 +129,7 @@ final class StepOutTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in prompted += 1; return false }, emit: { _ in })
         await trusted.run(&ruled, request: "Restore the packages.")
-        let allowed = try XCTUnwrap(ruled.activities.first { $0.tool == "run_shell" })
+        let allowed = try XCTUnwrap(ruled.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(prompted, 0, "the saved rule answers")
         XCTAssertTrue(allowed.result.contains("allowed-by-rule"))
     }
@@ -138,7 +139,7 @@ final class StepOutTests: XCTestCase {
         auto.network = "off"
         let agent = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "exit 3"]), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in })
         await agent.run(&auto, request: "Run it.")
-        let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
+        let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_command" })
         if Shell.sandboxAvailable {
             // Inside the sandbox a nonzero exit is a normal result: exit N first, and nothing the sandbox caused to ask about.
             XCTAssertEqual(ran.state, .completed)

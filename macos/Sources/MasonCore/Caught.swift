@@ -18,7 +18,7 @@ public struct Caught: Codable, Equatable, Identifiable {
 
 public enum CaughtKinds {
     /// Every kind, in the order the breakdowns list them.
-    public static let all = ["format", "early_finish", "script_error", "loop", "escaped_write", "path", "stale_edit", "check_failed",
+    public static let all = ["format", "early_finish", "script_error", "loop", "loop_warned", "escaped_write", "path", "stale_edit", "check_failed",
                              "type_note", "recovered_call", "compaction"]
 
     /// The short label a feed moment shows.
@@ -28,6 +28,8 @@ public enum CaughtKinds {
         case "early_finish": return "Rejected an early finish"
         case "script_error": return "Caught a JavaScript error"
         case "loop": return "Stopped a loop"
+        // A repeat the model was told about, or the user let go on: nothing was skipped or stopped.
+        case "loop_warned": return "Warned about a loop"
         case "escaped_write": return "Refused an escaped write"
         case "path": return "Corrected a path"
         case "stale_edit": return "Made it re-read a changed file"
@@ -47,6 +49,7 @@ public enum CaughtKinds {
         case "early_finish": return "\(count) early \(one ? "finish" : "finishes") rejected"
         case "script_error": return "\(count) JavaScript \(one ? "error" : "errors")"
         case "loop": return "\(count) \(one ? "loop" : "loops") stopped"
+        case "loop_warned": return "\(count) \(one ? "loop" : "loops") warned"
         case "escaped_write": return "\(count) escaped \(one ? "write" : "writes") refused"
         case "path": return "\(count) \(one ? "path" : "paths") corrected"
         case "stale_edit": return "\(count) stale \(one ? "edit" : "edits") re-read"

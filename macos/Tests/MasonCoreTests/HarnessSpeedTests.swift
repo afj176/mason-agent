@@ -244,7 +244,7 @@ final class HarnessSpeedTests: XCTestCase {
     func testANonzeroExitIsANormalResult() async throws {
         let (results, _, session) = try await run([reply(call("run_shell", ["command": "echo out; exit 4"])), ModelReply(text: "It exits 4.")])
         XCTAssertTrue(results[0].hasPrefix("exit 4"), results[0])
-        XCTAssertEqual(session.activities.first { $0.tool == "run_shell" }?.state, .completed)
+        XCTAssertEqual(session.activities.first { $0.tool == "run_command" }?.state, .completed)
     }
 
     // MARK: §7 bits per weight

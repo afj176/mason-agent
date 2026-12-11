@@ -206,11 +206,20 @@ struct GeneralPane: View {
                 Toggle(ChangesMode.commitTitle, isOn: Binding(get: { model.changesDefaults.commit }, set: { on in
                     var defaults = model.changesDefaults; defaults.commit = on; model.setChangesDefaults(defaults)
                 }))
-                Stepper(value: Binding(get: { Agent.savedStepLimit() }, set: { Agent.saveStepLimit($0); model.objectWillChange.send() }),
-                        in: Agent.stepRange, step: 10) {
-                    Text("A request pauses after \(Agent.savedStepLimit()) steps")
+                // No step limit by default (harness-like-codex-claude.md §1): No limit, or a number from 1 to 500.
+                Picker("Step limit", selection: Binding(get: { Agent.savedStepLimit() == nil ? 0 : 1 }, set: { choice in
+                    Agent.saveStepLimit(choice == 0 ? nil : 100); model.objectWillChange.send()
+                })) {
+                    Text("No limit").tag(0)
+                    Text("A number of steps").tag(1)
                 }
-                Text("Continue on the pause card goes on with a fresh budget. Helpers keep 16 steps.")
+                if let steps = Agent.savedStepLimit() {
+                    Stepper(value: Binding(get: { steps }, set: { Agent.saveStepLimit($0); model.objectWillChange.send() }),
+                            in: Agent.stepRange, step: 10) {
+                        Text("A request pauses after \(steps) steps")
+                    }
+                }
+                Text(Agent.stepLimitNote)
                     .font(.callout).foregroundStyle(.secondary)
                 // No time limit by default; time waiting for you never counts (agent-loop.md §8).
                 Toggle("Time limit", isOn: Binding(get: { Agent.savedTimeLimit() != nil }, set: { on in

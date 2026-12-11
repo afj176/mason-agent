@@ -46,7 +46,8 @@ public struct HelperTrace: Codable, Equatable {
 
 /// The helper's words, shared by the app's card and the command line.
 public enum HelperWords {
-    public static let stepLimit = 16
+    /// A helper is unattended: it stops at the user's step limit, or the 200-step backstop (harness-like-codex-claude.md §1).
+    public static var stepLimit: Int { Agent.savedStepLimit() ?? Agent.actionLimit }
     public static let fileLimit = 12
 
     /// The first line of a task, clipped.
@@ -216,7 +217,8 @@ extension Agent {
             }
         })
         child.helperScope = files
-        child.stepLimit = HelperWords.stepLimit
+        // The limit this run works to, or none: a helper with none stops at the backstop.
+        child.stepLimit = stepLimit
         child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
         child.computer = computer; child.seer = seer; child.semantic = semantic
         child.webTransport = webTransport; child.webResolve = webResolve
@@ -250,7 +252,7 @@ extension Agent {
         snapshot = Snapshot.capture(workspace, previous: snapshot).entries
 
         let done = helper.state == "Completed"
-        let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page"].contains($0.tool) && $0.state != .skipped }
+        let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page", "browse_page"].contains($0.tool) && $0.state != .skipped }
             .suffix(8).map { HelperCheck(what: (Activity.label($0.tool) + " " + $0.subject.replacingOccurrences(of: "\n", with: " ")).prefix(200).description, passed: $0.state == .completed) }
         var summary = (helper.turns.last?.answer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if summary.isEmpty { summary = helper.detail }

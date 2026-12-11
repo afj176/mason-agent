@@ -94,16 +94,18 @@ static class HarnessRecoveryChecks
         check(session.State == "Completed" && session.Changes.Count == 2 && session.Detail.EndsWith("1 file changed"),
             "completion counts unique files changed by the current request");
 
+        // create_file runs as write_file (harness-like-codex-claude.md §3): a file this session has not read is never overwritten.
+        var fresh = store.New(project); fresh.Permission = session.Permission; fresh.Mode = session.Mode;
         await new CodeEngine(store, new Actions(
             _ => Tool("create_file", new { path = "about.html", content = "replacement" }),
             messages =>
             {
-                check(CodeProtocol.LastSaved(messages)!.Content.Contains("already exists") && CodeProtocol.LastSaved(messages)!.Content.Contains("read_file"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("already exists") && CodeProtocol.LastSaved(messages)!.Content.Contains("Read it first"),
                     "duplicate create receipts explain how to continue without overwriting");
                 return Tool("create_file", new { path = "contact.html", content = "<h1>Contact</h1>" });
             },
-            _ => Done()), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Keep about.html and add a contact page.", default);
-        check(session.State == "Completed" && File.ReadAllText(Path.Combine(project, "about.html")) == "<h1>About</h1>",
+            _ => Done()), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(fresh, "Keep about.html and add a contact page.", default);
+        check(fresh.State == "Completed" && File.ReadAllText(Path.Combine(project, "about.html")) == "<h1>About</h1>",
             "a duplicate create preserves existing bytes and leaves room for the requested change");
 
         var ask = store.New(project);

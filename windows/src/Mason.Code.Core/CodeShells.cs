@@ -56,7 +56,7 @@ public static class CodeShells
     public static CodeShellCommand Command(CodeSession session, string script)
     {
         if (string.IsNullOrWhiteSpace(script) || script.Length > 8000 || script.Contains('\0')) throw new ArgumentException("Use a shell command of 1–8,000 characters.");
-        if (session.Shell == CodeShellKind.Direct) throw new InvalidOperationException("Shell commands are disabled in Executables only. Select Recommended in Environment, or use run_command.");
+        if (session.Shell == CodeShellKind.Direct) throw new InvalidOperationException("Shell commands are disabled in Executables only. Select Recommended in Environment.");
         if(Unavailable(session) is {} reason)throw new InvalidOperationException(reason);
         var kind=Effective(session);
         var executable = session.Shell==CodeShellKind.Recommended?Find(kind):session.ShellExecutable;
@@ -72,7 +72,7 @@ public static class CodeShells
         return new(Path.GetFullPath(executable), arguments);
     }
     public static string Describe(CodeSession session) => "Operating system: Windows. Selected shell: " + Name(Effective(session)) +
-        (session.Shell == CodeShellKind.Direct ? ". No implicit shell; run_command requires an existing .exe. Use list_files for inventory." :
-        ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session)):session.ShellExecutable) + ". Use run_shell with " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+
+        (session.Shell == CodeShellKind.Direct ? ". No shell: run_command runs one program with its arguments, without pipes, redirection or chains. Use list_files for inventory." :
+        ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session)):session.ShellExecutable) + ". run_command runs each command line in it: use " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+
         (Effective(session)==CodeShellKind.GitBash?" From Python or Node, pass bash.exe's full path to subprocess APIs; a bare bash can start Windows' WSL launcher before PATH.":"");
 }

@@ -202,7 +202,8 @@ final class AgentLoopTests: XCTestCase {
     // MARK: §11 commands
 
     func testRunShellNeedsOnlyCommandAndTheApprovalShowsTheRealLimit() async throws {
-        let spec = try XCTUnwrap(Agent.tools.first { $0.name == "run_shell" })
+        // run_shell is accepted and runs as run_command, the one command tool offered.
+        let spec = try XCTUnwrap(Agent.tools.first { $0.name == "run_command" })
         XCTAssertEqual(spec.parameters["required"] as? [String], ["command"])
         var (store, session) = try newSession(.reviewEdits)
         var details: [String] = []

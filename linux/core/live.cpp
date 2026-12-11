@@ -305,7 +305,8 @@ std::string tool_label(const std::string& tool, const std::string& subject, size
     else if (tool == "run_workflow") verb = "Running the workflow", nothing = "";
     else if (tool == "web_search") verb = "Searching the web for", nothing = "";
     else if (tool == "fetch_url" || tool == "read_page" || tool == "web_fetch") verb = "Reading", nothing = "a page";
-    else if (tool == "check_page") verb = "Opening in a browser", nothing = "";
+    else if (tool == "check_page" || tool == "browse_page") verb = "Opening in a browser", nothing = "";
+    else if (tool == "find_symbol") verb = "Looking up", nothing = "a name";
     else if (tool == "delegate_task") verb = "Helper:", nothing = "working";
     else {
         verb = replace_all(tool, "_", " ");

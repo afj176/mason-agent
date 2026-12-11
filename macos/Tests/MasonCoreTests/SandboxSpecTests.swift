@@ -286,7 +286,8 @@ final class SandboxSpecTests: XCTestCase {
         XCTAssertEqual(Shell.timeout(["timeout_seconds": "0"]), 1)
         XCTAssertEqual(Shell.timeout(["timeout_ms": 45000]), 45, "timeout_ms is accepted too")
         XCTAssertEqual(Shell.timeout(["timeout_ms": 9_000_000]), 600)
-        XCTAssertNotNil(Agent.tools.first { $0.name == "run_shell" }.flatMap { ($0.parameters["properties"] as? [String: Any])?["timeout_seconds"] })
+        XCTAssertNotNil(Agent.tools.first { $0.name == "run_command" }.flatMap { ($0.parameters["properties"] as? [String: Any])?["timeout"] })
+        XCTAssertEqual(Shell.timeout(["timeout": 5000, "timeout_seconds": 30]), 600, "timeout, the offered field, is read first")
     }
 
     func testTheWrapperSetsTheProcessLimit() async throws {

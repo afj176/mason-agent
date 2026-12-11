@@ -3,12 +3,15 @@ using System.Text.Json;
 
 namespace Mason.Code;
 
-/// <summary>check_page: loads one of the project's HTML pages in an isolated Edge, carries out
+/// <summary>browse_page (and the older check_page): loads one of the project's HTML pages in an isolated Edge, carries out
 /// the model's steps in order and reports what happened in plain text, the same report macOS and Linux give.</summary>
 public static class CodePageCheck
 {
     public const int MaxSteps = 40, MaxControls = 60, MaxText = 4000;
-    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait", "scroll", "press", "hover", "screenshot"];
+    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait", "scroll", "press", "hover", "screenshot", "load", "look", "console"];
+    /// <summary>The step actions browse_page offers (harness-like-codex-claude.md §3): every check_page step, with type as
+    /// the name for fill.</summary>
+    public static readonly string[] Offered = ["load", "look", "click", "type", "scroll", "press", "hover", "screenshot", "console", "wait", "expect_text", "expect_no_text", "expect_heading", "expect_canvas"];
 
     public sealed record Step(string Action, string? Text, string? Selector, string? Value, int? Ms, string? Key = null, int? Dy = null);
     public sealed record StepResult(string Action, bool Ok, string Detail);
@@ -23,35 +26,40 @@ public static class CodePageCheck
     /// <summary>Reads steps_json: a JSON array of steps, each {"action":...} with text or selector, value or ms as the action needs.</summary>
     public static Step[] ParseSteps(string? json)
     {
-        const string Shape = "steps_json must be a JSON array of steps such as [{\"action\":\"click\",\"text\":\"Add\"},{\"action\":\"expect_text\",\"text\":\"Saved\"}]. Use [] to only load the page.";
         if (string.IsNullOrWhiteSpace(json)) return [];
         JsonDocument document;
         try { document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 8 }); }
         catch (JsonException) { throw new ArgumentException(Shape); }
-        using (document)
+        using (document) return ParseSteps(document.RootElement);
+    }
+    const string Shape = "steps must be a list of steps such as [{\"action\":\"click\",\"text\":\"Add\"},{\"action\":\"expect_text\",\"text\":\"Saved\"}]. Leave it out, or use [], to only load the page.";
+    /// <summary>browse_page's steps: a list of {"action":…} objects (or the same list as JSON text, as check_page sent it).</summary>
+    public static Step[] ParseSteps(JsonElement steps)
+    {
+        if (steps.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return [];
+        if (steps.ValueKind == JsonValueKind.String) return ParseSteps(steps.GetString());
+        if (steps.ValueKind != JsonValueKind.Array) throw new ArgumentException(Shape);
+        if (steps.GetArrayLength() > MaxSteps) throw new ArgumentException($"Use at most {MaxSteps} steps in one browse_page call.");
+        var parsed = new List<Step>();
+        foreach (var item in steps.EnumerateArray())
         {
-            if (document.RootElement.ValueKind != JsonValueKind.Array) throw new ArgumentException(Shape);
-            if (document.RootElement.GetArrayLength() > MaxSteps) throw new ArgumentException($"Use at most {MaxSteps} steps in one check_page call.");
-            var steps = new List<Step>();
-            foreach (var item in document.RootElement.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String) throw new ArgumentException(Shape);
-                var name = action.GetString()!;
-                if (!Actions.Contains(name)) throw new ArgumentException("Unknown check_page action \"" + name + "\". Use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas, wait, scroll, press, hover or screenshot.");
-                string? Text(string key) => item.TryGetProperty(key, out var v) ? v.ValueKind switch { JsonValueKind.String => v.GetString(), JsonValueKind.Number => v.GetRawText(), _ => null } : null;
-                int? ms = item.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var value) ? value : null;
-                int? dy = item.TryGetProperty("dy", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetInt32(out var down) ? down : null;
-                var step = new Step(name, Text("text"), Text("selector"), Text("value"), ms, Text("key"), dy);
-                if (name == "press" && string.IsNullOrWhiteSpace(step.Key)) throw new ArgumentException("The press step needs key, such as Enter, Tab or Control+A.");
-                if (name == "hover" && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector)) throw new ArgumentException("The hover step needs text or selector to name the element.");
-                if (name is ("click" or "fill") && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector))
-                    throw new ArgumentException($"The {name} step needs text or selector to name the element.");
-                if (name is ("expect_text" or "expect_no_text" or "expect_heading") && string.IsNullOrEmpty(step.Text))
-                    throw new ArgumentException($"The {name} step needs text.");
-                steps.Add(step);
-            }
-            return steps.ToArray();
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String) throw new ArgumentException(Shape);
+            var name = action.GetString()!;
+            if (name == "type") name = "fill";
+            if (!Actions.Contains(name)) throw new ArgumentException("Unknown browse_page action \"" + name + "\". Use " + string.Join(", ", Offered[..^1]) + " or " + Offered[^1] + ".");
+            string? Text(string key) => item.TryGetProperty(key, out var v) ? v.ValueKind switch { JsonValueKind.String => v.GetString(), JsonValueKind.Number => v.GetRawText(), _ => null } : null;
+            int? ms = item.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var value) ? value : null;
+            int? dy = item.TryGetProperty("dy", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetInt32(out var down) ? down : null;
+            var step = new Step(name, Text("text"), Text("selector"), Text("value"), ms, Text("key"), dy);
+            if (name == "press" && string.IsNullOrWhiteSpace(step.Key)) throw new ArgumentException("The press step needs key, such as Enter, Tab or Control+A.");
+            if (name == "hover" && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector)) throw new ArgumentException("The hover step needs text or selector to name the element.");
+            if (name is ("click" or "fill") && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector))
+                throw new ArgumentException($"The {(action.GetString() == "type" ? "type" : name)} step needs text or selector to name the element.");
+            if (name is ("expect_text" or "expect_no_text" or "expect_heading") && string.IsNullOrEmpty(step.Text))
+                throw new ArgumentException($"The {name} step needs text.");
+            parsed.Add(step);
         }
+        return parsed.ToArray();
     }
 
     /// <summary>Runs one step in the page and returns {ok, detail} as JSON. expect_canvas is measured by the host instead.</summary>
@@ -109,7 +117,9 @@ public static class CodePageCheck
 
     public static async Task<Result> Run(CodeWorkspace scope, string path, IReadOnlyList<Step> steps, CancellationToken ct)
     {
-        if (Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm")) throw new ArgumentException("check_page needs the path of an HTML file in the project, such as index.html.");
+        if (Uri.TryCreate(path, UriKind.Absolute, out var address) && address.Scheme is "http" or "https")
+            throw new ArgumentException("browse_page opens the project's own pages: give url as the page's workspace path, such as index.html.");
+        if (Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm")) throw new ArgumentException("browse_page needs the path of an HTML file in the project, such as index.html.");
         var relative = scope.Relative(scope.Resolve(path));
         if (!File.Exists(scope.Resolve(relative))) throw new FileNotFoundException($"{relative} was not found in the project. Create it first or check the path.");
         var errors = new List<string>();
@@ -141,6 +151,22 @@ public static class CodePageCheck
                     var png = await page.ScreenshotAsync(new() { Type = Microsoft.Playwright.ScreenshotType.Png });
                     shot = Convert.ToBase64String(png);
                     done = new(step.Action, true, "1280 px wide");
+                }
+                else if (step.Action == "load")
+                {
+                    try { await page.ReloadAsync(); done = new(step.Action, true, ""); }
+                    catch (Microsoft.Playwright.PlaywrightException e) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
+                }
+                else if (step.Action == "look")
+                {
+                    using var seen = JsonDocument.Parse(await page.EvaluateAsync<string>(StateScript));
+                    var shows = (seen.RootElement.GetProperty("text").GetString() ?? "").Trim().ReplaceLineEndings(" ");
+                    done = new(step.Action, true, "shows: " + (shows.Length == 0 ? "(nothing)" : shows.Length > 300 ? shows[..300] + "…" : shows));
+                }
+                else if (step.Action == "console")
+                {
+                    string[] said; lock (console) said = console.ToArray();
+                    done = new(step.Action, true, said.Length == 0 ? "no messages" : string.Join(" | ", said.TakeLast(10)));
                 }
                 else if (step.Action == "expect_canvas")
                 {

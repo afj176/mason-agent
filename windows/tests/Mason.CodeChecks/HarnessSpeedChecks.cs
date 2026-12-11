@@ -34,7 +34,7 @@ static class HarnessSpeedChecks
         }
         CodeEngine Engine(ICodeModel model) => new(store, model, (_, _) => Task.FromResult(true), () => { });
 
-        check(new CodeSession().ActionLimit == 200 && CodeSession.DefaultActionLimit == 200 && CodeSession.MaxActionLimit == 500, "a request takes up to 200 steps by default and 500 at most");
+        check(new CodeSession().ActionLimit == null && CodeStepLimit.Backstop == 200 && CodeSession.MaxActionLimit == 500, "harness-like-codex-claude §1: a request has no step limit by default, unattended runs stop at 200, and 500 is the most");
 
         // §1 frozen prefix: the system message is byte-identical on every step; step guidance is a transient end note.
         var frozen = Fresh("frozen", new() { ["a.txt"] = "alpha\n", ["b.txt"] = "beta\n" }, "ask");

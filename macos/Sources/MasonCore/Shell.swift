@@ -344,8 +344,8 @@ public enum Shell {
     /// The time limit a tool call asked for, kept within 1 s and 10 minutes; 120 s when it did not ask.
     public static func timeout(_ arguments: [String: Any]) -> TimeInterval {
         func number(_ value: Any?) -> Double? { (value as? Int).map(Double.init) ?? (value as? Double) ?? (value as? String).flatMap(Double.init) }
-        // timeout_ms is accepted too, the way Codex names it.
-        guard let asked = number(arguments["timeout_seconds"]) ?? number(arguments["timeout_ms"]).map({ $0 / 1000 }), asked.isFinite else { return defaultTimeout }
+        // run_command's timeout is in seconds; timeout_seconds and timeout_ms (the way Codex names it) are accepted too.
+        guard let asked = number(arguments["timeout"]) ?? number(arguments["timeout_seconds"]) ?? number(arguments["timeout_ms"]).map({ $0 / 1000 }), asked.isFinite else { return defaultTimeout }
         return min(longestTimeout, max(1, asked.rounded()))
     }
 

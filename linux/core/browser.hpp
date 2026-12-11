@@ -50,6 +50,10 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
 std::string report(const Result& result, const std::string& page);
 /// Whether the steps ask for a picture of the page.
 bool wants_screenshot(const json& steps);
+/// browse_page's steps as the page runner reads them (docs/design/harness-like-codex-claude.md §3): type is fill (its
+/// text is the value when it names its element by selector), and load, look and console are dropped, since every check
+/// loads the page and reports what it shows and its console. check_page's own steps pass through as they are.
+json offered_steps(const json& steps);
 
 /// Serves the project's files on 127.0.0.1 for as long as it is kept, for the Website tab.
 class PageServer {

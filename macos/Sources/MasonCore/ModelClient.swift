@@ -323,10 +323,14 @@ public final class OpenAIClient: ChatModel {
 
     /// The conversation for a server that does not take `tools`: the tools are described in the system message, the
     /// model's earlier calls are shown as the JSON it is asked to write, and tool results as user messages.
+    /// How a model calls tools when its server does not take tool definitions (harness-like-codex-claude.md §4): one JSON
+    /// object a reply, version 2, with every call of the step in tools. Version 1's one tool is still read.
+    public static let jsonProtocol = "This server does not take tool definitions. Reply with only one JSON object: {\"version\":2,\"message\":\"A short update, or your final answer.\",\"tools\":[{\"name\":\"TOOL\",\"arguments\":{}}]}. Put every tool call this step needs in tools, 1 to 8 of them; they run in order. When you are done, send tools as [] and your answer in message."
+
     static func jsonToolMessages(_ messages: [ChatMessage], tools: [ToolSpec]) -> [ChatMessage] {
         func json(_ value: Any) -> String { (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
         let listed = tools.map { "- \($0.name): \($0.description) Parameters: " + json($0.parameters) }.joined(separator: "\n")
-        let guide = "\n\nThis server does not take tool definitions. To call a tool, reply with only a JSON object {\"name\": \"TOOL\", \"arguments\": {...}}, or a JSON array of such objects for several calls. The tools:\n" + listed
+        let guide = "\n\n" + jsonProtocol + " The tools:\n" + listed
         var converted: [ChatMessage] = []
         for message in messages {
             switch message.role {
@@ -336,7 +340,7 @@ public final class OpenAIClient: ChatModel {
                 let calls = (message.toolCalls ?? []).map { call -> [String: Any] in
                     ["name": call.name, "arguments": (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) ?? [String: Any]()]
                 }
-                converted.append(ChatMessage(role: "assistant", content: (message.content.isEmpty ? "" : message.content + "\n") + json(calls.count == 1 ? calls[0] : calls)))
+                converted.append(ChatMessage(role: "assistant", content: json(["version": 2, "message": message.content, "tools": calls] as [String: Any])))
             case "tool":
                 converted.append(ChatMessage(role: "user", content: "Result of your call:\n" + message.content))
             default:

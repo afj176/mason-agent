@@ -257,6 +257,11 @@ std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vec
                                          const std::vector<std::pair<std::string, std::string>>& template_markers = {}, std::string* why = nullptr);
 /// The opening and closing markers a chat template writes around a tool call (a closer may be empty: it runs to the end).
 std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template);
+/// docs/design/harness-like-codex-claude.md §4: the JSON fallback a model writes when its server takes no tools[]:
+/// {"version":2,"message":…,"tools":[{"name":…,"arguments":{…}}, …]} with 1–8 calls run in order, or version 1 with
+/// one "tool" (or null). The message of such a reply, or nothing when the text is not one.
+std::optional<std::string> protocol_message(const std::string& text);
+inline constexpr size_t kProtocolCalls = 8;
 /// Whether text carries a tool-call marker: a call was meant, even when it cannot be read.
 bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers = {});
 

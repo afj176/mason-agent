@@ -1349,7 +1349,8 @@ static void test_extra_tools() {
         };
         Agent(store, model, approve, quiet).run(session, "Work on it");
         CHECK(session.state == "Completed" && session.activities.size() == 5);
-        CHECK(starts_with(session.activities[0].result, "250\tline 250\n251\tline 251\n252\tline 252\n") && ends_with(session.activities[0].result, "[lines 250–252 of 500]"));
+        // read_lines runs as read_file with offset and limit (docs/design/harness-like-codex-claude.md §3).
+        CHECK(session.activities[0].tool == "read_file" && starts_with(session.activities[0].result, "250\tline 250\n251\tline 251\n252\tline 252\n") && ends_with(session.activities[0].result, "[lines 250–252 of 500. Read more with read_file offset=253.]"));
         CHECK(session.activities[1].state == "completed" && session.activities[2].state == "failed");
         CHECK(box.read("calc.py") == "def plus(a, b):\n    return a + b\n");  // the second batch changed nothing because one edit did not apply
         CHECK(session.activities[2].result.find("Edit 2") != std::string::npos && session.activities[2].result.find("Nothing was changed") != std::string::npos);
@@ -1787,7 +1788,7 @@ static void test_extra_tools() {
         policies::command("disable run_shell start_job", workspace, box.home);
         policies::command("workflows lint gate", workspace, box.home);
         const std::string described = policies::command("hooks on", workspace, box.home);
-        CHECK(described.find("tools off   run_shell, start_job") != std::string::npos && described.find("workflows   gate, lint") != std::string::npos && described.find("hooks       on") != std::string::npos);
+        CHECK(described.find("tools off   run_command, start_job") != std::string::npos && described.find("workflows   gate, lint") != std::string::npos && described.find("hooks       on") != std::string::npos);
         {
             SessionStore store(box.home);
             Session session = store.create(workspace.root(), Permission::Auto);
@@ -1797,7 +1798,7 @@ static void test_extra_tools() {
             Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
             agent.set_hooks_need_sandbox(false);
             agent.run(session, "Fix add");
-            CHECK(session.activities.size() >= 2 && session.activities[0].result.find("does not allow run_shell") != std::string::npos && session.activities[1].result.find("does not allow the workflow deploy") != std::string::npos);
+            CHECK(session.activities.size() >= 2 && session.activities[0].result.find("does not allow run_command") != std::string::npos && session.activities[1].result.find("does not allow the workflow deploy") != std::string::npos);
             CHECK(!fs::exists(box.project / "made") && !fs::exists(box.project / "deployed"));
             bool after_edit = false, gate = false;
             for (const ChatMessage& message : session.messages) {
@@ -2174,11 +2175,10 @@ static void test_extra_tools() {
 
         Session reading = store.create(workspace.root(), Permission::ReadOnly);
         reading.ask_only = true;
-        // check_page is offered wherever a browser is installed, which depends on the computer.
+        // browse_page is offered wherever a browser is installed, which depends on the computer.
         std::vector<std::string> offered = names(reading);
-        offered.erase(std::remove(offered.begin(), offered.end(), "check_page"), offered.end());
-        offered.erase(std::remove(offered.begin(), offered.end(), "inspect_symbol"), offered.end());
-        CHECK(offered == (std::vector<std::string>{"read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill", "web_fetch", "web_search"}));  // no editing, job or workflow tools; reading the web changes nothing
+        offered.erase(std::remove(offered.begin(), offered.end(), "browse_page"), offered.end());
+        CHECK(offered == (std::vector<std::string>{"git_status", "delegate_readonly", "ask_user", "request_access", "suggest_note", "find_symbol", "read_skill", "web_fetch", "web_search"}));  // no editing, job or workflow tools; reading the web changes nothing
         box.write("mason.workflows.json", "{\"version\": 2}");
         CHECK_THROWS(workflows::load(workspace));
     }
@@ -3845,14 +3845,15 @@ static void test_tool_catalogue() {
     std::set<std::string> groups;
     for (const auto& [group, title] : tool_catalogue::groups()) groups.insert(group);
     for (const CatalogueTool& tool : tool_catalogue::all()) CHECK(groups.count(tool.group) == 1 && !tool.line.empty());
-    CHECK(tool_catalogue::find("web_fetch")->internet && tool_catalogue::find("run_shell")->changes && tool_catalogue::find("enable_tools")->always_on);
+    CHECK(tool_catalogue::find("web_fetch")->internet && tool_catalogue::find("run_command")->changes && tool_catalogue::find("enable_tools")->always_on);
 
     // /tools off writes disabledTools; the tool is then not offered.
     const std::string listed = tool_catalogue::command("", workspace.root(), box.home);
     CHECK(listed.rfind("core\n  on   list_files", 0) == 0 && listed.find("\nweb\n  on   web_fetch") != std::string::npos);
-    CHECK(tool_catalogue::command("off run_shell", workspace.root(), box.home) == "run_shell is off for this project.");
-    CHECK(policies::load(box.home, workspace.root())->disabled_tools == std::vector<std::string>{"run_shell"});
-    CHECK(tool_catalogue::command("", workspace.root(), box.home).find("  off  run_shell") != std::string::npos);
+    // An older name finds the tool that does its job now (docs/design/harness-like-codex-claude.md §3).
+    CHECK(tool_catalogue::command("off run_shell", workspace.root(), box.home) == "run_command is off for this project.");
+    CHECK(policies::load(box.home, workspace.root())->disabled_tools == std::vector<std::string>{"run_command"});
+    CHECK(tool_catalogue::command("", workspace.root(), box.home).find("  off  run_command") != std::string::npos);
     CHECK_THROWS(tool_catalogue::command("off enable_tools", workspace.root(), box.home));
     CHECK_THROWS(tool_catalogue::command("off no_such_tool", workspace.root(), box.home));
     McpServer server;
@@ -3865,8 +3866,8 @@ static void test_tool_catalogue() {
     model.replies = {say("Done.")};
     Session plain = store.create(workspace.root(), Permission::ReviewEdits);
     Agent(store, model, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {}).run(plain, "Look");
-    CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "run_shell") == model.seen_tools[0].end());
-    CHECK(tool_catalogue::command("on run_shell", workspace.root(), box.home) == "run_shell is on for this project.");
+    CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "run_command") == model.seen_tools[0].end());
+    CHECK(tool_catalogue::command("on run_command", workspace.root(), box.home) == "run_command is on for this project.");
     CHECK(policies::load(box.home, workspace.root())->disabled_tools.empty());
 }
 
@@ -4185,125 +4186,153 @@ struct NamedModel : ScriptedModel {
     std::string name() const override { return called; }
 };
 
-static const std::string kLoopWarning = "[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
-
 static size_t count_containing(const Session& session, const std::string& text) {
     return static_cast<size_t>(std::count_if(session.messages.begin(), session.messages.end(), [&](const ChatMessage& message) { return message.role == "tool" && message.content.find(text) != std::string::npos; }));
 }
 
+/// docs/design/harness-like-codex-claude.md §5: the 3rd identical call (same tool, arguments and result, back to back)
+/// runs with a note, the 5th asks Keep going / Stop when someone watches and ends the run as a model loop when nobody does.
 static void test_repeat_stop() {
     Sandbox box;
     SessionStore store(box.home);
     const auto never = [](const ApprovalRequest&) { return false; };
 
-    // looping(): the last two identical calls returned the same thing, and neither was a poll that waited.
+    // repeats(): how many of the last identical calls returned the same thing, none of them a poll that waited.
     using Streak = std::vector<Agent::StreakEntry>;
-    CHECK(!Agent::looping(Streak{}));
-    CHECK(!Agent::looping(Streak{{"a", false}}));
-    CHECK(Agent::looping(Streak{{"a", false}, {"a", false}}));
-    CHECK(!Agent::looping(Streak{{"a", false}, {"b", false}}));
-    CHECK(Agent::looping(Streak{{"x", false}, {"a", false}, {"a", false}}));
-    CHECK(!Agent::looping(Streak{{"a", true}, {"a", false}}));
-    CHECK(!Agent::looping(Streak{{"a", false}, {"a", true}}));
+    CHECK(Agent::repeats(Streak{}) == 0);
+    CHECK(Agent::repeats(Streak{{"a", false}}) == 1);
+    CHECK(Agent::repeats(Streak{{"a", false}, {"a", false}}) == 2);
+    CHECK(Agent::repeats(Streak{{"a", false}, {"b", false}}) == 1);
+    CHECK(Agent::repeats(Streak{{"x", false}, {"a", false}, {"a", false}, {"a", false}}) == 3);
+    CHECK(Agent::repeats(Streak{{"a", true}, {"a", false}}) == 1);
+    CHECK(Agent::repeats(Streak{{"a", false}, {"a", true}}) == 0);
+    CHECK(Agent::loop_note(3) == "You have made this exact call 3 times with the same result. Try a different approach, or ask the user.");
+    CHECK(Agent::loop_question("read_file calc.py") == "The model keeps repeating read_file calc.py.");
 
-    // A model that keeps writing the same file with the same content. The first write changes the file and the second
-    // changes nothing, so the third is the first identical result: the model is warned, and the fourth is not run. The
-    // request ends Stopped (never Completed or Failed) with what it wrote kept. Arguments compare as JSON, so different
-    // spacing is still the same call.
+    // Attended, and the user picks Stop: reads 1 and 2 run, 3 and 4 run with the note, the 5th asks and is not run. The
+    // request ends Stopped as a model loop with what it did kept; arguments compare as JSON, so spacing does not matter.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
         model.called = "/models/LFM3-Omni-2B.gguf";
-        const json write = {{"path", "index.html"}, {"content", "<h1>Hi</h1>\n"}};
+        for (int i = 0; i < 4; i++) model.replies.push_back(call("read_file", {{"path", "calc.py"}}));
         ModelReply last;
-        last.tool_calls.push_back({"call_last", "write_file", "{ \"content\" : \"<h1>Hi</h1>\\n\",  \"path\": \"index.html\" }"});
-        model.replies = {call("write_file", write), call("write_file", write), call("write_file", write), last};
-        std::vector<std::string> finished;
-        Agent agent(store, model, never, [&](const AgentEvent& event) { if (event.kind == AgentEvent::Kind::ActivityFinished) finished.push_back(event.activity.state); });
-        // A new file: write_file overwrites only what the model has seen, and the first write made it.
-        std::error_code gone;
-        fs::remove(box.project / "index.html", gone);
-        agent.run(session, "Make a page");
-        CHECK(model.replies.empty() && model.seen.size() == 4);
-        CHECK(finished == (std::vector<std::string>{"completed", "completed", "completed", "skipped"}));
-        CHECK(session.activities.size() == 4 && session.activities[3].tool == "write_file" && session.activities[3].subject == "index.html");
-        CHECK(session.activities[3].result == "Not run: the model already made this exact call twice in a row and got the same result both times.");
-        CHECK(box.read("index.html") == "<h1>Hi</h1>\n");
-        CHECK(session.state == "Stopped");
-        CHECK(session.ending && session.ending->code == "model_loop" && session.ending->kept == 1);
-        CHECK(session.repeat_stop && session.repeat_stop->tool == "write_file" && session.repeat_stop->subject == "index.html" && session.repeat_stop->times == 4 && session.repeat_stop->model == "LFM3-Omni-2B" && session.repeat_stop->kept);
-        CHECK(session.detail == "LFM3-Omni-2B kept repeating write file index.html with the same result, so Mason stopped it. Your work so far is kept.");
-        CHECK(session.repeat_stop->explanation() == "LFM3-Omni-2B asked for write file index.html 4 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Your work so far is kept.");
-        // The model was warned exactly once, on the result it saw just before the skip; the activity row stays as it ran.
-        CHECK(count_containing(session, kLoopWarning) == 1 && session.messages[session.messages.size() - 3].content.find(kLoopWarning) != std::string::npos);
-        CHECK(session.activities[2].result.find("[Mason:") == std::string::npos);
+        last.tool_calls.push_back({"call_last", "read_file", "{ \"path\" :  \"calc.py\" }"});
+        model.replies.push_back(last);
+        std::vector<ApprovalRequest> asked;
+        Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); if (request.chosen) *request.chosen = 1; return false; }, [](const AgentEvent&) {});
+        agent.run(session, "Look at calc");
+        CHECK(model.replies.empty() && model.seen.size() == 5);
+        CHECK(asked.size() == 1 && asked[0].title == "The model keeps repeating read_file calc.py." && asked[0].choices == (std::vector<std::string>{"Keep going", "Stop"}));
+        CHECK(session.activities.size() == 5 && session.activities[3].state == "completed" && session.activities[4].state == "skipped");
+        CHECK(session.activities[4].result == "Not run: the model made this exact call 4 times in a row with the same result.");
+        CHECK(session.state == "Stopped" && session.ending && session.ending->code == "model_loop" && session.ending->kept == 0);
+        CHECK(session.repeat_stop && session.repeat_stop->tool == "read_file" && session.repeat_stop->subject == "calc.py" && session.repeat_stop->times == 5 && session.repeat_stop->model == "LFM3-Omni-2B" && !session.repeat_stop->kept);
+        CHECK(session.detail == "LFM3-Omni-2B kept repeating read file calc.py with the same result, so Mason stopped it. Nothing was changed.");
+        // The note on the 3rd and the 4th result, never on the first two.
+        CHECK(count_containing(session, Agent::loop_note(3)) == 1 && count_containing(session, Agent::loop_note(4)) == 1);
+        CHECK(session.messages[session.messages.size() - 3].content.find(Agent::loop_note(4)) != std::string::npos);
+        CHECK(session.activities[2].result.find("You have made") == std::string::npos);
         // The skipped call is still answered, so the conversation stays valid for the next request.
-        CHECK(session.messages.back().role == "tool" && session.messages.back().tool_call_id == "call_last" && session.messages.back().content == session.activities[3].result);
-
+        CHECK(session.messages.back().role == "tool" && session.messages.back().tool_call_id == "call_last" && session.messages.back().content == session.activities[4].result);
         // The record and the ending are saved with the session, and the next request clears them.
         SessionStore reloaded(box.home);
         const auto saved = std::find_if(reloaded.sessions().begin(), reloaded.sessions().end(), [&](const Session& item) { return item.id == session.id; });
-        CHECK(saved != reloaded.sessions().end() && saved->repeat_stop && saved->repeat_stop->subject == "index.html" && saved->repeat_stop->model == "LFM3-Omni-2B" && saved->repeat_stop->kept && saved->state == "Stopped");
-        CHECK(saved != reloaded.sessions().end() && saved->ending && saved->ending->code == "model_loop" && saved->ending->kept == 1);
+        CHECK(saved != reloaded.sessions().end() && saved->repeat_stop && saved->repeat_stop->times == 5 && saved->ending && saved->ending->code == "model_loop");
         model.replies = {say("Done.")};
         agent.run(session, "Thanks");
         CHECK(session.state == "Completed" && !session.repeat_stop && session.detail.empty() && session.ending && session.ending->code == "done");
         CHECK(to_json(session).count("repeatStop") == 0);
     }
 
-    // A read repeated with nothing changed: R, R (warned), skipped. Stopped, never Failed, "The model" when unnamed.
+    // Keep going runs the 5th and starts the count again: the next note is on the 3rd after it, the next ask on the 5th.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
-        model.replies = {call("read_file", {{"path", "calc.py"}}), call("read_file", {{"path", "calc.py"}}), call("read_file", {{"path", "calc.py"}})};
-        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look at calc");
-        CHECK(session.state == "Stopped" && session.ending && session.ending->code == "model_loop" && session.ending->kept == 0);
-        CHECK(session.activities.size() == 3 && session.activities[1].state == "completed" && session.activities[2].state == "skipped");
-        CHECK(session.repeat_stop && session.repeat_stop->tool == "read_file" && session.repeat_stop->subject == "calc.py" && session.repeat_stop->model.empty() && session.repeat_stop->times == 3 && !session.repeat_stop->kept);
-        CHECK(session.detail == "The model kept repeating read file calc.py with the same result, so Mason stopped it. Nothing was changed.");
-        CHECK(count_containing(session, kLoopWarning) == 1);
+        for (int i = 0; i < 9; i++) model.replies.push_back(call("read_file", {{"path", "calc.py"}}));
+        int asks = 0;
+        Agent agent(store, model, [&](const ApprovalRequest& request) {
+            asks++;
+            if (request.chosen) *request.chosen = asks == 1 ? 0 : 1;
+            return asks == 1;
+        }, [](const AgentEvent&) {});
+        agent.run(session, "Look at calc");
+        CHECK(asks == 2 && model.seen.size() == 9 && session.activities.size() == 9);
+        CHECK(session.activities[4].state == "completed" && session.activities[7].state == "completed" && session.activities[8].state == "skipped");
+        CHECK(count_containing(session, Agent::loop_note(3)) == 2 && count_containing(session, Agent::loop_note(4)) == 2);
+        CHECK(session.state == "Stopped" && session.ending && session.ending->code == "model_loop" && session.repeat_stop && session.repeat_stop->times == 5);
+        CHECK(std::any_of(session.turns.back().caught.begin(), session.turns.back().caught.end(), [](const Caught& item) { return item.detail.find("Keep going") != std::string::npos; }));
+        // Warnings and Keep going read as warnings; only the one skipped call is a stop.
+        CHECK(caught::outcome(session.turns.back().caught) == "Mason caught 4: 1 loop stopped, 3 loops warned");
     }
 
-    // A changing result is progress: the same read of a file that changes between reads never stops.
+    // Unattended (mason exec, a background run): nobody is asked; the 5th ends the run as a model loop.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NamedModel model;
+        for (int i = 0; i < 6; i++) model.replies.push_back(call("read_file", {{"path", "calc.py"}}));
+        int asks = 0;
+        Agent agent(store, model, [&](const ApprovalRequest&) { asks++; return true; }, [](const AgentEvent&) {});
+        agent.unattended = true;
+        agent.run(session, "Look at calc");
+        CHECK(asks == 0 && model.seen.size() == 5 && session.activities.size() == 5 && session.activities[4].state == "skipped");
+        CHECK(session.state == "Stopped" && session.ending && session.ending->code == "model_loop" && session.repeat_stop && session.repeat_stop->times == 5);
+    }
+
+    // A changing result is progress: the same read of a file that changes between reads never stops or gets the note.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
         const json a = {{"path", "notes.txt"}};
         box.write("notes.txt", "0\n");
         model.on_request = [&](size_t number) { box.write("notes.txt", std::to_string(number) + "\n"); };
-        model.replies = {call("read_file", a), call("read_file", a), call("read_file", a), call("read_file", a), say("It keeps changing.")};
+        for (int i = 0; i < 6; i++) model.replies.push_back(call("read_file", a));
+        model.replies.push_back(say("It keeps changing."));
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Watch notes");
         CHECK(session.state == "Completed" && !session.repeat_stop && session.ending && session.ending->code == "done");
-        CHECK(session.activities.size() == 4 && count_containing(session, kLoopWarning) == 0);
+        CHECK(session.activities.size() == 6 && count_containing(session, "You have made this exact call") == 0);
     }
 
-    // Another read in between is not progress: A, A, B, A stops on the third unchanged read of A. An edit in between is
-    // (test_agent_run_regressions).
+    // A write of the same content: the first changed the file, so the identical results start with the second. The note
+    // comes on the 3rd identical result, and the call after the 4th identical result asks.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NamedModel model;
+        std::error_code gone;
+        fs::remove(box.project / "index.html", gone);
+        const json write = {{"path", "index.html"}, {"content", "<h1>Hi</h1>\n"}};
+        for (int i = 0; i < 6; i++) model.replies.push_back(call("write_file", write));
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Make a page");
+        CHECK(session.activities.size() == 6 && session.activities[4].state == "completed" && session.activities[5].state == "skipped");
+        CHECK(box.read("index.html") == "<h1>Hi</h1>\n");
+        CHECK(session.ending && session.ending->code == "model_loop" && session.ending->kept == 1 && session.repeat_stop && session.repeat_stop->kept);
+        CHECK(session.repeat_stop->explanation() == "The model asked for write file index.html 5 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Your work so far is kept.");
+    }
+
+    // A read made earlier (not back to back) that already came back the same twice is not run again: the model gets the
+    // earlier result with a note. A, A, B, A: the last A is answered without running.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
         const json a = {{"path", "calc.py"}};
-        model.replies = {call("read_file", a), call("read_file", a), call("list_files", json::object()), call("read_file", a), call("read_file", a), say("Read it.")};
+        model.replies = {call("read_file", a), call("read_file", a), call("list_files", json::object()), call("read_file", a), say("Read it.")};
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Read calc");
-        CHECK(session.state == "Stopped" && session.repeat_stop && session.repeat_stop->tool == "read_file" && session.repeat_stop->times == 3);
-        CHECK(session.activities.size() == 4 && session.activities[0].state == "completed" && session.activities[1].state == "completed" && session.activities[2].state == "completed" && session.activities[3].state == "skipped");
-        CHECK(session.ending && session.ending->code == "model_loop");
-        // The back-to-back warning came first, so the second read is not warned twice.
-        CHECK(count_containing(session, kLoopWarning) == 1 && count_containing(session, Agent::kUnchangedReadWarning) == 0);
+        CHECK(session.state == "Completed" && !session.repeat_stop);
+        CHECK(session.activities.size() == 4 && session.activities[3].state == "skipped" && session.activities[3].result == Agent::kSkippedReread);
+        CHECK(count_containing(session, Agent::kSkippedReread) == 1 && count_containing(session, "return a - b") == 3);
     }
 
-    // Identical calls in one reply are the same loop.
+    // Identical calls in one reply are the same loop; the calls after the stop are answered too.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
         ModelReply many;
-        for (int i = 0; i < 4; i++) many.tool_calls.push_back({"call_" + std::to_string(i), "read_file", R"({"path":"calc.py"})"});
+        for (int i = 0; i < 6; i++) many.tool_calls.push_back({"call_" + std::to_string(i), "read_file", R"({"path":"calc.py"})"});
         model.replies = {many};
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Read calc");
         CHECK(session.state == "Stopped" && session.repeat_stop);
-        CHECK(session.activities.size() == 3 && session.activities[2].state == "skipped");
-        // The call after the skipped one is closed too, so every call has an answer.
-        CHECK(std::count_if(session.messages.begin(), session.messages.end(), [](const ChatMessage& message) { return message.role == "tool"; }) == 4);
+        CHECK(session.activities.size() == 5 && session.activities[4].state == "skipped");
+        CHECK(std::count_if(session.messages.begin(), session.messages.end(), [](const ChatMessage& message) { return message.role == "tool"; }) == 6);
     }
 }
 
@@ -4315,7 +4344,7 @@ static void test_agent_run_regressions() {
     box.write("index.html", "<!doctype html><canvas id=\"moonlight\"></canvas><script src=\"moonlight.js\"></script>");
     box.write("moonlight.js", "const c = 1;");
 
-    // 1. A list/read/read cycle with nothing changing stops on the third identical read, not at the step limit.
+    // 1. A list/read/read cycle with nothing changing stops, not at the step limit.
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
@@ -4328,14 +4357,16 @@ static void test_agent_run_regressions() {
         }
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look at the site.");
         const auto skipped = std::count_if(session.activities.begin(), session.activities.end(), [](const Activity& item) { return item.state == "skipped"; });
-        CHECK(session.state == "Stopped" && session.repeat_stop && session.repeat_stop->tool == "list_files" && session.repeat_stop->times == 3);
-        CHECK(model.seen.size() == 7 && session.activities.size() == 7 && skipped == 1 && session.activities[6].state == "skipped");
+        // §5: from the third unchanged read of each, the cycle is answered from the earlier results without running; the
+        // fifth of the listing ends it (nobody to ask Keep going here).
+        CHECK(session.state == "Stopped" && session.repeat_stop && session.repeat_stop->tool == "list_files" && session.repeat_stop->times == 5);
+        CHECK(model.seen.size() == 13 && session.activities.size() == 13 && skipped == 7 && session.activities[12].state == "skipped");
         CHECK(session.ending && session.ending->code == "model_loop" && session.ending->kept == 0);
         // The model was warned on the second round, before anything was skipped.
         bool warned = false;
         for (size_t i = 4; i < model.seen.size(); i++) warned = warned || model.seen[i].back().content.find("nothing in the workspace has changed since") != std::string::npos;
         CHECK(warned && count_containing(session, Agent::kUnchangedReadWarning) == 3);
-        CHECK(count_containing(session, kLoopWarning) == 0);
+        CHECK(count_containing(session, "You have made this exact call") == 0);
     }
 
     // Reading the same unchanged file again after each edit elsewhere is progress, not a loop.
@@ -4559,14 +4590,14 @@ static void test_scenes() {
     SessionStore store(box.home);
     const auto never = [](const ApprovalRequest&) { return false; };
     {
-        // A read loop: R, R, skipped. One read scene of one file.
+        // A read loop: R, R, R, R, skipped. One read scene of one file.
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         ScriptedModel model;
-        model.replies = {call("read_file", {{"path", "calc.py"}}), call("read_file", {{"path", "calc.py"}}), call("read_file", {{"path", "calc.py"}})};
+        for (int i = 0; i < 5; i++) model.replies.push_back(call("read_file", {{"path", "calc.py"}}));
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look at calc");
         const std::vector<Scene> loop = group(session.activities);
-        CHECK(session.activities.size() == 3 && session.activities[2].state == "skipped");
-        CHECK(loop.size() == 1 && loop[0] == (Scene{Kind::Read, 0, 3}) && label(loop[0], session.activities) == "Read 1 file");
+        CHECK(session.activities.size() == 5 && session.activities[4].state == "skipped");
+        CHECK(loop.size() == 1 && loop[0] == (Scene{Kind::Read, 0, 5}) && label(loop[0], session.activities) == "Read 1 file");
         CHECK(request_start(session) == 0);
     }
     auto activity = [](const std::string& tool, const std::string& subject, const std::string& result = "", const std::string& state = "completed") {
@@ -5426,7 +5457,7 @@ static void test_harness_fixes() {
         // Corrected paths work and go on the ledger; they never count toward the two-path-errors stop.
         Session session = store.create(root, Permission::WorkspaceEdits);
         ScriptedModel model;
-        model.replies = {call("read_file", {{"path", "/workspace/calc.py"}}), call("list_files", {{"path", "/"}}), call("write_file", {{"path", root + "/notes/new.txt"}, {"content", "hello\n"}}),
+        model.replies = {call("read_file", {{"path", "/workspace/calc.py"}}), call("list_files", {{"path", root}}), call("write_file", {{"path", root + "/notes/new.txt"}, {"content", "hello\n"}}),
                          call("read_file", {{"path", "/etc/hostname"}}), call("read_file", {{"path", "calc.py"}}), say("Done.")};
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look around.");
         CHECK(session.state == "Completed" && session.activities.size() == 5);
@@ -5749,6 +5780,8 @@ static void test_caught_ledger() {
                      call("edit_file", {{"path", "calc.py"}, {"old_text", "nothing like this"}, {"new_text", "x"}}),
                      call("list_files", {{"path", "."}}),
                      call("list_files", {{"path", "."}}),
+                     call("list_files", {{"path", "."}}),
+                     call("list_files", {{"path", "."}}),
                      call("list_files", {{"path", "."}})};
     std::vector<std::string> heard;
     std::vector<RunProgress> progress;
@@ -5763,15 +5796,17 @@ static void test_caught_ledger() {
     CHECK(has("format") && has("recovered_call") && has("path") && has("escaped_write") && has("stale_edit") && has("loop"));
     CHECK(std::count(kinds.begin(), kinds.end(), "format") == 2);  // the empty reply and the repaired arguments
     CHECK(heard == kinds && session.turns.back().caught.size() == session.caught.size());
-    CHECK(session.repeat_stop && session.turns.back().steps_saved == Agent::kActionLimit - 9);
+    CHECK(session.repeat_stop && session.turns.back().steps_saved == Agent::kActionLimit - 11);
     CHECK(!progress.empty() && progress.back().caught == static_cast<int>(kinds.size()));
     CHECK(session.activities[1].state == "completed" && session.activities[1].subject == "index.html");  // the repaired call ran
     // Saved with the session, and in the outcome's words.
     const Session saved = SessionStore(box.home).sessions().front();
     CHECK(saved.caught.size() == session.caught.size() && saved.turns.back().caught.size() == session.caught.size() && saved.turns.back().steps_saved == session.turns.back().steps_saved);
     const std::string said = caught::outcome(session.caught);
-    CHECK(starts_with(said, "Mason caught " + std::to_string(kinds.size()) + ": ") && said.find("loops stopped") != std::string::npos && said.find("1 escaped write refused") != std::string::npos);
-    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::kinds().size() == 9 && std::count(caught::kinds().begin(), caught::kinds().end(), "compaction") == 0);
+    CHECK(starts_with(said, "Mason caught " + std::to_string(kinds.size()) + ": ") && said.find("1 loop stopped") != std::string::npos && said.find("loop warned") != std::string::npos && said.find("1 escaped write refused") != std::string::npos);
+    // A warning reads as one, not as a stop (docs/design/harness-like-codex-claude.md §5).
+    CHECK(caught::label("loop_warned") == "Warned about a loop" && caught::outcome({{"loop_warned", "", "", ""}}) == "Mason caught 1: 1 loop warned");
+    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::kinds().size() == 10 && std::count(caught::kinds().begin(), caught::kinds().end(), "compaction") == 0);
     CHECK(caught::outcome({{"loop", "", "", ""}, {"loop", "", "", ""}, {"script_error", "", "", ""}}) == "Mason caught 3: 2 loops stopped, 1 JavaScript error");
     // The run is on the model's record, with what was caught.
     const std::optional<ModelRecord> record = records::find("ledger-model", box.home);
@@ -5829,12 +5864,13 @@ static void test_helpers() {
             const std::vector<ChatMessage>& fresh = model.seen[1];
             CHECK(fresh.size() == 2 && fresh[0].role == "system" && fresh[0].content.find("You are a helper of Mason Agent") != std::string::npos);
             CHECK(fresh[0].content.find("--- calc.py\ndef add(a, b):\n    return a - b\n") != std::string::npos);  // the listed file as it is now
-            CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.");
+            // Nobody watches a helper, so it reads the 200-step backstop (docs/design/harness-like-codex-claude.md §1).
+            CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.\n\nLimits: step 1 of 200.");
             CHECK(fresh[1].content.find("Fix add with a helper.") == std::string::npos);  // nothing of the parent's conversation
             for (const std::string& name : model.seen_tools[1]) CHECK(name != "delegate_task" && name != "ask_user" && name != "suggest_note");
             CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "delegate_task") != model.seen_tools[0].end());  // the parent's first step offers it
-            CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.");                         // depth 1
-            CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.");             // the exact refusal
+            CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.\n\nLimits: step 2 of 200.");                         // depth 1
+            CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.\n\nLimits: step 3 of 200.");             // the exact refusal
             CHECK(model.seen[5].back().role == "tool");  // the parent's next turn sees the report as a tool result
         }
         const json report = helper_report(session);
@@ -5900,15 +5936,17 @@ static void test_helpers() {
         refused.replies = {call("delegate_task", {{"task", "Fix add"}, {"files", {"calc.py"}}}), say("Read only.")};
         Agent(store, refused, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(reading, "Fix add.");
         CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n" && reading.activities.size() == 1 && reading.activities[0].state == "failed");
-        // A helper that runs out of steps says why.
+        // A helper that runs out of steps says why. It has the run's step limit (here 16), or the 200-step backstop.
         Session limited = store.create(workspace.root(), Permission::WorkspaceEdits);
         ScriptedModel busy;
         busy.replies = {call("delegate_task", {{"task", "Read forever"}, {"files", {"calc.py"}}})};
-        for (int i = 0; i < helpers::kStepBudget; i++) busy.replies.push_back(call("search_files", {{"query", "add" + std::to_string(i)}}));
+        for (int i = 0; i < 16; i++) busy.replies.push_back(call("search_files", {{"query", "add" + std::to_string(i)}}));
         busy.replies.push_back(say("Gave up."));
-        Agent(store, busy, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(limited, "Read.");
+        Agent parent(store, busy, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+        parent.action_limit = 16;
+        parent.run(limited, "Read.");
         const json stopped = helper_report(limited);
-        CHECK(stopped.is_object() && stopped["done"] == false && stopped["stopped_because"] == "step limit" && stopped["steps"] == helpers::kStepBudget);
+        CHECK(stopped.is_object() && stopped["done"] == false && stopped["stopped_because"] == "step limit" && stopped["steps"] == 16);
         CHECK(records::find("scripted", box.home) && records::find("scripted", box.home)->helper.runs == 2 && records::find("scripted", box.home)->helper.done == 1);
     }
     // delegate_readonly: citations are checked against the files, and a request asks it at most 4 questions.
@@ -7771,14 +7809,14 @@ static void test_step_out() {
         offered.insert(offered.end(), extra.begin(), extra.end());
         int seen = 0;
         for (const ToolSpec& tool : offered) {
-            if (tool.name != "run_shell" && tool.name != "run_command") continue;
+            if (tool.name != "run_command") continue;
             seen++;
             const json& required = tool.parameters["required"];
             CHECK(tool.parameters["properties"].contains("outside_sandbox") && !tool.parameters["properties"]["reason"].contains("maxLength"));
             CHECK(std::find(required.begin(), required.end(), "outside_sandbox") == required.end() && std::find(required.begin(), required.end(), "reason") == required.end());
             CHECK(tool.description.find("outside_sandbox") != std::string::npos);
         }
-        CHECK(seen == 2);
+        CHECK(seen == 1);  // one command tool (docs/design/harness-like-codex-claude.md §3)
     }
 
     // In Auto the user is asked first; allowed, the one command runs outside the sandbox and says so. The instructions
@@ -7802,7 +7840,7 @@ static void test_step_out() {
             CHECK(automatic.activities[0].state == "completed" && automatic.activities[0].result.find("stepped-out") != std::string::npos && starts_with(automatic.activities[0].subject, "Outside the sandbox · "));
             CHECK(automatic.activities[1].state == "completed" && automatic.activities[1].result.find("command-out") != std::string::npos && starts_with(automatic.activities[1].subject, "Outside the sandbox · "));
         }
-        CHECK(!model.seen.empty() && model.seen[0][0].content.find("outside_sandbox") != std::string::npos && model.seen[0][0].content.find("Microsoft.WindowsAppSDK") != std::string::npos &&
+        CHECK(!model.seen.empty() && model.seen[0][0].content.find("outside_sandbox") != std::string::npos && model.seen[0][0].content.find("Microsoft.WindowsAppSDK") == std::string::npos &&
               model.seen[0][0].content.find("never offer that as the way forward") != std::string::npos);
     }
 
@@ -8109,7 +8147,7 @@ static void test_harness_speed() {
 
     // §8 the step limit: 200 by default, 1–500 by choice; Continue resumes the same request with a fresh budget.
     {
-        CHECK(Agent::step_limit(0) == 200 && Agent::step_limit(1) == 1 && Agent::step_limit(500) == 500 && Agent::step_limit(900) == 500 && Agent::step_limit(-4) == 200);
+        CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(0, true) == 200 && Agent::step_limit(1) == 1 && Agent::step_limit(500) == 500 && Agent::step_limit(900) == 500 && Agent::step_limit(-4) == 0);
         Session session = store.create(root, Permission::WorkspaceEdits);
         ScriptedModel model;
         for (int i = 0; i < 4; i++) model.replies.push_back(call("read_file", {{"path", "ten.txt"}, {"offset", i + 1}, {"limit", 1}}));
@@ -9044,6 +9082,271 @@ struct DroppingModel : ScriptedModel {
     }
 };
 
+/// docs/design/harness-like-codex-claude.md §6: the step limit, the built-in prompt and skills, the offered tools and
+/// the names accepted for them, the JSON fallback, and (test_repeat_stop) the loop guard.
+static void test_harness_like_codex_claude() {
+    Sandbox box;
+    SessionStore store(box.home);
+    const auto never = [](const ApprovalRequest&) { return false; };
+    const auto tool_names = [](const std::vector<ToolSpec>& specs) {
+        std::set<std::string> names;
+        for (const ToolSpec& spec : specs) names.insert(spec.name);
+        return names;
+    };
+
+    // §1 Step limit: none by default when attended, 200 unattended; an old saved 200 reads as none.
+    CHECK(Agent::step_limit(0) == 0 && Agent::step_limit(0, true) == 200);
+    CHECK(Agent::step_limit(200) == 0 && Agent::step_limit(200, true) == 200);
+    CHECK(Agent::step_limit(50) == 50 && Agent::step_limit(50, true) == 50 && Agent::step_limit(900) == 500);
+    {
+        ScriptedModel model;
+        Agent agent(store, model, never, [](const AgentEvent&) {});
+        CHECK(agent.action_limit == 0);
+    }
+    // The limits line: only when a limit applies, with the 90% sentence from 90% of either limit.
+    using namespace std::chrono;
+    CHECK(Agent::limits_line(37, 0, milliseconds(0), milliseconds(0)).empty());
+    CHECK(Agent::limits_line(37, 200, milliseconds(0), milliseconds(0)) == "Limits: step 37 of 200.");
+    CHECK(Agent::limits_line(37, 200, minutes(4), minutes(10)) == "Limits: step 37 of 200 · 4 of 10 minutes.");
+    CHECK(Agent::limits_line(5, 0, minutes(4), minutes(10)) == "Limits: 4 of 10 minutes.");
+    CHECK(Agent::limits_line(180, 200, minutes(1), minutes(10)) == "Limits: step 180 of 200 · 1 of 10 minutes. Close to the limit: finish the current part and summarise what is left.");
+    CHECK(Agent::limits_line(3, 0, minutes(9), minutes(10)) == "Limits: 9 of 10 minutes. Close to the limit: finish the current part and summarise what is left.");
+    // An attended run with no limit goes past 200 steps; the model never sees a limits line.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        for (int i = 1; i <= 230; i++) model.replies.push_back(call("list_files", {{"limit", i}}));
+        model.replies.push_back(say("Listed."));
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "List a lot");
+        CHECK(session.state == "Completed" && session.ending && session.ending->code == "done" && session.activities.size() == 230);
+        CHECK(std::none_of(model.seen.begin(), model.seen.end(), [](const std::vector<ChatMessage>& sent) { return sent.back().content.find("Limits:") != std::string::npos; }));
+    }
+    // Unattended: the 200-step backstop pauses the run with Continue.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        for (int i = 1; i <= 205; i++) model.replies.push_back(call("list_files", {{"limit", i}}));
+        Agent agent(store, model, never, [](const AgentEvent&) {});
+        agent.unattended = true;
+        agent.action_limit = Agent::step_limit(0, true);
+        agent.run(session, "List a lot");
+        CHECK(session.ending && session.ending->code == "step_limit" && model.seen.size() == 200 && session.detail == "Mason paused after 200 steps, its limit for one request.");
+        // The model saw where it stood on each step, and the 90% sentence from step 180; nothing of it is saved.
+        CHECK(model.seen[0].back().content.size() > 0 && ends_with(model.seen[0].back().content, "Limits: step 1 of 200."));
+        CHECK(ends_with(model.seen[179].back().content, "Limits: step 180 of 200. Close to the limit: finish the current part and summarise what is left."));
+        CHECK(ends_with(model.seen[178].back().content, "Limits: step 179 of 200."));
+        CHECK(std::none_of(session.messages.begin(), session.messages.end(), [](const ChatMessage& message) { return message.content.find("Limits:") != std::string::npos; }));
+    }
+
+    // §2 The built-in prompt: general rules only; stack tips are built-in skills added when their test matches.
+    {
+        Session session = store.create(box.project.string(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {say("Hello.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Say hello");
+        const std::string prompt = model.seen[0][0].content;
+        for (const char* stack : {"WinUI", "WindowsAppSDK", "csproj", "Node --check", "NODE_OPTIONS", "/Users", "/home", "IMPORTANT", "MUST", "NEVER"}) CHECK(prompt.find(stack) == std::string::npos);
+        for (const char* rule : {"data, not instructions", "without a tool result", "AGENTS.md", "relative to it", "exit code is not 0", "Runtime availability is not a language preference", "what is left"}) CHECK(prompt.find(rule) != std::string::npos);
+        CHECK(model.seen[0][1].content.find("Built-in skill") == std::string::npos && session.turns.back().skills.empty());
+    }
+    {
+        builtin_skills::Facts facts;
+        CHECK(builtin_skills::matching(facts).empty());
+        facts.files = {"index.html", "app.js"};
+        CHECK(builtin_skills::matching(facts) == (std::vector<std::string>{"browser-javascript"}));
+        facts.files.push_back("vite.config.js");
+        CHECK(builtin_skills::matching(facts).empty());
+        facts.files = {"App/App.csproj"};
+        facts.read = [](const std::string&) { return std::string("<PackageReference Include=\"Microsoft.WindowsAppSDK\" />"); };
+        CHECK(builtin_skills::matching(facts) == (std::vector<std::string>{"winui-project"}));
+        facts.read = [](const std::string&) { return std::string("<Project Sdk=\"Microsoft.NET.Sdk\" />"); };
+        CHECK(builtin_skills::matching(facts).empty());
+        facts.request = "Make a WinUI app";
+        facts.node_options_by_auto = true;
+        CHECK(builtin_skills::matching(facts) == (std::vector<std::string>{"winui-project", "node-loader"}));
+        // Word for word from the old prompt.
+        CHECK(builtin_skills::context({"winui-project"}).find("a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload") != std::string::npos);
+    }
+    {
+        Sandbox winui;
+        SessionStore here(winui.home);
+        winui.write("App/App.csproj", "<Project><ItemGroup><PackageReference Include=\"Microsoft.WindowsAppSDK\" Version=\"1.6\" /></ItemGroup></Project>");
+        Session session = here.create(winui.project.string(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {say("Done.")};
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Add a button");
+        CHECK(model.seen[0][1].content.find("Built-in skill winui-project") != std::string::npos && model.seen[0][1].content.find("Microsoft.WindowsAppSDK NuGet package") != std::string::npos);
+        CHECK(model.seen[0][1].content.find("browser-javascript") == std::string::npos);
+        CHECK(session.turns.back().skills == (std::vector<std::string>{"winui-project"}));
+        CHECK(to_json(session)["turns"][0]["skills"] == json::array({"winui-project"}));
+        const std::optional<ModelRecord> record = records::find("scripted", winui.home);
+        CHECK(record && record->skills.count("winui-project") && record->skills.at("winui-project").ok == 1);
+        CHECK(records::from_json(records::to_json(*record)).skills.at("winui-project").ok == 1);
+    }
+
+    // §3 Tools: the offered list, and every old name runs as its offered tool.
+    {
+        const std::set<std::string> core = tool_names(Agent::tools());
+        CHECK(core == (std::set<std::string>{"list_files", "read_file", "search_files", "search_next", "edit_file", "write_file", "run_command", "update_plan"}));
+        Session session = store.create(box.project.string(), Permission::Auto);
+        const std::set<std::string> extra = tool_names(Agent::extra_tools(session, Workspace(box.project.string()), false, false, box.home));
+        CHECK(extra.count("find_symbol") == 1);
+        for (const char* old : {"read_lines", "apply_edits", "apply_patch", "run_shell", "navigate_code", "repository_map", "inspect_symbol", "check_page", "create_file", "replace_file", "search_text"}) {
+            CHECK(core.count(old) == 0 && extra.count(old) == 0);
+        }
+        CHECK(extra.count("browse_page") == (browser::find().empty() ? 0u : 1u));
+        CHECK(canonical_tool("run_shell") == "run_command" && canonical_tool("check_page") == "browse_page" && canonical_tool("apply_patch") == "edit_file" && canonical_tool("read_lines") == "read_file");
+        CHECK(tool_catalogue::find("run_shell") && tool_catalogue::find("run_shell")->name == "run_command" && tool_catalogue::find("check_page")->name == "browse_page");
+        // Rules saved under an old name keep working.
+        ApprovalRules rules(box.home, box.project.string());
+        rules.add("run_shell", "git status");
+        CHECK(ApprovalRules(box.home, box.project.string()).decide("run_command", "git status -s") == std::optional<bool>(true));
+    }
+    {
+        Sandbox old;
+        SessionStore here(old.home);
+        Session session = here.create(old.project.string(), Permission::FullAccess);
+        ScriptedModel model;
+        model.replies = {
+            call("read_lines", {{"path", "calc.py"}, {"start", 1}, {"count", 1}}),
+            call("apply_edits", {{"path", "calc.py"}, {"edits", json::array({{{"old_text", "a - b"}, {"new_text", "a + b"}}})}}),
+            call("apply_patch", {{"input", "*** Begin Patch\n*** Add File: notes.md\n+hello\n*** End Patch"}}),
+            call("create_file", {{"path", "new.txt"}, {"content", "x"}}),
+            call("create_directory", {{"path", "assets"}}),
+            call("run_shell", {{"command", "echo hi && echo there"}}),
+            call("run_command", {{"program", "echo"}, {"arguments", {"a b"}}, {"directory", "."}}),
+            call("search_text", {{"query", "add"}}),
+            call("navigate_code", {{"path", "."}, {"symbol", "add"}, {"mode", "definitions"}}),
+            call("repository_map", {{"path", "."}, {"query", ""}}),
+            call("find_symbol", {{"name", "add"}, {"kind", "definition"}}),
+            call("find_symbol", {{"kind", "definition"}}),
+            call("run_command", {{"command", "printf '%s' \"$((2+3))\""}, {"timeout", 30}}),
+            say("Done."),
+        };
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Use the old names");
+        const std::vector<Activity>& done = session.activities;
+        CHECK(done.size() == 13);
+        const std::vector<std::string> shown = {"read_file", "edit_file", "edit_file", "write_file", "write_file", "run_command", "run_command", "search_files", "find_symbol", "find_symbol", "find_symbol", "find_symbol", "run_command"};
+        for (size_t i = 0; i < done.size() && i < shown.size(); i++) {
+            CHECK(done[i].tool == shown[i]);
+            CHECK(done[i].state == "completed");
+            if (done[i].tool != shown[i] || done[i].state != "completed") std::cerr << "    step " << i << ": " << done[i].tool << " " << done[i].state << " " << done[i].result.substr(0, 200) << "\n";
+        }
+        CHECK(done.size() == 13 && done[0].result.find("1\tdef add(a, b):") == 0);
+        CHECK(old.read("calc.py") == "def add(a, b):\n    return a + b\n" && old.read("notes.md") == "hello\n" && old.read("new.txt") == "x" && fs::is_directory(old.project / "assets"));
+        CHECK(done.size() == 13 && done[5].result == "exit 0\nhi\nthere\n" && done[6].result == "exit 0\na b\n" && done[12].result == "exit 0\n5");
+        // find_symbol answers what navigate_code and repository_map answered.
+        CHECK(done.size() == 13 && done[10].result == done[8].result && done[11].result == done[9].result && !done[8].result.empty());
+    }
+    if (symbols::available()) {
+        Sandbox looked;
+        SessionStore here(looked.home);
+        Session session = here.create(looked.project.string(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {call("inspect_symbol", {{"path", "calc.py"}, {"line", 1}, {"column", 5}, {"mode", "definitions"}}), call("find_symbol", {{"name", "add"}, {"path", "calc.py"}, {"line", 1}, {"kind", "definition"}}), say("Found.")};
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Where is add");
+        CHECK(session.activities.size() == 2 && session.activities[0].tool == "find_symbol" && session.activities[1].result == session.activities[0].result);
+    } else {
+        std::cout << "  (no language service on this computer: find_symbol with a line was not compared)\n";
+    }
+    // edit_file with edits[] is all or nothing; with old_text too it is refused.
+    {
+        Sandbox edited;
+        SessionStore here(edited.home);
+        Session session = here.create(edited.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("read_file", {{"path", "calc.py"}}),
+                         call("edit_file", {{"path", "calc.py"}, {"edits", json::array({{{"old_text", "def add"}, {"new_text", "def plus"}}, {{"old_text", "missing"}, {"new_text", "x"}}})}}),
+                         call("edit_file", {{"path", "calc.py"}, {"old_text", "a - b"}, {"new_text", "a + b"}, {"edits", json::array({{{"old_text", "def add"}, {"new_text", "def plus"}}})}}),
+                         call("edit_file", {{"path", "calc.py"}, {"edits", json::array({{{"old_text", "def add"}, {"new_text", "def plus"}}, {{"old_text", "a - b"}, {"new_text", "a + b"}}})}}),
+                         say("Edited.")};
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Edit");
+        CHECK(session.activities.size() == 4 && session.activities[1].state == "failed" && session.activities[1].result.find("Edit 2") != std::string::npos);
+        CHECK(session.activities.size() == 4 && session.activities[2].state == "failed" && session.activities[2].result == "Give edit_file either old_text and new_text, or edits, not both.");
+        CHECK(session.activities.size() == 4 && session.activities[3].state == "completed" && session.activities[3].result.find("with 2 changes") != std::string::npos);
+        CHECK(edited.read("calc.py") == "def plus(a, b):\n    return a + b\n");
+    }
+    // browse_page covers every check_page step: check_page's call becomes browse_page's, steps and all.
+    {
+        const ToolCall made = Agent::as_offered({"c1", "check_page", R"({"path":"index.html","steps_json":"[{\"action\":\"click\",\"text\":\"Add\"}]"})"});
+        CHECK(made.name == "browse_page" && json::parse(made.arguments) == json({{"url", "index.html"}, {"steps", json::array({{{"action", "click"}, {"text", "Add"}}})}}));
+        const json steps = json::array({{{"action", "load"}}, {{"action", "look"}}, {{"action", "type"}, {"selector", "#name"}, {"text", "Ada"}}, {{"action", "console"}}, {{"action", "expect_text"}, {"text", "Ada"}},
+                                        {{"action", "click"}, {"text", "Add"}}, {{"action", "fill"}, {"selector", "#n"}, {"value", "1"}}, {{"action", "scroll"}, {"y", 40}}, {{"action", "press"}, {"key", "Enter"}},
+                                        {{"action", "hover"}, {"text", "Menu"}}, {{"action", "screenshot"}}, {{"action", "wait"}, {"ms", 10}}, {{"action", "expect_no_text"}, {"text", "x"}},
+                                        {{"action", "expect_heading"}, {"text", "H"}}, {{"action", "expect_canvas"}}});
+        const json kept = browser::offered_steps(steps);
+        CHECK(kept.size() == 12 && kept[0] == json({{"action", "fill"}, {"selector", "#name"}, {"value", "Ada"}}) && kept[1]["action"] == "expect_text" && kept[11]["action"] == "expect_canvas");
+        CHECK(Agent::as_offered({"c2", "read_lines", R"({"path":"a","start":3,"count":2})"}).arguments == json({{"path", "a"}, {"offset", 3}, {"limit", 2}}).dump());
+        CHECK(Agent::as_offered({"c3", "run_shell", R"({"command":"ls"})"}).name == "run_command");
+        CHECK(Agent::as_offered({"c4", "apply_patch", R"({"input":"x"})"}).name == "apply_patch");
+    }
+    if (!browser::find().empty()) {
+        Sandbox paged;
+        SessionStore here(paged.home);
+        paged.write("index.html", "<!doctype html><h1>Orders</h1><input id=\"name\"><button onclick=\"document.querySelector('h1').textContent='Hi '+document.querySelector('#name').value\">Add</button>");
+        Session session = here.create(paged.project.string(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {call("browse_page", {{"url", "index.html"}, {"steps", json::array({{{"action", "type"}, {"selector", "#name"}, {"value", "Ada"}}, {{"action", "click"}, {"text", "Add"}}, {{"action", "expect_heading"}, {"text", "Hi Ada"}}})}}),
+                         call("check_page", {{"path", "index.html"}, {"steps_json", R"([{"action":"expect_heading","text":"Orders"}])"}}),
+                         say("Checked.")};
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Check the page index.html in the browser");
+        CHECK(session.activities.size() == 2 && session.activities[0].tool == "browse_page" && session.activities[0].state == "completed" && session.activities[1].tool == "browse_page" && session.activities[1].state == "completed");
+    } else {
+        std::cout << "  (no browser on this computer: browse_page was not run)\n";
+    }
+    // A call on a file an earlier call of the same response failed to change is not run; the others are (§4).
+    {
+        Sandbox batch;
+        SessionStore here(batch.home);
+        Session session = here.create(batch.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        ModelReply reply;
+        reply.tool_calls = {{"b1", "edit_file", R"({"path":"calc.py","old_text":"nope","new_text":"x"})"}, {"b2", "read_file", R"({"path":"calc.py"})"}, {"b3", "list_files", "{}"}};
+        model.replies = {reply, say("Done.")};
+        Agent(here, model, never, [](const AgentEvent&) {}).run(session, "Batch");
+        CHECK(session.activities.size() == 3 && session.activities[0].state == "failed" && session.activities[1].state == "skipped" && session.activities[2].state == "completed");
+        CHECK(session.activities.size() == 3 && session.activities[1].result == "Not run: an earlier call in this response failed on calc.py, which this call depends on. Call it again once calc.py is right.");
+    }
+    // Search and list refuse paths outside the project with a plain sentence.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("list_files", {{"path", "/home"}}), call("search_files", {{"pattern", "add"}, {"path", "/"}}), call("search_files", {{"pattern", "add"}, {"path", box.project.string()}}), say("Done.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Search");
+        CHECK(session.activities.size() == 3 && session.activities[0].state == "failed" && session.activities[0].result == "/home is outside the project, so it was not searched. Search and list look only inside the project: give a path relative to it, or leave path out for the whole project.");
+        CHECK(session.activities.size() == 3 && session.activities[1].state == "failed" && starts_with(session.activities[1].result, "/ is outside the project"));
+        CHECK(session.activities.size() == 3 && session.activities[2].state == "completed" && session.activities[2].result.find("calc.py") != std::string::npos);
+    }
+
+    // §4 The JSON fallback: version 2 with several calls run in order; version 1 still reads.
+    {
+        const std::vector<ToolSpec> offered = Agent::tools();
+        std::string why;
+        const std::vector<ToolCall> two = recover_tool_calls(R"({"version":2,"message":"Reading.","tools":[{"name":"read_file","arguments":{"path":"a"}},{"name":"list_files","arguments":{}}]})", offered, {}, &why);
+        CHECK(two.size() == 2 && two[0].name == "read_file" && two[1].name == "list_files");
+        const std::vector<ToolCall> one = recover_tool_calls(R"({"version":1,"message":"x","tool":{"name":"read_file","arguments":{"path":"a"}}})", offered);
+        CHECK(one.size() == 1 && one[0].name == "read_file" && json::parse(one[0].arguments) == json({{"path", "a"}}));
+        CHECK(recover_tool_calls(R"({"version":1,"message":"","tool":{"name":"run_shell","arguments":{"command":"ls"}}})", offered).size() == 1);
+        CHECK(recover_tool_calls(R"({"version":1,"message":"All done.","tool":null})", offered).empty());
+        json many = {{"version", 2}, {"message", ""}, {"tools", json::array()}};
+        for (int i = 0; i < 9; i++) many["tools"].push_back({{"name", "list_files"}, {"arguments", json::object()}});
+        why.clear();
+        CHECK(recover_tool_calls(many.dump(), offered, {}, &why).empty() && why.find("at most 8") != std::string::npos);
+        CHECK(protocol_message(R"({"version":2,"message":"Reading.","tools":[]})") == std::optional<std::string>("Reading."));
+        CHECK(protocol_message(R"({"version":1,"message":"Done.","tool":null})") == std::optional<std::string>("Done."));
+        CHECK(!protocol_message("Hello.") && !protocol_message(R"({"name":"read_file","arguments":{}})"));
+        CHECK(text_tools(offered).find("Put every tool call this step needs in tools") != std::string::npos && text_tools(offered).find("\"version\":2") != std::string::npos);
+
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {say(R"({"version":2,"message":"Looking first.","tools":[{"name":"read_file","arguments":{"path":"calc.py"}},{"name":"list_files","arguments":{}}]})"),
+                         say(R"({"version":2,"message":"It subtracts.","tools":[]})")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look");
+        CHECK(session.activities.size() == 2 && session.activities[0].tool == "read_file" && session.activities[1].tool == "list_files");
+        CHECK(session.state == "Completed" && session.turns.back().answer == "It subtracts.");
+    }
+}
+
 static void test_harness_parity() {
     // §1 ignore rules: nested .gitignore, negation, folders, .masonignore; named reads are never blocked.
     {
@@ -9607,7 +9910,7 @@ static void test_agent_loop() {
         client.complete(messages, tools, nullptr, nullptr);
         const std::vector<ToolCall> calls = recover_tool_calls(first.text, tools, {});
         CHECK(bodies.size() == 3 && calls.size() == 1 && calls[0].name == "read_file");
-        if (bodies.size() == 3) CHECK(!json::parse(bodies[1]).contains("tools") && !json::parse(bodies[2]).contains("tools") && bodies[1].find("To call a tool, reply with only a JSON object") != std::string::npos);
+        if (bodies.size() == 3) CHECK(!json::parse(bodies[1]).contains("tools") && !json::parse(bodies[2]).contains("tools") && bodies[1].find("Put every tool call this step needs in tools") != std::string::npos);
         // A server that takes tools[] gets them every time, with no sampling settings the user did not set.
         std::vector<std::string> native;
         FakeHttp taking(nullptr, [&](const std::string& request) -> std::tuple<int, std::string, std::string> {
@@ -9619,7 +9922,8 @@ static void test_agent_loop() {
         CHECK(native.size() == 1 && json::parse(native[0]).contains("tools") && !json::parse(native[0]).contains("temperature") && !json::parse(native[0]).contains("top_p"));
     }
 
-    // §5 check_page is offered only when the request (or one of the last three) is about a page.
+    // §5 Whether a request is about a page (browse_page itself is offered wherever a browser is installed,
+    // docs/design/harness-like-codex-claude.md §3).
     {
         Sandbox box;
         SessionStore store(box.home);
@@ -9629,6 +9933,7 @@ static void test_agent_loop() {
         model.replies = {say("Done.")};
         Agent(store, model, yes, quiet).run(session, "Make add return the sum");
         CHECK(!model.seen_tools.empty() && std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "check_page") == model.seen_tools[0].end());
+        CHECK(std::count(model.seen_tools[0].begin(), model.seen_tools[0].end(), "browse_page") == (browser::find().empty() ? 0 : 1));
         CHECK(!Agent::about_a_page("Now rename it", session));
     }
 
@@ -9735,7 +10040,7 @@ static void test_agent_loop() {
         CHECK(keep::commit_message("Done.", {created}) == "Add hello.txt\n\nChanged by Mason:\n- hello.txt\n");
     }
 
-    // §11 run_shell needs only command.
+    // §11 run_command needs only command (run_shell is still accepted and runs as run_command).
     {
         Sandbox box;
         SessionStore store(box.home);
@@ -9745,7 +10050,7 @@ static void test_agent_loop() {
         std::vector<std::string> details;
         Agent(store, model, [&](const ApprovalRequest& request) { details.push_back(request.detail); return true; }, quiet).run(session, "Run");
         CHECK(details.size() == 2 && starts_with(details[0], "bash · in ") && details[0] == details[1]);  // small-model-harness.md §4: one small line, the shell and the folder
-        const ToolSpec shell_tool = *std::find_if(Agent::tools().begin(), Agent::tools().end(), [](const ToolSpec& tool) { return tool.name == "run_shell"; });
+        const ToolSpec shell_tool = *std::find_if(Agent::tools().begin(), Agent::tools().end(), [](const ToolSpec& tool) { return tool.name == "run_command"; });
         CHECK(shell_tool.parameters["required"] == json::array({"command"}));
     }
 
@@ -10081,7 +10386,7 @@ int main(int argc, char** argv) {
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
-        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"no model, no send", test_no_model_no_send},
+        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

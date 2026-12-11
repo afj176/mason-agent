@@ -16,7 +16,8 @@ public struct ProjectPolicy: Codable, Equatable {
 
     /// Refuses a tool the policy switches off, and a workflow it does not list.
     public func check(_ tool: String, workflow: String? = nil) throws {
-        if disabledTools.contains(tool) || (tool == "run_workflow" && workflows != nil && !(workflows ?? []).contains(workflow ?? "")) {
+        // A tool switched off under an older name (run_shell, apply_edits...) is off under the name it runs as now.
+        if disabledTools.contains(where: { $0 == tool || Agent.offeredName($0) == Agent.offeredName(tool) }) || (tool == "run_workflow" && workflows != nil && !(workflows ?? []).contains(workflow ?? "")) {
             throw MasonError("The project policy \(name) does not allow \(tool == "run_workflow" ? "the workflow " + (workflow ?? "") : tool). The user set it; do not look for a way around it.")
         }
     }

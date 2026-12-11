@@ -156,6 +156,8 @@ struct Turn {
     int steps_saved = 0;
     /// How many times this request compacted the conversation, and the most prompt tokens one step sent.
     int compactions = 0, peak_prompt_tokens = 0;
+    /// The built-in skills Mason added to this request's context (docs/design/harness-like-codex-claude.md §2).
+    std::vector<std::string> skills = {};
     /// When the request started and ended (ISO 8601), for "Worked 1m 12s"; empty in sessions saved before they were kept.
     std::string started = "", finished = "";
     /// Thinking, text before tool calls and Mason's own steps (compacting, the reviewer), in the order they happened.

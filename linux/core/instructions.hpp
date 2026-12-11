@@ -24,3 +24,26 @@ std::string for_path(const std::string& project, const std::string& relative, st
 std::string read_with_imports(const fs::path& file);
 
 }  // namespace mason::instructions
+
+/// Built-in skills (docs/design/harness-like-codex-claude.md §2): know-how for one kind of project, moved word for word
+/// out of the built-in prompt. Mason checks each one's "when" test itself (no model call) and adds the skills that match
+/// to the request's context, the way a project skill is read with read_skill. The run's record lists them.
+namespace mason::builtin_skills {
+
+struct Skill {
+    std::string name, when, text;
+};
+const std::vector<Skill>& all();
+/// What the tests look at, so tests can give them without a real project.
+struct Facts {
+    std::vector<std::string> files;                        ///< project-relative paths
+    std::function<std::string(const std::string&)> read;  ///< a project file's text, or empty
+    std::string request;
+    bool node_options_by_auto = false;  ///< Mason's Auto runtime sets NODE_OPTIONS for this run. Never on Linux today.
+};
+/// The names of the skills whose test matches, in the order of all().
+std::vector<std::string> matching(const Facts& facts);
+/// The text added to the request's context for these skills, or empty.
+std::string context(const std::vector<std::string>& names);
+
+}  // namespace mason::builtin_skills

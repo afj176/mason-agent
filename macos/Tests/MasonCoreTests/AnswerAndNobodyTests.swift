@@ -81,7 +81,7 @@ final class AnswerAndNobodyTests: XCTestCase {
         let agent = Agent(store: store, model: model, approve: { _ in asked += 1; return false }, emit: { _ in })
         await agent.run(&run, request: "Run it.")
         XCTAssertEqual(asked, 1, "the refusal is remembered for the run")
-        XCTAssertEqual(run.activities.filter { $0.tool == "run_shell" }.map(\.state), [.denied, .denied])
+        XCTAssertEqual(run.activities.filter { $0.tool == "run_command" }.map(\.state), [.denied, .denied])
 
         // A new run asks again.
         let next = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "echo refused-once"]), ModelReply(text: "Done.")]),
@@ -102,8 +102,8 @@ final class AnswerAndNobodyTests: XCTestCase {
         agent.unattended = true
         await agent.run(&run, request: "Run it twice.")
         XCTAssertEqual(asked, 1)
-        XCTAssertEqual(run.activities.filter { $0.tool == "run_shell" }.count, 2)
-        XCTAssertTrue(run.activities.filter { $0.tool == "run_shell" }.allSatisfy { $0.result.contains("allowed-once") })
+        XCTAssertEqual(run.activities.filter { $0.tool == "run_command" }.count, 2)
+        XCTAssertTrue(run.activities.filter { $0.tool == "run_command" }.allSatisfy { $0.result.contains("allowed-once") })
     }
 
     func testOnlyPlainApprovalsWithASubjectAreRemembered() {
@@ -167,7 +167,7 @@ final class AnswerAndNobodyTests: XCTestCase {
         let agent = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "echo '1 test failed'; exit 1"]), ModelReply(text: "One test fails.")]),
                           approve: { _ in true }, emit: { _ in })
         await agent.run(&run, request: "Run the tests.")
-        let ran = try XCTUnwrap(run.activities.first { $0.tool == "run_shell" })
+        let ran = try XCTUnwrap(run.activities.first { $0.tool == "run_command" })
         if Shell.sandboxAvailable {
             XCTAssertTrue(ran.result.hasPrefix("exit 1"), ran.result)
             XCTAssertFalse(ran.result.contains(StepOut.hint), "a failing test is not the sandbox's doing")

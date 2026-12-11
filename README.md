@@ -56,7 +56,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 ### Also
 
 - **Your files.** A file tree beside the conversation, `@` in the message box to attach a file, and Ctrl+K (⌘K) to search sessions, projects and files.
-- **Long work.** Queue a follow-up while Mason works, or steer it to do something else. A request pauses after 200 steps and **Continue** carries on. Older messages are summarized when the context fills.
+- **Long work.** Queue a follow-up while Mason works, or steer it to do something else. There is no step limit unless you set one in Settings or with `/steps`; if Mason sees the model repeating itself it tells the model, then asks you whether to keep going. Background agents and `mason exec` stop at 200 steps unless you choose otherwise (`--max-steps`). Older messages are summarized when the context fills.
 - **Background agents.** Run a request in its own copy of the project, then review and apply what it did.
 - **Pull requests.** Build a draft pull request from the changes you choose and publish it with the GitHub CLI.
 - **A browser and the web.** The model can open a project page in a browser, click, type and scroll through it, take screenshots and read the console, read a web page and search the web. It asks before each new site. Searches go to DuckDuckGo unless you choose SearXNG, Brave Search or Tavily in Settings.

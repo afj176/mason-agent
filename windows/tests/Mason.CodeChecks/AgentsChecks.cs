@@ -47,7 +47,7 @@ internal static class AgentsChecks
             Finish("The helper wrote a.txt."));
         await new CodeEngine(store, model, (_, _) => Task.FromResult(true), () => { }) { ModelName = "fake-coder" }.Run(session, "Use a helper to write a.txt.", default);
         var helper = session.Helpers.SingleOrDefault();
-        var refused = helper?.Activities.FirstOrDefault(a => a.Tool == "create_file" && CodeScenes.PathOf(a) == "b.txt");
+        var refused = helper?.Activities.FirstOrDefault(a => a.Tool == "write_file" && CodeScenes.PathOf(a) == "b.txt");
         check(helper != null && refused?.State == "Denied" && refused.Result == "Not written: this helper may only change a.txt." && !File.Exists(Path.Combine(workspace, "b.txt")),
             "a helper's write outside its files is refused with the exact words: " + refused?.Result);
         check(File.ReadAllText(Path.Combine(workspace, "a.txt")) == "hello\n", "a helper may write the files it was given");
@@ -91,7 +91,7 @@ internal static class AgentsChecks
             Call("create_file", new { path = "c.txt", content = "c\n" }),
             Finish("Wrote c.txt."),
             Finish("Done.")), (request, _) => { asked.Add(request); return Task.FromResult(true); }, () => { }).Run(review, "Use a helper for c.txt.", default);
-        check(asked.Any(a => a.Tool == "create_file" && a.Description.StartsWith("Helper · ")) && review.Helpers.Single().Permission == CodePermission.ReviewEdits,
+        check(asked.Any(a => a.Tool == "write_file" && a.Description.StartsWith("Helper · ")) && review.Helpers.Single().Permission == CodePermission.ReviewEdits,
             "a helper never has more permission than its parent: in Review its edits ask through the parent's approval path");
 
         // A read-only (Ask) run cannot start a helper at all.
@@ -100,7 +100,7 @@ internal static class AgentsChecks
             (_, _) => Task.FromResult(true), () => { }).Run(ask, "Change a.txt.", default);
         check(ask.Activities.Single().State == "Denied" && ask.Helpers.Count == 0, "a run that cannot edit cannot start a helper");
         check(CodeHelpers.StoppedBecause(new CodeRunEnding(CodeRunEnding.StepLimit, 0), "Stopped") == "step limit" && CodeHelpers.StoppedBecause(new CodeRunEnding(CodeRunEnding.ModelLoop, 0), "Stopped") == "loop" &&
-              CodeHelpers.StepLimit == 16, "a helper that stops early says why (step limit, loop); its budget is 16 steps");
+              CodeHelpers.StepLimit == 200, "a helper that stops early says why (step limit, loop); it runs unattended, so it stops at the 200-step backstop (harness-like-codex-claude §1)");
     }
 
     // ── B background runs ──────────────────────────────────────────────────────────────────────────────────────────
@@ -155,7 +155,7 @@ internal static class AgentsChecks
                 watcher.Poll();
                 if (word == CodeBackground.NeedsOk && status.Decision is { } pending && decided.Add(pending.Id))
                 {
-                    check(CodeBackground.Line(status).StartsWith("Needs your OK · ") && pending.Approval.Tool == "create_file", "Needs your OK says what the run wants to do");
+                    check(CodeBackground.Line(status).StartsWith("Needs your OK · ") && pending.Approval.Tool == "write_file", "Needs your OK says what the run wants to do");
                     tasks.Decide(id, pending.Id, true);
                 }
                 await Task.Delay(50);
@@ -180,7 +180,7 @@ internal static class AgentsChecks
             var synced = CodeBackground.Sync(app, tasks);
             var mirrored = synced.SingleOrDefault();
             check(mirrored != null && mirrored.Title == "Background: Add a footer" && mirrored.BackgroundSettled && mirrored.Workspace == place.Workspace &&
-                  app.ProjectForWorkspace(project) is { } owner && app.SessionsFor(owner.Id).Contains(mirrored) && mirrored.Activities.Any(a => a.Tool == "create_file"),
+                  app.ProjectForWorkspace(project) is { } owner && app.SessionsFor(owner.Id).Contains(mirrored) && mirrored.Activities.Any(a => a.Tool == "write_file"),
                 "a background run is a session in the list, under its project, with its moments");
             check(CodeBackground.Sync(app, tasks).Count == 0, "a settled run is not copied again; from then on it is an ordinary session");
         }

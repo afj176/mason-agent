@@ -296,6 +296,7 @@ try
     await ComputerUseChecks.Run(root,Check);
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
+    await HarnessCodexClaudeChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
     var digestAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(digestHandler));
@@ -360,15 +361,16 @@ try
     {
         var loop=loopStore.New(workspace);loop.Mode="ask";
         var read=Tool("read_file",new{path="README.md"});
-        await new CodeEngine(loopStore,new ScriptedModel(read,read,read,Done()),(_,_)=>throw new Exception("Loop requested review"),()=>{}).Run(loop,"Inspect the read loop.",default);
-        Check(loop.State=="Stopped"&&loop.Ending==new CodeRunEnding(CodeRunEnding.ModelLoop,0)&&loop.Activities.Count==3&&loop.Activities[^1].State=="Skipped"&&loop.Activities[1].State=="Completed"&&
-            loop.RepeatStop==new CodeRepeatStop("read_file","README.md",3,"")&&
+        // harness-like-codex-claude.md §5: an unattended run ends as a model loop instead of making the fifth identical read.
+        await new CodeEngine(loopStore,new ScriptedModel(read,read,read,read,read,read,read,read,read,read,Done()),(_,_)=>throw new Exception("Loop requested review"),()=>{}){Unattended=true}.Run(loop,"Inspect the read loop.",default);
+        Check(loop.State=="Stopped"&&loop.Ending==new CodeRunEnding(CodeRunEnding.ModelLoop,0)&&loop.Activities[^1].State=="Skipped"&&loop.Activities[1].State=="Completed"&&
+            loop.Activities.Count==5&&loop.Activities.Count(a=>a.State=="Completed")==3&&loop.RepeatStop is {Tool:"read_file",Subject:"README.md",Times:5}&&
             loop.Detail=="The model kept repeating read file README.md with the same result, so Mason stopped it. Nothing was changed.",
-            "a read loop with nothing changed stops, not fails, and skips the third identical call");
-        Check(loop.Messages.Any(m=>m.Content.Contains("\"Skipped\"")&&m.Content.Contains("got the same result both times")),"the skipped repeat is still answered in the model history");
-        Check(CodeProtocol.ActivitySummary(loop.Activities).Contains("1 repeat skipped")&&!CodeProtocol.ActivitySummary(loop.Activities).Contains("failed"),"a skipped repeat is counted apart from failures");
+            "an unattended read loop with nothing changed stops, not fails, and skips the fifth identical read");
+        Check(loop.Messages.Any(m=>m.Content.Contains("\"Skipped\"")&&m.Content.Contains("got the same result each time")),"the skipped repeat is still answered in the model history");
+        Check(CodeProtocol.ActivitySummary(loop.Activities).Contains("1 repeat skipped"),"a skipped repeat is counted apart from failures");
         var loopScenes=CodeScenes.Group(loop.Activities);
-        Check(loopScenes.Count==1&&loopScenes[0]==new CodeScene(CodeSceneKind.Read,0,3)&&CodeScenes.Label(loopScenes[0],loop.Activities)=="Read 1 file","repeated reads of one file form one read scene");
+        Check(loopScenes.Count==1&&loopScenes[0]==new CodeScene(CodeSceneKind.Read,0,loop.Activities.Count)&&CodeScenes.Label(loopScenes[0],loop.Activities)=="Read 1 file","repeated reads of one file form one read scene");
         {
             CodeActivity Call(string tool,object arguments,string result="",string state="Completed")=>new(){Tool=tool,Arguments=JsonSerializer.Serialize(arguments),Result=result,State=state};
             var testRun=JsonSerializer.Serialize(new{ExitCode=1,Output="PASS auth.test.ts\nFAIL tests/upload.test.ts\n  ✕ returns 429 after the 10th upload (12 ms)\nTests:       1 failed, 41 passed, 42 total\n",Truncated=false});
@@ -394,24 +396,29 @@ try
         var made=Path.Combine(root,"loop-made");Directory.CreateDirectory(made);
         var created=loopStore.New(made);created.Permission=CodePermission.ReviewEdits;
         var create=Tool("create_file",new{path="index.html",content="<h1>Dojo</h1>"});
+        var readMade=Tool("read_file",new{path="index.html"});
         int approvals=0;
-        await new CodeEngine(loopStore,new ScriptedModel(create,create,create,create,Done()),(_,_)=>Task.FromResult(++approvals>0),()=>{}){ModelName="Tiny-2B"}.Run(created,"Build a dojo site.",default);
-        // The write and the first refusal differ, so the model gets one more try; the second identical refusal is the loop.
-        Check(created.State=="Stopped"&&created.Ending==new CodeRunEnding(CodeRunEnding.ModelLoop,1)&&created.RepeatStop?.Model=="Tiny-2B"&&created.Activities.Select(a=>a.State).SequenceEqual(["Completed","Failed","Failed","Skipped"])&&
-            File.ReadAllText(Path.Combine(made,"index.html"))=="<h1>Dojo</h1>"&&created.Detail.EndsWith("Your work so far is kept.")&&created.Detail.StartsWith("Tiny-2B kept repeating create file index.html")&&created.RepeatStop!.Times==4&&created.RepeatStop.Explanation(true).StartsWith("Tiny-2B asked for create file index.html 4 times in a row"),
-            "a create loop after the file landed ends as a model loop, never Completed, keeps the file and names the model");
+        // create_file runs as write_file (harness-like-codex-claude.md §3); an unattended run that then keeps reading the
+        // unchanged file ends as a model loop instead of the fifth identical read (§5).
+        await new CodeEngine(loopStore,new ScriptedModel(create,readMade,readMade,readMade,readMade,readMade,readMade,readMade,readMade,Done()),(_,_)=>Task.FromResult(++approvals>0),()=>{}){ModelName="Tiny-2B",Unattended=true}.Run(created,"Build a dojo site.",default);
+        Check(created.State=="Stopped"&&created.Ending==new CodeRunEnding(CodeRunEnding.ModelLoop,1)&&created.RepeatStop?.Model=="Tiny-2B"&&created.Activities[0] is {Tool:"write_file",State:"Completed"}&&created.Activities[^1].State=="Skipped"&&
+            File.ReadAllText(Path.Combine(made,"index.html"))=="<h1>Dojo</h1>"&&created.Detail.EndsWith("Your work so far is kept.")&&created.Detail.StartsWith("Tiny-2B kept repeating read file index.html")&&created.RepeatStop!.Times==5&&created.RepeatStop.Explanation(true).StartsWith("Tiny-2B asked for read file index.html 5 times in a row"),
+            "a loop after the file landed ends as a model loop, never Completed, keeps the file and names the model");
         var saved=Directory.GetFiles(loopStore.Root,created.Id.ToString("N")+".json",SearchOption.AllDirectories).Single();
         Check(System.Text.Json.JsonSerializer.Deserialize<CodeSession>(File.ReadAllText(saved))!.RepeatStop==created.RepeatStop,"the repeat stop survives a reload");
+        // The same write again fails (nothing to change), and three identical failures still end the run as stuck.
+        var again=loopStore.New(made);again.Permission=CodePermission.ReviewEdits;
+        await new CodeEngine(loopStore,new ScriptedModel(readMade,create,create,create,create,Done()),(_,_)=>Task.FromResult(true),()=>{}).Run(again,"Build it again.",default);
+        Check(again.Ending?.Code==CodeRunEnding.ModelStuck&&again.Activities.Count(a=>a.State=="Failed")==3&&File.ReadAllText(Path.Combine(made,"index.html"))=="<h1>Dojo</h1>",
+            "three identical failed calls still end the run as stuck, keeping the file");
 
         var reset=loopStore.New(workspace);reset.Mode="ask";
         var list=Tool("list_files",new{path=".",limit=5});
-        await new CodeEngine(loopStore,new ScriptedModel(read,read,list,read,read,Done()),(_,_)=>throw new Exception("Reset requested review"),()=>{}).Run(reset,"Inspect twice.",default);
-        // Another read in between is not progress: the third read of an unchanged file is the loop. An edit in between is (AgentRunChecks).
-        Check(reset.RepeatStop?.Tool=="read_file"&&reset.RepeatStop.Times==3&&reset.Activities.Select(a=>a.State).SequenceEqual(["Completed","Completed","Completed","Skipped"]),
+        await new CodeEngine(loopStore,new ScriptedModel(read,read,list,read,read,list,read,read,Done()),(_,_)=>throw new Exception("Reset requested review"),()=>{}){Unattended=true}.Run(reset,"Inspect twice.",default);
+        // Another read in between is not progress: the fifth read of an unchanged file is the loop. An edit in between is (AgentRunChecks).
+        Check(reset.RepeatStop?.Tool=="read_file"&&reset.RepeatStop.Times==5&&reset.Activities.Select(a=>a.State).SequenceEqual(["Completed","Completed","Completed","Completed","Completed","Completed","Skipped"]),
             "another read in between does not reset the repeat count while nothing changes");
-        Check(created.Messages.Count(m=>m.Content.Contains("will not run this exact call a third time"))==1,"the model is warned once, on the second identical result, before anything is skipped");
-
-        // A file that changes between identical reads is progress (a growing log), never a loop.
+        Check(reset.Messages.Count(m=>m.Content.Contains(CodeEngine.RepeatNote))==1,"the model is told once, on the third identical result, before anything is skipped");
         var growing=loopStore.New(workspace);growing.Mode="ask";
         var log=Path.Combine(workspace,"build.log");File.WriteAllText(log,"step 0");
         var readLog=Tool("read_file",new{path="build.log"});int step=0;
@@ -546,7 +553,8 @@ sealed class ModelHandler(string action, bool? requiresTool = null) : HttpMessag
             if (path == "/v1/chat/completions" && requiresTool.HasValue)
             {
                 using var json = JsonDocument.Parse(input);
-                bool nullable = json.RootElement.GetProperty("response_format").GetProperty("schema").GetProperty("properties").GetProperty("tool").GetProperty("anyOf").EnumerateArray().Any(e => e.TryGetProperty("type", out var type) && type.GetString() == "null");
+                // harness-like-codex-claude §4: version 2 allows a final answer when tools may be empty.
+                bool nullable = json.RootElement.GetProperty("response_format").GetProperty("schema").GetProperty("properties").GetProperty("tools").GetProperty("minItems").GetInt32() == 0;
                 if (nullable == requiresTool.Value) throw new Exception("Incorrect tool-null policy for current request/checkpoint.");
             }
         }

@@ -6,7 +6,6 @@
 
 namespace mason::helpers {
 
-inline constexpr int kStepBudget = 16;
 inline constexpr size_t kTaskLimit = 2000, kCheckLimit = 500, kSummaryLimit = 600, kMaxFiles = 12;
 /// What the helper's fresh context holds of each listed file, and of all of them together.
 inline constexpr size_t kFileLimit = 16000, kFilesLimit = 48000;

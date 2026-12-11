@@ -84,7 +84,9 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(trace.files, ["calc.py"])
         XCTAssertEqual(trace.caught, ["path"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("other.py").path))
-        let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last?.content }
+        // A helper has a step limit, so each of its steps ends with the limits line; the results come before it.
+        let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last { $0.role == "tool" }?.content }
+        XCTAssertTrue(model.seen[2].last?.content.hasPrefix("Limits: step 2 of 200 · ") == true)
         XCTAssertEqual(helperResults[0], "Error: Not written: this helper may only change calc.py.")
         XCTAssertEqual(helperResults[1], "Error: " + HelperWords.nested)
         XCTAssertEqual(HelperWords.row(trace.steps[4]), "Edited calc.py +1 −1")
@@ -100,7 +102,7 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(ToolCatalogue.entries.first { $0.name == "delegate_task" }?.group, "code", "still listed in the catalogue")
 
         // Its command asked through the main run's approvals, with the main run's permission (not Auto).
-        XCTAssertEqual(asked, ["run_shell true"])
+        XCTAssertEqual(asked, ["run_command true"], "run_shell runs, and asks, as run_command")
         XCTAssertGreaterThan(helperEvents, 3, "the card follows the helper step by step")
         // What the helper changed is part of the request, so it can be undone with it.
         XCTAssertEqual(session.turns[0].changes.map(\.path), ["calc.py"])

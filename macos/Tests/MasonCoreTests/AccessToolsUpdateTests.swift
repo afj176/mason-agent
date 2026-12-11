@@ -214,7 +214,7 @@ final class AccessToolsUpdateTests: XCTestCase {
         // Switching a group switches every tool in it, in the project policy.
         XCTAssertEqual(try ToolRows.command("off run commands", session: current, workspace: workspace, home: home), "Run commands is off for this project.")
         let off = Set(Policies.load(home: home, workspace: folder.path)?.disabledTools ?? [])
-        XCTAssertTrue(off.isSuperset(of: ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal"]))
+        XCTAssertTrue(off.isSuperset(of: ["run_command", "run_workflow", "start_job", "start_terminal"]))
         XCTAssertFalse(off.contains("read_file"))
         rows = ToolRows.rows(current, workspace: workspace, home: home)
         XCTAssertEqual(ToolRows.count(rows), all - 1)
@@ -227,7 +227,8 @@ final class AccessToolsUpdateTests: XCTestCase {
         _ = try ToolRows.command("off notes", session: current, workspace: workspace, home: home)
         XCTAssertEqual(try Mcp.all(home: home).first?.enabled, false)
         // A single catalogue tool still switches, as /tools did before.
-        XCTAssertEqual(try ToolRows.command("off run_shell", session: current, workspace: workspace, home: home), "run_shell is off for this project.")
+        // An older name switches the tool it now runs as.
+        XCTAssertEqual(try ToolRows.command("off run_shell", session: current, workspace: workspace, home: home), "run_command is off for this project.")
         XCTAssertThrowsError(try ToolRows.command("off nothing_here", session: current, workspace: workspace, home: home))
 
         // Plan and Internet off lock rows without touching the stored policy.

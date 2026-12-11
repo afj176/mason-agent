@@ -141,7 +141,8 @@ static class ParityFilesChecks
         approve = true;
         check(reviewed.Activities.Single(a => a.Tool == "apply_patch").State == "Denied" && File.ReadAllText(Path.Combine(reviewed.Workspace, "a.txt")) == "one\n", "apply_patch is reviewed like edit_file at Ask before changes");
         var plan = Fresh("patch-plan", new() { ["a.txt"] = "one\n" }, CodePermission.ReadOnly);
-        check(!CodeSchema.Available(plan).Contains("apply_patch") && CodeSchema.Available(patching).Contains("apply_patch") && CodeSchema.Available(patching).Contains("edit_file"), "apply_patch is offered with the other file tools, and not at Plan");
+        check(!CodeSchema.Available(plan).Contains("apply_patch") && !CodeSchema.Available(patching).Contains("apply_patch") && CodeSchema.Available(patching).Contains("edit_file") && !CodeSchema.Available(plan).Contains("edit_file"),
+            "harness-like-codex-claude §3: apply_patch still runs but is not offered; edit_file is offered when the run can edit, and not at Plan");
         var definitions = CodeSchema.NativeTools(CodeSchema.Available(patching));
         check(definitions.GetRawText().Length <= 32_000, "the offered tool definitions stay within the server request limit (" + definitions.GetRawText().Length + " characters)");
 

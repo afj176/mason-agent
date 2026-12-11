@@ -88,12 +88,20 @@ public struct RepeatStop: Codable, Equatable {
     public init(tool: String, subject: String, times: Int = 3, model: String) { self.tool = tool; self.subject = subject; self.times = times; self.model = model }
 
     public static let headline = "The model repeated itself"
-    public static let result = "Not run: the model already made this exact call twice in a row and got the same result both times."
-    /// Added to what the model sees after the second identical call came back the same, so the stop is no surprise.
-    public static let warning = "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]"
+    public static let result = "Not run: the model already made this exact call several times in a row and got the same result each time."
+    /// Added to the result of the 3rd and the 4th identical call in a row that came back the same (harness-like-codex-claude.md §5).
+    public static func repeatNote(_ times: Int) -> String {
+        "You have made this exact call \(times) times with the same result. Try a different approach, or ask the user."
+    }
+    public static let note = repeatNote(3)
+    /// What Mason asks before a 5th identical call in an attended run, and its answers; Keep going starts the count again.
+    public static func question(_ step: String) -> String { "The model keeps repeating \(step)." }
+    public static let choices = ["Keep going", "Stop"]
     /// Added (after a blank line) when a read came back the same as the same read earlier, with other calls in between and
-    /// nothing changed since: a cycle of reads is a loop too, so a third is not run.
+    /// nothing changed since: a third is answered with the same result instead of being run.
     public static let unchangedReadWarning = "[Mason: you already made this exact call earlier and nothing in the workspace has changed since, so this is the same result. Use what you have, make the change, or finish. Mason will not run this call a third time until something changes.]"
+    /// What such a third read is answered with, before the earlier result.
+    public static let sameAnswer = "Not run again: nothing in the workspace has changed since this exact call came back the same twice. Here is the same result."
     public static let origin = "This came from the model, not Mason."
     public static let next = "Send another message to continue, or choose a larger model with /model."
 
@@ -238,6 +246,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var notes: [TurnNote]?
     /// Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).
     public var steering: [String]?
+    /// The built-in skills added to this request's context because their test matched (harness-like-codex-claude.md §2).
+    public var skills: [String]?
     /// How long the model thought during this request, in seconds.
     public var thought: Double?
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude

@@ -301,10 +301,12 @@ final class ModelAbilitiesTests: XCTestCase {
             call("edit_file", ["path": "app.js", "old_text": "1\tconst a = 1;", "new_text": "const a = 2;"]),
             call("write_file", ["path": "page.html", "content": escaped]),
         ]
-        // The same listing three times in a row: the third does not run.
-        replies += [call("list_files", ["path": "."]), call("list_files", ["path": "."]), call("list_files", ["path": "."])]
+        // The same listing five times in a row in a run nobody watches: the third hears so, the fifth does not run.
+        replies += Array(repeating: call("list_files", ["path": "."]), count: 5)
         let model = ScriptedModel(replies)
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Fix it")
+        let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        agent.unattended = true
+        await agent.run(&session, request: "Fix it")
         let kinds = (session.caught ?? []).map(\.kind)
         XCTAssertEqual(session.ending?.code, "model_loop")
         for kind in ["recovered_call", "path", "stale_edit", "escaped_write", "loop"] { XCTAssertTrue(kinds.contains(kind), kind) }

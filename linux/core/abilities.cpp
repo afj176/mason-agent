@@ -653,6 +653,11 @@ json to_json(const ModelRecord& record) {
             {"contexts", contexts},
             {"updated", record.updated}};
     if (record.test.is_object()) result["jobs"]["test"] = record.test;
+    if (!record.skills.empty()) {
+        json skills = json::object();
+        for (const auto& [name, tally] : record.skills) skills[name] = {{"runs", tally.ok + tally.failed}, {"completed", tally.ok}};
+        result["skills"] = skills;
+    }
     return result;
 }
 
@@ -674,6 +679,12 @@ ModelRecord from_json(const json& value) {
     if (tools.is_object()) {
         for (const auto& [family, tally] : tools.items()) {
             if (tally.is_object()) record.tools[family] = {tally.value("ok", 0), tally.value("failed", 0)};
+        }
+    }
+    const json skills = value.value("skills", json::object());
+    if (skills.is_object()) {
+        for (const auto& [name, item] : skills.items()) {
+            if (item.is_object()) record.skills[name] = {item.value("completed", 0), std::max(0, item.value("runs", 0) - item.value("completed", 0))};
         }
     }
     const json caught = value.value("caught", json::object());
@@ -743,6 +754,10 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
         into.tools[family].failed += tally.failed;
     }
     for (const auto& [kind, count] : delta.caught) into.caught[kind] += count;
+    for (const auto& [name, tally] : delta.skills) {
+        into.skills[name].ok += tally.ok;
+        into.skills[name].failed += tally.failed;
+    }
     for (const auto& [tokens, context] : delta.contexts) {
         ContextRecord& kept = into.contexts[tokens];
         kept.starts += context.starts;
@@ -771,11 +786,11 @@ void update(const fs::path& home, const std::string& key, const std::function<vo
 }
 
 std::string tool_family(const std::string& tool) {
-    static const std::set<std::string> read = {"read_file", "read_lines", "list_files", "open_file", "repository_map", "navigate_code", "inspect_symbol", "git_status", "delegate_readonly", "read_documentation", "read_skill"};
+    static const std::set<std::string> read = {"read_file", "read_lines", "list_files", "open_file", "repository_map", "navigate_code", "inspect_symbol", "find_symbol", "git_status", "delegate_readonly", "read_documentation", "read_skill"};
     static const std::set<std::string> search = {"search_files", "search_next", "semantic_search"};
-    static const std::set<std::string> edit = {"edit_file", "write_file", "apply_edits"};
+    static const std::set<std::string> edit = {"edit_file", "write_file", "apply_edits", "apply_patch"};
     static const std::set<std::string> command = {"run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"};
-    static const std::set<std::string> page = {"check_page", "open_preview"};
+    static const std::set<std::string> page = {"check_page", "browse_page", "open_preview"};
     if (read.count(tool)) return "read";
     if (search.count(tool)) return "search";
     if (edit.count(tool)) return "edit";
@@ -813,6 +828,7 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
         (activity.state == "completed" ? tally.ok : tally.failed)++;
     }
     for (const Caught& entry : turn.caught) delta.caught[entry.kind]++;
+    for (const std::string& skill : turn.skills) (code == "done" ? delta.skills[skill].ok : delta.skills[skill].failed)++;
     if (window > 0) {
         ContextRecord& context = delta.contexts[window];
         context.runs = 1;

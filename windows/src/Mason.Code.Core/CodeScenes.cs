@@ -24,7 +24,7 @@ public static partial class CodeScenes
     public static CodeSceneKind KindOf(string tool) => tool switch
     {
         "read_file" or "open_file" or "read_lines" or "list_files" or "search_text" or "search_files" or "search_next" or "semantic_search" or "repository_map"
-            or "inspect_symbol" or "navigate_code" or "read_documentation" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "web_fetch" or "web_search"
+            or "inspect_symbol" or "navigate_code" or "find_symbol" or "read_documentation" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "web_fetch" or "web_search"
             or "delegate_readonly" => CodeSceneKind.Read,
         "delegate_task" => CodeSceneKind.Helper,
         "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,

@@ -108,7 +108,7 @@ public static class CodeHooks
     // Claude Code's names for Mason's tools match too, so hooks written for it carry over (the same table as Linux).
     static readonly Dictionary<string, string[]> Aliases = new(StringComparer.Ordinal)
     {
-        ["run_shell"] = ["Bash"], ["read_file"] = ["Read"], ["edit_file"] = ["Edit"], ["apply_edits"] = ["Edit", "MultiEdit"],
+        ["run_command"] = ["Bash"], ["run_shell"] = ["Bash"], ["read_file"] = ["Read"], ["edit_file"] = ["Edit", "MultiEdit"], ["apply_edits"] = ["Edit", "MultiEdit"],
         ["write_file"] = ["Write"], ["create_file"] = ["Write"], ["replace_file"] = ["Write"], ["apply_patch"] = ["Edit"], ["search_files"] = ["Grep"],
         ["search_text"] = ["Grep"], ["list_files"] = ["Glob", "LS"], ["web_fetch"] = ["WebFetch"], ["web_search"] = ["WebSearch"], ["update_plan"] = ["TodoWrite"]
     };

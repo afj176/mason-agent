@@ -67,7 +67,7 @@ public enum ScriptOperations {
     public static let usage = """
         mason exec [--workspace PATH] [--endpoint URL --model ID] [--prompt TEXT | --prompt-file PATH] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]… [--profile PATH] [--resume SESSION_ID]
-                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER]
+                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N]
         mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE
         mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]
         mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]
@@ -86,6 +86,7 @@ public enum ScriptOperations {
           ever asked: an approval it would need is reported and declined. Without --endpoint and --model it uses the same model as mason.
           The request is --prompt, --prompt-file PATH, or stdin. --output-schema FILE makes the final answer JSON that follows the schema;
           -o FILE writes the final message to a file; -i FILE sends a picture with the request. Each exec keeps its own journal, or the one in --profile.
+          exec stops after 200 steps unless Step limit is set; --max-steps N (1 to 500) sets it for this run.
           review has the model read one file against what it was meant to do; it exits 2 when it finds something.
           browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.
           compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.
@@ -325,6 +326,8 @@ public enum ScriptOperations {
                 })
                 // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true
+                // Unattended, a run stops at the user's step limit or the 200-step backstop; --max-steps N sets it for this run.
+                if let given = values["max-steps"] { agent.stepLimit = try Agent.maxSteps(given) }
                 if let visual = values["visual-model"] {
                     agent.seer = VisualRoleSeer(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
                 }

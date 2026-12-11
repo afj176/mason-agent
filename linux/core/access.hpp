@@ -52,7 +52,7 @@ std::string prompt_line(const Session& session);
 inline constexpr const char* kPlanWrites =
     "Plan doesn't change files. If the request needs changes, call request_access with the reason.";
 inline constexpr const char* kPlanCommands = "Plan doesn't run commands. If the request needs changes, call request_access with the reason.";
-inline constexpr const char* kPlanLanguageServers = "Plan doesn't start language servers. Use navigate_code for text matches.";
+inline constexpr const char* kPlanLanguageServers = "Plan doesn't start language servers. Use find_symbol with a name for text matches.";
 inline constexpr const char* kPlanPreviews = "Plan doesn't open browser previews. Use the Website button to open a local page manually.";
 inline constexpr const char* kNeedsAuto = "This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.";
 /// Follows what needs it, as "Handing work to a helper needs an access level…".
