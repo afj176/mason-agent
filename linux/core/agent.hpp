@@ -119,17 +119,30 @@ struct UndoResult {
 
 class Agent {
 public:
-    /// The step limit: 200 model steps by default, settable from 1 to 500 (docs/design/harness-speed.md §8).
-    static constexpr int kActionLimit = 200;
+    /// The step limit (docs/design/harness-like-codex-claude.md §1): none by default for every run, watched or not (the
+    /// app, interactive mason, background agents, helpers, schedules, mason exec), as in Claude Code and Codex. The user
+    /// may set 1–500. 0 is no limit.
     static constexpr int kMinActionLimit = 1, kMaxActionLimit = 500;
-    /// The saved choice as a limit: 0 (nothing saved) is the default, anything else is kept within 1–500.
-    static int step_limit(int saved) { return saved <= 0 ? kActionLimit : std::clamp(saved, kMinActionLimit, kMaxActionLimit); }
+    /// The old default, 200, saved by earlier versions though the user never chose it.
+    static constexpr int kOldDefaultLimit = 200;
+    /// The saved choice as a limit: 0 (nothing saved) is no limit, and so is exactly 200, the old default the user
+    /// never chose; anything else is kept within 1–500.
+    static int step_limit(int saved) {
+        if (saved <= 0 || saved == kOldDefaultLimit) return 0;
+        return std::clamp(saved, kMinActionLimit, kMaxActionLimit);
+    }
+    /// What the model reads at the end of a step's context when a limit applies (§1), or nothing when none does:
+    /// "Limits: step 37 of 200 · 4 of 10 minutes." and, from 90% of either, the sentence kCloseToLimit after it.
+    /// `steps` 0 is no step limit; `limit` 0 is no time limit; `used` is the time the request has worked.
+    static std::string limits_line(int step, int steps, std::chrono::milliseconds used, std::chrono::milliseconds limit);
+    static constexpr const char* kCloseToLimit = "Close to the limit: finish the current part and summarise what is left.";
     /// How many times one step is asked again when the model server drops it (§2), and the unit of the waits between
     /// (1, 2, 4, 8, 16 of them). Tests make the unit small.
     static constexpr int kModelRetries = 5;
     std::chrono::duration<double> retry_unit = std::chrono::seconds(1);
-    /// How many model steps one request may take before it pauses at the step limit. Tests make it small.
-    int action_limit = kActionLimit;
+    /// How many model steps one request may take before it pauses at the step limit; 0 is no limit, the default (§1).
+    /// Callers set it with step_limit(saved). Tests make it small.
+    int action_limit = 0;
     /// What resumes a request paused at its step or time limit, with a fresh step budget: the Continue button and /continue.
     static constexpr const char* kContinue = "/continue";
     /// How long one request may run before Mason pauses it, like a stop, at its time limit (docs/design/agent-loop.md
@@ -150,14 +163,33 @@ public:
     static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
     static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";
+    /// docs/design/harness-like-codex-claude.md §3: a call under a name that is accepted but not offered, as the offered
+    /// tool's call when it does exactly that tool's job (read_lines → read_file with offset and limit, apply_edits →
+    /// edit_file with edits, create_file and replace_file → write_file, run_shell → run_command, search_text →
+    /// search_files, check_page → browse_page with steps). Other calls come back as they are; apply_patch, create_directory,
+    /// navigate_code, repository_map, inspect_symbol and the older forms of run_command and browse_page keep their own
+    /// way of running, with the offered name on their step line.
+    static ToolCall as_offered(const ToolCall& call);
     /// One run of an identical call in a row: what it returned, and whether it was a poll that really waited.
     struct StreakEntry {
         std::string result;
         bool waited = false;
     };
-    /// The model is looping when its last two identical calls returned exactly the same thing and neither was a poll
-    /// that waited. A changed result is progress; a poll that waited is patience.
-    static bool looping(const std::vector<StreakEntry>& streak);
+    /// How many of the last identical calls in a row returned exactly the same thing, none of them a poll that waited
+    /// (§5): 0 for none, 1 for a call whose result differs from the one before. A changed result is progress; a poll
+    /// that waited is patience.
+    static int repeats(const std::vector<StreakEntry>& streak);
+    /// §5: the identical call that gets the note (the 3rd), and the one that asks the user or ends an unattended run (the 5th).
+    static constexpr int kLoopNote = 3, kLoopAsk = 5;
+    /// The note on the result of the 3rd (and 4th) identical call: "You have made this exact call 3 times with the same
+    /// result. Try a different approach, or ask the user."
+    static std::string loop_note(int times);
+    /// The question at the 5th: "The model keeps repeating read_file app.js." with kKeepGoing and kStopLoop.
+    static std::string loop_question(const std::string& step);
+    static constexpr const char* kKeepGoing = "Keep going";
+    static constexpr const char* kStopLoop = "Stop";
+    /// What a skipped re-read of something unchanged adds to the earlier result it gives back.
+    static constexpr const char* kSkippedReread = "[Mason: nothing in the workspace has changed since you made this exact call earlier, so this is that result again; the call was not run. Use what you have, make the change, or finish.]";
     /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
     static inline const std::set<std::string> kReadOnlyTools = {"read_file", "open_file", "list_files", "search_files", "search_next", "read_lines", "semantic_search"};
     /// Added to the second unchanged result of a read made earlier (not back to back) since the workspace last changed.
@@ -398,6 +430,13 @@ private:
                                                                          const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
     /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
     bool resuming_ = false;
+    /// When the request in progress began, and how long it has worked since (waits for the user left out).
+    std::chrono::steady_clock::time_point run_began_ = std::chrono::steady_clock::now();
+    std::chrono::milliseconds used_ms() const;
+    /// The file a call names that an earlier call of the same response failed to change (§4), or empty.
+    static std::string depends_on_failed(const json& arguments, const std::set<std::string>& failed, const Workspace& workspace);
+    /// The line the model reads at the end of the next step's context (the limits, §1), sent but never saved.
+    std::string step_note_;
 };
 
 /// What the model has read in each recent session (full path to text), kept in this process so the next request,

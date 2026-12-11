@@ -3,14 +3,20 @@
 #include "experiments.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace mason {
 
 std::string canonical_tool(const std::string& name) {
     const std::string trimmed = trim(name);
-    if (trimmed == "create_file" || trimmed == "replace_file") return "write_file";
-    return trimmed;
+    static const std::map<std::string, std::string> offered = {
+        {"read_lines", "read_file"},       {"apply_edits", "edit_file"},     {"apply_patch", "edit_file"},     {"create_file", "write_file"},
+        {"replace_file", "write_file"},    {"create_directory", "write_file"}, {"run_shell", "run_command"},   {"search_text", "search_files"},
+        {"navigate_code", "find_symbol"},  {"repository_map", "find_symbol"}, {"inspect_symbol", "find_symbol"}, {"check_page", "browse_page"},
+    };
+    const auto found = offered.find(trimmed);
+    return found == offered.end() ? trimmed : found->second;
 }
 
 void ProjectPolicy::check(const std::string& given, const std::string& workflow) const {

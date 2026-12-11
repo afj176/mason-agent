@@ -50,7 +50,7 @@ DEMO_STEPS = [
     ("read_file", {"path": "importer.py"}),
     ("edit_file", DEMO_FIX),
     ("write_file", {"path": "test_importer.py", "content": DEMO_TEST}),
-    ("run_shell", {"command": "python3 -m unittest -q"}),
+    ("run_command", {"command": "python3 -m unittest -q"}),
 ]
 DEMO_ANSWER = (
     "`parse_rows` split every line on commas, so a quoted payee became two fields and the amount shifted into the memo column. "
@@ -98,7 +98,7 @@ def decide(messages):
     # Notes Mason adds (an undo, a summary, an agent's instructions) come first; what was typed is the last paragraph.
     text = str(messages[last_user].get("content", "")).rsplit("\n\n", 1)[-1] if last_user >= 0 else ""
     if "shell" in text.lower():
-        return "run_shell", {"command": "echo built > made.txt && cat made.txt"}
+        return "run_command", {"command": "echo built > made.txt && cat made.txt"}
     return "write_file", {"path": "hello.txt", "content": "hello from the stub model\n"}
 
 

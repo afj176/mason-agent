@@ -221,7 +221,8 @@ struct ProseView: View {
 }
 
 /// The sandbox question (harness-speed.md §6): "This needs the internet" or "This was blocked by the sandbox", with
-/// the command and its choices. The last choice keeps it blocked.
+/// the command and its choices. The last choice keeps it blocked. The same card asks "The model keeps repeating …"
+/// with Keep going and Stop (harness-like-codex-claude.md §5).
 struct ChoiceCard: View {
     @EnvironmentObject var model: AppModel
     let pending: PendingChoice
@@ -230,7 +231,7 @@ struct ChoiceCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 PoseImage(pose: .awaitingApproval, height: 28)
-                Label(pending.request.title, systemImage: "lock.shield").font(.system(size: Size.ui, weight: .semibold))
+                Label(pending.request.title, systemImage: pending.request.tool == "repeat" ? "arrow.triangle.2.circlepath" : "lock.shield").font(.system(size: Size.ui, weight: .semibold))
             }
             if !pending.request.detail.isEmpty {
                 Text(pending.request.detail).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(8)

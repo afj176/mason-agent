@@ -110,7 +110,7 @@ public enum WorkLine {
         if deleted > 0 { parts.append("deleted \(deleted) \(deleted == 1 ? "file" : "files")") }
         let commands = activities.filter { ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal"].contains($0.tool) && $0.state != .skipped }.count
         if commands > 0 { parts.append("ran \(commands) \(commands == 1 ? "command" : "commands")") }
-        if activities.contains(where: { $0.tool == "check_page" && $0.state != .skipped }) { parts.append("checked in a browser") }
+        if activities.contains(where: { ["check_page", "browse_page"].contains($0.tool) && $0.state != .skipped }) { parts.append("checked in a browser") }
         if changes.isEmpty, commands == 0 {
             let reads = activities.filter { ["read_file", "read_lines", "list_files", "search_files", "search_next"].contains($0.tool) }.count
             if reads > 0 { parts.append("read \(reads) \(reads == 1 ? "time" : "times")") }

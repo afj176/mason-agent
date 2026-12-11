@@ -496,8 +496,11 @@ public struct Preferences: Codable {
     public var python: String?
     /// The llama-server the user chose over Mason's own (`/models runtime PATH`, or Choose on the Models page).
     public var llamaServer: String?
-    /// The steps a request may take before it pauses, 1–500; nil is the default of 200 (Agent.actionLimit).
+    /// The steps a request may take before it pauses, 1–500; nil is no limit (harness-like-codex-claude.md §1). A 200
+    /// saved before stepLimitChosen existed was the old default, not the user's choice, and reads as no limit.
     public var stepLimit: Int?
+    /// True once the user chose the step limit in this version, so a chosen 200 is kept.
+    public var stepLimitChosen: Bool?
     /// The minutes a request may run before it pauses, saved as timeLimitMinutes; absent or 0 is no limit (docs/design/agent-loop.md §8).
     public var timeLimitMinutes: Int?
 

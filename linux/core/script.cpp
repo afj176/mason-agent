@@ -32,7 +32,7 @@ const std::set<std::string>& names() {
 const char* const kUsage =
     "mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]\n"
     "           [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]\n"
-    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER]\n"
+    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N]\n"
     "mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE\n"
     "mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]\n"
     "mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]\n"
@@ -53,6 +53,7 @@ const char* const kUsage =
     "  one running. The prompt is the first plain argument, --prompt, --prompt-file PATH, or stdin. --output-schema FILE\n"
     "  asks for a final answer that is JSON following the schema; -o FILE writes the final message to a file; -i attaches an image.\n"
     "  Each exec keeps its own journal, or the one in --profile.\n"
+    "  exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
     "  compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.\n"
@@ -379,7 +380,13 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         }
         {
             const Preferences chosen = Preferences::load();
+            // mason exec (§1): no step limit unless the user saved one, or gives --max-steps N.
             agent.action_limit = Agent::step_limit(chosen.step_limit);
+            if (values.count("max-steps")) {
+                const std::string given = trim(values["max-steps"]);
+                if (given.empty() || given.size() > 3 || given.find_first_not_of("0123456789") != std::string::npos || std::stoi(given) < Agent::kMinActionLimit || std::stoi(given) > Agent::kMaxActionLimit) throw Error("--max-steps takes a number from 1 to 500.");
+                agent.action_limit = std::stoi(given);
+            }
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
             agent.unattended = true;
         }

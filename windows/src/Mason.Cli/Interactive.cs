@@ -344,7 +344,8 @@ internal sealed partial class Interactive
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
         AttachMentions(input);
-        session.ActionLimit = CodeStepLimit.Saved(DataHome());
+        // harness-like-codex-claude.md §1: no step limit unless one is set with /steps.
+        session.ActionLimit = CodeStepLimit.ForRun(DataHome());
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
         int shown = session.Activities.Count, first = shown, turns = session.Turns.Count;
         Exception? failure = null;
@@ -795,17 +796,18 @@ internal sealed partial class Interactive
                 if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  Nothing is paused at the step limit.")); return true; }
                 await Send(CodeContinue.Request, resume: true);
                 return true;
-            // How many steps a request takes before it pauses (harness-speed §8), shared with Settings › General in the app.
+            // How many steps a request takes before it pauses, shared with Settings › General in the app. harness-like-codex-claude.md
+            // §1: none by default; /steps N sets one, /steps off clears it.
             case "/steps":
                 if (rest.Length > 0)
                 {
-                    if (CodeStepLimit.Parse(rest) is not { } steps) { Term.Line(Term.Paint(Term.Yellow, $"  Give a number from {CodeStepLimit.Min} to {CodeStepLimit.Max}.")); return true; }
+                    int? steps = rest.Trim().Equals("off", StringComparison.OrdinalIgnoreCase) ? null
+                        : CodeStepLimit.Parse(rest) is { } number ? number : -1;
+                    if (steps == -1) { Term.Line(Term.Paint(Term.Yellow, $"  Give a number from {CodeStepLimit.Min} to {CodeStepLimit.Max}, or off.")); return true; }
                     try { CodeStepLimit.Save(DataHome(), steps); }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  The step limit could not be saved: " + error.Message)); return true; }
-                    Term.Line(Term.Paint(Term.Dim, $"  Requests now pause after {steps} steps."));
-                    return true;
                 }
-                Term.Line(Term.Paint(Term.Dim, $"  A request pauses after {CodeStepLimit.Saved(DataHome())} steps; /continue goes on. /steps N sets it ({CodeStepLimit.Min} to {CodeStepLimit.Max})."));
+                Term.Line(Term.Paint(Term.Dim, "  " + CodeStepLimit.Words(CodeStepLimit.Saved(DataHome()))));
                 return true;
             case "/skills": Skills(rest); return true;
             case "/skill":
@@ -906,7 +908,7 @@ internal sealed partial class Interactive
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
             ("/queue", "Resume input queued before a stop"),
             ("/continue", "Resume a request paused at the step limit with a fresh step budget"),
-            ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
+            ("/steps [N|off]", "Pause each request after N steps (1 to 500); off, the default, means no limit"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),

@@ -395,7 +395,9 @@ final class HarnessParityTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("old.txt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("name.txt").path))
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("renamed.txt"), encoding: .utf8), "one\nthree\n")
-        XCTAssertTrue(model.seenTools[0].contains("apply_patch"), "offered with the other file tools")
+        // Still fully supported, but no longer offered: edit_file is the one edit tool (harness-like-codex-claude.md §3).
+        XCTAssertFalse(model.seenTools[0].contains("apply_patch"))
+        XCTAssertEqual(session.activities.first?.tool, "edit_file", "its step line shows the offered name")
 
         var undone = session
         _ = try XCTUnwrap(Agent.undoLatest(&undone, store: store))
@@ -479,9 +481,11 @@ final class HarnessParityTests: XCTestCase {
                                            call("run_shell", ["command": "ls", "directory": "../"]), ModelReply(text: "Done.")])
         XCTAssertTrue(model.seen[1].last!.content.contains("marker.txt"), model.seen[1].last!.content)
         XCTAssertTrue(model.seen[2].last!.content.contains("directory must be a folder inside the project"))
-        let spec = try XCTUnwrap(Agent.tools.first { $0.name == "run_shell" })
+        // run_shell runs as run_command, which offers directory and timeout (seconds); timeout_seconds and timeout_ms are still read.
+        let spec = try XCTUnwrap(Agent.tools.first { $0.name == "run_command" })
         let properties = try XCTUnwrap(spec.parameters["properties"] as? [String: Any])
-        XCTAssertNotNil(properties["directory"]); XCTAssertNotNil(properties["timeout_seconds"]); XCTAssertNotNil(properties["timeout_ms"])
+        XCTAssertNotNil(properties["directory"]); XCTAssertNotNil(properties["timeout"])
+        XCTAssertEqual(Shell.timeout(["timeout_ms": 5000]), 5); XCTAssertEqual(Shell.timeout(["timeout_seconds": 7]), 7); XCTAssertEqual(Shell.timeout(["timeout": 9]), 9)
     }
 
     // MARK: §9 compaction

@@ -99,7 +99,7 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
     /// Tool refusals the model sees, by the level's name and how to change it.
     public static let planWrite = "Plan doesn't change files. If the request needs changes, call request_access with the reason."
     public static let planCommand = "Plan doesn't run commands. If the request needs changes, call request_access with the reason."
-    public static let planLanguageServer = "Plan doesn't start language servers. Use navigate_code for text matches."
+    public static let planLanguageServer = "Plan doesn't start language servers. Use find_symbol with a name for text matches."
     /// For helpers and an attached window below a level that changes files: `A helper needs an access level …`.
     public static func needsChanges(_ what: String) -> String {
         what + " needs an access level that can change files: Ask before changes, Edit files or Auto."

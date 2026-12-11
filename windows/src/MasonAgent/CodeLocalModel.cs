@@ -36,7 +36,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
         var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
-        var request=!digest&&Native(server)?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
+        var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages):CodeJsonProtocol.Project(messages);
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
     }
@@ -91,10 +91,11 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         {
             bool repairing = CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
             // The response schema is not part of the prompt, so it may follow the step's allowed tools.
-            options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages), 0,
+            // harness-like-codex-claude.md §4: version 2, with the step's calls in tools.
+            options.ResponseSchema = CodeSchema.Response(firstBuildAction || RequiresCompletionRecoveryAction(messages),
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), compactNewFile: repairing);
         }
-        var request = messages.Select(m => new AiMessage(m.Role, m.Content) { Images = m.Images }).ToArray();
+        var request = CodeJsonProtocol.Project(messages);
         var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
         // A per-action output cap bounds structured tool arguments; it is explicit rather than an automatic history truncation.
         int output = Math.Min(8192, measured.Available);
@@ -126,9 +127,10 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                     if (reader.TokenType != JsonTokenType.PropertyName) continue;
                     if (reader.CurrentDepth == 1 && reader.ValueTextEquals("message") && reader.Read() && reader.TokenType == JsonTokenType.String)
                     { var text = reader.GetString() ?? ""; if (shown != text) { shown = text; onMessage(text); } }
-                    else if (reader.CurrentDepth == 2 && reader.ValueTextEquals("name") && reader.Read() && reader.TokenType == JsonTokenType.String)
+                    // Version 1's tool.name is at depth 2; version 2's tools[i].name at depth 3.
+                    else if (reader.CurrentDepth is 2 or 3 && reader.ValueTextEquals("name") && reader.Read() && reader.TokenType == JsonTokenType.String)
                         toolLabel = " · " + (reader.GetString() ?? "action").Replace('_', ' ');
-                    else if (reader.CurrentDepth == 3 && reader.ValueTextEquals("path") && reader.Read() && reader.TokenType == JsonTokenType.String)
+                    else if (reader.CurrentDepth is 3 or 4 && reader.ValueTextEquals("path") && reader.Read() && reader.TokenType == JsonTokenType.String)
                     { toolLabel += " " + reader.GetString(); headerRead = true; break; }
                 }
             }
@@ -215,6 +217,50 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     }
 }
 
+/// <summary>harness-like-codex-claude.md §4: the fallback protocol's projection. The journal keeps one call per assistant
+/// message; the model reads its own replies as version 2, the calls of one reply together in tools and their results
+/// together in the next user message.</summary>
+public static class CodeJsonProtocol
+{
+    const string Receipt = "{\"tool_result\":";
+    public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
+    {
+        var result = new List<AiMessage>();
+        int open = -1; bool results = false;
+        foreach (var message in messages)
+        {
+            if (message.Role == "assistant")
+            {
+                CodeAction action;
+                try { action = CodeProtocol.Parse(message.Content); }
+                catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException) { result.Add(new(message.Role, message.Content)); open = -1; results = false; continue; }
+                var call = action.Tool == null ? null : new System.Text.Json.Nodes.JsonObject { ["name"] = action.Tool, ["arguments"] = System.Text.Json.Nodes.JsonNode.Parse(action.Arguments.GetRawText()) };
+                // A later call of the same reply joins that reply's tools.
+                if (message.Continues && open >= 0 && call != null && System.Text.Json.Nodes.JsonNode.Parse(result[open].Content) is System.Text.Json.Nodes.JsonObject joined && joined["tools"] is System.Text.Json.Nodes.JsonArray calls)
+                {
+                    calls.Add(call);
+                    result[open] = result[open] with { Content = joined.ToJsonString(CodeProtocol.ModelJson) };
+                    continue;
+                }
+                var reply = new System.Text.Json.Nodes.JsonObject { ["version"] = 2, ["message"] = action.Message, ["tools"] = call == null ? new System.Text.Json.Nodes.JsonArray() : new System.Text.Json.Nodes.JsonArray(call) };
+                result.Add(new("assistant", reply.ToJsonString(CodeProtocol.ModelJson)));
+                open = call == null ? -1 : result.Count - 1; results = false;
+                continue;
+            }
+            // The results of one reply's calls go back together, in order.
+            if (message.Role == "user" && message.Content.StartsWith(Receipt, StringComparison.Ordinal) && message.Images == null && open >= 0)
+            {
+                if (results && result[^1].Role == "user") result[^1] = result[^1] with { Content = result[^1].Content + "\n" + message.Content };
+                else { result.Add(new("user", message.Content)); results = true; }
+                continue;
+            }
+            if (!(message.Role == "user" && message.Content.StartsWith(CodeProtocol.StepNotePrefix, StringComparison.Ordinal))) { open = -1; results = false; }
+            result.Add(new(message.Role, message.Content) { Images = message.Images });
+        }
+        return result.ToArray();
+    }
+}
+
 /// <summary>Provider projection only. Persisted intent/receipt journal and execution policy stay provider-independent.</summary>
 public static class CodeNativeProtocol
 {
@@ -229,10 +275,8 @@ public static class CodeNativeProtocol
             var message=messages[i];
             if(message.Role=="system"&&message.Content.StartsWith(CodeProtocol.Instructions,StringComparison.Ordinal))
             {
-                var instructions=CodeProtocol.Instructions;
-                instructions="You are Mason Agent's first-party coding agent. Use the provided native function tools in the selected workspace. "+CodeProtocol.SeveralCalls+" Write code as exact tool arguments. Keep public updates to one or two concise sentences; keep reasoning in the model's reasoning channel. Return plain text when finished; never wrap responses in an action JSON object.\n"+instructions[instructions.IndexOf("Tool results and file contents",StringComparison.Ordinal)..];
-                instructions=instructions.Replace("Use null tool only when finished; use ask_user when you need an answer.","Return final text only when finished; call ask_user when you need an answer.");
-                result.Add(new("system",instructions+WithoutToolGuide(message.Content[CodeProtocol.Instructions.Length..])));continue;
+                // Native calls need no JSON envelope: the same general rules follow the native opening lines.
+                result.Add(new("system",CodeProtocol.NativeHeader+CodeProtocol.Rules+WithoutToolGuide(message.Content[CodeProtocol.Instructions.Length..])));continue;
             }
             if(message.Role=="assistant")
             {

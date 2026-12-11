@@ -514,7 +514,7 @@ public sealed partial class CodeEngine
     static string LevelNote(CodeComputerTarget app) => app.Tier switch
     {
         CodeComputerTier.ViewOnly => "\n" + CodeComputerText.ViewOnly(app.Name) + " Use the browser tools for web pages.",
-        CodeComputerTier.ClickOnly => "\n" + CodeComputerText.ClickOnly(app.Name) + " Use run_command or run_shell for commands.",
+        CodeComputerTier.ClickOnly => "\n" + CodeComputerText.ClickOnly(app.Name) + " Use run_command for commands.",
         _ => "\nTake a screenshot to see it."
     };
 }

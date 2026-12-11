@@ -135,8 +135,9 @@ internal static class AccessToolsUpdateChecks
         check(CodeToolRows.Find(CodeToolRows.Groups(profile, session), "commands")!.Detail == "Asks before each run" && CodeToolRows.Find(CodeToolRows.Groups(profile, session), "web")!.Detail == "Asks before each new site",
             "Ask first asks before each run; web tools ask before each new site");
         CodeToolRows.SwitchCommand(profile, session, "Run Commands", false);
-        var off = CodeProjectPolicy.Load(profile, project)!.DisabledTools;
-        check(new[] { "run_command", "run_shell", "start_job", "start_terminal" }.All(off.Contains) && !CodeToolRows.Find(CodeToolRows.Groups(profile, session), "commands")!.On, "/tools off NAME switches every tool in the row through the project policy");
+        var offPolicy = CodeProjectPolicy.Load(profile, project)!;
+        // run_shell is an older name of run_command (harness-like-codex-claude.md §3), so the policy keeps one entry for both.
+        check(new[] { "run_command", "run_shell", "start_job", "start_terminal" }.All(offPolicy.Disables) && !CodeToolRows.Find(CodeToolRows.Groups(profile, session), "commands")!.On, "/tools off NAME switches every tool in the row through the project policy");
         CodeToolRows.SwitchCommand(profile, session, "commands", true);
         check(CodeProjectPolicy.Load(profile, project)!.DisabledTools.Length == 0, "/tools on NAME switches the row back on");
         CodeToolRows.SwitchCommand(profile, session, "release-notes", false); CodeToolRows.SwitchCommand(profile, session, "DOCS", false);

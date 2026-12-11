@@ -16,6 +16,8 @@ public sealed class ModelJobRecords
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TestRecord? Test { get; set; }
 }
 public sealed class ToolRecord { public int Ok { get; set; } public int Failed { get; set; } }
+/// <summary>harness-like-codex-claude.md §2: how many runs had a built-in skill added, and how many of those completed.</summary>
+public sealed class SkillRecord { public int Runs { get; set; } public int Completed { get; set; } }
 public sealed class ContextRecord
 {
     public int Starts { get; set; }
@@ -48,6 +50,8 @@ public sealed class ModelRecord
     public ModelJobRecords Jobs { get; set; } = new();
     public Dictionary<string, ToolRecord> Tools { get; set; } = [];
     public Dictionary<string, int> Caught { get; set; } = [];
+    /// <summary>Built-in skills added to this model's runs, by name (harness-like-codex-claude.md §2).</summary>
+    public Dictionary<string, SkillRecord> Skills { get; set; } = [];
     public Dictionary<string, ContextRecord> Contexts { get; set; } = [];
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
@@ -76,6 +80,8 @@ public sealed record ModelRunDelta
     public int PeakPromptTokens { get; init; }
     public int Compactions { get; init; }
     public bool RanOutOfRoom { get; init; }
+    /// <summary>The built-in skills Mason added to the run's requests.</summary>
+    public string[] BuiltInSkills { get; init; } = [];
 }
 
 /// <summary>Mason's own record of how each model did here: runs, tools, problems caught and each context size it ran
@@ -172,11 +178,11 @@ public static class ModelRecords
     public static string? Family(string tool) => tool switch
     {
         "list_files" or "read_file" or "read_lines" or "open_file" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "poll_job" or "terminal_status" => "read",
-        "search_text" or "search_files" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" => "search",
+        "search_text" or "search_files" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" or "find_symbol" => "search",
         "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "apply_patch" or "replace_file" => "edit",
         "run_command" or "run_shell" or "run_workflow" or "start_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_stop" => "command",
-        "open_preview" or "check_page" => "page",
-        "computer_use" or "browse_page" or "computer" or "app_find" or "app_act" or "request_app_access" => "desktop",
+        "open_preview" or "check_page" or "browse_page" => "page",
+        "computer_use" or "computer" or "app_find" or "app_act" or "request_app_access" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
         "ask_user" or "request_access" or "suggest_note" or "update_plan" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
@@ -209,10 +215,11 @@ public static class ModelRecords
         foreach (var a in activities)
         {
             if (a.Tool == "context_compaction" && a.State == "Completed") compactions++;
-            if (a.Tool is "computer_use" or "browse_page" && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
+            if ((a.Tool == "computer_use" || a.Tool == "browse_page" && CodeScenes.Argument(a, "task") != null) && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
             // computer-use.md §8: each action of a computer call counts (worked or failed).
             if (a.Tool is "computer" or "app_act") { var (good, bad) = CodeComputer.Count(a); steps += good + bad; worked += good; }
-            if (Family(a.Tool) is not { } family || a.State is not ("Completed" or "Failed")) continue;
+            // browse_page with a task is the older computer-use form (the model drives the page); with steps it is a page check.
+            if ((a.Tool == "browse_page" && CodeScenes.Argument(a, "task") != null ? "desktop" : Family(a.Tool)) is not { } family || a.State is not ("Completed" or "Failed")) continue;
             var (ok, failed) = tools.GetValueOrDefault(family);
             tools[family] = a.State == "Completed" ? (ok + 1, failed) : (ok, failed + 1);
         }
@@ -227,7 +234,8 @@ public static class ModelRecords
             Tools = tools, Caught = caught, ComputerSteps = steps, ComputerWorked = worked,
             ContextTokens = session.ContextTokens is > 0 ? session.ContextTokens : null,
             PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions,
-            RanOutOfRoom = RanOutOfRoom(compactions, failure ?? session.Detail)
+            RanOutOfRoom = RanOutOfRoom(compactions, failure ?? session.Detail),
+            BuiltInSkills = session.Turns.Where(t => t.Role == "user" && t.FirstActivity >= firstActivity).SelectMany(t => t.BuiltInSkills ?? []).Distinct(StringComparer.Ordinal).ToArray()
         };
     }
     /// <summary>Adds a run to a record. Visual and computer-use counts go to <paramref name="visual"/> when a separate
@@ -253,6 +261,12 @@ public static class ModelRecords
                 tool.Ok += ok; tool.Failed += failed;
             }
             foreach (var (kind, count) in run.Caught) record.Caught[kind] = record.Caught.GetValueOrDefault(kind) + count;
+            if (run.Outcome.Length > 0)
+                foreach (var name in run.BuiltInSkills)
+                {
+                    if (!record.Skills.TryGetValue(name, out var skill)) record.Skills[name] = skill = new();
+                    skill.Runs++; if (run.Outcome == "completed") skill.Completed++;
+                }
             record.Jobs.Helper.Runs += run.HelperRuns; record.Jobs.Helper.Done += run.HelperDone;
             if (run.ContextTokens is { } tokens && run.Outcome.Length > 0)
             {
@@ -446,6 +460,7 @@ public static class CodeRunStrip
             CodeCaught.EarlyFinish => s("early finish rejected", "early finishes rejected"),
             CodeCaught.ScriptError => s("JavaScript error", "JavaScript errors"),
             CodeCaught.Loop => s("loop stopped", "loops stopped"),
+            CodeCaught.LoopWarned => s("loop warned", "loops warned"),
             CodeCaught.EscapedWrite => s("escaped write refused", "escaped writes refused"),
             CodeCaught.PathFix => s("path corrected", "paths corrected"),
             CodeCaught.StaleEdit => s("re-read of a changed file", "re-reads of changed files"),

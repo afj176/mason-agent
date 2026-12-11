@@ -33,8 +33,8 @@ public static class CodeRunResult
 
     /// <summary>The page the calls from <paramref name="start"/> up to <paramref name="end"/> last opened with check_page.</summary>
     public static string? Page(CodeSession session, int start, int end) =>
-        session.Activities.Skip(start).Take(Math.Max(0, end - start)).Where(a => a.Tool == "check_page")
-            .Select(a => CodeScenes.Argument(a, "path")).LastOrDefault(p => !string.IsNullOrEmpty(p));
+        session.Activities.Skip(start).Take(Math.Max(0, end - start)).Where(a => a.Tool is "check_page" or "browse_page" && CodeScenes.Argument(a, "task") == null)
+            .Select(a => CodeScenes.Argument(a, "url") ?? CodeScenes.Argument(a, "path")).LastOrDefault(p => !string.IsNullOrEmpty(p));
 
     /// <summary>The card for one run. <paramref name="keep"/> is "Keep automatically"; <paramref name="changes"/> are the
     /// files the run left changed.</summary>
@@ -69,7 +69,7 @@ public static class CodeRunResult
         var changed = Paths("edit_file", "apply_edits", "replace_file", "write_file"); changed.ExceptWith(created);
         var read = Paths("read_file", "open_file");
         int commands = done.Count(a => a.Tool is "run_command" or "run_shell");
-        bool browser = done.Any(a => a.Tool == "check_page");
+        bool browser = done.Any(a => a.Tool is "check_page" or "browse_page" && CodeScenes.Argument(a, "task") == null);
         static string N(int n, string one, string many) => n + " " + (n == 1 ? one : many);
         var span = items[^1].At - items[0].At;
         string time = span.TotalMinutes >= 1 ? $"{(int)span.TotalMinutes}m {span.Seconds}s" : $"{Math.Max(1, (int)Math.Round(span.TotalSeconds))}s";

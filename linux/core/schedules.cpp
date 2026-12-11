@@ -1,5 +1,6 @@
 #include "schedules.hpp"
 #include "background.hpp"
+#include "models.hpp"
 
 #include <algorithm>
 #include <set>
@@ -178,7 +179,11 @@ std::optional<Session> run(const Schedule& schedule, const fs::path& home, Sessi
         Session session = store.create(workspace.root(), schedule.automatic ? Permission::Auto : Permission::ReadOnly);
         session.title = "Scheduled: " + schedule.name;
         session.ask_only = !schedule.automatic;
-        Agent(store, *model, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {}).run(session, schedule.prompt, cancel);
+        Agent agent(store, *model, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
+        // A scheduled run is unattended, with no step limit unless the user set one (§1).
+        agent.action_limit = Agent::step_limit(Preferences::load().step_limit);
+        agent.unattended = true;
+        agent.run(session, schedule.prompt, cancel);
         outcome = session.state + (session.detail.empty() ? "" : ": " + session.detail);
         result = session;
     } catch (const std::exception& error) {

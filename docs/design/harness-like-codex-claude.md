@@ -24,8 +24,10 @@ context. Claude Code has a turn cap only as an option for scripted runs (`--max-
 - Attended runs (app and interactive `mason`): no step limit by default. The setting becomes `Step limit` with
   `No limit` (default) or a number 1–500. `/steps` prints `Step limit: none` or the number; `/steps off` clears it.
   A saved `step-limit.txt` of exactly 200 (the old default) is read as no limit, since the user never chose it.
-- Unattended runs (background agents, helpers, `mason exec` / `-p`): a 200-step backstop by default, changeable with
-  the same setting and `--max-steps N`. Helpers move from 16 to this backstop; their file scope already bounds them.
+- Unattended runs (background agents, helpers, schedules, `mason exec`): no step limit by default either, as in Claude
+  Code and Codex (decided 2026-12-11). The loop guard (§5) ends an unattended run that repeats itself; Stop and the
+  optional time limit cover the rest. `--max-steps N` sets a limit for one `mason exec` run, like `--max-turns`.
+  Helpers lose their 16-step cap and follow the same rule.
 - Time limit (Settings, `/time`) stays as it is: optional and off by default.
 - **Whenever a limit applies, the model sees it.** Each step's context ends with one line, only when a limit is set:
   `Limits: step 37 of 200 · 4 of 10 minutes.` When 90% is used, add `Close to the limit: finish the current part
@@ -74,7 +76,7 @@ as `create_file`, `replace_file`, `search_text` are already accepted but not off
 | Read | `read_file` | `read_lines` |
 | Change part of a file | `edit_file {path, old_text, new_text, replace_all?}` or `{path, edits:[…1–32]}` — all edits apply or none | `apply_edits`, `apply_patch` |
 | Whole file | `write_file` | `create_file`, `replace_file`, `create_directory` |
-| Run | `run_command {command, directory?, timeout?}`: one command line, run by the user's shell (PowerShell on Windows, the login shell on macOS/Linux) | `run_shell`, the old `run_command {program, arguments}` form |
+| Run | `run_command {command, directory?, timeout?}`: one command line, run by the session's shell (on Windows the shell chosen for the session: Git Bash when installed, else cmd, as Claude Code does; bash on Linux; the login shell on macOS) | `run_shell`, the old `run_command {program, arguments}` form |
 | Find files / text | `list_files` (glob), `search_files` (text/regex), `search_next` | `search_text` |
 | Code symbols | `find_symbol {name? , path?, line?, kind: definition\|references\|tests\|diagnostics}` | `navigate_code`, `repository_map`, `inspect_symbol` |
 | Browser | `browse_page {url, steps:[…]}`: load, look, click, type, scroll, press, hover, screenshot, console | `check_page` |
@@ -122,7 +124,7 @@ detection (identical calls → a "step back" note first, stop on a second detect
 
 ## 6. Checks
 
-- Step limit: none by default attended; 200 backstop unattended; old `200` file read as none; the limits line appears
+- Step limit: none by default, attended or unattended; old `200` file read as none; the limits line appears
   only with a limit and shows the 90% sentence; `/steps off`.
 - Prompt: built-in text has no stack-specific lines; each built-in skill is added when its test matches and not
   otherwise; records list the added skills.

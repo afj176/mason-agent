@@ -24,23 +24,17 @@ public enum ToolCatalogue {
         tool("enable_tools", "core", "Loads a group of tools when the model needs it", alwaysOn: true),
         tool("list_files", "core", "Lists the project's files"),
         tool("read_file", "core", "Reads a file with line numbers"),
-        tool("read_lines", "core", "Reads part of a large file"),
         tool("search_files", "core", "Searches the project's files for text"),
         tool("search_next", "core", "Continues a search"),
-        tool("edit_file", "core", "Replaces one passage in a file", changes: true),
-        tool("apply_edits", "core", "Makes several replacements in one file", changes: true),
+        tool("edit_file", "core", "Replaces passages in a file, all or none", changes: true),
         tool("write_file", "core", "Creates or replaces a file", changes: true),
-        tool("apply_patch", "core", "Applies a patch to files: add, update, delete, move", changes: true),
         tool("update_plan", "core", "Keeps the plan of the request's steps, shown live"),
-        tool("run_shell", "core", "Runs a shell command in the project", changes: true),
-        tool("run_command", "core", "Runs one program with exact arguments", changes: true),
+        tool("run_command", "core", "Runs a command line in your shell", changes: true),
         tool("ask_user", "core", "Asks you a question and waits for the answer"),
         tool("request_access", "core", "At Plan, asks you for more access and waits for your choice"),
         tool("suggest_note", "core", "Suggests a note about the project for you to keep"),
         tool("open_file", "core", "Shows you a file in the app at a line"),
-        tool("repository_map", "code", "Outlines the project's files and what each defines"),
-        tool("navigate_code", "code", "Finds where a name is defined, used or tested"),
-        tool("inspect_symbol", "code", "Asks a language server about one position in a file", changes: true),
+        tool("find_symbol", "code", "Finds where a name is defined, used or tested, or a file's diagnostics"),
         tool("semantic_search", "code", "Finds code by meaning with the embeddings server"),
         tool("git_status", "code", "Shows the Git branch and changed files"),
         tool("delegate_readonly", "code", "Asks a separate read-only context about a few files"),
@@ -55,9 +49,8 @@ public enum ToolCatalogue {
         tool("terminal_input", "jobs", "Sends a line to that program", changes: true),
         tool("terminal_status", "jobs", "Reads that program's output"),
         tool("terminal_stop", "jobs", "Stops that program"),
-        tool("check_page", "browser", "Loads a project page in a browser and checks it"),
         tool("open_preview", "browser", "Shows you a project page in the Website tab"),
-        tool("browse_page", "browser", "Carries out a task on a project page in a real browser, one step at a time"),
+        tool("browse_page", "browser", "Loads a project page in a browser, uses it and checks it"),
         tool("computer", "computer", "Sees the screen and clicks, types and scrolls in apps you allowed", changes: true),
         tool("app_find", "computer", "Lists or finds the controls of an app you allowed"),
         tool("app_act", "computer", "Presses or sets a control of an app you allowed", changes: true),
@@ -70,11 +63,12 @@ public enum ToolCatalogue {
         tool("web_search", "web", "Searches the web with the provider chosen in Settings › Web search", internet: true),
     ]
 
-    public static func entry(_ name: String) -> Entry? { entries.first { $0.name == name.lowercased() } }
+    /// The entry for a tool, by its name or an older name it is still accepted under.
+    public static func entry(_ name: String) -> Entry? { entries.first { $0.name == Agent.offeredName(name.lowercased()) } }
 
     /// The tools switched off for a project.
     public static func disabled(_ workspace: Workspace, home: URL = DataHome.url) -> Set<String> {
-        Set(Policies.load(home: home, workspace: workspace.root.path)?.disabledTools ?? [])
+        Set((Policies.load(home: home, workspace: workspace.root.path)?.disabledTools ?? []).map(Agent.offeredName))
     }
 
     /// Switches a tool on or off for this project through its policy's disabledTools.

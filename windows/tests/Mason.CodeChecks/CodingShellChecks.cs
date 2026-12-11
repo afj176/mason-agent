@@ -22,7 +22,7 @@ static class CodingShellChecks
             // Windows has no command sandbox: in Auto a command asks like at any other level (small-model-harness.md §1).
             int autoAsks = 0; CodeApproval? autoAsk = null;
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'auto-bash-ok' > 'auto bash output.txt'; cat 'auto bash output.txt'", directory = "." })), (request, _) => { autoAsks++; autoAsk = request; return Task.FromResult(true); }, () => { }).Run(session, "Run a Git Bash command in Auto.", default);
-            var autoBash=session.Activities.Last(a=>a.Tool=="run_shell");
+            var autoBash=session.Activities.Last(a=>a.Tool == "run_command");
             check(autoAsks == 1 && autoBash.State=="Completed" && autoBash.Result.Contains("auto-bash-ok") && File.ReadAllText(Path.Combine(workspace,"auto bash output.txt"))=="auto-bash-ok",
                 "Auto asks before a command, then runs it with the user's account");
             check(autoAsk?.Description == "printf 'auto-bash-ok' > 'auto bash output.txt'; cat 'auto bash output.txt'" && autoAsk.Detail.StartsWith("Git Bash · in the project", StringComparison.Ordinal) && !autoAsk.Description.Contains("bash.exe"),
@@ -34,21 +34,21 @@ static class CodingShellChecks
             await new CodeEngine(store, new Actions(Action("run_command", new { executable = cmd, arguments = new[] { "/d", "/c", "echo auto-direct-ok" }, directory = "." })), (_, _) => Task.FromResult(true), () => { }).Run(session, "Run the Auto executable fixture.", default);
             check(session.State == "Completed" && !session.Detail.Contains("0/") && session.Activities.Last(a=>a.Tool=="run_command").Result.Contains("auto-direct-ok"), "Auto runs an allowed direct tool; requirements with no automatic check are for you to try, so the run completes: " + session.Detail);
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "exit /b 7", directory = "." })), (_, _) => Task.FromResult(true), () => { }).Run(session, "Record a failing shell command.", default);
-            check(session.Activities.Last(a => a.Tool == "run_shell") is { State: "Completed", ExitCode: 7 } shellRun && shellRun.Result.Contains("\"ExitCode\":7"), "Auto retains a nonzero exit code rather than claiming success");
+            check(session.Activities.Last(a => a.Tool == "run_command") is { State: "Completed", ExitCode: 7 } shellRun && shellRun.Result.Contains("\"ExitCode\":7"), "Auto retains a nonzero exit code rather than claiming success");
             await new CodeEngine(store, new Actions(Action("create_file", new { path = "../escape-auto.txt", content = "must not write" }), Action("run_shell", new { command = "printf 'must-not-run'", directory = ".." })), (_, _) => throw new Exception(), () => { }).Run(session, "Verify Auto path validation.", default);
-            check(session.Activities.Where(a => a.Tool is "run_shell" or "create_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(root, "escape-auto.txt")), "Auto does not bypass file-tool or command-working-directory traversal guards");
+            check(session.Activities.Where(a => a.Tool is "run_command" or "write_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(root, "escape-auto.txt")), "Auto does not bypass file-tool or command-working-directory traversal guards");
             session.Mode = "ask";
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'must-not-run'", directory = "." }), Action("create_file", new { path = "ask-must-not-write.txt", content = "bad" })), (_, _) => throw new Exception(), () => { }).Run(session, "Ask stays read-only with Auto retained.", default);
-            check(session.Activities.Where(a => a.Tool is "run_shell" or "create_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")), "Ask blocks commands and writes even when Auto was previously selected");
-            check(session.Activities.Last(a => a.Tool == "create_file").Result.Contains("Plan doesn't change files", StringComparison.Ordinal) && session.Activities.Last(a => a.Tool == "create_file").Result.Contains("request_access", StringComparison.Ordinal)
-                  && session.Activities.Last(a => a.Tool == "run_shell").Result.Contains("Plan doesn't run commands", StringComparison.Ordinal),
+            check(session.Activities.Where(a => a.Tool is "run_command" or "write_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")), "Ask blocks commands and writes even when Auto was previously selected");
+            check(session.Activities.Last(a => a.Tool == "write_file").Result.Contains("Plan doesn't change files", StringComparison.Ordinal) && session.Activities.Last(a => a.Tool == "write_file").Result.Contains("request_access", StringComparison.Ordinal)
+                  && session.Activities.Last(a => a.Tool == "run_command").Result.Contains("Plan doesn't run commands", StringComparison.Ordinal),
                 "A Plan refusal names the level and request_access, not a mode or a permission");
             session.Mode = "build"; session.Permission = CodePermission.ReadOnly;
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'must-not-run'", directory = "." })), (_, _) => throw new Exception(), () => { }).Run(session, "Read-only blocks shell commands.", default);
-            check(session.Activities.Last(a => a.Tool == "run_shell").State == "Denied", "Read-only blocks selected shell execution before review");
+            check(session.Activities.Last(a => a.Tool == "run_command").State == "Denied", "Read-only blocks selected shell execution before review");
             session.Permission = CodePermission.WorkspaceEdits;
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "touch 'declined-must-not-exist'", directory = "." })), (_, _) => Task.FromResult(false), () => { }).Run(session, "Decline this fixture command.", default);
-            check(session.Activities.Last(a => a.Tool == "run_shell").State == "Denied" && session.Activities.Last(a => a.Tool == "run_shell").Authorization == "Declined" && !File.Exists(Path.Combine(workspace, "declined-must-not-exist")), "declined shell command has no side effects and records the decision");
+            check(session.Activities.Last(a => a.Tool == "run_command").State == "Denied" && session.Activities.Last(a => a.Tool == "run_command").Authorization == "Declined" && !File.Exists(Path.Combine(workspace, "declined-must-not-exist")), "declined shell command has no side effects and records the decision");
             session.Permission = CodePermission.Auto; session.Shell = CodeShellKind.GitBash; session.ShellExecutable = bash; store.Save(session);
             var next = store.New(workspace);
             check(next.Shell == CodeShellKind.GitBash && next.ShellExecutable == bash && next.Permission == CodePermission.ReadOnly, "new workspace sessions inherit shell preference without inheriting Auto permission");

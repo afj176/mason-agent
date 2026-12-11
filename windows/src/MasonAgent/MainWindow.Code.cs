@@ -2842,7 +2842,7 @@ public sealed partial class MainWindow
                 var model = SessionModels(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
                 var engine = new CodeEngine(store, model, Approve, RefreshRun) { ModelName = profile.DisplayName };
                 liveEngine=engine;liveOwner=active;Enable();
-                active.ActionLimit = CodeStepLimit.Saved(Store.Root); // Settings › General › Step limit, shared with /steps
+                active.ActionLimit = CodeStepLimit.ForRun(Store.Root); // Settings › General › Step limit, shared with /steps; none by default
                 submittedDraft = draft.Text;
                 // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
                 var task = resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);

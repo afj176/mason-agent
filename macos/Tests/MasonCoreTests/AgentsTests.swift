@@ -84,7 +84,9 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(trace.files, ["calc.py"])
         XCTAssertEqual(trace.caught, ["path"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("other.py").path))
+        // A helper has no step or time limit of its own, so no limits line ends its steps without a user limit.
         let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last?.content }
+        XCTAssertFalse(model.seen.dropFirst(1).prefix(5).contains { $0.contains { $0.content.contains("Limits: ") } })
         XCTAssertEqual(helperResults[0], "Error: Not written: this helper may only change calc.py.")
         XCTAssertEqual(helperResults[1], "Error: " + HelperWords.nested)
         XCTAssertEqual(HelperWords.row(trace.steps[4]), "Edited calc.py +1 −1")
@@ -100,7 +102,7 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(ToolCatalogue.entries.first { $0.name == "delegate_task" }?.group, "code", "still listed in the catalogue")
 
         // Its command asked through the main run's approvals, with the main run's permission (not Auto).
-        XCTAssertEqual(asked, ["run_shell true"])
+        XCTAssertEqual(asked, ["run_command true"], "run_shell runs, and asks, as run_command")
         XCTAssertGreaterThan(helperEvents, 3, "the card follows the helper step by step")
         // What the helper changed is part of the request, so it can be undone with it.
         XCTAssertEqual(session.turns[0].changes.map(\.path), ["calc.py"])
@@ -121,14 +123,17 @@ final class HelperTests: XCTestCase {
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
         var replies = [tool("delegate_task", #"{"task":"Look around","files":["calc.py"]}"#)]
-        replies += (1...HelperWords.stepLimit).map { call("search_files", ["query": "q\($0)"]) }
+        // A helper has no cap of its own: it works to the step limit the user set (here 6).
+        replies += (1...6).map { call("search_files", ["query": "q\($0)"]) }
         replies.append(ModelReply(text: "The helper ran out of steps."))
         let model = ScriptedModel(replies)
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Go")
+        let main = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        main.stepLimit = 6
+        await main.run(&session, request: "Go")
         let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.activities[0].result.utf8)) as? [String: Any])
         XCTAssertEqual(report["done"] as? Bool, false)
         XCTAssertEqual(report["stopped_because"] as? String, "step limit")
-        XCTAssertEqual(report["steps"] as? Int, HelperWords.stepLimit)
+        XCTAssertEqual(report["steps"] as? Int, 6)
         XCTAssertEqual(session.activities[0].state, .failed)
         XCTAssertEqual(HelperWords.line(try XCTUnwrap(session.activities[0].helper)), "↳ helper · Look around · calc.py only · stopped: step limit")
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.jobs.helper.done, 0)

@@ -105,13 +105,13 @@ internal static class SkillsToolsWebChecks
             "Each catalogue entry is a real tool with a group and a line");
         check(CodeToolCatalog.Find("web_fetch") is { Internet: true, Group: "web" } && CodeToolCatalog.Find("run_command") is { Changes: true } && CodeToolCatalog.Find("finish")!.AlwaysOn && CodeToolCatalog.Find("enable_tools")!.AlwaysOn,
             "The catalogue says which tools change things or use the internet, and which are always on");
-        CodeProjectPolicy.SwitchTool(profile, project, "run_shell", false);
-        check(CodeProjectPolicy.Load(profile, project)!.DisabledTools.Contains("run_shell"), "/tools off writes disabledTools");
-        check(CodeToolCatalog.Describe(profile, project).Contains("run_shell") && CodeToolCatalog.Describe(profile, project).Split('\n').Any(l => l.Contains("run_shell") && l.Contains(" off ")), "/tools shows the tool as off");
+        CodeProjectPolicy.SwitchTool(profile, project, "git_status", false);
+        check(CodeProjectPolicy.Load(profile, project)!.DisabledTools.Contains("git_status"), "/tools off writes disabledTools");
+        check(CodeToolCatalog.Describe(profile, project).Contains("git_status") && CodeToolCatalog.Describe(profile, project).Split('\n').Any(l => l.Contains("git_status") && l.Contains(" off ")), "/tools shows the tool as off");
         try { CodeProjectPolicy.SwitchTool(profile, project, "finish", false); check(false, "finish cannot be switched off"); }
         catch (InvalidOperationException) { check(true, "finish cannot be switched off"); }
-        CodeProjectPolicy.SwitchTool(profile, project, "run_shell", true);
-        check(!CodeProjectPolicy.Load(profile, project)!.DisabledTools.Contains("run_shell"), "/tools on removes it again");
+        CodeProjectPolicy.SwitchTool(profile, project, "git_status", true);
+        check(!CodeProjectPolicy.Load(profile, project)!.DisabledTools.Contains("git_status"), "/tools on removes it again");
 
         // ── Network off ───────────────────────────────────────────────────────────────────────────────
         await using (var services = new CodeRunServices(new CodeWorkspace(project), default, [], profile))

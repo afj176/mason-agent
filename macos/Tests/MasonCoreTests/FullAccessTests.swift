@@ -80,7 +80,7 @@ final class FullAccessTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in asked += 1; return false }, emit: { _ in })
         await agent.run(&full, request: "Run it.")
-        let ran = try XCTUnwrap(full.activities.first { $0.tool == "run_shell" })
+        let ran = try XCTUnwrap(full.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(asked, 0, "Full access never asks")
         XCTAssertEqual(ran.state, .completed, ran.result)
         XCTAssertTrue(ran.result.contains("ran-at-full"))
@@ -95,7 +95,7 @@ final class FullAccessTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in asked += 1; return true }, emit: { _ in })
         await refusing.run(&denied, request: "Run it.")
-        let refused = try XCTUnwrap(denied.activities.first { $0.tool == "run_shell" })
+        let refused = try XCTUnwrap(denied.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(refused.state, .denied)
         XCTAssertFalse(refused.result.contains("should-not-run"))
         XCTAssertNil(refused.allowedBy)
@@ -128,7 +128,7 @@ final class FullAccessTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in prompted += 1; return false }, emit: { _ in })
         await agent.run(&asking, request: "Run it.")
-        let ran = try XCTUnwrap(asking.activities.first { $0.tool == "run_shell" })
+        let ran = try XCTUnwrap(asking.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(prompted, 0)
         XCTAssertTrue(ran.result.contains("allowed-for-session"), ran.result)
         XCTAssertEqual(ran.allowedBy, SessionAllow.note)
@@ -141,7 +141,7 @@ final class FullAccessTests: XCTestCase {
             ModelReply(text: "Done."),
         ]), approve: { _ in prompted += 1; return true }, emit: { _ in })
         await blocked.run(&asking, request: "Clean.")
-        XCTAssertEqual(asking.activities.last { $0.tool == "run_shell" }?.state, .denied)
+        XCTAssertEqual(asking.activities.last { $0.tool == "run_command" }?.state, .denied)
 
         // /access ask-commands and picking Plan turn it off.
         _ = Access.command("ask-commands", session: &asking, home: home)

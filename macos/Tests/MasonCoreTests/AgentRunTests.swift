@@ -58,7 +58,10 @@ final class AgentRunTests: XCTestCase {
         // Spacing differs on the second round's listing, as the model's own calls did.
         let replies = (0..<30).map { $0 == 3 ? Self.raw("list_files", #"{ "path" : "." }"#) : round[$0 % 3] }
         let model = ScriptedModel(replies)
-        await Agent(store: store, model: model, approve: { _ in XCTFail("reads must not ask"); return false }, emit: { _ in }).run(&session, request: "Look at the site.")
+        // Nobody watches this run, so the cycle ends it (an attended run gets the same answer instead; see HarnessLikeCodexClaudeTests).
+        let agent = Agent(store: store, model: model, approve: { _ in XCTFail("reads must not ask"); return false }, emit: { _ in })
+        agent.unattended = true
+        await agent.run(&session, request: "Look at the site.")
         XCTAssertEqual(model.seen.count, 7, "the request stops on the seventh call, not at the step limit")
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.ending?.code, "model_loop")

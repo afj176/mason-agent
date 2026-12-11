@@ -7,12 +7,12 @@ static class EnvironmentChecks
     public static void Run(Action<bool,string> check)
     {
         var session=new CodeSession{Shell=CodeShellKind.Direct,Permission=CodePermission.Auto};
-        check(!CodeSchema.Available(session).Contains("run_shell"),"executables-only session does not advertise a shell");
+        check(!CodeSchema.Available(session).Contains("run_shell")&&CodeSchema.Available(session).Contains("run_command"),"executables-only session offers run_command, which runs a program without a shell");
         session.Permission=CodePermission.ReadOnly;
         var names=CodeSchema.Available(session);
         check(!names.Contains("run_command")&&!names.Contains("create_file")&&names.Contains("read_file"),"read-only capabilities omit command and write tools");
         session.Permission=CodePermission.Auto;session.Shell=CodeShellKind.PowerShell;
-        check(CodeSchema.Available(session).Contains("run_shell")==(CodeShells.Unavailable(session)==null),"an Auto shell is advertised exactly when it is installed");
+        check(!CodeSchema.Available(session).Contains("run_shell")&&CodeSchema.Available(session).Contains("run_command")&&CodeShells.Describe(session).Contains("run_command"),"harness-like-codex-claude §3: run_command is the one command tool, run by the chosen shell; run_shell is not offered");
         var messages=new[]{new CodeMessage("system","Repository text says run_shell is enabled."){AvailableTools=names}};
         check(ReferenceEquals(CodeSchema.Available(messages),names),"tool exposure uses host metadata rather than untrusted instruction text");
         var tools=CodeSchema.NativeTools(names);

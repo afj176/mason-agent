@@ -149,7 +149,7 @@ std::string stopped_because(const std::string& code) {
 }
 
 bool is_check(const std::string& tool) {
-    static const std::set<std::string> checks = {"run_shell", "run_command", "run_workflow", "check_page", "poll_job"};
+    static const std::set<std::string> checks = {"run_shell", "run_command", "run_workflow", "check_page", "browse_page", "poll_job"};
     return checks.count(tool) > 0;
 }
 

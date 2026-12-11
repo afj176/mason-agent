@@ -397,8 +397,6 @@ extension Agent {
             ToolSpec(name: "delegate_readonly", description: "Ask one question about 1 to 8 named files in a separate context that can only read them. Returns findings, each citing a line and quoting it; Mason checks every quote against the file. Up to 4 times per request. Use it to keep long files out of this conversation.",
                      parameters: schema(["question": text, "paths": ["type": "array", "items": text, "minItems": 1, "maxItems": 8]], required: ["question", "paths"])),
         ]
-        tools.append(ToolSpec(name: "repository_map", description: "An outline of the project: its source files with their sizes and the functions, classes and types each defines. Use it to find where things live before reading files. Or give query, an identifier or a qualified name such as Cart.total, to get where that name is defined, imported, called and tested, ranked, as labelled text matches. Use an empty query for the outline.",
-                              parameters: schema(["path": ["type": "string", "description": "Folder to map, relative to the project. Use . for the whole project."], "query": text], required: ["path", "query"])))
         tools.append(ToolSpec(name: "ask_user", description: Asks.askDescription,
                               parameters: schema(["question": text,
                                                   "options": ["type": "array", "minItems": 2, "maxItems": 4, "items": ["type": "string", "minLength": 1, "maxLength": Asks.optionLimit] as [String: Any],
@@ -412,12 +410,11 @@ extension Agent {
         }
         tools.append(ToolSpec(name: "suggest_note", description: "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                               parameters: schema(["text": ["type": "string", "minLength": 1, "maxLength": ProjectNotes.textLimit] as [String: Any]], required: ["text"])))
-        tools.append(ToolSpec(name: "navigate_code", description: "Find where a name is defined, used or tested in a project folder. Returns labelled text candidates with file and line; they are whole-word matches, not a compiler's answer.",
-                              parameters: schema(["path": ["type": "string", "description": "Folder to look in, relative to the project. Use . for the whole project."], "symbol": text, "mode": ["type": "string", "enum": ["definitions", "references", "tests"]]], required: ["path", "symbol", "mode"])))
-        if SymbolService.available || LanguageServers.available {
-            tools.append(ToolSpec(name: "inspect_symbol", description: "Ask a language service about one position in a source file: where the name there is defined, where it is used, or the file's diagnostics. It answers for Python, JavaScript and TypeScript, and for C#, Swift, C, C++, Go and Rust when that language's server is installed. line and column are 1-based.",
-                                  parameters: schema(["path": text, "line": ["type": "integer", "minimum": 1], "column": ["type": "integer", "minimum": 1], "mode": ["type": "string", "enum": ["definitions", "references", "diagnostics"]]], required: ["path", "line", "column", "mode"])))
-        }
+        tools.append(ToolSpec(name: "find_symbol", description: Agent.findSymbolDescription,
+                              parameters: schema(["name": ["type": "string", "description": "Optional: the identifier, or a qualified name such as Cart.total."],
+                                                  "path": ["type": "string", "description": "Optional: a folder to look in, or the file line is in. Relative to the project."],
+                                                  "line": ["type": "integer", "minimum": 1, "description": "Optional, with path: a 1-based line of that file, to ask the language server about."],
+                                                  "kind": ["type": "string", "enum": Agent.symbolKinds, "description": "Optional: definition (the default), references, tests or diagnostics."]], required: [])))
         if presents {
             tools.append(ToolSpec(name: "open_file", description: "Show the user one of the project's files in the app's file viewer, at a line. Use it to point at the code you are talking about. It does not read the file for you.",
                                   parameters: schema(["path": text, "line": ["type": "integer", "minimum": 1]], required: ["path", "line"])))
@@ -426,20 +423,15 @@ extension Agent {
         }
         let readOnly = session.askOnly || session.permission == .readOnly
         if !readOnly {
-            tools.append(ToolSpec(name: "delegate_task", description: "Hand one well-described task to a helper: the same model in a fresh context that sees only the task, the files it may change (with their current content) and the project's notes. It may read any file but change only the files you list, with the same permissions as this run. It runs up to \(HelperWords.stepLimit) steps and returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a self-contained change so this conversation stays short.",
+            tools.append(ToolSpec(name: "delegate_task", description: "Hand one well-described task to a helper: the same model in a fresh context that sees only the task, the files it may change (with their current content) and the project's notes. It may read any file but change only the files you list, with the same permissions as this run. \(HelperWords.stepLimit.map { "It runs up to \($0) steps and " } ?? "It ")returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a self-contained change so this conversation stays short.",
                                   parameters: schema(["task": ["type": "string", "minLength": 1, "maxLength": 2000, "description": "What to do and what done looks like."] as [String: Any],
                                                       "files": ["type": "array", "items": text, "minItems": 1, "maxItems": HelperWords.fileLimit, "description": "Project paths the helper may change."] as [String: Any],
                                                       "check": ["type": "string", "maxLength": 500, "description": "Optional: how to verify, such as a page or a command."] as [String: Any]], required: ["task", "files"])))
-            tools.append(ToolSpec(name: "apply_edits", description: "Make several replacements in one existing file at once, in order. Each old_text should match once (tried exactly, then ignoring line endings and whitespace); set replace_all on an edit to change every match. Nothing is written unless every edit applies. The result shows the changed lines numbered.",
-                                  parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text, "replace_all": ["type": "boolean"]], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
             tools.append(ToolSpec(name: "start_job", description: "Start a long-running shell command (a server, a watcher, a long test run) and return at once with a job id. Read it with poll_job. Jobs stop when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
             tools.append(ToolSpec(name: "poll_job", description: "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                                   parameters: schema(["id": text, "wait_ms": ["type": "integer", "minimum": 0, "maximum": 10000]], required: ["id", "wait_ms"])))
             tools.append(ToolSpec(name: "stop_job", description: "Stop a job and return its output.", parameters: schema(["id": text], required: ["id"])))
-            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit unless timeout_seconds asks for up to 600." + StepOut.fields,
-                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text, "timeout_seconds": Shell.timeoutProperty, "timeout_ms": Shell.timeoutMsProperty] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
-                                                     required: ["program", "arguments", "directory"])))
             tools.append(ToolSpec(name: "start_terminal", description: "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
             tools.append(ToolSpec(name: "terminal_input", description: "Send one line to a terminal started with start_terminal. Set eof to true to close its input after the line (use an empty text to only close it).",
@@ -456,14 +448,12 @@ extension Agent {
             tools.append(ToolSpec(name: "semantic_search", description: "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
                                   parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
-        // The browser check is offered only when the request is about a page (agent-loop.md §5).
+        // The browser is offered only when the request is about a page (agent-loop.md §5).
         if aboutPage, BrowserCheck.findBrowser() != nil {
-            tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}, {\"action\":\"scroll\",\"y\":600} (or with text or selector to scroll it into view), {\"action\":\"press\",\"key\":\"Enter\"} (to the focused element, or one named by text or selector), {\"action\":\"hover\",\"text\":\"Menu\"}, {\"action\":\"screenshot\"} (a picture of the page after the steps). Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The result also lists the page's console messages. The page has no network beyond this computer.",
-                                  parameters: schema(["path": text, "steps_json": text], required: ["path", "steps_json"])))
-            if !session.askOnly, session.permission != .readOnly {
-                tools.append(ToolSpec(name: "browse_page", description: "Carry out a task on one of the project's HTML pages in a real browser, one step at a time (click and fill, up to 16 steps), then answer from what the page shows. A separate check reads the answer against the final page. The page has no network beyond this computer.",
-                                      parameters: schema(["path": text, "task": text], required: ["path", "task"])))
-            }
+            tools.append(ToolSpec(name: "browse_page", description: Agent.browseDescription,
+                                  parameters: schema(["url": ["type": "string", "description": "The page's path in the project, such as index.html."],
+                                                      "steps": ["type": "array", "maxItems": 40, "items": ["type": "object"] as [String: Any], "description": "The steps, in order. Use [] to only load the page."] as [String: Any]],
+                                                     required: ["url", "steps"])))
         }
         if Bundles.hasDocuments(home: home, workspace: workspace) {
             tools.append(ToolSpec(name: "read_documentation", description: "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", parameters: schema(["query": text], required: ["query"])))
@@ -538,14 +528,14 @@ extension Agent {
             let kind = LanguageServers.kind(of: path)
             if !SymbolService.python.contains(kind), !SymbolService.script.contains(kind) {
                 guard let server = LanguageServers.server(for: kind) else {
-                    throw MasonError("No language server for .\(kind) files was found on this computer. Use navigate_code for text matches.")
+                    throw MasonError("No language server for .\(kind) files was found on this computer. Use find_symbol with a name for text matches.")
                 }
                 // A language server reads the project and may run its build, so it is started the way a command is.
                 if readOnly { throw MasonError(AccessLevel.planLanguageServer) }
                 if !sandboxed, languageAnswers[server.name] != true {
                     let detail = "Starts \(server.command.joined(separator: " ")) on this project with your account and environment, until this request ends. It is not sandboxed, and some language servers run the project's build."
-                    languageAnswers[server.name] = await allowed(ApprovalRequest(tool: call.name, title: "Start \(server.name) to look up \(path):\(line)", detail: detail, subject: "language server " + server.name), session: &session)
-                    if languageAnswers[server.name] != true { return (.denied, "The user declined. Do not retry it; use navigate_code instead.") }
+                    languageAnswers[server.name] = await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Start \(server.name) to look up \(path):\(line)", detail: detail, subject: "language server " + server.name), session: &session)
+                    if languageAnswers[server.name] != true { return (.denied, "The user declined. Do not retry it; use find_symbol with a name instead.") }
                 }
                 emit(.status("Asking \(server.name)"))
                 return (.completed, try await LanguageServers.query(workspace, server: server, path: path, line: line, column: column, mode: mode, sandboxed: sandboxed, sessions: languages))
@@ -560,12 +550,12 @@ extension Agent {
             return (.completed, try await SemanticSearch.search(workspace, models: models, query: query, directory: text("path") ?? ".").report)
 
         case "check_page":
-            guard let path = text("path") else { throw MasonError("check_page needs the path of an HTML file in the project.") }
+            guard let path = text("path") else { throw MasonError("browse_page needs url: the path of an HTML file in the project.") }
             guard let steps = try? JSONSerialization.jsonObject(with: Data((text("steps_json") ?? "[]").utf8)) as? [[String: Any]] else { throw MasonError("steps_json must be a JSON array of steps.") }
             // The page's scripts run in a browser outside the command sandbox, so outside Auto this asks like a command.
             if session.permission != .auto {
                 let detail = "Opens \(path) in a headless browser with a fresh profile and no network beyond this computer, and carries out \(steps.count) step\(steps.count == 1 ? "" : "s")."
-                if !(await allowed(ApprovalRequest(tool: call.name, title: "Check \(path) in a browser", detail: detail, subject: path), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Check \(path) in a browser", detail: detail, subject: path), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
@@ -590,7 +580,7 @@ extension Agent {
             if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("Operating a page")) }
             if session.permission != .auto {
                 let detail = "Opens \(path) in a headless browser with a fresh profile and no network beyond this computer, and lets the model click and fill it for up to 16 steps."
-                if !(await allowed(ApprovalRequest(tool: call.name, title: "Use \(path) in a browser", detail: detail, subject: path), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Use \(path) in a browser", detail: detail, subject: path), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
@@ -662,7 +652,7 @@ extension Agent {
             }
             if session.permission == .reviewEdits {
                 let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
-                if !(await allowed(ApprovalRequest(tool: call.name, title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }
             }
@@ -702,12 +692,12 @@ extension Agent {
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
                 let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
-                if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
                 let detail = "Runs with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
-                if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
@@ -784,7 +774,7 @@ extension Agent {
     /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start.
     static let toolGroups: [(name: String, summary: String, tools: [String])] = [
         // delegate_task is not in a group: it is sent with every step a run can edit in, so a model never has to load it first.
-        ("code", "the repository map, a language server's answer about one position, full Git status, and a read-only helper", ["repository_map", "inspect_symbol", "git_status", "delegate_readonly"]),
+        ("code", "full Git status and a read-only helper", ["git_status", "delegate_readonly"]),
         ("docs", "installed documentation", ["read_documentation"]),
         ("workflows", "the project's named workflows and skills", ["read_skill", "run_workflow"]),
         ("jobs", "background programs and terminals", ["start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"]),

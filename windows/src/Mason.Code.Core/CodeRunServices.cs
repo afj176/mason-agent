@@ -92,8 +92,9 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     {
         bool auto=session.Mode=="build" && session.Permission >= CodePermission.Auto;
         string[] tools=group switch{
-            "code" when session.Mode=="build" && session.Permission!=CodePermission.ReadOnly && session.EditScope==null=>["repository_map","inspect_symbol","git_status","delegate_readonly","delegate_task"],
-            "code"=>["repository_map","inspect_symbol","git_status","delegate_readonly"],
+            // harness-like-codex-claude.md §3: find_symbol, offered always, does what repository_map and inspect_symbol did.
+            "code" when session.Mode=="build" && session.Permission!=CodePermission.ReadOnly && session.EditScope==null=>["git_status","delegate_readonly","delegate_task"],
+            "code"=>["git_status","delegate_readonly"],
             "docs"=>["read_documentation"],
             "workflows"=>auto?["read_skill","run_workflow"]:["read_skill"],
             "jobs" when auto=>["start_job","poll_job","stop_job","start_terminal","terminal_input","terminal_status","terminal_stop"],

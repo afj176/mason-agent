@@ -68,7 +68,7 @@ public enum ActivityScenes {
     /// Keys of the two scenes that are not tool calls: the saved plan and the run's receipt.
     public static let planKey = "plan", endKey = "end"
 
-    static let reads: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map", "inspect_symbol",
+    static let reads: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map", "inspect_symbol", "find_symbol",
                                      "navigate_code", "read_documentation", "read_skill", "git_status", "delegate_readonly", "open_file", "mcp_read", "mcp_resources", "mcp_tools", "web_fetch", "web_search"]
     static let edits: Set<String> = ["edit_file", "write_file", "apply_edits", "apply_patch"]
     static let commands: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input",
@@ -78,8 +78,8 @@ public enum ActivityScenes {
     public static let computerTools: Set<String> = ["computer", "app_find", "app_act", "request_app_access"]
     static let searches: Set<String> = ["search_files", "search_next", "semantic_search", "list_files"]
     /// The tools whose activity subject is a path in the project.
-    static let pathTools: Set<String> = ["read_file", "read_lines", "list_files", "repository_map", "inspect_symbol", "navigate_code", "open_file", "semantic_search",
-                                         "edit_file", "write_file", "apply_edits", "check_page", "open_preview"]
+    static let pathTools: Set<String> = ["read_file", "read_lines", "list_files", "repository_map", "inspect_symbol", "navigate_code", "find_symbol", "open_file", "semantic_search",
+                                         "edit_file", "write_file", "apply_edits", "check_page", "browse_page", "open_preview"]
 
     public static func kind(of tool: String) -> ActivitySceneKind {
         if reads.contains(tool) { return .read }

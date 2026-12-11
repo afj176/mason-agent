@@ -112,7 +112,7 @@ extension Agent {
                 caught("stale_edit", "The passage to replace in \(activity.subject) did not match the file, so it has to read it again.", activity: activity.id, session: &session)
             }
         }
-        if call.name == "check_page", let range = result.range(of: "\nScript errors:\n") {
+        if ["check_page", "browse_page"].contains(call.name), let range = result.range(of: "\nScript errors:\n") {
             let first = result[range.upperBound...].split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
             caught("script_error", first.isEmpty ? "The page raised a script error." : first, activity: activity.id, session: &session)
         }

@@ -135,7 +135,7 @@ final class SkillsToolsWebTests: XCTestCase {
             + ComputerTools.offered(enabled: true, available: true, plan: false) + Agent.mcpTools + Agent.webTools(for: session, home: home)
         offered.append(Agent.loaderTool(for: offered, enabled: [])!)
         // Tools that depend on what is installed on this computer are named by hand.
-        let names = Set(offered.map(\.name) + ["check_page", "browse_page", "inspect_symbol"])
+        let names = Set(offered.map(\.name) + ["browse_page"])
         for name in names { XCTAssertNotNil(ToolCatalogue.entry(name), "\(name) is missing from the tool catalogue") }
         for group in Agent.toolGroups {
             for tool in group.tools { XCTAssertEqual(ToolCatalogue.entry(tool)?.group, group.name, tool) }
@@ -143,9 +143,9 @@ final class SkillsToolsWebTests: XCTestCase {
         XCTAssertEqual(Set(ToolCatalogue.entries.map(\.group)), Set(ToolCatalogue.groups))
         XCTAssertEqual(ToolCatalogue.entries.filter(\.internet).map(\.name), ["mcp_call", "web_fetch", "web_search"])
 
-        XCTAssertEqual(try ToolCatalogue.command("off run_shell", workspace: workspace, home: home), "run_shell is off for this project.")
-        XCTAssertEqual(Policies.load(home: home, workspace: folder.path)?.disabledTools, ["run_shell"])
-        XCTAssertTrue(ToolCatalogue.listing(workspace, home: home).contains("run_shell           off  Runs a shell command"), ToolCatalogue.listing(workspace, home: home))
+        XCTAssertEqual(try ToolCatalogue.command("off run_shell", workspace: workspace, home: home), "run_command is off for this project.", "an older name finds the tool it runs as")
+        XCTAssertEqual(Policies.load(home: home, workspace: folder.path)?.disabledTools, ["run_command"])
+        XCTAssertTrue(ToolCatalogue.listing(workspace, home: home).contains("run_command         off  Runs a command line in your shell"), ToolCatalogue.listing(workspace, home: home))
         XCTAssertThrowsError(try ToolCatalogue.command("off enable_tools", workspace: workspace, home: home), "enable_tools is always on")
         XCTAssertThrowsError(try ToolCatalogue.command("off rm_rf", workspace: workspace, home: home))
         _ = try ToolCatalogue.command("on run_shell", workspace: workspace, home: home)

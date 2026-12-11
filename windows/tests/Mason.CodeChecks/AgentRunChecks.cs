@@ -46,7 +46,7 @@ static class AgentRunChecks
         File.WriteAllText(Path.Combine(project, "moonlight.js"), "const c = 1;");
         using var store = new CodeStore(Path.Combine(area, "state"));
 
-        // 1. A read cycle with nothing changing stops on the third identical read, not at the step limit.
+        // 1. A read cycle with nothing changing stops on the fifth identical read when nobody is watching (§5), not at the step limit.
         var cycling = store.New(project);
         cycling.Mode = "ask";
         int calls = 0;
@@ -58,14 +58,14 @@ static class AgentRunChecks
         var steps = Enumerable.Range(0, 30).Select(i => (Func<IReadOnlyList<CodeMessage>, CodeAction>)(messages =>
         {
             calls++;
-            if (CodeProtocol.LastSaved(messages)!.Content.Contains("nothing in the workspace has changed since")) warned ??= CodeProtocol.LastSaved(messages)!.Content;
+            if (CodeProtocol.LastSaved(messages)!.Content.Contains(CodeEngine.RepeatNote)) warned ??= CodeProtocol.LastSaved(messages)!.Content;
             // Spacing and key order differ on the second round, as the model's own calls did.
             return i == 3 ? Tool("list_files", new { limit = 1000, path = "." }) : round[i % 3](messages);
         })).ToArray();
-        await new CodeEngine(store, new Actions(steps), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(cycling, "Look at the site.", default);
-        check(cycling.State == "Stopped" && cycling.RepeatStop?.Tool == "list_files" && calls == 7 && cycling.Activities.Count(a => a.State == "Skipped") == 1,
-            "a list/read/read cycle with nothing changing stops on the third identical read instead of running to the step limit");
-        check(warned != null, "the second identical read in a cycle warns the model before Mason stops it");
+        await new CodeEngine(store, new Actions(steps), (_, _) => throw new Exception("Unexpected approval"), () => { }) { Unattended = true }.Run(cycling, "Look at the site.", default);
+        check(cycling.State == "Stopped" && cycling.RepeatStop?.Tool == "list_files" && calls == 13 && cycling.Activities.Count(a => a.State == "Skipped") == 1,
+            "an unattended list/read/read cycle with nothing changing stops on the fifth identical read instead of running to the step limit");
+        check(warned != null, "the third identical read in a cycle tells the model before Mason stops it");
 
         var editing = store.New(project);
         editing.Mode = "build"; editing.Permission = CodePermission.Auto;

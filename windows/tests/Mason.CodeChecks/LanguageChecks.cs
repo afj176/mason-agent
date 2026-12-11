@@ -80,20 +80,20 @@ static class LanguageChecks
                 var session = store.New(workspace); session.Permission = CodePermission.WorkspaceEdits;
                 var asked = new List<string>();
                 await new CodeEngine(store, new Actions(Action("create_file", new { path = "bad.c", content = bad }), Action("create_file", new { path = "good.c", content = good })), (approval, _) => { asked.Add(approval.Description); return Task.FromResult(true); }, () => { }).Run(session, "Write two C files in this disposable workspace.", default);
-                var written = session.Activities.Where(a => a.Tool == "create_file").ToArray();
+                var written = session.Activities.Where(a => a.Tool == "write_file").ToArray();
                 check(asked.Count == 1 && asked[0] == "Start " + server.Name + " to check this request's edits?", "starting the server is asked about once in a request: " + string.Join(" | ", asked));
                 check(written.Length == 2 && written[0].State == "Completed" && written[0].Result.Contains("language_server") && written[0].Result.Contains("reports 1 error in bad.c after this edit") && written[0].Result.Contains("bad.c:3:12  error  use of undeclared identifier"), "the errors a server finds in an edit go back with its result: " + (written.Length > 0 ? written[0].Result : "no activity"));
                 check(written.Length == 2 && !written[1].Result.Contains("language_server"), "a clean file adds nothing to the result");
 
                 var declined = store.New(workspace); declined.Permission = CodePermission.WorkspaceEdits; int questions = 0;
                 await new CodeEngine(store, new Actions(Action("create_file", new { path = "third.c", content = bad }), Action("create_file", new { path = "fourth.c", content = bad })), (_, _) => { questions++; return Task.FromResult(false); }, () => { }).Run(declined, "Write two more C files.", default);
-                var refused = declined.Activities.Where(a => a.Tool == "create_file").ToArray();
+                var refused = declined.Activities.Where(a => a.Tool == "write_file").ToArray();
                 check(questions == 1 && refused.Length == 2 && refused.All(a => a.State == "Completed" && !a.Result.Contains("language_server")) && File.Exists(Path.Combine(workspace, "fourth.c")), "a declined server is not started, not asked about again, and the edits still land");
 
                 var looking = store.New(workspace); looking.Permission = CodePermission.WorkspaceEdits; var lookups = new List<string>();
                 var ask = Action("inspect_symbol", new { path = "sum.c", line = 4, column = 21, mode = "definitions" });
                 await new CodeEngine(store, new Actions(Action("enable_tools", new { group = "code" }), ask, ask), (approval, _) => { lookups.Add(approval.RuleSubject); return Task.FromResult(true); }, () => { }).Run(looking, "Where is total defined?", default);
-                var answers = looking.Activities.Where(a => a.Tool == "inspect_symbol").ToArray();
+                var answers = looking.Activities.Where(a => a.Tool == "find_symbol").ToArray();
                 check(lookups.Count == 1 && lookups[0] == "language server " + server.Name && answers.Length == 2 && answers.All(a => a.State == "Completed" && a.Result.Contains("sum.c:1:5")), "inspect_symbol asks the server for other languages, after one approval in a request: " + string.Join(" | ", answers.Select(a => a.State + " " + a.Result)));
 
                 if (CodeLanguageServers.Server("hs", home, workspace) == null && CodeLanguageServers.Server("json", home, workspace) == null)
@@ -102,7 +102,7 @@ static class LanguageChecks
                     var missing = store.New(workspace); missing.Permission = CodePermission.WorkspaceEdits;
                     await new CodeEngine(store, new Actions(Action("create_file", new { path = "One.hs", content = "module One where\n" }), Action("create_file", new { path = "Two.hs", content = "module Two where\n" }), Action("create_file", new { path = "data.json", content = "{}\n" })),
                         (_, _) => throw new Exception("nothing to ask about"), () => { }).Run(missing, "Write three files.", default);
-                    var made = missing.Activities.Where(a => a.Tool == "create_file").ToArray();
+                    var made = missing.Activities.Where(a => a.Tool == "write_file").ToArray();
                     check(made.Length == 3 && made[0].Result.Contains("No language server for Haskell is installed") && !made[1].Result.Contains("No language server") && !made[2].Result.Contains("language_server"), "a missing server is said once in a request, and not at all for data files: " + string.Join(" | ", made.Select(a => a.Result)));
                 }
             }

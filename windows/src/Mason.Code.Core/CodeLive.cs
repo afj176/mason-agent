@@ -307,6 +307,7 @@ public static class CodeLiveLabels
             "read_file" or "open_file" => "Reading" + (target.Length > 0 ? target : " a file"),
             "list_files" => "Listing" + (target.Length > 0 && path != "." ? target : " files"),
             "search_text" or "search_files" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
+            "find_symbol" => "Looking up" + (command is { Length: > 0 } ? " " + command : target.Length > 0 ? target : " a name"),
             "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
             "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
@@ -318,7 +319,7 @@ public static class CodeLiveLabels
             "request_access" => "Asking for access",
             "update_plan" => "Updating the plan",
             "computer" => "Using the computer", "app_find" => "Reading an app's controls", "app_act" => "Using an app's control",
-            "request_app_access" => "Asking to use an app", "browse_page" => "Trying the page in a browser",
+            "request_app_access" => "Asking to use an app", "browse_page" or "check_page" => "Trying the page in a browser",
             _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
             _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target
         };
@@ -333,6 +334,9 @@ public static class CodeLiveLabels
             {
                 if (root.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String) path = p.GetString();
                 if (root.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String) command = q.GetString();
+                else if (root.TryGetProperty("pattern", out var pattern) && pattern.ValueKind == JsonValueKind.String) command = pattern.GetString();
+                else if (root.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String && activity.Tool == "find_symbol") command = name.GetString();
+                if (path == null && root.TryGetProperty("url", out var url) && url.ValueKind == JsonValueKind.String) path = url.GetString();
                 if (activity.Tool is "run_command" or "run_shell") command = CodeActivityText.Command(activity);
                 if (lines == 0 && root.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String) lines = CountLines(c.GetString() ?? "");
             }
@@ -524,8 +528,9 @@ public sealed class CodeJsonStringScanner(Action<string, string, bool> onString)
 }
 
 /// <summary>
-/// Turns a streamed agent action ({"version":1,"message":…,"tool":{"name":…,"arguments":{…}}}) into live events:
-/// message text as it arrives, the tool row as soon as its name is complete, and the size of what it writes.
+/// Turns a streamed agent action ({"version":2,"message":…,"tools":[{"name":…,"arguments":{…}},…]}, or version 1 with one
+/// "tool") into live events: message text as it arrives, each tool row as soon as its name is complete, and the size of
+/// what it writes.
 /// </summary>
 public sealed class CodeActionStream
 {
@@ -537,8 +542,15 @@ public sealed class CodeActionStream
         scanner = new((keyPath, piece, done) =>
         {
             if (!argumentsOnly && keyPath == "message") { sink.Text(piece); return; }
-            if (!argumentsOnly && keyPath == "tool.name") { if (done && !started && piece.Length + nameSoFar.Length > 0) { started = true; sink.ToolCallStarted(nameSoFar + piece); } else nameSoFar += piece; if (done) nameSoFar = ""; return; }
-            string prefix = argumentsOnly ? "" : "tool.arguments.";
+            if (!argumentsOnly && keyPath is "tool.name" or "tools.name")
+            {
+                // Version 2 may hold several calls: each complete name starts a new row.
+                if (done && (!started || keyPath == "tools.name") && piece.Length + nameSoFar.Length > 0) { started = true; path = null; characters = lines = 0; sink.ToolCallStarted(nameSoFar + piece); }
+                else if (!done) nameSoFar += piece;
+                if (done) nameSoFar = "";
+                return;
+            }
+            string prefix = argumentsOnly ? "" : keyPath.StartsWith("tools.", StringComparison.Ordinal) ? "tools.arguments." : "tool.arguments.";
             if (!keyPath.StartsWith(prefix, StringComparison.Ordinal) || !started) return;
             var field = keyPath[prefix.Length..];
             if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; sink.ToolArgs(path, characters, lines); } return; }

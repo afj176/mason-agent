@@ -93,11 +93,14 @@ public struct ModelRecord: Codable, Equatable {
     public var caught: [String: Int] = [:]
     /// By context size in tokens, as text.
     public var contexts: [String: Context] = [:]
+    /// By built-in skill: the runs it was added to and how they ended, to see later whether small models need it.
+    public var skills: [String: Coding] = [:]
     public var updated = ""
     public init(name: String = "") { self.name = name }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.value(.name, ""); jobs = c.value(.jobs, Jobs()); tools = c.value(.tools, [:]); caught = c.value(.caught, [:]); contexts = c.value(.contexts, [:]); updated = c.value(.updated, "")
+        skills = c.value(.skills, [:])
     }
 
     /// True once the record holds anything at all.
@@ -165,7 +168,7 @@ public enum ModelRecords {
         switch tool {
         case "search_files", "search_next", "semantic_search": return "search"
         case "edit_file", "write_file", "apply_edits", "apply_patch": return "edit"
-        case "check_page", "open_preview": return "page"
+        case "check_page", "browse_page", "open_preview": return "page"
         case "web_fetch", "web_search": return "web"
         default:
             if ActivityScenes.computerTools.contains(tool) { return "desktop" }
@@ -209,6 +212,16 @@ public enum ModelRecords {
                 if session.ending?.code == "done" { record.jobs.computerUse.reached += 1 }
             }
             for entry in caught { record.caught[entry.kind, default: 0] += 1 }
+            for skill in turn.skills ?? [] {
+                var runs = record.skills[skill] ?? ModelRecord.Coding()
+                runs.runs += 1
+                switch session.ending?.code ?? "" {
+                case "done": runs.completed += 1
+                case "failed", "model_unavailable": runs.failed += 1
+                default: runs.stopped += 1
+                }
+                record.skills[skill] = runs
+            }
             if let window = session.contextWindow, window > 0 {
                 var context = record.contexts[String(window)] ?? ModelRecord.Context()
                 // Compactions are thread lines now; older sessions kept them on the ledger.

@@ -12,7 +12,7 @@ namespace mason::scenes {
 namespace {
 
 const std::set<std::string> kRead = {"delegate_readonly", "read_file", "open_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map",
-                                     "inspect_symbol", "navigate_code", "read_documentation", "read_skill", "git_status", "mcp_read", "mcp_resources"};
+                                     "inspect_symbol", "navigate_code", "find_symbol", "read_documentation", "read_skill", "git_status", "mcp_read", "mcp_resources"};
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
                                         "terminal_stop", "run_workflow"};

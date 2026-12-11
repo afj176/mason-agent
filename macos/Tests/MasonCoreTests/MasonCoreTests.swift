@@ -256,7 +256,7 @@ final class MasonCoreTests: XCTestCase {
 
     // MARK: repeat stop
 
-    func testARepeatedWriteWithTheSameResultIsWarnedThenSkippedAndTheWorkIsKept() async throws {
+    func testARepeatedWriteWithTheSameResultIsToldThenSkippedUnattendedAndTheWorkIsKept() async throws {
         var (store, session) = try session(.workspaceEdits)
         // The same call each time; spacing and key order differ, which does not make it a different call.
         let write = { (id: String, arguments: String) in ModelReply(toolCalls: [ToolCall(id: id, name: "write_file", arguments: arguments)]) }
@@ -265,48 +265,56 @@ final class MasonCoreTests: XCTestCase {
             write("w2", #"{"content": "<h1>Hi</h1>", "path": "index.html"}"#),
             write("w3", #"{"path":"index.html","content":"<h1>Hi</h1>"}"#),
             write("w4", #"{"path":"index.html","content":"<h1>Hi</h1>"}"#),
+            write("w5", #"{"path":"index.html","content":"<h1>Hi</h1>"}"#),
+            write("w6", #"{"path":"index.html","content":"<h1>Hi</h1>"}"#),
             ModelReply(text: "Not reached."),
         ])
         let page = folder.appendingPathComponent("index.html")
-        // Before the fourth request the file is changed by hand, so a fourth write would show.
-        model.onRequest = { if $0 == 4 { try? "mine".write(to: page, atomically: true, encoding: .utf8) } }
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Make a page")
-        // Created, then edited to the same text twice (the same result), then not run.
-        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .skipped])
+        // Before the sixth request the file is changed by hand, so a sixth write would show.
+        model.onRequest = { if $0 == 6 { try? "mine".write(to: page, atomically: true, encoding: .utf8) } }
+        let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        agent.unattended = true
+        await agent.run(&session, request: "Make a page")
+        // Created (its own result), then written with the same result four times, then the fifth same call is not run.
+        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .completed, .completed, .skipped])
         XCTAssertEqual(session.activities.last?.result, RepeatStop.result)
         XCTAssertEqual(try String(contentsOf: page, encoding: .utf8), "mine", "the skipped call is not run")
         XCTAssertEqual(model.replies.count, 1, "the request ends at the repeat")
-        // The model was warned exactly once, after the second identical result, and the activity rows do not carry it.
+        // The model heard on the third and fourth identical calls with the same result, and the activity rows do not carry it.
         let tools = session.messages.filter { $0.role == "tool" }
-        XCTAssertEqual(tools.filter { $0.content.hasSuffix(RepeatStop.warning) }.map(\.toolCallId), ["w3"])
-        XCTAssertFalse(session.activities.contains { $0.result.contains("Mason will not run") })
+        XCTAssertEqual(tools.filter { $0.content.hasSuffix("\n\n" + RepeatStop.note) }.map(\.toolCallId), ["w4"])
+        XCTAssertEqual(tools.filter { $0.content.hasSuffix("\n\n" + RepeatStop.repeatNote(4)) }.map(\.toolCallId), ["w5"])
+        XCTAssertFalse(session.activities.contains { $0.result.contains("with the same result. Try a different approach") })
+        XCTAssertEqual((session.caught ?? []).map(\.kind), ["loop_warned", "loop_warned", "loop"], "warned twice, then stopped")
         // A repeat stop is always Stopped, never Completed or Failed; what landed is kept.
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.ending, RunEnding(code: "model_loop", kept: 1))
-        XCTAssertEqual(session.repeatStop, RepeatStop(tool: "write_file", subject: "index.html", times: 4, model: "scripted"))
+        XCTAssertEqual(session.repeatStop, RepeatStop(tool: "write_file", subject: "index.html", times: 5, model: "scripted"))
         XCTAssertEqual(session.detail, "scripted kept repeating write file index.html with the same result, so Mason stopped it. Your work so far is kept.")
         XCTAssertEqual(session.repeatStop?.explanation(kept: true),
-                       "scripted asked for write file index.html 4 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Your work so far is kept.")
+                       "scripted asked for write file index.html 5 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Your work so far is kept.")
         // The skipped call is still answered, so the next request is valid for the model.
         XCTAssertEqual(tools.last?.content, RepeatStop.result)
-        XCTAssertEqual(tools.last?.toolCallId, "w4")
+        XCTAssertEqual(tools.last?.toolCallId, "w6")
         // The record and the ending are kept with the session.
         let reloaded = try SessionStore(home: home).sessions.first { $0.id == session.id }
         XCTAssertEqual(reloaded?.repeatStop?.subject, "index.html")
         XCTAssertEqual(reloaded?.ending, RunEnding(code: "model_loop", kept: 1))
     }
 
-    func testARepeatedReadWithNothingChangedStopsAndTheNextRequestClearsTheRecord() async throws {
+    func testARepeatedReadWithNothingChangedStopsUnattendedAndTheNextRequestClearsTheRecord() async throws {
         var (store, session) = try session(.reviewEdits)
         let read = call("read_file", ["path": "calc.py"])
-        await Agent(store: store, model: ScriptedModel([read, read, read, ModelReply(text: "Not reached.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Explain calc")
-        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .skipped])
+        let agent = Agent(store: store, model: ScriptedModel(Array(repeating: read, count: 5) + [ModelReply(text: "Not reached.")]), approve: { _ in true }, emit: { _ in })
+        agent.unattended = true
+        await agent.run(&session, request: "Explain calc")
+        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .completed, .skipped])
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.ending, RunEnding(code: "model_loop", kept: 0))
-        XCTAssertEqual(session.repeatStop, RepeatStop(tool: "read_file", subject: "calc.py", times: 3, model: "scripted"))
+        XCTAssertEqual(session.repeatStop, RepeatStop(tool: "read_file", subject: "calc.py", times: 5, model: "scripted"))
         XCTAssertEqual(session.detail, "scripted kept repeating read file calc.py with the same result, so Mason stopped it. Nothing was changed.")
         XCTAssertEqual(session.repeatStop?.explanation(kept: false),
-                       "scripted asked for read file calc.py 3 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Nothing was changed.")
+                       "scripted asked for read file calc.py 5 times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. Nothing was changed.")
 
         await Agent(store: store, model: ScriptedModel([ModelReply(text: "It subtracts.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "And now?")
         XCTAssertEqual(session.state, "Completed")
@@ -317,13 +325,25 @@ final class MasonCoreTests: XCTestCase {
     }
 
     func testADifferentReadInBetweenDoesNotResetTheCount() async throws {
-        var (store, session) = try session(.reviewEdits)
         let a = call("read_file", ["path": "calc.py"]), b = call("list_files", ["path": "."])
-        // A read already returned the same twice with nothing changed since, so a list in between does not earn it a third run.
-        await Agent(store: store, model: ScriptedModel([a, a, b, a, a, ModelReply(text: "Read it.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Look around")
+        // A read already returned the same twice with nothing changed since, so a list in between does not earn it a
+        // third run: nobody watching, the run stops there.
+        var (store, session) = try session(.reviewEdits)
+        let agent = Agent(store: store, model: ScriptedModel([a, a, b, a, a, ModelReply(text: "Read it.")]), approve: { _ in true }, emit: { _ in })
+        agent.unattended = true
+        await agent.run(&session, request: "Look around")
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .skipped])
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.repeatStop, RepeatStop(tool: "read_file", subject: "calc.py", times: 3, model: "scripted"))
+        // Watched, the third read gets the same answer without being read again, and the run goes on.
+        var (otherStore, watched) = try self.session(.reviewEdits)
+        await Agent(store: otherStore, model: ScriptedModel([a, a, b, a, a, ModelReply(text: "Read it.")]), approve: { _ in true }, emit: { _ in }).run(&watched, request: "Look around")
+        XCTAssertEqual(watched.activities.map(\.state), [.completed, .completed, .completed, .skipped, .completed])
+        XCTAssertEqual(watched.state, "Completed")
+        let answered = watched.messages.filter { $0.role == "tool" }[3].content
+        XCTAssertTrue(answered.hasPrefix(RepeatStop.sameAnswer + "\n\n"), answered)
+        XCTAssertTrue(answered.contains("def "), "the earlier result comes with it")
+        _ = otherStore
     }
 
     func testIdenticalCallsWhoseResultChangesAreNeverStopped() async throws {
@@ -337,7 +357,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .completed])
         XCTAssertEqual(session.state, "Completed")
         XCTAssertNil(session.repeatStop)
-        XCTAssertFalse(session.messages.contains { $0.content.contains(RepeatStop.warning) })
+        XCTAssertFalse(session.messages.contains { $0.content.contains(RepeatStop.note) })
     }
 
     func testLoopingNeedsTwoEqualResultsThatDidNotWait() {
@@ -962,7 +982,8 @@ final class MasonCoreTests: XCTestCase {
         agent.hooksNeedSandbox = false
         await agent.run(&session, request: "Fix add")
         XCTAssertFalse(model.seen.first?.contains { $0.role == "system" && $0.content.contains("run_shell") } ?? false)
-        XCTAssertTrue(session.activities[0].result.contains("does not allow run_shell"), session.activities[0].result)
+        // run_shell runs as run_command, so switching off either name switches off the one command tool.
+        XCTAssertTrue(session.activities[0].result.contains("does not allow run_command"), session.activities[0].result)
         XCTAssertTrue(session.activities[1].result.contains("does not allow the workflow deploy"), session.activities[1].result)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("made").path) || FileManager.default.fileExists(atPath: folder.appendingPathComponent("deployed").path))
         let afterEdit = session.messages.first { $0.role == "tool" && $0.content.contains("The hook lint (afterEdit) failed") }
@@ -1313,9 +1334,9 @@ final class MasonCoreTests: XCTestCase {
 
         var reading = try store.create(workspace: session.workspace, permission: .readOnly)
         reading.askOnly = true
-        // check_page is offered wherever a browser is installed, which depends on the computer.
-        let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "check_page" && $0 != "inspect_symbol" }
-        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
+        // browse_page is offered wherever a browser is installed, which depends on the computer.
+        let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "browse_page" }
+        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "ask_user", "request_access", "suggest_note", "find_symbol", "read_skill"], "a read-only session gets no editing, job or workflow tools")
         try "{\"version\": 2}".write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ProjectWorkflows.load(workspace))
     }
@@ -1632,7 +1653,9 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(call.name, "edit_file")
         XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: String], ["path": "calc.py", "old_text": "a - b", "new_text": "a + b"])
         XCTAssertEqual(ToolCallRecovery.recover(from: "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>", tools: Agent.tools)?.name, "read_file")
-        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\":\"ls\"}")
+        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_command\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\":\"ls\"}")
+        // An older name is recovered too: the run passes the accepted names along with the offered tools.
+        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools + Agent.acceptedSpecs)?.name, "run_shell")
         XCTAssertNil(ToolCallRecovery.recover(from: "```json\n{\"name\": \"launch_rocket\", \"arguments\": {}}\n```", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "```python\nprint(1)\n```\nDone.", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "The config is {\"name\": \"edit_file\"} in prose.", tools: Agent.tools))
@@ -2259,7 +2282,7 @@ final class NavigationTests: XCTestCase {
 
         let store = try SessionStore(home: base.appendingPathComponent("home"))
         var session = try store.create(workspace: workspace.root.path, permission: .readOnly)
-        XCTAssertTrue(Agent.extraTools(session: session, workspace: workspace).map(\.name).contains("inspect_symbol"))
+        XCTAssertTrue(Agent.extraTools(session: session, workspace: workspace).map(\.name).contains("find_symbol"), "inspect_symbol runs as find_symbol")
         let model = ScriptedModel([call("navigate_code", ["path": ".", "symbol": "total", "mode": "definitions"]), call("inspect_symbol", ["path": "cart.py", "line": "5", "column": "7", "mode": "references"]), ModelReply(text: "Found.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Where is total?")
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed])
@@ -2322,7 +2345,8 @@ final class LanguageServerTests: XCTestCase {
         // Through the agent it asks first, like a command, and a read-only session may not start it.
         let store = try SessionStore(home: base.appendingPathComponent("home"))
         var session = try store.create(workspace: workspace.root.path, permission: .reviewEdits)
-        XCTAssertTrue(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "inspect_symbol" })
+        // inspect_symbol is accepted and runs as find_symbol, which is offered.
+        XCTAssertTrue(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "find_symbol" })
         let ask = call("inspect_symbol", ["path": "sum.c", "line": "4", "column": "21", "mode": "definitions"])
         // The server stays running for the request, so a second question in it does not ask again. The next request does.
         var asked: [String] = [], answers = [true, false]

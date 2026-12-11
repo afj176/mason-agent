@@ -87,8 +87,12 @@ static class EngineBuildChecks
             _ => Tool("list_files", new { path = ".", limit = 50 }),
             _ => Tool("list_files", new { path = ".", limit = 50 }),
             _ => Tool("list_files", new { path = ".", limit = 50 }),
+            _ => Tool("list_files", new { path = ".", limit = 50 }),
+            _ => Tool("list_files", new { path = ".", limit = 50 }),
+            _ => Tool("list_files", new { path = ".", limit = 50 }),
+            _ => Tool("list_files", new { path = ".", limit = 50 }),
         ]);
-        await new CodeEngine(store, run, (_, _) => Task.FromResult(true), () => { }).Run(session, "Make the notes.", default);
+        await new CodeEngine(store, run, (_, _) => Task.FromResult(true), () => { }) { Unattended = true }.Run(session, "Make the notes.", default);
         var kinds = CodeCaught.LatestRequest(session).Select(c => c.Kind).ToHashSet();
         check(File.ReadAllText(Path.Combine(project, "deep", "er", "a.txt")) == "made", "create_file through /workspace/... creates the file and its parent folders");
         // agent-loop.md §1: an answer without a change is no longer an early finish, so EarlyFinish is never recorded.
@@ -114,9 +118,9 @@ static class EngineBuildChecks
         }
         check(session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("<!doctype html>\\\\n<html>", StringComparison.Ordinal)),
             "the model's own earlier actions are stored with relaxed escaping");
-        var loopWarning = session.Messages.Last(m => m.Role == "user" && m.Content.Contains("\"state\":\"Completed\"") && m.Content.StartsWith("{\"tool_result\":\"list_files\"", StringComparison.Ordinal));
+        var loopWarning = session.Messages.Last(m => m.Role == "user" && m.Content.Contains("\"state\":\"Completed\"") && m.Content.Contains("mason_note") && m.Content.StartsWith("{\"tool_result\":\"list_files\"", StringComparison.Ordinal));
         using (var warned = JsonDocument.Parse(loopWarning.Content))
-            check(warned.RootElement.GetProperty("result").ValueKind == JsonValueKind.Object && warned.RootElement.GetProperty("mason_note").GetString()!.Contains("will not run this exact call a third time"),
+            check(warned.RootElement.GetProperty("result").ValueKind == JsonValueKind.Object && warned.RootElement.GetProperty("mason_note").GetString()!.Contains(CodeEngine.RepeatNoteFor(4)),
                 "a loop warning travels beside the result, which stays a JSON object");
         var saved = Directory.GetFiles(store.Root, session.Id.ToString("N") + ".json", SearchOption.AllDirectories).Single();
         var reloaded = JsonSerializer.Deserialize<CodeSession>(File.ReadAllText(saved))!;
@@ -124,7 +128,7 @@ static class EngineBuildChecks
             "the ledger and each request's start in it survive a reload");
         var legacy = JsonSerializer.Deserialize<CodeSession>("{\"Workspace\":\"x\"}")!;
         check(legacy.Caught.Count == 0 && CodeCaught.LatestRequest(legacy).Count == 0, "a session saved before the ledger loads with an empty one");
-        check(CodeCaught.Kinds.Length == 11 && CodeCaught.Kinds.All(k => CodeCaught.Label(k) != k.Replace('_', ' ')) &&
+        check(CodeCaught.Kinds.Length == 12 && CodeCaught.Label(CodeCaught.LoopWarned) == "Warned about a loop" && CodeRunStrip.Phrase(CodeCaught.LoopWarned, 1) == "1 loop warned" && CodeRunStrip.Phrase(CodeCaught.LoopWarned, 2) == "2 loops warned" && CodeRunStrip.CaughtLine([CodeCaught.Loop, CodeCaught.LoopWarned]) == "Mason caught 2: 1 loop stopped, 1 loop warned" && CodeCaught.Kinds.All(k => CodeCaught.Label(k) != k.Replace('_', ' ')) &&
               CodeCaught.Label("format") == "Fixed a malformed reply" && CodeCaught.Label("loop") == "Stopped a loop" &&
               CodeCaught.Label("check_failed") == "Handed back a failed check" && CodeCaught.Label("compaction") == "Compacted the context",
             "every ledger kind has its user label");
@@ -155,11 +159,12 @@ static class EngineBuildChecks
 
         // ── A2 check_page ────────────────────────────────────────────────────────────────────────────
         var steps = CodePageCheck.ParseSteps("[{\"action\":\"click\",\"text\":\"Add\"},{\"action\":\"expect_text\",\"text\":\"Added\"},{\"action\":\"expect_heading\",\"text\":\"Shop\"}]");
-        check(steps.Length == 3 && CodePageCheck.ParseSteps("[]").Length == 0 && Error(() => CodePageCheck.ParseSteps("{\"action\":\"click\"}")).StartsWith("steps_json must be a JSON array", StringComparison.Ordinal) &&
-              Error(() => CodePageCheck.ParseSteps("[{\"action\":\"fly\"}]")).Contains("Unknown check_page action") &&
+        check(steps.Length == 3 && CodePageCheck.ParseSteps("[]").Length == 0 && Error(() => CodePageCheck.ParseSteps("{\"action\":\"click\"}")).StartsWith("steps must be a list of steps", StringComparison.Ordinal) &&
+              Error(() => CodePageCheck.ParseSteps("[{\"action\":\"fly\"}]")).Contains("Unknown browse_page action") &&
               Error(() => CodePageCheck.ParseSteps("[{\"action\":\"hover\"}]")).Contains("needs text or selector") && Error(() => CodePageCheck.ParseSteps("[{\"action\":\"press\"}]")).Contains("needs key") &&
-              CodePageCheck.ParseSteps("[{\"action\":\"scroll\",\"dy\":400},{\"action\":\"press\",\"key\":\"Enter\"},{\"action\":\"screenshot\"}]") is [{ Dy: 400 }, { Key: "Enter" }, { Action: "screenshot" }],
-            "check_page reads steps_json (scroll, press, hover and screenshot too) and refuses anything that is not a list of known steps");
+              CodePageCheck.ParseSteps("[{\"action\":\"scroll\",\"dy\":400},{\"action\":\"press\",\"key\":\"Enter\"},{\"action\":\"screenshot\"}]") is [{ Dy: 400 }, { Key: "Enter" }, { Action: "screenshot" }] &&
+              CodePageCheck.ParseSteps(JsonSerializer.SerializeToElement(new object[] { new { action = "load" }, new { action = "look" }, new { action = "type", text = "Name", value = "Ada" }, new { action = "console" } })) is [{ Action: "load" }, { Action: "look" }, { Action: "fill", Value: "Ada" }, { Action: "console" }],
+            "browse_page reads steps as a list (or check_page's steps_json text), with load, look, type, scroll, press, hover, screenshot and console, and refuses anything that is not a list of known steps");
         File.WriteAllText(Path.Combine(project, "index.html"), "<!doctype html><title>Shop</title><h1>Shop</h1><button id=\"add\">Add</button><p id=\"out\"></p><script>document.getElementById('add').onclick=()=>{document.getElementById('out').textContent='Added';};</script>");
         var good = await CodePageCheck.Run(scope, "index.html", steps, default);
         var goodReport = CodePageCheck.Report(good, "index.html");
@@ -178,10 +183,10 @@ static class EngineBuildChecks
               brokenReport.Contains("Script errors:\n  JavaScript error at broken.html:3:") && brokenReport.Contains("Canvas: canvas #c draws"),
             "check_page reports failed steps, script errors with path:line:col and a canvas sample");
         var asking = store.New(project); asking.Mode = "ask";
-        check(CodeSchema.Available(asking).Contains("check_page") && CodeToolCatalog.Find("check_page") is { Group: "browser" } && CodeScenes.KindOf("check_page") == CodeSceneKind.Page,
-            "check_page is offered in every mode, is in the catalogue and is a Page moment");
+        check(CodeSchema.Available(asking).Contains("browse_page") && !CodeSchema.Available(asking).Contains("check_page") && CodeToolCatalog.Find("check_page") is { Group: "browser" } && CodeScenes.KindOf("browse_page") == CodeSceneKind.Page,
+            "browse_page is offered in every mode in place of check_page, which is still in the catalogue; both are Page moments");
         await new CodeEngine(store, new Steps([_ => Tool("check_page", new { path = "index.html", steps_json = "[]" }), _ => Done("Looked.")]), (approval, _) => Task.FromResult(false), () => { }).Run(asking, "Check the page.", default);
-        check(asking.Activities.Single(a => a.Tool == "check_page").State == "Denied", "outside Auto check_page asks first, and a declined check does not run");
+        check(asking.Activities.Single(a => a.Tool == "browse_page").State == "Denied", "outside Auto check_page asks first, and a declined check does not run");
 
         // ── C3 assists off ───────────────────────────────────────────────────────────────────────────
         var bare = store.New(project); bare.Mode = "build"; bare.Permission = CodePermission.WorkspaceEdits;

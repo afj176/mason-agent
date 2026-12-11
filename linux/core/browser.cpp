@@ -487,6 +487,26 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     return result;
 }
 
+json offered_steps(const json& steps) {
+    if (!steps.is_array()) return steps;
+    json kept = json::array();
+    for (json step : steps) {
+        if (step.is_object() && step.contains("action") && step["action"].is_string()) {
+            const std::string action = step["action"].get<std::string>();
+            if (action == "load" || action == "look" || action == "console") continue;
+            if (action == "type") {
+                step["action"] = "fill";
+                if (!step.contains("value") && step.contains("text") && step.contains("selector")) {
+                    step["value"] = step["text"];
+                    step.erase("text");
+                }
+            }
+        }
+        kept.push_back(std::move(step));
+    }
+    return kept;
+}
+
 bool wants_screenshot(const json& steps) {
     if (!steps.is_array()) return false;
     return std::any_of(steps.begin(), steps.end(), [](const json& step) { return step.is_object() && step.value("action", "") == "screenshot"; });

@@ -7,8 +7,11 @@
 
 namespace mason {
 
-/// A tool's name as Mason offers it now: older names kept in saved policies and rules (create_file, replace_file)
-/// mean write_file. Every comparison of a saved tool name goes through this.
+/// A tool's name as Mason offers it now (docs/design/harness-like-codex-claude.md §3): names accepted but not offered
+/// mean the tool that does their job (read_lines → read_file, apply_edits and apply_patch → edit_file, create_file,
+/// replace_file and create_directory → write_file, run_shell → run_command, search_text → search_files, navigate_code,
+/// repository_map and inspect_symbol → find_symbol, check_page → browse_page). Every comparison of a saved tool name
+/// (policies, approval rules) and every step line goes through this.
 std::string canonical_tool(const std::string& name);
 
 struct ProjectPolicy {

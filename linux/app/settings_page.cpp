@@ -425,15 +425,28 @@ void SettingsPage::build_changes() {
         page->controller_.set_keep_defaults(now);
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit);
-    // How many model steps one request takes before it pauses; Continue on the pause card gives it a fresh budget.
-    GtkWidget* steps = adw_spin_row_new_with_range(Agent::kMinActionLimit, Agent::kMaxActionLimit, 1);
+    // docs/design/harness-like-codex-claude.md §1: No limit by default (0, shown as "No limit"), or 1–500 model steps.
+    // Runs nobody watches (background agents, helpers, mason exec) stop at 200 unless a number is set here.
+    GtkWidget* steps = adw_spin_row_new_with_range(0, Agent::kMaxActionLimit, 1);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steps), "Step limit");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "Model steps one request may take before Mason pauses it (1–500). Continue on the pause card resumes it with a fresh budget.");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. A limit set here applies to background agents, helpers and mason exec too.");
+    g_signal_connect(steps, "output", G_CALLBACK(+[](AdwSpinRow* row, gpointer) -> gboolean {
+        const int value = static_cast<int>(adw_spin_row_get_value(row));
+        if (value > 0) return FALSE;
+        gtk_editable_set_text(GTK_EDITABLE(row), "No limit");
+        return TRUE;
+    }), nullptr);
+    g_signal_connect(steps, "input", G_CALLBACK(+[](AdwSpinRow* row, double* value, gpointer) -> gint {
+        const std::string typed = to_lower(trim(gtk_editable_get_text(GTK_EDITABLE(row))));
+        if (typed != "no limit" && typed != "none" && typed != "off") return FALSE;
+        *value = 0;
+        return TRUE;
+    }), nullptr);
     adw_spin_row_set_value(ADW_SPIN_ROW(steps), Agent::step_limit(Preferences::load().step_limit));
     g_signal_connect(steps, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
         Preferences preferences = Preferences::load();
-        const int chosen = Agent::step_limit(static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
-        preferences.step_limit = chosen == Agent::kActionLimit ? 0 : chosen;
+        const int chosen = static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row)));
+        preferences.step_limit = chosen <= 0 ? 0 : std::clamp(chosen, Agent::kMinActionLimit, Agent::kMaxActionLimit);
         preferences.save();
     }), nullptr);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), steps);

@@ -138,6 +138,8 @@ struct KindWords {
 };
 const KindWords kWords[] = {
     {"loop", "Stopped a loop", "loop stopped", "loops stopped"},
+    // A repeat the model was told about (or the user let go on), with nothing skipped or stopped.
+    {"loop_warned", "Warned about a loop", "loop warned", "loops warned"},
     {"script_error", "Caught a JavaScript error", "JavaScript error", "JavaScript errors"},
     {"check_failed", "Handed back a failed check", "failed check handed back", "failed checks handed back"},
     {"format", "Fixed a malformed reply", "malformed reply fixed", "malformed replies fixed"},
@@ -224,6 +226,7 @@ json to_json(const Session& session) {
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
         if (turn.compactions > 0) saved["compactions"] = turn.compactions;
+        if (!turn.skills.empty()) saved["skills"] = turn.skills;
         if (turn.peak_prompt_tokens > 0) saved["peakPromptTokens"] = turn.peak_prompt_tokens;
         if (!turn.started.empty()) saved["started"] = turn.started;
         if (!turn.finished.empty()) saved["finished"] = turn.finished;
@@ -392,6 +395,11 @@ Session session_from_json(const json& value) {
         turn.caught = caught_from_json(item.value("caught", json::array()));
         turn.steps_saved = item.value("stepsSaved", 0);
         turn.compactions = item.value("compactions", 0);
+        if (item.contains("skills") && item["skills"].is_array()) {
+            for (const json& name : item["skills"]) {
+                if (name.is_string()) turn.skills.push_back(name.get<std::string>());
+            }
+        }
         turn.peak_prompt_tokens = item.value("peakPromptTokens", 0);
         turn.started = item.value("started", "");
         turn.finished = item.value("finished", "");

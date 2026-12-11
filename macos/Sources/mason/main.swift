@@ -67,6 +67,8 @@ final class CLI {
     var serverEstimate: Double?
     /// A key typed while the model list waited for a choice; it starts the next request.
     var typeAhead = ""
+    /// --max-steps N: a step limit for this session's requests, over the saved Step limit.
+    var maxSteps: Int?
     var listed: [LocalModel] = []
     var found: [HubModel] = []
     let current = Box<Task<Void, Never>?>(nil)
@@ -79,11 +81,12 @@ final class CLI {
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
 
     static let usage = """
-        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access]
+        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access] [--max-steps N]
           Opens an interactive session in the current folder. No options are needed: mason uses a model that is
           already running, restarts the one you used last, or helps you choose or download one.
           New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works), --edits at Edit files, --auto at Auto.
           --full-access starts at Full access: any command and any site without asking (the flag is the consent).
+          There is no step limit unless you set one: --max-steps N (1 to 500) for this session, or /steps N.
         mason --run-due
           Starts the scheduled requests that are due as background runs, and exits. For launchd or cron; the app does this itself while open.
         mason chat [--resume]
@@ -110,7 +113,7 @@ final class CLI {
             switch name {
             case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due", "--full-access": flags.insert(String(name.dropFirst(2)))
             case "--plan": flags.insert("read-only")
-            case "--workspace", "--endpoint", "--model":
+            case "--workspace", "--endpoint", "--model", "--max-steps":
                 guard index < arguments.count else { FileHandle.standardError.write(Data("\(name) needs a value.\n".utf8)); return 1 }
                 values[String(name.dropFirst(2))] = arguments[index]; index += 1
             default: FileHandle.standardError.write(Data("Unknown option \(name). Run mason --help.\n".utf8)); return 1
@@ -148,6 +151,7 @@ final class CLI {
                 }
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
+            if let given = values["max-steps"] { cli.maxSteps = try Agent.maxSteps(given) }
             // --full-access needs no warning: the flag is the consent (docs/design/access.md).
             if let chosen = ["full-access": AccessLevel.full, "auto": .auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
             if let url = values["endpoint"], let model = values["model"] {
@@ -440,6 +444,8 @@ final class CLI {
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
         agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
+        // No step limit unless one is set: Step limit in Settings, /steps N, or --max-steps N.
+        if let maxSteps { agent.stepLimit = maxSteps }
         // Computer use (board D): the status line says which app Mason is using; screenshots go to .mason/out.
         let using = Box<String?>(nil)
         agent.computerPresence = { using.value = $0 }
@@ -578,7 +584,7 @@ final class CLI {
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
         let words = LiveWords.tool(activity.tool, subject: activity.subject.components(separatedBy: .newlines).joined(separator: " "), lines: written)
         out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
-        guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return out }
+        guard activity.state != .skipped, ["run_shell", "run_command"].contains(activity.tool) || activity.state == .failed else { return out }
         let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let limit = activity.state == .failed ? 10 : 6
         if lines.count > limit { out.append(Term.paint(Term.dim, "    │ … \(lines.count - limit) earlier lines")) }
@@ -887,12 +893,16 @@ final class CLI {
             if Agent.continuable(session) { await send("/continue") }
             else { Term.line(Term.paint(Term.dim, "  Nothing to continue: the last request was not paused at its step or time limit.")) }
         case "/steps":
+            // No step limit by default; Esc stops a request (harness-like-codex-claude.md §1).
             if rest.isEmpty {
-                Term.line(Term.paint(Term.dim, "  A request pauses after \(Agent.savedStepLimit()) steps; /continue goes on. /steps N sets it (\(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound))."))
+                Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(maxSteps ?? Agent.savedStepLimit()) + ". /steps N sets one (\(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound)); /steps off removes it. With a limit, /continue goes on after it."))
+            } else if rest.lowercased() == "off" {
+                Agent.saveStepLimit(nil); maxSteps = nil
+                Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(nil) + "."))
             } else if let number = Int(rest), Agent.stepRange.contains(number) {
-                Agent.saveStepLimit(number)
-                Term.line(Term.paint(Term.dim, "  Requests now pause after \(number) steps."))
-            } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound).")) }
+                Agent.saveStepLimit(number); maxSteps = nil
+                Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(number) + ". Requests now pause after \(number) steps."))
+            } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound), or off.")) }
         case "/time":
             // No time limit by default; time waiting for you never counts (agent-loop.md §8).
             if rest.isEmpty {
@@ -1272,7 +1282,7 @@ final class CLI {
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
             ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
-            ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
+            ("/steps [N|off]", "A step limit for a request (1 to 500); none by default"),
             ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
             ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),

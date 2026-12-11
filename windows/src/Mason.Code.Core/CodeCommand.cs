@@ -155,12 +155,29 @@ public static class CodeCommand
     }
     public const int DefaultTimeoutSeconds = 120, MaxTimeoutSeconds = 600;
     /// <summary>The model's timeout_seconds (or timeout_ms) for run_shell/run_command: 1 to 600 seconds, 120 when absent.</summary>
+    /// <summary>A command line for a session with no shell (Executables only): the program and its arguments, split the way
+    /// Windows splits them (spaces, double quotes). Pipes, redirection and chains need a shell, so they are refused.</summary>
+    public static string[] SplitCommandLine(string line)
+    {
+        var parts = new List<string>(); var current = new System.Text.StringBuilder(); bool quoted = false, any = false;
+        foreach (var c in line.Trim())
+        {
+            if (c == '"') { quoted = !quoted; any = true; continue; }
+            if (!quoted && c is '|' or '&' or '>' or '<' or ';' or '`') throw new InvalidOperationException("This session runs programs without a shell (Executables only), so pipes, redirection and chains are not available. Run one program with its arguments, or ask the user to choose a shell in Environment.");
+            if (!quoted && char.IsWhiteSpace(c)) { if (current.Length > 0 || any) { parts.Add(current.ToString()); current.Clear(); any = false; } continue; }
+            current.Append(c);
+        }
+        if (current.Length > 0 || any) parts.Add(current.ToString());
+        if (parts.Count == 0) throw new ArgumentException("command is empty: give the command line to run.");
+        return parts.ToArray();
+    }
     public static TimeSpan Timeout(System.Text.Json.JsonElement arguments)
     {
         double seconds = DefaultTimeoutSeconds;
         if (arguments.ValueKind == System.Text.Json.JsonValueKind.Object)
         {
             if (arguments.TryGetProperty("timeout_seconds", out var s) && s.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = s.GetDouble();
+            else if (arguments.TryGetProperty("timeout", out var t) && t.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = t.GetDouble();
             else if (arguments.TryGetProperty("timeout_ms", out var ms) && ms.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = ms.GetDouble() / 1000;
         }
         if (double.IsNaN(seconds) || seconds < 1 || seconds > MaxTimeoutSeconds) throw new ArgumentException($"timeout_seconds must be from 1 to {MaxTimeoutSeconds}.");
