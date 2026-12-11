@@ -298,6 +298,8 @@ public final class Agent {
     public static let steerLead = "The user added this while you were working:\n"
     /// The caption over such a message in the thread.
     public static let steeredCaption = "Steered while working"
+    /// The caption under a message sent during a run until the model has been given it (run-fixes.md §2).
+    public static let steerWaiting = "Mason reads this at its next step"
 
     /// Whether the request, or the session's recent ones, is about a web page: then the browser check is offered.
     /// view_design is offered from the start when the project has a design folder or the request is about design.
@@ -938,6 +940,9 @@ public final class Agent {
             session.state = "Failed"; session.detail = "Describe a request in 1–16,000 characters."; end("failed", &session); return
         }
         session.comments = nil
+        // Start a design marks this request as design work: the design skill and view_design from its first step (run-fixes.md §6).
+        let designMarked = session.designNext == true
+        session.designNext = nil
         if session.title == "New session" { session.title = input.count > 55 ? String(input.prefix(55)) + "…" : input }
         let servers = Mcp.enabled(home: home)
         policy = Policies.load(home: home, workspace: workspace.root.path)
@@ -960,7 +965,7 @@ public final class Agent {
         if !servers.isEmpty { enabledGroups.insert("mcp") }
         if !skills.isEmpty { enabledGroups.insert("workflows") }
         // view_design is offered from the start when the project has design/ or the request is about design (§3).
-        if Agent.designOffered(input, workspace: workspace) { enabledGroups.insert("design") }
+        if designMarked || Agent.designOffered(input, workspace: workspace) { enabledGroups.insert("design") }
         let loader = Agent.loaderTool(for: allowed, enabled: enabledGroups)
         offeredNames = allowed.map(\.name) + (loader == nil ? [] : ["enable_tools"])
         runOffered = Agent.offered(allowed, enabled: enabledGroups)
@@ -1034,7 +1039,8 @@ public final class Agent {
             visionDeclared = visionPinned
             let pictures = await requestImages(input, workspace: workspace, session: &session)
             // Know-how for this kind of project goes with the request only when its test matches; the turn records it.
-            let builtin = helperScope == nil ? BuiltinSkills.matching(workspace, request: input) : []
+            var builtin = helperScope == nil ? BuiltinSkills.matching(workspace, request: input) : []
+            if helperScope == nil, designMarked, !builtin.contains("design") { builtin.append("design") }
             let context = helperScope == nil ? requestContext(session, workspace: workspace, skills: builtin) : ""
             var message = ChatMessage(role: "user", content: context + (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced + pictures.note + hookNote)
             if !pictures.images.isEmpty { message.images = pictures.images }
@@ -1097,11 +1103,13 @@ public final class Agent {
                     let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
-                    let done = try await Compaction.compactOrTrim(&session, model: model, keep: 6, window: window)
+                    // Old tool results are cleared first; a summary is written only when that is not enough (run-fixes.md §3).
+                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window)
                     if !done.isEmpty {
                         // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
                         let mark = Compacted(at: session.activities.count, before: promptBefore,
-                                             after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)))
+                                             after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
+                                             cleared: done == "cleared")
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
                         measuring = mark.id
                         emit(.compacted(mark))

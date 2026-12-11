@@ -126,6 +126,8 @@ final class AppModel: ObservableObject {
     private var activeAgent: Agent?
     /// Follow-ups sent during the current request that have not started yet.
     @Published var waitingFollowUps = 0
+    /// Steering messages shown in the thread at once, until the model has been given them (run-fixes.md §2).
+    @Published var waitingSteers = WaitingSteers()
     /// The milestone whose check is running.
     @Published var milestoneBusy: UUID?
     /// True while the model is reading what the session changed.
@@ -212,6 +214,11 @@ final class AppModel: ObservableObject {
     var designRun: (frame: String, count: Int, direction: String)?
     /// Build it is running: when it ends with changes, Preview opens on the built page.
     var designBuilding = false
+    /// Start a design filled the message box: the next request is marked as design work while it still reads
+    /// `Design …`, and the box shows the placeholder after `Design ` (run-fixes.md §6).
+    @Published var designStarting = false
+    /// Bumped to put the cursor in the message box.
+    @Published var focusComposer = 0
     var handOffObserver: NSObjectProtocol?
     private var runTask: Task<Void, Never>?
     var modelTask: Task<Void, Never>?
@@ -729,6 +736,9 @@ final class AppModel: ObservableObject {
             noModelShown = true
             return
         }
+        // Start a design marked this request as design work while it still reads `Design …` (run-fixes.md §6).
+        let designMarked = designStarting && DesignWords.stillDesign(text)
+        designStarting = false
         draft = ""; running = true; runningSession = current.id; liveActivities = []; liveCaught = []
         let started = Date()
         live.begin(started: started)
@@ -785,6 +795,7 @@ final class AppModel: ObservableObject {
             }
             self.activeAgent = agent
             var working = current
+            if designMarked { working.designNext = true }
             // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.4).
             if let variants = self.designRun {
                 self.designRun = nil
@@ -808,6 +819,8 @@ final class AppModel: ObservableObject {
             try activeAgent.sendWhileRunning(text, steer: steer)
             draft = ""
             waitingFollowUps += 1
+            // A steer shows in the thread at once, under the request, with `Mason reads this at its next step`.
+            if steer { waitingSteers.sent(text) }
             closeNotes()
         } catch { notice = describe(error) }
     }
@@ -837,9 +850,16 @@ final class AppModel: ObservableObject {
             live.end(); live.begin(started: next.started ?? Date())
             liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
-        case .steered:
-            // A steering message went in before the model's next call; it no longer waits.
+            // A steer the run ended before reading became this request: its caption goes.
+            waitingSteers.given(text)
+        case .steered(let text):
+            // A steering message went in before the model's next call; it no longer waits. It stays in the thread as
+            // the request's steering bubble.
             waitingFollowUps = max(0, waitingFollowUps - 1)
+            if waitingSteers.given(text), let id = runningSession, var shown = sessions.first(where: { $0.id == id }), let last = shown.turns.indices.last {
+                shown.turns[last].steering = (shown.turns[last].steering ?? []) + [text]
+                replace(shown)
+            }
         case .caught(let entry): liveCaught.append(entry)
         case .helper(let activity):
             // The helper's card follows it step by step.
@@ -865,6 +885,7 @@ final class AppModel: ObservableObject {
         live.end()
         running = false; liveActivities = []; liveCaught = []
         waitingFollowUps = 0
+        waitingSteers.ended()
         runTask = nil
         // The request may have changed a file a note is about.
         reloadNotes()
@@ -1069,6 +1090,8 @@ final class AppModel: ObservableObject {
                 self.use(started.endpoint, name: model.name)
                 var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.save()
                 done()
+                // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
+                if let said = started.startNote { self.notice = said }
                 self.sendHeld()
             } catch is CancellationError {
                 done()

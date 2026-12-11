@@ -17,14 +17,18 @@ public sealed partial class MainWindow
     /// <summary>How often the live views rebuilt a container (should stay 0 while streaming) and how many rows they made.</summary>
     internal static class LiveStats { public static int ThreadRebuilds, RowsCreated, TailRenders, Flushes; }
 
-    /// <summary>The model's thinking, in front: a quiet "Thinking · 12s" / "Thought for 12s" header over the thinking itself,
-    /// open from the start (Codex and Claude show it in the conversation). The header folds it.</summary>
+    /// <summary>The model's thinking: a quiet one-line "Thinking · 12s" / "Thought for 12s" header, folded (run-fixes.md §1,
+    /// as Codex and Claude). Clicking the header opens the thinking and clicking again folds it; the choice lasts for this
+    /// row until the thread is rebuilt.</summary>
     static (FrameworkElement View, Action<string, string> Update) ReasoningView()
     {
         var chevron = Glyph("", 10);
         var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
         var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0) };
+        // run-fixes.md §1: folded at first, the chevron pointing right (as Codex and Claude); the header opens it.
+        words.Visibility = CodeReasoning.StartsOpen ? Visibility.Visible : Visibility.Collapsed;
+        chevron.Glyph = CodeReasoning.StartsOpen ? "" : "";
         string latest = "";
         button.Click += (_, _) =>
         {
@@ -71,6 +75,7 @@ public sealed partial class MainWindow
                         CodeLiveKind.Thinking => Thinking(),
                         CodeLiveKind.Text => TextRow(item.Id),
                         CodeLiveKind.Ready => ToolRow(null),
+                        CodeLiveKind.Steer => SteerRow(item.Text),
                         _ => ToolRow(item.Activity)
                     };
                     LiveStats.RowsCreated++;
@@ -84,6 +89,12 @@ public sealed partial class MainWindow
         {
             var (view, update) = ReasoningView();
             return (view, item => update(item.Caption, item.Text));
+        }
+
+        (FrameworkElement, Action<CodeLiveView>) SteerRow(string text)
+        {
+            var view = SteerBubble(text, out var caption);
+            return (view, item => caption.Visibility = item.Done ? Visibility.Collapsed : Visibility.Visible);
         }
 
         (FrameworkElement, Action<CodeLiveView>) TextRow(int id)
@@ -200,7 +211,25 @@ public sealed partial class MainWindow
         return removed;
     }
 
-    /// <summary>A finished reply's thinking, open like the live row (Chat).</summary>
+    /// <summary>run-fixes.md §2: a message sent during a run, as the user's bubble, with "Mason reads this at its next step"
+    /// under it in the caption style until the model was given it.</summary>
+    static FrameworkElement SteerBubble(string text, out TextBlock caption)
+    {
+        var bubble = RequestBubble(text);
+        caption = new TextBlock { Text = CodeSteer.Caption, Style = Token("MasonCaptionTertiary"), HorizontalAlignment = HorizontalAlignment.Right };
+        var stack = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Right };
+        stack.Children.Add(bubble); stack.Children.Add(caption);
+        return stack;
+    }
+
+    /// <summary>A message the model was given: the bubble without its caption.</summary>
+    static FrameworkElement GivenSteer(string text)
+    {
+        var view = SteerBubble(text, out var caption); caption.Visibility = Visibility.Collapsed;
+        return view;
+    }
+
+    /// <summary>A finished reply's thinking, folded like the live row (Chat).</summary>
     static FrameworkElement ThoughtRow(string caption, string reasoning)
     {
         var (view, show) = ReasoningView(); show(caption, reasoning);

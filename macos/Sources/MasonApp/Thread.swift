@@ -207,6 +207,23 @@ struct ThreadTurn: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
+            // A steer sent during this run shows at once; the caption under it goes once the model has been given it
+            // (run-fixes.md §2).
+            if live {
+                ForEach(Array(model.waitingSteers.texts.enumerated()), id: \.offset) { _, waiting in
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(waiting)
+                            .font(.system(size: Size.chat)).lineSpacing(3)
+                            .foregroundStyle(Brand.ink)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 12))
+                            .frame(maxWidth: 520, alignment: .trailing)
+                        Text(Agent.steerWaiting).font(.system(size: 11)).foregroundStyle(Brand.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
             if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty || !(turn.reasoning ?? "").isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     // While the run goes its items stay open, in order (docs/design/live-runs.md); once it is done the
@@ -216,9 +233,9 @@ struct ThreadTurn: View {
                     } else if !activities.isEmpty || !(turn.notes ?? []).isEmpty || (turn.thought ?? 0) > 0 {
                         WorkFold(turn: turn, activities: activities, live: false)
                     }
-                    // The thinking stays in the conversation, open, above the reply it led to.
+                    // The thinking stays in the conversation, folded, above the reply it led to (run-fixes.md §1).
                     if !live, let thought = turn.reasoning, !thought.isEmpty {
-                        ThoughtView(text: thought)
+                        ThoughtView(text: thought, seconds: turn.thought)
                     }
                     // The model's final message is the answer, always; a status is shown beside it, never in its place (agent-loop.md §11).
                     if !live, !turn.answer.isEmpty {
@@ -670,6 +687,7 @@ struct ThreadComposer: View {
         .padding(.horizontal, newSession ? 0 : compact ? 16 : 24).padding(.top, newSession ? 0 : compact ? 10 : 12).padding(.bottom, newSession ? 0 : compact ? 16 : 18)
         .onAppear { focused = true }
         .onChange(of: model.approval == nil) { _, answered in focused = answered }
+        .onChange(of: model.focusComposer) { focused = true }
         .onChange(of: mention) { mentionChoice = 0 }
         .task(id: "\(session.workspace)|\(session.turns.count)") { projectFiles = await ProjectFiles.list(session.workspace) }
     }
@@ -682,6 +700,13 @@ struct ThreadComposer: View {
                 .font(.system(size: Size.chat))
                 .lineLimit(1...5)
                 .focused($focused)
+                .overlay(alignment: .topLeading) {
+                    // After `Design `: what to name (run-fixes.md §6).
+                    if model.designStarting, model.draft == DesignWords.startDraft {
+                        (Text(DesignWords.startDraft).foregroundColor(.clear) + Text(DesignWords.startPlaceholder).foregroundColor(Brand.muted.opacity(0.8)))
+                            .font(.system(size: Size.chat)).lineLimit(1).allowsHitTesting(false)
+                    }
+                }
                 .accessibilityLabel("Message")
                 .onKeyPress(.return) {
                     if let pending = model.approval { model.answer(pending, allow: true); return .handled }
@@ -726,6 +751,11 @@ struct ThreadComposer: View {
                     if model.draft.isEmpty {
                         Text(newSession ? "Describe a change, ask about the repo, or @ a file" : designCommented ? DesignWords.chipPlaceholder : "Ask for a change, or @ a file")
                             .font(.system(size: Size.chat)).foregroundStyle(Brand.muted.opacity(0.8))
+                            .padding(.horizontal, newSession ? 16 : 14).padding(.top, newSession ? 14 : 10).allowsHitTesting(false)
+                    } else if model.designStarting, model.draft == DesignWords.startDraft {
+                        // After `Design `: what to name (run-fixes.md §6). The typed words are laid out unseen in front of it.
+                        (Text(DesignWords.startDraft).foregroundColor(.clear) + Text(DesignWords.startPlaceholder).foregroundColor(Brand.muted.opacity(0.8)))
+                            .font(.system(size: Size.chat))
                             .padding(.horizontal, newSession ? 16 : 14).padding(.top, newSession ? 14 : 10).allowsHitTesting(false)
                     }
                 }
@@ -994,6 +1024,8 @@ struct NewSessionView: View {
                 ForEach(suggestions, id: \.self) { text in
                     Button(text) { model.draft = text }.buttonStyle(SuggestionStyle())
                 }
+                // Start a design: the box reads `Design `, marked as design work (run-fixes.md §6).
+                Button(DesignWords.startDesign) { model.startDesign() }.buttonStyle(SuggestionStyle())
             }
             Spacer()
             Spacer()

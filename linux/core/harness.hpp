@@ -150,6 +150,22 @@ constexpr const char* kLineLabel = "Context compacted";
 std::string line(int before, int after);
 /// About how many tokens the messages take: four characters a token, as the prompt the model is sent next.
 int estimate_tokens(const std::vector<ChatMessage>& messages);
+// docs/design/run-fixes.md §3, like Claude Code: before a summary, old tool results are cleared.
+/// The newest tool results that are never cleared.
+constexpr size_t kKeptResults = 8;
+/// A result this long or shorter stays as it is.
+constexpr size_t kClearAbove = 300;
+/// Clearing alone is enough when the prompt is then under this share of the window: no summary is asked for.
+constexpr double kClearedEnough = 0.6;
+/// The thread's line for a compaction that only cleared old results.
+constexpr const char* kClearedLine = "Cleared old tool results to make room";
+/// What a cleared result says: "[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need
+/// it.]", naming the tool and its main argument.
+std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines);
+/// Replaces each tool result older than the newest kKeptResults and longer than kClearAbove characters with
+/// cleared_text. Edits and writes keep their first line. The user's messages, the model's words, the plan and the
+/// user's answers are never cleared. Returns how many results changed.
+size_t clear_old_results(std::vector<ChatMessage>& messages);
 /// The note the kept messages start with after keep_newest.
 constexpr const char* kKeptNewest = "Earlier steps of this conversation were archived without a summary, because summarizing them failed. Read files again if you need them.";
 

@@ -280,12 +280,9 @@ struct LibraryDetail: View {
         let url = URL(fileURLWithPath: item.path)
         var list: [(name: String, bytes: Int64)] = ModelMemory.parts(of: url).map { (name: $0.lastPathComponent, bytes: ModelMemory.size($0)) }
         if list.isEmpty { list = [(url.lastPathComponent, item.bytes)] }
-        if !item.transformers {
-            let folder = url.deletingLastPathComponent()
-            let siblings = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-            for name in siblings.sorted() where name.lowercased().hasPrefix("mmproj") && name.lowercased().hasSuffix(".gguf") {
-                list.append((name, ModelMemory.size(folder.appendingPathComponent(name))))
-            }
+        // The projector it starts with, beside it or one folder up (run-fixes.md §4).
+        if let projector = item.projector {
+            list.append((projector.lastPathComponent, ModelMemory.size(projector)))
         }
         return list
     }

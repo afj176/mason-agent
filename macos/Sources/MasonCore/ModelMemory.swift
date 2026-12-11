@@ -451,10 +451,19 @@ public enum ModelMemory {
             profile.fileType = fileType
             return profile
         }
-        guard architectures.contains(architecture) else { return unavailable(unsupportedArchitecture) }
         func number(_ key: String, _ fallback: Double = 0) -> Double {
             guard case .number(let n)? = values[architecture + "." + key], n.isFinite, n > 0 else { return fallback }
             return n
+        }
+        // An architecture without a formula of its own is estimated from the header fields it has (run-fixes.md §3).
+        guard architectures.contains(architecture) else {
+            guard !architecture.isEmpty, var generic = headerEstimate(architecture, values: values, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel) else {
+                return unavailable(unsupportedArchitecture)
+            }
+            generic.parameterCount = parameterCount
+            generic.chatTemplate = chatTemplate
+            generic.fileType = fileType
+            return generic
         }
         let layers = number("block_count"), heads = number("attention.head_count"), kvHeads = number("attention.head_count_kv", heads), hidden = number("embedding_length")
         let keyLength = number("attention.key_length", heads > 0 ? hidden / heads : 0), valueLength = number("attention.value_length", keyLength)
@@ -489,6 +498,52 @@ public enum ModelMemory {
         profile.chatTemplate = chatTemplate
         profile.fileType = fileType
         return profile
+    }
+
+    /// The context memory of any architecture from the header fields that exist (run-fixes.md §3): `block_count`,
+    /// `attention.head_count_kv`, `attention.key_length` / `value_length` (or `embedding_length` / `head_count`). Attention
+    /// layers keep FP16 keys and values for every token; recurrent or state-space layers keep a fixed state and no
+    /// per-token cache. nil when the fields are missing: then there is no estimate and the measured rule decides
+    /// (ContextAdvice.fits).
+    static func headerEstimate(_ architecture: String, values: [String: Value], weights: Double, capacity: Int, declared: Bool, sizeLabel: String) -> ModelMemoryProfile? {
+        func number(_ key: String) -> Double? {
+            guard case .number(let n)? = values[architecture + "." + key], n.isFinite, n > 0 else { return nil }
+            return n
+        }
+        guard let layers = number("block_count"), layers <= 1000, layers == layers.rounded(.down) else { return nil }
+        let recurrentFields = values.keys.contains { $0.hasPrefix(architecture + ".ssm.") }
+        let heads = number("attention.head_count"), hidden = number("embedding_length")
+        let extra = min(8, (number("nextn_predict_layers") ?? 0).rounded(.down)), trunk = max(1, layers - extra)
+        var attention = trunk, recurrent = 0.0
+        var kvPerLayer = 0.0
+        if let kvHeads = number("attention.head_count_kv") ?? heads {
+            let perHead = heads.flatMap { h in hidden.map { $0 / h } }
+            guard kvHeads <= 1024, let keyLength = number("attention.key_length") ?? perHead, keyLength <= 8192 else { return nil }
+            let valueLength = number("attention.value_length") ?? keyLength
+            guard valueLength <= 8192 else { return nil }
+            kvPerLayer = kvHeads * (keyLength + valueLength) * 2
+            // A hybrid keeps one attention layer in every full_attention_interval; the others are recurrent.
+            if let interval = number("full_attention_interval"), interval >= 1, interval <= trunk {
+                attention = (trunk / interval).rounded(.down); recurrent = trunk - attention
+            }
+        } else if recurrentFields {
+            // A state-space model with no attention heads keeps no per-token cache at all.
+            attention = 0; recurrent = trunk
+        } else {
+            return nil
+        }
+        // The fixed state of the recurrent layers, two FP32 copies, when the header says its size.
+        var stateBytes = 0.0
+        if recurrent > 0, let size = number("ssm.state_size"), let inner = number("ssm.inner_size"), size <= 4096, inner <= 1_000_000 {
+            let kernel = number("ssm.conv_kernel") ?? 1
+            stateBytes = recurrent * (size * inner + max(0, kernel - 1) * inner) * 4 * 2
+        }
+        let cached = attention + (attention > 0 ? extra : 0)
+        var basis = "Estimated from the GGUF header: \(Int(cached)) attention layer\(cached == 1 ? "" : "s") keep FP16 keys and values for each token"
+        if recurrent > 0 { basis += "; \(Int(recurrent)) recurrent layer\(recurrent == 1 ? "" : "s") keep no per-token cache" }
+        basis += "; prompt batches of 2,048 tokens"
+        return ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: cached * kvPerLayer, workspaceBytes: gib * 0.75 + batchBytes() + stateBytes,
+                                  maxContext: capacity, contextDeclared: declared, architecture: architecture, basis: basis, sizeLabel: sizeLabel)
     }
 
     /// A Transformers folder: safetensors headers for the weights and config.json for the attention geometry.

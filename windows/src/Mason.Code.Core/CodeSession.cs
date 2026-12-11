@@ -54,6 +54,13 @@ public sealed class CodeTurn
     public CodeDesignComment[]? SubmittedDesign { get; set; }
     /// <summary>Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).</summary>
     public List<string>? Steering { get; set; }
+    /// <summary>run-fixes.md §2: for each of <see cref="Steering"/>, how many turns the session had when the model was given
+    /// it, so the thread shows it between the replies it came between.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<int>? SteeringAt { get; set; }
+    /// <summary>run-fixes.md §1: how long the model thought before this reply, for "Thought for 12s"; null when not recorded.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ThoughtSeconds { get; set; }
     /// <summary>The built-in skills Mason added to this request's context (harness-like-codex-claude.md §2), so the run
     /// record can say which were added.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -270,6 +277,10 @@ public sealed class CodeSession
     public List<CodeMessage> Messages { get; set; } = [];
     public bool AutomaticCompaction { get; set; } = true;
     public List<CodeCheckpoint> Checkpoints { get; set; } = [];
+    /// <summary>run-fixes.md §3: tool results in messages before this index are sent cleared ("[Cleared to save room: …]")
+    /// when they are long; the journal keeps them whole. Only moves forward.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int ClearedResultsBefore { get; set; }
     public int? PromptTokens { get; set; }
     public int? ContextTokens { get; set; }
     public List<CodeActivity> Activities { get; set; } = [];
@@ -316,7 +327,7 @@ public sealed class CodeSession
     {
         Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; RepeatStop = from.RepeatStop; Updated = from.Updated;
         Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
-        Checkpoints = from.Checkpoints; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
+        Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
         Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
     }

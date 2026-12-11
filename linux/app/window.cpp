@@ -670,7 +670,22 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     placeholder->set_margin_start(14);
     placeholder->set_margin_top(12);
     placeholder->set_can_target(false);
-    draft_.get_buffer()->signal_changed().connect([this, placeholder] { placeholder->set_visible(draft_.get_buffer()->get_char_count() == 0); });
+    // After Start a design's "Design ": "a page, a screen, an app or a logo" in the hint's colour, after the typed word
+    // (docs/design/run-fixes.md §6). The word itself is drawn see-through so the hint lines up after the cursor.
+    auto* start_hint = Gtk::make_managed<Gtk::Label>();
+    start_hint->set_markup("<span alpha=\"1\">" + Glib::Markup::escape_text(design::kStartDraft) + "</span>" + Glib::Markup::escape_text(design::kStartPlaceholder));
+    start_hint->add_css_class("composer-hint");
+    start_hint->add_css_class("composer-start-hint");
+    start_hint->set_halign(Gtk::Align::START);
+    start_hint->set_valign(Gtk::Align::START);
+    start_hint->set_margin_start(14);
+    start_hint->set_margin_top(12);
+    start_hint->set_can_target(false);
+    start_hint->set_visible(false);
+    draft_.get_buffer()->signal_changed().connect([this, placeholder, start_hint] {
+        placeholder->set_visible(draft_.get_buffer()->get_char_count() == 0);
+        start_hint->set_visible(design::start_placeholder_shows(draft_.get_buffer()->get_text()));
+    });
     draft_.set_top_margin(12);
     draft_.set_left_margin(14);
     draft_.set_right_margin(14);
@@ -678,6 +693,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     auto* draft_overlay = Gtk::make_managed<Gtk::Overlay>();
     draft_overlay->set_child(*draft_scroll);
     draft_overlay->add_overlay(*placeholder);
+    draft_overlay->add_overlay(*start_hint);
     comments_.set_visible(false);
     auto* pill_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
     pill_row->set_margin_start(10);
@@ -2041,6 +2057,13 @@ Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
 
 Gtk::Widget* MainWindow::answer_widget(const std::string& text) { return answer_view(text); }
 
+void MainWindow::start_a_design() {
+    auto buffer = draft_.get_buffer();
+    buffer->set_text(design::kStartDraft);
+    buffer->place_cursor(buffer->end());
+    draft_.grab_focus();
+}
+
 Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activity>& activities, LiveView* live_view, bool* has_card) {
     const bool live = live_view != nullptr;
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
@@ -2113,12 +2136,18 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         return box;
     }
     if (!activities.empty() || !turn.notes.empty()) box->append(*worked_line(turn, activities, false));
-    // The thinking that led to the reply stays in the conversation, open above it, headed "Thought" (as Codex and
-    // Claude show it, and Windows). Its header folds it.
+    // The thinking that led to the reply stays in the conversation above it, folded (docs/design/run-fixes.md §1):
+    // "Thought for 12s", or "Thought" when its time was not kept. Its header opens it.
     for (const TurnNote& note : turn.notes) {
         if (note.kind != "thinking" || note.at < turn.first_activity + activities.size() || trim(note.text).empty()) continue;
         auto* thought = Gtk::make_managed<Gtk::Expander>();
-        auto* header = Gtk::make_managed<Gtk::Label>(reasoning::kCaption);
+        live::Item shown;
+        shown.kind = live::ItemKind::Thinking;
+        shown.state = "completed";
+        shown.replayed = true;
+        shown.ended = live::Clock::now();
+        shown.started = shown.ended - std::chrono::seconds(note.seconds);
+        auto* header = Gtk::make_managed<Gtk::Label>(live::thinking_header(shown, shown.ended));
         header->add_css_class("dim-label");
         thought->set_label_widget(*header);
         auto* words = Gtk::make_managed<Gtk::Label>(trim(note.text));
@@ -2128,7 +2157,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         words->set_selectable(true);
         words->add_css_class("dim-label");
         thought->set_child(*words);
-        thought->set_expanded(true);
+        thought->set_expanded(live::kThinkingStartsOpen);
         thought->add_css_class("thinking-row");
         gtk_accessible_update_property(GTK_ACCESSIBLE(thought->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Thought. Fold or show the thinking", -1);
         box->append(*thought);
@@ -2404,6 +2433,12 @@ void MainWindow::refresh_transcript() {
                 });
                 new_suggestions_.append(*chip);
             }
+            // A way into a new design (docs/design/run-fixes.md §6).
+            auto* design_chip = Gtk::make_managed<Gtk::Button>(design::kStartLabel);
+            design_chip->add_css_class("suggestion-chip");
+            design_chip->set_tooltip_text("Ask Mason to design a page, a screen, an app or a logo");
+            design_chip->signal_clicked().connect([this] { start_a_design(); });
+            new_suggestions_.append(*design_chip);
         }
     }
     if (!session) {
@@ -2449,7 +2484,8 @@ void MainWindow::refresh_transcript() {
             const size_t end = last ? session->activities.size() : session->turns[i + 1].first_activity;
             if (start <= end && end <= session->activities.size()) activities.assign(session->activities.begin() + static_cast<std::ptrdiff_t>(start), session->activities.begin() + static_cast<std::ptrdiff_t>(end));
         }
-        std::string print = live ? "live" : "done|" + shared;
+        // A live turn is drawn again only when a steering message joined it, so its bubble shows under the request.
+        std::string print = live ? "live|" + std::to_string(turn.steering.size()) : "done|" + shared;
         if (!live) {
             print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
                      std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" + steps_print(turn) : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "");
@@ -2493,7 +2529,8 @@ void MainWindow::refresh_transcript() {
     const std::optional<EndingStyle> look = session->ending ? ending_style(session->ending->code) : std::nullopt;
     const bool compacting = running_here && controller_.live_turn_id.empty();
     const std::string tail = std::string(controller_.running ? "r" : "-") + (last_card ? "c" : "-") + (compacting ? "k" : "-") + session->state + "|" + session->detail + "|" +
-                             (session->ending ? session->ending->code : "") + "|" + session->suggested_note + (notes_.size() >= project_notes::kLimit ? "full" : "") + std::to_string(session->turns.size());
+                             (session->ending ? session->ending->code : "") + "|" + session->suggested_note + (notes_.size() >= project_notes::kLimit ? "full" : "") + std::to_string(session->turns.size()) +
+                             "|" + (running_here ? join(controller_.waiting_steers.messages(), "\x1f") : "");
     if (tail != tail_shown_) {
         tail_shown_ = tail;
         clear(thread_tail_);
@@ -2504,6 +2541,27 @@ void MainWindow::refresh_transcript() {
         }
         // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
         if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) thread_tail_.append(*suggestion_widget(session->suggested_note));
+        // A message sent during the run shows at once as the user's bubble, with "Mason reads this at its next step"
+        // under it until the model is given it (docs/design/run-fixes.md §2).
+        if (running_here) {
+            for (const std::string& waiting : controller_.waiting_steers.messages()) {
+                auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+                column->set_halign(Gtk::Align::END);
+                column->set_margin_bottom(8);
+                auto* bubble = text_label(waiting);
+                bubble->add_css_class("request-bubble");
+                bubble->set_halign(Gtk::Align::END);
+                bubble->set_max_width_chars(60);
+                bubble->set_xalign(0);
+                auto* caption = Gtk::make_managed<Gtk::Label>(live::kSteerCaption);
+                caption->add_css_class("caption");
+                caption->add_css_class("dim-label");
+                caption->set_halign(Gtk::Align::END);
+                column->append(*bubble);
+                column->append(*caption);
+                thread_tail_.append(*column);
+            }
+        }
         if (compacting) {
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
             row->add_css_class("activity-line");

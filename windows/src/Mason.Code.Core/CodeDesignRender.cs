@@ -7,7 +7,13 @@ using Microsoft.Playwright;
 namespace Mason.Code;
 
 /// <summary>What view_design saw: the report text the model reads and the picture (base64 PNG).</summary>
-public sealed record DesignView(string Text, string Png, IReadOnlyList<string> Console, IReadOnlyList<string> Overflow, IReadOnlyList<string> Blocked, int Width, int Height);
+public sealed record DesignView(string Text, string Png, IReadOnlyList<string> Console, IReadOnlyList<string> Overflow, IReadOnlyList<string> Blocked, int Width, int Height)
+{
+    /// <summary>"What it shows": the frame (or the region and what is inside it) in words, from the same render.</summary>
+    public string Described { get; init; } = "";
+    /// <summary>"No element matches … Looked at the whole frame." when the region matched nothing; else null.</summary>
+    public string? Missed { get; init; }
+}
 
 /// <summary>What an export wrote.</summary>
 public sealed record DesignExport(IReadOnlyList<string> Files, int Pages)
@@ -22,7 +28,11 @@ public sealed record DesignExport(IReadOnlyList<string> Files, int Pages)
 public static class CodeDesignRender
 {
     const string Origin = "https://design.mason.invalid";
-    const string Policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'";
+    /// <summary>run-fixes.md §5.3: everything from the frame's own origin loads (@import, url(), links, fonts, pictures and
+    /// fetches of local files); only what would leave it is stopped.</summary>
+    const string Policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; worker-src 'none'";
+    /// <summary>The origin frames are served from; never listed as blocked.</summary>
+    public static string FrameOrigin => Origin;
     static readonly Dictionary<string, string> Types = new(StringComparer.OrdinalIgnoreCase)
     {
         [".html"] = "text/html", [".htm"] = "text/html", [".js"] = "text/javascript", [".mjs"] = "text/javascript", [".css"] = "text/css",
@@ -32,16 +42,39 @@ public static class CodeDesignRender
     };
     public static string Mime(string path) => Types.TryGetValue(Path.GetExtension(path), out var t) ? t : "application/octet-stream";
 
-    /// <summary>Lists elements wider than the frame, outermost first, as "{selector} is {N}px wider than the frame".</summary>
+    /// <summary>run-fixes.md §5.1: lists elements whose visible part is past the frame, outermost first, as "{selector} is
+    /// {N}px wider than the frame". Each box is first cut by every ancestor that clips (overflow hidden, clip, auto or
+    /// scroll, and clip-path: inset); hidden, transparent and empty boxes never count.</summary>
     const string OverflowScript = """
         (width) => {
           const out = [], seen = [];
           const name = e => { if (e.id) return '#' + e.id; let s = e.tagName.toLowerCase(); const c = String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className || '').trim().split(/\s+/).filter(Boolean)[0]; if (c) s += '.' + c; return s; };
+          const px = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
+          const clipOf = (a, st, r) => {
+            let x0 = r.left, x1 = r.right, cut = false;
+            if (/(hidden|clip|auto|scroll)/.test(st.overflowX) || /(hidden|clip|auto|scroll)/.test(st.overflow)) cut = true;
+            const m = /^inset\(([^)]*)\)/.exec(st.clipPath || '');
+            if (m) { const p = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/); const top = p[0], right = p[1] ?? top, left = p[3] ?? right;
+              const v = (s, w) => s && s.endsWith('%') ? w * px(s) / 100 : px(s);
+              x0 = Math.max(x0, r.left + v(left, r.width)); x1 = Math.min(x1, r.right - v(right, r.width)); cut = true; }
+            return cut ? [x0, x1] : null;
+          };
           for (const e of document.querySelectorAll('body *')) {
             if (out.length >= 12) break;
-            const r = e.getBoundingClientRect(); if (r.width === 0 && r.height === 0) continue;
-            const st = getComputedStyle(e); if (st.position === 'fixed' && r.right <= width + 1) continue;
-            const over = Math.round(Math.max(r.right - width, -r.left));
+            const st = getComputedStyle(e);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') continue;
+            const r = e.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) continue;
+            if (st.position === 'fixed' && r.right <= width + 1) continue;
+            let x0 = r.left, x1 = r.right, faded = false;
+            for (let a = e; a && a !== document.documentElement; a = a.parentElement) {
+              const s = a === e ? st : getComputedStyle(a);
+              if (px(s.opacity) === 0 && s.opacity !== '') { faded = true; break; }
+              if (a === e) continue;
+              if (s.position === 'fixed') break;
+              const c = clipOf(a, s, a.getBoundingClientRect()); if (c) { x0 = Math.max(x0, c[0]); x1 = Math.min(x1, c[1]); }
+            }
+            if (faded || x1 - x0 <= 0) continue;
+            const over = Math.round(Math.max(x1 - width, -x0));
             if (over <= 1) continue;
             if (seen.some(p => p.contains(e))) continue;
             seen.push(e); out.push(name(e) + ' is ' + over + 'px wider than the frame');
@@ -50,20 +83,34 @@ public static class CodeDesignRender
         }
         """;
 
-    /// <summary>A short description for models that do not read images: the visible text by region, with colours.</summary>
+    /// <summary>A short description for models that do not read images: the visible text by region, with colours.
+    /// run-fixes.md §5.2, §5.4: with a region, only that element and what is inside it, its own size and position first;
+    /// aria-hidden decoration with a visible box is listed and marked "(decoration)".</summary>
     const string DescribeScript = """
-        () => {
+        (region) => {
           const lines = [], bg = e => getComputedStyle(e).backgroundColor;
           const body = document.body; if (!body) return '';
-          lines.push('Page background ' + (bg(body) === 'rgba(0, 0, 0, 0)' ? bg(document.documentElement) : bg(body)) + ', text ' + getComputedStyle(body).color + ', font ' + getComputedStyle(body).fontFamily.split(',')[0]);
-          const blocks = Array.from(document.querySelectorAll('header,nav,main,section,article,aside,footer,form,h1,h2,h3,button,a,img,svg,input')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).slice(0, 40);
-          for (const e of blocks) {
-            const r = e.getBoundingClientRect(), t = String(e.innerText || e.getAttribute('alt') || e.getAttribute('aria-label') || e.value || '').trim().replace(/\s+/g, ' ').slice(0, 70);
-            lines.push(e.tagName.toLowerCase() + ' at ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + '×' + Math.round(r.height) + (t ? ' "' + t + '"' : '') + (bg(e) !== 'rgba(0, 0, 0, 0)' ? ' on ' + bg(e) : ''));
-          }
+          let root = null;
+          if (region) { try { root = document.querySelector(region); } catch (e) { root = null; } }
+          const box = e => { const r = e.getBoundingClientRect(); return Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + '×' + Math.round(r.height); };
+          const shown = e => { const r = e.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const s = getComputedStyle(e); return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) !== 0; };
+          const decoration = e => !!e.closest('[aria-hidden="true"]');
+          const words = e => String(e.innerText || e.getAttribute('alt') || e.getAttribute('aria-label') || e.value || '').trim().replace(/\s+/g, ' ').slice(0, 70);
+          const line = e => { const t = words(e); return e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + ' at ' + box(e) + (t ? ' "' + t + '"' : '') + (bg(e) !== 'rgba(0, 0, 0, 0)' ? ' on ' + bg(e) : '') + (decoration(e) ? ' (decoration)' : ''); };
+          if (root) {
+            const c = String(root.className && root.className.baseVal !== undefined ? root.className.baseVal : root.className || '').trim().split(/\s+/).filter(Boolean)[0];
+            lines.push(region + ' (' + root.tagName.toLowerCase() + (c ? '.' + c : '') + ') at ' + box(root) + (bg(root) !== 'rgba(0, 0, 0, 0)' ? ' on ' + bg(root) : '') + (decoration(root) ? ' (decoration)' : ''));
+          } else lines.push('Page background ' + (bg(body) === 'rgba(0, 0, 0, 0)' ? bg(document.documentElement) : bg(body)) + ', text ' + getComputedStyle(body).color + ', font ' + getComputedStyle(body).fontFamily.split(',')[0]);
+          const scope = root || document;
+          const blocks = Array.from(scope.querySelectorAll('header,nav,main,section,article,aside,footer,form,h1,h2,h3,p,button,a,img,svg,input,[aria-hidden="true"]'))
+            .filter(e => shown(e) && !(e.parentElement && e.parentElement.closest('svg') && e.tagName.toLowerCase() !== 'svg'))
+            .slice(0, root ? 30 : 40);
+          for (const e of blocks) lines.push((root ? '  ' : '') + line(e));
           return lines.join('\n');
         }
         """;
+    /// <summary>What view_design says when <c>region</c> matches nothing; the whole frame is looked at instead.</summary>
+    public static string NoRegion(string region) => "No element matches " + region + ". Looked at the whole frame.";
 
     sealed record Visit(IPage Page, IBrowserContext Context, List<string> Console, List<string> Blocked);
 
@@ -80,7 +127,6 @@ public static class CodeDesignRender
     static async Task<T> Open<T>(IBrowser browser, string workspace, string frame, int width, int height, float scale, Func<Visit, Task<T>> act, CancellationToken ct, string? body = null)
     {
         var scope = new CodeWorkspace(workspace);
-        var folder = CodeDesign.FolderOf(workspace) ?? CodeDesign.Folder;
         await using var context = await browser.NewContextAsync(new() { Offline = true, ServiceWorkers = ServiceWorkerPolicy.Block, AcceptDownloads = false,
             ViewportSize = new() { Width = width, Height = height }, DeviceScaleFactor = scale });
         var blocked = new List<string>(); var console = new List<string>();
@@ -95,8 +141,11 @@ public static class CodeDesignRender
                 if (uri.GetLeftPart(UriPartial.Authority) != Origin) throw new UnauthorizedAccessException(url);
                 var relative = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
                 if (body != null && relative == "__mason_pages.html") { await route.FulfillAsync(new() { Status = 200, Body = body, ContentType = "text/html", Headers = new Dictionary<string, string> { ["Content-Security-Policy"] = Policy } }); return; }
-                if (!CodeDesign.Normalize(relative).StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase)) throw new UnauthorizedAccessException(relative);
-                var full = scope.Resolve(relative);
+                // run-fixes.md §5.3: any project file on the frame's own origin loads, however it is referenced (a
+                // stylesheet one folder up, an @import, a font); a missing one is a 404, never "blocked".
+                string full;
+                try { full = scope.Resolve(relative); }
+                catch (CodeWorkspacePathException) { await route.FulfillAsync(new() { Status = 404, Body = "" }); return; }
                 if (!File.Exists(full)) { await route.FulfillAsync(new() { Status = 404, Body = "" }); return; }
                 var bytes = await File.ReadAllBytesAsync(full, ct);
                 if (Interlocked.Add(ref served, bytes.Length) > 48 * 1024 * 1024) throw new InvalidDataException("budget");
@@ -105,16 +154,17 @@ public static class CodeDesignRender
             }
             catch (Exception e) when (e is UnauthorizedAccessException or CodeWorkspacePathException or InvalidDataException or UriFormatException)
             {
-                lock (blocked) if (blocked.Count < 20 && !blocked.Contains(url)) blocked.Add(url);
+                // Only a request leaving the frame's origin is listed as blocked.
+                if (!url.StartsWith(Origin + "/", StringComparison.OrdinalIgnoreCase)) lock (blocked) if (blocked.Count < 20 && !blocked.Contains(url)) blocked.Add(url);
                 try { await route.AbortAsync(); } catch (PlaywrightException) { }
             }
         });
         // The policy stops a network fetch before it is requested; the page reports each one so it is named.
-        await context.AddInitScriptAsync("document.addEventListener('securitypolicyviolation',e=>{const u=String(e.blockedURI||'');if(/^(https?|wss?|ftp):/i.test(u))console.debug('__mason_blocked '+u);});");
+        await context.AddInitScriptAsync("document.addEventListener('securitypolicyviolation',e=>{const u=String(e.blockedURI||'');if(/^(https?|wss?|ftp):/i.test(u)&&!u.startsWith(location.origin+'/'))console.debug('__mason_blocked '+u);});");
         var page = await context.NewPageAsync();
         page.Dialog += async (_, d) => { try { await d.DismissAsync(); } catch (PlaywrightException) { } };
         page.Console += (_, m) => {
-            if (m.Text.StartsWith("__mason_blocked ", StringComparison.Ordinal)) { var u = m.Text[16..]; lock (blocked) if (blocked.Count < 20 && !blocked.Contains(u)) blocked.Add(u); return; } if (m.Type is "error" or "warning" && !m.Text.Contains("net::ERR", StringComparison.Ordinal) && !m.Text.Contains("Content Security Policy", StringComparison.Ordinal)) lock (console) if (console.Count < 20) console.Add(m.Type + ": " + (m.Text.Length > 300 ? m.Text[..300] + "…" : m.Text)); };
+            if (m.Text.StartsWith("__mason_blocked ", StringComparison.Ordinal)) { var u = m.Text[16..]; if (u.StartsWith(Origin + "/", StringComparison.OrdinalIgnoreCase)) return; lock (blocked) if (blocked.Count < 20 && !blocked.Contains(u)) blocked.Add(u); return; } if (m.Type is "error" or "warning" && !m.Text.Contains("net::ERR", StringComparison.Ordinal) && !m.Text.Contains("Content Security Policy", StringComparison.Ordinal)) lock (console) if (console.Count < 20) console.Add(m.Type + ": " + (m.Text.Length > 300 ? m.Text[..300] + "…" : m.Text)); };
         page.PageError += (_, m) => { lock (console) if (console.Count < 20) console.Add("error: " + m.Split('\n')[0]); };
         // A busy computer can take several seconds over a screenshot; a frame that never draws still ends.
         page.SetDefaultTimeout(20000);
@@ -150,32 +200,42 @@ public static class CodeDesignRender
         {
             string[] overflow = [];
             try { overflow = JsonSerializer.Deserialize<string[]>(await visit.Page.EvaluateAsync<string>(OverflowScript, w)) ?? []; } catch (PlaywrightException) { }
-            byte[] png;
+            byte[]? png = null; string? missed = null; string? described = null;
             if (region is { Length: > 0 })
             {
-                try { png = await visit.Page.Locator(region).First.ScreenshotAsync(new() { Type = ScreenshotType.Png, Timeout = 4000 }); }
-                catch (PlaywrightException) { throw new ArgumentException("region " + region + " matches nothing in " + path + "."); }
+                // run-fixes.md §5.2: the picture is cropped to the element's box; a selector that matches nothing looks at
+                // the whole frame and says so.
+                bool matches;
+                try { matches = await visit.Page.EvaluateAsync<bool>("(s) => { try { return !!document.querySelector(s); } catch (e) { return false; } }", region); }
+                catch (PlaywrightException) { matches = false; }
+                if (matches)
+                    try { png = await visit.Page.Locator(region).First.ScreenshotAsync(new() { Type = ScreenshotType.Png, Timeout = 4000 }); }
+                    catch (PlaywrightException) { matches = false; }
+                if (!matches) missed = NoRegion(region);
             }
-            else png = await visit.Page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
+            png ??= await visit.Page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
+            try { described = await visit.Page.EvaluateAsync<string>(DescribeScript, missed == null ? region ?? "" : ""); } catch (PlaywrightException) { }
             string[] console, blocked;
             lock (visit.Console) console = visit.Console.ToArray();
             lock (visit.Blocked) blocked = visit.Blocked.ToArray();
             var text = new StringBuilder();
             text.Append(path).Append(" · ").Append(w).Append('×').Append(h).Append('\n');
+            if (missed != null) text.Append(missed).Append('\n');
             text.Append(console.Length == 0 ? "Console: none\n" : "Console:\n" + string.Concat(console.Select(c => "  " + c + "\n")));
             text.Append(overflow.Length == 0 ? "Overflow: none" : "Overflow:\n" + string.Join("\n", overflow.Select(o => "  " + o)));
             foreach (var url in blocked) text.Append('\n').Append("Blocked: ").Append(url).Append(" (frames load only local files)");
-            return new DesignView(text.ToString(), Convert.ToBase64String(png), console, overflow, blocked, w, h);
+            return new DesignView(text.ToString(), Convert.ToBase64String(png), console, overflow, blocked, w, h) { Described = described ?? "", Missed = missed };
         }, ct);
     }
 
-    /// <summary>For models that do not read images: what the frame shows, region by region.</summary>
-    public static async Task<string> Describe(string workspace, string path, CancellationToken ct)
+    /// <summary>For models that do not read images: what the frame shows, region by region; with <paramref name="region"/>,
+    /// only that element and what is inside it.</summary>
+    public static async Task<string> Describe(string workspace, string path, CancellationToken ct, string? region = null)
     {
         var (w, h) = SizeOf(workspace, path, null);
         return await WithFrame(workspace, path, w, h, 1, async visit =>
         {
-            try { return await visit.Page.EvaluateAsync<string>(DescribeScript); } catch (PlaywrightException) { return ""; }
+            try { return await visit.Page.EvaluateAsync<string>(DescribeScript, region ?? ""); } catch (PlaywrightException) { return ""; }
         }, ct);
     }
 

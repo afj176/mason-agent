@@ -77,6 +77,32 @@ private:
     int phrase_kind_ = -1;
 };
 
+/// Thinking starts folded, live and finished, in Code and Chat (docs/design/run-fixes.md §1): the one-line header
+/// alone, opened by clicking it, like Codex and Claude.
+constexpr bool kThinkingStartsOpen = false;
+/// A thinking row's header: `Thinking · 12s` while it runs, `Thought for 12s` once it ends, and `Thought`
+/// (reasoning::kCaption) for thinking drawn again from a reply whose time was not kept.
+std::string thinking_header(const Item& item, Clock::time_point now = Clock::now());
+
+/// docs/design/run-fixes.md §2: the caption under a message sent during a run until the model has been given it.
+inline constexpr const char* kSteerCaption = "Mason reads this at its next step";
+/// Messages sent while a run works that the model has not been given yet, shown in the thread at once.
+class Waiting {
+public:
+    void sent(const std::string& text);
+    /// The model was given the message (Steered), or it became the next request (FollowUp): it leaves the list.
+    /// Returns true when one left.
+    bool given(const std::string& text);
+    /// Applies an engine event: Steered and FollowUp give their text.
+    bool apply(const AgentEvent& event);
+    /// The run ended: whatever is left is queued as the next request, so no caption stays.
+    void clear() { messages_.clear(); }
+    const std::vector<std::string>& messages() const { return messages_; }
+
+private:
+    std::vector<std::string> messages_;
+};
+
 /// A finished request's items as they were shown live: its thinking, text before tool calls, checks and activities,
 /// in order. `activities` are the request's own, starting at `turn.first_activity`. The answer is not an item.
 Turn replay(const mason::Turn& turn, const std::vector<Activity>& activities);

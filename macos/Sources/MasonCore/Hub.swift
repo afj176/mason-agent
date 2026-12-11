@@ -279,6 +279,10 @@ public struct HubRepository: Equatable {
     public var tags: [String] = []
     /// What the Hugging Face entry declares before anything is downloaded.
     public var declared: DeclaredAbilities? = nil
+    /// A repository whose pipeline tag is image-text-to-text: a download of a build also gets its projector (run-fixes.md §4).
+    public var readsImages: Bool { task.lowercased() == "image-text-to-text" }
+    /// The projector a download of a build of this repository brings along, when it reads images.
+    public var projectorForDownload: HubBuild? { readsImages ? ModelPicks.projector(builds) : nil }
 
     /// Best quality first; the first single-file build that fits the memory budget.
     public func suggested(budget: Int64 = MemoryFit.budgetBytes) -> HubBuild? {

@@ -643,6 +643,7 @@ json to_json(const ModelRecord& record) {
         contexts[std::to_string(tokens)] = {{"starts", context.starts}, {"startFailures", context.start_failures}, {"lastStartError", context.last_start_error},
                                             {"memoryGiB", context.memory_gib ? json(*context.memory_gib) : json(nullptr)}, {"runs", context.runs},
                                             {"peakPromptTokens", context.peak_prompt_tokens}, {"compactions", context.compactions}, {"ranOutOfRoom", context.ran_out_of_room}};
+        if (context.cleared > 0) contexts[std::to_string(tokens)]["cleared"] = context.cleared;
     }
     json result = {{"name", record.name},
             {"jobs", {{"coding", {{"runs", record.coding.runs}, {"completed", record.coding.completed}, {"stopped", record.coding.stopped}, {"failed", record.coding.failed}}},
@@ -705,6 +706,7 @@ ModelRecord from_json(const json& value) {
             context.runs = item.value("runs", 0);
             context.peak_prompt_tokens = item.value("peakPromptTokens", 0);
             context.compactions = item.value("compactions", 0);
+            context.cleared = item.value("cleared", 0);
             context.ran_out_of_room = item.value("ranOutOfRoom", 0);
             record.contexts[std::stoi(tokens)] = context;
         }
@@ -767,6 +769,7 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
         kept.runs += context.runs;
         kept.peak_prompt_tokens = std::max(kept.peak_prompt_tokens, context.peak_prompt_tokens);
         kept.compactions += context.compactions;
+        kept.cleared += context.cleared;
         kept.ran_out_of_room += context.ran_out_of_room;
     }
     into.updated = delta.updated.empty() ? now_iso() : delta.updated;
@@ -834,6 +837,7 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
         context.runs = 1;
         context.peak_prompt_tokens = turn.peak_prompt_tokens;
         context.compactions = turn.compactions;
+        context.cleared = turn.cleared;
         const bool full = session.detail.find("context is full") != std::string::npos;
         context.ran_out_of_room = turn.compactions > 3 || full ? 1 : 0;
     }
@@ -1000,6 +1004,46 @@ int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)
         if (size >= kAgentMinimum && size <= kSuggestedContextCap && size > best && fits(size)) best = size;
     }
     return best;
+}
+
+Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
+    const Recommendation fallback = recommend(profile, memory);
+    const int cap = std::min(profile.context_cap(), kSuggestedContextCap);
+    std::vector<int> sizes = ladder_steps(profile);
+    if (record) {
+        for (const auto& [tokens, at] : record->contexts) {
+            if (tokens > 0 && std::find(sizes.begin(), sizes.end(), tokens) == sizes.end()) sizes.push_back(tokens);
+        }
+    }
+    std::sort(sizes.rbegin(), sizes.rend());
+    const bool estimate = profile.estimated() && memory.usable();
+    for (int size : sizes) {
+        if (size > cap) continue;
+        const ContextRecord* at = nullptr;
+        if (record) {
+            const auto found = record->contexts.find(size);
+            if (found != record->contexts.end()) at = &found->second;
+        }
+        if (at && at->starts > 0) return {true, size, "Suggested: " + context_label(size) + " on GPU · started here before"};
+        if (at && at->start_failures > 0) continue;
+        if (estimate) {
+            if (assess(profile, memory, size).fit == Fit::Likely) return {true, size, "Suggested: " + context_label(size) + " on GPU · largest likely fit"};
+            continue;
+        }
+        // No estimate: the weights alone not fitting still means the CPU.
+        if (!fallback.gpu) break;
+        return {true, size, "Suggested: " + context_label(size) + " on GPU · memory measured when it starts"};
+    }
+    return fallback;
+}
+
+bool memory_failure(const std::string& error) {
+    const std::string lower = to_lower(error);
+    return lower.find("not enough gpu memory") != std::string::npos || lower.find("out of memory") != std::string::npos || lower.find("failed to allocate") != std::string::npos;
+}
+
+std::string stepped_down(int started, int failed) {
+    return "Started at " + context_label(started) + ": " + context_label(failed) + " did not fit in the graphics card's memory.";
 }
 
 bool too_small(int tokens, const ModelRecord* record) {

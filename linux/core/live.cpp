@@ -1,6 +1,8 @@
 #include "live.hpp"
 #include "computer.hpp"
+#include "step_out.hpp"
 
+#include <algorithm>
 #include <cctype>
 
 namespace mason::live {
@@ -351,6 +353,31 @@ std::string elapsed(int seconds) {
     char text[24];
     std::snprintf(text, sizeof text, "%dm %02ds", seconds / 60, seconds % 60);
     return text;
+}
+
+std::string thinking_header(const Item& item, Clock::time_point now) {
+    const int seconds = item.seconds(now);
+    if (item.running()) return "Thinking · " + elapsed(seconds);
+    // Thinking read back from the session: "Thought for 12s" when its time was kept, else "Thought".
+    if (item.replayed && seconds <= 0) return reasoning::kCaption;
+    return "Thought for " + elapsed(std::max(1, seconds));
+}
+
+void Waiting::sent(const std::string& text) {
+    const std::string trimmed = trim(text);
+    if (!trimmed.empty()) messages_.push_back(trimmed);
+}
+
+bool Waiting::given(const std::string& text) {
+    const auto found = std::find(messages_.begin(), messages_.end(), trim(text));
+    if (found == messages_.end()) return false;
+    messages_.erase(found);
+    return true;
+}
+
+bool Waiting::apply(const AgentEvent& event) {
+    if (event.kind != AgentEvent::Kind::Steered && event.kind != AgentEvent::Kind::FollowUp) return false;
+    return given(event.text);
 }
 
 // ---- Markdown blocks --------------------------------------------------------------------------------------------

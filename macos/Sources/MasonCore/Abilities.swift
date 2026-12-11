@@ -173,12 +173,9 @@ public enum ModelAbilities {
         var declared = header(model)
         declared.repository = model.repository
         declared.modelName = model.name
-        if !model.transformers {
-            let folder = URL(fileURLWithPath: model.path).deletingLastPathComponent()
-            let siblings = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-            if model.role != .projector, siblings.contains(where: { $0.lowercased().hasPrefix("mmproj") && $0.lowercased().hasSuffix(".gguf") }) {
-                declared.vision = true; declared.companion = true
-            }
+        // A projector beside the weights, or one folder up in a Hugging Face snapshot (run-fixes.md §4).
+        if !model.transformers, model.role != .projector, model.projector != nil {
+            declared.vision = true; declared.companion = true
         }
         // The card saved at download, else the card fetched once for a Hugging Face cache folder (models--org--name).
         if let card = DownloadRecords.card(for: model.path, home: home) ?? model.repository.flatMap({ HubCards.cached($0, home: home) }) {

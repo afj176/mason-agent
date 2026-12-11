@@ -117,9 +117,81 @@ public static class CodeContext
         });
     }
     static string Clip(string text, int max) => text.Length <= max ? text : text[..(max / 3)] + "\n[Middle omitted from context; full receipt retained in activity.]\n" + text[^(max * 2 / 3)..];
+    // ── run-fixes.md §3: clear old tool results before a summary, as Claude Code does ───────────────────────────────
+    /// <summary>The newest tool results kept whole; older ones longer than <see cref="ClearLongerThan"/> characters are cleared.</summary>
+    public const int KeepToolResults = 8, ClearLongerThan = 300;
+    /// <summary>When clearing alone brings the prompt under this share of the window, no summary is asked for.</summary>
+    public const int ClearedStopPercent = 60;
+    /// <summary>What a cleared result says in place of its output, naming the tool and its main argument.</summary>
+    public static string ClearedNote(string tool, string? argument, int lines) =>
+        "[Cleared to save room: " + tool + (string.IsNullOrWhiteSpace(argument) ? "" : " " + argument) + ", " + lines.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + (lines == 1 ? " line" : " lines") + ". Run it again if you need it.]";
+    /// <summary>Edits and writes keep their one-line result when cleared: what they changed stays known.</summary>
+    public static bool KeepsOneLine(string tool) => tool is "write_file" or "create_file" or "replace_file" or "edit_file" or "apply_edits" or "apply_patch" or "delete_file" or "move_file" or "rename_file" or "create_directory" or "undo_part";
+    /// <summary>Results that are never cleared: the plan and what the user answered.</summary>
+    static bool NeverCleared(string tool) => tool == CodePlanStep.Tool || tool is "ask_user" or "request_access";
+    static bool IsToolResult(CodeMessage m) => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal);
+    /// <summary>The index before which tool results may be cleared: the position of the oldest of the last
+    /// <see cref="KeepToolResults"/> tool results (0 when there are no more than that).</summary>
+    public static int ClearBoundary(IReadOnlyList<CodeMessage> messages)
+    {
+        int seen = 0;
+        for (int i = messages.Count - 1; i >= 0; i--)
+            if (IsToolResult(messages[i]) && ++seen == KeepToolResults) return i;
+        return 0;
+    }
+    /// <summary>The main argument of a call: its path, command, query, pattern, URL or selector, else its first text value.</summary>
+    static string? MainArgument(JsonElement arguments)
+    {
+        if (arguments.ValueKind != JsonValueKind.Object) return null;
+        foreach (var name in new[] { "path", "command", "query", "pattern", "url", "selector", "name", "region" })
+            if (arguments.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } s) return Short(s);
+        foreach (var p in arguments.EnumerateObject()) if (p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is { Length: > 0 } s) return Short(s);
+        return null;
+        static string Short(string s) { s = s.ReplaceLineEndings(" ").Trim(); return s.Length <= 80 ? s : s[..79] + "…"; }
+    }
+    /// <summary>Message <paramref name="index"/> as sent once cleared: a long tool result is replaced by
+    /// <see cref="ClearedNote"/> (an edit or write keeps its first line); everything else is sent as it is.</summary>
+    public static CodeMessage Cleared(IReadOnlyList<CodeMessage> messages, int index)
+    {
+        var message = messages[index];
+        if (!IsToolResult(message)) return message;
+        try
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(message.Content)?.AsObject();
+            if (node == null) return message;
+            string tool = node["tool_result"]?.GetValue<string>() ?? "tool";
+            if (NeverCleared(tool)) return message;
+            var value = node["result"];
+            string result = value == null ? "" : value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : value.ToJsonString();
+            if (result.Length <= ClearLongerThan && message.Images is not { Count: > 0 }) return message;
+            string replaced;
+            if (KeepsOneLine(tool)) replaced = result.ReplaceLineEndings("\n").Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "";
+            else
+            {
+                string? argument = null;
+                for (int i = index - 1; i >= 0; i--)
+                {
+                    if (messages[i].Role != "assistant") continue;
+                    try { var call = CodeProtocol.Parse(messages[i].Content); if (call.Tool != null) argument = MainArgument(call.Arguments); }
+                    catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException) { }
+                    break;
+                }
+                replaced = ClearedNote(tool, argument, CodeLiveLabels.CountLines(result));
+            }
+            if (replaced.Length > ClearLongerThan) replaced = replaced[..ClearLongerThan] + "…";
+            node["result"] = replaced;
+            node.Remove("mason_note");
+            return message with { Content = node.ToJsonString(CodeProtocol.ModelJson), Images = null };
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { return message; }
+    }
+    /// <summary>The session's messages from <paramref name="from"/>, with results before <see cref="CodeSession.ClearedResultsBefore"/> cleared.</summary>
+    static IEnumerable<CodeMessage> Sent(CodeSession session, int from) =>
+        session.Messages.Skip(from).Select((m, i) => from + i < session.ClearedResultsBefore ? Cleared(session.Messages, from + i) : m);
+
     public static CodeMessage[] Project(CodeSession session, CodeMessage system, CodeCheckpoint? checkpoint)
     {
-        if (checkpoint == null) return new[] { system }.Concat(session.Messages).ToArray();
+        if (checkpoint == null) return new[] { system }.Concat(Sent(session, 0)).ToArray();
         string memory = JsonSerializer.Serialize(new
         {
             coding_checkpoint = checkpoint.Id, through_messages = checkpoint.ThroughMessages,
@@ -128,7 +200,7 @@ public static class CodeContext
             files_touched = checkpoint.FilesTouched, current_plan = checkpoint.Plan.Length == 0 ? null : "Update it with update_plan.\n" + checkpoint.Plan,
             ledger = JsonSerializer.Deserialize<JsonElement>(Ledger(session, checkpoint.ThroughMessages))
         });
-        return new[] { system, new CodeMessage("user", memory) }.Concat(session.Messages.Skip(checkpoint.ThroughMessages)).ToArray();
+        return new[] { system, new CodeMessage("user", memory) }.Concat(Sent(session, checkpoint.ThroughMessages)).ToArray();
     }
     /// <summary>One fold of the summary (harness-parity §9, the macOS/Linux wording): the session part under the fixed
     /// outline, folded into the summary so far.</summary>
@@ -210,6 +282,31 @@ public static class CodeContext
                 "Shorten references or load a larger context. Nothing was summarized or removed.";
             session.Activities.Add(new() { Tool = "context_preflight", State = "Failed", Result = detail });
             throw new InvalidOperationException(detail);
+        }
+        // run-fixes.md §3: first clear old tool results (Claude Code does this before it summarizes). When that brings the
+        // prompt under 60% of the window, there is no summary call and the thread says so in one line.
+        if (!force && ClearBoundary(session.Messages) is var boundary && boundary > session.ClearedResultsBefore)
+        {
+            int prior = session.ClearedResultsBefore;
+            session.ClearedResultsBefore = boundary;
+            var cleared = Project(session, system, active);
+            var usage = FitsWire(cleared) ? await context.Measure(cleared, false, ct) : null;
+            if (usage != null && Fits(usage) && (long)usage.Prompt * 100 < (long)usage.Context * ClearedStopPercent)
+            {
+                int count = Enumerable.Range(prior, boundary - prior).Count(i => !ReferenceEquals(Cleared(session.Messages, i), session.Messages[i]));
+                session.PromptTokens = usage.Prompt; session.ContextTokens = usage.Context;
+                session.Activities.Add(new()
+                {
+                    Tool = CodeCompactionLine.ClearedTool, State = "Completed",
+                    Arguments = JsonSerializer.Serialize(new { source_messages = session.Messages.Count, cleared_before = boundary }),
+                    Result = JsonSerializer.Serialize(new { BeforeTokens = before?.Prompt, AfterTokens = usage.Prompt, ContextTokens = usage.Context, Cleared = count, originals_retained = true })
+                });
+                try { save(); }
+                catch { session.ClearedResultsBefore = prior; session.Activities.RemoveAt(session.Activities.Count - 1); throw; }
+                return cleared;
+            }
+            // Not enough on its own: compact as before, from the messages as they were.
+            session.ClearedResultsBefore = prior;
         }
         if (session.Checkpoints.Count >= 256) throw new InvalidOperationException("This session reached its 256-checkpoint storage bound. Start a new session; history is retained.");
         int consumed = active?.ThroughMessages ?? 0, batches = 0, attempts = 0;

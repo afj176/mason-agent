@@ -216,7 +216,8 @@ extension AppModel {
     func takePick(_ pick: ModelPick) {
         if let local = localFile(for: pick.build) { start(local); return }
         guard let candidate = modelsPage.candidates.first(where: { $0.id == pick.repository }) else { return }
-        downloadModel(pick.build, from: candidate.repository, projector: nil, startAfter: pick.kind == .balanced)
+        // A repository tagged image-text-to-text brings its projector along (run-fixes.md §4).
+        downloadModel(pick.build, from: candidate.repository, projector: candidate.repository.projectorForDownload, startAfter: pick.kind == .balanced)
     }
 
     // MARK: Library

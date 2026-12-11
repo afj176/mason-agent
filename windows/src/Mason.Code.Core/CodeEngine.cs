@@ -132,7 +132,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (includeReview) session.ReviewComments.Clear();
         try{store.Save(session);}catch{session.PendingInput.Remove(message);session.ReviewComments.AddRange(review);throw;}
         // A steering message goes into the conversation before the next model call, without cancelling what is running
-        // (docs/design/agent-loop.md §7). Stop cancels.
+        // (docs/design/agent-loop.md §7). Stop cancels. run-fixes.md §2: it shows in the thread at once, with its caption.
+        if(steer && review.Length==0)session.Live?.Steer(message.Text);
         Changed();
     }
     /// <summary>What the model sees before a message the user sent while it worked (agent-loop.md §7), the same on every platform.</summary>
@@ -147,7 +148,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         {
             session.PendingInput.Remove(message);
             session.Messages.Add(new("user", SteerLead + message.Text));
-            if (request != null) (request.Steering ??= []).Add(message.Text);
+            // Where it was given, so the finished thread shows it between the replies it came between.
+            if (request != null) { (request.Steering ??= []).Add(message.Text); (request.SteeringAt ??= []).Add(session.Turns.Count); }
+            session.Live?.SteerGiven(message.Text);
         }
         return true;
     }
@@ -271,7 +274,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
         var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
-        if(queueIndex >= 0) session.PendingInput.RemoveAt(queueIndex);
+        if(queueIndex >= 0) { session.PendingInput.RemoveAt(queueIndex); session.Live?.SteerTaken(followUp!.Text); }
         string? handoff = newTask ? "The user explicitly started a new task. The current request defines its requirements." : session.State is "Blocked" or "Interrupted" or "Failed" or "Stopped"
             ? $"Previous run: {session.State}. Current workspace root: '.'. Use the current file inventory to resume. " +
               (listing.RootIsOnlyDirectory && listing.Files.Length == 0 ? "The selected project exists and is empty. Create the requested files here using bare filenames." : "")
@@ -514,6 +517,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 TakeSteering(session);
                 var checkpointBefore = session.Checkpoints.LastOrDefault();
                 var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation);
+                // run-fixes.md §2: a message sent while the context was compacted goes with this call, not the one after it.
+                int beforeLate = session.Messages.Count;
+                if (TakeSteering(session)) { messages = [.. messages, .. session.Messages.Skip(beforeLate)]; Save(); }
                 if (notes.Count > 0) messages = [.. messages, new CodeMessage("user", CodeProtocol.StepNotePrefix + string.Join("\n", notes))];
                 // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
                 // It shows as its own line in the thread (CodeCompactionLine), not in the "Mason caught" ledger.
@@ -572,6 +578,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (closingCutShort) turn.Text = action.Message + "\n\n" + ClosingCutShort;
                 turn.PerformanceSummary = action.PerformanceSummary;
                 turn.Reasoning = CodeReasoning.Keep(action.ReasoningContent);
+                if (turn.Reasoning.Length > 0 && session.Live?.LatestThoughtSeconds() is double thought) turn.ThoughtSeconds = Math.Round(thought, 1);
                 session.Turns.Add(turn);
                 session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = action.Message, tool = action.Tool == null ? null : new { name = action.Tool, arguments = action.Arguments } }, CodeProtocol.ModelJson)) { ReasoningContent=action.ReasoningContent });
                 Save();
@@ -1214,7 +1221,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Detail = "Looking at " + framePath; Changed();
                 var seen = await CodeDesignRender.View(scope.Root, framePath, frameSize, frameRegion, ct);
                 if (model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct))
-                    return new(seen.Text) { Image = "data:image/png;base64," + seen.Png, ImagePath = CodeDesign.Normalize(framePath) };
+                    return new(seen.Text + (seen.Described.Length > 0 ? "\nWhat it shows:\n" + seen.Described : "")) { Image = "data:image/png;base64," + seen.Png, ImagePath = CodeDesign.Normalize(framePath) };
                 // A model that does not read images gets the visual role's description when one is set, and the frame's
                 // regions in words either way.
                 var said = new List<string>();
@@ -1228,8 +1235,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or HttpRequestException) { said.Add("The visual model could not describe the frame: " + e.Message); }
                 }
-                var described = await CodeDesignRender.Describe(scope.Root, CodeDesign.Normalize(framePath), ct);
-                if (described.Length > 0) said.Add("What it shows:\n" + described);
+                // run-fixes.md §5.2: with a region, only that element and what is inside it (from the same render).
+                if (seen.Described.Length > 0) said.Add("What it shows:\n" + seen.Described);
                 return new(seen.Text + (said.Count > 0 ? "\n" + string.Join("\n", said) : ""));
             }
             case "list_files":

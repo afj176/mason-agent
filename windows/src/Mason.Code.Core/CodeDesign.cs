@@ -628,6 +628,8 @@ public static class CodeDesign
 
     /// <summary>Whether a request asks to design something (the design skill's test, §9.2).</summary>
     public static bool AsksToDesign(string request) =>
+        // run-fixes.md §6: a request begun with Start a design ("Design …") is design work from the first step.
+        request.TrimStart().StartsWith(Words.StartText, StringComparison.Ordinal) ||
         Regex.IsMatch(request, @"\b(design|mock\s?up|mock|prototype|wireframe|draw|sketch)\w*\b[^.?!\n]{0,60}\b(page|screen|slides?|deck|logo|icon|landing|frame|mockup|ui|app|website|site|dashboard|poster)s?\b", RegexOptions.IgnoreCase)
         || Regex.IsMatch(request, @"\bdesign/", RegexOptions.IgnoreCase) || Regex.IsMatch(request, @"\b(frame|knobs?|variants?|tokens\.css|DESIGN\.md)\b", RegexOptions.IgnoreCase) && Regex.IsMatch(request, @"\bdesign", RegexOptions.IgnoreCase);
     public static bool AsksForSystem(string request) =>
@@ -670,7 +672,10 @@ public static class CodeDesign
         public static string MadeSystem(string name) => "Made the " + name + " design system";
         public const string SystemFiles = "design/DESIGN.md · design/tokens.css";
         public static readonly (string Name, string Detail)[] ExportRows = [("PNG", "1× · 2×"), ("PDF", "a page per slide"), ("SVG", "SVG frames only"), ("Standalone HTML", "one file")];
-        public const string CliHelp = "/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html";
+        public const string CliHelp = "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html";
+        /// <summary>run-fixes.md §6: the way into a new design, the same in the new session, the empty Design tab and /design new.</summary>
+        public const string StartDesign = "Start a design", MakeSystem = "Make a design system",
+            StartText = "Design ", StartPlaceholder = "a page, a screen, an app or a logo";
         public static string CliDrew(DesignFrame f) => $"Drew {f.Path} · {f.Width}×{f.Height} · picture: .mason/out/{f.Stem}.png";
         public static string CliOpened(string name) => $"Opened {name} in Mason Agent · this session, Design tab";
     }

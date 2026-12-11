@@ -225,7 +225,8 @@ final class DesignTests: XCTestCase {
         XCTAssertEqual(matching(["design/home.html"], "Fix the parser's off-by-one"), [])
         XCTAssertEqual(matching([], DesignWords.makeSystemRequest), ["design", "design-system"])
         let design = BuiltinSkills.all.first { $0.name == "design" }!.text
-        XCTAssertTrue(design.hasPrefix("Design work in this project lives in design/. A frame is one self-contained .html or .svg file;"))
+        // The ask-first words lead it (run-fixes.md §6); the frame rules follow.
+        XCTAssertTrue(design.hasPrefix(BuiltinSkills.askFirst + " Design work in this project lives in design/. A frame is one self-contained .html or .svg file;"))
         XCTAssertTrue(design.hasSuffix("Look at every frame you write with view_design before you finish, and fix what it reports."))
         XCTAssertTrue(design.contains("Declare a knob by putting /* knob: Label, min–max */ after a CSS variable."))
         let system = BuiltinSkills.all.first { $0.name == "design-system" }!.text
@@ -425,7 +426,7 @@ final class DesignTests: XCTestCase {
         XCTAssertEqual(DesignWords.opened("home.html"), "Opened home.html in Mason Agent · this session, Design tab")
         XCTAssertEqual(DesignWords.saved("pitch.pdf", pages: 2), "Saved .mason/out/pitch.pdf · 2 pages")
         XCTAssertEqual(DesignWords.saved("home.png"), "Saved .mason/out/home.png")
-        XCTAssertEqual(DesignWords.helpRow, "/design · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html")
+        XCTAssertEqual(DesignWords.helpRow, "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html")
         XCTAssertEqual(DesignWords.buildRequest("home.html"), "Build design/home.html into the app using the project's own components.")
         let empty = DesignState.load(try Workspace(path: home.path), home: home)
         XCTAssertEqual(DesignCommand.listing(empty), "No designs yet. Ask Mason to design a page, a screen or a slide deck, and it appears here.")

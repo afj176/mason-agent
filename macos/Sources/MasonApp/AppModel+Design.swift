@@ -279,6 +279,15 @@ extension AppModel {
         send()
     }
 
+    /// Start a design (the new session's suggestion, the empty Design tab, `/design new`): the message box reads
+    /// `Design ` with the cursor after it and the placeholder `a page, a screen, an app or a logo`, and the request is
+    /// marked as design work, so the design skill and view_design are offered from its first step (run-fixes.md §6).
+    func startDesign() {
+        draft = DesignWords.startDraft
+        designStarting = true
+        focusComposer += 1
+    }
+
     /// After a run: Build it's page opens in Preview.
     func designRunFinished(_ result: Session) {
         guard designBuilding else { return }
@@ -311,6 +320,7 @@ extension AppModel {
         let state = design.state
         switch DesignCommand.parse(rest) {
         case .list: openDesign()
+        case .new: startDesign()
         case .help(let text): notice = text
         case .open(let name):
             guard let frame = state.find(name) else { notice = "\(name) is not a frame in design/."; return }

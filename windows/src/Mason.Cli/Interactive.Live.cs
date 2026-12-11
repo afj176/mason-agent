@@ -29,6 +29,9 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                 case CodeLiveKind.Ready:
                     if (!done) return;
                     closed.Add(item.Id); break;
+                // run-fixes.md §2: a line typed during the run was printed when it was sent ("› text (Mason reads this…)").
+                case CodeLiveKind.Steer:
+                    closed.Add(item.Id); break;
                 case CodeLiveKind.Thinking:
                     if (!done) return;
                     // The thinking itself is printed, dim, above the reply it led to (Codex and Claude show it too).
@@ -84,8 +87,8 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
     /// <summary>The one status line: the phase (Getting ready, Thinking, Writing, Working, Checking) with a spinner and its time at a fixed width; the rows carry their own words.</summary>
     public string Status(IReadOnlyList<CodeLiveView> items, string idle)
     {
-        var open = items.FirstOrDefault(i => !closed.Contains(i.Id) && !i.Done && i.Kind != CodeLiveKind.Text)
-            ?? items.LastOrDefault(i => !i.Done);
+        var open = items.FirstOrDefault(i => !closed.Contains(i.Id) && !i.Done && i.Kind is not (CodeLiveKind.Text or CodeLiveKind.Steer))
+            ?? items.LastOrDefault(i => !i.Done && i.Kind != CodeLiveKind.Steer);
         if (open == null) return $"  {Term.Spinner}        {idle}";
         string words = open.Kind switch
         {

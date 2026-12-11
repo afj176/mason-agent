@@ -487,7 +487,9 @@ final class CLI {
                         let text = steer ? String(line.dropFirst()) : line
                         do {
                             try agent.sendWhileRunning(text, steer: steer)
-                            Term.line(Term.paint(Term.dim, steer ? "  ↪ steering: " : "  ＋ queued: ") + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 18)))
+                            // A steer prints at once as the user's line, with when Mason reads it (run-fixes.md §2).
+                            if steer { Term.line("  › " + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 40)) + " " + Term.paint(Term.dim, "(" + Agent.steerWaiting + ")")) }
+                            else { Term.line(Term.paint(Term.dim, "  ＋ queued: ") + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 18))) }
                         } catch { Term.line(Term.paint(Term.yellow, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
                     }
                 } else if key == 127 || key == 8 {
@@ -2172,6 +2174,8 @@ final class CLI {
             use(started.endpoint, name: model.name)
             var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.save()
             Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + "this session now codes with \(model.name)")
+            // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
+            if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }
             return true
         case .failure(let error):
             endStage(stageLine(stage.value, frame: frame, seconds: seconds, failed: true, finished: true))
@@ -2246,10 +2250,19 @@ final class CLI {
         Term.line("  \(Term.paint(Term.bold, repository.id)) · \(build.file) · \(ByteText.size(build.bytes)) · license \(repository.license.isEmpty ? "not stated" : repository.license)")
         Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
+        if !build.isProjector, let projector = repository.projectorForDownload {
+            Term.line(Term.paint(Term.dim, "  With its picture reader, \(projector.file) · \(ByteText.size(projector.bytes)), so it can look at pages and pictures"))
+        }
         guard confirm("Download it?") else { return false }
         // Esc pauses: the bytes stay for /models resume, also after mason restarts.
         guard let file = try await runDownload(build, from: repository) else { return false }
         Term.line(Term.paint(Term.green, "  ✓ Downloaded and verified") + Term.paint(Term.dim, "  " + file.path))
+        // A repository tagged image-text-to-text brings its projector along, so the model reads pictures (run-fixes.md §4).
+        if !build.isProjector, let projector = repository.projectorForDownload,
+           !FileManager.default.fileExists(atPath: PartialDownloads.target(projector.file, repository: repository.id).path),
+           let saved = try await runDownload(projector, from: repository) {
+            Term.line(Term.paint(Term.green, "  ✓ Picture reader downloaded") + Term.paint(Term.dim, "  " + saved.path))
+        }
         listed = []
         let model = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: build.bytes, source: "Mason downloads")
         guard model.startable, confirm("Start it now?") else { return true }

@@ -1,4 +1,5 @@
 #include "harness.hpp"
+#include "abilities.hpp"
 #include "git_state.hpp"
 
 #include <algorithm>
@@ -767,6 +768,54 @@ bool keep_newest(Session& session, int window, size_t keep) {
     session.messages = std::move(kept);
     session.prompt_tokens = 0;
     return true;
+}
+
+std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines) {
+    const std::string named = trim(subject).empty() ? tool : tool + " " + utf8_prefix(trim(split(subject, '\n').front()), 120);
+    return "[Cleared to save room: " + named + ", " + std::to_string(lines) + (lines == 1 ? " line" : " lines") + ". Run it again if you need it.]";
+}
+
+size_t clear_old_results(std::vector<ChatMessage>& messages) {
+    std::map<std::string, const ToolCall*> calls;
+    for (const ChatMessage& message : messages) {
+        for (const ToolCall& call : message.tool_calls) calls[call.id] = &call;
+    }
+    // The newest results stay; counting from the end.
+    size_t seen = 0, changed = 0;
+    for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
+        if (message->role != "tool") continue;
+        if (++seen <= kKeptResults) continue;
+        if (utf8_length(message->content) <= kClearAbove || starts_with(message->content, "[Cleared to save room")) continue;
+        const auto found = calls.find(message->tool_call_id);
+        const std::string tool = found == calls.end() ? "tool" : found->second->name;
+        // The plan and the user's answers are the user's and the model's own words, not output to read again.
+        if (tool.find("plan") != std::string::npos || starts_with(tool, "ask")) continue;
+        if (records::tool_family(tool) == "edit") {
+            // An edit or a write keeps its one-line result.
+            const std::string first = trim(split(message->content, '\n').front());
+            if (first == trim(message->content)) continue;
+            message->content = first;
+            changed++;
+            continue;
+        }
+        std::string subject;
+        if (found != calls.end()) {
+            const json arguments = json::parse(found->second->arguments, nullptr, false);
+            if (arguments.is_object()) {
+                for (const char* key : {"path", "command", "url", "query", "pattern", "name", "selector"}) {
+                    if (arguments.contains(key) && arguments[key].is_string() && !trim(arguments[key].get<std::string>()).empty()) {
+                        subject = arguments[key].get<std::string>();
+                        break;
+                    }
+                }
+            }
+        }
+        size_t lines = std::count(message->content.begin(), message->content.end(), '\n');
+        if (!message->content.empty() && message->content.back() != '\n') lines++;
+        message->content = cleared_text(tool, subject, lines);
+        changed++;
+    }
+    return changed;
 }
 
 }  // namespace compaction

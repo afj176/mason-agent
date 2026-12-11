@@ -181,11 +181,10 @@ void ModelsPage::build_discover(Gtk::Box& body) {
             }
             top->append(*wrapped(summary));
             // The picture reader: a companion file downloaded beside the model.
-            std::optional<HubBuild> projector;
-            for (const HubBuild& build : repository.builds) {
-                if (build.is_projector() && (!projector || build.bytes < projector->bytes)) projector = build;
-            }
-            if (projector) {
+            // F16, else BF16, else F32 (docs/design/run-fixes.md §4). A repository whose card says image-text-to-text
+            // always takes it along.
+            const std::optional<HubBuild> projector = repository.projector();
+            if (projector && !repository.reads_images()) {
                 auto* check = Gtk::make_managed<Gtk::CheckButton>("Include the picture reader (+" + gb_text(static_cast<double>(projector->bytes)) + ") so it can also look at pages");
                 check->add_css_class("mp-small-text");
                 check->set_active(picture_reader_);
@@ -264,7 +263,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 } else if (too_large) {
                     action->append(*label("—", {"mp-small-text", "mp-muted"}));
                 } else {
-                    const bool with_reader = projector && picture_reader_;
+                    const bool with_reader = projector && (picture_reader_ || repository.reads_images());
                     const double total = static_cast<double>(build.bytes) + (with_reader ? static_cast<double>(projector->bytes) : 0);
                     std::optional<HubBuild> companion;
                     if (with_reader) companion = projector;

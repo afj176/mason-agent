@@ -29,10 +29,10 @@ public struct LocalModel: Equatable, Identifiable {
         if lower.hasPrefix("mmproj") || lower.contains("-mmproj") { return .projector }
         if lower.contains("rerank") { return .reranker }
         if lower.contains("embed") || lower.hasPrefix("bge-") || lower.contains("nomic-embed") { return .embeddings }
-        let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
-        let siblings = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return siblings.contains { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") } ? .vision : .coding
+        return projector != nil ? .vision : .coding
     }
+    /// The vision projector (mmproj) that goes with these weights: beside them, else one folder up (run-fixes.md §4).
+    public var projector: URL? { transformers ? nil : Projector.find(for: path) }
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     public var verdict: String {
         if transformers { return "Coding agent · Transformers weights · runs through Python with PyTorch" }
@@ -207,17 +207,115 @@ public enum MemoryFit {
         return 4096
     }
 
-    /// The context a model starts with when the user chose none (harness-speed.md §4): the largest ladder step that
-    /// likely fits, up to the model's declared maximum and at most 131,072, as the Library, picker and CLI suggest.
-    /// Without a KV profile (an unknown architecture) it stays at the rough estimate's 32K at most.
-    public static func defaultContext(_ model: LocalModel, cpuOnly: Bool = false) -> Int {
+    /// The context a model starts with when the user chose none (harness-speed.md §4, run-fixes.md §3): the largest
+    /// ladder step up to the model's declared maximum and at most 131,072 that is known to fit from Mason's record,
+    /// else estimated to fit, else (no estimate for the architecture) not yet recorded as failing to start, as the
+    /// Library, picker and CLI suggest. A start that runs out of memory steps down by itself (ModelServer.start).
+    public static func defaultContext(_ model: LocalModel, cpuOnly: Bool = false, home: URL = DataHome.url) -> Int {
         if model.transformers { return 8192 }
         let profile = ModelMemory.read(model)
-        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 32768) }
-        let record = ModelRecords.record(ModelRecords.key(file: model.path))
+        let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
         let steps = ModelMemory.allSteps(profile)
         if let agent = ContextAdvice.suggest(steps, profile: profile, memory: MemoryReading.unified(), record: record) { return agent }
+        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 32768) }
         return ModelMemory.recommend(profile, memory: MemoryReading.unified()).context
+    }
+}
+
+/// A start that runs out of memory goes again at half the size, down to 32K, and says so (run-fixes.md §3).
+public enum ContextStart {
+    /// The smallest size a start steps down to.
+    public static let floor = 32768
+
+    /// The size to try after a start at `size` ran out of memory; nil at the floor.
+    public static func smaller(than size: Int) -> Int? {
+        let half = size / 2
+        return half >= floor ? half : nil
+    }
+
+    /// True when a start failed because the runtime ran out of memory (out of memory / failed to allocate in its log).
+    public static func outOfMemory(_ error: Error) -> Bool {
+        ((error as? MasonError)?.description ?? "").hasPrefix("Not enough GPU memory")
+    }
+
+    /// `Started at 64K: 128K did not fit in the graphics card's memory.`
+    public static func steppedDown(started: Int, failed: Int) -> String {
+        "Started at \(ModelMemory.label(started)): \(ModelMemory.label(failed)) did not fit in the graphics card's memory."
+    }
+
+    /// The progress line while the smaller start loads.
+    public static func retrying(_ size: Int, failed: Int) -> String {
+        "\(ModelMemory.label(failed)) did not fit in the graphics card's memory. Starting at \(ModelMemory.label(size))…"
+    }
+}
+
+/// Finds the vision projector (mmproj) for a GGUF (run-fixes.md §4). Beside the weights first, any mmproj*.gguf, as
+/// before. When there is none and the weights sit in a subfolder of a Hugging Face snapshot, or of a folder that holds
+/// one model's quants (the subfolder is named for a quantisation, such as UD-IQ1_S), the parent folder is looked in
+/// too: generic names only (mmproj.gguf, mmproj-F16.gguf, mmproj-BF16.gguf, mmproj-F32.gguf, mmproj-model-…), or
+/// names that share the model's stem.
+public enum Projector {
+    static func isProjector(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return (lower.hasPrefix("mmproj") || lower.contains("-mmproj")) && lower.hasSuffix(".gguf")
+    }
+
+    /// mmproj.gguf, mmproj-F16.gguf, mmproj-BF16.gguf, mmproj-F32.gguf or mmproj-model-….gguf.
+    public static func isGeneric(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return ["mmproj.gguf", "mmproj-f16.gguf", "mmproj-bf16.gguf", "mmproj-f32.gguf"].contains(lower) || (lower.hasPrefix("mmproj-model-") && lower.hasSuffix(".gguf"))
+    }
+
+    /// The model's name without its split part, quantisation and extension: Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+    /// → qwen4-35b-a3b.
+    public static func stem(_ file: String) -> String {
+        var name = (file as NSString).lastPathComponent.lowercased()
+        if name.hasSuffix(".gguf") { name = String(name.dropLast(5)) }
+        name = name.replacingOccurrences(of: #"-\d{5}-of-\d{5}$"#, with: "", options: .regularExpression)
+        let quant = ModelMemory.quantization(name).lowercased()
+        if !quant.isEmpty, let range = name.range(of: quant, options: .backwards) { name = String(name[..<range.lowerBound]) }
+        name = name.replacingOccurrences(of: #"([-_.]+ud)?[-_.]*$"#, with: "", options: .regularExpression)
+        return name
+    }
+
+    /// The projector a projector file names the model of: mmproj-Qwen4-35B-A3B-F16.gguf → qwen4-35b-a3b.
+    static func projectorStem(_ file: String) -> String {
+        var name = (file as NSString).lastPathComponent.lowercased()
+        for prefix in ["mmproj-", "mmproj_", "mmproj"] where name.hasPrefix(prefix) { name = String(name.dropFirst(prefix.count)); break }
+        name = name.replacingOccurrences(of: "-mmproj", with: "")
+        return stem(name)
+    }
+
+    /// True when the parent folder belongs to this model only: a Hugging Face snapshot, or a folder of one model's quants.
+    static func parentIsTheModels(_ folder: URL) -> Bool {
+        let parts = folder.standardizedFileURL.pathComponents
+        if parts.count >= 3, parts[parts.count - 3] == "snapshots" || parts.dropLast().contains(where: { $0.hasPrefix("models--") }) { return true }
+        return !ModelMemory.quantization(folder.lastPathComponent).isEmpty
+    }
+
+    /// The projector for the weights at `path`, or nil.
+    public static func find(for path: String) -> URL? {
+        let weights = URL(fileURLWithPath: path)
+        if isProjector(weights.lastPathComponent) { return nil }
+        let folder = weights.deletingLastPathComponent()
+        let files = FileManager.default
+        let beside = ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter(isProjector).sorted()
+        if let found = preferred(beside) { return folder.appendingPathComponent(found) }
+        guard parentIsTheModels(folder) else { return nil }
+        let parent = folder.deletingLastPathComponent()
+        let stem = stem(weights.lastPathComponent)
+        let above = ((try? files.contentsOfDirectory(atPath: parent.path)) ?? []).filter(isProjector).filter { name in
+            isGeneric(name) || (!stem.isEmpty && projectorStem(name) == stem)
+        }.sorted()
+        return preferred(above).map { parent.appendingPathComponent($0) }
+    }
+
+    /// F16 first, then BF16, then F32, then any other.
+    static func preferred(_ names: [String]) -> String? {
+        for mark in ["f16", "bf16", "f32"] {
+            if let name = names.first(where: { $0.lowercased().replacingOccurrences(of: ".gguf", with: "").hasSuffix(mark) && !(mark == "f16" && $0.lowercased().contains("bf16")) }) { return name }
+        }
+        return names.first
     }
 }
 
@@ -231,6 +329,9 @@ public final class ModelServer {
     public let log: URL
     let runFile: URL
     let process: Process
+    /// What the start has to say, such as `Started at 64K: 128K did not fit in the graphics card's memory.`; nil when
+    /// it started at the size asked for.
+    public internal(set) var startNote: String?
 
     init(model: LocalModel, endpoint: ModelEndpoint, context: Int, log: URL, runFile: URL, process: Process) {
         self.model = model; self.endpoint = endpoint; self.context = context; self.log = log; self.runFile = runFile; self.process = process
@@ -311,22 +412,32 @@ public final class ModelServer {
     /// `thinking` nil starts the model the way it was last set (model-thinking.json); a mode given is saved for it.
     public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
-        let key = ModelRecords.key(file: model.path), size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
+        let key = ModelRecords.key(file: model.path)
+        var size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         if let chosen { try? ModelThinking.save(chosen, file: model.path) }
         let thinking = chosen ?? ModelThinking.saved(file: model.path)
-        do {
-            let server = try await startServer(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking, stage: stage, progress: progress)
-            // Every start goes on the model's record, and what the server declares about the model is read once now.
-            ModelKeys.register(server.endpoint, file: model.path)
-            // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
-            ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measuredGiB(pidFile: server.pidFile, measure: measureBytes))
-            if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
-            return server
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
-            throw error
+        // The size that last ran out of memory, for the words when a smaller one started (run-fixes.md §3).
+        var didNotFit: Int?
+        while true {
+            do {
+                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, thinking: thinking, stage: stage, progress: progress)
+                // Every start goes on the model's record, and what the server declares about the model is read once now.
+                ModelKeys.register(server.endpoint, file: model.path)
+                // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
+                ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measuredGiB(pidFile: server.pidFile, measure: measureBytes))
+                if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
+                if let didNotFit { server.startNote = ContextStart.steppedDown(started: server.context, failed: didNotFit) }
+                return server
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
+                // Out of memory at this size: the failure is recorded, and the start goes again at half the size, down to 32K.
+                guard !model.transformers, ContextStart.outOfMemory(error), let smaller = ContextStart.smaller(than: size) else { throw error }
+                didNotFit = size
+                size = smaller
+                progress(ContextStart.retrying(smaller, failed: didNotFit!))
+            }
         }
     }
 
@@ -360,9 +471,8 @@ public final class ModelServer {
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
         arguments += serverThinkingArguments(thinking)
         arguments += batchArguments(cpuOnly: cpuOnly)
-        if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
-            arguments += ["--mmproj", URL(fileURLWithPath: model.path).deletingLastPathComponent().appendingPathComponent(projector).path]
-        }
+        // A started model with a projector reads pictures (run-fixes.md §4).
+        if model.role == .vision, let projector = model.projector { arguments += ["--mmproj", projector.path] }
         process.arguments = arguments
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice

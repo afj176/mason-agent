@@ -187,6 +187,8 @@ void Controller::flush_feed() {
                     item.turns.back().steering.push_back(event.text);
                     session_versions_[item.id]++;
                 }
+                // The model has it now: its caption goes.
+                waiting_steers.apply(event);
                 waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
                 state = true;
                 break;
@@ -203,6 +205,8 @@ void Controller::flush_feed() {
                 replace(shown);
                 live_activities.clear();
                 live_caught.clear();
+                // A steer the model was not given before the run ended is this next request: its caption goes.
+                waiting_steers.apply(event);
                 waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
                 state = true;
                 break;
@@ -1153,6 +1157,8 @@ void Controller::send(const std::string& text) {
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
             waiting_follow_ups = 0;
+            // What was not given to the model is queued as the next request now; no caption stays.
+            waiting_steers.clear();
             live.finish();
             live_turn_id.clear();
             // The pins the run answered clear with it.
@@ -1170,6 +1176,8 @@ void Controller::follow_up(const std::string& text, bool steer) {
         if (!active_agent_) throw Error("This request cannot take a follow-up. Wait for it to finish, or stop it.");
         active_agent_->send_while_running(text, steer);
         waiting_follow_ups++;
+        // A steer shows in the thread at once (docs/design/run-fixes.md §2).
+        if (steer) waiting_steers.sent(text);
     } catch (const std::exception& error) {
         notice.emit(error.what());
         return;
@@ -2183,6 +2191,8 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
             preferences.last_cpu = started->cpu_only;
             preferences.save();
             model_ready_now();
+            // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
+            if (!started->note.empty()) notice.emit(started->note);
             // Asked for before the load: the coding test, or naming it the model that looks at pages.
             if (test_after_load_ == model.path) {
                 test_after_load_.clear();

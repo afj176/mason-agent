@@ -467,8 +467,14 @@ public enum ModelPicks {
         return fitting.max { $0.bytes < $1.bytes }
     }
 
-    /// The projector of a repository, smallest first (F16 before F32), for the picture-reader line.
-    public static func projector(_ builds: [HubBuild]) -> HubBuild? { builds.filter(\.isProjector).min { $0.bytes < $1.bytes } }
+    /// The projector of a repository: F16, else BF16, else F32, else the smallest (run-fixes.md §4).
+    public static func projector(_ builds: [HubBuild]) -> HubBuild? {
+        let projectors = builds.filter(\.isProjector)
+        if let name = Projector.preferred(projectors.map { ($0.file as NSString).lastPathComponent }.sorted()),
+           let named = projectors.first(where: { ($0.file as NSString).lastPathComponent == name }),
+           ["f16", "bf16", "f32"].contains(where: { name.lowercased().replacingOccurrences(of: ".gguf", with: "").hasSuffix($0) }) { return named }
+        return projectors.min { $0.bytes < $1.bytes }
+    }
 
     /// "Qwen3-Coder-30B-A3B-Instruct" from "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF".
     public static func name(_ repository: String) -> String {

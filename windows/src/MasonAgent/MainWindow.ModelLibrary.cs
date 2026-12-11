@@ -283,7 +283,7 @@ public sealed partial class MainWindow
             found=sort.SelectedIndex switch { 1=>found.OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase),2=>found.OrderByDescending(x=>x.Bytes),3=>found.OrderBy(x=>x.Bytes),_=>found.OrderBy(Order).ThenByDescending(x=>ModelCompatibility.Assess(x,runtimeFacts).Readiness==ModelReadiness.Ready).ThenBy(x=>x.Name,StringComparer.OrdinalIgnoreCase) };
             LibraryEntry.Dark=root.ActualTheme==ElementTheme.Dark;
             var projectorFolders=discovered.Where(x=>x.Role==AgentRole.Projector).Select(x=>Path.GetDirectoryName(x.Path)??"").ToHashSet(StringComparer.OrdinalIgnoreCase);
-            bool Companion(LocalModel x){if(x.Format!="GGUF"||x.Task!="Chat"||!projectorFolders.Contains(Path.GetDirectoryName(x.Path)??""))return false;try{return ModelServing.Projector(x.Path)!=null;}catch(Exception e) when(e is IOException or UnauthorizedAccessException){return false;}}
+            bool Companion(LocalModel x){if(x.Format!="GGUF"||x.Task!="Chat"||!projectorFolders.Contains(Path.GetDirectoryName(x.Path)??"")&&!projectorFolders.Contains(Path.GetDirectoryName(Path.GetDirectoryName(x.Path)??"")??""))return false;try{return ModelServing.Projector(x.Path)!=null;}catch(Exception e) when(e is IOException or UnauthorizedAccessException){return false;}}
             // The Agent use column follows the same rule as the readiness rail: a card that declares a non-coding specialty wins.
             var cards=found.Select(x=>Status(new ModelLibraryCard(x,State(x)){Verdict=VerdictText(x),Companion=Companion(x),Specialty=Described(x)?.Specialty,ReadsImages=Described(x)?.Merged?.ReadsImages==true})).ToArray();
             foreach(var card in cards)card.Fit=CardFit(card.Model);
@@ -588,6 +588,7 @@ public sealed partial class MainWindow
                 startedServed=served;
                 var probe=served.Profile.Checks.Last();activity.Severity=probe.State=="Passed"?InfoBarSeverity.Success:InfoBarSeverity.Warning;
                 activity.Message=probe.State!="Passed"?$"Server started, but {m.Task.ToLowerInvariant()} needs attention: {probe.Detail}":m.Task switch{"Embeddings"=>"Code search ready · the agent can now search this project by meaning. Assign it in Code → Model roles if you run more than one.","Reranking"=>"Reranker ready · the agent's code search results are now reordered by relevance.",_=>$"Ready for the agent · {served.Profile.Endpoint}. Choose it in Code or Chat."};
+                if(served.StartNote is {} stepped)activity.Message=stepped+" "+activity.Message;
                 startupDetail.Text=activity.Message;selectedStatus.Text="Connection: "+served.Profile.Name;running.SelectedItem=served;
                 if (m.Task == "Chat" && probe.State == "Passed") { startupChatProfile = served.Profile.Id; startupChat.Visibility = Visibility.Visible; startupDetail.Text = "Chat ready · " + card.Title + ". Use for coding to start a conversation."; }
             }

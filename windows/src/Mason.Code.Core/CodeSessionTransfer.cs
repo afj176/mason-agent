@@ -34,6 +34,7 @@ public static partial class CodeSessionTransfer
         fork.Mode = copy.Mode; fork.Permission = copy.Permission >= CodePermission.Auto ? CodePermission.ReviewEdits : copy.Permission;
         fork.Network = copy.Network; fork.Shell = copy.Shell; fork.ShellExecutable = copy.ShellExecutable; fork.Reasoning = copy.Reasoning; fork.Agent = copy.Agent;
         fork.Messages = copy.Messages.Take(turn.MessageIndex!.Value).ToList();
+        fork.ClearedResultsBefore = Math.Min(copy.ClearedResultsBefore, fork.Messages.Count);
         fork.Turns = copy.Turns.Take(index).ToList();
         int activities = turn.FirstActivity;
         fork.Activities = copy.Activities.Take(Math.Min(activities, copy.Activities.Count)).ToList();

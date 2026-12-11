@@ -4,6 +4,7 @@
 #pragma once
 #include <map>
 
+#include "model_memory.hpp"
 #include "models.hpp"
 
 namespace mason {
@@ -116,6 +117,9 @@ struct ContextRecord {
     std::string last_start_error;
     std::optional<double> memory_gib;
     int runs = 0, peak_prompt_tokens = 0, compactions = 0, ran_out_of_room = 0;
+    /// Compactions that only cleared old tool results, with no summary (docs/design/run-fixes.md §3); `compactions`
+    /// counts the summaries.
+    int cleared = 0;
 };
 
 struct ToolTally {
@@ -214,6 +218,17 @@ std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, 
 
 /// The context to suggest: the largest size of at least 16K that fits, up to 128K (kSuggestedContextCap), else 0.
 int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits);
+/// docs/design/run-fixes.md §3: the context to start a model at. The largest size up to 128K and the declared capacity
+/// that is known to fit from the record (it started there), else estimated to fit, else, when there is no estimate, not
+/// yet recorded as failing to start. A start at one size says that size fits, not that larger ones do not. When nothing
+/// qualifies, recommend()'s answer (the CPU, or a small starting point).
+Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
+/// A start that failed for memory is tried again at half the size, down to this.
+constexpr int kStepDownFloor = 32768;
+/// A start error that says the model did not fit in memory.
+bool memory_failure(const std::string& error);
+/// "Started at 64K: 128K did not fit in the graphics card's memory."
+std::string stepped_down(int started, int failed);
 /// Below 16K the agent has no room to work, unless a run there did not run out of room.
 bool too_small(int tokens, const ModelRecord* record);
 /// What to say beside a size: the record at that size, else `estimate` when it is a real one for this size, else

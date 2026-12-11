@@ -29,7 +29,9 @@ public static class CodeLive
     public static readonly AsyncLocal<ICodeLiveSink?> Sink = new();
 }
 
-public enum CodeLiveKind { Ready, Thinking, Text, Tool, Check }
+/// <summary>Steer (run-fixes.md §2): a message the user sent while the run works. It shows at once as the user's bubble with
+/// "Mason reads this at its next step" under it; the row ends (the caption goes) once the model was given it.</summary>
+public enum CodeLiveKind { Ready, Thinking, Text, Tool, Check, Steer }
 
 /// <summary>One row of a live turn, copied out for the UI or the terminal.</summary>
 public sealed record CodeLiveView(int Id, CodeLiveKind Kind, string Label, string Text, double Seconds, bool Done, bool Failed, int? TurnIndex, Guid? Activity)
@@ -37,7 +39,8 @@ public sealed record CodeLiveView(int Id, CodeLiveKind Kind, string Label, strin
     /// <summary>The words on the row: "Thinking · 12s" while live, "Thought for 12s" when done; tool and check labels as they are.</summary>
     public string Caption => Kind switch
     {
-        CodeLiveKind.Thinking => Done ? "Thought for " + CodeLiveTurn.Elapsed(Math.Max(1, Seconds)) : "Thinking · " + CodeLiveTurn.Elapsed(Seconds),
+        CodeLiveKind.Thinking => CodeReasoning.Header(!Done, Seconds),
+        CodeLiveKind.Steer => Done ? "" : CodeSteer.Caption,
         CodeLiveKind.Ready => Done ? "Ready" : "Getting ready · " + CodeLiveTurn.Elapsed(Seconds),
         _ => Done ? Label : Label + " · " + CodeLiveTurn.Elapsed(Seconds)
     };
@@ -202,6 +205,27 @@ public sealed class CodeLiveTurn : ICodeLiveSink
             }
         }
     }
+    /// <summary>run-fixes.md §2: a message sent during the run shows at once, as the user's bubble with its caption.</summary>
+    public void Steer(string text)
+    {
+        lock (gate) { var item = Add(CodeLiveKind.Steer, "You"); item.Text.Append(text); }
+    }
+    /// <summary>The model was given the message: its caption goes.</summary>
+    public void SteerGiven(string text)
+    {
+        lock (gate) End(items.FirstOrDefault(i => i.Kind == CodeLiveKind.Steer && i.Ended == null && i.Text.ToString() == text));
+    }
+    /// <summary>The message became the next request (the run ended before the model was given it): the thread shows it as
+    /// that request, so the live bubble goes.</summary>
+    public void SteerTaken(string text)
+    {
+        lock (gate) { if (items.FirstOrDefault(i => i.Kind == CodeLiveKind.Steer && i.Ended == null && i.Text.ToString() == text) is { } item) { items.Remove(item); version++; } }
+    }
+    /// <summary>How long the newest thinking lasted, for the finished reply's "Thought for 12s"; null when it did not think.</summary>
+    public double? LatestThoughtSeconds()
+    {
+        lock (gate) return items.LastOrDefault(i => i.Kind == CodeLiveKind.Thinking) is { } t ? Seconds(t.Started, t.Ended ?? Now) : null;
+    }
     /// <summary>Design review captures only: moves every row's clock back, as if the turn had been working that long.</summary>
     /// <summary>The id the next row will get, to <see cref="Discard"/> back to.</summary>
     public int Mark { get { lock (gate) return nextId; } }
@@ -249,7 +273,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 if (i.Activity is { } a && !done && a.State is not ("Pending" or "Running")) { i.Ended = now; i.Failed = Failed(a); done = true; failed = i.Failed; version++; }
                 double seconds = Seconds(i.Started, i.Ended ?? now);
                 string label = i.Activity is { } linked && done ? CodeLiveLabels.Done(linked, i.Label) : i.Label;
-                return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id);
+                return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking or CodeLiveKind.Steer ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id);
             }).ToList();
         }
     }
@@ -259,7 +283,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
     {
         lock (gate)
         {
-            var open = items.LastOrDefault(i => i.Ended == null && !(i.Activity is { } a && a.State is not ("Pending" or "Running")));
+            var open = items.LastOrDefault(i => i.Ended == null && i.Kind != CodeLiveKind.Steer && !(i.Activity is { } a && a.State is not ("Pending" or "Running")));
             string phase = open?.Kind switch
             {
                 CodeLiveKind.Ready => "Getting ready",
@@ -301,7 +325,7 @@ public sealed class CodeThinkSplitter
 /// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>
 public static class CodeLiveLabels
 {
-    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or "commit_run")
+    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or "commit_run")
         && !tool.StartsWith("workflow_", StringComparison.Ordinal);
     static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
     public static string For(string tool, string? path, string? command, int lines)
@@ -320,6 +344,7 @@ public static class CodeLiveLabels
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
             "independent_source_review" => "Having the reviewer read the changes",
             "context_compaction" => "Compacting the conversation",
+            CodeCompactionLine.ClearedTool => CodeCompactionLine.Cleared,
             "commit_run" => "Committing the run",
             "delegate_task" => "Handing part of the work to a helper",
             "ask_user" => "Asking you",

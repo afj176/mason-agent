@@ -82,7 +82,7 @@ struct ChatView: View {
                             }
                         } else if message.role == "assistant" {
                             // A table in the answer is laid out as a grid, with a chart of each numeric column, where it
-                            // stands in the text: the same view the reply streamed into. Its thinking stays open above it.
+                            // stands in the text: the same view the reply streamed into. Its thinking stays above it, folded.
                             VStack(alignment: .leading, spacing: 10) {
                                 if let thought = message.reasoning, !thought.isEmpty { ThoughtView(text: thought) }
                                 MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)

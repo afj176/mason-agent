@@ -163,7 +163,13 @@ struct DesignPanel: View {
             PoseImage(pose: .listening, height: 64)
             Text(DesignWords.emptyTitle).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink)
             Text(DesignWords.emptyBody).font(.system(size: 13)).foregroundStyle(Brand.muted).multilineTextAlignment(.center).frame(maxWidth: 300)
-            Button(DesignWords.makeSystem) { model.makeDesignSystem() }.buttonStyle(ShellButtonStyle()).disabled(model.running).padding(.top, 6)
+            // Start a design (the primary button) beside Make a design system (run-fixes.md §6).
+            HStack(spacing: 8) {
+                AccentButton(title: DesignWords.startDesign) { model.startDesign() }
+                Button(DesignWords.makeSystem) { model.makeDesignSystem() }.buttonStyle(ShellButtonStyle())
+            }
+            .disabled(model.running)
+            .padding(.top, 6)
         }
         .padding(24)
     }
