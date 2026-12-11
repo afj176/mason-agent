@@ -219,7 +219,8 @@ extension Agent {
         child.helperScope = files
         // The main run's step limit, or none: a helper has no cap unless the user set one.
         child.stepLimit = stepLimit
-        child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
+        // No time limit of its own, as with Claude Code's subagents: the main run's limit if the user set one, otherwise none.
+        child.timeLimit = timeLimit
         child.computer = computer; child.seer = seer; child.semantic = semantic
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox

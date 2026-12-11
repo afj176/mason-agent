@@ -84,9 +84,9 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(trace.files, ["calc.py"])
         XCTAssertEqual(trace.caught, ["path"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("other.py").path))
-        // A helper has no step limit, but its 20-minute limit puts the limits line at the end of each step; the results come before it.
-        let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last { $0.role == "tool" }?.content }
-        XCTAssertEqual(model.seen[2].last?.content, "Limits: 0 of 20 minutes.")
+        // A helper has no step or time limit of its own, so no limits line ends its steps without a user limit.
+        let helperResults = model.seen.dropFirst(2).prefix(2).compactMap { $0.last?.content }
+        XCTAssertFalse(model.seen.dropFirst(1).prefix(5).contains { $0.contains { $0.content.contains("Limits: ") } })
         XCTAssertEqual(helperResults[0], "Error: Not written: this helper may only change calc.py.")
         XCTAssertEqual(helperResults[1], "Error: " + HelperWords.nested)
         XCTAssertEqual(HelperWords.row(trace.steps[4]), "Edited calc.py +1 −1")
