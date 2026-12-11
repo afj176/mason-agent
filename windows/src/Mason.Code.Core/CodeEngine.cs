@@ -174,16 +174,20 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         CodeFollowUp? Next()=>session.PendingInput.FirstOrDefault(m=>m.Steer)??session.PendingInput.FirstOrDefault();
         var next=resumeQueue?Next()??throw new InvalidOperationException("The input queue is empty."):null;
         activeSession=session;
+        designLookAsked.Clear();designCompared=false;
         // The live turn: rows for thinking, text, tools and checks while this run works.
         var live=new CodeLiveTurn(session.Activities.Count,session.Turns.Count);
         session.Live=live;
         // design-tools.md §4.1: a frame written in one call fills in on the canvas while the call streams. A helper draws
         // into the design state of the session that started it.
-        var designOwner=session.HelperParent??session; long designRaised=0;
+        var designOwner=session.HelperParent??session; long designRaised=0; var designStreamed=new System.Collections.Concurrent.ConcurrentDictionary<string,int>(StringComparer.OrdinalIgnoreCase);
         live.DesignContent=(path,text)=>{
             CodeDesign.Live(designOwner.Id).Draw(path,text);
             var now=Environment.TickCount64;
-            if(now-Interlocked.Read(ref designRaised)>=120){Interlocked.Exchange(ref designRaised,now);CodeDesign.Raise(session.Workspace,[path]);}
+            // design-live.md §0: the first bytes raise at once (so the tab opens), then about every 512 bytes, at most
+            // every 250 ms (the same rule on every platform).
+            bool first=!designStreamed.TryGetValue(path,out var sent);
+            if(first||(text.Length-sent>=512&&now-Interlocked.Read(ref designRaised)>=250)){designStreamed[path]=text.Length;Interlocked.Exchange(ref designRaised,now);CodeDesign.Raise(session.Workspace,[path]);}
         };
         // Continue goes on with the plan the paused request had (harness-parity §10).
         if(input==ContinueRequest && session.PlanSteps is {Count:>0} plan)live.SetPlan(plan);
@@ -590,6 +594,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(await hookRun.Stop(action.Message,cancellation) is {} keepGoing){session.Messages.Add(new("user",keepGoing));Save();continue;}
                     // agent-loop.md §7: a message the user sent while the model finished is answered before the run ends.
                     if(TakeSteering(session)){Save();continue;}
+                    // design-live.md §1, §2: frames written and not looked at since, then Build it's Compare, each given once.
+                    if(await DesignFinish(session,scope,cancellation) is {} designStep){session.Messages.Add(new("user",designStep));session.Detail="Continuing · looking at the design";Save();continue;}
                     // agent-loop.md §2: the model is done. What Mason already has (errors a language server found in the last
                     // edits, jobs left running, a failed beforeVerify hook, a reviewer's findings when one is set up) goes
                     // back to the model in one message, at most once a request. The model's answer is the answer (§11): a
@@ -1214,13 +1220,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case CodeDesignTools.ViewTool:
             {
                 // design-tools.md §3, §9.2: a frame in a sandboxed browser, as a picture or a description.
-                CodeProtocol.Allowed(a, ["path"], "size", "region");
+                CodeProtocol.Allowed(a, ["path"], "size", "region", "verdict");
                 string framePath = S(a, "path");
                 string? frameSize = a.TryGetProperty("size", out var given) && given.ValueKind == JsonValueKind.String ? given.GetString() : null;
                 string? frameRegion = a.TryGetProperty("region", out var cut) && cut.ValueKind == JsonValueKind.String ? cut.GetString() : null;
+                // design-live.md §1: the model's own verdict after looking: "ok", or the issues it still sees, one per line.
+                string? frameVerdict = a.TryGetProperty("verdict", out var said0) && said0.ValueKind == JsonValueKind.String ? said0.GetString() : null;
                 session.Detail = "Looking at " + framePath; Changed();
                 var seen = await CodeDesignRender.View(scope.Root, framePath, frameSize, frameRegion, ct);
-                if (model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct))
+                bool framePicture = model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct);
+                // The look is recorded per frame in the design state, so captions and the Drew card show it.
+                CodeDesign.Live((session.HelperParent ?? session).Id).Viewed(CodeDesign.Normalize(scope.Alias(framePath) ?? framePath), seen, frameVerdict, framePicture);
+                CodeDesign.RaiseLive(scope.Root);
+                if (framePicture)
                     return new(seen.Text + (seen.Described.Length > 0 ? "\nWhat it shows:\n" + seen.Described : "")) { Image = "data:image/png;base64," + seen.Png, ImagePath = CodeDesign.Normalize(framePath) };
                 // A model that does not read images gets the visual role's description when one is set, and the frame's
                 // regions in words either way.
@@ -1514,7 +1526,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 change.After = edited.Content; change.AfterHash = edited.Sha256;
                 session.Seen[edited.Path] = edited.Content;
                 // §9.1: a model write raises the design event directly, before the watcher sees it.
-                if (CodeDesign.InDesign(edited.Path)) { CodeDesign.Live((session.HelperParent ?? session).Id).Done(CodeDesign.Normalize(edited.Path)); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }
+                if (CodeDesign.InDesign(edited.Path)) { DesignWritten(session, scope, edited.Path, edited.Content); CodeDesign.Live((session.HelperParent ?? session).Id).Done(CodeDesign.Normalize(edited.Path)); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }
                 var written = CodeEdits.Result(edited.Path, prior?.Content, edited.Content, whitespace);
                 // The file's language server reads it again. Its check runs beside the model's next step (harness-speed §9)
                 // and what it finds goes with the next tool result; with ChecksAlongside off it goes with this one.

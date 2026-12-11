@@ -38,8 +38,25 @@ public sealed partial class MainWindow
         /// <summary>For review captures: the comment popover on the focused frame, and the canvas as a picture.</summary>
         public required Func<string, (FrameworkElement, FlyoutBase)?> CommentPopover { get; init; }
         public required Func<Task<(FrameworkElement View, byte[] Png)?>> Picture { get; init; }
+        /// <summary>Controls that float over the canvas (the Draw tools): a screen picture draws them after the canvas.</summary>
+        public required FrameworkElement Floating { get; init; }
         public required Action<bool> OpenKnobs { get; init; }
         public required Action<string> Mode { get; init; }
+        /// <summary>design-live.md §8: ▶ Play in the tab row, left of Export.</summary>
+        public required Button Play { get; init; }
+        /// <summary>§3: the adjustment bar, shown above the message box.</summary>
+        public required FrameworkElement AdjustBar { get; init; }
+        /// <summary>§2: Compare for a frame (the page the run named, or null for the matching one).</summary>
+        public required Action<string, string?> Compare { get; init; }
+        /// <summary>§4: the review list of the proposed design system, when there is one.</summary>
+        public required Action OpenReview { get; init; }
+        /// <summary>§5, §7, §8 for review captures: open History, choose a draw tool, open Play.</summary>
+        public required Action<bool> History { get; init; }
+        public required Action<string?> PlayFrom { get; init; }
+        /// <summary>§3 for review captures: select an element of the focused frame by tag and index.</summary>
+        public required Action<string, int> Pick { get; init; }
+        /// <summary>The window's width changed: the side panel shows the canvas or the Compare view.</summary>
+        public required Func<bool> CompareOpen { get; init; }
     }
 
     /// <summary>Set by the session page: imports a session `mason` handed over and opens it on the Design tab (§9.4).</summary>
@@ -79,10 +96,13 @@ public sealed partial class MainWindow
         var left = Row(track, back, focusName); left.Spacing = 8; left.VerticalAlignment = VerticalAlignment.Center;
         // The tools are buttons with the segmented control's selected look while active (board B).
         Button Tool(string label) { var t = new Button { Content = label, Style = Token("MasonQuietButton"), Height = 28, FontSize = 12.5, Padding = new Thickness(10, 0, 10, 0) }; AutomationProperties.SetName(t, label); return t; }
-        var comment = Tool(Words.Comment); var editText = Tool(Words.EditText); var knobsToggle = Tool(Words.Knobs); var variants = Tool(Words.Variants);
-        bool knobsOpen = false;
+        // design-live.md (boards I, M, K): Select · Comment · Edit text · Draw · Knobs · Variants, History at the right.
+        var select = Tool(Words.Select); var comment = Tool(Words.Comment); var editText = Tool(Words.EditText); var draw = Tool(Words.Draw);
+        var knobsToggle = Tool(Words.Knobs); var variants = Tool(Words.Variants); var historyToggle = Tool(Words.History);
+        ToolTipService.SetToolTip(select, Words.Select + " · S"); ToolTipService.SetToolTip(draw, Words.Draw + " · D");
+        bool knobsOpen = false, historyOpen = false;
         void Look(Button tool, bool on) { tool.Style = Token(on ? "MasonSegmentSelected" : "MasonQuietButton"); AutomationProperties.SetName(tool, (string)tool.Content + (on ? ", on" : "")); }
-        var tools = Row(comment, editText, knobsToggle, variants); tools.Spacing = 4; tools.VerticalAlignment = VerticalAlignment.Center;
+        var tools = Row(select, comment, editText, draw, knobsToggle, variants); tools.Spacing = 4; tools.VerticalAlignment = VerticalAlignment.Center;
         var helpers = new TextBlock { Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         var zoom = new Button { Content = "100%", Style = Token("MasonQuietButton"), Height = 28, FontSize = 12, MinWidth = 52, Padding = new Thickness(8, 0, 8, 0) };
         AutomationProperties.SetName(zoom, "Zoom");
@@ -94,7 +114,8 @@ public sealed partial class MainWindow
         second.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); second.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         second.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); second.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); second.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         second.Children.Add(left); Grid.SetColumn(tools, 1); second.Children.Add(tools);
-        Grid.SetColumn(helpers, 3); second.Children.Add(helpers); Grid.SetColumn(zoom, 4); second.Children.Add(zoom);
+        var rightTools = Row(helpers, historyToggle); rightTools.Spacing = 8; rightTools.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(rightTools, 3); second.Children.Add(rightTools); Grid.SetColumn(zoom, 4); second.Children.Add(zoom);
         var secondRow = new Border { Child = second, Height = 44, Style = Token("MasonCardSection"), BorderThickness = new Thickness(0, 0, 0, 1) };
         view.Children.Add(secondRow);
 
@@ -102,10 +123,17 @@ public sealed partial class MainWindow
         var body = new Grid();
         body.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         body.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        body.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         Grid.SetRow(body, 1); view.Children.Add(body);
+        // §5: the version bar over the canvas while History shows a version.
+        var versionHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalAlignment = HorizontalAlignment.Stretch };
+        body.Children.Add(versionHost);
+        // Board K: the version line spans the focused frame as the canvas fits it (about 7% in from each side).
+        body.SizeChanged += (_, e) => versionHost.Margin = new Thickness(Math.Max(16, e.NewSize.Width * 0.07), 0, Math.Max(16, e.NewSize.Width * 0.07), 0);
         var canvas = new WebView2 { HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch, DefaultBackgroundColor = Microsoft.UI.Colors.Transparent };
         AutomationProperties.SetName(canvas, "Design canvas");
-        body.Children.Add(canvas);
+        Grid.SetRow(canvas, 1); body.Children.Add(canvas);
         var emptyTitle = new TextBlock { Text = Words.EmptyTitle, Style = Token("MasonSubtitle"), HorizontalAlignment = HorizontalAlignment.Center };
         var emptyBody = new TextBlock { Text = Words.EmptyBody, Style = Token("MasonBodySecondary"), TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 340, HorizontalAlignment = HorizontalAlignment.Center };
         var emptyPose = MascotImage(PoseListening, 72, "no designs yet"); emptyPose.HorizontalAlignment = HorizontalAlignment.Center;
@@ -115,13 +143,27 @@ public sealed partial class MainWindow
         var startDesign = new Button { Content = Words.StartDesign, Style = Token("MasonPrimaryButton"), Height = 32, FontSize = 13, Padding = new Thickness(14, 0, 14, 0) };
         var makeSystem = new Button { Content = Words.MakeSystem, Style = Token("MasonToolButton"), Height = 32, FontSize = 13, Padding = new Thickness(14, 0, 14, 0) };
         startDesign.Click += (_, _) => host.StartDesign();
-        makeSystem.Click += (_, _) => { if (host.Busy()) { host.Say(Words.WaitForRun); return; } host.SendRequest(CodeDesign.SystemRequest); };
+        // design-live.md §4: a project with code gets a first step, Read it from this project.
+        makeSystem.Click += (_, _) =>
+        {
+            if (host.Busy()) { host.Say(Words.WaitForRun); return; }
+            if (host.Current() is { } s && DesignProposal.ProjectHasCode(s.Workspace))
+            {
+                var menu = Fluent.Acrylic(new MenuFlyout());
+                var read = new MenuFlyoutItem { Text = Words.ReadFromProject }; read.Click += (_, _) => host.SendRequest(Words.ReadRequest);
+                var describe = new MenuFlyoutItem { Text = Words.DescribeSystem }; describe.Click += (_, _) => host.SendRequest(CodeDesign.SystemRequest);
+                menu.Items.Add(read); menu.Items.Add(describe);
+                menu.ShowAt(makeSystem);
+                return;
+            }
+            host.SendRequest(CodeDesign.SystemRequest);
+        };
         AutomationProperties.SetName(startDesign, Words.StartDesign); AutomationProperties.SetName(makeSystem, Words.MakeSystem);
         var emptyActions = Row(startDesign, makeSystem); emptyActions.Spacing = 8; emptyActions.HorizontalAlignment = HorizontalAlignment.Center; emptyActions.Margin = new Thickness(0, 6, 0, 0);
         empty.Children.Add(emptyActions);
-        body.Children.Add(empty);
+        Grid.SetRow(empty, 1); body.Children.Add(empty);
         var problem = new TextBlock { Style = Token("MasonBodySecondary"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(18), Visibility = Visibility.Collapsed };
-        body.Children.Add(problem);
+        Grid.SetRow(problem, 1); body.Children.Add(problem);
         var knobRows = new StackPanel { Spacing = 10, Padding = new Thickness(14, 10, 14, 14) };
         var knobTitle = new TextBlock { Text = Words.Knobs, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         var knobReset = new Button { Content = Words.Reset, Style = Token("MasonToolButton"), Height = 26, FontSize = 12 };
@@ -135,12 +177,26 @@ public sealed partial class MainWindow
         var knobScroll = new ScrollViewer { Content = knobRows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }; Grid.SetRow(knobScroll, 1); knobPanel.Children.Add(knobScroll);
         var knobEdge = new Border { Child = knobPanel, Style = Token("MasonSidebar"), BorderThickness = new Thickness(1, 0, 0, 0), Visibility = Visibility.Collapsed };
         AutomationProperties.SetName(knobEdge, Words.Knobs);
-        Grid.SetColumn(knobEdge, 1); body.Children.Add(knobEdge);
+        Grid.SetColumn(knobEdge, 1); Grid.SetRowSpan(knobEdge, 2); body.Children.Add(knobEdge);
+        // §3: the Properties column of Select, in the same place as Knobs.
+        var propRows = new StackPanel { Spacing = 6, Padding = new Thickness(14, 10, 14, 14) };
+        var propPanel = new Grid { Width = 280 };
+        propPanel.RowDefinitions.Add(new() { Height = GridLength.Auto }); propPanel.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        var propHead = new Grid { Padding = new Thickness(14, 0, 10, 0), Height = 40 };
+        propHead.Children.Add(new TextBlock { Text = Words.Properties, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        propPanel.Children.Add(new Border { Child = propHead, Style = Token("MasonHeaderBar"), Height = 40 });
+        var propScroll = new ScrollViewer { Content = propRows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }; Grid.SetRow(propScroll, 1); propPanel.Children.Add(propScroll);
+        var propEdge = new Border { Child = propPanel, Style = Token("MasonSidebar"), BorderThickness = new Thickness(1, 0, 0, 0), Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(propEdge, Words.Properties);
+        Grid.SetColumn(propEdge, 1); Grid.SetRowSpan(propEdge, 2); body.Children.Add(propEdge);
 
         // ── the hint row ─────────────────────────────────────────────────────────────────────────────────────
         var hint = new TextBlock { Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         var showInFolder = CodeLink(Words.ShowInFolder, (_, _) => { });
         showInFolder.Visibility = Visibility.Collapsed; showInFolder.Padding = new Thickness(0); showInFolder.FontSize = 12;
+        // §7, board M: the Draw tools sit above the frame at its left while Draw is on; the hint row explains Draw.
+        var drawHost = new ContentControl { VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(16, 12, 16, 0), Visibility = Visibility.Collapsed };
+        Grid.SetRow(drawHost, 1); body.Children.Add(drawHost);
         var hintLine = Row(hint, showInFolder); hintLine.Spacing = 10; hintLine.VerticalAlignment = VerticalAlignment.Center;
         var foot = new Border { Child = hintLine, Style = Token("MasonCardSection"), Height = 36, Padding = new Thickness(14, 0, 14, 0) };
         Grid.SetRow(foot, 2); view.Children.Add(foot);
@@ -151,10 +207,22 @@ public sealed partial class MainWindow
         var build = new Button { Content = Words.BuildIt, Style = Token("MasonPrimaryButton") };
         AutomationProperties.SetName(build, "Build this frame into the app");
         ToolTipService.SetToolTip(build, Words.ExportHint);
+        var play = new Button { Content = "▶ " + Words.Play, Style = Token("MasonToolButton") };
+        AutomationProperties.SetName(play, Words.Play);
 
         DesignPanel panel = null!;
         CodeSession? shown = null;
-        string filter = "all", mode = "";
+        string filter = "all", mode = "", drawTool = "pen";
+        // §3 the selected elements of the focused frame; §5 the version History shows (null: now) and Before/After;
+        // §8 whether Play is open; §2/§4 the Compare view and the review list over the canvas.
+        var selected = new List<DesignSelected>();
+        string? shownVersion = null; bool versionNow = false, playing = false, reviewOpen = false;
+        DesignAdjustBar adjustBar = null!;
+        var reviewHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, Visibility = Visibility.Collapsed };
+        DesignCompareView compareView = null!;
+        compareView = BuildCompareView(() => CloseCompare(), r => FixDifferences(r));
+        Grid.SetRowSpan(compareView.View, 3); view.Children.Add(compareView.View);
+        Grid.SetRowSpan(reviewHost, 3); view.Children.Add(reviewHost);
         string? saved = null, exportHint = null;
         bool started = false, exportOpen = false;
         var origins = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -201,7 +269,10 @@ public sealed partial class MainWindow
                 theme = new Dictionary<string, string>
                 {
                     ["--ink"] = "#" + t.Text.ToString("X6"), ["--muted"] = Hex(ThemePalette.Muted(dark)), ["--accent"] = "#" + t.Accent.ToString("X6"),
-                    ["--on-accent"] = "#" + t.OnAccent.ToString("X6"), ["--line"] = "#" + t.Line.ToString("X6"), ["--card"] = "#" + t.Card.ToString("X6"), ["--bg"] = "transparent"
+                    ["--on-accent"] = "#" + t.OnAccent.ToString("X6"), ["--line"] = "#" + t.Line.ToString("X6"), ["--card"] = "#" + t.Card.ToString("X6"), ["--bg"] = "transparent",
+                    ["--warn"] = Hex(ThemePalette.Caution(dark)), ["--ok"] = Hex(ThemePalette.Success(dark)),
+                    // Draw marks sit on frames, which are light pages: the saturated light-theme accent in both app themes.
+                    ["--mark"] = "#" + ThemePalette.Tokens(false).Accent.ToString("X6")
                 },
                 keep = Words.KeepThisOne
             });
@@ -216,13 +287,64 @@ public sealed partial class MainWindow
             framesKey = key;
             Post(new { frames = list, focus = Focused(), variantsOf = VariantsOf(), fit });
         }
-        void SendDrawing() => Post(new { drawing = (panel.State?.Drawing.Keys ?? []).ToDictionary(k => k, _ => 1) });
+        // §0: each frame being drawn with its caption, "Drawing home.html · 212 lines".
+        void SendDrawing()
+        {
+            var drawing = panel.State?.Drawing ?? new Dictionary<string, string>();
+            Post(new
+            {
+                drawing = drawing.ToDictionary(p => p.Key, p => Words.DrawingLine(Path.GetFileName(p.Key), Words.LinesOf(p.Value))),
+                writing = drawing.ToDictionary(p => p.Key, p => Words.WritingStyles(Words.LinesOf(p.Value)))
+            });
+        }
+        // §1: each frame's check state as its caption shows it.
+        void SendChecks() => Post(new { checks = (panel.State?.Checks ?? new Dictionary<string, DesignCheck>()).ToDictionary(p => p.Key, p => new { state = p.Value.State, text = p.Value.Caption }) });
+        // §8: the links between frames, and the start frame Play opens.
+        void SendLinks()
+        {
+            if (panel.State is not { } state) return;
+            var links = DesignLinks.All(state);
+            Post(new { links = links.Select(l => new { from = l.From, to = l.To, text = l.Text, missing = l.Missing, warning = Words.MissingLink(l.To) }).ToArray(), start = DesignLinks.Start(state)?.Path, startWord = Words.StartWord });
+            play.IsEnabled = DesignLinks.Start(state) != null;
+        }
+        // §7: the marks on each frame.
+        void SendMarks()
+        {
+            var marks = panel.State?.Marks ?? new Dictionary<string, IReadOnlyList<DesignMark>>();
+            Post(new { clearMarks = 1 });
+            foreach (var (frame, list) in marks) Post(new { marks = frame, list = list.Select(m => new { kind = m.Kind, points = m.Points, around = m.Around, from = m.From, to = m.To,
+                els = m.Elements?.Select(x => new { s = x.Selector, t = x.Text, x = x.X, y = x.Y, w = x.Width, h = x.Height }) }).ToArray() });
+        }
+        // §5: the focused frame's versions, newest first, with Now first.
+        void SendHistory()
+        {
+            var focus = FocusedFrame();
+            if (!historyOpen || focus == null || shown == null) { Post(new { history = (object?)null }); versionHost.Content = null; return; }
+            var versions = DesignVersions.List(shown.Workspace, focus.Path);
+            // Board K: Now is the frame as it is; when the newest version is that same page it is shown as Now (who, when
+            // and what was asked under it) rather than twice.
+            var rest = versions.AsEnumerable();
+            DesignVersion? same = null;
+            try
+            {
+                if (versions.Count > 0 && File.ReadAllText(Path.Combine(shown.Workspace, focus.Path)) == DesignVersions.Read(shown.Workspace, focus.Path, versions[0].File)) { same = versions[0]; rest = versions.Skip(1); }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+            var items = new List<object> { new { file = "", label = Words.Now, name = (string?)null, now = true, who = same == null ? "" : Words.VersionWhen(same), request = same?.Request ?? "" } };
+            items.AddRange(rest.Select(v => (object)new { file = v.File, label = Words.VersionWhen(v), name = v.Name, now = false, who = Words.VersionWhen(v), request = v.Request }));
+            Post(new { history = new { path = focus.Path, head = Words.HistoryHead(versions.Count), items, shown = versionNow ? null : shownVersion } });
+            var version = shownVersion == null ? null : versions.FirstOrDefault(v => v.File == shownVersion);
+            versionHost.Content = version == null ? null : VersionBar(version, versionNow,
+                () => { versionNow = !versionNow; SendHistory(); },
+                name => { try { DesignVersions.Name(shown.Workspace, focus.Path, version.File, name); } catch (IOException e) { host.Say(e.Message); } SendHistory(); },
+                () => Restore(focus.Path, version));
+        }
         void SendPins()
         {
             var comments = panel.State?.Comments ?? [];
             Post(new { pins = comments.Select((c, i) => new { frame = c.Frame, n = i + 1, x = c.X, y = c.Y }).ToArray() });
         }
-        void SendMode() => Post(new { mode = Focused() == null ? "" : mode });
+        void SendMode() => Post(new { mode = Focused() == null ? "" : mode, props = DesignAdjust.Properties.Select(p => p.Css).ToArray() });
 
         // ── what the rows say ────────────────────────────────────────────────────────────────────────────────
         void RenderRows()
@@ -243,10 +365,13 @@ public sealed partial class MainWindow
             track.Visibility = focused ? Visibility.Collapsed : Visibility.Visible;
             back.Visibility = focusName.Visibility = focused ? Visibility.Visible : Visibility.Collapsed;
             focusName.Text = variantsOf != null ? Words.VariantsHeader(Path.GetFileName(variantsOf)) : focus?.Name ?? Path.GetFileName(Focused() ?? "");
-            comment.IsEnabled = editText.IsEnabled = focused && focus != null;
+            select.IsEnabled = comment.IsEnabled = editText.IsEnabled = draw.IsEnabled = focused && focus != null;
             variants.IsEnabled = focused && focus != null && focus.VariantOf == null && !host.Busy();
+            historyToggle.Visibility = focused && focus != null ? Visibility.Visible : Visibility.Collapsed;
             if (!focused && mode.Length > 0) { mode = ""; SendMode(); }
-            Look(comment, mode == "comment"); Look(editText, mode == "edit"); Look(knobsToggle, knobsOpen); Look(variants, variantsOf != null);
+            if (!focused && historyOpen) { historyOpen = false; shownVersion = null; versionNow = false; SendHistory(); }
+            Look(select, mode == "select"); Look(comment, mode == "comment"); Look(editText, mode == "edit"); Look(draw, mode == "draw");
+            Look(knobsToggle, knobsOpen && mode != "select"); Look(variants, variantsOf != null); Look(historyToggle, historyOpen);
             int running = state?.Variants.Count(v => variantsOf != null && v.Frame.Equals(variantsOf, StringComparison.OrdinalIgnoreCase)) ?? 0;
             int helperCount = running > 0 ? running : state?.Frames.Count(f => variantsOf != null && f.VariantOf != null && f.VariantOf.Equals(variantsOf, StringComparison.OrdinalIgnoreCase)) ?? 0;
             helpers.Text = Words.Helpers(helperCount);
@@ -261,7 +386,18 @@ public sealed partial class MainWindow
         void RenderHint()
         {
             string? variantsOf = VariantsOf();
-            hint.Text = saved ?? (exportOpen ? Words.ExportHint : variantsOf != null ? Words.VariantsHint(Path.GetFileName(variantsOf)) : Focused() != null ? Words.FocusHint : Words.CanvasHint);
+            bool drawing = mode == "draw" && Focused() != null && saved == null && !exportOpen;
+            drawHost.Visibility = drawing ? Visibility.Visible : Visibility.Collapsed;
+            if (drawing) drawHost.Content = DrawTools(drawTool, t => { drawTool = t; Post(new { tool = t }); RenderHint(); }, ClearMarks);
+            var state = panel.State;
+            bool links = state != null && DesignLinks.All(state).Count > 0;
+            hint.Text = drawing ? Words.DrawHint : saved ?? (exportOpen ? Words.ExportHint : variantsOf != null ? Words.VariantsHint(Path.GetFileName(variantsOf))
+                : mode == "select" && Focused() != null ? Words.SelectHint
+                : historyOpen && Focused() != null ? Words.HistoryHint
+                : Focused() != null ? Words.FocusHint
+                : links && DesignLinks.Start(state!) is { } start ? Words.PlayHint(start.Path)
+                : state?.Checks.Count > 0 ? Words.CheckedHint : Words.CanvasHint);
+            hint.Visibility = Visibility.Visible;
             showInFolder.Visibility = saved != null ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -269,7 +405,7 @@ public sealed partial class MainWindow
         void RenderKnobs()
         {
             knobRows.Children.Clear();
-            bool open = knobsOpen;
+            bool open = knobsOpen && mode != "select";
             knobEdge.Visibility = knobPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
             if (!open || panel.State is not { } state) return;
             var focus = FocusedFrame();
@@ -348,11 +484,189 @@ public sealed partial class MainWindow
         void SetMode(string next)
         {
             mode = mode == next ? "" : next;
-            Look(comment, mode == "comment"); Look(editText, mode == "edit");
-            SendMode();
+            if (mode != "select") { selected.Clear(); Post(new { unpick = 1 }); }
+            SendMode(); RenderRows(); RenderKnobs(); RenderProps();
         }
+        select.Click += (_, _) => SetMode("select");
         comment.Click += (_, _) => SetMode("comment");
         editText.Click += (_, _) => SetMode("edit");
+        draw.Click += (_, _) => { SetMode("draw"); Post(new { tool = drawTool }); };
+        historyToggle.Click += (_, _) => { historyOpen = !historyOpen; shownVersion = null; versionNow = false; SendHistory(); RenderRows(); };
+
+        // ── §3 select and adjust ─────────────────────────────────────────────────────────────────────────────
+        DesignLive? Live() => shown == null ? null : CodeDesign.Live(shown.Id);
+        void RenderProps()
+        {
+            bool open = mode == "select" && Focused() != null;
+            propEdge.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            if (!open || panel.State is not { } state || Focused() is not { } frame) return;
+            RenderProperties(propRows, frame, selected, state.Adjustments.Where(a => a.Frame.Equals(frame, StringComparison.OrdinalIgnoreCase)).ToArray(), state.Frames,
+                (css, value) => Adjust(frame, css, value), target => LinkTo(frame, target));
+        }
+        void SendAdjust()
+        {
+            if (Live() is not { } live) return;
+            var list = live.Adjustments();
+            foreach (var frame in list.Select(a => a.Frame).Append(Focused() ?? "").Where(f => f.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+                Post(new { adjust = frame, list = list.Where(a => a.Frame.Equals(frame, StringComparison.OrdinalIgnoreCase)).Select(a => new { tag = a.Tag, index = a.Index, prop = a.Property, value = a.New }).ToArray(), show = live.ShowAdjustments });
+        }
+        void Adjust(string frame, string css, string value)
+        {
+            if (Live() is not { } live || shown == null) return;
+            foreach (var s in selected)
+                live.Adjust(new DesignAdjustment(frame, s.Selector, s.Text, s.Tag, s.Index, css, s.Values.GetValueOrDefault(css, ""), value));
+            live.ShowAdjustments = true;
+            CodeDesign.RaiseLive(shown.Workspace);
+        }
+        void LinkTo(string frame, string target)
+        {
+            if (host.Current() is not { } s || selected.FirstOrDefault() is not { } element) return;
+            try
+            {
+                CodeDesign.EnsureIdle(s);
+                var before = ReadDesignFile(s.Workspace, frame) ?? "";
+                var relative = Path.GetRelativePath(Path.GetDirectoryName(frame.Replace('/', Path.DirectorySeparatorChar)) ?? "", target.Replace('/', Path.DirectorySeparatorChar)).Replace('\\', '/');
+                var after = DesignAdjust.LinkTo(before, element.Tag, element.Index, relative);
+                if (after == before) return;
+                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), after);
+                CodeDesign.Record(host.Store, s, frame, before, after, "Linked " + element.Selector + " to " + Path.GetFileName(target));
+                host.Note(s, Words.Linked(frame, DesignAdjust.Element(new(frame, element.Selector, element.Text, element.Tag, element.Index, "", "", "")), target));
+                host.Changed();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+        }
+        // The bar above the message box (board I).
+        adjustBar = BuildAdjustBar(
+            beforeAfter: () => { if (Live() is { } live && shown != null) { live.ShowAdjustments = !live.ShowAdjustments; CodeDesign.RaiseLive(shown.Workspace); } },
+            undo: () => { if (Live() is { } live && shown != null) { live.UndoAdjustment(); CodeDesign.RaiseLive(shown.Workspace); } },
+            clear: () => { if (Live() is { } live && shown != null) { live.ClearAdjustments(); CodeDesign.RaiseLive(shown.Workspace); } },
+            applyMyself: ApplyMyself,
+            send: () => _ = SendAdjustments());
+        void ApplyMyself()
+        {
+            if (host.Current() is not { } s || Live() is not { } live) return;
+            try
+            {
+                CodeDesign.EnsureIdle(s);
+                foreach (var group in live.Adjustments().GroupBy(a => a.Frame, StringComparer.OrdinalIgnoreCase))
+                {
+                    var before = ReadDesignFile(s.Workspace, group.Key) ?? "";
+                    var after = DesignAdjust.ApplyMyself(before, group.ToArray());
+                    if (after == before) continue;
+                    File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(group.Key), after);
+                    CodeDesign.Record(host.Store, s, group.Key, before, after, Words.Applied(group.Key, group.Count()));
+                    host.Note(s, Words.Applied(group.Key, group.Count()) + ": " + string.Join("; ", group.Select(a => DesignAdjust.Element(a) + " " + a.Property + " " + a.Old + " → " + a.New)));
+                }
+                live.ClearAdjustments(); CodeDesign.RaiseLive(s.Workspace);
+                host.Changed();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+        }
+        async Task SendAdjustments()
+        {
+            if (host.Current() is not { } s || Live() is not { } live || host.Busy()) return;
+            var list = live.Adjustments();
+            if (list.Count == 0) return;
+            var pictures = new Dictionary<string, (string Before, string After)>();
+            int n = 0;
+            foreach (var element in list.GroupBy(a => (a.Frame, a.Selector, a.Tag, a.Index)))
+            {
+                try { pictures[element.Key.Frame + "|" + element.Key.Selector + "|" + element.Key.Index] = await CodeDesignRender.AdjustedPictures(s.Workspace, element.Key.Frame, element.Key.Tag, element.Key.Index, element.ToArray(), ++n, CancellationToken.None); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Microsoft.Playwright.PlaywrightException or TimeoutException) { }
+            }
+            var request = DesignAdjust.Request(list, pictures);
+            live.ClearAdjustments(); CodeDesign.RaiseLive(s.Workspace);
+            host.SendRequest(request);
+        }
+
+        // ── §7 draw ──────────────────────────────────────────────────────────────────────────────────────────
+        void ClearMarks() { if (Live() is { } live && shown != null) { live.ClearMarks(); CodeDesign.RaiseLive(shown.Workspace); } }
+
+        // ── §5 history ───────────────────────────────────────────────────────────────────────────────────────
+        void Restore(string frame, DesignVersion version)
+        {
+            if (host.Current() is not { } s) return;
+            try
+            {
+                CodeDesign.EnsureIdle(s);
+                var before = ReadDesignFile(s.Workspace, frame);
+                var text = DesignVersions.Read(s.Workspace, frame, version.File);
+                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), text);
+                CodeDesign.Record(host.Store, s, frame, before, text, Words.Restored(frame, version));
+                host.Note(s, Words.Restored(frame, version));
+                shownVersion = null; versionNow = false;
+                host.Changed(); Reload([frame]); SendHistory();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+        }
+
+        // ── §2 compare and §4 the review list ────────────────────────────────────────────────────────────────
+        void Overlays()
+        {
+            bool over = compareView.View.Visibility == Visibility.Visible || reviewOpen;
+            secondRow.Visibility = body.Visibility = foot.Visibility = over ? Visibility.Collapsed : Visibility.Visible;
+            reviewHost.Visibility = reviewOpen ? Visibility.Visible : Visibility.Collapsed;
+        }
+        void CloseCompare()
+        {
+            compareView.View.Visibility = Visibility.Collapsed;
+            if (Live() is { } live) live.Compare = null;
+            Overlays();
+        }
+        async Task OpenCompare(string frame, string? page)
+        {
+            if (shown == null) return;
+            var s = shown;
+            compareView.View.Visibility = Visibility.Visible; Overlays();
+            if (CodeDesign.Live(s.Id).Compare is { } ready && ready.Frame.Equals(CodeDesign.Normalize(frame), StringComparison.OrdinalIgnoreCase)) { compareView.Show(ready); return; }
+            compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page is { Length: > 0 } ? "/" + page.TrimStart('/') : "/"), Words.Comparing);
+            try
+            {
+                var result = await Task.Run(() => CodeDesignRender.Compare(s.Workspace, frame, page, CancellationToken.None));
+                CodeDesign.Live(s.Id).Compare = result;
+                if (shown == s && compareView.View.Visibility == Visibility.Visible) compareView.Show(result);
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or ArgumentException or UnauthorizedAccessException or Microsoft.Playwright.PlaywrightException or TimeoutException or InvalidDataException)
+            { if (shown == s) compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page ?? "/"), e is InvalidOperationException ? Words.CompareEmpty : Words.CompareEmpty + " " + e.Message); }
+        }
+        void FixDifferences(DesignCompareResult result)
+        {
+            if (host.Current() is not { } s || host.Busy()) return;
+            try
+            {
+                var (framePic, builtPic) = CodeDesignRender.SaveCompare(s.Workspace, result);
+                CloseCompare();
+                host.SendRequest(result.FixRequest(framePic, builtPic));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); }
+        }
+        void RenderReview()
+        {
+            var proposal = panel.State?.Proposal;
+            if (!reviewOpen || proposal == null || shown == null) { reviewOpen = reviewOpen && proposal != null; reviewHost.Content = null; Overlays(); return; }
+            var s = shown;
+            reviewHost.Content = DesignReviewView(proposal,
+                back: () => { reviewOpen = false; RenderReview(); },
+                changed: p => { try { p.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
+                keepAll: () => { foreach (var i in proposal.Items) i.Kept = true; try { proposal.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
+                done: () =>
+                {
+                    if (host.Current() is not { } owner) return;
+                    try
+                    {
+                        CodeDesign.EnsureIdle(owner);
+                        var folder = CodeDesign.FolderOf(owner.Workspace) ?? CodeDesign.Folder;
+                        var files = new[] { folder + "/DESIGN.md", folder + "/tokens.css" };
+                        var before = files.ToDictionary(f => f, f => ReadDesignFile(owner.Workspace, f));
+                        var written = proposal.Finish(owner.Workspace);
+                        foreach (var f in written) CodeDesign.Record(host.Store, owner, f, before.GetValueOrDefault(f), ReadDesignFile(owner.Workspace, f), "Kept " + proposal.Items.Count(i => i.Kept) + " design-system items");
+                        host.Note(owner, Words.ReviewCount(proposal.Items.Count, proposal.Items.Count(i => i.Kept)) + " · wrote " + string.Join(", ", written));
+                        reviewOpen = false; host.Changed(); RenderReview();
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { host.Say(e.Message); }
+                });
+            Overlays();
+        }
         void AddComment(CodeSession s, CodeDesignComment item)
         {
             s.DesignComments.Add(item);
@@ -511,11 +825,13 @@ public sealed partial class MainWindow
         void Focus(string? path)
         {
             if (shown == null) return;
+            var before = Focused();
             CodeDesign.Live(shown.Id).Focus = path == null ? null : CodeDesign.Normalize(path);
             if (path == null) mode = "";
+            if (!string.Equals(before, Focused(), StringComparison.OrdinalIgnoreCase)) { selected.Clear(); shownVersion = null; versionNow = false; if (path == null) historyOpen = false; }
             framesKey = null;
             Post(new { focusOnly = Focused(), variantsOf = VariantsOf() });
-            SendMode(); RenderRows(); RenderKnobs();
+            SendMode(); SendHistory(); RenderRows(); RenderKnobs(); RenderProps();
         }
         back.Click += (_, _) => Focus(null);
 
@@ -526,36 +842,7 @@ public sealed partial class MainWindow
             started = true;
             try
             {
-                string folder = Path.Combine(Store.Root, "code-webview", CodeDesignCanvas.Domain);
-                var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, folder, null);
-                await canvas.EnsureCoreWebView2Async(env);
-                core = canvas.CoreWebView2 ?? throw new InvalidOperationException("The WebView2 runtime did not initialize.");
-                core.Settings.AreHostObjectsAllowed = false;
-                core.Settings.IsPasswordAutosaveEnabled = false;
-                core.Settings.IsGeneralAutofillEnabled = false;
-                core.Settings.AreDefaultContextMenusEnabled = false;
-                core.Settings.IsZoomControlEnabled = false;
-                core.Settings.IsStatusBarEnabled = false;
-                core.NewWindowRequested += (_, args) => args.Handled = true;
-                core.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
-                core.DownloadStarting += (_, args) => args.Cancel = true;
-                core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
-                static bool Ours(string uri) => Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.Scheme == "https" && (u.Host.Equals(CodeDesignCanvas.CanvasHost, StringComparison.OrdinalIgnoreCase) || CodeDesignCanvas.FrameIndex(u.Host) > 0) || uri == "about:blank" || uri.StartsWith("about:srcdoc", StringComparison.Ordinal);
-                core.NavigationStarting += (_, args) => { if (!Ours(args.Uri)) args.Cancel = true; };
-                core.FrameNavigationStarting += (_, args) => { if (!Ours(args.Uri)) args.Cancel = true; };
-                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
-                core.WebResourceRequested += (_, args) =>
-                {
-                    var req = args.Request;
-                    if (!Uri.TryCreate(req.Uri, UriKind.Absolute, out var uri) || req.Method is not ("GET" or "HEAD") || (shown == null && !uri.Host.Equals(CodeDesignCanvas.CanvasHost, StringComparison.OrdinalIgnoreCase)))
-                    { args.Response = env.CreateWebResourceResponse(null, 403, "Forbidden", "Content-Security-Policy: default-src 'none'"); return; }
-                    CodeDesignCanvas.Response answer;
-                    try { answer = CodeDesignCanvas.Serve(shown?.Workspace ?? "", uri, CodeDesignCanvas.Page()); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { answer = new(404, [], "text/plain", "default-src 'none'"); }
-                    var stream = new MemoryStream(req.Method == "HEAD" ? [] : answer.Body, false).AsRandomAccessStream();
-                    args.Response = env.CreateWebResourceResponse(answer.Status == 200 ? stream : null, answer.Status, answer.Status switch { 200 => "OK", 403 => "Forbidden", _ => "Not Found" },
-                        "Content-Type: " + answer.Type + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: " + answer.Policy);
-                };
+                core = await StartDesignView(canvas, () => shown?.Workspace);
                 core.WebMessageReceived += (_, args) =>
                 {
                     if (!args.Source.StartsWith(CodeDesignCanvas.CanvasUrl, StringComparison.OrdinalIgnoreCase)) return;
@@ -564,7 +851,47 @@ public sealed partial class MainWindow
                     string S(string name) => m.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
                     bool Has(string name) => m.TryGetProperty(name, out var present);
                     double D(string name) => m.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : 0;
-                    if (Has("ready")) { ready = true; framesKey = null; SendTheme(); SendFrames(fit: true); SendDrawing(); SendPins(); SendMode(); return; }
+                    if (Has("ready")) { ready = true; framesKey = null; SendTheme(); SendFrames(fit: true); SendDrawing(); SendPatches();SendPins(); SendMode(); SendChecks(); SendLinks(); SendMarks(); SendAdjust(); SendHistory(); return; }
+                    // design-live.md §1: a caption's issues; §3: the elements Select picked; §7: the marks drawn;
+                    // §5: a version chosen in the strip; §8: Play left; S and D from the canvas; Esc from a frame.
+                    if (Has("issues"))
+                    {
+                        if (panel.State?.CheckOf(S("issues")) is { } check)
+                        {
+                            Flyout? flyout = null;
+                            flyout = IssuesFlyout(check, _ => { flyout?.Hide(); Focus(check.Frame); });
+                            flyout.ShowAt(canvas, new FlyoutShowOptions { Position = new Windows.Foundation.Point(Math.Max(0, D("cx")), Math.Max(0, D("cy") + 4)), Placement = FlyoutPlacementMode.Bottom });
+                        }
+                        return;
+                    }
+                    if (Has("select"))
+                    {
+                        if (m.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
+                        { selected.Clear(); foreach (var item in items.EnumerateArray()) if (DesignSelected.Parse(item) is { } one) selected.Add(one); }
+                        RenderProps(); return;
+                    }
+                    if (Has("marks"))
+                    {
+                        if (Live() is { } live && shown != null && m.TryGetProperty("list", out var marks) && marks.ValueKind == JsonValueKind.Array)
+                        {
+                            var frame = S("marks");
+                            string? O(JsonElement e, string name) => e.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                            static double Num(JsonElement e, string name) => e.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : 0;
+                            List<MarkElement>? Elements(JsonElement e) => e.TryGetProperty("els", out var els) && els.ValueKind == JsonValueKind.Array
+                                ? els.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object).Select(x => new MarkElement(O(x, "s") ?? "", O(x, "t") ?? "", Num(x, "x"), Num(x, "y"), Num(x, "w"), Num(x, "h"))).ToList() : null;
+                            var list = marks.EnumerateArray().Select(e => new DesignMark(frame, O(e, "kind") ?? "pen",
+                                e.TryGetProperty("points", out var pts) && pts.ValueKind == JsonValueKind.Array ? pts.EnumerateArray().Select(p => p.EnumerateArray().Select(v => v.GetDouble()).ToArray()).Where(p => p.Length >= 2).ToList() : [],
+                                O(e, "around"), O(e, "from"), O(e, "to")) { Elements = Elements(e) }).ToArray();
+                            live.SetMarks(frame, list); live.MarksSent = false;
+                            CodeDesign.RaiseLive(shown.Workspace);
+                        }
+                        return;
+                    }
+                    if (Has("version")) { shownVersion = m.TryGetProperty("file", out var file) && file.ValueKind == JsonValueKind.String ? file.GetString() : null; versionNow = false; SendHistory(); return; }
+                    if (m.TryGetProperty("play", out var playing0) && playing0.ValueKind == JsonValueKind.Null) { playing = false; RenderRows(); return; }
+                    if (Has("played")) return;
+                    if (Has("tool")) { var t = S("tool"); if (mode != t) { SetMode(t); if (t == "draw") Post(new { tool = drawTool }); } return; }
+                    if (Has("esc")) { if (mode.Length > 0) SetMode(mode); else if (historyOpen) { historyOpen = false; SendHistory(); RenderRows(); } else Focus(null); return; }
                     if (m.TryGetProperty("zoom", out var z) && z.ValueKind == JsonValueKind.Number) { zoom.Content = z.GetInt32() + "%"; return; }
                     if (m.TryGetProperty("focus", out var f)) { Focus(f.ValueKind == JsonValueKind.String ? f.GetString() : null); return; }
                     if (Has("keep")) { KeepVariant(S("keep")); return; }
@@ -605,6 +932,13 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
         }
 
+        // The frames being written, patched in place with their text so far (also when the canvas page has just loaded:
+        // the tab opens on the first streamed bytes, before the canvas is ready).
+        void SendPatches()
+        {
+            foreach (var (path, partial) in panel.State?.Drawing ?? new Dictionary<string, string>())
+                Post(new { patch = path, html = path.EndsWith(".svg", StringComparison.OrdinalIgnoreCase) ? CodeDesign.PartialSvg(partial) ?? "" : CodeDesign.PartialHtml(partial) });
+        }
         void Reload(IReadOnlyList<string>? paths)
         {
             var s = shown;
@@ -614,16 +948,20 @@ public sealed partial class MainWindow
             SendFrames();
             // A frame being written is patched in place with its text so far; one that finished reloads from its file.
             // A part-written SVG is cut at its last whole tag and closed so it draws as it grows.
-            foreach (var (path, partial) in drawing)
-                Post(new { patch = path, html = path.EndsWith(".svg", StringComparison.OrdinalIgnoreCase) ? CodeDesign.PartialSvg(partial) ?? "" : partial });
+            // design-live.md §0: HTML is cut at its last whole tag, so a half-written tag never shows as text.
+            SendPatches();
             var finished = drawingShown.Where(p => !drawing.ContainsKey(p)).ToList();
             var reload = (paths ?? []).Select(CodeDesign.Normalize).Where(p => !drawing.ContainsKey(p)).Concat(finished).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             // A token file or anything a frame links (css, pictures) redraws every frame.
             if (reload.Any(p => panel.State.Frame(p) == null)) reload = reload.Concat(panel.State.Frames.Select(f => f.Path)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (reload.Count > 0) Post(new { reload });
             drawingShown.Clear(); foreach (var p in drawing.Keys) drawingShown.Add(p);
-            SendDrawing(); SendPins();
-            RenderRows();
+            SendDrawing(); SendPins(); SendChecks(); SendLinks(); SendMarks(); SendAdjust();
+            if (historyOpen && (paths == null || paths.Any(p => p.Equals(Focused(), StringComparison.OrdinalIgnoreCase)))) SendHistory();
+            RenderRows(); RenderProps();
+            var live = Live();
+            adjustBar.Render(panel.State.Adjustments, host.Busy(), live?.ShowAdjustments ?? true);
+            if (reviewOpen) RenderReview();
             if (knobsOpen && (paths == null || paths.Count > 0) && pendingKnobs.Count == 0) RenderKnobs();
         }
 
@@ -631,28 +969,51 @@ public sealed partial class MainWindow
         {
             bool other = !ReferenceEquals(shown, next) || shown?.Workspace != next?.Workspace;
             shown = next;
-            if (other) { origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; }
+            if (other) { origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
             Reload(null);
             if (other) { framesKey = null; SendFrames(fit: true); }
         }
 
+        // §8: Play opens the start frame (or the one given) full size; Back and Esc leave.
+        void PlayFrom(string? frame)
+        {
+            if (panel.State is not { } state) return;
+            var start = frame != null ? state.Frame(frame) : DesignLinks.Start(state);
+            if (start == null) return;
+            if (Focused() != null) Focus(null);
+            playing = true;
+            Post(new { play = new { start = start.Path, back = Words.BackWord, title = "Play · ", esc = Words.EscToLeave, hint = Words.LinksMove } });
+        }
+        play.Click += (_, _) => PlayFrom(null);
+        // §0: the thread's live thumbnail of a frame being drawn, from the same canvas page.
+        designThumbs = frame => DesignThumb(frame, () => shown);
+        FollowBrushTheme();
+
         panel = new DesignPanel
         {
-            View = view, Export = export, Build = build,
+            View = view, Export = export, Build = build, Play = play, AdjustBar = adjustBar.View,
             Reload = Reload, Focus = Focus, Show = Show, Theme = SendTheme, Focused = Focused,
             OpenKnobs = open => { knobsOpen = open; Look(knobsToggle, open); RenderKnobs(); },
-            Mode = next => { mode = next; SendMode(); RenderRows(); },
+            Mode = next => { mode = next; if (next != "select") selected.Clear(); SendMode(); if (next == "draw") Post(new { tool = drawTool }); RenderRows(); RenderKnobs(); RenderProps(); },
+            Compare = (frame, page) => _ = OpenCompare(frame, page),
+            OpenReview = () => { reviewOpen = panel.State?.Proposal != null; RenderReview(); },
+            History = open => { historyOpen = open; shownVersion = null; versionNow = false; if (open && Focused() is { } f && shown != null) shownVersion = DesignVersions.List(shown.Workspace, f).Skip(1).FirstOrDefault()?.File; SendHistory(); RenderRows(); },
+            PlayFrom = PlayFrom,
+            Pick = (tag, index) => { if (Focused() is { } f) Post(new { pickTag = new { frame = f, tag, index } }); },
+            CompareOpen = () => compareView.View.Visibility == Visibility.Visible,
             CommentPopover = description => Focused() is { } f ? Popover(f, "header > h1", "", description, 120, 64, 240, 220) : null,
             Picture = async () =>
             {
-                if (core == null || canvas.Visibility != Visibility.Visible || view.Visibility != Visibility.Visible) return null;
+                // A collapsed canvas (Compare or the review over it) has no picture to take: WebView2 would never answer.
+                if (core == null || canvas.Visibility != Visibility.Visible || view.Visibility != Visibility.Visible || body.Visibility != Visibility.Visible) return null;
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
                 await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
                 var bytes = new byte[stream.Size];
                 stream.Seek(0);
                 using (var reader = new Windows.Storage.Streams.DataReader(stream)) { await reader.LoadAsync((uint)stream.Size); reader.ReadBytes(bytes); reader.DetachStream(); }
                 return (canvas, bytes);
-            }
+            },
+            Floating = drawHost
         };
         RenderRows();
         return panel;
@@ -683,7 +1044,7 @@ public sealed partial class MainWindow
 
     /// <summary>"Drew N frames" (§9.3 thread cards): the same card as Ready to review, the design folder and system on
     /// its second line, a row per frame with its size, and Open in Design (primary).</summary>
-    static FrameworkElement DesignFramesCard(IReadOnlyList<DesignFrame> frames, DesignSystem? system, Action<string?>? open)
+    static FrameworkElement DesignFramesCard(IReadOnlyList<DesignFrame> frames, DesignSystem? system, Action<string?>? open, IReadOnlyDictionary<string, DesignCheck>? checks = null)
     {
         var head = new Grid { ColumnSpacing = 12, Padding = new Thickness(14, 12, 14, 12) };
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -711,6 +1072,17 @@ public sealed partial class MainWindow
             name.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(name);
             var size = new TextBlock { Text = frame.Size, Style = Token("MasonMonoMuted"), VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(size, 1); line.Children.Add(size);
+            // design-live.md §1, board G: name, size, then the check state at the right (✓ Checked, 2 issues, Not checked).
+            if (checks != null && frames.Any(f => checks.ContainsKey(f.Path))) { line.ColumnDefinitions.Add(new() { Width = new GridLength(96) }); line.ColumnSpacing = 24; }
+            if (checks?.GetValueOrDefault(frame.Path) is { } check)
+            {
+                var state = new TextBlock { Text = check.Caption, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center,
+                    Style = Token(check.State == "checked" ? "MasonPillTextSuccess" : check.State == "issues" ? "MasonPillTextCaution" : "MasonCaptionTertiary") };
+                FrameworkElement shown = check.State == "issues" ? new Border { Style = Token("MasonPillCaution"), Child = state, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center } : state;
+                state.HorizontalAlignment = HorizontalAlignment.Right; shown.HorizontalAlignment = HorizontalAlignment.Right;
+                if (check.State == "issues") ToolTipService.SetToolTip(shown, string.Join("\n", check.Issues));
+                Grid.SetColumn(shown, 2); line.Children.Add(shown);
+            }
             list.Children.Add(line);
         }
         if (frames.Count > 6) list.Children.Add(new TextBlock { Text = (frames.Count - 6) + " more frames", Style = Token("MasonCaptionTertiary"), Margin = new Thickness(0, 2, 0, 6) });

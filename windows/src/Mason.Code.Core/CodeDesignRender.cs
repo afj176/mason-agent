@@ -13,6 +13,10 @@ public sealed record DesignView(string Text, string Png, IReadOnlyList<string> C
     public string Described { get; init; } = "";
     /// <summary>"No element matches … Looked at the whole frame." when the region matched nothing; else null.</summary>
     public string? Missed { get; init; }
+    /// <summary>design-live.md §4: "Off-system: #ff4d9d (2 elements), font Comic Sans", or "".</summary>
+    public string OffSystem { get; init; } = "";
+    /// <summary>§8: "Link to checkout.html: no such frame" for each link to a frame that does not exist.</summary>
+    public IReadOnlyList<string> MissingLinks { get; init; } = [];
 }
 
 /// <summary>What an export wrote.</summary>
@@ -25,7 +29,7 @@ public sealed record DesignExport(IReadOnlyList<string> Files, int Pages)
 /// <summary>Renders design frames in a sandboxed headless Edge (the browser browse_page uses): view_design, the CLI's
 /// pictures and the one exporter the tab, the card and /design export share (design-tools.md §3, §4.6, §6).
 /// Frames load only files under design/; anything else is blocked and reported.</summary>
-public static class CodeDesignRender
+public static partial class CodeDesignRender
 {
     const string Origin = "https://design.mason.invalid";
     /// <summary>run-fixes.md §5.3: everything from the frame's own origin loads (@import, url(), links, fonts, pictures and
@@ -111,6 +115,35 @@ public static class CodeDesignRender
         """;
     /// <summary>What view_design says when <c>region</c> matches nothing; the whole frame is looked at instead.</summary>
     public static string NoRegion(string region) => "No element matches " + region + ". Looked at the whole frame.";
+
+    /// <summary>design-live.md §4: the colours (text with words of its own, backgrounds, borders) and fonts the frame
+    /// uses, each with how many elements use it.</summary>
+    const string UsedScript = """
+        () => { const colors = {}, fonts = {}; const add = (o, k) => { if (k) o[k] = (o[k] || 0) + 1; };
+          for (const e of document.querySelectorAll('body, body *')) {
+            if (e.closest('svg') && e.tagName.toLowerCase() !== 'svg') continue;
+            const s = getComputedStyle(e), r = e.getBoundingClientRect();
+            if (s.display === 'none' || s.visibility === 'hidden' || r.width <= 0 || r.height <= 0) continue;
+            if ([...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) { add(colors, s.color); add(fonts, s.fontFamily); }
+            if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' && s.backgroundColor !== 'transparent') add(colors, s.backgroundColor);
+            if (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none') add(colors, s.borderTopColor);
+          }
+          return JSON.stringify({ colors, fonts }); }
+        """;
+
+    /// <summary>The off-system line for what a frame uses, against the design system in use.</summary>
+    static string OffSystemOf(string workspace, string used)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(used);
+            Dictionary<string, int> Read(string name) => json.RootElement.TryGetProperty(name, out var o) && o.ValueKind == JsonValueKind.Object
+                ? o.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.TryGetInt32(out var n) ? n : 1) : [];
+            var tokens = DesignState.Load(workspace).Tokens;
+            return tokens.Count == 0 ? "" : DesignOffSystem.Line(Read("colors"), Read("fonts"), tokens);
+        }
+        catch (JsonException) { return ""; }
+    }
 
     sealed record Visit(IPage Page, IBrowserContext Context, List<string> Console, List<string> Blocked);
 
@@ -215,6 +248,11 @@ public static class CodeDesignRender
             }
             png ??= await visit.Page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
             try { described = await visit.Page.EvaluateAsync<string>(DescribeScript, missed == null ? region ?? "" : ""); } catch (PlaywrightException) { }
+            string offSystem = "";
+            try { offSystem = OffSystemOf(workspace, await visit.Page.EvaluateAsync<string>(UsedScript)); } catch (PlaywrightException) { }
+            IReadOnlyList<string> links = [];
+            try { if (!path.EndsWith(".svg", StringComparison.OrdinalIgnoreCase)) links = DesignLinks.Missing(workspace, path, File.ReadAllText(new CodeWorkspace(workspace).Resolve(path))); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             string[] console, blocked;
             lock (visit.Console) console = visit.Console.ToArray();
             lock (visit.Blocked) blocked = visit.Blocked.ToArray();
@@ -224,7 +262,9 @@ public static class CodeDesignRender
             text.Append(console.Length == 0 ? "Console: none\n" : "Console:\n" + string.Concat(console.Select(c => "  " + c + "\n")));
             text.Append(overflow.Length == 0 ? "Overflow: none" : "Overflow:\n" + string.Join("\n", overflow.Select(o => "  " + o)));
             foreach (var url in blocked) text.Append('\n').Append("Blocked: ").Append(url).Append(" (frames load only local files)");
-            return new DesignView(text.ToString(), Convert.ToBase64String(png), console, overflow, blocked, w, h) { Described = described ?? "", Missed = missed };
+            if (offSystem.Length > 0) text.Append('\n').Append(offSystem);
+            foreach (var link in links) text.Append('\n').Append(link);
+            return new DesignView(text.ToString(), Convert.ToBase64String(png), console, overflow, blocked, w, h) { Described = described ?? "", Missed = missed, OffSystem = offSystem, MissingLinks = links };
         }, ct);
     }
 

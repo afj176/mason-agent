@@ -4,6 +4,54 @@ namespace Mason.Code;
 
 public sealed partial class CodeEngine
 {
+    // design-live.md §1, §2: what this request was already given (each frame's look once, Compare once).
+    readonly HashSet<string> designLookAsked = new(StringComparer.OrdinalIgnoreCase);
+    bool designCompared;
+    Guid designRequest;
+
+    /// <summary>A run wrote a file under design/: a frame's last look is out of date, and it gets a version (who: Mason,
+    /// the request as its title).</summary>
+    static void DesignWritten(CodeSession session, CodeWorkspace scope, string path, string content)
+    {
+        var owner = session.HelperParent ?? session;
+        var frame = CodeDesign.Normalize(path);
+        if (!CodeDesign.IsFrame(frame, CodeDesign.FolderOf(scope.Root) ?? CodeDesign.Folder)) return;
+        CodeDesign.Live(owner.Id).Wrote(frame);
+        DesignVersions.Save(scope.Root, frame, content, "mason", owner.Turns.LastOrDefault(t => t.Role == "user")?.Text ?? "");
+    }
+
+    /// <summary>Before a run ends: the frames this request wrote and the model has not looked at since (§1), then for Build
+    /// it, Compare's differences (§2). Each is given at most once a request; null when there is nothing to give.</summary>
+    async Task<string?> DesignFinish(CodeSession session, CodeWorkspace scope, CancellationToken ct)
+    {
+        if (session.HelperParent != null || session.Mode != "build" || session.Permission == CodePermission.ReadOnly) return null;
+        if (session.Turns.LastOrDefault(t => t.Role == "user") is not { } request) return null;
+        if (request.Id != designRequest) { designRequest = request.Id; designLookAsked.Clear(); designCompared = false; }
+        var folder = CodeDesign.FolderOf(scope.Root) ?? CodeDesign.Folder;
+        var live = CodeDesign.Live(session.Id);
+        var written = request.Edits.Select(e => CodeDesign.Normalize(e.Path)).Where(p => CodeDesign.IsFrame(p, folder) && File.Exists(Path.Combine(scope.Root, p))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var due = live.NotLooked(written).Where(f => !designLookAsked.Contains(f)).ToArray();
+        if (due.Length > 0)
+        {
+            foreach (var f in due) designLookAsked.Add(f);
+            return CodeDesign.Words.LookFirst(due);
+        }
+        if (!designCompared && CodeDesign.BuiltFrame(request.Text) is { } frame && request.Edits.Any(e => !CodeDesign.InDesign(e.Path)))
+        {
+            designCompared = true;
+            var page = request.Edits.Select(e => CodeDesign.Normalize(e.Path)).FirstOrDefault(p => !CodeDesign.InDesign(p) && CodeWebsite.IsPage(p));
+            try
+            {
+                session.Detail = "Comparing " + Path.GetFileName(frame) + " with the built page"; Changed();
+                var result = await CodeDesignRender.Compare(scope.Root, frame, page, ct, startPreview: false);
+                live.Compare = result; CodeDesign.RaiseLive(scope.Root);
+                if (result.Diffs.Count > 0) return result.Check();
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or ArgumentException or Microsoft.Playwright.PlaywrightException or TimeoutException or UnauthorizedAccessException or InvalidDataException)
+            { diagnostic?.Invoke(e); }
+        }
+        return null;
+    }
     /// <summary>The words of a variants request in the thread.</summary>
     public static string VariantsRequest(string frame, int count, string direction) =>
         $"Make {count} variants of {CodeDesign.Normalize(frame)}" + (direction.Trim().Length > 0 ? ": " + direction.Trim() : ".");

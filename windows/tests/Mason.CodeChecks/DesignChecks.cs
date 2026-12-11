@@ -159,9 +159,13 @@ static class DesignChecks
         check(native.EnumerateArray().Single(t => t.GetProperty("function").GetProperty("name").GetString() == "enable_tools").GetProperty("function").GetProperty("parameters").GetRawText().Contains("\"design\""), "enable_tools can load the design group");
         var designSkill = CodeBuiltInSkills.All.Single(s => s.Name == "design");
         // run-fixes.md §6: the ask-first text comes before design-tools §9.2's.
-        check(designSkill.Text.StartsWith(CodeBuiltInSkills.AskFirstText + " Design work in this project lives in design/. A frame is one self-contained .html or .svg file;") && designSkill.Text.EndsWith("Look at every frame you write with view_design before you finish, and fix what it reports.")
+        check(designSkill.Text.StartsWith(CodeBuiltInSkills.AskFirstText + " Design work in this project lives in design/. A frame is one self-contained .html or .svg file;") && designSkill.Text.Contains("Look at every frame you write with view_design before you finish, and fix what it reports.")
+            // design-live.md §1 and §8 add the verdict and real links after it.
+            && designSkill.Text.EndsWith("Give view_design your verdict when you look: ok, or the issues you still see, one per line. Link screens to each other with real links (<a href=\"shop.html\">) so the flow can be played.")
             && designSkill.Text.Contains("/* knob: Label, min–max */"), "the design skill's text is the spec's");
-        check(CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.StartsWith("Make the project's design system from what it already uses.") && CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.EndsWith("name what you inferred as inferred."), "the design-system skill's text is the spec's");
+        check(CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.StartsWith("Make the project's design system from what it already uses.") && CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.Contains("name what you inferred as inferred.")
+            // design-live.md §4: the proposal read from code goes to .mason/design-proposal/.
+            && CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.EndsWith("Mason writes the kept ones into design/."), "the design-system skill's text is the spec's");
         string[] Skills(CodeSession s, string request) => CodeBuiltInSkills.Matching(CodeBuiltInSkills.Look(new CodeWorkspace(s.Workspace), s, request)).Select(k => k.Name).ToArray();
         check(Skills(bare, "Design a landing page for the app").Contains("design") && Skills(bare, "Mock up a phone screen for sign in").Contains("design") && !Skills(bare, "Fix the failing test in parser.cs").Contains("design"),
             "the design skill is added when the request asks to design a page or screen, and not for other work");

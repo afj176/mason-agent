@@ -205,14 +205,24 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(chip, "Use prompt: " + label);
             chips.Children.Add(chip);
         }
-        stack.Children.Add(chips);
+        chips.Tag = StartersTag; stack.Children.Add(chips);
         // run-fixes.md §6: a way into a new design. It sets the request box to "Design " with the cursor after it.
         var startDesign = new Button { Content = Row(Glyph("", 14), new TextBlock { Text = Mason.Code.CodeDesign.Words.StartDesign, FontSize = 13, VerticalAlignment = VerticalAlignment.Center }), Style = Token("MasonQuietButton"), HorizontalAlignment = HorizontalAlignment.Center, Height = 30, Padding = new Thickness(10, 0, 12, 0), Margin = new Thickness(0, -12, 0, 0) };
         startDesign.Click += (_, _) => fill(Mason.Code.CodeDesign.Words.StartText);
         AutomationProperties.SetName(startDesign, Mason.Code.CodeDesign.Words.StartDesign);
-        stack.Children.Add(startDesign);
+        startDesign.Tag = StartersTag; stack.Children.Add(startDesign);
         var host = new Grid();
         host.Children.Add(stack);
         return host;
+    }
+    const string StartersTag = "starters";
+    /// <summary>Board L: while Start a design is open the new session screen shows only it and the request box.</summary>
+    static void ShowStarters(Panel transcript, bool on)
+    {
+        foreach (var screen in transcript.Children.OfType<Grid>())
+            foreach (var stack in screen.Children.OfType<StackPanel>())
+                foreach (var item in stack.Children.OfType<FrameworkElement>())
+                {
+                    if (Equals(item.Tag, StartersTag)) item.Visibility = on ? Visibility.Visible : Visibility.Collapsed;                }
     }
 }

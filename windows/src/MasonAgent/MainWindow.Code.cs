@@ -75,7 +75,7 @@ public sealed partial class MainWindow
         TextBlock changesLabel = null!, levelHint = null!, contextText = null!; FontIcon levelGlyph = null!; Border commandsPill = null!; Action? TintLevelChipNow = null; Button levelChip = null!, contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
         Button changesTab = null!, previewTab = null!, filesPanelTab = null!; StackPanel shelfRow = null!; ContentControl? homeSlot = null;
         // design-tools.md §4: the Design tab, the watcher on the shown project's design/ and the variants ask on the message box.
-        Button designTab = null!; DesignPanel designPanel = null!; DesignWatcher? designWatcher = null; string? variantsAskFor = null;
+        Button designTab = null!; DesignPanel designPanel = null!; DesignWatcher? designWatcher = null; string? variantsAskFor = null; DesignStartPanel startPanel = null!;
         var designCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
@@ -838,8 +838,20 @@ public sealed partial class MainWindow
             request=>{if(session==null||codeOperation!=null)return;draft.Text=request;_=Send();},
             frame=>{variantsAskFor=frame;ShowAsk();},
             (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(IOException){}if(owner==session)RenderTranscript();},
-            ()=>codeOperation!=null){StartDesign=()=>{if(session==null)return;draft.Text=CodeDesign.Words.StartText;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
+            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign()});
         panelBody.Children.Add(designPanel.View);
+        // design-live.md §3 and §6: the adjustment bar and Start a design sit above the message box, as the asks do.
+        startPanel=BuildStartPanel(()=>{draft.PlaceholderText=compactComposer?"Ask for a change…":"Ask for a change, or @ a file";ShowStarters(transcript,true);},message=>state.Text=message,
+            ()=>{if(session==null||codeOperation!=null)return;startPanel.Close();draft.Text=CodeDesign.SystemRequest;_=Send();});
+        var stackAbove=(StackPanel)composer;stackAbove.Children.Insert(stackAbove.Children.IndexOf(askHost),designPanel.AdjustBar);stackAbove.Children.Insert(stackAbove.Children.IndexOf(askHost),startPanel.View);
+        void OpenStartDesign()
+        {
+            if(session==null)return;
+            startPanel.Open(session);ShowStarters(transcript,false);
+            draft.PlaceholderText=CodeDesign.Words.DescribePlaceholder;
+            if(draft.Text.Trim()==CodeDesign.Words.StartText.Trim())draft.Text="";
+            draft.Focus(FocusState.Programmatic);
+        }
         WatchDesign(session); designPanel.Show(session);
         // design-tools.md §4.1: Open in Design on a reply's ```html block writes it to design/ as a new frame and focuses it.
         openHtmlInDesign=html=>
@@ -909,7 +921,7 @@ public sealed partial class MainWindow
         keepAll.Click+=(_,_)=>KeepAllChanges(listed:true);
        closeViewer.Style=Token("MasonIconSquare");closeViewer.Content=Glyph("",12);
         AutomationProperties.SetName(closeViewer,"Close the side panel");ToolTipService.SetToolTip(closeViewer,"Close the side panel");
-        var surfaceRight=Row(designPanel.Export,designPanel.Build,undoAll,keepAll,outputToggle,pinned,surfaceMore,closeViewer);surfaceRight.Spacing=6;surfaceRight.VerticalAlignment=VerticalAlignment.Center;
+        var surfaceRight=Row(designPanel.Play,designPanel.Export,designPanel.Build,undoAll,keepAll,outputToggle,pinned,surfaceMore,closeViewer);surfaceRight.Spacing=6;surfaceRight.VerticalAlignment=VerticalAlignment.Center;
         Grid.SetColumn(surfaceRight,2);surfaceHeader.Children.Add(surfaceRight);
         surfaceHome=new ContentControl{VerticalAlignment=VerticalAlignment.Center};
         surfaceShelf=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
@@ -932,12 +944,16 @@ public sealed partial class MainWindow
             changesTab.Content=toGo>0?"Changes "+toGo:"Changes";
             SetTab(changesTab,panelMode=="changes");SetTab(filesPanelTab,panelMode=="files");
             // Design N appears once the project has design/ (or a run writes one); Export and Build it ride in its tab row.
-            var design=designPanel.State;int designFrames=design?.Frames.Count??0;
-            designTab.Content=CodeDesign.Words.TabTitle(designFrames);
-            AutomationProperties.SetName(designTab,CodeDesign.Words.TabTitle(designFrames)+" in the side panel");
+            var design=designPanel.State;int designFrames=(design?.Frames.Count??0)+(design?.Drawing.Keys.Count(p=>design.Frame(p)==null)??0);
+            // design-live.md §0: a pulsing dot while Mason draws, "Design ● 3".
+            bool drawingNow=design?.Drawing.Count>0;
+            if(drawingNow!=(designTab.Content is StackPanel))designTab.Content=drawingNow?DesignTabDrawing(designFrames):CodeDesign.Words.TabTitle(designFrames);
+            else if(drawingNow&&designTab.Content is StackPanel live&&live.Children[^1] is TextBlock n)n.Text=designFrames.ToString();
+            else if(!drawingNow)designTab.Content=CodeDesign.Words.TabTitle(designFrames);
+            AutomationProperties.SetName(designTab,CodeDesign.Words.TabTitle(designFrames)+(drawingNow?", Mason is drawing":"")+" in the side panel");
             designTab.Visibility=session!=null&&(design?.Exists==true||designFrames>0||panelMode=="design")?Visibility.Visible:Visibility.Collapsed;
             SetTab(designTab,panelMode=="design");
-            designPanel.Export.Visibility=designPanel.Build.Visibility=panelMode=="design"?Visibility.Visible:Visibility.Collapsed;
+            designPanel.Export.Visibility=designPanel.Build.Visibility=designPanel.Play.Visibility=panelMode=="design"?Visibility.Visible:Visibility.Collapsed;
             var selectedTab=session==null?null:(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??session.Tabs.FirstOrDefault(t=>t.Key==session.SelectedTab)??session.Tabs.FirstOrDefault();
             bool onPreview=panelMode=="tab"&&selectedTab?.Kind is "site" or "web" or "visual";SetTab(previewTab,onPreview);
             // "Showing in Preview" follows the panel: none once it closes, switches tab or another session shows.
@@ -1187,11 +1203,11 @@ public sealed partial class MainWindow
         extraCaptures.Add(("code-checks", () => { CaptureViewer(null); ShowLatestCard(); }));
         // design-tools.md boards A–D: a session that made the design system and drew two frames, in a capture project
         // that has design/ (MASON_UI_CAPTURE_PROJECT).
-        captureWebView = designPanel.Picture;
+        captureWebView = designPanel.Picture; captureFloating = () => designPanel.Floating;
         void CaptureDesign(Action then)
         {
             Navigate("Code"); CaptureProject(); notesTray.Close(); if (session == null || CodeDesign.FolderOf(session.Workspace) == null) return;
-            var owner = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Title == "Home page design");
+            var owner = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Title == "Home page design" && s.Turns.Any(t => t.Text == "Sketch a small logo mark for Weekly."));
             if (owner == null)
             {
                 owner = NewSession(session.Workspace); owner.Title = "Home page design";
@@ -1204,7 +1220,12 @@ public sealed partial class MainWindow
                 owner.State = "Completed";
                 store.Save(owner);
             }
+            {
+                // Each picture starts from the session as it was drawn: no pending adjustments or marks from the last one.
+                var live = CodeDesign.Live(owner.Id); live.ClearAdjustments(); live.ClearMarks();
+            }
             if (session != owner) Select(owner, project);
+            startPanel.Close(); draft.Text = "";
             variantsAskFor = null; ShowAsk(); owner.DesignComments.Clear(); RenderReferences(); designPanel.OpenKnobs(false); designPanel.Mode("");
             designPanel.Focus(null); OpenPanel("design");
             then();
@@ -1236,6 +1257,170 @@ public sealed partial class MainWindow
             designPanel.Focus("design/home.html");
             if (designPanel.Export.Flyout is Flyout menu && menu.Content is FrameworkElement body) { menu.ShowAt(designPanel.Export); captureFlyout = (body, menu); }
         })));
+        // design-live.md boards F–N: each in its own "Home page design" session of the capture project, made once and
+        // kept for the dark pass. The base turns are the same as boards A–D's.
+        var liveBoards = new Dictionary<string, CodeSession>();
+        FrameworkElement? liveBoardPanel = null;
+        CodeSession? LiveBoard(string key, Action<CodeSession> fill)
+        {
+            Navigate("Code"); CaptureProject(); notesTray.Close(); if (session == null || CodeDesign.FolderOf(session.Workspace) == null) return null;
+            if (!liveBoards.TryGetValue(key, out var made))
+            {
+                made = NewSession(session.Workspace); made.Title = "Home page design";
+                made.Turns.Add(new CodeTurn { Text = CodeDesign.SystemRequest, Edits = [new("design/DESIGN.md", null, false, ""), new("design/tokens.css", null, false, "")] });
+                made.Turns.Add(new CodeTurn { Role = "assistant", Text = "I read the project's styles and wrote the design system: colours, type, spacing and radius in tokens.css, and how to use them in DESIGN.md." });
+                fill(made);
+                made.State = "Completed"; store.Save(made); liveBoards[key] = made;
+            }
+            if (session != made) Select(made, project);
+            startPanel.Close(); draft.PlaceholderText = "Ask for a change, or @ a file"; draft.Text = "";
+            variantsAskFor = null; ShowAsk(); made.DesignComments.Clear(); RenderReferences(); designPanel.OpenKnobs(false); designPanel.Mode("");
+            designPanel.Focus(null); OpenPanel("design");
+            return made;
+        }
+        void DrewTwo(CodeSession s)
+        {
+            s.Turns.Add(new CodeTurn { Text = "Design the home page and a phone sign-in screen with the design system.", Edits = [new("design/home.html", null, false, ""), new("design/signin.html", null, false, "")] });
+            s.Turns.Add(new CodeTurn { Role = "assistant", Text = "I drew the home page at desktop size and the sign-in screen at phone size. Both use the tokens, so a change to tokens.css redraws them." });
+        }
+        CodeActivity Looked(string frame, DateTimeOffset at) => new() { Tool = "view_design", At = at, State = "Completed", Arguments = JsonSerializer.Serialize(new { path = frame }), Result = "Looked at " + frame };
+        void ScrollThreadEnd() => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { followTail = false; transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
+        // F: a run drawing home.html, the frame growing on the canvas and the live row with its thumbnail in the thread.
+        extraCaptures.Add(("design-live", () =>
+        {
+            var s = LiveBoard("live", b => { DrewTwo(b); b.Turns.Add(new CodeTurn { Text = "Make the hero bigger and add a pricing teaser.", FirstActivity = b.Activities.Count }); }); if (s == null) return;
+            RenderTranscript();
+            var home = File.ReadAllText(Path.Combine(s.Workspace, "design", "home.html"));
+            var partial = home[..home.IndexOf("<section class=\"features\">", StringComparison.Ordinal)];
+            var live = CodeDesign.Live(s.Id); live.Draw("design/home.html", partial);
+            var turn = new CodeLiveTurn();
+            turn.Reasoning("A larger hero and a three-plan teaser under it.");
+            turn.Backdate(3);
+            turn.Text("I'll redraw home.html with a larger hero, then add a three-plan teaser under it.");
+            turn.ToolCallStarted("write_file"); turn.ToolArgs("design/home.html", partial.Length, CodeDesign.Words.LinesOf(partial)); turn.Backdate(6);
+            var view = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)), LiveDetail, () => preferences.FullStepDetails,
+                frame => designThumbs?.Invoke(frame) ?? new Border(), frame => { OpenPanel("design"); designPanel.Focus(frame); });
+            view.Update(turn.Snapshot());
+            CodeDesign.Raise(s.Workspace, ["design/home.html"]);
+            // After the design event has redrawn the thread, the run's live view goes at its end (as a run shows it).
+            _ = Task.Delay(500).ContinueWith(_ => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (session != s) return;
+                if (liveBoardPanel != null) transcript.Children.Remove(liveBoardPanel);
+                liveBoardPanel = view.Panel; endingHost.Child = null; stateMood.Visibility = Visibility.Collapsed; spinner.Visibility = Visibility.Visible; spinner.IsActive = true;
+                transcript.Children.Add(view.Panel);
+                state.Text = "Working · " + CodeLiveTurn.Elapsed(14);
+                ScrollThreadEnd();
+            }));
+        }));
+        // G: Drew 3 frames with what Mason checked, the captions, and the issues list of pricing.html.
+        extraCaptures.Add(("design-checked", () =>
+        {
+            var s = LiveBoard("checked", b =>
+            {
+                var at = DateTimeOffset.UtcNow.AddMinutes(-4);
+                b.Turns.Add(new CodeTurn { Text = "Design the home page, a pricing page and a phone sign-in screen with the design system.", FirstActivity = b.Activities.Count,
+                    Edits = [new("design/home.html", null, false, ""), new("design/pricing.html", null, false, ""), new("design/signin.html", null, false, "")] });
+                b.Activities.Add(Looked("design/home.html", at)); b.Activities.Add(Looked("design/pricing.html", at.AddSeconds(20)));
+                b.Turns.Add(new CodeTurn { Role = "assistant", Text = "I drew the home page, the pricing page and the sign-in screen, then looked at them. The pricing page still has two issues, and I have not looked at the sign-in screen yet." });
+            });
+            if (s == null) return;
+            var live = CodeDesign.Live(s.Id);
+            foreach (var f in new[] { "design/home.html", "design/pricing.html", "design/signin.html" }) live.Wrote(f);
+            live.Viewed("design/home.html", new DesignView("", "", [], [], [], 1440, 900), "ok", true);
+            live.Viewed("design/pricing.html", new DesignView("", "", [], ["span.badge is 5px past the frame"], [], 1440, 900) { OffSystem = "Off-system: #ff4d9d (2 elements)" }, null, true);
+            CodeDesign.RaiseLive(s.Workspace); RenderTranscript();        }));
+        // H: Compare home.html with the built page (the project's index.html), after a Build it run.
+        extraCaptures.Add(("design-compare", () =>
+        {
+            var s = LiveBoard("compare", b => { DrewTwo(b); b.Turns.Add(new CodeTurn { Text = CodeDesign.Words.BuildIt, Edits = [new("index.html", null, false, "")] }); b.Turns.Add(new CodeTurn { Role = "assistant", Text = "I built home.html into index.html and opened Compare. Four places differ from the frame." }); });
+            if (s == null) return;
+            designPanel.Compare("design/home.html", "index.html");
+        }));
+        // I: Select on home.html: the Start free link picked, three pending adjustments and the properties.
+        extraCaptures.Add(("design-select", () =>
+        {
+            CaptureDesign(() => { }); if (session == null) return;
+            var live = CodeDesign.Live(session.Id); live.ClearAdjustments(); live.ShowAdjustments = true;
+            live.Adjust(new("design/home.html", "a.cta", "Start free", "a", 3, "font-size", "16px", "18px"));
+            live.Adjust(new("design/home.html", "a.cta", "Start free", "a", 3, "height", "48px", "56px"));
+            live.Adjust(new("design/home.html", "a.cta", "Start free", "a", 3, "border-radius", "8px", "14px"));
+            designPanel.Focus("design/home.html"); designPanel.Mode("select"); CodeDesign.RaiseLive(session.Workspace);
+            var pickFor = session;
+            _ = Task.Delay(900).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => { if (session == pickFor) designPanel.Pick("a", 3); }));
+        }));
+        // J: the system read from the project, waiting for review (.mason/design-proposal/), one item dropped.
+        extraCaptures.Add(("design-system-review", () =>
+        {
+            var s = LiveBoard("review", b =>
+            {
+                b.Turns.Add(new CodeTurn { Text = CodeDesign.Words.ReadRequest });
+                b.Turns.Add(new CodeTurn { Role = "assistant", Text = "I read the styles, theme, components, fonts and logo, and looked at the running preview. I found 15 items. Keep the ones you want in the Design tab; only kept items go into DESIGN.md and tokens.css." });
+            });
+            if (s == null) return;
+            if (DesignProposal.Load(s.Workspace) is { } p && p.Items.FirstOrDefault(i => i.Token == "--color-pink") is { Kept: true } pink) { pink.Kept = false; p.Save(s.Workspace); }
+            RenderTranscript(); designPanel.OpenReview();
+        }));
+        // K: History of home.html, a Mason version shown, the strip of versions newest first.
+        extraCaptures.Add(("design-history", () =>
+        {
+            CaptureDesign(() => { }); if (session == null) return;
+            var home = File.ReadAllText(Path.Combine(session.Workspace, "design", "home.html"));
+            if (DesignVersions.List(session.Workspace, "design/home.html").Count < 6)
+            {
+                var t = DateTimeOffset.UtcNow.AddMinutes(-60);
+                string V(string h1, string accent) => home.Replace("Plan your week in minutes", h1).Replace("var(--color-accent); color: #fff", accent + "; color: #fff");
+                DesignVersions.Save(session.Workspace, "design/home.html", V("Your week, planned", "var(--color-accent)"), "mason", "Design the home page", t);
+                DesignVersions.Save(session.Workspace, "design/home.html", V("Your week, planned in minutes", "var(--color-accent)"), "mason", "Make the hero bigger", t.AddMinutes(13));
+                DesignVersions.Save(session.Workspace, "design/home.html", V("Your week, planned in minutes", "#2f9e66"), "you", "Knobs: accent colour", t.AddMinutes(20));
+                var named = DesignVersions.Save(session.Workspace, "design/home.html", V("Your week, planned in minutes", "var(--color-accent)"), "mason", "Make the pricing teaser", t.AddMinutes(32));
+                if (named != null) DesignVersions.Name(session.Workspace, "design/home.html", named.File, "Before pricing change");
+                DesignVersions.Save(session.Workspace, "design/home.html", V("Your week, planned in minutes ", "var(--color-accent)"), "mason", "Design the home page", t.AddMinutes(44));
+                DesignVersions.Save(session.Workspace, "design/home.html", home, "you", "Edit text on the hero", t.AddMinutes(53));
+            }
+            CodeDesign.Live(session.Id).ClearAdjustments(); CodeDesign.RaiseLive(session.Workspace);
+            designPanel.Focus("design/home.html"); designPanel.History(true);
+        }));
+        // L: the start panel on a new session's empty page, with a captured reference.
+        extraCaptures.Add(("design-start", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            EmptySession(); draft.Text = ""; ClosePanel(); OpenStartDesign();
+            var assets = Path.Combine(session.Workspace, "design", "assets"); Directory.CreateDirectory(assets);
+            var capture = Path.Combine(assets, "pricing-capture.png");
+            if (!File.Exists(capture)) File.WriteAllBytes(capture, DesignPng.Encode(new(160, 100, Enumerable.Range(0, 160 * 100).SelectMany(i => (i / 160) is > 40 and < 46 && (i % 160) is > 10 and < 50 or > 60 and < 100 or > 110 and < 150 ? new byte[] { 59, 91, 219, 255 } : new byte[] { 255, 255, 255, 255 }).ToArray())));
+            startPanel.Reference("design/assets/pricing-capture.png", "http://localhost:5173/pricing");
+        }));
+        // M: Draw on home.html: a circle around the heading and an arrow to the button, the chip in the message box.
+        extraCaptures.Add(("design-draw", () =>
+        {
+            CaptureDesign(() => { }); if (session == null) return;
+            var circle = Enumerable.Range(0, 41).Select(i => new[] { 300 + 270 * Math.Cos(i * Math.PI / 20 + 3.3), 148 + 92 * Math.Sin(i * Math.PI / 20 + 3.3) }).ToList();
+            var arrow = new List<double[]> { new[] { 560.0, 120 }, new[] { 640.0, 200 }, new[] { 600.0, 300 }, new[] { 420.0, 330 }, new[] { 190.0, 330 } };
+            var live = CodeDesign.Live(session.Id);
+            live.SetMarks("design/home.html", [new DesignMark("design/home.html", "pen", circle, "h1", null, null), new DesignMark("design/home.html", "arrow", arrow, null, "header p", "a.cta")]);
+            designPanel.Focus("design/home.html"); designPanel.Mode("draw"); CodeDesign.RaiseLive(session.Workspace); RenderReferences();
+            draft.Text = "Make this smaller and move it here"; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length;
+        }));
+        // N: links between frames as arrows, the missing checkout.html, and Play on home.html.
+        void PlayBoard(bool play)
+        {
+            var s = LiveBoard("play", b =>
+            {
+                DrewTwo(b);
+                var at = DateTimeOffset.UtcNow.AddMinutes(-2);
+                b.Turns.Add(new CodeTurn { Text = "Add a shop page. Link home to shop, then shop to checkout.", FirstActivity = b.Activities.Count, Edits = [new("design/shop.html", null, false, ""), new("design/home.html", null, false, "")] });
+                b.Activities.Add(Looked("design/shop.html", at));
+                b.Turns.Add(new CodeTurn { Role = "assistant", Text = "I drew the shop and linked it from the home page. The Checkout button points to checkout.html, which is not drawn yet. Press Play to click through the flow." });
+            });
+            if (s == null) return;
+            var live = CodeDesign.Live(s.Id); live.Wrote("design/shop.html");
+            live.Viewed("design/shop.html", new DesignView("", "", [], [], [], 1440, 900) { MissingLinks = [CodeDesign.Words.MissingLink("design/checkout.html")] }, "ok", true);
+            CodeDesign.RaiseLive(s.Workspace); RenderTranscript();
+            if (play) _ = Task.Delay(700).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => { if (session == s) designPanel.PlayFrom(null); }));
+        }
+        extraCaptures.Add(("design-links", () => PlayBoard(false)));
+        extraCaptures.Add(("design-play", () => PlayBoard(true)));
         // computer-use.md boards A and C: the ask card for Paint, for Windows Terminal (Click only and its warning), and
         // the thread's "Used Paint · 4 steps" opened to its lines.
         // The ordinary approval card in the same host, to compare its alignment with the message box.
@@ -1649,10 +1834,13 @@ public sealed partial class MainWindow
             if (target == session) await DeleteSession();
         };
         removeCodeProject = RemoveProject;
+        ListenToDesign();
         Select(session);
         Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); CodeLanguageHelper.StopAll(); };
         // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
-        liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask; session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
+        liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask;
+            // MASON_LIVE_DEMO_ACCESS=edits: the run may write files without asking (to see a written frame stay); else Plan.
+            if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO_ACCESS") is "edits") { session.Mode = "build"; session.Permission = CodePermission.WorkspaceEdits; } else session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
         return page;
 
         void RenderProjects()
@@ -2171,20 +2359,33 @@ public sealed partial class MainWindow
         }
         // Every view of the design state follows the one event: the tab redraws, the cards and the tab count update, and a
         // run that writes a frame opens the Design tab on it (as Changes opens for edits).
-        CodeDesign.Changed += (workspace, paths) => DispatcherQueue.TryEnqueue(() =>
+        // Subscribed from ListenToDesign() before the page is returned: a statement here, after `return page;`, never ran,
+        // so nothing in the app followed the design event (the tab did not open or redraw while Mason wrote).
+        void ListenToDesign() => CodeDesign.Changed += (workspace, paths) => DispatcherQueue.TryEnqueue(() =>
         {
-            if (session == null || !string.Equals(Path.GetFullPath(session.Workspace), workspace, StringComparison.OrdinalIgnoreCase)) return;
-            bool hadTab = designTab.Visibility == Visibility.Visible;
+            if (session == null || !string.Equals(Path.GetFullPath(session.Workspace), workspace, StringComparison.OrdinalIgnoreCase)) return;            bool hadTab = designTab.Visibility == Visibility.Visible;
             designPanel.Reload(paths);
             bool running = session.State is "Running" or "Awaiting review";
             var folder = CodeDesign.FolderOf(session.Workspace) ?? CodeDesign.Folder;
             var written = paths.Select(CodeDesign.Normalize).Where(p => CodeDesign.IsFrame(p, folder)).ToArray();
+            // design-live.md §0: the first streamed bytes of a frame open the Design tab beside the thread, even if the
+            // panel was closed earlier, but once per request: closed again, it stays closed until the next request.
             if (running && written.Length > 0 && pendingApproval == null && (designPanel.State?.Drawing.Count > 0 || written.Any(p => designPanel.State?.Frame(p) != null)))
             {
                 var frame = written.FirstOrDefault(p => designPanel.State?.Drawing.ContainsKey(p) == true) ?? written[0];
-                if (panelMode != "design") OpenPanel("design");
-                if (designPanel.State?.Variants.Count is null or 0 && designPanel.Focused() != frame) designPanel.Focus(frame);
+                var owner = session.HelperParent ?? session;
+                int request = owner.Turns.Count(t => t.Role == "user");
+                if (CodeDesign.Live(owner.Id).OpenForDrawing(request) && panelMode != "design") OpenPanel("design");
+                // Parity: one frame written alone is focused; while a run draws several, the canvas shows all of them.
+                var requestFrames = (owner.Turns.LastOrDefault(t => t.Role == "user")?.Edits.Select(e => CodeDesign.Normalize(e.Path)) ?? [])
+                    .Concat(designPanel.State?.Drawing.Keys ?? []).Where(p => CodeDesign.IsFrame(p, folder)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (panelMode == "design" && designPanel.State?.Variants.Count is null or 0)
+                {
+                    if (requestFrames.Length == 1 && designPanel.Focused() != frame && designPanel.State?.Drawing.ContainsKey(frame) == true) designPanel.Focus(frame);
+                    else if (requestFrames.Length > 1 && designPanel.Focused() is { } focused && requestFrames.Contains(focused, StringComparer.OrdinalIgnoreCase)) designPanel.Focus(null);
+                }
             }
+            if (paths.Contains(CodeDesign.LivePath)) RenderReferences();
             if (!running) RenderTranscript();
             RenderSurfaceHeader();
             if (!hadTab && designTab.Visibility == Visibility.Visible) Arrange();
@@ -2236,6 +2437,20 @@ public sealed partial class MainWindow
                 draft.PlaceholderText = CodeDesign.Words.ChipPlaceholder;
             }
             else if (draft.PlaceholderText == CodeDesign.Words.ChipPlaceholder) draft.PlaceholderText = compactComposer ? "Ask for a change…" : "Ask for a change, or @ a file";
+            // design-live.md §7: the marks drawn on a frame go with the next message; the chip removes them.
+            foreach (var frame in CodeDesign.Live(session.Id).Marks().Keys)
+            {
+                var owner = session; var marked = frame;
+                var chip = Button(CodeDesign.Words.DrawingChip(frame), (_, _) =>
+                {
+                    if (codeOperation != null) return;
+                    var live = CodeDesign.Live(owner.Id); live.SetMarks(marked, []); CodeDesign.RaiseLive(owner.Workspace);
+                });
+                chip.FontSize = 12; chip.Padding = new Thickness(6, 3, 6, 3);
+                ToolTipService.SetToolTip(chip, CodeDesign.Words.MarkCount(CodeDesign.Live(session.Id).Marks()[frame].Count) + " · Remove the drawing");
+                AutomationProperties.SetName(chip, CodeDesign.Words.DrawingChip(frame).TrimEnd('×', ' ') + ". Remove the drawing");
+                references.Children.Add(chip);
+            }
             ShowRow();
         }
         // The request box sits in the thread's foot, or in the middle of the new session screen while a session is empty.
@@ -2375,14 +2590,18 @@ public sealed partial class MainWindow
                 {
                     var drawn = CodeDesign.Drawn(design, request);
                     bool system = CodeDesign.MadeSystem(request) && design.System != null;
-                    if (drawn.Count > 0 || system)
+                    // design-live.md §4: a system read from the project waits for review: "Design system to review".
+                    var proposal = latest && request.Text.TrimStart().StartsWith(CodeDesign.Words.ReadRequest, StringComparison.OrdinalIgnoreCase) ? design.Proposal : null;
+                    if (drawn.Count > 0 || system || proposal != null)
                     {
-                        string designKey = string.Join(",", drawn.Select(f => f.Path + f.Size)) + "|" + (system ? design.System!.Name + string.Join(",", design.Tokens.Select(t => t.Value)) : "") + (latest ? "|latest" : "");
+                        string designKey = string.Join(",", drawn.Select(f => f.Path + f.Size + design.CheckOf(f.Path)?.Caption)) + "|" + (system ? design.System!.Name + string.Join(",", design.Tokens.Select(t => t.Value)) : "") + (latest ? "|latest" : "")
+                            + (proposal != null ? "|review" + proposal.Items.Count + "/" + proposal.Items.Count(i => i.Kept) : "");
                         if (!designCards.TryGetValue(request, out var designCard) || designCard.Key != designKey)
                         {
                             var stack = new StackPanel { Spacing = 8 };
                             if (system) stack.Children.Add(DesignSystemCard(design.System!, design.Tokens, () => { if (owner == session) OpenTab("file", design.System!.DesignMd ?? "design/DESIGN.md", true); }));
-                            if (drawn.Count > 0) stack.Children.Add(DesignFramesCard(drawn, design.System, frame => { if (owner != session) return; OpenPanel("design"); designPanel.Focus(frame); }));
+                            if (proposal != null) stack.Children.Add(DesignReviewCard(proposal, () => { if (owner != session) return; OpenPanel("design"); designPanel.OpenReview(); }));
+                            if (drawn.Count > 0) stack.Children.Add(DesignFramesCard(drawn, design.System, frame => { if (owner != session) return; OpenPanel("design"); designPanel.Focus(frame); }, design.Checks));
                             designCards[request] = designCard = (designKey, stack);
                         }
                         desired.Add(designCard.View);
@@ -2413,7 +2632,8 @@ public sealed partial class MainWindow
             var liveNow = running ? session.Live : null;
             if (liveNow != null && (liveTurn == null || liveSource != liveNow))
             {
-                liveTurn = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)), LiveDetail, () => preferences.FullStepDetails);
+                liveTurn = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)), LiveDetail, () => preferences.FullStepDetails,
+                    frame => designThumbs?.Invoke(frame) ?? new Border(), frame => { OpenPanel("design"); designPanel.Focus(frame); });
                 liveSource = liveNow;
             }
             int liveFrom = liveNow?.FirstTurn ?? int.MaxValue;
@@ -2647,13 +2867,15 @@ public sealed partial class MainWindow
             ArrangeComposer();
             bool showPanel = session != null && panelMode != null && (panelMode != "tab" || session.Tabs.Count > 0);
             if (!showPanel && panelMode == "tab") panelMode = null;
-            bool panelOnly = showPanel && width > 0 && width < 900;
+            // design-live.md §0: Design stays side by side with the thread; narrower than 1200 px it takes half the window.
+            bool half = showPanel && panelMode == "design" && width > 0 && width < 1200;
+            bool panelOnly = showPanel && !half && width > 0 && width < 900;
             if (page.Visibility == Visibility.Visible) FoldSidebarForPanel(showPanel);
             CompactComposer(showPanel && !panelOnly && panelMode == "changes");
             center.MaxWidth = double.PositiveInfinity; center.Padding = new Thickness(0);
             center.Visibility = panelOnly ? Visibility.Collapsed : Visibility.Visible;
-            layout.ColumnDefinitions[0].MinWidth = panelOnly ? 0 : showPanel ? 420 : 300;
-            layout.ColumnDefinitions[0].Width = panelOnly ? new GridLength(0) : showPanel ? new GridLength(ThreadBeside(width)) : new GridLength(1, GridUnitType.Star);
+            layout.ColumnDefinitions[0].MinWidth = panelOnly || half ? 0 : showPanel ? 420 : 300;
+            layout.ColumnDefinitions[0].Width = panelOnly ? new GridLength(0) : half ? new GridLength(Math.Max(0, (width - 6) / 2)) : showPanel ? new GridLength(ThreadBeside(width)) : new GridLength(1, GridUnitType.Star);
             layout.ColumnDefinitions[1].Width = new GridLength(showPanel && !panelOnly ? 6 : 0);
             layout.ColumnDefinitions[2].Width = showPanel ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
             viewer.Visibility = showPanel ? Visibility.Visible : Visibility.Collapsed;
@@ -3044,7 +3266,7 @@ public sealed partial class MainWindow
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { await NoModel(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            string input = custom != null ? "" : draft.Text.Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0) return;
+            string input = custom != null ? "" : draft.Text.Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
             // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
             if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }
             if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }
@@ -3056,6 +3278,22 @@ public sealed partial class MainWindow
                 return;
             }
             notesTray.Close();
+            // design-live.md §6: Start a design's choices go with the request; the message box is Describe it.
+            if (custom == null && startPanel.IsOpen && input.Length > 0) { input = startPanel.Request(input); startPanel.Close(); draft.PlaceholderText = compactComposer ? "Ask for a change…" : "Ask for a change, or @ a file"; }
+            // §7: the marks go with the message as a picture of the frame with them, and in words by element.
+            var drawnMarks = custom == null ? CodeDesign.Live(session.Id).Marks() : new Dictionary<string, IReadOnlyList<DesignMark>>();
+            if (drawnMarks.Count > 0)
+            {
+                var pictures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var colour = "#" + ThemePalette.Tokens(page.ActualTheme == ElementTheme.Dark).Accent.ToString("X6");
+                foreach (var (frame, marks) in drawnMarks)
+                {
+                    try { pictures[frame] = await CodeDesignRender.MarkedPicture(session.Workspace, frame, marks, colour, CancellationToken.None); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Microsoft.Playwright.PlaywrightException or TimeoutException) { }
+                }
+                input = (input.Length > 0 ? input + "\n\n" : "") + DesignMarks.Text(drawnMarks, pictures);
+                CodeDesign.Live(session.Id).MarksSent = true;
+            }
             // Files named with @ go to the model with the request, like "Reference selected file".
             if (input.Contains('@'))
             {
@@ -3077,12 +3315,13 @@ public sealed partial class MainWindow
                 // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
                 var task = custom != null ? custom(engine, active, cancellation.Token) : resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
                 await task; updating = true; if (custom == null) draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
-                // design-tools.md §4.7: Build it ends with Preview on the built page when the run changed files.
-                if (custom == null && CodeDesign.IsBuildRequest(input) && active == session && active.Turns.LastOrDefault(t => t.Role == "user") is { } built)
+                // design-live.md §2: Build it that changed files ends with Compare: the approved frame and the built page.
+                if (custom == null && CodeDesign.IsBuildRequest(input) && active == session && active.Turns.LastOrDefault(t => t.Role == "user") is { } built
+                    && built.Edits.Any(e => !CodeDesign.InDesign(e.Path)) && CodeDesign.BuiltFrame(input) is { } builtFrame)
                 {
-                    var page = built.Edits.Select(e => CodeDesign.Normalize(e.Path)).FirstOrDefault(p => !CodeDesign.InDesign(p) && (p.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".htm", StringComparison.OrdinalIgnoreCase)));
-                    if (page != null) OpenPreview("site:" + page);
-                    else if (built.Edits.Count > 0 && new CodeWebsite(new CodeWorkspace(active.Workspace)).PreviewTarget(active) is { } target) OpenTab(target.Kind, target.Target, true);
+                    var builtPage = built.Edits.Select(e => CodeDesign.Normalize(e.Path)).FirstOrDefault(p => !CodeDesign.InDesign(p) && CodeWebsite.IsPage(p));
+                    OpenPanel("design");
+                    designPanel.Compare(builtFrame, builtPage);
                 }
                 try
                 {
@@ -3097,7 +3336,9 @@ public sealed partial class MainWindow
                 catch (Exception error) { fileState.Text = "File listing refresh failed · " + error.Message; }
             }
             catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
-            finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood(); footerText.Text = (project?.Name??Path.GetFileName(active.Workspace)) + " · Session saved locally"; Save(); }
+            finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
+                // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
+                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood(); footerText.Text = (project?.Name??Path.GetFileName(active.Workspace)) + " · Session saved locally"; Save(); }
         }
     }
 }

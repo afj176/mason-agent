@@ -204,7 +204,8 @@ public static class CodeSchema
         tools.Add(Tool("enable_tools",Fields(("group",new{type="string",@enum=new[]{"code","workflows","jobs","browser","mcp","docs","web",CodeDesignTools.Group}}))));
         tools.Add(Tool(CodeDesignTools.ViewTool,Optional([("path",new{type="string",description="A frame under design/, such as design/home.html."})],
             ("size",new{type="string",description="Optional: WxH, such as 390x844. Default: the frame's own size."}),
-            ("region",new{type="string",description="Optional: a CSS selector to crop the picture to."}))));
+            ("region",new{type="string",description="Optional: a CSS selector to crop the picture to."}),
+            ("verdict",new{type="string",description="Optional: your verdict on the frame after looking: ok, or the issues you still see, one per line."}))));
         tools.Add(Tool("inspect_symbol",Fields(("path",Text()),("line",integer),("column",integer),("mode",new{type="string",@enum=new[]{"definitions","references","diagnostics"}}))));
         // §3: browse_page covers every check_page step; the older {path, task} form is still read.
         tools.Add(Tool("browse_page",Optional([("url",Text())],("steps",new{type="array",maxItems=CodePageCheck.MaxSteps,items=Optional([("action",new{type="string",@enum=CodePageCheck.Offered})],
