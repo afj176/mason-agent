@@ -17,7 +17,10 @@ namespace Mason;
 /// </summary>
 public sealed partial class MainWindow
 {
-    const double SidebarWidth = 252, RailWidth = 52;
+    const double DefaultSidebarWidth = 252, RailWidth = 52;
+    /// <summary>The open sidebar's width: 252 px unless its edge was dragged (200–400 px).</summary>
+    double SidebarWidth => preferences.SidebarWidth > 0 ? Math.Clamp(preferences.SidebarWidth, 200, 400) : DefaultSidebarWidth;
+    readonly PanelDivider sidebarSeam = new() { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, -3, 0) };
     readonly Border sidebar = new() { Style = Token("MasonSidebar") };
     StackPanel sidebarGroups = new() { Spacing = 0 };
     readonly Grid paletteLayer = new() { Visibility = Visibility.Collapsed };
@@ -43,7 +46,15 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(sidebar, "Sidebar");
         RuntimeNoticeChanged += RefreshSidebar;
         RenderSidebar();
-        return sidebar;
+        // Its right edge drags while it is open; the rail keeps its width.
+        AutomationProperties.SetName(sidebarSeam, "Resize sidebar");
+        double dragged = 0;
+        sidebarSeam.Moved += change => { dragged = Math.Clamp((dragged > 0 ? dragged : SidebarWidth) + change, 200, 400); sidebar.Width = dragged; };
+        sidebarSeam.Finished += () => { if (dragged > 0) SaveSidebarWidth(dragged); dragged = 0; };
+        sidebarSeam.Reset += () => { dragged = 0; SaveSidebarWidth(0); RenderSidebar(); };
+        var holder = new Grid();
+        holder.Children.Add(sidebar); holder.Children.Add(sidebarSeam);
+        return holder;
     }
 
     bool SidebarRail => preferences.SidebarRail || sidebarFolded;
@@ -54,6 +65,12 @@ public sealed partial class MainWindow
         if (sidebarFolded) { sidebarFolded = false; if (preferences.SidebarRail) SaveSidebarChoice(false); }
         else SaveSidebarChoice(!preferences.SidebarRail);
         RenderSidebar();
+    }
+
+    void SaveSidebarWidth(double width)
+    {
+        preferences = preferences with { SidebarWidth = width };
+        try { Store.Write("appearance.json", preferences); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     void SaveSidebarChoice(bool rail)
@@ -97,6 +114,7 @@ public sealed partial class MainWindow
     {
         bool rail = SidebarRail;
         sidebar.Width = rail ? RailWidth : SidebarWidth;
+        sidebarSeam.Visibility = rail ? Visibility.Collapsed : Visibility.Visible;
         sidebar.Child = rail ? BuildRail() : BuildSidebarBody();
     }
 

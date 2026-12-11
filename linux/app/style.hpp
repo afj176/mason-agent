@@ -3,6 +3,7 @@
 #include <adwaita.h>
 #include <gtkmm.h>
 
+#include <functional>
 #include <string>
 
 #include "theme.hpp"
@@ -76,5 +77,9 @@ Gtk::Widget* problem_notice(const std::string& name, const std::string& title, c
 Gtk::Widget* speaker(bool mason);
 /// Indents a message under its speaker line.
 Gtk::Widget* message_body(Gtk::Widget& content);
+/// A seam the user drags to resize a sidebar or panel. Dragging it, or Left/Right while it has focus (16 px), calls
+/// `moved` with each change in pixels (positive = right); the end of a move calls `finished`, a double-click `reset`.
+/// It shows the resize cursor and is announced as `name`.
+Gtk::Separator* panel_seam(const std::string& name, std::function<void(double)> moved, std::function<void()> finished, std::function<void()> reset);
 
 }  // namespace mason::app

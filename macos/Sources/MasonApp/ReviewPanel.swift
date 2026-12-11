@@ -78,6 +78,16 @@ struct ChangesReview: View {
     @State private var all: [Keeping.File] = []
     /// Git's not-committed files, or nil when the project is not a Git repository.
     @State private var uncommitted: [Keeping.File]?
+    /// The list of changed files beside the diff, saved; 0 is 220 points. Its edge drags from 160 to half the panel.
+    @AppStorage("changesListWidth") private var savedList: Double = 0
+    @State private var listDrag: CGFloat?
+    @State private var panelWidth: CGFloat = 0
+
+    var listWidth: CGFloat {
+        let wanted = listDrag ?? CGFloat(savedList)
+        let width = wanted > 0 ? wanted : 220
+        return min(max(width, 160), panelWidth > 0 ? max(160, panelWidth / 2) : .infinity)
+    }
 
     var key: String { "\(session.id)-\(model.reviewRevision)-\(session.updated.timeIntervalSince1970)-\(session.turns.count)-\(session.decisions?.count ?? 0)" }
     var filter: ChangesFilter {
@@ -114,9 +124,12 @@ struct ChangesReview: View {
                         .padding(8)
                 }
                 .padding(8)
-                .frame(width: 220)
+                .frame(width: listWidth)
                 .frame(maxHeight: .infinity, alignment: .top)
-                Rectangle().fill(Brand.seam.opacity(0.6)).frame(width: 1)
+                PanelSeam(label: "Resize the list of changed files",
+                          moved: { change in listDrag = listWidth + change },
+                          finished: { savedList = Double(listWidth); listDrag = nil },
+                          reset: { listDrag = nil; savedList = 0 })
                 if let file = chosen {
                     FileReview(session: session, file: file, next: { step($0) }, ours: all.contains { $0.path == file.path }).id(file.path + key + filter.rawValue)
                 } else {
@@ -124,6 +137,11 @@ struct ChangesReview: View {
                 }
             }
         }
+        .background(GeometryReader { space in
+            Color.clear
+                .onAppear { panelWidth = space.size.width }
+                .onChange(of: space.size.width) { _, width in panelWidth = width }
+        })
         .task(id: key) { await load() }
         .onChange(of: session.turns.count) { model.changesFilter = nil }
     }

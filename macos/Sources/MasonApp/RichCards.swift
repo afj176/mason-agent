@@ -669,9 +669,14 @@ struct PreviewPicker: View {
     }
 }
 
-/// Preview beside a chat: the item in a sheet, with Done.
+/// Preview beside a chat: the item in a sheet, with Done. The sheet resizes from its edges (no largest size) and opens
+/// next time at the size it was left at; 720 × 520 at first.
 struct PreviewSheet: View {
     @EnvironmentObject var model: AppModel
+    @AppStorage("previewSheetWidth") private var savedWidth: Double = 720
+    @AppStorage("previewSheetHeight") private var savedHeight: Double = 520
+    /// The size it is shown at, saved when it closes rather than on every change of a resize.
+    @State private var shown: CGSize = .zero
 
     var body: some View {
         VStack(spacing: 0) {
@@ -684,7 +689,17 @@ struct PreviewSheet: View {
             Divider()
             if let item = model.previewItem { PreviewItemView(item: item) } else { Spacer() }
         }
-        .frame(width: 720, height: 520)
+        .frame(minWidth: 420, idealWidth: max(420, savedWidth), maxWidth: .infinity,
+               minHeight: 320, idealHeight: max(320, savedHeight), maxHeight: .infinity)
         .background(Brand.surface)
+        .background(GeometryReader { space in
+            Color.clear
+                .onAppear { shown = space.size }
+                .onChange(of: space.size) { _, size in shown = size }
+        })
+        .onDisappear {
+            guard shown.width >= 420, shown.height >= 320 else { return }
+            savedWidth = Double(shown.width); savedHeight = Double(shown.height)
+        }
     }
 }

@@ -97,12 +97,13 @@ struct UpdateCard: View {
     }
 }
 
-/// The card's outline: 236 px wide, sidebar tint, 1 px hairline, 10 px radius and padding.
+/// The card's outline: the sidebar's width inside its padding (236 px at 252), sidebar tint, 1 px hairline, 10 px
+/// radius and padding. It follows the sidebar when its edge is dragged.
 private struct UpdateCardFrame: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(10)
-            .frame(width: 236, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(Brand.sidebar, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.seam, lineWidth: 1))
     }

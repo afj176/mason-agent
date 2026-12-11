@@ -5,6 +5,7 @@
 
 #include "visuals.hpp"
 
+#include <algorithm>
 #include <filesystem>
 
 namespace mason::app {
@@ -386,14 +387,23 @@ void MainWindow::show_in_preview(const PreviewItem& item) {
             launch(GTK_WINDOW(window_), path.string());
             return;
         }
+        // Its own window resizes like any other; the size it is left at is where the next Preview opens.
         auto* window = new Gtk::Window();
         window->set_title(item.title);
-        window->set_default_size(720, 520);
+        const Preferences saved = Preferences::load();
+        if (saved.chat_preview_width > 0 && saved.chat_preview_height > 0) window->set_default_size(std::max(300, saved.chat_preview_width), std::max(200, saved.chat_preview_height));
+        else window->set_default_size(720, 520);
         gtk_window_set_transient_for(window->gobj(), GTK_WINDOW(window_));
         auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
         scroll->set_child(*preview_viewer(item, ""));
         window->set_child(*scroll);
         window->signal_close_request().connect([window] {
+            if (window->get_width() > 0 && window->get_height() > 0 && !window->is_maximized()) {
+                Preferences preferences = Preferences::load();
+                preferences.chat_preview_width = window->get_width();
+                preferences.chat_preview_height = window->get_height();
+                preferences.save();
+            }
             Glib::signal_idle().connect_once([window] { delete window; });
             return false;
         }, false);

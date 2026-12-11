@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <map>
+#include <memory>
 
 #include "util.hpp"
 
@@ -468,6 +469,9 @@ button.preview-choice.preview-choice-current { background: alpha(@accent_bg_colo
 .preview-title { font-weight: 600; font-size: 14px; }
 .preview-caption { font-size: 12px; color: @mason_muted; }
 .preview-body { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; padding: 12px; }
+separator.panel-seam { min-width: 7px; background: none; background-image: linear-gradient(to right, transparent 3px, @mason_seam 3px, @mason_seam 4px, transparent 4px); }
+separator.panel-seam.panel-seam-bare { background-image: none; }
+separator.panel-seam:hover, separator.panel-seam:focus-visible { background-image: linear-gradient(to right, transparent 2px, alpha(@accent_bg_color, 0.7) 2px, alpha(@accent_bg_color, 0.7) 5px, transparent 5px); outline: none; }
 )css";
 
 Glib::RefPtr<Gtk::CssProvider> palette() {
@@ -729,6 +733,52 @@ Gtk::Widget* message_body(Gtk::Widget& content) {
     box->set_margin_start(38);
     box->append(content);
     return box;
+}
+
+Gtk::Separator* panel_seam(const std::string& name, std::function<void(double)> moved, std::function<void()> finished, std::function<void()> reset) {
+    auto* seam = Gtk::make_managed<Gtk::Separator>(Gtk::Orientation::VERTICAL);
+    seam->add_css_class("panel-seam");
+    seam->set_focusable(true);
+    gtk_widget_set_cursor_from_name(GTK_WIDGET(seam->gobj()), "col-resize");
+    seam->set_tooltip_text(name);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(seam->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, name.c_str(),
+                                   GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Drag, or press Left and Right, to change the width. Double-click to reset.", -1);
+    // Each change is measured in the window's coordinates: the seam itself moves as the width follows the pointer.
+    auto last = std::make_shared<double>(0);
+    auto drag = Gtk::GestureDrag::create();
+    const auto pointer = [seam, drag](double offset) {
+        double x = 0, y = 0;
+        drag->get_start_point(x, y);
+        graphene_point_t from = GRAPHENE_POINT_INIT(static_cast<float>(x + offset), static_cast<float>(y));
+        graphene_point_t to;
+        Gtk::Widget* root = dynamic_cast<Gtk::Widget*>(seam->get_root());
+        if (!root || !gtk_widget_compute_point(GTK_WIDGET(seam->gobj()), GTK_WIDGET(root->gobj()), &from, &to)) return x + offset;
+        return static_cast<double>(to.x);
+    };
+    drag->signal_drag_begin().connect([last, pointer](double, double) { *last = pointer(0); });
+    drag->signal_drag_update().connect([last, pointer, moved](double offset, double) {
+        const double x = pointer(offset);
+        if (x != *last) moved(x - *last);
+        *last = x;
+    });
+    drag->signal_drag_end().connect([finished](double, double) { finished(); });
+    seam->add_controller(drag);
+    auto click = Gtk::GestureClick::create();
+    // A press focuses the seam, so Left and Right go on from where the pointer left it.
+    click->signal_pressed().connect([seam, reset](int presses, double, double) {
+        seam->grab_focus();
+        if (presses == 2) reset();
+    });
+    seam->add_controller(click);
+    auto keys = Gtk::EventControllerKey::create();
+    keys->signal_key_pressed().connect([moved, finished](guint key, guint, Gdk::ModifierType) {
+        if (key != GDK_KEY_Left && key != GDK_KEY_Right && key != GDK_KEY_KP_Left && key != GDK_KEY_KP_Right) return false;
+        moved(key == GDK_KEY_Left || key == GDK_KEY_KP_Left ? -16 : 16);
+        finished();
+        return true;
+    }, false);
+    seam->add_controller(keys);
+    return seam;
 }
 
 }  // namespace mason::app

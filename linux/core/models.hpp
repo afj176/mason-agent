@@ -213,6 +213,15 @@ struct Preferences {
     int step_limit = 0;
     /// The time limit for one request in minutes (docs/design/agent-loop.md §8); 0, the default, is none.
     int time_limit_minutes = 0;
+    /// The thread's width beside a session's side panel, chosen by dragging the seam; 0 is the spec's 520 px
+    /// (thread-first.md §3).
+    int thread_beside_panel = 0;
+    /// The sidebar's width when open, dragged at its edge (200–400); 0 is 252 px.
+    int sidebar_width = 0;
+    /// The list of changed files beside the diff in the Changes panel; 0 is 220 px.
+    int changes_list_width = 0;
+    /// The size of the window Chat's Preview opens in, as last left; 0 is 720 × 520.
+    int chat_preview_width = 0, chat_preview_height = 0;
     static Preferences load();
     void save() const;
 };

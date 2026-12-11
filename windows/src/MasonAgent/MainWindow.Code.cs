@@ -101,7 +101,9 @@ public sealed partial class MainWindow
         StackPanel toolbarLeft=null!,toolbarRight=null!,outputPanel=null!; Grid composerTools=null!;
         Grid projectList=null!,fileArea=null!; ToggleButton projectsTab=null!,filesTab=null!,outputToggle=null!;
         TextBlock outputTitle=null!; ScrollViewer outputScroll=null!;
-        Thumb splitter = null!;
+        PanelDivider splitter = null!;
+        // The thread's width beside the side panel; 0 is the spec's 520 px (thread-first.md §3). Dragging the seam changes it.
+        double threadBeside = preferences.ThreadBesidePanel;
         var draftSave = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         var viewerEntries = new Dictionary<string, CodeViewerEntry>();
         // The session page is the thread and, when open, the review side panel (thread-first.md §2–3).
@@ -896,8 +898,19 @@ public sealed partial class MainWindow
         var panelFrame=new Border{Child=workBody,Style=Token("MasonPanelSurface")};
         Grid.SetColumn(panelFrame, 2); layout.Children.Add(panelFrame);
         viewer.RegisterPropertyChangedCallback(UIElement.VisibilityProperty,(_,_)=>panelFrame.Visibility=viewer.Visibility);
-        splitter = new Thumb { Width = 0, Visibility = Visibility.Collapsed };
+        splitter = new PanelDivider { Visibility = Visibility.Collapsed };
         Grid.SetColumn(splitter, 1); layout.Children.Add(splitter);
+        splitter.Moved += change => { threadBeside = ThreadBeside(page.ActualWidth) + change; Arrange(); };
+        splitter.Reset += () => { threadBeside = 0; Arrange(); SaveThreadBeside(); };
+        splitter.Finished += SaveThreadBeside;
+        void SaveThreadBeside()
+        {
+            threadBeside = threadBeside == 0 ? 0 : ThreadBeside(page.ActualWidth);
+            preferences = preferences with { ThreadBesidePanel = threadBeside };
+            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+        }
+        // At least 420 px of thread and 360 px of panel, whatever was dragged or saved.
+        double ThreadBeside(double width) => Math.Clamp(threadBeside > 0 ? threadBeside : 520, 420, Math.Max(420, width - 6 - 360));
         void OpenPanel(string mode)
         {
             if(session==null)return;
@@ -2360,11 +2373,11 @@ public sealed partial class MainWindow
             center.MaxWidth = double.PositiveInfinity; center.Padding = new Thickness(0);
             center.Visibility = panelOnly ? Visibility.Collapsed : Visibility.Visible;
             layout.ColumnDefinitions[0].MinWidth = panelOnly ? 0 : showPanel ? 420 : 300;
-            layout.ColumnDefinitions[0].Width = panelOnly ? new GridLength(0) : showPanel ? new GridLength(520) : new GridLength(1, GridUnitType.Star);
-            layout.ColumnDefinitions[1].Width = new GridLength(0);
+            layout.ColumnDefinitions[0].Width = panelOnly ? new GridLength(0) : showPanel ? new GridLength(ThreadBeside(width)) : new GridLength(1, GridUnitType.Star);
+            layout.ColumnDefinitions[1].Width = new GridLength(showPanel && !panelOnly ? 6 : 0);
             layout.ColumnDefinitions[2].Width = showPanel ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
             viewer.Visibility = showPanel ? Visibility.Visible : Visibility.Collapsed;
-            splitter.Visibility = Visibility.Collapsed;
+            splitter.Visibility = showPanel && !panelOnly ? Visibility.Visible : Visibility.Collapsed;
             changesPanel.View.Visibility = panelMode == "changes" ? Visibility.Visible : Visibility.Collapsed;
             fileArea.Visibility = panelMode == "files" ? Visibility.Visible : Visibility.Collapsed;
             tabs.Visibility = panelMode == "tab" ? Visibility.Visible : Visibility.Collapsed;

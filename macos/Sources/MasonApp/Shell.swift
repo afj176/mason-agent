@@ -309,12 +309,14 @@ struct ShellSidebar: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openSettings) private var openSettings
     let rail: Bool
+    /// 252 points, or 200–400 as its edge was dragged (RootView).
+    var width: CGFloat = Size.sidebar
 
     var body: some View {
         Group {
             if rail { railBody } else { fullBody }
         }
-        .frame(width: rail ? Size.rail : Size.sidebar)
+        .frame(width: rail ? Size.rail : width)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Brand.sidebar)
     }

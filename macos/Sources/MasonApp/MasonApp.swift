@@ -92,11 +92,27 @@ struct RootView: View {
 
     /// The sidebar folds to a rail by hand, and on its own while the side panel is open beside a session.
     var rail: Bool { model.railFolded || (model.showChanges && model.pane == .code && model.session != nil) }
+    /// The open sidebar's width, saved; 0 is 252 points. Its edge drags from 200 to 400; the rail does not.
+    @AppStorage("sidebarWidth") private var savedSidebar: Double = 0
+    /// The width while its edge is being moved; nil follows the saved one.
+    @State private var sidebarDrag: CGFloat?
+
+    var sidebarWidth: CGFloat {
+        let width = sidebarDrag ?? CGFloat(savedSidebar)
+        return width > 0 ? min(max(width, 200), 400) : Size.sidebar
+    }
 
     var body: some View {
         HStack(spacing: 0) {
-            ShellSidebar(rail: rail)
-            Rectangle().fill(Brand.seam).frame(width: 1)
+            ShellSidebar(rail: rail, width: sidebarWidth)
+            if rail {
+                Rectangle().fill(Brand.seam).frame(width: 1)
+            } else {
+                PanelSeam(label: "Resize sidebar",
+                          moved: { change in sidebarDrag = min(max(sidebarWidth + change, 200), 400) },
+                          finished: { if let width = sidebarDrag { savedSidebar = Double(width) }; sidebarDrag = nil },
+                          reset: { sidebarDrag = nil; savedSidebar = 0 })
+            }
             Group {
                 switch model.pane {
                 case .code: SessionView(showChanges: $model.showChanges)

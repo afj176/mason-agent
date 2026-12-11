@@ -283,6 +283,28 @@ private:
     /// The thread and request box columns: 720 px, 520 px while the side panel is open.
     GtkWidget* thread_clamp_ = nullptr;
     GtkWidget* composer_clamp_ = nullptr;
+    /// The seam between the thread and the side panel. Its position is the thread column's width while the panel is
+    /// open; dragging it, F8 then Left/Right, or a double-click (back to 520) change it, and the width is saved.
+    Gtk::Paned* session_paned_ = nullptr;
+    int thread_beside_ = 0;      ///< The chosen thread width beside the panel; 0 is 520 (Preferences::thread_beside_panel).
+    bool placing_seam_ = false;  ///< Set while Mason moves the seam itself, so only the user's moves are saved.
+    bool seam_pressed_ = false;  ///< A button is down in the session page: a move now is the user dragging the seam.
+    bool seam_moved_ = false;    ///< The user moved the seam during this press; saved when it is released.
+    guint32 seam_last_press_ = 0;  ///< When the seam was last pressed, for its double-click; 0 after one.
+    /// The thread's width beside the panel, in px, kept to at least 420 with 360 left for the panel.
+    int thread_beside_width() const;
+    /// Sizes the thread and request box columns to the seam (open) or to 720 px (closed).
+    void fit_thread(bool open);
+    void place_seam();
+    /// The sidebar's width when open: 252 px, or 200–400 as the user dragged its edge (the rail stays 52).
+    int sidebar_width_ = 0;  ///< 0 is 252 (Preferences::sidebar_width).
+    Gtk::Separator* sidebar_seam_ = nullptr;
+    int sidebar_width() const;
+    void set_sidebar_width(int width);
+    /// The list of changed files beside the diff: 220 px, or 160 up to half the panel as dragged.
+    int changes_list_width_ = 0;  ///< 0 is 220 (Preferences::changes_list_width).
+    /// Saves the seams' widths with the app's other preferences.
+    void save_seams();
     /// The new-session screen: an 88 px pose, "What should we build in <project>?", the request box and suggestions.
     Gtk::Box new_hero_{Gtk::Orientation::VERTICAL, 14};
     Gtk::Label new_title_;
