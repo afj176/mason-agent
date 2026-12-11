@@ -116,7 +116,8 @@ public static class CodeDesignRender
         page.Console += (_, m) => {
             if (m.Text.StartsWith("__mason_blocked ", StringComparison.Ordinal)) { var u = m.Text[16..]; lock (blocked) if (blocked.Count < 20 && !blocked.Contains(u)) blocked.Add(u); return; } if (m.Type is "error" or "warning" && !m.Text.Contains("net::ERR", StringComparison.Ordinal) && !m.Text.Contains("Content Security Policy", StringComparison.Ordinal)) lock (console) if (console.Count < 20) console.Add(m.Type + ": " + (m.Text.Length > 300 ? m.Text[..300] + "…" : m.Text)); };
         page.PageError += (_, m) => { lock (console) if (console.Count < 20) console.Add("error: " + m.Split('\n')[0]); };
-        page.SetDefaultTimeout(5000);
+        // A busy computer can take several seconds over a screenshot; a frame that never draws still ends.
+        page.SetDefaultTimeout(20000);
         var target = body != null ? Origin + "/__mason_pages.html" : Origin + "/" + string.Join("/", CodeDesign.Normalize(frame).Split('/').Select(Uri.EscapeDataString));
         try { await page.GotoAsync(target, new() { WaitUntil = WaitUntilState.Load, Timeout = 15000 }); }
         catch (PlaywrightException e) { lock (console) console.Add("error: the frame did not load: " + e.Message.Split('\n')[0]); }
