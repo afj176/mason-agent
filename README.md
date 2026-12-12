@@ -93,7 +93,12 @@ For macOS 14 or later, on Apple silicon and Intel.
 - **Installer** ([`MasonAgent-macos.pkg`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-macos.pkg)): puts Mason Agent in Applications and `mason` in `/usr/local/bin`.
 - **App only** ([`MasonAgent-macos.zip`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-macos.zip)): drag the app into Applications, then choose **Agent → Install Command Line Tool…** if you want `mason`.
 
-The app is not notarized by Apple, so macOS blocks it the first time. Open **System Settings → Privacy & Security** and choose **Open Anyway**.
+**Seeing “Not Opened”?** macOS may block the installer or app because Apple hasn't notarized Mason Agent. Only continue if you trust the download.
+
+1. Click **Done** to keep the file.
+2. Open **System Settings → Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway** next to `MasonAgent-macos.pkg` or **Mason Agent**, then confirm when prompted.
+4. For the `.pkg`, finish the installation and open **Mason Agent** from **Applications**.
 
 ### Linux
 

@@ -71,7 +71,7 @@
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><rect x="2.5" y="4" width="19" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span class="os-name">Linux<small>.deb · x64</small></span></a>
         </div>
-        <p class="fine">Free and open source. <a href="#download">Other formats, requirements and install steps</a></p>
+        <p class="fine">Free and open source. <a href="#download">Other formats and requirements</a> · <a href="#mac-install" data-platform="macos">Mac installer blocked?</a></p>
       </div>
       <div class="hero-mascot">
         <img src="assets/poses/welcome.png" width="691" height="720" alt="The Mason Agent bear in work overalls opening a workshop door and waving you in">
@@ -317,7 +317,15 @@
               </ul>
             </div>
           </div>
-          <p class="note"><strong>First launch:</strong> the app is not notarized by Apple, so macOS blocks it the first time. Open <em>System Settings → Privacy &amp; Security</em> and choose <em>Open Anyway</em>. On macOS 14 you can also right-click the file and choose <em>Open</em>.</p>
+          <div class="note" id="mac-install">
+            <strong>Seeing “Not Opened”?</strong> macOS may block the installer or app because Apple hasn't notarized Mason Agent. Only continue if you trust the download.
+            <ol>
+              <li>Click <strong>Done</strong> to keep the file.</li>
+              <li>Open <strong>System Settings → Privacy &amp; Security</strong> and scroll down to <strong>Security</strong>.</li>
+              <li>Click <strong>Open Anyway</strong> next to <code>MasonAgent-macos.pkg</code> or <strong>Mason Agent</strong>, then confirm when prompted.</li>
+              <li>For the <code>.pkg</code>, finish the installation and open <strong>Mason Agent</strong> from <strong>Applications</strong>.</li>
+            </ol>
+          </div>
         </div>
 
         <div class="platform-panel" id="panel-linux" role="tabpanel" aria-labelledby="tab-linux">

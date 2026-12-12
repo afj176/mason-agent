@@ -1,14 +1,11 @@
 """Renders the macOS installer's art from windows/packaging/art/source.
 
 Run from anywhere with Pillow installed: python macos/Packaging/Installer/make_installer_art.py
-Outputs sit next to this script and are committed, so building the package needs no Python.
+The background is committed next to this script, so building the package needs no Python.
 
 - background.png: the welcome pose under the step list at the bottom left of every page, 164 x 200 points,
   stored at 2x (144 dpi) so it is sharp on Retina screens. The background stays transparent for light and dark.
-- conclusion.html: the Summary page, with the installed pose embedded as a data URI so Installer always finds it.
 """
-import base64
-import io
 from pathlib import Path
 from PIL import Image
 
@@ -29,14 +26,6 @@ def fit(pose: Path, width: int, height: int, margin: int) -> Image.Image:
 def main() -> None:
     fit(SOURCE / "welcome.png", 328, 400, 20).save(HERE / "background.png", optimize=True, dpi=(144, 144))
     print("background.png")
-
-    installed = fit(SOURCE / "installed.png", 440, 290, 0)
-    buffer = io.BytesIO()
-    installed.save(buffer, format="PNG", optimize=True)
-    picture = base64.b64encode(buffer.getvalue()).decode("ascii")
-    template = (HERE / "conclusion.template.html").read_text(encoding="utf8")
-    (HERE / "conclusion.html").write_text(template.replace("{{INSTALLED_PNG}}", picture), encoding="utf8", newline="\n")
-    print("conclusion.html")
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@
     link.addEventListener("click", function () { select(link.getAttribute("data-platform")); });
   });
   var mine = detect();
-  select(mine || "windows");
+  select(window.location.hash === "#mac-install" ? "macos" : mine || "windows");
 
   // ---- hero buttons: the visitor's own system is the highlighted one ----
   document.querySelectorAll(".os-buttons .os").forEach(function (button) {
