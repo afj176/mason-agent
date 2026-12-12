@@ -275,6 +275,6 @@ static class DesignLiveChecks
         check(DesignLinks.Target("design/home.html", "shop.html?x=1#top") == "design/shop.html" && DesignLinks.Target("design/home.html", "https://example.com/a.html") == null,
             "play: links move between frames (relative targets), never to the web");
         var canvas = CodeDesignCanvas.Page();
-        check(canvas.Contains("playNav") && canvas.Contains("drawLinks") && CodeDesignCanvas.FrameScript.Contains("nav:"), "play: the canvas navigates links in Play and draws the arrows");
+        check(canvas.Contains("playNav") && canvas.Contains("drawLinks") && CodeDesignCanvas.FrameScript.Contains("nav:"), "play: the canvas navigates links in Play and renders connections in Flow");
     }
 }

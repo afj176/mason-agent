@@ -299,22 +299,13 @@ void arrow(const Cairo::RefPtr<Cairo::Context>& cr, double ax, double ay, double
     cr->fill();
 }
 
-/// Where the line from a rectangle's centre towards (tx, ty) leaves the rectangle.
-std::pair<double, double> edge_point(const graphene_rect_t& box, double tx, double ty) {
-    const double cx = box.origin.x + box.size.width / 2, cy = box.origin.y + box.size.height / 2;
-    const double dx = tx - cx, dy = ty - cy;
-    if (std::abs(dx) < 0.001 && std::abs(dy) < 0.001) return {cx, cy};
-    const double sx = std::abs(dx) > 0.001 ? (box.size.width / 2) / std::abs(dx) : 1e9;
-    const double sy = std::abs(dy) > 0.001 ? (box.size.height / 2) / std::abs(dy) : 1e9;
-    const double s = std::min(sx, sy);
-    return {cx + dx * s, cy + dy * s};
-}
-
 void label_at(const Cairo::RefPtr<Cairo::Context>& cr, Gtk::Widget& widget, const std::string& text, double x, double y, const Gdk::RGBA& colour) {
     auto layout = widget.create_pango_layout(text);
     Pango::FontDescription font;
     font.set_size(10 * PANGO_SCALE);
     layout->set_font_description(font);
+    layout->set_width(90 * PANGO_SCALE);
+    layout->set_ellipsize(Pango::EllipsizeMode::END);
     int width = 0, height = 0;
     layout->get_pixel_size(width, height);
     cr->set_source_rgba(colour.get_red(), colour.get_green(), colour.get_blue(), 1);
@@ -489,21 +480,44 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
         return column;
     }
     design::DesignState* state = controller_.design_state();
-    std::string text = frame.name() + " · " + frame.size();
+    const bool overview = design_focus_.empty();
+    std::string text = overview ? frame.name() : frame.name() + " · " + frame.size();
     if (state && design_tool_ == "draw" && frame.path == design_focus_) {
         const auto marks = state->marks();
         if (const auto found = marks.find(frame.path); found != marks.end() && !found->second.empty())
             text += " · " + std::to_string(found->second.size()) + (found->second.size() == 1 ? " mark" : " marks");
     }
     auto* words = live_words(text, "design-caption");
+    words->set_tooltip_text(frame.name() + " · " + frame.size());
     row->append(*words);
+    if (overview) {
+        words->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
+        words->set_max_width_chars(18);
+        words->set_hexpand(true);
+        const auto count = std::count_if(design_links_.begin(), design_links_.end(), [&](const auto& link) { return link.from == frame.path; });
+        if (count && (!design_flow_ || design_source_ != frame.path)) {
+            auto* routes = Gtk::make_managed<Gtk::Button>(std::to_string(count) + (count == 1 ? " link" : " links"));
+            routes->add_css_class("header-button");
+            routes->set_tooltip_text("Show links from " + frame.name());
+            routes->signal_clicked().connect([this, path = frame.path] {
+                Glib::signal_idle().connect_once([this, path] {
+                    design_source_ = path;
+                    design_flow_ = true;
+                    design_zoom_ = 0;
+                    design_shown_.clear();
+                    refresh_design();
+                });
+            });
+            row->append(*routes);
+        }
+    }
     if (label) *label = words;
     if (!state) return column;
     const std::map<std::string, design::FrameCheck> checks = state->checks();
     const auto check = checks.find(frame.path);
     const design::FrameCheck* record = check == checks.end() ? nullptr : &check->second;
     const std::string said = design::check_state(record);
-    if (!said.empty()) {
+    if (!said.empty() && (!overview || (record && !record->issues().empty()))) {
         row->append(*live_words("·", "design-caption"));
         if (record && !record->issues().empty()) {
             // "2 issues": clicking lists them (board G).
@@ -568,63 +582,50 @@ void MainWindow::show_design_issues(Gtk::Widget& anchor, const std::string& path
     popover->popup();
 }
 
-// ---- §8 link arrows ----------------------------------------------------------------------------------------------------
+// ---- §8 Flow connections ----------------------------------------------------------------------------------------------------
 
 Gtk::Widget* MainWindow::design_links_layer(Gtk::Widget& grid) {
     auto* overlay = Gtk::make_managed<Gtk::Overlay>();
     overlay->set_child(grid);
     overlay->set_halign(Gtk::Align::START);
     overlay->set_valign(Gtk::Align::START);
-    if (design_links_.empty()) return overlay;
+    if (design_routes_.empty()) return overlay;
     auto* area = Gtk::make_managed<Gtk::DrawingArea>();
     area->add_css_class("design-token");
     area->set_can_target(false);
     overlay->add_overlay(*area);
-    area->set_draw_func([this, area](const Cairo::RefPtr<Cairo::Context>& cr, int width, int) {
-        const Gdk::RGBA colour = accent_of(*area);
-        cr->set_line_width(1.5);
-        std::set<std::pair<std::string, std::string>> drawn;
-        std::map<std::string, int> missing_at;
-        for (const design::Link& link : design_links_) {
-            if (link.from == link.to || !drawn.insert({link.from, link.to}).second) continue;
-            const auto from = design_tiles_.find(link.from);
-            if (from == design_tiles_.end() || !from->second.overlay) continue;
-            graphene_rect_t a;
-            if (!gtk_widget_compute_bounds(GTK_WIDGET(from->second.overlay->gobj()), GTK_WIDGET(area->gobj()), &a)) continue;
+    area->set_draw_func([this, area](const Cairo::RefPtr<Cairo::Context>& cr, int, int) {
+        const auto source = design_tiles_.find(design_source_);
+        if (source == design_tiles_.end() || !source->second.overlay) return;
+        graphene_rect_t a;
+        if (!gtk_widget_compute_bounds(GTK_WIDGET(source->second.overlay->gobj()), GTK_WIDGET(area->gobj()), &a)) return;
+        const auto colour = accent_of(*area);
+        for (size_t i = 0; i < design_routes_.size(); ++i) {
+            const auto& link = design_routes_[i];
+            Gtk::Widget* target = nullptr;
+            if (auto to = design_tiles_.find(link.to); to != design_tiles_.end()) target = to->second.overlay;
+            else if (auto missing = design_missing_.find(link.to); missing != design_missing_.end()) target = missing->second;
             graphene_rect_t b;
-            if (link.missing) {
-                // A frame that is not there: a dashed box beside the frame that links to it (board N).
-                const int index = missing_at[link.from]++;
-                const double bw = 120, bh = 64;
-                double bx = a.origin.x + a.size.width + 28, by = a.origin.y + index * (bh + 12);
-                if (bx + bw > width) {
-                    bx = a.origin.x;
-                    by = a.origin.y + a.size.height + 40 + index * (bh + 12);
-                }
-                b = GRAPHENE_RECT_INIT(static_cast<float>(bx), static_cast<float>(by), static_cast<float>(bw), static_cast<float>(bh));
-                cr->save();
-                cr->set_source_rgba(colour.get_red(), colour.get_green(), colour.get_blue(), 0.8);
-                std::vector<double> dashes = {4, 3};
-                cr->set_dash(dashes, 0);
-                cr->rectangle(bx, by, bw, bh);
-                cr->stroke();
-                cr->restore();
-                label_at(cr, *area, design::frame_name(link.to), bx + bw / 2, by + bh / 2 + 6, colour);
-                label_at(cr, *area, "no such frame", bx + bw / 2, by + bh / 2 + 20, colour);
-            } else {
-                const auto to = design_tiles_.find(link.to);
-                if (to == design_tiles_.end() || !to->second.overlay) continue;
-                if (!gtk_widget_compute_bounds(GTK_WIDGET(to->second.overlay->gobj()), GTK_WIDGET(area->gobj()), &b)) continue;
-            }
-            const auto [ax, ay] = edge_point(a, b.origin.x + b.size.width / 2, b.origin.y + b.size.height / 2);
-            const auto [bx, by] = edge_point(b, a.origin.x + a.size.width / 2, a.origin.y + a.size.height / 2);
-            cr->set_source_rgba(colour.get_red(), colour.get_green(), colour.get_blue(), 0.9);
-            arrow(cr, ax, ay, bx, by);
-            if (!link.label.empty()) label_at(cr, *area, link.label.size() > 24 ? link.label.substr(0, 22) + "…" : link.label, (ax + bx) / 2, (ay + by) / 2, colour);
+            if (!target || !gtk_widget_compute_bounds(GTK_WIDGET(target->gobj()), GTK_WIDGET(area->gobj()), &b)) continue;
+            const double x = a.origin.x + a.size.width, y = a.origin.y + a.size.height * (0.2 + 0.6 * (i + 0.5) / design_routes_.size());
+            const double tx = b.origin.x, ty = b.origin.y + b.size.height / 2, mid = (x + tx) / 2;
+            cr->save();
+            cr->set_line_width(1.75);
+            cr->set_source_rgba(colour.get_red(), colour.get_green(), colour.get_blue(), 0.95);
+            if (link.missing) cr->set_dash(std::vector<double>{5, 4}, 0);
+            cr->move_to(x, y);
+            cr->curve_to(mid, y, mid, ty, tx, ty);
+            cr->stroke();
+            cr->arc(x, y, 4, 0, 6.284);
+            cr->fill();
+            cr->arc(tx, ty, 4, 0, 6.284);
+            cr->fill();
+            cr->restore();
+            if (!link.label.empty()) label_at(cr, *area, link.label, mid, (y + ty) / 2 - 4, colour);
         }
     });
-    // The tiles settle after the first layout: the arrows are drawn again then.
-    Glib::signal_timeout().connect_once([area] { area->queue_draw(); }, 300);
+    // Repaint after a full-page measurement changes the placement of a destination.
+    grid.signal_map().connect([area] { area->queue_draw(); });
     return overlay;
 }
 

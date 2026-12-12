@@ -116,10 +116,15 @@ struct DesignPanel: View {
     var toolRow: some View {
         HStack(spacing: 8) {
             if design.focus != nil || design.variantsOf != nil {
-                Button(DesignWords.back) { design.open(nil) }.buttonStyle(LinkButtonStyle(size: 12))
+                Button(design.flow ? "‹ Flow" : "‹ Pages") { design.open(nil) }.buttonStyle(LinkButtonStyle(size: 12))
                 if let frame = design.focused { Text(DesignWords.under(frame)).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1) }
             } else {
-                FilterSegments(options: [DesignWords.allFrames, DesignWords.desktop, DesignWords.phone], chosen: design.segment, title: { $0 }) { design.segment = $0 }
+                FilterSegments(options: ["Pages", "Flow"], chosen: design.flow ? "Flow" : "Pages", title: { $0 }) {
+                    design.flow = $0 == "Flow"; design.flowSource = nil; design.zoom = 0
+                }
+                FilterSegments(options: [DesignWords.allFrames, DesignWords.desktop, DesignWords.phone], chosen: design.segment, title: { $0 == DesignWords.allFrames ? "All" : $0 }) {
+                    design.segment = $0; design.flowSource = nil; design.zoom = 0
+                }
             }
             Spacer(minLength: 8)
             if design.focus != nil, design.variantsOf == nil {
@@ -249,6 +254,13 @@ struct DesignPanel: View {
         if design.focus != nil, design.tool == "select" { return DesignWords.selectHint }
         if design.focus != nil, design.tool == "draw" { return DesignWords.drawHint }
         if design.focus != nil { return DesignWords.focusedHint }
+        if design.flow {
+            let paths = Set(design.frames.map(\.path))
+            let linked = (try? Workspace(path: session.workspace)).map {
+                DesignLinks.graph(design.state, workspace: $0).contains { paths.contains($0.from) && ($0.missing || paths.contains($0.to)) }
+            } ?? false
+            return linked ? "Flow · Click a link count to trace that page · F to fit" : "No links between these pages"
+        }
         if session.design?.checks.isEmpty == false { return DesignWords.checkedHint }
         if !design.frames.isEmpty, (try? Workspace(path: session.workspace)).map({ !DesignLinks.graph(design.state, workspace: $0).isEmpty }) == true { return DesignWords.playHint }
         return DesignWords.canvasHint
@@ -256,14 +268,16 @@ struct DesignPanel: View {
 
     // MARK: zoom
 
-    /// The scale that fits the frames shown in the panel: a focused frame fills its width, the canvas fits about two
-    /// desktop frames across.
+    /// Keep overview columns readable and reserve a fixed gutter between pages.
     func fit(_ frames: [DesignFrame]) -> Double {
         let width = max(200, panelSize.width - (design.knobsShown && design.focus != nil ? 220 : 0) - 48)
         let height = max(200, panelSize.height - 48)
-        if frames.count == 1, let frame = frames.first { return min(1, width / Double(frame.width), height / Double(frame.height)) }
+        if design.focus != nil, let frame = frames.first { return min(1, width / Double(frame.width), height / Double(frame.height)) }
         let widest = Double(frames.map(\.width).max() ?? 1440)
-        return min(1, max(0.08, (width / 2 - 24) / widest))
+        let tallest = Double(frames.map { design.previewHeight($0) }.max() ?? 900)
+        let columns = max(1, min(4, frames.count, Int((width + 28) / 224)))
+        let cell = (width - Double(columns - 1) * 28) / Double(columns)
+        return min(1, cell / widest, max(158 / widest, (height - 48) / tallest))
     }
 
     func scale(for frames: [DesignFrame]) -> Double {
@@ -330,29 +344,44 @@ struct DesignPanel: View {
 
 // MARK: canvas
 
-/// Every frame at the canvas scale, with its name and size under it; a click focuses one. Scrolls both ways to pan.
+/// Full-page gallery and a one-hop view of the selected page’s outgoing links.
 struct DesignCanvas: View {
     @ObservedObject var design: DesignModel
     let session: Session
     let scale: Double
 
-    /// The links between frames, drawn as arrows on All frames (design-live.md §8).
-    var links: [DesignLinks.Link] {
-        guard design.segment == DesignWords.allFrames, let workspace = try? Workspace(path: session.workspace) else { return [] }
+    private var links: [DesignLinks.Link] {
+        guard let workspace = try? Workspace(path: session.workspace) else { return [] }
         return DesignLinks.graph(design.state, workspace: workspace)
     }
 
     var body: some View {
-        let arrows = links
+        let start = DesignPlay.start(design.state)?.path
+        let pages = design.frames.sorted { $0.path == start && $1.path != start }
+        let paths = Set(pages.map(\.path))
+        let routes = Dictionary(grouping: links.filter {
+            $0.from != $0.to && ($0.missing || paths.contains($0.to))
+        }, by: \.from).mapValues { items in
+            var seen = Set<String>()
+            return items.filter { seen.insert($0.to).inserted }
+        }
+        let source = pages.first { $0.path == design.flowSource && routes[$0.path] != nil } ?? pages.first { routes[$0.path] != nil }
         GeometryReader { proxy in
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
-                    FlowLayout(spacing: 24, width: proxy.size.width - 48) {
-                        ForEach(design.frames) { frame in tile(frame).id(frame.path) }
-                        ForEach(drafting, id: \.self) { path in tile(DesignState.frame(path, text: design.drafts[path] ?? "", root: design.state.root)).id(path) }
-                    }
-                    .overlayPreferenceValue(DesignTileBounds.self) { bounds in
-                        GeometryReader { space in DesignLinkArrows(links: arrows, bounds: bounds, proxy: space) }
+                    Group {
+                        if design.flow, let source, let edges = routes[source.path] {
+                            flowMap(source, edges: edges, routes: routes, size: proxy.size)
+                        } else {
+                            FlowLayout(spacing: 28, width: proxy.size.width - 48) {
+                                ForEach(pages) { frame in
+                                    tile(frame, scale: scale, count: routes[frame.path]?.count ?? 0).id(frame.path)
+                                }
+                                ForEach(drafting, id: \.self) { path in
+                                    tile(DesignState.frame(path, text: design.drafts[path] ?? "", root: design.state.root), scale: scale).id(path)
+                                }
+                            }
+                        }
                     }
                     .padding(24)
                 }
@@ -369,30 +398,62 @@ struct DesignCanvas: View {
     /// Frames still being written for the first time.
     var drafting: [String] { design.drafts.keys.filter { design.state.frame($0) == nil }.sorted() }
 
-    func tile(_ frame: DesignFrame) -> some View {
-        let width = Double(frame.width) * scale, height = Double(frame.height) * scale
+    private func flowMap(_ source: DesignFrame, edges: [DesignLinks.Link], routes: [String: [DesignLinks.Link]], size: CGSize) -> some View {
+        let lane = min(260.0, max(112.0, Double(size.width) * 0.28))
+        let width = max(200.0, Double(size.width) - lane - 48)
+        let height = max(180.0, Double(size.height) - 88)
+        let rootScale = design.zoom > 0 ? design.zoom : min(1, width * 0.58 / Double(source.width), max(148 / Double(source.width), height / Double(design.previewHeight(source))))
+        let aspect = edges.compactMap { design.state.frame($0.to) }.reduce(0.0) {
+            $0 + Double(design.previewHeight($1)) / Double($1.width)
+        }
+        let targetWidth = min(width * 0.42, max(112, (height - Double(edges.count - 1) * 52) / max(0.1, aspect)))
+        return HStack(spacing: lane) {
+            tile(source, scale: rootScale, source: true)
+            VStack(alignment: .leading, spacing: 24) {
+                ForEach(edges, id: \.to) { edge in
+                    if let destination = design.state.frame(edge.to), !edge.missing {
+                        tile(destination, scale: min(rootScale, targetWidth / Double(destination.width)), count: routes[destination.path]?.count ?? 0)
+                    } else {
+                        Text("Missing · " + DesignState.name(of: edge.to)).font(.caption).foregroundStyle(Brand.critical)
+                            .frame(width: targetWidth, height: 72)
+                            .anchorPreference(key: DesignTileBounds.self, value: .bounds) { [edge.to: $0] }
+                    }
+                }
+            }
+        }
+        .overlayPreferenceValue(DesignTileBounds.self) { bounds in
+            GeometryReader { space in DesignConnections(links: edges, bounds: bounds, proxy: space) }
+        }
+    }
+
+    func tile(_ frame: DesignFrame, scale: Double, count: Int = 0, source: Bool = false) -> some View {
+        let width = Double(frame.width) * scale, height = Double(design.previewHeight(frame)) * scale
         let live = design.drafts[frame.path] != nil
         let check = session.design?.checks[frame.path]
         return VStack(alignment: .leading, spacing: 6) {
-            DesignFrameView(design: design, frame: frame, scale: scale, interactive: false)
+            HStack(spacing: 5) {
+                Text(live ? DesignWords.drawingLive(frame.name, lines: design.draftLines[frame.path] ?? 0) : frame.name)
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Button("\(count) " + (count == 1 ? "link" : "links")) {
+                        design.flowSource = frame.path; design.flow = true; design.zoom = 0
+                    }.buttonStyle(LinkButtonStyle(size: 11)).help("Show links from \(frame.name)")
+                }
+            }
+            .frame(width: max(width, 108), height: 20)
+            .help(DesignWords.under(frame))
+            DesignFrameView(design: design, frame: frame, scale: scale, interactive: false, fullPage: true)
                 .frame(width: width, height: height)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
-                // An accent outline and a moving bar while Mason draws the frame.
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(live ? Brand.accent : Brand.seam, lineWidth: live ? 2 : 1))
-                // Nothing drawn yet (only the head and styles): a centred note with the live count.
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(live || source ? Brand.accent : Brand.seam, lineWidth: live || source ? 2 : 1))
                 .overlay { if live, let note = design.stylesNote(frame.path) { DesignStylesNote(text: note) } }
                 .overlay(alignment: .top) { if live { DesignDrawingBar().padding(.horizontal, 2).padding(.top, 2) } }
                 .overlay { Color.clear.contentShape(Rectangle()).onTapGesture { design.open(frame.path) } }
                 .anchorPreference(key: DesignTileBounds.self, value: .bounds) { [frame.path: $0] }
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel("\(frame.name), \(frame.size)")
-            HStack(spacing: 6) {
-                Text(live ? DesignWords.drawingLive(frame.name, lines: design.draftLines[frame.path] ?? 0) : DesignWords.under(frame))
-                    .font(.system(size: 11)).foregroundStyle(live ? Brand.ink : Brand.muted).lineLimit(1)
-                // What Mason checked (§1).
-                if !live, let check { DesignFrameCheckLine(check: check, frame: frame.path) }
-            }
-            .frame(width: max(width, 120), alignment: .leading)
+            if !live, let check { DesignFrameCheckLine(check: check, frame: frame.path) }
         }
     }
 }
@@ -484,6 +545,7 @@ struct DesignFrameView: NSViewRepresentable {
     let interactive: Bool
     /// Play: links post where they go instead of navigating (design-live.md §8).
     var playing = false
+    var fullPage = false
 
     func makeNSView(context: Context) -> FrameHost {
         let host = FrameHost(web: FrameWebView(interactive: interactive, playing: playing), interactive: interactive)
@@ -506,7 +568,15 @@ struct DesignFrameView: NSViewRepresentable {
     func updateNSView(_ host: FrameHost, context: Context) {
         // The page is laid out at the frame's real size and the view is scaled, so computed values and media
         // queries see the real width at any zoom (no page zoom, no minimum font size).
-        host.frameSize = NSSize(width: max(1, frame.width), height: max(1, frame.height))
+        let height = fullPage ? design.previewHeight(frame) : frame.height
+        host.frameSize = NSSize(width: max(1, frame.width), height: max(1, height))
+        if fullPage, frame.kind == .page {
+            let path = frame.path, project = design.workspace
+            host.web.onHeight = { [weak design] measured in
+                guard let design, design.workspace == project, design.pageHeights[path] != measured else { return }
+                design.pageHeights[path] = measured
+            }
+        } else { host.web.onHeight = nil }
         let view = host.web
         view.markColor = Brand.markHex
         if interactive, !playing {
@@ -587,6 +657,7 @@ final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegat
     /// The theme family's light-mode accent for Select's outline.
     var markColor = "" { didSet { if markColor != oldValue { run(DesignFrameScript.accent(markColor)) } } }
     private let interactive: Bool
+    var onHeight: ((Int) -> Void)?
     private var shown = ""
     private var lastDraft = Date.distantPast
 
@@ -645,12 +716,31 @@ final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegat
     func run(_ script: String) { evaluateJavaScript(script, completionHandler: nil) }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if !interactive, message.frameInfo.isMainFrame, let number = message.body as? NSNumber, number.doubleValue.isFinite {
+            onHeight?(Int(min(60000, max(1, number.doubleValue))))
+            return
+        }
         guard interactive, let text = message.body as? String else { return }
         onMessage?(text)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         hasPage = true
+        if onHeight != nil {
+            run("""
+            (() => {
+              let viewport = innerHeight, last = 0;
+              const measure = () => {
+                const height = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+                if (viewport === innerHeight && height !== last) window.webkit.messageHandlers.mason.postMessage(height);
+                viewport = innerHeight; last = height;
+              };
+              const size = new ResizeObserver(measure);
+              size.observe(document.body); size.observe(document.documentElement);
+              document.fonts.ready.then(measure);
+            })()
+            """)
+        }
         if let restore = DesignFrameScript.scroll(keptScroll) { run(restore) }
         run(DesignFrameScript.use(tool))
         if !markColor.isEmpty { run(DesignFrameScript.accent(markColor)) }
