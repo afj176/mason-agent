@@ -9,6 +9,7 @@ namespace Mason;
 public sealed partial class MainWindow
 {
     readonly ModelServing modelServing = new();
+    Func<LocalModel, bool> canWriteCode = m => m.Task == "Chat";
     Action? refreshModelLibrary;
     Action? refreshAiConnectionList;
     Action<Guid>? selectManagedAiConnection;
@@ -177,6 +178,11 @@ public sealed partial class MainWindow
         var sizeNote=Muted("",12);sizeNote.TextWrapping=TextWrapping.Wrap;
         bool describing=false;int describeGeneration=0;
         (AbilityGroup[] Groups,ModelDeclaration? Merged,string? Specialty)? Described(LocalModel m)=>describedCache.TryGetValue(m.Path,out var about)?about:null;
+        canWriteCode = m =>
+        {
+            var about = Described(m);
+            return ModelsPage.Codes(ModelsPage.Job(m, about?.Merged, about?.Specialty));
+        };
         // Reads every chat model's declaration in the background, then redraws the rows, the rail and the detail.
         void DescribeAll()
         {

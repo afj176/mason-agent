@@ -544,7 +544,7 @@ public sealed partial class MainWindow
         holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
         holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
         holdLine.Child = holdRow;
-        (modelLine, showModelGate) = ModelGateLine();
+        (modelLine, showModelGate) = ModelGateLine(profiles, coding: true);
         modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(Enable);
         ModelLibraryChanged += () => DispatcherQueue.TryEnqueue(Enable);
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
@@ -1746,7 +1746,7 @@ public sealed partial class MainWindow
         page.SizeChanged += (_, _) => Arrange();
         // Leaving the session page gives the window sidebar back; coming back folds it again if the panel is open.
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (page.Visibility == Visibility.Visible) Arrange(); else FoldSidebarForPanel(false); });
-        refreshCodeProfiles = RefreshModels;
+        refreshCodeProfiles = () => { if (currentRoute == "Code") RefreshModels(); };
         selectCodingModel = id => { RefreshModels(); profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == id); };
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { RefreshModels(); DispatcherQueue.TryEnqueue(RestoreTranscriptTail); } });
         var args = Environment.GetCommandLineArgs(); int workspaceArg = Array.IndexOf(args, "--code-workspace");
@@ -2282,33 +2282,35 @@ public sealed partial class MainWindow
         CodeSession NewSession(string workspace) { var created = store.New(workspace); created.Permission = CodePermission.ReviewEdits; store.Save(created); return created; }
         void RefreshModels()
         {
+            if (codeOperation != null) return;
             try
             {
                 var current = session?.Model;
-                var choices = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.Model.Length > 0 && p.ForChat).ToArray();
-                updating = true; PresentChatModels(profiles, choices);
-                profiles.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><TextBlock Text='{Binding DisplayName}' FontSize='13' MaxWidth='210' TextTrimming='CharacterEllipsis'/></DataTemplate>");
-                profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Unwrap().Id == current);
-                // A new session has no model yet: take the one running in the title bar, else the one the latest session used,
-                // else the first saved one. Without this, Send stops on "Select a coding model" while a model is plainly running.
-                if (profiles.SelectedIndex < 0 && choices.Length > 0)
+                var models = ComposerChoices(coding: true, selected: current);
+                var watching = BackgroundLive(session);
+                var pick = watching ? models.Choices.FirstOrDefault(p => p.Id == current) : models.Resolve(current);
+                string reason = CodeModelWords.PickRunning;
+                // Without a live option, keep the existing new-session preference for the last model used.
+                if (!watching && pick == null && models.Running.Length == 0 && models.Choices.Length > 0)
                 {
-                    var running = modelServing.Running.Where(s => s.Owner.IsRunning).Select(s => s.Profile.Id).ToHashSet();
-                    var recent = store.Summaries.Where(s => s.Model != null).Select(s => s.Model!.Value);
-                    var pick = choices.FirstOrDefault(c => running.Contains(c.Id))
-                        ?? recent.Select(id => choices.FirstOrDefault(c => c.Id == id)).FirstOrDefault(c => c != null)
-                        ?? choices[0];
-                    profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Unwrap().Id == pick.Id);
-                    if (session != null && profiles.SelectedItem is ChatModelChoice picked)
-                    {
-                        session.Model = pick.Id;
-                        // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
-                        state.Text = CodeModelWords.Picked(picked.DisplayName, running.Contains(pick.Id) ? CodeModelWords.PickRunning : recent.Contains(pick.Id) ? CodeModelWords.PickRecent : CodeModelWords.PickFirst);
-                    }
+                    pick = store.Summaries.Where(s => s.Model != null)
+                        .Select(s => models.Choices.FirstOrDefault(c => c.Id == s.Model)).FirstOrDefault(c => c != null);
+                    reason = pick != null ? CodeModelWords.PickRecent : CodeModelWords.PickFirst;
+                    pick ??= models.Choices[0];
+                }
+                updating = true; PresentChatModels(profiles, models.Choices);
+                profiles.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><TextBlock Text='{Binding DisplayName}' FontSize='13' MaxWidth='210' TextTrimming='CharacterEllipsis'/></DataTemplate>");
+                profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == pick?.Id);
+                if (session != null && pick != null && current != pick.Id)
+                {
+                    session.Model = pick.Id;
+                    state.Text = current != null && models.Running.Length == 1
+                        ? $"Using {pick.DisplayName} because the previous model is unavailable."
+                        : CodeModelWords.Picked(pick.DisplayName, reason);
                 }
             }
             catch (Exception error) { state.Text = "Models unavailable · " + error.Message; }
-            finally { updating = false; }
+            finally { updating = false; Enable(); }
         }
         async void Select(CodeSession? selected,CodeProject? selectedProject=null,bool selectionSaved=false)
         {
@@ -3266,6 +3268,7 @@ public sealed partial class MainWindow
         // With no model to run, say so in a dialog that leads to Models, not in the status line where it is easy to miss.
         async Task NoModel()
         {
+            if (RunningChatModels(coding: true).Length > 0) { Enable(); return; }
             state.Text = CodeModelWords.NoModel;
             if (dialogOpen) return;
             dialogOpen = true;

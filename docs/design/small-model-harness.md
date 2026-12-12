@@ -58,6 +58,10 @@ sitting in the thread with no reply and no error. Now the composer says so befor
 - **When it applies.** No model is chosen, or the chosen model is one Mason runs and it is not running or loading. A server
   the user runs themselves (LM Studio, Ollama, their own llama.cpp) is not gated: Mason cannot tell whether it is up, and a
   failure there shows in the thread as before.
+- **Switching models.** On Windows, opening a session or changing the running models refreshes the connection in Coding
+  and Chat. If the saved managed model has stopped, Mason uses the sole running replacement that can do the job.
+  When several qualify, **Use running model** lets the user choose above the draft. A running selection or an external
+  connection stays selected. A reload of the same model uses its new port.
 - **What it looks like.** Send is disabled; typing still works and the draft is kept. A line sits above the message box,
   in the same box style as "Your message will send when the model is ready.":
   - stopped model Mason knows: `No model is running.` · primary button `Load <model name>` · button `Open Models`
