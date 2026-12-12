@@ -391,7 +391,7 @@ public:
     /// True while the model folders are scanned (on their own thread, beside a model that is starting).
     bool scanning_models() const { return scanning_; }
     /// Starts a model. A context of 0 uses the suggestion for the memory free now; `cpu_only` keeps it off the GPU.
-    void start_model(const LocalModel& model, int context = 0, bool cpu_only = false);
+    void start_model(const LocalModel& model, int context = 0, bool cpu_only = false, std::string thinking_choice = {}, bool remember = false, CachePlan cache = {});
     /// Moves a model's files to the Trash, then scans again. Not while it runs.
     void trash_model(const LocalModel& model);
     void stop_server();

@@ -666,12 +666,14 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
 }
 
 std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage) {
+                                                const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache) {
     if (!model.startable()) throw Error(model.name + " is not a chat model: " + model.verdict() + ".");
     if (stage) stage(0);
     // Every load path comes here: a model whose architecture this llama.cpp build doesn't know is not tried.
     if (!model.transformers) {
-        const std::string architecture = read_gguf_profile(model.path).architecture;
+        const auto header = read_gguf_profile(model.path);
+        cache.validate(header.blocks);
+        const std::string architecture = header.architecture;
         if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
     }
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
@@ -686,11 +688,12 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         cpu_only = cpu_only || !suggestion.gpu;
     }
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
-    const MemoryReading before = recent_memory(std::chrono::seconds(30));
+    const MemoryReading before = recent_memory(std::chrono::seconds(2));
+    if (cpu_only || model.transformers) cache = {};
     std::unique_ptr<ModelServer> server;
     int failed_at = 0;
     while (!server) try {
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage);
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache);
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& error) {
@@ -707,7 +710,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         }
         // Out of GPU memory, in numbers when the model's needs can be estimated.
         if (std::string(error.what()) == "Not enough GPU memory" && !cpu_only) {
-            const FitAssessment fit = assess(read_profile(model), before, context);
+            const FitAssessment fit = assess(configured(read_profile(model), cache), before, context);
             if (fit.estimated && before.gpu) {
                 char text[160];
                 std::snprintf(text, sizeof text, "Not enough GPU memory: needs %.0f GB, %.0f GB free", fit.high_gib, before.free_gib());
@@ -726,13 +729,15 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     }
     // The memory it took is measured after the model is ready, off the start path: the record is written when
     // nvidia-smi answers, and the model is in use meanwhile.
-    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !server->cpu_only, before] {
+    const auto history = fit_file(model, runtime, before, cache, server->cpu_only);
+    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !server->cpu_only, before, history] {
         std::optional<double> used;
         if (measure) {
             const MemoryReading after = read_memory();
-            if (after.gpu && after.device == before.device && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
+            if (after.gpu && after.device == before.device && after.total_bytes == before.total_bytes && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
         }
         try {
+            learn_fit(history, context, used.value_or(0));
             records::record_start(home, key, name, context, true, "", used);
         } catch (const std::exception&) {
         }
@@ -746,7 +751,7 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 }
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                        const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage) {
+                                                        const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -769,6 +774,8 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     // Prompt batch 2048 and microbatch 1024 on the GPU (512 on the CPU) read prompts fast; the fit estimate allows for
     // their compute buffer. --cache-reuse lets a prompt that differs only in a moved chunk keep its cache.
     std::vector<std::string> arguments = launch_arguments(runtime, model.path, port, alias, tokens, cpu_only);
+    server->cache = cache;
+    cache.apply(arguments);
     if (const std::string projector = model.projector(); model.role() == "vision" && !projector.empty()) arguments.insert(arguments.end(), {"--mmproj", projector});
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
@@ -1033,6 +1040,15 @@ Preferences Preferences::load() {
         preferences.last_model_path = saved.value("lastModelPath", "");
         preferences.last_context = saved.value("lastContext", 0);
         preferences.last_cpu = saved.value("lastCpu", false);
+        preferences.last_cache = {saved.value("lastKv", "f16"), saved.value("lastLayers", -1)};
+        if (saved.contains("modelSetups") && saved["modelSetups"].is_object()) {
+            for (const auto& [path, value] : saved["modelSetups"].items()) {
+                if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
+                    !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
+                const auto context = value["context"].get<int64_t>();
+                if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}};
+            }
+        }
         preferences.python = saved.value("python", "");
         preferences.runtime = saved.value("runtime", "");
         preferences.full_step_details = saved.value("fullStepDetails", false);
@@ -1057,6 +1073,9 @@ Preferences Preferences::load() {
 
 void Preferences::save() const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
+    saved["lastKv"] = last_cache.kv;
+    saved["lastLayers"] = last_cache.layers;
+    for (const auto& [path, setup] : setups) saved["modelSetups"][path] = {{"context", setup.context}, {"cpu", setup.cpu}, {"kv", setup.cache.kv}, {"layers", setup.cache.layers}};
     if (!python.empty()) saved["python"] = python;
     if (!runtime.empty()) saved["runtime"] = runtime;
     if (!thinking.empty()) saved["thinking"] = thinking;

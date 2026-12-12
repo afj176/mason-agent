@@ -15,7 +15,7 @@ internal sealed partial class Interactive
     ServedModel? served;
     LocalModel[] local = [];
     HubModel[] hubResults = [];
-    sealed record LastModel(string Path, bool Gpu, int Context);
+    sealed record LastModel(string Path, bool Gpu, int Context, CachePlan? Cache = null);
     string LastModelFile => Path.Combine(host, "cli", "last-model.json");
     static bool Startable(LocalModel model) => model.Format == "GGUF" && model.Task == "Chat";
 
@@ -88,6 +88,7 @@ internal sealed partial class Interactive
                 case "test": await TestCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
+                case "setup" when argument.Length > 0: await StartNamed(argument, setup: true); break;
                 case "start": await StartNamed(argument); break;
                 case "stop": StopModel(say: true); break;
                 case "search": await Search(argument); break;
@@ -133,10 +134,32 @@ internal sealed partial class Interactive
     }
 
     /// <summary>"/models start NUMBER|NAME [16k] [cpu|gpu]". Without a size the picker opens; a typed size that is tight or too large asks first.</summary>
-    async Task StartNamed(string argument)
+    async Task StartNamed(string argument, bool setup = false)
     {
         var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         bool? gpu = null; int? context = null;
+        ThinkingMode? thinking = null;
+        bool preview = words.Remove("--dry-run");
+        string? Option(string key)
+        {
+            int index = words.IndexOf(key);
+            if (index < 0) return null;
+            if (index + 1 >= words.Count || words[index + 1].StartsWith("--")) throw new ArgumentException("Missing value for " + key);
+            string value = words[index + 1];
+            words.RemoveRange(index,2);
+            return value;
+        }
+        string? kv = Option("--kv"), layers = Option("--gpu-layers");
+        CachePlan cache = new();
+        int at = words.IndexOf("--thinking");
+        if (at >= 0)
+        {
+            if (at + 1 == words.Count || ModelThinking.Parse(words[at + 1]) is not { } mode)
+                throw new ArgumentException("Use --thinking off, on or planning.");
+            thinking = mode;
+            words.RemoveRange(at, 2);
+        }
+        if (words.Any(s => s.StartsWith("--", StringComparison.Ordinal))) throw new ArgumentException("Unknown or repeated model option.");
         foreach (var word in words.Skip(1).ToArray())
         {
             if (word.Equals("cpu", StringComparison.OrdinalIgnoreCase)) { gpu = false; words.Remove(word); }
@@ -151,6 +174,38 @@ internal sealed partial class Interactive
             ?? throw new ArgumentException("No model on this computer matches \"" + wanted + "\". /models lists them.");
         if (!Startable(model)) throw new ArgumentException(model.Name + " is " + ModelVerdict.Label(model.Role).ToLowerInvariant() + " (" + model.Format + "). This session starts GGUF coding models; start others in the desktop app.");
         var reading = await ReadMemory([model]);
+        var profile = reading.Profiles.GetValueOrDefault(model.Path);
+        var raw = profile;
+        if (setup || preview || thinking != null || layers != null || kv != null)
+        {
+            var saved = LaunchPreset.Read(host, model.Path);
+            bool advanced = kv != null || layers != null;
+            if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
+            if (advanced) gpu = true;
+            cache = CachePlan.Parse(kv, layers, gpu == false || advanced ? null : saved?.Cache, profile?.Blocks ?? 0);
+            if (profile != null)
+            {
+                profile = cache.Apply(profile) with { History = FitHistory.Open(host, model, Library().LlamaServer, FitHistory.Device(reading.Sample), cache) };
+                reading.Profiles[model.Path] = profile;
+            }
+            var suggestion = ModelMemory.Recommend(profile, reading.Sample, RecordOf(model));
+            int size = Math.Min(context ?? (saved is { Context: >= 512 } ? saved.Context : suggestion.Context), profile is { ContextDeclared:true } ? profile.MaxContext : int.MaxValue);
+            bool device = gpu ?? (context != null || (saved?.Gpu ?? suggestion.Gpu));
+            var mode = thinking ?? ModelThinking.Read(host, model.Path);
+            var fit = ModelMemory.Assess(profile, reading.Sample, size);
+            Term.Line($"  {model.Name}  {size:N0} tokens  {(device ? "GPU" : "CPU")}  Thinking {ModelThinking.Key(mode)}");
+            Term.Line(device ? "  " + fit.State + "  " + fit.Detail : "  CPU only. GPU estimates do not apply.");
+            if (device && profile != null && raw != null)
+            {
+                Term.Line("  " + cache.Explain(raw));
+                if (profile.History?.Evidence(size) is { Length: >0 } verified) Term.Line("  " + verified);
+                if (fit.State == ModelFit.Tight) Term.Line("  Possible with limited headroom.");
+            }
+            Term.Line("  " + suggestion.Text);
+            if (preview || (setup && !Term.Interactive)) return;
+            if (setup && !Confirm(served == null ? "Load this setup?" : "Stop the running model and load this setup?")) return;
+            context = size; gpu = device;
+        }
         if (context is { } typed)
         {
             // "128k" on a model that holds 128,000 tokens means its maximum, not 131,072.
@@ -164,7 +219,8 @@ internal sealed partial class Interactive
                 if (ConfirmTyped(model, typed, reading) is not { } confirmed) return;
                 context = confirmed.Tokens; gpu = confirmed.Gpu && gpu != false;
             }
-            await StartModel(model, gpu, context, null, reading);
+            if (await StartModel(model, gpu, context, null, reading, thinking, cache) && setup)
+                LaunchPreset.Save(host, model.Path, servedTokens, servedGpu, servedGpu ? cache : null);
             return;
         }
         if (gpu == null && Picker(model, reading) is { } pick) { await StartModel(model, pick.Gpu, pick.Tokens, pick.Draft, reading); return; }
@@ -173,7 +229,7 @@ internal sealed partial class Interactive
     }
 
     /// <summary>Starts a GGUF model with llama.cpp and makes it this session's model. Returns false when it did not start.</summary>
-    async Task<bool> StartModel(LocalModel model, bool? gpu = null, int? context = null, LocalModel? draft = null, Reading? reading = null)
+    async Task<bool> StartModel(LocalModel model, bool? gpu = null, int? context = null, LocalModel? draft = null, Reading? reading = null, ThinkingMode? thinking = null, CachePlan? cache = null)
     {
         var settings = Library() with { EmbedGguf = false };
         if (!ModelServing.HasRuntime(model, settings))
@@ -212,7 +268,7 @@ internal sealed partial class Interactive
         serving ??= new ModelServing();
         string scripts = Path.Combine(AppContext.BaseDirectory, "model-runtime");
         // Thinking as chosen for this model (model-thinking.json, shared with the app's In use select; /thinking sets it).
-        var options = new ModelLaunchOptions(tokens) { DraftPath = draft?.Path }.With(ModelThinking.Read(host, model.Path));
+        var options = new ModelLaunchOptions(tokens) { Cache = cache ?? new(), DraftPath = draft?.Path }.With(thinking ?? ModelThinking.Read(host, model.Path));
         Task<ServedModel> Launch(bool device)
         {
             Term.Line();
@@ -235,13 +291,14 @@ internal sealed partial class Interactive
             return false;
         }
         profile = served.Profile; key = ""; session.Model = profile.Id; store.Save(session);
+        if (thinking is { } chosen) ModelThinking.Save(host, model.Path, chosen);
         // run-fixes.md §3: a start that stepped down for memory runs at the smaller size and says so.
         if (served.StartNote is { } stepped) { Term.Line(Term.Paint(Term.Yellow, "  " + stepped)); tokens = served.Options?.ContextTokens ?? tokens; }
         servedTokens = tokens; servedGpu = onGpu; servedGiB = onGpu ? ModelMemory.Assess(memory, reading.Sample, tokens).HighGiB : null;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(LastModelFile)!);
-            File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, onGpu, tokens)));
+            File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, onGpu, tokens, onGpu ? cache : null)));
         }
         catch (IOException) { /* Remembering the choice is a convenience; the model is already running. */ }
         var check = served.Profile.Checks.LastOrDefault();
@@ -527,7 +584,7 @@ internal sealed partial class Interactive
                 if (again != null && Startable(again))
                 {
                     Term.Line(Term.Paint(Term.Dim, "  No model is running, so Mason is starting the one you used last."));
-                    if (await StartModel(again, last.Gpu, last.Context)) return;
+                    if (await StartModel(again, last.Gpu, last.Context, cache: last.Cache)) return;
                 }
             }
             await Scan();

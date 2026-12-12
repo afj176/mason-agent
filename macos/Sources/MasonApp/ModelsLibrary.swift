@@ -15,7 +15,7 @@ struct ModelsLibrary: View {
         let text = page.filterText.trimmingCharacters(in: .whitespaces)
         return rows.filter { $0.job.counts(under: page.filter) && (text.isEmpty || $0.model.name.localizedCaseInsensitiveContains(text)) }
     }
-    var selected: (model: LocalModel, job: LibraryJob)? { rows.first { $0.model.path == page.selected } }
+    var selected: (model: LocalModel, job: LibraryJob)? { shown.first { $0.model.path == page.selected } }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -216,7 +216,7 @@ struct ModelsLibrary: View {
             if case .ownRuntimeTooOld = model.pickState(item) {
                 Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(.link).font(.system(size: 12))
             } else {
-                QuietButton(title: action) { model.start(item) }.disabled(model.modelBusy != nil || (!item.transformers && model.runtimePath == nil))
+                QuietButton(title: "Set up") { model.prepareModel(item) }.disabled(model.modelBusy != nil)
             }
         }
     }
@@ -309,10 +309,10 @@ struct LibraryDetail: View {
             } else if job == .pages {
                 AccentButton(title: "Use for pages") { model.useForPages(item) }.disabled(model.modelBusy != nil)
             } else if job == .codeAndPages {
-                AccentButton(title: "Load for code") { model.start(item) }.disabled(model.modelBusy != nil)
+                AccentButton(title: "Set up for code") { model.prepareModel(item) }.disabled(model.modelBusy != nil)
                 QuietButton(title: "Use for pages") { model.useForPages(item) }.disabled(model.modelBusy != nil)
             } else if item.startable {
-                AccentButton(title: "Load for code") { model.start(item) }.disabled(model.modelBusy != nil || !model.pickState(item).isSelectable)
+                AccentButton(title: "Set up for code") { model.prepareModel(item) }.disabled(model.modelBusy != nil || !model.pickState(item).isSelectable)
             }
             Spacer()
             Menu {

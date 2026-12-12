@@ -26,13 +26,13 @@ final class ModelsPageTests: XCTestCase {
     func testFitSentencesFollowTheRoomLeft() {
         let graphics = 24 * gb, memory = 64 * gb
         let small = PickSizing.fit(weights: 9 * gb, graphics: graphics, memory: memory)
-        XCTAssertEqual(PickSizing.sentence(small), "All on the graphics card, room for 128k tokens")
+        XCTAssertEqual(PickSizing.sentence(small), "Estimated room for 128k tokens")
         XCTAssertTrue(small.green)
         let near = PickSizing.fit(weights: 19 * gb, graphics: graphics, memory: memory)
         XCTAssertEqual(PickSizing.sentence(near), "Just fits · keep the context near 16k")
         XCTAssertFalse(near.green)
         XCTAssertEqual(PickSizing.fit(weights: 29 * gb, graphics: graphics, memory: memory), .spills)
-        XCTAssertEqual(PickSizing.sentence(PickSizing.fit(weights: 70 * gb, graphics: graphics, memory: memory)), "Too large for this PC")
+        XCTAssertEqual(PickSizing.sentence(PickSizing.fit(weights: 70 * gb, graphics: graphics, memory: memory)), "Above estimated capacity")
         // A declared context caps the room.
         XCTAssertEqual(PickSizing.fit(weights: 2 * gb, graphics: graphics, memory: memory, maxContext: 32768), .fits(room: 32768))
     }
@@ -46,8 +46,8 @@ final class ModelsPageTests: XCTestCase {
         let builds = [build("m-IQ1_S.gguf", 9), build("m-Q3_K_XL.gguf", 15.3), build("m-Q4_K_XL.gguf", 21.6), build("m-Q6_K.gguf", 28.9), build("mmproj-F16.gguf", 0.8)]
         XCTAssertEqual(PickSizing.bestFit(builds, graphics: 24 * gb)?.file, "m-Q3_K_XL.gguf")
         XCTAssertNil(PickSizing.bestFit(builds, graphics: 4 * gb))
-        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536), aboutTokensPerSecond: nil), "● All on graphics card · 32k context")
-        XCTAssertEqual(PickSizing.fileCell(.spills, aboutTokensPerSecond: 40.2), "◐ Graphics + memory · about 40 tok/s")
+        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536), aboutTokensPerSecond: nil), "● Likely fits · 32k context")
+        XCTAssertEqual(PickSizing.fileCell(.spills, aboutTokensPerSecond: 40.2), "◐ Above suggested budget · about 40 tok/s")
     }
 
     func testAboutSpeedOnlyFromASimilarMeasuredSize() {
@@ -215,9 +215,9 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertTrue(LibraryJobs.runs(record).poor)
         record.jobs.coding.completed = 2
         XCTAssertFalse(LibraryJobs.runs(record).poor)
-        XCTAssertEqual(LibraryJobs.fits(.likelyFits), "● On graphics card")
-        XCTAssertEqual(LibraryJobs.fits(.tight), "◐ Graphics + memory")
-        XCTAssertEqual(LibraryJobs.fits(.tooLarge), "● Too large")
+        XCTAssertEqual(LibraryJobs.fits(.likelyFits), "● Likely fits")
+        XCTAssertEqual(LibraryJobs.fits(.tight), "◐ Tight fit")
+        XCTAssertEqual(LibraryJobs.fits(.tooLarge), "● Over budget")
         XCTAssertEqual(LibraryJobs.action(job: .code, pick: .selectable, loaded: true, inUse: false), "Loaded")
         XCTAssertEqual(LibraryJobs.action(job: .code, pick: .needsRuntime("x"), loaded: false, inUse: false), "Update and load")
         XCTAssertEqual(LibraryJobs.action(job: .pages, pick: .selectable, loaded: false, inUse: false), "Use for pages")

@@ -197,7 +197,7 @@ public sealed partial class MainWindow
         var draftChoice=new ComboBox{Header="Draft model · faster agent turns",HorizontalAlignment=HorizontalAlignment.Stretch};
         var adapterChoice=new ComboBox{Header="Adapter · fine-tuned behaviour",HorizontalAlignment=HorizontalAlignment.Stretch};
         // Thinking for the next start: null uses the model's saved choice (model-thinking.json); a value is saved once it loads.
-        LocalModel?[] draftOptions=[],adapterOptions=[];ThinkingMode? startThinking=null;
+        LocalModel?[] draftOptions=[],adapterOptions=[];ThinkingMode? startThinking=null;CachePlan? startCache=null;
         Accessible(draftChoice,"Draft model for speculative decoding");Accessible(adapterChoice,"LoRA adapter to load on this model");
         var collectionStatus=Text("",12);
         var noMatchesTitle=Text("No models match",21);var noMatchesHelp=Text("Try a different name or capability, or clear your filters.",14);
@@ -560,7 +560,7 @@ public sealed partial class MainWindow
                 var launchSettings = settings;
                 var draft=draftChoice.SelectedIndex>0?draftOptions[draftChoice.SelectedIndex]:null;var adapter=adapterChoice.SelectedIndex>0?adapterOptions[adapterChoice.SelectedIndex]:null;
                 var thinkingChoice=startThinking;
-                var launchOptions = new ModelLaunchOptions(Context()){DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null}.With(thinkingChoice??ModelThinking.Read(Store.Root,m.Path));
+                var launchOptions = new ModelLaunchOptions(Context()){Cache=startCache??new(),DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null}.With(thinkingChoice??ModelThinking.Read(Store.Root,m.Path));
                 if(adapter!=null&&adapter.Format!="GGUF")m=m with{AdapterPath=adapter.Path};
                 Task<ServedModel> StartOnDevice(bool gpu) => modelServing.Start(
                     m, launchSettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token,
@@ -609,7 +609,7 @@ public sealed partial class MainWindow
             return (await StartSelected())?.Profile;
         };
         // The Models page's Load, Reload with changes and coding test: a context, the graphics card or not, thinking, a draft.
-        async Task<AiEndpointProfile?> StartWith(LocalModel m,int? context,bool? gpu,ThinkingMode? thinking,string? draftPath)
+        async Task<AiEndpointProfile?> StartWith(LocalModel m,int? context,bool? gpu,ThinkingMode? thinking,string? draftPath,CachePlan? cache)
         {
             if(aiOperation!=null)return null;
             search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;Render();
@@ -619,8 +619,8 @@ public sealed partial class MainWindow
             var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)));
             ladder.Select(context??suggested.Context,false);device.SelectedIndex=(gpu??suggested.Gpu)?0:1;
             draftChoice.SelectedIndex=draftPath==null?(draftOptions.Length>0?0:-1):Math.Max(0,Array.FindIndex(draftOptions,d=>d?.Path.Equals(draftPath,StringComparison.OrdinalIgnoreCase)==true));
-            startThinking=thinking;
-            try{return (await StartSelected())?.Profile;}finally{startThinking=null;refreshModelsPage?.Invoke();}
+            startThinking=thinking;startCache=cache;
+            try{return (await StartSelected())?.Profile;}finally{startThinking=null;startCache=null;refreshModelsPage?.Invoke();}
         }
         var library=new Grid { ColumnSpacing=12,RowSpacing=12 };
         library.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});library.RowDefinitions.Add(new(){Height=new GridLength(0)});

@@ -104,9 +104,9 @@ struct ModelsPicks: View {
             Spacer(minLength: 0)
             Group {
                 if balanced {
-                    AccentButton(title: pick.button(onThisPC: local != nil)) { model.takePick(pick) }
+                    AccentButton(title: local == nil ? "Review download" : "Set up model") { model.takePick(pick) }
                 } else {
-                    QuietButton(title: pick.button(onThisPC: local != nil)) { model.takePick(pick) }
+                    QuietButton(title: local == nil ? "Review download" : "Set up model") { model.takePick(pick) }
                 }
             }
             .disabled(local == nil ? model.download != nil : model.modelBusy != nil)

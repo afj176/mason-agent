@@ -52,6 +52,48 @@ final class ModelMemoryTests: XCTestCase {
     }
     func size(_ file: URL) -> Double { Double((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber ?? 0) }
 
+    func testAdaptiveCacheAndMemory() throws {
+        let p = "alternating."
+        let file = try write("alternate.gguf", GgufHeader(entries: [
+            ("general.architecture", .text("alternating")), (p+"block_count", .u32(24)), (p+"expert_count", .u32(32)),
+            (p+"attention.sliding_window", .u32(1024)), (p+"attention.key_length", .u32(128)),
+            (p+"attention.head_count_kv", .u32(8)),
+            (p+"attention.sliding_window_pattern", .ints((1...24).map { $0 % 6 == 0 ? 0 : 1 }))
+        ]))
+        let original = ModelMemory.readGguf(file)
+        XCTAssertEqual(original.kvBytesPerToken, 16384)
+        XCTAssertEqual(original.windowBytes, 160 * 1048576)
+        XCTAssertTrue(original.experts)
+        let plan = CachePlan(kv: "q8_0", layers: 12)
+        XCTAssertTrue(plan.valid(original.blocks))
+        XCTAssertFalse(CachePlan(layers: 25).valid(original.blocks))
+        let tuned = plan.configured(original)
+        XCTAssertEqual(tuned.kvBytesPerToken, 8704)
+        XCTAssertEqual(tuned.weightBytes, original.weightBytes, "Metal shares memory")
+        let path = file.appendingPathExtension("history")
+        FitObservation.save(path, tokens: 16384, gib: 6)
+        XCTAssertNil(FitObservation.range(FitObservation.read(path), 16384, 6, 8))
+        FitObservation.save(path, tokens: 16384, gib: 6.1)
+        XCTAssertLessThan(try XCTUnwrap(FitObservation.range(FitObservation.read(path), 16384, 6, 8)).1, 7)
+        XCTAssertNil(FitObservation.range(FitObservation.read(path), 32768, 6, 8))
+        FitObservation.save(path, tokens: 16384, gib: 8)
+        XCTAssertNil(FitObservation.range(FitObservation.read(path), 16384, 6, 8))
+    }
+
+    func testLoopedWindowCache() throws {
+        let p = "inkling2_loop."
+        let file = try write("loop.gguf", GgufHeader(entries: [
+            ("general.architecture", .text("inkling2_loop")), (p+"block_count", .u32(24)),
+            (p+"loop.start", .u32(6)), (p+"loop.end", .u32(18)), (p+"loop.count", .u32(3)),
+            (p+"attention.sliding_window", .u32(1024)), (p+"attention.key_length", .u32(128)),
+            (p+"attention.head_count_kv", .ints(Array(repeating: 8, count: 24))),
+            (p+"attention.sliding_window_pattern", .ints((1...24).map { $0 % 6 == 0 ? 0 : 1 }))
+        ]))
+        let profile = ModelMemory.readGguf(file)
+        XCTAssertEqual(profile.kvBytesPerToken, 32768)
+        XCTAssertEqual(profile.workspaceBytes, 1.25 * ModelMemory.gib + 320 * 1048576)
+    }
+
     func llama(context: UInt32 = 32768, architecture: String = "llama", extra: [(String, GgufHeader.Value)] = []) -> GgufHeader {
         GgufHeader(entries: [
             ("general.architecture", .text(architecture)),
@@ -232,8 +274,8 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(over.state, .tooLarge)
         XCTAssertFalse(over.lowerBound)
         let overCard = ModelMemory.card(over, step: 32768, architecture: "qwen2", cpu: false, running: false)
-        XCTAssertEqual(overCard.title, "Too large for free memory")
-        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB free.")
+        XCTAssertEqual(overCard.title, "Above suggested budget")
+        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB budgeted.")
 
         // A context beyond the model's capacity is estimated at the capacity.
         XCTAssertEqual(ModelMemory.assess(profile, memory: memory, context: 65536).tokens, 32768)
@@ -249,7 +291,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertNil(fit.lowGiB)
         XCTAssertEqual(ModelMemory.stepMemory(fit), "10.0+ GiB")
         XCTAssertEqual(ModelMemory.card(fit, step: 4096, architecture: "inkling2_loop", cpu: false, running: false).detail,
-                       "The weights alone are 10.0 GiB and 8.0 GiB is free. Context memory for inkling2_loop is not estimated yet.")
+                       "The weights alone are 10.0 GiB and 8.0 GiB budgeted. Context memory for inkling2_loop is not estimated yet.")
         XCTAssertEqual(ModelMemory.recommend(large, memory: memory), ContextRecommendation(gpu: false, context: 2048, text: "Suggested: CPU · weights exceed free memory"))
         XCTAssertEqual(ModelMemory.summary(large, memory: memory, role: .coding), FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory"))
 

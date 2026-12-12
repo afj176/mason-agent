@@ -531,6 +531,56 @@ static void test_model_memory() {
     const fs::path root = box.base / "models";
     const int64_t GiB = 1LL << 30;
 
+    GgufHeader loop;
+    const std::string prefix = "inkling2_loop.";
+    loop.text("general.architecture", "inkling2_loop").u32(prefix+"block_count", 24)
+        .u32(prefix+"loop.start", 6).u32(prefix+"loop.end", 18).u32(prefix+"loop.count", 3)
+        .u32(prefix+"attention.sliding_window", 1024).u32(prefix+"attention.key_length", 128);
+    for (bool mask : {false, true}) {
+        GgufHeader::put_text(loop.body, prefix + (mask ? "attention.sliding_window_pattern" : "attention.head_count_kv"));
+        GgufHeader::put<uint32_t>(loop.body, 9);
+        GgufHeader::put<uint32_t>(loop.body, mask ? 7 : 4);
+        GgufHeader::put<uint64_t>(loop.body, 24);
+        for (int i = 1; i <= 24; ++i) {
+            if (mask) GgufHeader::put<uint8_t>(loop.body, i % 6 != 0);
+            else GgufHeader::put<uint32_t>(loop.body, 8);
+        }
+        loop.count++;
+    }
+    loop.write(root / "loop.gguf", 4096);
+    const auto inkling_profile = read_gguf_profile(root / "loop.gguf");
+    CHECK(inkling_profile.kv_bytes_per_token == 32768);
+    CHECK(inkling_profile.workspace_bytes == 1.25 * kGiB + 320 * 1048576);
+
+    GgufHeader alternate;
+    alternate.text("general.architecture", "alternating").u32("alternating.block_count", 24)
+        .u32("alternating.expert_count", 32).u32("alternating.attention.sliding_window", 1024)
+        .u32("alternating.attention.key_length", 128).u32("alternating.attention.head_count_kv", 8);
+    GgufHeader::put_text(alternate.body, "alternating.attention.sliding_window_pattern");
+    GgufHeader::put<uint32_t>(alternate.body, 9);
+    GgufHeader::put<uint32_t>(alternate.body, 7);
+    GgufHeader::put<uint64_t>(alternate.body, 24);
+    for (int i = 1; i <= 24; ++i) GgufHeader::put<uint8_t>(alternate.body, i % 6 != 0);
+    alternate.count++;
+    alternate.write(root / "alternate.gguf", 4096);
+    auto mixed = read_gguf_profile(root / "alternate.gguf");
+    CHECK(mixed.kv_bytes_per_token == 16384 && mixed.window_bytes == 160 * 1048576 && mixed.experts);
+    const auto quant = configured(mixed, {"q8_0", 12});
+    CHECK(quant.weight_bytes == mixed.weight_bytes / 2 && quant.kv_bytes_per_token == 4352);
+    const auto log = root / "fit.json";
+    mixed.weight_bytes = 5 * kGiB;
+    mixed.max_context = 32768;
+    mixed.context_declared = true;
+    learn_fit(log, 16384, 6);
+    load_fit(mixed, log);
+    CHECK(!mixed.evidence(16384).empty() && assess(mixed, {}, 16384).high_gib > 7);
+    learn_fit(log, 16384, 6.1);
+    load_fit(mixed, log);
+    CHECK(assess(mixed, {}, 16384).high_gib < 7 && assess(mixed, {}, 32768).high_gib > 7);
+    learn_fit(log, 16384, 8);
+    load_fit(mixed, log);
+    CHECK(assess(mixed, {}, 16384).high_gib > 7);
+
     // KV per token = layers × KV heads × (key + value length) × 2 bytes; the key length defaults to width ÷ heads.
     GgufHeader().text("general.architecture", "qwen2").u32("qwen2.block_count", 28).u32("qwen2.attention.head_count", 28).u32("qwen2.attention.head_count_kv", 4)
         .u32("qwen2.embedding_length", 3584).u32("qwen2.context_length", 32768).words("tokenizer.ggml.tokens", 2000).write(root / "coder/Coder-7B-Q4_K_M.gguf", 4 * GiB);

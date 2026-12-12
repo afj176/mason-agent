@@ -408,7 +408,7 @@ void Controller::load_chosen() {
             model = LocalModel{gate.name, gate.path, static_cast<int64_t>(fs::file_size(file, failure)), "Remembered"};
         }
     }
-    start_model(model, preferences.last_context, preferences.last_cpu);
+    start_model(model, preferences.last_context, preferences.last_cpu, {}, false, preferences.last_cache);
     changed.emit();
 }
 

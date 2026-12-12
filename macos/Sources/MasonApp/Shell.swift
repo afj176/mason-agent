@@ -150,12 +150,10 @@ struct TitleModelChip: View {
 /// (or the release page, for your own llama-server) is the way forward.
 struct ModelPicker: View {
     @EnvironmentObject var model: AppModel
-    /// Only the files that fit this Mac, for the Models page's Change.
-    var fitting = false
     let done: () -> Void
 
     var rows: [LocalModel] {
-        model.libraryRows.filter { $0.job.writesCode && $0.model.startable && (!fitting || model.libraryFit($0.model) != .tooLarge) }.map(\.model)
+        model.libraryRows.filter { $0.job.writesCode && $0.model.startable }.map(\.model)
     }
 
     var body: some View {
@@ -206,12 +204,18 @@ struct ModelPicker: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(item.name + ", " + text)
         } else {
-            Button { done(); if !loaded { model.start(item) } } label: {
+            Button {
+                done()
+                if !loaded {
+                    model.prepareModel(item)
+                    model.pane = .models
+                }
+            } label: {
                 HStack(spacing: 10) {
                     Circle().fill(loaded ? Brand.success : Brand.muted.opacity(0.45)).frame(width: 6, height: 6)
                     Text(item.name).font(.system(size: Size.ui, weight: loaded ? .medium : .regular)).foregroundStyle(Brand.ink).lineLimit(1)
                     Spacer(minLength: 6)
-                    Text(loaded ? "loaded" : loading ? "loading" : "ready to load").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    Text(loaded ? "loaded" : loading ? "loading" : "set up").font(.system(size: 12)).foregroundStyle(Brand.muted)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 34)

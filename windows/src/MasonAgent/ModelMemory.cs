@@ -3,8 +3,102 @@ using System.Text.Json;
 
 namespace Mason;
 
+/// GGUF single-slot settings. Layers = -1 requests the runtime's full offload.
+public sealed record CachePlan(string Kv = "f16", int Layers = -1)
+{
+    public static readonly string[] Formats = ["f16", "q8_0", "q4_0"];
+    public void Validate(int blocks)
+    {
+        if (!Formats.Contains(Kv) || Layers != -1 && (Layers < 1 || Layers > blocks))
+            throw new ArgumentException("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.");
+    }
+    public static CachePlan Parse(string? kv, string? layers, CachePlan? saved, int blocks)
+    {
+        var plan = new CachePlan(kv ?? saved?.Kv ?? "f16", layers == null ? saved?.Layers ?? -1 :
+            int.TryParse(layers, out int n) && n > 0 ? n : throw new ArgumentException("Choose a positive GPU layer count."));
+        plan.Validate(blocks);
+        return plan;
+    }
+    public string[] Arguments => Kv == "f16" ? [] : ["-ctk", Kv, "-ctv", Kv, "-fa", "on"];
+    public ModelMemoryProfile Apply(ModelMemoryProfile p)
+    {
+        Validate(p.Blocks);
+        // 32 values plus one FP16 scale per quantization block. Keep the compute and projector allocations intact.
+        double scale = Kv switch { "q8_0" => 34d/64, "q4_0" => 18d/64, _ => 1 };
+        double share = Layers < 0 ? 1 : (double)Layers / p.Blocks;
+        return p with { WeightBytes = p.WeightBytes * share, KvBytesPerToken = p.KvBytesPerToken * scale * share,
+            WorkspaceBytes = p.WorkspaceBytes + p.WindowBytes * (share * scale - 1) };
+    }
+    public string Explain(ModelMemoryProfile p)
+    {
+        var layers = Layers < 0 ? "all layers" : $"{Layers}/{p.Blocks} layers, about {p.WeightBytes*(1d-(double)Layers/p.Blocks)/(1L<<30):0.0} GiB weights in RAM";
+        return $"KV {Kv} / {layers}" + (p.ProjectorBytes > 0 ? $" / projector {p.ProjectorBytes/(1L<<30):0.00} GiB" : "")
+            + (p.Experts ? " / all expert weights counted" : "");
+    }
+}
+
+/// Scope evidence to a versioned model, device, runtime and allocation plan. Never use a CPU measurement as VRAM.
+public sealed class FitHistory
+{
+    public record Observation(int Tokens, double GiB, long Time);
+    readonly string path;
+    readonly List<Observation> starts;
+    const long Lifetime = 30 * 86400;
+    static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    FitHistory(string file)
+    {
+        path = file;
+        starts = new FileInfo(path) is { Exists:true, Length:<65536 }
+            ? (JsonSerializer.Deserialize<List<Observation>>(File.ReadAllText(path)) ?? []).Where(x => x != null && x.Time >= Now-Lifetime && x.Time <= Now && x.GiB >= 0).TakeLast(24).ToList() : [];
+    }
+    public static FitHistory? Open(string home, LocalModel model, string runtime, string device, CachePlan plan)
+    {
+        if (model.Format != "GGUF" || device.Length == 0 || !File.Exists(runtime)) return null;
+        try
+        {
+            var files = new List<string> { runtime, model.Path };
+            var split = System.Text.RegularExpressions.Regex.Match(model.Path, @"-00001-of-(\d{5})\.gguf$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (split.Success)
+            {
+                int count = int.Parse(split.Groups[1].Value);
+                if (count > 999) return null;
+                for (int i = 2; i <= count; i++) files.Add(model.Path[..split.Index] + $"-{i:00000}-of-{count:00000}.gguf");
+            }
+            if (ModelProjector.Find(model.Path) is {} projector) files.Add(projector);
+            var key = JsonSerializer.Serialize(new { version=1, device, plan, batch=ModelMemory.MicroBatchTokens(true),
+                files = files.Select(f => { var info = new FileInfo(f); if (info.ResolveLinkTarget(true) is FileInfo target) info = target;
+                    return new { f, info.FullName, info.Length, info.LastWriteTimeUtc }; }) });
+            return new FitHistory(Path.Combine(home,"fit-history",Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(key)))+".json"));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return null; }
+    }
+    public static string Device(GpuSample? sample) => sample is {Error:null, Adapters.Length:1} && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES"))
+        ? $"{sample.Adapters[0].Id}|{sample.Adapters[0].Name}|{sample.Adapters[0].TotalMiB}" : "";
+    public void Save(int tokens, double? gib)
+    {
+        try
+        {
+            starts.Add(new(tokens, gib is >0 and <65536 ? gib.Value : 0, Now));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var tmp = path + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmp, JsonSerializer.Serialize(starts.TakeLast(24)));
+            File.Move(tmp,path,true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+    public string Evidence(int tokens) => starts.LastOrDefault(s => s.Tokens == tokens) is {} hit
+        ? "Verified start" + (hit.GiB > 0 ? $" / {hit.GiB:0.0} GiB observed" : "") : "";
+    public (double,double)? Range(int tokens, double low, double high)
+    {
+        var values = starts.Where(s => s.Tokens == tokens && s.GiB >= low*.65 && s.GiB <= high*1.5 && s.GiB > 0).TakeLast(3).Select(s => s.GiB).ToArray();
+        if (values.Length < 2 || values.Max() > values.Min()*1.15) return null;
+        return (values.Min()*.97, values.Max()*1.10);
+    }
+}
+
 public sealed record ModelLaunchOptions(int ContextTokens=2048)
 {
+    public CachePlan Cache { get; init; } = new();
     /// <summary>Optional GGUF draft model for speculative decoding (faster agent turns).</summary>
     public string? DraftPath {get;init;}
     /// <summary>Optional GGUF LoRA adapter applied on top of the base weights.</summary>
@@ -48,7 +142,30 @@ public static class ModelThinking
     public static string Key(ThinkingMode mode) => mode switch { ThinkingMode.Off => "off", ThinkingMode.Planning => "planning", _ => "on" };
     public static ThinkingMode? Parse(string text) => text.Trim().ToLowerInvariant() switch { "off" => ThinkingMode.Off, "planning" or "plan" or "planning only" => ThinkingMode.Planning, "on" => ThinkingMode.On, _ => null };
 }
-public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToken,double WorkspaceBytes,int MaxContext,string Basis,string? Unknown=null,double WorkspacePerToken=0,bool ContextDeclared=true);
+public sealed record LaunchPreset(int Context, bool Gpu, CachePlan? Cache = null)
+{
+    static string FilePath(string home, string model) => Path.Combine(home,"model-setups",Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(model).ToUpperInvariant())))+".json");
+    public static LaunchPreset? Read(string home, string model)
+    {
+        try { var path=FilePath(home,model);return File.Exists(path)?JsonSerializer.Deserialize<LaunchPreset>(File.ReadAllText(path)):null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+    public static void Save(string home, string model, int context, bool gpu, CachePlan? cache = null)
+    {
+        var path=FilePath(home,model);
+        var temp=path+"."+Guid.NewGuid().ToString("N");
+        try { Directory.CreateDirectory(Path.GetDirectoryName(path)!);File.WriteAllText(temp,JsonSerializer.Serialize(new LaunchPreset(context,gpu,cache)));File.Move(temp,path,true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Debug.WriteLine(e); }
+    }
+}
+public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToken,double WorkspaceBytes,int MaxContext,string Basis,string? Unknown=null,double WorkspacePerToken=0,bool ContextDeclared=true)
+{
+    public int Blocks { get; init; }
+    public double WindowBytes { get; init; }
+    public double ProjectorBytes { get; init; }
+    public bool Experts { get; init; }
+    public FitHistory? History { get; init; }
+}
 /// <summary>A fit verdict. <see cref="Estimated"/> is false when only the weights are known (a lower bound), and
 /// <see cref="FreeGiB"/>/<see cref="SpareGiB"/> are set whenever a usable memory reading was compared.</summary>
 public sealed record ModelFit(string State,string Detail,double? LowGiB=null,double? HighGiB=null,double? FreeGiB=null,double? SpareGiB=null,bool Estimated=true)
@@ -82,7 +199,16 @@ public static class ModelMemory
         {
             ct.ThrowIfCancellationRequested();
             if(!model.Launchable)return Unknown("This file has no managed serving adapter.");
-            if(model.Format=="GGUF")return ReadGguf(model.Path,ct);
+            if(model.Format=="GGUF")
+            {
+                var profile = ReadGguf(model.Path,ct);
+                if (model.Task == "Chat" && ModelProjector.Find(model.Path) is { } projector)
+                {
+                    long bytes = FileBytes(projector);
+                    profile = profile with { ProjectorBytes = bytes, WorkspaceBytes = profile.WorkspaceBytes + bytes };
+                }
+                return profile;
+            }
             using var config=ReadJson(Path.Combine(model.Path,"config.json"),1024*1024);
             var c=config.RootElement;var family=String(c,"model_type");
             if(family is "t5" or "bart" or "qwen3_moe" or "mixtral")return Unknown("Encoder-decoder and expert-model peaks need a runtime-specific estimate.");
@@ -150,7 +276,7 @@ public static class ModelMemory
             }
             object v=type switch{0=>reader.ReadByte(),1=>reader.ReadSByte(),2=>reader.ReadUInt16(),3=>reader.ReadInt16(),4=>reader.ReadUInt32(),5=>reader.ReadInt32(),6=>reader.ReadSingle(),7=>reader.ReadBoolean(),10=>reader.ReadUInt64(),11=>reader.ReadInt64(),12=>reader.ReadDouble(),_=>throw new InvalidDataException()};Bound();return v;
         }
-        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size");
+        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size") || key.Contains(".attention.sliding_window") || key.EndsWith("_length_swa") || key.Contains(".loop.") || key.EndsWith(".expert_count") || key.EndsWith(".attention.shared_kv_layers");
             // The token list is skipped, but its length is the vocabulary (the logits part of the compute buffer).
             if(key=="tokenizer.ggml.tokens"&&type==9){var start=input.Position;reader.ReadUInt32();var tokens=reader.ReadUInt64();input.Position=start;if(tokens is >0 and <=10_000_000)values["vocabulary"]=(double)tokens;}
             var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
@@ -168,8 +294,12 @@ public static class ModelMemory
         // run-fixes.md §3: these architectures keep their own, more exact formulas; any other is estimated from the header
         // fields it has. The list no longer decides whether a model can have more than 32K.
         bool exact=architecture is "qwen35" or "llama" or "qwen2" or "qwen3" or "gemma" or "gemma2" or "gemma3" or "phi2" or "phi3" or "mistral" or "gptneox" or "gpt2" or "qwen2moe" or "qwen3moe";
-        if(!exact || values.ContainsKey(architecture+".attention.recurrent_layers"))
-            return General(values,architecture,capacity,contextDeclared,SplitBytes(file,input.Length),working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts.");
+        var blocks = layers is >0 and <=1000 ? (int)layers : 0;
+        bool experts = N("expert_count") > 1;
+        ModelMemoryProfile Layout(ModelMemoryProfile p) => p with { Blocks = blocks, Experts = experts };
+        if(!exact || values.ContainsKey(architecture+".attention.sliding_window_pattern") || values.ContainsKey(architecture+".attention.shared_kv_layers") ||
+           values.GetValueOrDefault(architecture+".attention.head_count_kv") is double[] || values.ContainsKey(architecture+".attention.recurrent_layers"))
+            return Layout(General(values,architecture,capacity,contextDeclared,SplitBytes(file,input.Length),working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts."));
         if(layers<=0 || layers>1000 || kvHeads<=0 || kvHeads>1024 || keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192)return Unavailable("GGUF attention metadata is insufficient for a fit estimate.");
         if(architecture=="qwen35")
         {
@@ -180,9 +310,9 @@ public static class ModelMemory
             if(geometry.Any(x=>x!=Math.Floor(x)) || mtp>8 || trunk<=0 || interval<1 || interval>trunk || state<=0 || state>4096 || inner<=0 || inner>1_000_000 || groups<=0 || groups>1024 || kernel<1 || kernel>64 || rank<=0 || rank>1024 || inner!=state*rank)return Unavailable("Qwen hybrid metadata is missing or outside the supported estimate.");
             var attention=Math.Floor(trunk/interval);var recurrent=trunk-attention;
             var stateBytes=recurrent*(state*inner+(kernel-1)*(inner+2*groups*state))*4*2;
-            return new(input.Length,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared);
+            return Layout(new(SplitBytes(file,input.Length),(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared));
         }
-        return new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared);
+        return Layout(new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared));
     }
     /// <summary>run-fixes.md §3: the context memory of any architecture from the header fields it has: the layers, the KV
     /// heads (one number, or one per layer where 0 means no cache), the key and value lengths (or embedding length / heads),
@@ -200,8 +330,42 @@ public static class ModelMemory
         var keyLength=N("attention.key_length",heads>0&&hidden>0?hidden/heads:0);var valueLength=N("attention.value_length",keyLength);
         bool ssm=N("ssm.state_size")>0 || N("ssm.inner_size")>0;
         var mtp=N("nextn_predict_layers");var interval=N("full_attention_interval");
+        // llama.cpp unrolls the loop, but only global attention retains the entire context.
+        if (architecture == "inkling2_loop" || A("attention.sliding_window_pattern") != null || Raw("loop.count") != null)
+        {
+            var mask = A("attention.sliding_window_pattern");
+            bool loop = architecture == "inkling2_loop" || Raw("loop.count") != null;
+            double begin = loop ? N("loop.start", Raw("loop.start") == null ? -1 : 0) : 0;
+            double end = loop ? N("loop.end") : count, repeats = loop ? N("loop.count") : 1;
+            if (kvList == null && kvOne > 0) kvList = Enumerable.Repeat(kvOne, count).ToArray();
+            double shared = N("attention.shared_kv_layers");
+            if (shared >= count || shared != Math.Floor(shared) || ssm) return null;
+            double window = N("attention.sliding_window");
+            double localKey = N("attention.key_length_swa", keyLength), localValue = N("attention.value_length_swa", valueLength);
+            if (mask?.Length != count || kvList?.Length != count || begin < 0 || end <= begin || end > count ||
+                repeats < 1 || repeats > 64 || window < 1 || window > 1048576 ||
+                new[] { begin, end, repeats, window, keyLength, valueLength, localKey, localValue }.Any(n => n != Math.Floor(n)) ||
+                new[] { keyLength, valueLength, localKey, localValue }.Any(n => n <= 0 || n > 8192)) return null;
+            double globalBytes = 0, windowBytes = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double headsHere = kvList[i];
+                if (headsHere is <= 0 or > 1024 || headsHere != Math.Floor(headsHere) || mask[i] is not (0 or 1)) return null;
+                if (i >= count - shared) continue;
+                double scale = 2 * headsHere * (i >= begin && i < end ? repeats : 1);
+                if (mask[i] == 1) windowBytes += scale * (localKey + localValue);
+                else globalBytes += scale * (keyLength + valueLength);
+            }
+            return new(weights, globalBytes, working + windowBytes * (window + MicroBatchTokens(true)), capacity,
+                "Full and sliding-window KV caches, one slot", ContextDeclared: contextDeclared)
+                { WindowBytes = windowBytes * (window + MicroBatchTokens(true)) };
+        }
+        if (kvList != null && (kvList.Length != count || kvList.Any(n => n < 0 || n > 1024 || n != Math.Floor(n)))) return null;
+        var sharedCount = N("attention.shared_kv_layers");
+        if (sharedCount >= count || sharedCount != Math.Floor(sharedCount)) return null;
         // Which layers keep a per-token cache.
         var cached=new bool[count];
+        if (A("attention.recurrent_layers") is {} map && (map.Length != count || map.Any(n => n is not (0 or 1)))) return null;
         if(A("attention.recurrent_layers") is {} recurrentMap&&recurrentMap.Length==count)for(int i=0;i<count;i++)cached[i]=recurrentMap[i]==0;
         else if(ssm&&interval>=1&&mtp>=0&&mtp<count){int trunk=count-(int)mtp;for(int i=0;i<count;i++)cached[i]=i>=trunk || (i+1)%(int)interval==0;}
         else if(ssm&&kvList==null&&kvOne<=0){}
@@ -210,12 +374,12 @@ public static class ModelMemory
         int attention=0;double perToken=0;
         for(int i=0;i<count;i++)
         {
-            if(!cached[i] || Heads(i)<=0)continue;
+            if(i >= count-sharedCount || !cached[i] || Heads(i)<=0)continue;
             attention++;perToken+=Heads(i)*(keyLength+valueLength)*2;
         }
         if(attention>0&&(keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192 || Enumerable.Range(0,count).Any(i=>cached[i]&&Heads(i)>1024)))return null;
         if(attention==0&&!ssm)return null;
-        int recurrent=count-cached.Count(c=>c);
+        int recurrent=Enumerable.Range(0,count).Count(i=>!cached[i] || Heads(i)==0);
         double stateBytes=0;
         if(ssm&&recurrent>0)
         {
@@ -258,6 +422,8 @@ public static class ModelMemory
         var workspace=profile.WorkspaceBytes+profile.WorkspacePerToken*tokens;
         double low=estimated?(profile.WeightBytes+cache+workspace)/GiB:profile.WeightBytes/GiB;
         double high=estimated?(profile.WeightBytes*1.12+cache*1.15+workspace*1.5)/GiB:low;
+        if (estimated && profile.History?.Range(tokens,low,high) is { } learned)
+            (low,high) = learned;
         var range=estimated?$"Estimated {low:0.0}–{high:0.0} GiB at {tokens:N0} context tokens.":$"The weights alone are {low:0.0} GiB.";
         if(sample==null || sample.Error!=null || (now??DateTimeOffset.Now)-sample.At>TimeSpan.FromSeconds(15))return new(ModelFit.Waiting,range+" A fresh driver reading is needed.",low,high,Estimated:estimated);
         if(sample.Adapters.Length!=1 || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES")))return new("Estimate unavailable",range+" GPU mapping is ambiguous; capacity is never pooled across adapters.",low,high,Estimated:estimated);
@@ -265,11 +431,11 @@ public static class ModelMemory
         if(!gpu.FreeMiB.HasValue || !gpu.TotalMiB.HasValue || gpu.TotalMiB<=0 || gpu.FreeMiB<0 || gpu.FreeMiB>gpu.TotalMiB)return new("GPU memory unavailable",range+" The driver did not report usable free memory.",low,high,Estimated:estimated);
         double free=gpu.FreeMiB.Value/1024,reserve=Math.Max(.5,gpu.TotalMiB.Value/1024*.05);
         if(!estimated)
-            return low+reserve>free
+            return low>free
                 ?new(ModelFit.TooLarge,$"{range} {free:0.0} GiB is free. {profile.Unknown}",low,high,free,reserve,false)
                 :new(ModelFit.Unverified,$"{range} {profile.Unknown} Fit is checked when it starts.",low,high,free,reserve,false);
-        string state=high+reserve<=free?ModelFit.Fits:low+reserve<=free?ModelFit.Tight:ModelFit.TooLarge;
-        return new(state,$"{range} {free:0.0} GiB free; {reserve:0.0} GiB kept spare. Estimate, not a guarantee.",low,high,free,reserve);
+        string state=high+reserve<=free?ModelFit.Fits:low<=free?ModelFit.Tight:ModelFit.TooLarge;
+        return new(state,$"{range} {free:0.0} GiB free. Suggested reserve {reserve:0.0} GiB.",low,high,free,reserve);
     }
     /// <summary>The suggested start (B5, harness-speed §4): the largest ladder step that likely fits, up to the model's
     /// declared maximum and at most <see cref="ModelLadder.SuggestedMax"/>; the agent needs at least 16K. A size the model
@@ -280,7 +446,7 @@ public static class ModelMemory
         var steps=ModelLadder.Steps(profile);
         var assessments = steps.ToDictionary(t => t, t => Assess(profile, sample, t).State);
         bool? Fits(int tokens)=>assessments[tokens] switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
-        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0}, exceedsMemory:t=>assessments[t]==ModelFit.TooLarge);
+        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0}, exceedsMemory:t=>assessments[t]==ModelFit.TooLarge || profile?.History != null && assessments[t]==ModelFit.Tight);
         if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
         // No size of at least 16K is known to fit on the GPU.
         int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();

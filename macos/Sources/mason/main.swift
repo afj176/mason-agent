@@ -1372,6 +1372,7 @@ final class CLI {
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
+            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --thinking off|on|planning, --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
@@ -1734,6 +1735,7 @@ final class CLI {
             if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
             describe(listed[number - 1])
+        case "setup" where !argument.isEmpty: try await startNamed(argument, setup: true)
         case "start": try await startNamed(argument)
         case "stop":
             guard let running = server else { Term.line(Term.paint(Term.dim, "  This session has not started a model.")); break }
@@ -1896,8 +1898,26 @@ final class CLI {
         if open, let row = chosen { try await choose(shown[row], context: nil, cpu: nil) }
     }
 
-    func startNamed(_ argument: String) async throws {
+    func startNamed(_ argument: String, setup: Bool = false) async throws {
         var words = argument.split(separator: " ").map(String.init), cpu: Bool?, context: Int?
+        var thinking: ModelThinking?
+        func option(_ key: String) throws -> String? {
+            guard let index = words.firstIndex(of: key) else { return nil }
+            guard index + 1 < words.count, !words[index+1].hasPrefix("--") else { throw MasonError("Missing value for \(key).") }
+            let value = words[index+1]
+            words.removeSubrange(index...index+1)
+            return value
+        }
+        let kv = try option("--kv"), layers = try option("--gpu-layers")
+        let advanced = kv != nil || layers != nil
+        let preview = words.contains("--dry-run")
+        if let index = words.firstIndex(of: "--dry-run") { words.remove(at: index) }
+        if let index = words.firstIndex(of: "--thinking") {
+            guard index + 1 < words.count, let mode = ModelThinking(words: words[index+1]) else { throw MasonError("Use --thinking off, on or planning.") }
+            thinking = mode
+            words.removeSubrange(index...index+1)
+        }
+        guard !words.contains(where: { $0.hasPrefix("--") }) else { throw MasonError("Unknown or repeated model option.") }
         for word in words.dropFirst() {
             if word.lowercased() == "cpu" { cpu = true; words.removeAll { $0 == word } }
             else if word.lowercased() == "gpu" { cpu = false; words.removeAll { $0 == word } }
@@ -1911,6 +1931,40 @@ final class CLI {
         else if wanted.hasPrefix("/") || wanted.hasPrefix("~") { model = try TransformersRuntime.model(at: wanted) }
         else if let match = listed.first(where: { $0.startable && $0.name.localizedCaseInsensitiveContains(wanted) }) { model = match }
         else { throw MasonError("No model on this computer matches \"\(wanted)\". /models lists them.") }
+        if setup || preview || thinking != nil || advanced {
+            guard model.startable else { throw MasonError(model.verdict) }
+            let raw = ModelMemory.read(model), memory = MemoryReading.unified()
+            let saved = Preferences.load().modelSetups?[model.path].flatMap { $0.context >= 64 && $0.context <= raw.capacity ? $0 : nil }
+            if advanced && (model.transformers || cpu == true) { throw MasonError("Cache and layer settings require GPU compute and GGUF.") }
+            if advanced { cpu = false }
+            let plan = advanced ? CachePlan(kv: kv ?? "f16", layers: layers.map { Int($0) ?? 0 } ?? -1) : cpu == true ? CachePlan() : saved?.cache ?? CachePlan()
+            guard plan.valid(raw.blocks), layers == nil || plan.layers > 0 else { throw MasonError("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.") }
+            var profile = plan.configured(raw)
+            profile.observations = FitObservation.read(FitObservation.file(model, runtime: LlamaRuntime.find(), cpu: false, cache: plan, home: home))
+            let suggested = ContextAdvice.recommend(profile, memory: memory, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home))
+            let size = min(context ?? saved?.context ?? suggested.context, profile.capacity)
+            let processor = cpu ?? (context == nil && (saved?.cpu ?? !suggested.gpu))
+            let mode = thinking ?? ModelThinking.saved(file: model.path, home: home)
+            Term.line("  \(model.name)  \(size) tokens  \(processor ? "CPU" : "Metal")  Thinking \(mode.rawValue)")
+            let fit = ModelMemory.assess(profile, memory: memory, context: size)
+            let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: processor, running: false)
+            if !processor && !model.transformers {
+                Term.line("  " + plan.detail(profile))
+                if let verified = FitObservation.evidence(profile, size) { Term.line("  " + verified) }
+                if fit.state == .tight { Term.line("  Possible with limited headroom.") }
+            }
+            Term.line("  " + card.title + "  " + card.detail + "  " + memory.deviceLabel)
+            Term.line("  " + suggested.text)
+            if preview || (setup && !Term.interactive) { return }
+            if setup && !confirm(server == nil ? "Load this setup?" : "Stop the running model and load this setup?") { return }
+            guard let answer = processor ? (size, true) : askAboutFit(profile, memory: memory, context: size) else { return }
+            if try await start(model, context: answer.0, cpuOnly: answer.1, profile: profile, thinking: thinking, cache: plan), setup, let server {
+                var preferences = Preferences.load()
+                preferences.remember(model.path, context: server.context, cpu: answer.1, cache: server.cache)
+                preferences.save()
+            }
+            return
+        }
         try await choose(model, context: context, cpu: cpu)
     }
 
@@ -2133,7 +2187,7 @@ final class CLI {
     func endStage(_ line: String) { if Term.tty { Term.finishLine(line) } else { Term.line(line) } }
 
     /// Step 3: starts a model with llama.cpp (or Python for Transformers folders) behind a stage line, and makes it this session's model.
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, profile known: ModelMemoryProfile? = nil) async throws -> Bool {
+    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, profile known: ModelMemoryProfile? = nil, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan()) async throws -> Bool {
         // Transformers weights run through Python, not llama.cpp.
         var runtime = model.transformers ? "" : LlamaRuntime.find()
         if runtime == nil {
@@ -2166,7 +2220,7 @@ final class CLI {
         Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly ? "CPU" : "GPU")"))
         let stage = Box(ModelStartStage.inspect), result = Box<Result<ModelServer, Error>?>(nil), began = Date()
         let task = Task {
-            do { result.value = .success(try await ModelServer.start(model, runtime: runtime, context: tokens, cpuOnly: cpuOnly, stage: { stage.value = $0 }, progress: { _ in })) }
+            do { result.value = .success(try await ModelServer.start(model, runtime: runtime, context: tokens, cpuOnly: cpuOnly, thinking: thinking, cache: cache, stage: { stage.value = $0 }, progress: { _ in })) }
             catch { result.value = .failure(error) }
         }
         current.value = task
@@ -2186,7 +2240,7 @@ final class CLI {
             server = started; serverCpu = cpuOnly
             serverEstimate = ModelMemory.assess(profile, memory: memory, context: started.context).highGiB
             use(started.endpoint, name: model.name)
-            var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.save()
+            var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.lastCache = started.cache; preferences.save()
             Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + "this session now codes with \(model.name)")
             // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
             if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }
@@ -2310,7 +2364,7 @@ final class CLI {
                 let model = LocalModel(name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, path: path, bytes: size, source: "Last used")
                 Term.line(Term.paint(Term.dim, "  Nothing is answering yet, so Mason is starting the model you used last."))
                 Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(model.name, why: ModelWords.pickRecent)))
-                if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false) { return }
+                if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false, cache: preferences.lastCache ?? CachePlan()) { return }
             }
             listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }
             let choices = Array(listed.filter(\.startable).prefix(12))

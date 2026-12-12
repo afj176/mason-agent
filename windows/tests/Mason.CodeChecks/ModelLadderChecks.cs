@@ -14,6 +14,34 @@ internal static class ModelLadderChecks
         check(profile.Unknown == null && profile.KvBytesPerToken == 28 * 4 * (128 + 128) * 2 && profile.MaxContext == 32768 && profile.ContextDeclared,
             "a GGUF header gives the context cache per token (layers × KV heads × key+value length × 2 bytes) and the declared capacity");
 
+        var loop = Write(Path.Combine(folder, "loop.gguf"), "inkling2_loop", ("block_count", 24u), ("loop.start", 6u),
+            ("loop.end", 18u), ("loop.count", 3u), ("attention.sliding_window", 1024u), ("attention.key_length", 128u));
+        var loopProfile = ModelMemory.Read(Gguf(loop));
+        check(loopProfile.KvBytesPerToken == 32768 && loopProfile.WorkspaceBytes >= 320 * 1048576,
+            "Inkling retains eight full caches plus forty bounded sliding-window caches");
+        var alternate = Write(Path.Combine(folder, "alternate.gguf"), "alternating", ("block_count", 24u),
+            ("attention.sliding_window", 1024u), ("attention.key_length", 128u), ("expert_count", 32u));
+        var mixed = ModelMemory.Read(Gguf(alternate));
+        check(mixed.KvBytesPerToken == 16384 && mixed.WindowBytes == 160 * 1048576 && mixed.Experts,
+            "Non-looped sliding attention uses four global layers, twenty bounded layers and all expert weights");
+        var quant = new CachePlan("q8_0", 12).Apply(mixed);
+        check(quant.WeightBytes == mixed.WeightBytes / 2 && quant.KvBytesPerToken == 4352 &&
+              mixed.WorkspaceBytes - quant.WorkspaceBytes == 160 * 1048576 * (1 - 17d/64),
+              "Partial offload and Q8 KV include block scales and leave fixed runtime memory intact");
+        var shared = Write(Path.Combine(folder, "shared.gguf"), "shared", ("block_count", 8u), ("attention.shared_kv_layers", 3u),
+            ("attention.head_count_kv", 1u), ("attention.key_length", 128u));
+        check(ModelMemory.Read(Gguf(shared)).KvBytesPerToken == 2560, "Shared MQA layers reuse the preceding cache");
+        var history = FitHistory.Open(folder, Gguf(qwen), alternate, "GPU A", new())!;
+        history.Save(16384, 6);
+        check(history.Range(16384, 6, 8) == null && history.Evidence(16384).Contains("Verified"), "One start verifies without changing estimates");
+        history.Save(16384, 6.1);
+        var again = FitHistory.Open(folder, Gguf(qwen), alternate, "GPU A", new())!;
+        check(again.Range(16384, 6, 8) is { Item2: < 7 } && again.Range(32768, 6, 8) == null &&
+            FitHistory.Open(folder, Gguf(qwen), alternate, "GPU B", new())!.Evidence(16384) == "" &&
+            FitHistory.Open(folder, Gguf(qwen), alternate, "GPU A", new("q8_0"))!.Evidence(16384) == "",
+            "Stable samples calibrate only this context, device, runtime and cache format");
+        again.Save(16384, 8);
+        check(again.Range(16384, 6, 8) == null, "Disagreeing samples fall back to metadata");
         var odd = Write(Path.Combine(folder, "ladder-inkling.gguf"), "inkling2_loop", ("block_count", 40u), ("context_length", 131072u));
         var unknown = ModelMemory.Read(Gguf(odd));
         check(unknown.Unknown != null && unknown.WeightBytes == new FileInfo(odd).Length && unknown.MaxContext == 131072 && unknown.ContextDeclared,
@@ -24,6 +52,15 @@ internal static class ModelLadderChecks
         var seven = new ModelMemoryProfile(4.36 * GiB, 57344, .75 * GiB, 32768, "test");
         check(ModelMemory.Assess(seven, sample, 16384).State == ModelFit.Fits && ModelMemory.Assess(seven, sample, 32768).State == ModelFit.Tight,
             "16K likely fits and 32K is a tight fit for a 7B Q4 model with 8.2 GiB free");
+        var pc = new PcMemory(12, 32) { FreeGiB = 8.2 };
+        var nearLimit = new ModelMemoryProfile(8 * GiB, 0, 0, 32768, "test");
+        check(ModelMemory.Assess(nearLimit, sample, 16384).State == ModelFit.Tight &&
+              ModelsPage.Fit(nearLimit, (long)nearLimit.WeightBytes, pc) == PcFitKind.JustFits &&
+              ModelsPage.Fit(seven, (long)seven.WeightBytes, pc) == PcFitKind.OnGraphicsCard,
+              "Library and setup agree at 16K, including when only the suggested reserve exceeds free memory");
+        LaunchPreset.Save(folder, qwen, 16384, false);
+        check(LaunchPreset.Read(folder, qwen) == new LaunchPreset(16384, false) && LaunchPreset.Read(folder, odd) == null,
+              "Remembered setup restores compute and context only for the selected model");
         var suggested = ModelMemory.Recommend(seven, sample);
         check(suggested is (true, 16384, "Suggested: 16K on GPU · largest likely fit"), "the suggestion is the largest ladder step that likely fits: " + suggested.Text);
         var fit = ModelMemory.Assess(seven, sample, 16384);
@@ -114,9 +151,17 @@ internal static class ModelLadderChecks
     {
         using var output = new BinaryWriter(File.Create(path), Encoding.UTF8);
         void Text(string value) { var bytes = Encoding.UTF8.GetBytes(value); output.Write((ulong)bytes.Length); output.Write(bytes); }
-        output.Write(0x46554747u); output.Write(3u); output.Write(1ul); output.Write((ulong)(keys.Length + 1));
+        output.Write(0x46554747u); output.Write(3u); output.Write(1ul); bool loop = keys.Any(k => k.Key == "attention.sliding_window");
+        output.Write((ulong)(keys.Length + (loop ? 3 : 1)));
         Text("general.architecture"); output.Write(8u); Text(architecture);
         foreach (var (key, value) in keys) { Text(architecture + "." + key); output.Write(4u); output.Write(value); }
+        if (loop)
+        {
+            Text(architecture + ".attention.head_count_kv"); output.Write(9u); output.Write(4u); output.Write(24ul);
+            for (int i = 0; i < 24; i++) output.Write(8u);
+            Text(architecture + ".attention.sliding_window_pattern"); output.Write(9u); output.Write(7u); output.Write(24ul);
+            for (int i = 1; i <= 24; i++) output.Write(i % 6 != 0);
+        }
         output.Write(new byte[4096]);
         return path;
     }

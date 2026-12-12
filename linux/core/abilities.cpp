@@ -1030,7 +1030,7 @@ Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory
         }
         if (size < kAgentMinimum && (!at || at->runs <= at->ran_out_of_room)) continue;
         const Fit fit = assess(profile, memory, size).fit;
-        if (fit == Fit::TooLarge || (at && at->runs > 0 && at->ran_out_of_room >= at->runs)) continue;
+        if (fit == Fit::TooLarge || (profile.scoped && fit == Fit::Tight) || (at && at->runs > 0 && at->ran_out_of_room >= at->runs)) continue;
         if (at && (at->starts > 0 || at->runs > 0)) return choice(size, "started here before");
         if (at && at->start_failures > 0) continue;
         if (estimate) {

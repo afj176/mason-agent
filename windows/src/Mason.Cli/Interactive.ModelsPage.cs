@@ -21,7 +21,7 @@ internal sealed partial class Interactive
             var about = m.Task == "Chat" && m.Launchable ? ModelAbilities.Describe(m) : default;
             var profile = reading.Profiles.GetValueOrDefault(m.Path);
             double? Need(int t) => ModelsPage.NeededGiB(profile, t) ?? ModelsPage.NeededGiB(m.Bytes, t);
-            return new PageRow(m, ModelsPage.Job(m, about.Merged, about.Specialty), about.Merged, about.Specialty, RecordOf(m), ModelsPage.Fit(Need, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext));
+            return new PageRow(m, ModelsPage.Job(m, about.Merged, about.Specialty), about.Merged, about.Specialty, RecordOf(m), profile == null ? ModelsPage.Fit(Need, m.Bytes, pc) : ModelsPage.Fit(profile, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext));
         }).ToArray());
         return (rows, pc);
     }

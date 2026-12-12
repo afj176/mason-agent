@@ -14,6 +14,7 @@ public sealed record ServedModel(Guid Id, LocalModel Model, AiEndpointProfile Pr
 {
     /// <summary>run-fixes.md §3: "Started at 64K: 128K did not fit in the graphics card's memory." when the start stepped down; else null.</summary>
     public string? StartNote { get; init; }
+    public bool OnGpu { get; init; } = true;
     public override string ToString() => $"{Model.Name}\n{Model.Task} · {Profile.Endpoint} · {(!Owner.IsRunning ? "Stopped unexpectedly" : Owner.Embedded ? "Running inside Mason Agent" : "Running · owned by Mason Agent")}";
 }
 public sealed class ModelServing : IDisposable
@@ -76,10 +77,11 @@ public sealed class ModelServing : IDisposable
             using var input = File.OpenRead(model.Path); Span<byte> header = stackalloc byte[4];
             if (input.Read(header) != 4 || !header.SequenceEqual("GGUF"u8)) throw new InvalidDataException("Model is no longer a GGUF file.");
             var companion=Projector(model.Path);
-            var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", "--device", gpu?"CUDA0":"none", "--split-mode", "none", "-ngl", gpu ? "99" : "0"};
+            var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", "--device", gpu?"CUDA0":"none", "--split-mode", "none", "-ngl", gpu ? (options.Cache.Layers > 0 ? options.Cache.Layers.ToString() : "99") : "0"};
             // Embeddings and reranking batch whole inputs; the batch must cover the context.
             if(model.Task=="Embeddings")return [..common,"--embeddings","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
             if(model.Task=="Reranking")return [..common,"--reranking","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
+            if (gpu) common.AddRange(options.Cache.Arguments);
             // Large batches read long prompts much faster; ModelMemory counts the bigger compute buffer.
             common.AddRange(ModelMemory.ChatBatchArguments(gpu)); common.AddRange(new[] { "--reasoning", options.Thinking ? "auto" : "off" });
             if(options.DraftPath is {} draft)
@@ -151,9 +153,11 @@ public sealed class ModelServing : IDisposable
     {
         phase(ModelStartupPhase.Inspecting);
         options ??= new(); options.Validate();
+        if (!gpu) options = options with { Cache = new() };
         if(model.Task=="Chat")
         {
             var metadata=await Task.Run(()=>ModelMemory.Read(model,ct),ct);
+            options.Cache.Validate(metadata.Blocks);
             if(metadata.ContextDeclared&&options.ContextTokens>metadata.MaxContext)throw new ArgumentException($"Requested context {options.ContextTokens:N0} exceeds this model's declared {metadata.MaxContext:N0}-token capacity.");
         }
         if (running.Any(x => x.Owner.IsRunning && x.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase)&&x.Model.AdapterPath==model.AdapterPath)) throw new InvalidOperationException("This model/adapter is already running in Mason Agent.");
@@ -184,7 +188,7 @@ public sealed class ModelServing : IDisposable
         else if (!ModelAdapters.UsesPython(model)) processReason = "Run GGUF models inside Mason is off.";
         // Memory is measured, not estimated: the GPU's used memory before the load and after the server answers. The
         // driver reading (nvidia-smi) runs while the CUDA check does; both finish before the server starts.
-        var beforeReading = gpu ? GpuMiB(ct) : Task.FromResult<(double? Used, double? Free)>(default);
+        var beforeReading = gpu ? GpuMiB(ct) : Task.FromResult<(double? Used, double? Free, string Device)>((null,null,"CPU"));
         var cudaLibraries = !gpu || ModelAdapters.UsesPython(model) ? null
             : embed ? CheckEmbeddedCuda(runtime, settings.Python, progress)
             : await CheckCuda(runtime, settings.Python, folder, progress, ct);
@@ -215,7 +219,7 @@ public sealed class ModelServing : IDisposable
             using var client = new LocalAiClient();
             var (listing, inference) = await client.WaitUntilReady(profile, capability, Stopped, p => { current = p; phase(p); }, deadline.Token);
             profile = profile with { Checks = [listing, inference] };
-            var served = new ServedModel(id, model, profile, owner, log,options??new(4096));
+            var served = new ServedModel(id, model, profile, owner, log,options) { OnGpu = gpu };
             var path=RecipePath(profile.Id);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
             try{File.WriteAllText(tmp,System.Text.Json.JsonSerializer.Serialize(new LaunchRecipe(model,gpu,served.Options!)));File.Move(tmp,path,true);}
@@ -227,8 +231,11 @@ public sealed class ModelServing : IDisposable
                 // asked at the same time.
                 var afterReading = usedBefore != null ? GpuMiB(CancellationToken.None) : null;
                 var declaring = Declare(profile.Endpoint, alias, recordKey);
-                double? usedAfter = afterReading != null ? (await afterReading).Used : null;
+                var afterSample = afterReading != null ? await afterReading : default;
+                double? usedAfter = afterSample.Device == before.Device ? afterSample.Used : null;
                 double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
+                if (options is { DraftPath:null, LoraPath:null } && !string.IsNullOrEmpty(before.Device))
+                    FitHistory.Open(Store.Root, model, runtime, before.Device, gpu ? options.Cache : new())?.Save(recordContext, memory);
                 Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", memory);
                 await declaring;
             }
@@ -256,9 +263,9 @@ public sealed class ModelServing : IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
     }
     /// <summary>Used and free MiB of the one GPU, when there is exactly one to read.</summary>
-    static async Task<(double? Used, double? Free)> GpuMiB(CancellationToken ct)
+    static async Task<(double? Used, double? Free, string Device)> GpuMiB(CancellationToken ct)
     {
-        try { var sample = await GpuTelemetry.Read(ct); return sample is { Error: null, Adapters.Length: 1 } ? (sample.Adapters[0].UsedMiB, sample.Adapters[0].FreeMiB) : default; }
+        try { var sample = await GpuTelemetry.Read(ct); return sample is { Error: null, Adapters.Length: 1 } ? (sample.Adapters[0].UsedMiB, sample.Adapters[0].FreeMiB, FitHistory.Device(sample)) : default; }
         catch (Exception e) when (e is not OperationCanceledException) { return default; }
     }
     static async Task<double?> UsedGpuMiB(CancellationToken ct)

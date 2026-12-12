@@ -908,6 +908,7 @@ internal sealed partial class Interactive
             ("/model [number|name]", "List running and saved connections, or switch model"),
             ("/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"),
             ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
+            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --thinking off|on|planning, --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),

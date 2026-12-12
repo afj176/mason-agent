@@ -472,7 +472,7 @@ public enum ContextAdvice {
     static func fits(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
         guard tokens <= profile.capacity else { return false }
         let fit = ModelMemory.assess(profile, memory: memory, context: tokens).state
-        guard fit != .tooLarge else { return false }
+        guard fit != .tooLarge, !profile.scoped || fit != .tight else { return false }
         let previous = record?.contexts[String(tokens)]
         if let previous, previous.runs > 0 { return workedThere(previous) }
         if started(previous) { return true }

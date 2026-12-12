@@ -2021,7 +2021,7 @@ void Controller::start_remembered() {
     if (!fs::is_regular_file(file, failure) || to_lower(file.extension().string()) != ".gguf") return;
     const LocalModel last{file.stem().string(), file.string(), static_cast<int64_t>(fs::file_size(file, failure)), "Remembered"};
     if (!last.startable()) return;
-    start_model(last, preferences.last_context, preferences.last_cpu);
+    start_model(last, preferences.last_context, preferences.last_cpu, {}, false, preferences.last_cache);
 }
 
 void Controller::refresh_models(bool start_last_if_needed) {
@@ -2135,7 +2135,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
                         const LocalModel last = model;
                         const int context = preferences.last_context;
                         const bool cpu = preferences.last_cpu;
-                        post([this, last, context, cpu] { start_model(last, context, cpu); });
+                        post([this, last, context, cpu, cache = preferences.last_cache] { start_model(last, context, cpu, {}, false, cache); });
                         break;
                     }
                 }
@@ -2163,7 +2163,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
     changed.emit();
 }
 
-void Controller::start_model(const LocalModel& model, int context, bool cpu_only) {
+void Controller::start_model(const LocalModel& model, int context, bool cpu_only, std::string thinking_choice, bool remember, CachePlan cache) {
     if (!model_busy.empty() || download) return;
     // Transformers weights run through Python, not llama.cpp.
     if (runtime_path.empty() && !model.transformers) {
@@ -2190,7 +2190,7 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
     load_failure_model.clear();
     load_percent = -1;
     const auto alive = alive_;
-    model_task("Starting " + model.name + "…", [this, model, context, cpu_only, runtime, alive](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    model_task("Starting " + model.name + "…", [this, model, context, cpu_only, runtime, alive, thinking_choice, remember, cache](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::shared_ptr<ModelServer> started;
         // When the check began: the time to the ready reply is what In use calls "answered in".
         auto checking = std::chrono::steady_clock::now();
@@ -2202,7 +2202,7 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
             }, cancel, [this, alive, &checking](int stage) {
                 if (stage == 2) checking = std::chrono::steady_clock::now();
                 if (*alive) post([this, stage] { starting_stage = kStartStages[std::clamp(stage, 0, 3)]; changed.emit(); });
-            });
+            }, cache);
         } catch (const Cancelled&) {
             if (*alive) post([this] { starting_path.clear(); starting_stage.clear(); held_message.clear(); test_after_load_.clear(); pages_after_load_.clear(); });
             throw;
@@ -2221,7 +2221,7 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
             throw;
         }
         const double answered = std::chrono::duration<double>(std::chrono::steady_clock::now() - checking).count();
-        return [this, started, model, answered] {
+        return [this, started, model, answered, thinking_choice, remember] {
             starting_path.clear();
             starting_stage.clear();
             load_percent = -1;
@@ -2236,7 +2236,10 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
             preferences.last_model_path = model.path;
             preferences.last_context = started->context;
             preferences.last_cpu = started->cpu_only;
+            preferences.last_cache = started->cache;
+            if (remember) preferences.setups[model.path] = {started->context, started->cpu_only, started->cache};
             preferences.save();
+            if (!thinking_choice.empty()) set_thinking(model, thinking_choice);
             model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
             if (!started->note.empty()) notice.emit(started->note);

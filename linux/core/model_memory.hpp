@@ -4,6 +4,7 @@
 #pragma once
 #include <chrono>
 #include "models.hpp"
+#include <map>
 
 namespace mason {
 
@@ -27,6 +28,11 @@ struct MemoryProfile {
     std::string unknown;
     /// general.file_type from the GGUF header (llama.cpp's quantisation number), or -1 when the file does not say.
     int file_type = -1;
+    int blocks = 0;
+    bool experts = false, scoped = false;
+    double window_bytes = 0, projector_bytes = 0;
+    std::map<int, std::vector<double>> observations;
+    std::string evidence(int context) const;
     /// File bytes (all shards) × 8 / general.parameter_count, when both are known.
     std::optional<double> bits_per_weight() const;
     bool estimated() const { return unknown.empty(); }
@@ -49,12 +55,19 @@ struct MemoryReading {
     std::string device;  ///< the GPU's name, or "System memory"
     double free_bytes = 0, total_bytes = 0;
     bool gpu = false;
+    bool ambiguous = false;
     bool usable() const { return total_bytes > 0 && free_bytes >= 0 && free_bytes <= total_bytes; }
     double free_gib() const { return free_bytes / kGiB; }
     double total_gib() const { return total_bytes / kGiB; }
     /// "RTX 4070 · 8.2 GiB free", "System memory · 12.4 GiB free".
     std::string label() const;
 };
+MemoryProfile configured(MemoryProfile profile, const CachePlan& plan);
+std::string plan_detail(const CachePlan& plan, const MemoryProfile& profile);
+fs::path fit_file(const LocalModel& model, const std::string& runtime, const MemoryReading& memory, const CachePlan& plan, bool cpu);
+void learn_fit(const fs::path& path, int context, double gib);
+void load_fit(MemoryProfile& profile, const fs::path& path);
+
 /// What `nvidia-smi --query-gpu=name,memory.free,memory.total --format=csv,noheader,nounits` printed, as the GPU with the most free.
 std::optional<MemoryReading> parse_nvidia_memory(const std::string& output);
 /// /proc/meminfo as "System memory": MemAvailable of MemTotal.

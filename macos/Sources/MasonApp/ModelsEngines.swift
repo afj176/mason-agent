@@ -15,6 +15,7 @@ struct ModelsEngines: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if page.setupPath != nil { Button("Return to model setup") { page.tab = .inUse }.buttonStyle(.link) }
                 engines
                 connections
                 runtimeOutput
