@@ -28,9 +28,6 @@ jobs:
         run: swift build --build-tests
       - name: Test
         working-directory: macos
-        env:
-          NSUnbufferedIO: "YES"
-          SWIFT_BACKTRACE: "enable=yes,interactive=no,threads=crashed,images=none"
         # A test that hangs would otherwise run until the job's limit with nothing in the log. After ten minutes of
         # testing (the build above is not counted) the stuck test's stacks are printed and the run is stopped.
         run: |
