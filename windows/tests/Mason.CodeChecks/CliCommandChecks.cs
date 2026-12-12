@@ -69,6 +69,10 @@ internal static class CliCommandChecks
 
         // ── /theme light|dark|system ─────────────────────────────────────────────────────────────────────────────
         File.WriteAllText(Path.Combine(profile, "appearance.json"), "{\"Theme\":\"Default\",\"FontSize\":16,\"Family\":\"Kiln\"}");
+        check(ThemeFamilies.All.Select(f => f.Slug).SequenceEqual(new[] {
+            "blueprint", "evergreen", "graphite", "kiln", "retro-neon", "tidepool", "saffron", "rosewood", "ultraviolet"
+        }) && ThemeFamilies.All.All(f => ThemeFamilies.TryFind(f.Slug, out var found) && found == f),
+            "/theme resolves every family in picker order");
         check(ThemeFamilies.SaveMode(profile, "dark") == "Dark" && ThemeFamilies.SavedMode(profile) == "Dark" && ThemeFamilies.Saved(profile).Name == "Kiln", "/theme dark saves the app's mode and keeps the family");
         using (var kept = JsonDocument.Parse(File.ReadAllText(Path.Combine(profile, "appearance.json"))))
             check(kept.RootElement.GetProperty("FontSize").GetInt32() == 16, "/theme keeps every other appearance setting");

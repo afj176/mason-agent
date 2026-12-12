@@ -37,12 +37,20 @@ public sealed class CodeWorkspace
         if (!Directory.Exists(Root)) throw new DirectoryNotFoundException("Open an existing workspace folder.");
         CheckLinks(Root);
     }
+    static readonly string[] SecretSuffixes = [".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring"];
+    static bool HasSecretSuffix(string name)
+    {
+        foreach (var suffix in SecretSuffixes)
+            if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
     internal static bool Forbidden(string name) => DeviceName(name) || Excluded.Contains(name) || name.Equals(".env", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith("id_rsa", StringComparison.OrdinalIgnoreCase) || name.StartsWith("id_ed25519", StringComparison.OrdinalIgnoreCase) ||
-        new[] { ".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring" }.Any(x => name.EndsWith(x, StringComparison.OrdinalIgnoreCase));
+        HasSecretSuffix(name);
     static bool DeviceName(string name)
     {
-        var stem = name.Split('.')[0].ToUpperInvariant();
+        int dot = name.IndexOf('.');
+        var stem = (dot < 0 ? name : name[..dot]).ToUpperInvariant();
         return stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" || stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && stem[3] is >= '1' and <= '9';
     }
     internal static void CheckLinks(string path)
@@ -149,23 +157,30 @@ public sealed class CodeWorkspace
         while (queue.Count > 0)
         {
             var (directory, depth) = queue.Dequeue();
-            foreach (var path in Directory.EnumerateFileSystemEntries(directory).Order(StringComparer.OrdinalIgnoreCase))
+            // Recheck queued folders before descent. Directory enumeration already supplies each entry's attributes.
+            if (depth > 0 && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) continue;
+            var prefix = Relative(directory);
+            prefix = prefix == "." ? "" : prefix + "/";
+            var entries = new System.IO.Enumeration.FileSystemEnumerable<(string Name, FileAttributes Attributes)>(
+                directory, (ref System.IO.Enumeration.FileSystemEntry entry) => (entry.FileName.ToString(), entry.Attributes),
+                new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false });
+            foreach (var (name, info) in entries.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
             {
                 if (++inspected > (extensions==null?8000:60000)) return new(files.ToArray(), true);
-                var info = File.GetAttributes(path);
-                if (Forbidden(System.IO.Path.GetFileName(path)) || (info & FileAttributes.ReparsePoint) != 0) continue;
-                if (ignore.IgnoredHere(Relative(path), (info & FileAttributes.Directory) != 0)) continue;
+                if (Forbidden(name) || (info & FileAttributes.ReparsePoint) != 0) continue;
+                var item = prefix + name;
+                if (ignore.IgnoredHere(item, (info & FileAttributes.Directory) != 0)) continue;
                 if ((info & FileAttributes.Directory) != 0)
                 {
                     hasDirectory = true;
-                    if (depth < 12) queue.Enqueue((path, depth + 1));
+                    if (depth < 12) queue.Enqueue((Path.Combine(directory, name), depth + 1));
                     else clippedDepth = true;
                     continue;
                 }
-                if(extensions!=null && !extensions.Contains(Path.GetExtension(path))) continue;
-                if(glob!=null && !CodeGlob.Match(glob,Relative(path))) continue;
+                if(extensions!=null && !extensions.Contains(Path.GetExtension(name))) continue;
+                if(glob!=null && !CodeGlob.Match(glob,item)) continue;
                 if (files.Count == limit) return new(files.ToArray(), true);
-                files.Add(Relative(path));
+                files.Add(item);
             }
         }
         return new(files.ToArray(), clippedDepth) { RootIsOnlyDirectory = relative == "." && !hasDirectory };

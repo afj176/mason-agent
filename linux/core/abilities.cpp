@@ -1008,6 +1008,10 @@ int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)
 
 Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
     const Recommendation fallback = recommend(profile, memory);
+    const bool system_only = memory.usable() && !memory.gpu;
+    auto choice = [&](int size, const std::string& reason) -> Recommendation {
+        return {!system_only, size, "Suggested: " + context_label(size) + (system_only ? " on CPU" : " on GPU") + " · " + reason};
+    };
     const int cap = std::min(profile.context_cap(), kSuggestedContextCap);
     std::vector<int> sizes = ladder_steps(profile);
     if (record) {
@@ -1024,15 +1028,25 @@ Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory
             const auto found = record->contexts.find(size);
             if (found != record->contexts.end()) at = &found->second;
         }
-        if (at && at->starts > 0) return {true, size, "Suggested: " + context_label(size) + " on GPU · started here before"};
+        if (size < kAgentMinimum && (!at || at->runs <= at->ran_out_of_room)) continue;
+        const Fit fit = assess(profile, memory, size).fit;
+        if (fit == Fit::TooLarge || (at && at->runs > 0 && at->ran_out_of_room >= at->runs)) continue;
+        if (at && (at->starts > 0 || at->runs > 0)) return choice(size, "started here before");
         if (at && at->start_failures > 0) continue;
         if (estimate) {
-            if (assess(profile, memory, size).fit == Fit::Likely) return {true, size, "Suggested: " + context_label(size) + " on GPU · largest likely fit"};
+            if (fit == Fit::Likely) return choice(size, "largest likely fit");
             continue;
         }
         // No estimate: the weights alone not fitting still means the CPU.
         if (!fallback.gpu) break;
-        return {true, size, "Suggested: " + context_label(size) + " on GPU · memory measured when it starts"};
+        return choice(size, "memory measured when it starts");
+    }
+    if (system_only) {
+        if (cap < kAgentMinimum && fallback.gpu) return choice(fallback.context, "too small for the agent");
+        return {false, std::min(kAgentMinimum, cap), "No reliable fit in available system memory. Try a smaller model."};
+    }
+    if (fallback.gpu && cap >= kAgentMinimum) {
+        return {false, kAgentMinimum, "No reliable GPU context for the agent. Review the model or try CPU."};
     }
     return fallback;
 }

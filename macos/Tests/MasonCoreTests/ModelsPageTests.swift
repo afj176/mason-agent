@@ -325,6 +325,11 @@ final class ModelsPageTests: XCTestCase {
         ]
         session.tokensPerSecond = 131.26
         var previous = ModelTestRecord(); previous.runs = 2
+        session.turns = [Turn(request: "Fix chores")]
+        session.state = "Stopped"
+        XCTAssertFalse(ModelTest.score(session, passing: 4, seconds: 1, previous: nil).finished)
+        session.state = "Completed"
+        XCTAssertFalse(ModelTest.score(session, passing: 4, seconds: 1200, previous: nil).finished)
         let test = ModelTest.score(session, passing: 4, seconds: 190, previous: previous, at: Date(timeIntervalSince1970: 0))
         XCTAssertEqual(test.runs, 3)
         XCTAssertTrue(test.finished)

@@ -288,17 +288,18 @@ public static class CodeChangeDecisions
     /// changed and the user has not undone, in Mason's versions, so edits the user made meanwhile stay out of it. The commit
     /// is made with a private index holding HEAD plus those files, and with the user's own Git settings (signing included).
     /// Returns a plain sentence, or null when there was nothing to commit.</summary>
-    public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct, string? settingsRoot = null, IReadOnlyDictionary<string, (string? From, string? To)>? commandFiles = null)
+    public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct, string? settingsRoot = null,
+        IReadOnlyDictionary<string, (string? From, string? To)>? commandFiles = null, IReadOnlySet<string>? commandLast = null)
     {
         var scope = new CodeWorkspace(session.Workspace);
-        var edited = request.Edits.Select(e => e.Path)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Where(p => session.Changes.Any(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
+        var paths = RunPaths(session, request, settingsRoot == null ? null : commandFiles);
+        var edited = paths.Where(path => commandLast?.Contains(path) != true &&
+            request.Edits.Any(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase))).ToArray();
         // Files the run's commands changed (agent-loop.md §10), in the version the last command left, beyond the files Mason's
         // own tools edited. A file the user edited meanwhile, outside any command, is not among them.
         var byCommands = settingsRoot == null || commandFiles == null ? [] : commandFiles
-            .Where(f => f.Value.From != f.Value.To && !edited.Contains(f.Key, StringComparer.OrdinalIgnoreCase))
+            .Where(f => paths.Contains(f.Key, StringComparer.OrdinalIgnoreCase) && !edited.Contains(f.Key, StringComparer.OrdinalIgnoreCase))
             .Select(f => new SnapshotChange(f.Key, f.Value.From, f.Value.To, false)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
-        var paths = edited.Concat(byCommands.Select(d => d.Path)).ToArray();
         if (paths.Length == 0) return null;
         try { await CodeExperiment.Git(scope, ["rev-parse", "--is-inside-work-tree"], ct); }
         catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return "Not committed: this project isn't a Git repository."; }
@@ -352,6 +353,48 @@ public static class CodeChangeDecisions
         await CodeExperiment.Git(scope, ["reset", "--quiet", "--", .. paths], ct, snapshotIdentity: false);
         foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null)) change.Decision = Kept;
         return paths.Length == 1 ? "Committed 1 file." : $"Committed {paths.Length} files.";
+    }
+
+    internal static bool MatchesRun(CodeWorkspace scope, CodeSession session, CodeTurn request,
+        IReadOnlyDictionary<string, (string? From, string? To)> commands, IReadOnlySet<string> commandLast)
+    {
+        try
+        {
+            foreach (string path in RunPaths(session, request, commands))
+            {
+                string? expected;
+                if (commandLast.Contains(path)) expected = commands[path].To;
+                else
+                {
+                    var edit = session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+                    if (edit == null) return false;
+                    expected = edit.AfterMissing ? null : edit.AfterHash;
+                }
+                string full = scope.Resolve(path);
+                if (expected == null)
+                {
+                    if (File.Exists(full) || Directory.Exists(full)) return false;
+                    continue;
+                }
+                using var stream = File.OpenRead(full);
+                if (!expected.Equals(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(stream)), StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        { return false; }
+    }
+
+    // Review and automatic commit must agree about files written by commands as well as edits.
+    internal static string[] RunPaths(CodeSession session, CodeTurn request,
+        IReadOnlyDictionary<string, (string? From, string? To)>? commands)
+    {
+        var edited = request.Edits.Select(e => e.Path).Where(path =>
+            session.Changes.Any(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase)));
+        var generated = commands?.Where(f => f.Value.From != f.Value.To)
+            .Select(f => f.Key).Order(StringComparer.OrdinalIgnoreCase) ?? Enumerable.Empty<string>();
+        return edited.Union(generated, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     /// <summary>The commit message (agent-loop.md §10), the same on every platform: the first sentence of the run's answer

@@ -14,12 +14,16 @@ public enum PcFitKind { OnGraphicsCard, JustFits, GraphicsAndMemory, TooLarge, T
 /// <summary>This PC as the Models page sizes models: the graphics card's total memory (one adapter), system memory, names.</summary>
 public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName = "", string Backend = "")
 {
-    /// <summary>Graphics memory models can use: the total less a 6% reserve for the desktop and the driver.</summary>
-    public double? UsableGiB => GpuGiB is > 0 ? GpuGiB * .94 : null;
+    public double? FreeGiB { get; init; }
+    /// <summary>Use current free graphics memory when available, with a desktop and driver reserve.</summary>
+    public double? UsableGiB => GpuGiB is double total && total > 0
+        ? Math.Max(0, (FreeGiB ?? total) - Math.Max(.5, total * .06)) : null;
     public static PcMemory From(GpuSample? sample, double systemGiB, string backend = "")
     {
         var gpu = sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0] : null;
-        return new(gpu?.TotalMiB is > 0 ? gpu.TotalMiB / 1024 : null, systemGiB, gpu?.Name ?? "", backend);
+        var fresh = sample != null && (DateTimeOffset.Now - sample.At).Duration() <= TimeSpan.FromSeconds(15);
+        var free = fresh && gpu?.FreeMiB >= 0 && gpu.FreeMiB <= gpu.TotalMiB ? gpu.FreeMiB / 1024 : null;
+        return new(gpu?.TotalMiB is > 0 ? gpu.TotalMiB / 1024 : null, systemGiB, gpu?.Name ?? "", backend) { FreeGiB = free };
     }
 }
 
@@ -291,7 +295,7 @@ public static class ModelsPage
     /// <summary>Picks never go below Q3_K_M / IQ3_M: a model that only fits at IQ1, IQ2, Q2 or a small Q3 is left out.</summary>
     public static bool BelowPickFloor(HubVariant v) => TooSmallQuant.IsMatch(v.Name) || TooSmallQuant.IsMatch(Path.GetFileName(v.Files[0].Path));
     // mtp- files are multi-token prediction heads that ride beside a model, not models of their own.
-    static bool Weights(HubVariant v) => v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name
+    static bool Weights(HubVariant v) => v.Bytes > 0 && v.Files.Length > 0 && v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name
         && !name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) && !name.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase);
     /// <summary>The repository's largest GGUF chat file that fits this PC with a 16k context (all on the graphics card or
     /// just fitting), with its projector when the repository bundles one. Null when none fits.</summary>
@@ -299,7 +303,7 @@ public static class ModelsPage
         variants.Where(Weights).Where(v => !BelowPickFloor(v)).Where(v => Fit(v.Bytes, pc) is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).OrderByDescending(v => v.Bytes).FirstOrDefault();
     /// <summary>Discover's BEST FIT: the largest file that fits all on the graphics card at 16k.</summary>
     public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc) =>
-        variants.Where(Weights).Where(v => pc.UsableGiB is { } usable && NeededGiB(v.Bytes, PickContext) <= usable).OrderByDescending(v => v.Bytes).FirstOrDefault();
+        variants.Where(Weights).Where(v => !BelowPickFloor(v)).Where(v => pc.UsableGiB is { } usable && NeededGiB(v.Bytes, PickContext) <= usable).OrderByDescending(v => v.Bytes).FirstOrDefault();
     public static PickOption Option(string repository, HubVariant variant, PcMemory pc, ModelDeclaration? declared) =>
         new(repository, variant, NeededGiB(variant.Bytes, PickContext), Fit(variant.Bytes, pc), Room(t => NeededGiB(variant.Bytes, t), pc.UsableGiB),
             declared?.ToolCalls == true, declared?.Thinks == true || declared?.Reasoning.Length > 0);
@@ -342,7 +346,7 @@ public static class ModelsPage
 
     /// <summary>A day's pick candidates as read from Hugging Face; sized to this PC each time they are shown.</summary>
     public sealed record PicksCache(DateTimeOffset At, HubRepository[] Repositories, Dictionary<string, PickFacts> Facts);
-    public sealed record PickFacts(long Downloads, bool ToolCalls, bool Thinking);
+    public sealed record PickFacts(long Downloads, bool ToolCalls, bool Thinking, long? TrainContext = null);
     public const string PicksCacheFile = "picks-cache.json";
 
     /// <summary>
@@ -380,7 +384,7 @@ public static class ModelsPage
             if (found.Count == 0 && cache != null) repositories = cache.Repositories.ToList();
             else
             {
-                cache = new(DateTimeOffset.UtcNow, repositories.ToArray(), candidates.ToDictionary(m => m.Id, m => new PickFacts(m.Downloads, true, m.Declared?.Thinks == true || m.Declared?.Reasoning.Length > 0), StringComparer.OrdinalIgnoreCase));
+                cache = new(DateTimeOffset.UtcNow, repositories.ToArray(), candidates.ToDictionary(m => m.Id, m => new PickFacts(m.Downloads, true, m.Declared?.Thinks == true || m.Declared?.Reasoning.Length > 0, m.Declared?.TrainContext), StringComparer.OrdinalIgnoreCase));
                 try { File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cache)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
@@ -395,6 +399,7 @@ public static class ModelsPage
         {
             if (LargestThatFits(repo.Variants, pc) is not { } variant) continue;
             var facts = cache!.Facts.GetValueOrDefault(repo.Id) ?? new PickFacts(0, true, false);
+            if (!facts.ToolCalls || facts.TrainContext is > 0 and < PickContext) continue;
             var declared = new ModelDeclaration { ToolCalls = facts.ToolCalls, Thinks = facts.Thinking };
             options.Add((Option(repo.Id, variant, pc, declared) with { Downloads = facts.Downloads, OwnRecord = ownFamily(repo.Id) }, repo));
         }

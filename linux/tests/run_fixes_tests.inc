@@ -133,6 +133,8 @@ static void test_run_fixes_context() {
     // The suggestion for a model with no estimate: more than 32K, up to 128K and the declared capacity.
     const MemoryReading gpu{"NVIDIA GeForce RTX 5090 Laptop GPU", 22.0 * kGiB, 24.0 * kGiB, true};
     const Recommendation open = records::suggest(bare, gpu, nullptr);
+    const auto ram = records::suggest(exp, {"System memory", 22 * kGiB, 24 * kGiB, false}, nullptr);
+    CHECK(!ram.gpu && ram.context == 131072 && ram.text.find("on CPU") != std::string::npos);
     CHECK(open.gpu && open.context == 131072 && open.text == "Suggested: 128K on GPU · memory measured when it starts");
     // A start that failed at 128K: the next suggestion steps down to 64K.
     ModelRecord failed;
@@ -160,6 +162,11 @@ static void test_run_fixes_context() {
     MemoryProfile heavy = bare;
     heavy.weight_bytes = 30.0 * kGiB;
     CHECK(!records::suggest(heavy, gpu, nullptr).gpu);
+    CHECK(!records::suggest(heavy, gpu, &started).gpu);
+    CHECK(!records::suggest(exp, {"Busy", 0, 24 * kGiB, true}, &started).gpu);
+    started.contexts[131072].runs = 1;
+    started.contexts[131072].ran_out_of_room = 1;
+    CHECK(records::suggest(exp, gpu, &started).context == 65536);
     // A failed start steps down by half to 32K and says so.
     CHECK(records::kStepDownFloor == 32768);
     CHECK(records::stepped_down(65536, 131072) == "Started at 64K: 128K did not fit in the graphics card's memory.");

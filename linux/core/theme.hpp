@@ -1,4 +1,4 @@
-// The five approved theme families, shared by the app and the command line tool. Mirrors
+// The theme families, shared by the app and the command line tool. Mirrors
 // windows/src/Mason.Code.Core/ThemeFamilies.cs: seven tokens per mode, everything else is derived from them.
 #pragma once
 #include <cstdint>
@@ -23,7 +23,7 @@ struct Family {
     std::string slug() const;
 };
 
-/// Blueprint, Evergreen, Graphite, Kiln and Retro Neon, in that order.
+/// Families in picker order, default first.
 const std::vector<Family>& families();
 /// Blueprint.
 const Family& default_family();

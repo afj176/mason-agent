@@ -12,7 +12,7 @@ public enum Ink { Text, Muted, Faint, Line, Hair, Card, Paper, Accent, OnAccent,
 /// <summary>
 /// The small parts the Models page is drawn with (docs/design/models-page.md, sizes from thread-first.md): 13 px text,
 /// 28 px buttons with a 6 px radius (30 px in toolbars), 12 px cards with a 1 px hairline, 11 px caps labels, segmented
-/// filters, bars and table rows. Every colour comes from <see cref="ThemePalette"/>, so all five theme families work in
+/// filters, bars and table rows. Every colour comes from <see cref="ThemePalette"/>, so all theme families work in
 /// light and dark, and high contrast falls back to the system colours. Each element repaints itself when its theme changes.
 /// </summary>
 public sealed partial class MainWindow

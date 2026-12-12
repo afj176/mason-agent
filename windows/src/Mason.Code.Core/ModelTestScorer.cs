@@ -44,7 +44,11 @@ public static class ModelTestScorer
 
     /// <summary>How many of the scenarios hold for the project in <paramref name="folder"/>. A scenario holds when its
     /// steps pass at both widths; a page that is gone or broken holds none.</summary>
-    public static async Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct)
+    public static Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct) =>
+        Passing(folder, scenarios, ct, CodeIsolatedBrowser.Launch);
+
+    internal static async Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct,
+        Func<IPlaywright, Task<IBrowser>> launch)
     {
         var scope = new CodeWorkspace(folder);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -55,7 +59,7 @@ public static class ModelTestScorer
             using var driver = await Playwright.CreateAsync();
             using var stop = deadline.Token.Register(driver.Dispose);
             deadline.Token.ThrowIfCancellationRequested();
-            await using var browser = await CodeIsolatedBrowser.Launch(driver);
+            await using var browser = await launch(driver);
             foreach (var scenario in scenarios)
             {
                 try
@@ -67,10 +71,19 @@ public static class ModelTestScorer
                     }
                     passing++;
                 }
-                catch (Exception) when (!deadline.IsCancellationRequested) { }
+                catch (Exception e) when (!deadline.IsCancellationRequested && browser.IsConnected &&
+                    e is InvalidDataException or FileNotFoundException or DirectoryNotFoundException or TimeoutException) { }
             }
         }
-        catch (Exception) { ct.ThrowIfCancellationRequested(); }
+        catch (Exception e)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new InvalidOperationException(deadline.IsCancellationRequested
+                ? "The browser scoring deadline expired. No model score was saved."
+                : "The browser could not score this run. No model score was saved. " + e.Message, e);
+        }
+        ct.ThrowIfCancellationRequested();
+        if (deadline.IsCancellationRequested) throw new TimeoutException("Browser scoring timed out. No score was saved.");
         return passing;
     }
 

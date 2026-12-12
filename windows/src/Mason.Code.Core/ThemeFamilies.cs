@@ -2,10 +2,10 @@ using System.Text.Json;
 
 namespace Mason.Code;
 
-/// <summary>One mode of a theme family: the seven approved tokens. Everything else is derived from them.</summary>
+/// <summary>One mode of a theme family: the seven palette tokens. Everything else is derived from them.</summary>
 public sealed record ThemeTokens(uint Background, uint Pane, uint Card, uint Line, uint Text, uint Accent, uint OnAccent);
 
-/// <summary>An approved theme family with its light and dark modes.</summary>
+/// <summary>An theme family with its light and dark modes.</summary>
 public sealed record ThemeFamily(string Name, ThemeTokens Light, ThemeTokens Dark)
 {
     public ThemeTokens For(bool dark) => dark ? Dark : Light;
@@ -14,7 +14,7 @@ public sealed record ThemeFamily(string Name, ThemeTokens Light, ThemeTokens Dar
 }
 
 /// <summary>
-/// The five approved theme families. Values were sampled from the approved light and dark reference images.
+/// Theme families shared across platforms.
 /// The desktop app maps them onto Fluent resources; the CLI uses each family's accent.
 /// </summary>
 public static class ThemeFamilies
@@ -35,7 +35,20 @@ public static class ThemeFamilies
         new(0xF7F0FE, 0xEEE2FA, 0xEDE0F9, 0xE1D3F2, 0x281132, 0x8F267B, 0xFFFFFF),
         new(0x191126, 0x271835, 0x2A1937, 0x352146, 0xFFF4FF, 0xDD8BC8, 0x191126));
 
-    public static readonly IReadOnlyList<ThemeFamily> All = [Blueprint, Evergreen, Graphite, Kiln, RetroNeon];
+    public static readonly ThemeFamily Tidepool = new("Tidepool",
+        new(0xEFF9FA, 0xDDF0F2, 0xD8EBEE, 0xBBD9DE, 0x0D3039, 0x00616B, 0xFFFFFF),
+        new(0x091D25, 0x102E38, 0x15343F, 0x254953, 0xE1FAFC, 0x57E1D6, 0x062127));
+    public static readonly ThemeFamily Saffron = new("Saffron",
+        new(0xFFFAE8, 0xF6EFD2, 0xF3EBC9, 0xE1D4A6, 0x302907, 0x704900, 0xFFFFFF),
+        new(0x1A190F, 0x292717, 0x302D1B, 0x474126, 0xFFF7D9, 0xFFD350, 0x221B05));
+    public static readonly ThemeFamily Rosewood = new("Rosewood",
+        new(0xFFF5F6, 0xF8E5E9, 0xF4DFE5, 0xE6C5CF, 0x361622, 0x972047, 0xFFFFFF),
+        new(0x211319, 0x341C25, 0x3B212B, 0x553441, 0xFFEFF3, 0xFF94AE, 0x290B16));
+    public static readonly ThemeFamily Ultraviolet = new("Ultraviolet",
+        new(0xF7F6FF, 0xEDE9FF, 0xE8E4FB, 0xD2CBEE, 0x211A43, 0x5933AE, 0xFFFFFF),
+        new(0x120F20, 0x201B34, 0x27203D, 0x3A3156, 0xF4F0FF, 0xBFABFF, 0x190D37));
+
+    public static readonly IReadOnlyList<ThemeFamily> All = [Blueprint, Evergreen, Graphite, Kiln, RetroNeon, Tidepool, Saffron, Rosewood, Ultraviolet];
     public static ThemeFamily Default => Blueprint;
 
     /// <summary>Finds a family by display name or slug, ignoring case; unknown names give the default.</summary>

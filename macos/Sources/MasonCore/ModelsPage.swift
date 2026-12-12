@@ -365,7 +365,7 @@ public enum PickSizing {
 
     /// The one row that gets BEST FIT: the largest file that sits all on the graphics card at 16k.
     public static func bestFit(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
-        builds.filter { !$0.isProjector && needed(weights: $0.bytes, context: 16384) <= graphics }.max { $0.bytes < $1.bytes }
+        ModelPicks.sized(builds, graphics: graphics)
     }
 
     /// "about 40 tok/s" only from a measured rate here for a file of a similar size (within a quarter), scaled by size.
@@ -461,7 +461,7 @@ public enum ModelPicks {
     /// or F16 releases) that sits on the graphics card at 16k context; nil when none does. Never below Q3_K_M / IQ3_M,
     /// so a model that only fits at IQ1/IQ2/Q2 is left out.
     public static func sized(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
-        let models = builds.filter { !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
+        let models = builds.filter { $0.bytes > 0 && !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
         let fitting = models.filter { PickSizing.needed(weights: $0.bytes, context: 16384) <= graphics }
         for quant in quality { if let build = fitting.filter({ $0.quant == quant }).max(by: { $0.bytes < $1.bytes }) { return build } }
         return fitting.max { $0.bytes < $1.bytes }
@@ -519,7 +519,7 @@ public enum ModelPicks {
         var fitting: [ModelPick] = []
         for candidate in candidates {
             let builds = candidate.hubBuilds
-            guard candidate.declared?.toolCalls == true, let build = sized(builds, graphics: graphics) else { continue }
+            guard candidate.declared?.toolCalls == true, (candidate.declared?.contextTrain ?? 16384) >= 16384, let build = sized(builds, graphics: graphics) else { continue }
             let fit = PickSizing.fit(weights: build.bytes, graphics: graphics, memory: memory, maxContext: candidate.declared?.contextTrain)
             fitting.append(ModelPick(kind: .balanced, repository: candidate.id, name: name(candidate.id), build: build, projector: projector(builds),
                                      fit: fit, toolCalls: true, thinking: candidate.declared?.reasoning == true, downloads: candidate.downloads))

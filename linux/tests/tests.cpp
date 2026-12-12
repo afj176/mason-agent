@@ -160,6 +160,15 @@ static ModelReply say(const std::string& text) {
 }
 
 static void test_workspace() {
+    {
+        Sandbox tree;
+        for (const auto& name : {"src/z.txt", "src/a.txt", "src/.env", "src/m.txt"}) tree.write(name, "");
+        fs::create_symlink(tree.project / "src/z.txt", tree.project / "src/b.txt");
+        const Workspace workspace(tree.project.string());
+        const auto first = workspace.files("src", 2);
+        CHECK(first.truncated && first.paths == (std::vector<std::string>{"src/a.txt", "src/m.txt"}));
+        CHECK(!workspace.files("src", 3).truncated);
+    }
     Sandbox box;
     Workspace workspace(box.project.string());
     CHECK_THROWS(workspace.resolve("../outside.txt"));
@@ -1445,10 +1454,19 @@ static void test_extra_tools() {
         CHECK(script::run({"exec", "--workspace", root, "--prompt", "What does add do?", "--profile", (box.home / "runs").string()}, collect, &model) == 0);
         std::vector<std::string> types;
         for (const json& event : events) types.push_back(event["type"].get<std::string>());
-        CHECK(types == (std::vector<std::string>{"run.started", "tool.result", "tool.result", "run.finished"}));
-        if (events.size() == 4) {
-            CHECK(events[0]["data"]["mode"] == "ask" && events[1]["data"]["tool"] == "read_file" && events[3]["data"]["answer"] == "It subtracts.");
+        CHECK(types == (std::vector<std::string>{"run.started", "tool.result", "tool.result", "run.checks", "run.finished"}));
+        if (events.size() == 5) {
+            CHECK(events[0]["data"]["mode"] == "ask" && events[1]["data"]["tool"] == "read_file" && events.back()["data"]["answer"] == "It subtracts.");
+            CHECK(events[3]["data"]["paths"] == json::array());
+            CHECK(events[3]["data"]["approvalsUnavailable"] == 0);
         }
+        events.clear();
+        model.replies = {say("Done.")};
+        CHECK(script::run({"exec", "--fail-on-approval", "--edits", "--reasoning", "off", "--workspace", root, "--prompt", "Check it", "--profile", (box.home / "runs").string()}, collect, &model) == 0);
+        const auto& offered = model.seen_tools.back();
+        CHECK(std::find(offered.begin(), offered.end(), "run_command") == offered.end());
+        CHECK(std::find(offered.begin(), offered.end(), "write_file") != offered.end());
+        CHECK(script::run({"exec", "--reasoning", "invalid", "--workspace", root, "--prompt", "x", "--profile", (box.home / "runs").string()}, collect, &model) == 1);
         CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n");  // without --auto the run only reads
         events.clear();
         CHECK(script::run({"exec", "--workspace", root, "--prompt", "x", "--profile", (box.project / "journal").string()}, collect, &model) == 1);  // the journal may not be inside the project
@@ -1808,6 +1826,7 @@ static void test_extra_tools() {
                 after_edit = after_edit || (message.role == "tool" && message.content.find("The hook lint (afterEdit) failed") != std::string::npos);
                 gate = gate || (message.role == "user" && message.content.find("The hook gate (beforeVerify) failed") != std::string::npos);
             }
+            CHECK(session.verification == "Project verification passed");
             CHECK(after_edit);  // an afterEdit hook's failure is on the edit's result
             CHECK(gate);        // a failed gate goes back to the model
             CHECK(session.state == "Completed" && session.turns.back().answer == "Fixed.");
@@ -1820,7 +1839,9 @@ static void test_extra_tools() {
             model.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a - b\n"}}), say("Done."), say("Done."), say("Done."), say("Done.")};
             Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
             agent.set_hooks_need_sandbox(false);
+            stuck.commit_after_run = true;
             agent.run(stuck, "Fix add");
+            CHECK(stuck.verification == "Project verification failed");
             const auto handed = std::count_if(stuck.messages.begin(), stuck.messages.end(), [](const ChatMessage& m) { return m.role == "user" && m.content.find("The hook gate (beforeVerify) failed") != std::string::npos; });
             CHECK(stuck.state == "Completed" && handed == 1 && model.replies.size() == 2);
         }
@@ -3264,7 +3285,7 @@ static void test_dismissed_notes() {
 }
 
 static void test_theme_families() {
-    CHECK(theme::families().size() == 5);
+    CHECK(theme::families().size() == 9);
     CHECK(theme::default_family().name == "Blueprint");
     CHECK(theme::find("retro-neon").name == "Retro Neon");
     CHECK(theme::find("KILN").name == "Kiln");
@@ -6204,6 +6225,9 @@ static models_view::Machine card_machine(double gib) {
 static void test_models_page_picks() {
     using namespace models_view;
     const Machine machine = card_machine(24);  // about 22.6 GB models can use
+    Machine busy = machine;
+    busy.gpu_used = 23 * kGiB;
+    CHECK(usable_bytes(busy) == 0);
     CHECK(gb_text(usable_bytes(machine)) == "22.6 GB" && gb_text(0.5 * kGiB) == "512 MB" && k_text(65536) == "64k" && tokens_text(16384) == "16,384 tokens");
     // Sizing: the largest build that fits all on the card with a 16k context; picture readers are never picked.
     HubRepository mid{"Qwen/Mid-GGUF", "main", "apache-2.0", false, {{"Mid-Q4_K_M.gguf", static_cast<int64_t>(9 * kGiB), ""}, {"Mid-Q8_0.gguf", static_cast<int64_t>(16 * kGiB), ""}, {"mmproj-Mid-F16.gguf", static_cast<int64_t>(2 * kGiB), ""}}};
@@ -6438,6 +6462,11 @@ static void test_models_page_coding_test() {
     step("run_command", "denied");
     step("write_file", "completed");
     step("run_checks", "running");
+    session.turns.emplace_back();
+    session.state = "Stopped";
+    CHECK(!score(session, 4, 4, 100).finished);
+    session.state = "Completed";
+    CHECK(!score(session, 4, 4, 1200).finished);
     const TestRecord scored = score(session, 3, 4, 250);
     CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 1 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
     CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
@@ -6705,6 +6734,13 @@ static void test_keep_and_undo() {
         shell::run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m start", Workspace(repo.project.string()), false, 20);
         shell::run("git config user.email t@t && git config user.name t", Workspace(repo.project.string()), false, 20);
         SessionStore repo_store(repo.home);
+        Session malformed = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
+        malformed.commit_after_run = true;
+        ScriptedModel invalid;
+        invalid.replies = {call("write_file", {{"path", "broken.json"}, {"content", "{"}}), say("Done."), say("Still broken.")};
+        Agent(repo_store, invalid, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(malformed, "Write a result");
+        CHECK(malformed.verification == "Invalid JSON after editing: broken.json");
+        CHECK(shell::run("git rev-list --count HEAD", Workspace(repo.project.string()), false, 20).output.find("1") == 0);
         Session committing = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
         committing.commit_after_run = true;
         ScriptedModel model;
@@ -6714,6 +6750,22 @@ static void test_keep_and_undo() {
         // The message comes from the run's answer and files (agent-loop.md §10): "Done." says too little, so the files.
         CHECK(log.output.find("Add hello.txt") != std::string::npos && log.output.find("hello.txt") != std::string::npos);
         CHECK(!committing.turns.back().started.empty() && !committing.turns.back().finished.empty());
+        const Workspace project(repo.project.string());
+        policies::command("hooks on", project, repo.home);
+        for (const auto& [command, expected] : std::vector<std::pair<std::string, std::string>>{
+                 {"exit 1", "failed"}, {"touch side.txt", "stale or incomplete"}, {"true", "passed"}}) {
+            repo.write("mason.workflows.json", json{{"version", 1}, {"workflows", {{"gate", {
+                {"executable", "sh"}, {"arguments", {"-c", command}}, {"beforeVerify", true}}}}}}.dump());
+            Session run = repo_store.create(project.root(), Permission::Auto);
+            run.commit_after_run = true;
+            ScriptedModel author;
+            author.replies = {call("write_file", {{"path", expected + ".txt"}, {"content", "result"}}), say("Done."), say("Still broken.")};
+            Agent agent(repo_store, author, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+            agent.set_hooks_need_sandbox(false);
+            agent.run(run, "Write a result");
+            CHECK(run.state == "Completed" && run.verification == "Project verification " + expected);
+            CHECK(trim(shell::run("git rev-list --count HEAD", project, false, 10).output) == (expected == "passed" ? "3" : "2"));
+        }
     }
 }
 
@@ -8674,6 +8726,7 @@ static void test_sandbox_escapes() {
         sandbox::Policy policy = sandbox::policy_for(root);
         const auto refused = sandbox::refused_paths("mkdir: cannot create directory '" + home + "/.mason-npm-test': Read-only file system\ncp: " + root + "/a: Permission denied\n", policy);
         CHECK(refused == (std::vector<std::string>{home + "/.mason-npm-test"}));
+        CHECK(sandbox::refused_paths("mkdir: cannot create directory \xe2\x80\x98" + home + "/.mason-npm-test\xe2\x80\x99: Read-only file system", policy) == refused);
         // The refusal counts because the failure names it (agent-loop.md §13).
         const auto blocked = step_out::cause("npm ci", "exit 1\nmkdir: cannot create directory '" + home + "/.mason-npm-test': Read-only file system", root, refused);
         CHECK(blocked && blocked->folder == home + "/.mason-npm-test" &&
@@ -8867,8 +8920,8 @@ static void test_sandbox_escapes() {
             fs::create_directories(real_keys);
             std::ofstream(real_keys / "id_test") << "key-secret";
             fs::create_directory_symlink(real_keys, ssh, ignored);
-            const CommandResult keys = ran("cat ~/.ssh/id_test; cat " + shell::quote((real_keys / "id_test").string()));
-            CHECK(!ignored && keys.output.find("key-secret") == std::string::npos);
+            const CommandResult keys = ran("echo sandbox-started; cat ~/.ssh/id_test; cat " + shell::quote((real_keys / "id_test").string()));
+            CHECK(!ignored && keys.output.find("sandbox-started") != std::string::npos && keys.output.find("key-secret") == std::string::npos);
             fs::remove(ssh, ignored);
             fs::remove_all(real_keys, ignored);
         }
@@ -10010,6 +10063,11 @@ static void test_agent_loop() {
         Agent(store, model, yes, quiet).run(session, "Append");
         const std::vector<FileChange>& changes = session.turns.back().changes;
         CHECK(changes.size() == 1 && changes[0].path == "calc.py" && changes[0].by_command && changes[0].before && *changes[0].before == original);
+        model.replies = {call("write_file", {{"path", "made.txt"}, {"content", "first"}}),
+                         call("run_shell", {{"command", "printf made > made.txt"}}), say("Updated.")};
+        Agent(store, model, yes, quiet).run(session, "Update");
+        const auto& mixed = session.turns.back().changes;
+        CHECK(mixed.size() == 1 && mixed.front().by_command && mixed.front().after == "made" && !mixed.front().before);
     }
 
     // §10 Also commit after each run: the run's files (its commands' too), Mason's version only, a message from the answer.

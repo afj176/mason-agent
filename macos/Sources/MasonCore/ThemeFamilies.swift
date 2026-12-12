@@ -19,7 +19,7 @@ public struct ThemeFamily: Equatable, Hashable, Identifiable, Sendable {
     public var slug: String { name.lowercased().replacingOccurrences(of: " ", with: "-") }
 }
 
-/// The five approved theme families, the same values as the Windows app (Mason.Code.ThemeFamilies).
+/// The theme families, the same values as the Windows app (Mason.Code.ThemeFamilies).
 /// The Mac app derives every brand colour from them; the CLI uses each family's accent.
 public enum ThemeFamilies {
     public static let blueprint = ThemeFamily(name: "Blueprint",
@@ -38,7 +38,20 @@ public enum ThemeFamilies {
         light: ThemeTokens(0xF7F0FE, 0xEEE2FA, 0xEDE0F9, 0xE1D3F2, 0x281132, 0x8F267B, 0xFFFFFF),
         dark: ThemeTokens(0x191126, 0x271835, 0x2A1937, 0x352146, 0xFFF4FF, 0xDD8BC8, 0x191126))
 
-    public static let all: [ThemeFamily] = [blueprint, evergreen, graphite, kiln, retroNeon]
+    public static let tidepool = ThemeFamily(name: "Tidepool",
+        light: ThemeTokens(0xEFF9FA, 0xDDF0F2, 0xD8EBEE, 0xBBD9DE, 0x0D3039, 0x00616B, 0xFFFFFF),
+        dark: ThemeTokens(0x091D25, 0x102E38, 0x15343F, 0x254953, 0xE1FAFC, 0x57E1D6, 0x062127))
+    public static let saffron = ThemeFamily(name: "Saffron",
+        light: ThemeTokens(0xFFFAE8, 0xF6EFD2, 0xF3EBC9, 0xE1D4A6, 0x302907, 0x704900, 0xFFFFFF),
+        dark: ThemeTokens(0x1A190F, 0x292717, 0x302D1B, 0x474126, 0xFFF7D9, 0xFFD350, 0x221B05))
+    public static let rosewood = ThemeFamily(name: "Rosewood",
+        light: ThemeTokens(0xFFF5F6, 0xF8E5E9, 0xF4DFE5, 0xE6C5CF, 0x361622, 0x972047, 0xFFFFFF),
+        dark: ThemeTokens(0x211319, 0x341C25, 0x3B212B, 0x553441, 0xFFEFF3, 0xFF94AE, 0x290B16))
+    public static let ultraviolet = ThemeFamily(name: "Ultraviolet",
+        light: ThemeTokens(0xF7F6FF, 0xEDE9FF, 0xE8E4FB, 0xD2CBEE, 0x211A43, 0x5933AE, 0xFFFFFF),
+        dark: ThemeTokens(0x120F20, 0x201B34, 0x27203D, 0x3A3156, 0xF4F0FF, 0xBFABFF, 0x190D37))
+
+    public static let all: [ThemeFamily] = [blueprint, evergreen, graphite, kiln, retroNeon, tidepool, saffron, rosewood, ultraviolet]
     public static var `default`: ThemeFamily { blueprint }
 
     /// The family with this display name or slug, ignoring case; nil for an unknown name.

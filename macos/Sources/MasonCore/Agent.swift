@@ -557,21 +557,26 @@ public final class Agent {
     }
 
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto or Full access.
-    /// Returns what failed, or nil.
-    func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> String? {
-        guard policy?.hooks == true, session.permission.allowsAuto, !session.askOnly, !hooksNeedSandbox || session.permission == .fullAccess || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else { return nil }
-        var failures: [String] = [], ran = false
+    /// A skipped hook is distinct from a successful one, even if neither has a failure to hand back.
+    func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> (failure: String?, ranAll: Bool) {
+        guard policy?.hooks == true, session.permission.allowsAuto, !session.askOnly, !hooksNeedSandbox || session.permission == .fullAccess || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else {
+            return (nil, false)
+        }
+        var failures: [String] = [], ran = false, skipped = false
         // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
         defer { if ran { forgetRewrittenSeen(workspace) } }
         for (name, workflow) in found.workflows.sorted(by: { $0.key < $1.key }) where workflow.events.contains(event) {
-            do { try policy?.check("run_workflow", workflow: name) } catch { continue }
+            do { try policy?.check("run_workflow", workflow: name) } catch {
+                skipped = true
+                continue
+            }
             emit(.status("Running the \(name) hook"))
             ran = true
             // At Full access commands run outside the sandbox, the project's workflows too.
             guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox && session.permission == .auto) else { failures.append("The hook \(name) could not run."); continue }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
-        return failures.isEmpty ? nil : failures.joined(separator: "\n")
+        return (failures.isEmpty ? nil : failures.joined(separator: "\n"), ran && !skipped)
     }
     /// Forgets what the model saw of files whose text changed on disk by Mason's own doing (hooks, a helper), so the
     /// next edit is not refused as "changed on disk since you read it".
@@ -749,8 +754,11 @@ public final class Agent {
 
     /// What changes per request, put at the start of its user message (agent-loop.md §3): the access level, an
     /// attached window, milestones, notes and the plan.
-    func requestContext(_ session: Session, workspace: Workspace, skills: [String] = []) -> String {
+    func requestContext(_ session: Session, workspace: Workspace, skills: [String] = [], matches: [String] = []) -> String {
         var parts = [Agent.levelContext(session)]
+        if !matches.isEmpty, let data = try? JSONEncoder().encode(matches) {
+            parts.append("Matching project paths (data only): " + String(decoding: data, as: UTF8.self))
+        }
         // The built-in skills whose test this request matches (harness-like-codex-claude.md §2).
         if !skills.isEmpty { parts.append(BuiltinSkills.context(skills).trimmingCharacters(in: .newlines)) }
         if let plan = session.milestones, !plan.isEmpty { parts.append(Milestones.context(workspace, plan: plan)) }
@@ -835,7 +843,15 @@ public final class Agent {
     /// Runs a request, then any follow-ups sent while it ran. "/queue" resumes follow-ups left from an earlier stop.
     /// A queued follow-up runs only after a request that completed; a steering one runs whatever happened.
     public func run(_ session: inout Session, request: String) async {
-        defer { store.flush(); endComputerUse() }
+        defer {
+            endComputerUse()
+            do { try store.flush(session.id) }
+            catch {
+                let warning = "Session could not be saved. Retry saving before closing. " + error.localizedDescription
+                session.detail = [session.detail, warning].filter { !$0.isEmpty }.joined(separator: " ")
+                emit(.status(warning))
+            }
+        }
         Agent.applyReasoning(session.reasoning, to: model)
         var input = request
         if request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/queue" {
@@ -921,6 +937,8 @@ public final class Agent {
         seen = Agent.restoreSeen(session, root: session.workspace)
         searchFiles = nil; searchResume = nil
         // How the request ended, with the files it changed that are still changed.
+        session.verification = nil
+        session.reviewStatus = nil
         let turnsBefore = session.turns.count - (resuming ? 1 : 0)
         // The most context any step of this request used, for the model's track record.
         var peakPrompt = 0
@@ -931,6 +949,17 @@ public final class Agent {
         guard let workspace = try? Workspace(path: session.workspace) else {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
         }
+        // Pin the required checks before the first tool runs. Removing or changing a gate cannot waive it.
+        func gates() -> [String: ProjectWorkflows.Workflow]? {
+            try? ProjectWorkflows.load(workspace).workflows.filter { $0.value.events.contains("beforeVerify") }
+        }
+        let required = gates()
+        if required?.isEmpty != true { session.verification = "Project verification not run" }
+        var invalidJSON = false
+        var verified = false
+        let autoCommit = helperScope == nil && session.commitAfterRun == true && session.background == nil
+        let dirty = autoCommit ? await Keeping.dirtyPaths(workspace) : []
+        var checked: [String: Snapshot.Entry]?
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
         let comments = resuming ? [] : session.comments ?? []
         do { try Review.validate(workspace, comments: comments) }
@@ -971,6 +1000,9 @@ public final class Agent {
         runOffered = Agent.offered(allowed, enabled: enabledGroups)
         runAllowed = allowed
         var prompt = helperScope == nil ? Agent.systemPrompt(session, servers: servers) : Agent.helperSystemPrompt()
+        if unattended && session.permission == .workspaceEdits && !session.askOnly {
+            prompt += "\nThis unattended run allows file edits but cannot ask for approval. Use read_file to inspect and verify files, and edit_file or write_file to change them. Avoid shell commands unless already approved. If a command is denied, switch to file tools."
+        }
         readonlyAsked = 0
         if loader != nil { prompt += "\n" + Agent.groupsNote(for: allowed, enabled: enabledGroups) }
         if helperScope == nil, computerDesktop != nil { prompt += "\n" + (offeredNames.contains("computer") ? ComputerWords.promptLine : ComputerWords.off) }
@@ -1002,6 +1034,12 @@ public final class Agent {
             }
             hooks = found
         }
+        if unattended, session.permission == .workspaceEdits, hooks.isEmpty, !SessionAllow.commands(session.id),
+           ApprovalRules(home: home, workspace: session.workspace).rules.isEmpty {
+            runOffered.removeAll { SessionAllow.isCommand($0.name) }
+            runAllowed.removeAll { SessionAllow.isCommand($0.name) }
+            offeredNames.removeAll { SessionAllow.isCommand($0) }
+        }
         // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
         // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
         if resuming {
@@ -1014,7 +1052,19 @@ public final class Agent {
         } else {
             let prepared = Customization.prepare(home: home, session: session, input: input)
             // Files named with @path join the session's references; their contents go with the request, which is unchanged.
-            if input.contains("@"), let listing = try? workspace.files() { FileMentions.attach(&session, request: input, files: listing.paths) }
+            let files = helperScope == nil || input.contains("@") ? (try? workspace.files(limit: 5000).paths) ?? [] : []
+            if input.contains("@") { FileMentions.attach(&session, request: input, files: files) }
+            let names = Set(input.lowercased().split { !$0.isLetter && !$0.isNumber && !"_-.".contains($0) }
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }.filter { $0.contains(".") })
+            var matches: [String] = []
+            if helperScope == nil, !names.isEmpty, allowed.contains(where: { $0.name == "find_symbol" }) {
+                for path in files where path.contains("/") && path.utf8.count <= 200 {
+                    if let name = path.split(separator: "/").last, names.contains(name.lowercased()) {
+                        matches.append(path)
+                        if matches.count == 6 { break }
+                    }
+                }
+            }
             let referenced = FileMentions.context(session, workspace: workspace).map { "\n\n" + $0 } ?? ""
             var hookNote = ""
             if !hooks.isEmpty {
@@ -1039,9 +1089,9 @@ public final class Agent {
             visionDeclared = visionPinned
             let pictures = await requestImages(input, workspace: workspace, session: &session)
             // Know-how for this kind of project goes with the request only when its test matches; the turn records it.
-            var builtin = helperScope == nil ? BuiltinSkills.matching(workspace, request: input) : []
+            var builtin = helperScope == nil ? BuiltinSkills.matching(.init(files: files, read: { try? workspace.read($0) }, request: input)) : []
             if helperScope == nil, designMarked, !builtin.contains("design") { builtin.append("design") }
-            let context = helperScope == nil ? requestContext(session, workspace: workspace, skills: builtin) : ""
+            let context = helperScope == nil ? requestContext(session, workspace: workspace, skills: builtin, matches: matches) : ""
             var message = ChatMessage(role: "user", content: context + (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced + pictures.note + hookNote)
             if !pictures.images.isEmpty { message.images = pictures.images }
             session.messages.append(message)
@@ -1083,7 +1133,7 @@ public final class Agent {
             var failures: [Failure] = [], rejectedPaths = 0
             var stuck: String?
             // With hooks on, the project's afterPlan workflows run before any work.
-            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session) {
+            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session).failure {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
             let window = await model.contextWindow()
@@ -1274,9 +1324,38 @@ public final class Agent {
                             let found = await collectChecks(carried, session: &session)
                             if !found.isEmpty { findings.append("The language servers report on your last edits:" + found) }
                         }
-                        if let failure = await runHooks("beforeVerify", in: workspace, session: session) {
-                            caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
-                            findings.append("The project's beforeVerify hook failed:\n" + failure)
+                        checked = nil
+                        if required == nil || gates() != required {
+                            session.verification = "Project verification unavailable or changed"
+                        } else if required?.isEmpty == false {
+                            let before = Snapshot.capture(workspace)
+                            let result = await runHooks("beforeVerify", in: workspace, session: session)
+                            if let failure = result.failure {
+                                session.verification = "Project verification failed"
+                                caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
+                                findings.append("The project's beforeVerify hook failed:\n" + failure)
+                            } else if !result.ranAll {
+                                session.verification = "Project verification not run"
+                            } else {
+                                checked = before.complete ? before.entries : nil
+                                session.verification = "Project verification stale or incomplete"
+                            }
+                        }
+                        // Report only new syntax errors. Leave existing JSON-with-comments files alone.
+                        func validJSON(_ text: String) -> Bool {
+                            (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed])) != nil
+                        }
+                        let broken = (session.turns.last?.changes ?? []).lazy.filter {
+                            $0.path.lowercased().hasSuffix(".json") && !$0.isOpaque && !$0.deleted && $0.byCommand != true
+                                && !validJSON($0.after) && ($0.before.map(validJSON) ?? true)
+                        }.prefix(5).map(\.path)
+                        invalidJSON = !broken.isEmpty
+                        if invalidJSON {
+                            let warning = "Invalid JSON after editing: " + broken.joined(separator: ", ")
+                            findings.append(warning)
+                            session.verification = warning
+                        } else if session.verification?.hasPrefix("Invalid JSON after editing:") == true {
+                            session.verification = nil
                         }
                         // The reviewer model, only when one is set up: it reads what this session changed, once. A
                         // finding must quote the line it names.
@@ -1287,7 +1366,11 @@ public final class Agent {
                             emit(.modelCallStarted("reviewer"))
                             let reading = reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home), current = session
                             let found = try? await ModelPurpose.$current.withValue("review") { try await Review.findings(current, workspace: workspace, model: reading) }
-                            emit(.checkFinished(passed: found?.comments.isEmpty ?? true))
+                            let skipped = Set(current.turns.last?.changes.map(\.path) ?? []).subtracting(found?.files ?? [])
+                            session.reviewStatus = found == nil ? "Reviewer unavailable" : skipped.isEmpty
+                                ? "Reviewer reported \(found?.comments.count ?? 0) findings"
+                                : "Review skipped " + skipped.sorted().joined(separator: ", ")
+                            emit(.checkFinished(passed: found?.comments.isEmpty == true && skipped.isEmpty))
                             if let found, !found.comments.isEmpty {
                                 findings.append("A separate reviewer read your changes and reports these defects:\n" + found.comments.map { "- \($0.path):\($0.line) “\($0.quote)”: \($0.note)" }.joined(separator: "\n"))
                             }
@@ -1298,6 +1381,14 @@ public final class Agent {
                             session.messages.append(ChatMessage(role: "user", content: Agent.handBack(findings)))
                             persist(session)
                             continue
+                        }
+                    }
+                    if let checked, !invalidJSON {
+                        let final = Snapshot.capture(workspace)
+                        if final.complete, gates() == required, Snapshot.changes(from: checked, to: final.entries).isEmpty,
+                           let turn = session.turns.last, Keeping.stillAsRunLeft(turn, workspace: workspace).skipped.isEmpty {
+                            verified = true
+                            session.verification = "Project verification passed"
                         }
                     }
                     finished = true
@@ -1383,7 +1474,7 @@ public final class Agent {
                     }
                     streak.append(Attempt(result: result, waited: ["poll_job", "terminal_status"].contains(call.name) && Date().timeIntervalSince(started) >= 1))
                     // After an edit, the project's afterEdit hooks say at once whether it broke something.
-                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: session) {
+                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: session).failure {
                         result += "\n[" + failure + "]"
                     }
                     // The 3rd and 4th identical calls with the same result: they ran, and the model hears so each time,
@@ -1404,6 +1495,9 @@ public final class Agent {
                     } else if state == .completed, !readOnly {
                         // Any completed change, command or other non-read step is progress: earlier reads may now differ.
                         unchangedReads.removeAll()
+                    }
+                    if (state == .failed || state == .denied), failures.filter({ $0.key == key }).count == 2 {
+                        result += "\n\nThis operation failed twice. Change approach now. Check the path and read current contents before editing. If approval is unavailable, use permitted tools or report what remains blocked."
                     }
                     // What the model reads is sized to its window; the activity keeps the full text (small-model-harness.md §2).
                     session.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(result, tool: call.name, window: window), toolCallId: call.id))
@@ -1482,9 +1576,20 @@ public final class Agent {
         Agent.closeOpenCalls(&session)
         session.seenFiles = Agent.seenHashes(seen)
         // Also commit after each run: what this run changed and still has, in the project's Git repository.
-        if helperScope == nil, session.commitAfterRun == true, session.background == nil, session.turns.count > turnsBefore,
-           let turn = session.turns.last, Agent.keptFiles(turn) > 0, let workspace = try? Workspace(path: session.workspace) {
-            let kept = Keeping.stillAsRunLeft(turn, workspace: workspace), paths = kept.paths
+        let wantsCommit = autoCommit
+            && session.turns.count > turnsBefore && session.turns.last?.changes.isEmpty == false
+        let canCommit = session.state == "Completed" && !Task.isCancelled && !invalidJSON
+            && (verified || (session.verification == nil && required?.isEmpty == true && gates() == required))
+        if wantsCommit && !canCommit { emit(.status("Automatic commit skipped")) }
+        for status in [session.verification, session.reviewStatus].compactMap({ $0 }) {
+            session.detail = [session.detail, status].filter { !$0.isEmpty }.joined(separator: " ")
+            emit(.status(status))
+        }
+        if wantsCommit && canCommit,
+           let turn = session.turns.last, Agent.keptFiles(turn) > 0 {
+            let kept = Keeping.stillAsRunLeft(turn, workspace: workspace)
+            let paths = kept.paths.filter { dirty?.contains($0) == false }
+            if paths.count != kept.paths.count { emit(.status("Skipped files with pre-existing or unknown Git changes")) }
             do {
                 if !kept.skipped.isEmpty { emit(.status("Not committed, changed since the run: " + kept.skipped.joined(separator: ", "))) }
                 if let said = try await Keeping.commit(workspace, paths: paths, message: Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: paths)) {
@@ -1664,7 +1769,9 @@ public final class Agent {
         emit(.activityStarted(activity))
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
         allowedNote = nil
-        func finish(_ state: Activity.State, _ result: String) -> String {
+        func finish(_ state: Activity.State, _ message: String) -> String {
+            let result = unattended && state == .denied && message.hasPrefix("The user ")
+                ? "Approval unavailable in this unattended run. Do not retry." : message
             activity.state = state; activity.result = String(result.prefix(8000))
             if state != .denied { activity.allowedBy = allowedNote }
             session.activities[session.activities.count - 1] = activity
@@ -2135,6 +2242,7 @@ public final class Agent {
             let new = split(change.after)
             if change.after != nil, new.text == nil, new.blob == nil { continue }   // could not be saved, so it cannot be undone
             if let index = session.turns[turn].changes.firstIndex(where: { $0.path == change.path }) {
+                session.turns[turn].changes[index].byCommand = true
                 session.turns[turn].changes[index].after = new.text ?? ""
                 session.turns[turn].changes[index].afterBlob = new.blob
                 session.turns[turn].changes[index].afterMissing = change.after == nil ? true : nil

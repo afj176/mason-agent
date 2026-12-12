@@ -1347,6 +1347,16 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         return false;
     }, false);
     Glib::wrap(GTK_WINDOW(window_), true)->add_controller(shortcuts);
+    controller_.save_failed.connect([this](const std::string& id, const std::string& reason) {
+        AdwToast* toast = adw_toast_new(reason.c_str());
+        adw_toast_set_timeout(toast, 0);
+        adw_toast_set_button_label(toast, "Retry save");
+        auto* retry = new std::function<void()>([this, id] { controller_.retry_save(id); });
+        g_signal_connect_data(toast, "button-clicked", G_CALLBACK(+[](AdwToast*, gpointer data) {
+            (*static_cast<std::function<void()>*>(data))();
+        }), retry, +[](gpointer data, GClosure*) { delete static_cast<std::function<void()>*>(data); }, GConnectFlags(0));
+        adw_toast_overlay_add_toast(toasts_, toast);
+    });
     controller_.notice.connect([this](const std::string& message) {
         // Several lines do not fit a toast: a command's answer is shown in a dialog, where it can be read and copied.
         const size_t first = message.find('\n');

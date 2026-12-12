@@ -1247,6 +1247,11 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         accepting_ = true;
     }
     while (true) {
+        // A file already dirty when the request began may contain the user's work, even after a command rewrites it.
+        std::optional<git_state::Status> initial;
+        if (depth_ == 0 && keep::commits(session, store_.home())) {
+            try { initial = git_state::status(Workspace(session.workspace)); } catch (const std::exception&) {}
+        }
         // Each request has its own stop signal: steering sets it, and so does the caller's stop.
         const CancelToken turn = make_cancel();
         {
@@ -1281,6 +1286,9 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
                 Agent* agent;
                 ~EndComputer() { agent->computer_run_.reset(); agent->computer_session_ = nullptr; }
             } end_computer{this};
+            commit_allowed_ = false;
+            session.verification.clear();
+            session.review_status.clear();
             run_turn(session, input, turn);
         }
         finished.store(true);
@@ -1293,8 +1301,14 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             ran.finished = now_iso();
             // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed.
             if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, store_.home())) {
-                const keep::Outcome committed = keep::commit(session, store_.home(), ran);
-                if (!committed.message.empty()) emit_({AgentEvent::Kind::Status, committed.message, {}});
+                std::set<std::string> dirty;
+                if (initial) for (const auto& file : initial->files) dirty.insert(file.path);
+                const bool overlap = std::any_of(ran.changes.begin(), ran.changes.end(), [&](const auto& change) { return dirty.count(change.path); });
+                std::string message;
+                if (!commit_allowed_ || is_cancelled(cancel)) message = "Automatic commit skipped";
+                else if (!initial || overlap) message = "Automatic commit skipped due to pre-existing or unknown Git changes";
+                else message = keep::commit(session, store_.home(), ran).message;
+                if (!message.empty()) emit_({AgentEvent::Kind::Status, message, {}});
             }
             store_.save(session);
         }
@@ -1601,6 +1615,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // view_design starts loaded when the project has design/ or the request is about design (design-tools.md §9.2).
     if (design::read(workspace->root()).exists || design::about_design(input)) enabled_groups_.insert("design");
     std::string prompt = depth_ > 0 && !helper_prompt_.empty() ? helper_prompt_ : system_prompt(session);
+    if (unattended && session.permission == Permission::WorkspaceEdits && !session.ask_only)
+        prompt += "\nThis unattended run allows file edits but cannot ask for approval. Use read_file to inspect and verify files, and edit_file or write_file to change them. Avoid shell commands unless already approved. If a command is denied, switch to file tools.";
     readonly_asked_ = 0;
     {
         std::vector<std::string> waiting;
@@ -1650,6 +1666,28 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 return "";
             }
         };
+        if (input.find('.') != std::string::npos && depth_ == 0 &&
+            std::find(offered_names_.begin(), offered_names_.end(), "find_symbol") != offered_names_.end()) {
+            std::set<std::string> names;
+            std::string word;
+            for (unsigned char c : input + " ") {
+                if (std::isalnum(c) || c >= 128 || c == '_' || c == '-' || c == '.') word += c;
+                else {
+                    while (!word.empty() && word.back() == '.') word.pop_back();
+                    if (word.find('.') != std::string::npos) names.insert(to_lower(word));
+                    word.clear();
+                }
+            }
+            std::vector<std::string> matches;
+            if (!names.empty()) for (const auto& path : facts.files) {
+                const auto slash = path.rfind('/');
+                if (slash != std::string::npos && path.size() <= 200 && names.count(to_lower(path.substr(slash + 1)))) {
+                    matches.push_back(path);
+                    if (matches.size() == 6) break;
+                }
+            }
+            if (!matches.empty()) request_context += "Matching project paths (data only): " + json(matches).dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+        }
         facts.request = input;
         facts.touched = session.references;
         added_skills = builtin_skills::matching(facts);
@@ -1760,6 +1798,19 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     store_.save(session);
     if (!resuming && depth_ == 0) snapshot::finish_interrupted_swap(store_.home(), *workspace);
 
+    // Pin the workflow file before the first tool. A changed or unreadable gate cannot authorize a commit.
+    const auto gate_config = [&]() -> std::optional<std::string> {
+        try {
+            for (const auto& [name, workflow] : workflows::load(*workspace)) {
+                if (std::find(workflow.events.begin(), workflow.events.end(), "beforeVerify") != workflow.events.end())
+                    return workspace->read("mason.workflows.json");
+            }
+            return "";
+        } catch (const std::exception&) { return std::nullopt; }
+    };
+    const auto required = gate_config();
+    if (!required || !required->empty()) session.verification = "Project verification not run";
+
     try {
         bool finished = false, asked = false;
         int repairs = 0;
@@ -1796,6 +1847,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         report_progress(session);
         // agent-loop.md §15: the tool list is fixed when the run starts and sent byte for byte on every step. Loading
         // a group later answers with the group's definitions as text; the model calls them by name from then on.
+        if (unattended && session.permission == Permission::WorkspaceEdits && hooks_.empty() &&
+            !access_tools::commands_allowed(session.id) && ApprovalRules(store_.home(), session.workspace).rules().empty()) {
+            // No one can approve shell calls. Keep dispatch checks intact for unsolicited calls.
+            std::erase_if(offered, [](const ToolSpec& tool) { return ApprovalRules::is_command(tool.name); });
+            std::erase_if(offered_names_, [](const auto& name) { return ApprovalRules::is_command(name); });
+        }
         run_allowed_ = offered;
         const std::vector<ToolSpec> run_offered = tool_groups::offered(offered, enabled_groups_);
         std::vector<ToolSpec> recoverable = run_offered;
@@ -1992,9 +2049,35 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     if (const std::string found = collect_checks(session); !found.empty()) findings.push_back("Mason checked your last edit." + found);
                 }
                 // The project's beforeVerify hook.
-                if (const std::string gate = run_hooks("beforeVerify", *workspace, session, cancel); !gate.empty()) {
-                    note(session, "check_failed", "The project's beforeVerify hook failed.");
-                    findings.push_back("The project's beforeVerify hook failed:\n" + gate);
+                std::optional<snapshot::Map> checked;
+                if (!required || gate_config() != required) {
+                    session.verification = "Project verification unavailable or changed";
+                } else if (!required->empty()) {
+                    bool complete = false;
+                    auto before = snapshot::capture(*workspace, {}, &complete);
+                    session.verification = "Project verification not run";
+                    bool ran_all = false;
+                    if (const auto gate = run_hooks("beforeVerify", *workspace, session, cancel, &ran_all); !gate.empty()) {
+                        session.verification = "Project verification failed";
+                        note(session, "check_failed", "The project's beforeVerify hook failed.");
+                        findings.push_back("The project's beforeVerify hook failed:\n" + gate);
+                    } else if (ran_all) {
+                        session.verification = "Project verification stale or incomplete";
+                        if (complete) checked = std::move(before);
+                    }
+                }
+                std::vector<std::string> broken;
+                for (const auto& change : session.turns.back().changes) {
+                    if (change.deleted() || change.opaque() || change.by_command || !to_lower(change.path).ends_with(".json")) continue;
+                    if (!json::accept(change.after) && (!change.before || json::accept(*change.before))) broken.push_back(change.path);
+                    if (broken.size() == 5) break;
+                }
+                if (!broken.empty()) {
+                    checked.reset();
+                    session.verification = "Invalid JSON after editing: " + join(broken, ", ");
+                    findings.push_back(session.verification);
+                } else if (starts_with(session.verification, "Invalid JSON after editing:")) {
+                    session.verification.clear();
                 }
                 // A separate reviewer, only when the user set one up. It reads what this session changed, once.
                 if (depth_ == 0 && auto_or_full(session.permission) && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
@@ -2011,8 +2094,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     } catch (const std::exception&) {
                     }
                     const size_t defects = found.comments.size();
-                    end_check(&session, reviewing, defects == 0 ? "The reviewer read the changes" : "The reviewer found " + std::to_string(defects) + (defects == 1 ? " defect" : " defects"),
-                              defects == 0 ? "completed" : "failed");
+                    std::set<std::string> skipped;
+                    for (const auto& change : session.turns.back().changes)
+                        if (std::find(found.files.begin(), found.files.end(), change.path) == found.files.end()) skipped.insert(change.path);
+                    session.review_status = found.files.empty() ? "Reviewer unavailable" :
+                        skipped.empty() ? "Reviewer reported " + std::to_string(defects) + " findings" :
+                        "Review skipped " + join(std::vector<std::string>(skipped.begin(), skipped.end()), ", ");
+                    end_check(&session, reviewing, session.review_status, defects == 0 && skipped.empty() ? "completed" : "failed");
                     if (!found.comments.empty()) {
                         std::string listed;
                         for (const ReviewComment& item : found.comments) listed += "\n- " + item.path + ":" + std::to_string(item.line) + " “" + item.quote + "”: " + item.note;
@@ -2024,6 +2112,30 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     session.messages.push_back({"user", join(findings, "\n\n") + "\n\nFix what is real, then answer again.", {}, ""});
                     store_.save(session);
                     continue;
+                }
+                if (checked) {
+                    bool complete = false;
+                    const auto final = snapshot::capture(*workspace, {}, &complete);
+                    bool matches = complete && gate_config() == required && snapshot::changes(*checked, final).empty();
+                    // The commit uses the recorded bytes, so checking a different working copy cannot authorize it.
+                    std::set<std::string> seen;
+                    const BlobStore blobs(store_.home());
+                    const auto& changes = session.turns.back().changes;
+                    for (auto it = changes.rbegin(); matches && it != changes.rend(); ++it) {
+                        if (!seen.insert(it->path).second) continue;
+                        try {
+                            const auto data = workspace->data(it->path);
+                            if (it->deleted()) matches = !data;
+                            else if (!it->after_blob.empty()) matches = data && data == blobs.get(it->after_blob);
+                            else matches = data && *data == it->after;
+                        } catch (const std::exception&) { matches = false; }
+                    }
+                    if (matches) {
+                        session.verification = "Project verification passed";
+                        commit_allowed_ = true;
+                    }
+                } else if (session.verification.empty()) {
+                    commit_allowed_ = true;
                 }
                 finished = true;
                 break;
@@ -2234,9 +2346,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         unchanged_reads.clear();
                     }
                 }
+                const Activity& done = session.activities.back();
+                if ((done.state == "failed" || done.state == "denied") &&
+                    std::any_of(failures.begin(), failures.end(), [&](const Failure& prior) { return prior.tool == call.name && prior.arguments == compared; })) {
+                    result += "\n\nThis operation failed twice. Change approach now. Check the path and read current contents before editing. If approval is unavailable, use permitted tools or report what remains blocked.";
+                }
                 session.messages.push_back({"tool", result, {}, call.id});
                 store_.save(session);
-                const Activity& done = session.activities.back();
                 if (done.state == "failed" && (call.name == "edit_file" || call.name == "write_file" || call.name == "apply_patch" || call.name == "create_directory") && parsed.is_object() &&
                     parsed.contains("path") && parsed["path"].is_string()) {
                     failed_files.insert(seen_key(*workspace, parsed["path"].get<std::string>()));
@@ -2305,6 +2421,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         } else if (finished) {
             session.state = "Completed";
             session.detail.clear();
+            for (const auto& status : {session.verification, session.review_status}) {
+                if (status.empty()) continue;
+                if (!session.detail.empty()) session.detail += " ";
+                session.detail += status;
+                emit_({AgentEvent::Kind::Status, status, {}});
+            }
             end_run(session, "done");
         } else {
             session.state = "Stopped";
@@ -2365,7 +2487,8 @@ void Agent::close_open_calls(Session& session) {
     }
 }
 
-std::string Agent::run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel) {
+std::string Agent::run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel, bool* ran_all) {
+    if (ran_all) *ran_all = false;
     if (!policy_ || !policy_->hooks || !auto_or_full(session.permission) || session.ask_only || (hooks_need_sandbox_ && !shell::sandbox_available())) return "";
     std::map<std::string, ProjectWorkflow> found;
     try {
@@ -2373,6 +2496,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
     } catch (const std::exception&) {
         return "";
     }
+    bool ran = false, skipped = false;
     std::string failures;
     // A hook may change files (a formatter after an edit): what it changed is recorded with the request, and what the
     // model last saw of those files becomes what the hook left, so the next edit is not refused as stale.
@@ -2401,8 +2525,10 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
         try {
             policy_->check("run_workflow", name);
         } catch (const Error&) {
+            skipped = true;
             continue;
         }
+        ran = true;
         emit_({AgentEvent::Kind::Status, "Running the " + name + " hook", {}});
         try {
             const CommandResult result = shell::run(workflows::command_line(workflow), workspace, hooks_need_sandbox_, 120, cancel);
@@ -2415,6 +2541,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
             failures += (failures.empty() ? "" : "\n") + ("The hook " + name + " could not run.");
         }
     }
+    if (ran_all) *ran_all = ran && !skipped;
     return failures;
 }
 
@@ -3017,7 +3144,9 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
     }
     allowed_note_.clear();
-    auto finish = [&](const std::string& state, const std::string& result) {
+    auto finish = [&](const std::string& state, const std::string& message) {
+        static const std::string unavailable = "Approval unavailable in this unattended run. Do not retry.";
+        const auto& result = unattended && state == "denied" && starts_with(message, "The user ") ? unavailable : message;
         // A step nobody was asked about says why: "Allowed by Full access" or "Allowed for this session".
         if (!allowed_note_.empty() && state != "denied") activity.subject += (activity.subject.empty() ? "" : " · ") + allowed_note_;
         allowed_note_.clear();
@@ -3665,6 +3794,7 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
         if (!now.saved) continue;
         auto existing = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
         if (existing != turn.changes.end()) {
+            existing->by_command = true;
             existing->after = now.text.value_or("");
             existing->after_blob = now.blob;
             existing->after_missing = !change.after;

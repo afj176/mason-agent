@@ -399,8 +399,13 @@ public enum Keeping {
 
     // MARK: committing
 
-    /// Also commit after each run: the files the run changed and still has, committed in the project's Git repository
-    /// with the request as the message. Returns what to say, or nil when there was nothing to commit.
+    /// Capture existing edits before the run. A failed status query leaves automatic commits disabled.
+    static func dirtyPaths(_ workspace: Workspace) async -> Set<String>? {
+        guard let status = try? await Experiments.git(workspace, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]) else { return nil }
+        return Set(status.split(separator: "\0").map { String($0.dropFirst(3)) })
+    }
+
+    /// Commit only the selected files, leaving unrelated staged changes alone.
     public static func commit(_ workspace: Workspace, paths: [String], message: String) async throws -> String? {
         guard !paths.isEmpty else { return nil }
         guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else {
@@ -441,9 +446,9 @@ public enum Keeping {
             let file = workspace.root.appendingPathComponent(path)
             let data = FileManager.default.contents(atPath: file.path)
             let same: Bool
-            if change.afterMissing == true { same = data == nil }
+            if change.afterMissing == true { same = !FileManager.default.fileExists(atPath: file.path) }
             else if let blob = change.afterBlob { same = data.map { StoredSnapshots.hash($0) == blob } ?? false }
-            else { same = data.map { String(decoding: $0, as: UTF8.self) == change.after } ?? false }
+            else { same = data == Data(change.after.utf8) }
             if same { paths.append(path) } else { skipped.append(path) }
         }
         return (paths, skipped)

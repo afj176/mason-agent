@@ -442,6 +442,22 @@ void Controller::forget_computer_app(const std::string& id, bool denied) {
     changed.emit();
 }
 
+void Controller::retry_save(const std::string& id) {
+    // Look up the latest copy. A notification may outlive the run or a switch to another session.
+    if (running && running_session == id) return;
+    if (Session* current = whole(id)) {
+        try {
+            store_->save(*current);
+            SessionStore::flush();
+            const auto failure = store_->take_write_error(id);
+            if (!failure.empty()) save_failed.emit(id, failure);
+            else notice.emit("Session saved.");
+        } catch (const std::exception& error) {
+            save_failed.emit(id, error.what());
+        }
+    }
+}
+
 void Controller::keep(Session& session) {
     try {
         store_->save(session);
@@ -1174,7 +1190,9 @@ void Controller::send(const std::string& text) {
             working.ending = RunEnding{dynamic_cast<const ModelUnavailable*>(&error) ? "model_unavailable" : "failed", 0};
         }
         if (!*alive) return;
-        post([this, working] {
+        SessionStore::flush();
+        const auto save_error = store_->take_write_error(working.id);
+        post([this, working, save_error] {
             approval.reset();
             if (!computer_app.empty()) {
                 computer_app.clear();
@@ -1184,6 +1202,7 @@ void Controller::send(const std::string& text) {
             const std::optional<EndingStyle> look = working.ending ? ending_style(working.ending->code) : std::nullopt;
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
+            if (!save_error.empty()) save_failed.emit(working.id, save_error);
             waiting_follow_ups = 0;
             // What was not given to the model is queued as the next request now; no caption stays.
             waiting_steers.clear();

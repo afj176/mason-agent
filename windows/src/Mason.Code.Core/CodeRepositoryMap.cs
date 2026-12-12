@@ -65,14 +65,25 @@ public sealed class CodeRepositoryMap(CodeWorkspace workspace)
     CSharpCompilation compilation = CSharpCompilation.Create("MasonRepositoryMap", references: CodeNavigation.Framework.Value,
         options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
-    public string PromptContext(string request,int contextTokens,CancellationToken ct)
+    public string PromptContext(string request,int contextTokens,CancellationToken ct, CodeFiles? listing = null)
     {
         var anchors=Regex.Matches(request,@"\b(?:[A-Za-z_$][\w$]*\.[\w$.]+|[a-z]+[A-Z][a-zA-Z0-9]*|[A-Za-z]+_[A-Za-z_]+)\b")
             .Select(m=>m.Value).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
         if(anchors.Length==0)return "";
+        // A filename is not a symbol. Reuse the request inventory instead of indexing the entire repository.
+        string locations = "";
+        var named = listing?.Files.Where(path => path.Length <= 200 && anchors.Contains(Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)).ToArray() ?? [];
+        if (named.Length > 0)
+        {
+            var paths = named.Where(p => p.Contains('/') || p.Contains(Path.DirectorySeparatorChar))
+                .OrderBy(p => p.Length).ThenBy(p => p, StringComparer.Ordinal).Take(6).ToArray();
+            if (paths.Length > 0) locations = "Matching paths: " + System.Text.Json.JsonSerializer.Serialize(paths);
+            anchors = anchors.Where(a => !named.Any(p => Path.GetFileName(p).Equals(a, StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (anchors.Length == 0) return locations;
+        }
         var limit=Math.Clamp(contextTokens/4096,2,8);
         var hits=Search(string.Join(" ",anchors),limit,ct).Matches;
-        return hits.Count==0?"":string.Join("\n",hits.Select(hit=>$"{hit.Path}:{hit.Line} [{hit.Kind}] {hit.Detail}"));
+        return hits.Count == 0 ? locations : (locations.Length == 0 ? "" : locations + "\n") + string.Join("\n",hits.Select(hit=>$"{hit.Path}:{hit.Line} [{hit.Kind}] {hit.Detail}"));
     }
 
     public MapSlice Search(string query, int limit = 24, CancellationToken ct = default)

@@ -44,7 +44,7 @@ internal sealed partial class Interactive
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
           Chat with a model, with web, skills and MCP tools. Shares its conversations with Mason Agent's Chat;
           --resume continues the latest one.
-        mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]
+        mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one (or light, dark or system) for the CLI and Mason Agent.
         mason --run-due
           Starts every scheduled request that is due as a background task, then exits (for Task Scheduler).
@@ -583,6 +583,8 @@ internal sealed partial class Interactive
         string detail = failure?.Message ?? (session.State == "Completed" || added.Any(t => t.Role == "assistant" && t.Text.Contains(session.Detail, StringComparison.Ordinal)) ? "" : session.Detail);
         void Explain(string text) { foreach (var line in Wrap(text, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line)); }
         // The model looped: the outcome line already says so; underneath, what happened and that it was the model's doing.
+        if (session.RunStatus.Length > 0) Explain(session.RunStatus);
+        if (session.Turns.LastOrDefault(t => t.Role == "user")?.CommandSummary is { Length: > 0 } commands) Explain(commands);
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
         else if (detail.Length > 0) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);

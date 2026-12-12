@@ -85,7 +85,17 @@ final class AppModel: ObservableObject {
     /// The first-time Full access warning is open (docs/design/access.md, board A).
     @Published var fullAccessAsk = false
     @Published var choice: PendingChoice?
-    @Published var notice: String?
+    var retrySessionID: UUID?
+    func retrySessionSave() {
+        guard let id = retrySessionID, let current = sessions.first(where: { $0.id == id }), let store else { return }
+        do {
+            try store.save(current)
+            retrySessionID = nil
+            notice = nil
+        } catch { notice = "The session could not be saved: " + describe(error) }
+    }
+
+    @Published var notice: String? { didSet { if notice == nil { retrySessionID = nil } } }
     /// The latest error turned into words, so a notice that reports it shows the check-failed pose.
     private(set) var lastError: String?
     /// When files were last put back (undo, redo or a fork that restores them); the status shows "restored" for 30 seconds.
@@ -899,6 +909,11 @@ final class AppModel: ObservableObject {
         // words was closed.
         if result.ask != nil { closedAsk = nil }
         replace(result)
+        do { try store?.flush(result.id) }
+        catch {
+            retrySessionID = result.id
+            notice = "The session could not be saved: " + describe(error)
+        }
         notify(result.title, result.state + (result.detail.isEmpty ? "" : ": " + result.detail))
         live.end()
         running = false; liveActivities = []; liveCaught = []

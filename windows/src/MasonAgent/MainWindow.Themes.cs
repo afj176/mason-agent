@@ -6,16 +6,16 @@ using Microsoft.UI.Xaml.Media;
 
 namespace Mason;
 
-// Theme families (Blueprint, Evergreen, Graphite, Kiln, Retro Neon): the picker in the Appearance flyout and
+// Theme families: the picker in the Appearance flyout and
 // applying a family live. The mode (Auto / Light / Dark) stays with ThemeSwitch.
 public sealed partial class MainWindow
 {
-    /// <summary>Five cards, each split into the family's light and dark window colours with its accent.</summary>
+    /// <summary>Preview cards, each split into the family's light and dark window colours with its accent.</summary>
     FrameworkElement BuildThemeFamilyPicker(FrameworkElement flyoutContent)
     {
         var grid = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
         for (int c = 0; c < 3; c++) grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        for (int r = 0; r < 2; r++) grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        for (int r = 0; r * 3 < ThemeFamilies.All.Count; r++) grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var cards = new List<(Button Card, ThemeFamily Family)>();
 
         // The chosen card has a 2 px border in the active family's accent; colours are read for the picker's own

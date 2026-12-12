@@ -217,6 +217,10 @@ internal static class ModelsPageChecks
         Step("read_file", "Completed"); Step("edit_file", "Failed"); Step("edit_file", "Completed"); Step("edit_file", "Completed"); Step("run_command", "Completed"); Step("model_response", "Completed");
         session.Caught.Add(new(CodeCaught.RecoveredCall, null, DateTimeOffset.UtcNow, "")); session.Caught.Add(new(CodeCaught.Loop, null, DateTimeOffset.UtcNow, ""));
         session.Turns.Add(new CodeTurn { Role = "assistant", Text = "Done.", PerformanceSummary = "131.2 tok/s generation · first token 0.48s" });
+        session.State = "Stopped";
+        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(1), 4, false, DateTimeOffset.UtcNow).Finished, "A stopped run with passing scenarios is unfinished");
+        session.State = "Completed";
+        check(!ModelCodingTest.Score(session, 0, ModelCodingTest.Limit, 4, false, DateTimeOffset.UtcNow).Finished, "A consumed deadline still limits the score");
         var scored = ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 4, stoppedByLimit: false, DateTimeOffset.UtcNow);
         check(scored is { Finished: true, ToolsRight: 4, ToolsWrong: 1, ToolsFixed: 1, Passing: 4, Of: 4, TokensPerSecond: 131.2 }, $"score from a recorded run: {scored.ToolsRight} right, {scored.ToolsWrong} wrong, {scored.ToolsFixed} fixed, {scored.TokensPerSecond} tok/s");
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 3, false, DateTimeOffset.UtcNow).Finished, "three of four passing is not finished");

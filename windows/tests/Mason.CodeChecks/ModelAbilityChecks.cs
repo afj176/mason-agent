@@ -186,6 +186,9 @@ static class ModelAbilityChecks
         // The library and the CLI picker: a 32K that the estimate calls tight is suggested once it has worked here.
         var sample = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 4070", 10, 12288, 12288 - 8.2 * 1024, 8.2 * 1024)], [], null, null);
         var seven = new ModelMemoryProfile(4.36 * 1073741824, 57344, .75 * 1073741824, 32768, "test");
+        var busy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "Busy", 10, 12288, 12288, 0)], [], null, null);
+        check(!ModelMemory.Recommend(seven, busy, worked).Gpu && PcMemory.From(busy, 32).UsableGiB == 0,
+            "A past run cannot override zero available GPU memory for either picks or context");
         check(ModelMemory.Recommend(seven, sample).Context == 16384 && ModelMemory.Recommend(seven, sample, worked) is (true, 32768, _),
             "the record beats the estimate: 32K is suggested after it worked here, though the estimate calls it tight");
         var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 8192, "test");

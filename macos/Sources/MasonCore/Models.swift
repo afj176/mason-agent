@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -194,7 +197,33 @@ public enum ModelLibrary {
 
 public enum MemoryFit {
     /// Memory a model may use. Apple silicon shares memory between CPU and GPU, so this is a share of physical memory.
-    public static var budgetBytes: Int64 { Int64(Double(ProcessInfo.processInfo.physicalMemory) * 0.6) }
+    static func budget(physical: UInt64, available: UInt64?) -> Int64 {
+        let ceiling = UInt64(Double(physical) * 0.6)
+        return Int64(min(ceiling, available ?? ceiling))
+    }
+
+    // Count free and reclaimable inactive pages once. Never add a separate GPU pool on Apple silicon.
+    static func availableMemory() -> UInt64? {
+        #if os(macOS)
+        var stats = vm_statistics64_data_t()
+        let capacity = MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let status = withUnsafeMutablePointer(to: &stats) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return nil }
+        return (UInt64(stats.free_count) + UInt64(stats.inactive_count)) * UInt64(vm_page_size)
+        #else
+        return nil
+        #endif
+    }
+    public static var budgetBytes: Int64 {
+        budget(physical: ProcessInfo.processInfo.physicalMemory, available: availableMemory())
+    }
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
@@ -215,10 +244,8 @@ public enum MemoryFit {
         if model.transformers { return 8192 }
         let profile = ModelMemory.read(model)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
-        let steps = ModelMemory.allSteps(profile)
-        if let agent = ContextAdvice.suggest(steps, profile: profile, memory: MemoryReading.unified(), record: record) { return agent }
-        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 32768) }
-        return ModelMemory.recommend(profile, memory: MemoryReading.unified()).context
+        let memory = MemoryReading.unified()
+        return ContextAdvice.recommend(profile, memory: memory, record: record).context
     }
 }
 

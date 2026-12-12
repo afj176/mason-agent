@@ -276,6 +276,7 @@ struct Session {
     /// When Mason changes files (docs/design/thread-first.md §5): "ask", "review" or "keep"; empty follows the setting.
     std::string changes_mode = "";
     /// Also commit after each run; empty follows the setting.
+    std::string verification, review_status;
     std::optional<bool> commit_after_run = std::nullopt;
     /// The files the user kept or undid, one entry per file.
     std::vector<FileDecision> decisions = {};

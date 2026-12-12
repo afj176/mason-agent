@@ -63,6 +63,8 @@ public:
     sigc::signal<void()> stream_changed;
     /// A short message for the user (a toast).
     sigc::signal<void(const std::string&)> notice;
+    sigc::signal<void(const std::string&, const std::string&)> save_failed;
+    void retry_save(const std::string& id);
     /// A send with no model to run: the window says so in a dialog that leads to Models (model_words::kNoModel).
     sigc::signal<void()> no_model;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").

@@ -71,6 +71,7 @@ enum ModelTestScenarios {
             try Task.checkCancellation()
             progress("Checking \(scenario.id)")
             var detail: [String] = [], passed = true
+            if !workspace.exists(scenario.page) { passed = false; detail = ["The page is missing."] }
             for width in widths where passed {
                 let steps: [[String: Any]] = [["action": "viewport", "width": width]] + scenario.steps.map { ["action": "accept", "op": $0.op, "target": $0.target, "value": $0.value] }
                 let result = try await BrowserCheck.run(workspace, page: scenario.page, steps: steps)

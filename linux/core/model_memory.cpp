@@ -1,4 +1,5 @@
 #include "model_memory.hpp"
+#include "gpu.hpp"
 #include <cstdlib>
 #include <unistd.h>
 #include <chrono>
@@ -517,7 +518,15 @@ MemoryReading read_memory() {
     MemoryReading reading;
     if (auto gpu = has_nvidia_smi() ? parse_nvidia_memory(program_output({"nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"})) : std::nullopt) {
         reading = *gpu;
-    } else {
+    }
+    // Dedicated AMD/Intel VRAM is distinct from system RAM. Compare individual adapters, never pool them.
+    for (const auto& adapter : gpu::read_drm("/sys/class/drm")) {
+        if (adapter.total_bytes <= 0 || adapter.used_bytes < 0 || adapter.used_bytes > adapter.total_bytes) continue;
+        const double free = static_cast<double>(adapter.total_bytes - adapter.used_bytes);
+        if (!reading.usable() || free > reading.free_bytes)
+            reading = {adapter.name, free, static_cast<double>(adapter.total_bytes), true};
+    }
+    if (!reading.usable()) {
         try {
             if (auto system = parse_meminfo(read_file("/proc/meminfo"))) reading = *system;
         } catch (const std::exception&) {

@@ -58,7 +58,12 @@ public static partial class CodeSessionTransfer
             copy.Workspace = "<workspace>";
             copy.Messages = copy.Messages.Select(m => m with { Content = Clean(m.Content), ReasoningContent = m.ReasoningContent is { } r ? Clean(r) : null }).ToList();
             foreach (var a in copy.Activities) { a.Arguments = Clean(a.Arguments); a.Result = Clean(a.Result); }
-            foreach (var t in copy.Turns) t.Text = Clean(t.Text);
+            if (copy.ReviewStatus != null) copy.ReviewStatus = Clean(copy.ReviewStatus);
+            foreach (var t in copy.Turns)
+            {
+                t.Text = Clean(t.Text);
+                t.CommandPaths = t.CommandPaths?.Select(Clean).ToArray();
+            }
             copy.Caught = copy.Caught.Select(c => c with { Detail = Clean(c.Detail) }).ToList();
             copy.Draft = Clean(copy.Draft);
         }
@@ -75,7 +80,7 @@ public static partial class CodeSessionTransfer
         var s = exported.Session;
         target.Title = s.Title + " · imported";
         target.Messages = s.Messages; target.Activities = s.Activities; target.Caught = s.Caught; target.Changes = [];
-        target.Turns = s.Turns.Select(t => { t.SnapshotBefore = t.SnapshotAfter = null; t.Edits = []; return t; }).ToList();
+        target.Turns = s.Turns.Select(t => { t.SnapshotBefore = t.SnapshotAfter = t.VerifiedSnapshot = null; t.Edits = []; return t; }).ToList();
         target.Mode = s.Mode; target.Reasoning = s.Reasoning; target.Agent = s.Agent;
         target.Detail = "Imported " + (exported.Sanitized ? "a sanitized" : "a") + " session from " + exported.At.ToLocalTime().ToString("g") + ". File history and undo stay with the original.";
         store.Save(target);

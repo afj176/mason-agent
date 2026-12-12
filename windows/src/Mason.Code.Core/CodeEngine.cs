@@ -112,9 +112,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     }
     /// <summary>The snapshot taken before the current request.</summary>
     Guid? requestStart;
-    /// <summary>Files the current request's commands changed (agent-loop.md §10): first version before a command, last after one.
-    /// Known only in a Git repository, where a snapshot is a git status and cheap.</summary>
-    readonly Dictionary<string, (string? From, string? To)> commandFiles = new(StringComparer.OrdinalIgnoreCase);
     WorkspaceSnapshot? CommandSnapshot(CodeSession session)
     {
         try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace); }
@@ -225,7 +222,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if(CodeDesign.Live(designOwner.Id).DoneAll() is {Length:>0} stillDrawing)CodeDesign.Raise(session.Workspace,stillDrawing);
             activeSession=null;CodeLive.Sink.Value=priorSink;
             // Saves during the run were written in the background; the run's end puts them on disk.
-            try{store.EndRun();}catch(Exception e) when(e is IOException or UnauthorizedAccessException or AggregateException){diagnostic?.Invoke(e);}
+            try { store.EndRun(session); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or AggregateException)
+            {
+                session.Detail = e.Message;
+                diagnostic?.Invoke(e);
+                Changed();
+                throw;
+            }
         }
     }
     Guid? Snapshot(CodeSession session)
@@ -303,6 +307,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (session.Title == "New session") session.Title = input.Length > 55 ? input[..55] + "…" : input;
         session.ViewerDismissed = false;
         session.Draft = ""; session.State = "Running"; session.Detail = "Preparing workspace context…"; session.RepeatStop = null; session.Ending = null;
+        session.Verification = null; session.ReviewStatus = null;
         // A suggestion left undecided goes with the request it came from; each request may make one.
         if (followUp == null) session.SuggestedNote = null;
         if (followUp == null) session.Evidence.Clear();
@@ -351,6 +356,16 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var failedAttempts = new List<(CodeAction Action, string Result)>();
         bool delivered = false, commandSucceeded = false;
         var changedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Keep the first and last writers for files touched both by an edit and by a command.
+        var commandFiles = new Dictionary<string, (string? From, string? To)>(StringComparer.OrdinalIgnoreCase);
+        var commandFirst = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var commandLast = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool invalidJson = false;
+        bool verificationRequired = false, verified = false, verificationDirty = true;
+        WorkspaceSnapshot? verifiedSnapshot = null;
+        bool SameRevision(WorkspaceSnapshot? current) => current is { Truncated: false } &&
+            verifiedSnapshot is { Truncated: false } && current.Head == verifiedSnapshot.Head &&
+            current.Git == verifiedSnapshot.Git && CodeSnapshots.Diff(verifiedSnapshot, current).Length == 0;
         var pendingCalls = new Queue<CodeAction>();
         var pendingImages = new List<(string Path, string Url)>();
         CodeTurn? batchTurn = null;
@@ -417,25 +432,33 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         services.Hooks=hookRun;
         try
         {
-            _=services.Workflows;
+            var workflows = services.Workflows.Workflows.Values;
+            verificationRequired = session.Mode == "build" && session.EditScope == null &&
+                (workflows.Any(wf => wf.BeforeVerify) || (workflows.Any(wf => wf.Events?.Contains("beforeVerify") == true)
+                    && CodeProjectPolicy.Load(store.SettingsRoot, scope.Root)?.EnableHooks == true));
+            if (verificationRequired) session.Verification = "Project verification not run";
             // agent-loop.md §2: what Mason has when the model answers goes back to it at most once a request.
             bool handedBack = false;
             // In a Git repository each command is bracketed by a git-status snapshot, so the files it changed go into the commit (agent-loop.md §10).
-            commandFiles.Clear();
             bool gitRequest = requestStart is { } startedAt && CodeSnapshots.Read(store.SettingsRoot, session.Workspace, startedAt)?.Git == true;
             // agent-loop.md §3: the system message holds the instructions, the tool rules and the project instructions, the
             // same for the whole session. What changes per request goes at the start of the request's user message.
             {
                 var offered=new HashSet<string>(CodeSchema.Available(session));
+                if (Unattended && session.Permission == CodePermission.WorkspaceEdits && services.Hooks?.Any != true &&
+                    !CodeSessionAllows.Commands(session.Id) && !CodeApprovalRules.Load(store.SettingsRoot, scope.Root).Any())
+                    offered.ExceptWith(["run_command", "run_shell", "start_job", "start_terminal"]);
                 if(services.Skills.Length>0)offered.Add("read_skill");
                 // computer-use.md §11.2: offered only when computer use is on, and never to a helper.
                 bool computerOn=CodeComputerSettings.Load(store.SettingsRoot).Enabled;
                 if(computerOn && session.EditScope==null)offered.UnionWith(CodeComputer.Tools);
                 var startPolicy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root);
                 if(startPolicy!=null)offered.ExceptWith(CodeToolCatalog.Removable(CodeProjectPolicy.Off(startPolicy.DisabledTools)));
-                if(startPolicy?.Disables("repository_map")!=true)
-                    mapContext=await Task.Run(()=>services.Map.PromptContext(input,session.ContextTokens??4096,cancellation),cancellation);
+                if(session.EditScope == null && startPolicy?.Disables("repository_map")!=true && startPolicy?.Disables("find_symbol")!=true)
+                    mapContext=await Task.Run(()=>services.Map.PromptContext(input,session.ContextTokens??4096,cancellation,listing),cancellation);
                 var content=WorkspacePrompt(session,listing,instructions,offered).Content;
+                if (Unattended && session.Permission == CodePermission.WorkspaceEdits && session.Mode == "build")
+                    content += "\nThis unattended run allows file edits but cannot ask for approval. Use read_file to inspect and verify files, and edit_file or write_file to change them. Avoid shell commands unless already approved. If a command is denied, switch to file tools.";
                 if(session.EditScope is {} helperFiles)content+="\n"+CodeHelpers.SystemNote(helperFiles);
                 if(services.Workflows.Workflows.Count>0)
                     content+="\nProject workflow names: "+string.Join(", ",services.Workflows.Workflows.Keys)+". Use enable_tools group workflows to run these.";
@@ -607,13 +630,39 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         findings.Add("Background jobs are still running. Collect them with poll_job or stop them with stop_job.");
                     if (session.UnverifiedJobs.Count > 0)
                         findings.Add("These background commands ended without a known result: " + string.Join(", ", session.UnverifiedJobs.Keys) + ".");
+                    if (verificationRequired && Assists && session.Permission >= CodePermission.Auto && verificationDirty)
+                    {
+                        verificationDirty = false;
+                        int start = session.Activities.Count;
+                        var beforeCheck = await Task.Run(() => CommandSnapshot(session), cancellation);
+                        var gate = await HookFailure("beforeVerify");
+                        verifiedSnapshot = await Task.Run(() => CommandSnapshot(session), cancellation);
+                        bool ran = session.Activities.Skip(start).Any(a => a.Tool == "workflow_before_verify");
+                        verified = gate == null && ran && SameRevision(beforeCheck);
+                        session.Verification = verified ? "Project verification passed" :
+                            gate != null ? "Project verification failed" : "Project verification stale or incomplete";
+                        if (!verified)
+                        {
+                            Caught(CodeCaught.CheckFailed, null, session.Verification);
+                            findings.Add(session.Verification + "\n" + gate);
+                        }
+                    }
+                    var broken = user.Edits.Where(e => !commandLast.Contains(e.Path) && e.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                        .Where(e => session.Changes.Any(c => c.Path == e.Path && !c.Restored && !c.AfterMissing && c.AfterHash == e.AfterHash
+                            && !ValidJson(c.After) && (e.Before == null || ValidJson(e.Before))))
+                        .Select(e => e.Path).Distinct(StringComparer.OrdinalIgnoreCase).Take(5).ToArray();
+                    invalidJson = broken.Length > 0;
+                    if (invalidJson)
+                    {
+                        var warning = "Invalid JSON after editing: " + string.Join(", ", broken);
+                        findings.Add(warning);
+                        session.Verification = warning;
+                        verified = false;
+                    }
+                    else if (session.Verification?.StartsWith("Invalid JSON after editing:", StringComparison.Ordinal) == true)
+                        session.Verification = null;
                     if (!handedBack && Assists)
                     {
-                        if (await HookFailure("beforeVerify") is { } gate)
-                        {
-                            Caught(CodeCaught.CheckFailed, null, "The project's beforeVerify hook failed.");
-                            findings.Add("The project's beforeVerify hook failed:\n" + gate);
-                        }
                         // A separate reviewer, only when the user set one up. It reads what this request changed, once.
                         if (session.ReviewerModel != null && session.Mode == "build" && session.EditScope == null && session.Permission >= CodePermission.Auto &&
                             model is ICodeChangeReviewer reviewer && await Reviewed(reviewer) is { Length: > 0 } defects)
@@ -625,6 +674,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         handedBack = true;
                         session.Messages.Add(new("user", HandBack(findings))); session.Detail = "Continuing · Mason's checks found something"; Save(); continue;
                     }
+                    // The worktree the check saw must also match the versions Mason would commit.
+                    if (verified && !await Task.Run(() => SameRevision(CommandSnapshot(session)) &&
+                        CodeChangeDecisions.MatchesRun(scope, session, user, commandFiles, commandLast), cancellation))
+                    {
+                        verified = false;
+                        session.Verification = "Project verification stale";
+                    }
+                    user.VerifiedSnapshot = verified ? verifiedSnapshot?.Id : null;
+                    if (verificationRequired && !verified && (changedFiles.Count > 0 || commandFiles.Count > 0) &&
+                        CodeChangesSettings.CommitOf(session, store.SettingsRoot))
+                        session.Verification += " · automatic commit skipped";
                     // The answer after the hand-back is accepted as it is.
                     session.State = "Completed";
                     session.Detail = commandSucceeded
@@ -702,10 +762,23 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
                     var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session)) : null;
+                    if (ChangesFiles(action.Tool) || action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "poll_job")
+                    {
+                        verificationDirty = true;
+                        if (verified) { verified = false; session.Verification = "Project verification stale"; }
+                        if (session.ReviewStatus != null) session.ReviewStatus = "Review predates later actions";
+                    }
                     result = await Execute(scope, session, action, activity, services, cancellation);
                     if (commandBefore != null && await Task.Run(() => CommandSnapshot(session)) is { } commandAfter)
                         foreach (var made in CodeSnapshots.Diff(commandBefore, commandAfter))
+                        {
+                            if (!user.Edits.Any(e => StringComparer.OrdinalIgnoreCase.Equals(e.Path, made.Path)))
+                                commandFirst.Add(made.Path);
+                            commandLast.Add(made.Path);
                             commandFiles[made.Path] = (commandFiles.TryGetValue(made.Path, out var earlier) ? earlier.From : made.From, made.To);
+                        }
+                    if (result.ChangedFile != null) commandLast.Remove(result.ChangedFile);
+                    if (result.HelperChanged != null) commandLast.ExceptWith(result.HelperChanged);
                     hookNote = CodeHookRun.Join(hookNote, await hookRun.After(action.Tool, action.Arguments, result.Content, cancellation));
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     if (frozen.RootIsOnlyDirectory && !madeFolder)
@@ -794,6 +867,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // A check of a file this call changed again describes text that is gone; the new edit's own check replaces it.
                 if (carried.Count > 0) DropChecks(carried, [.. result.HelperChanged ?? [], .. result.ChangedFile is { } rewritten ? [rewritten] : Array.Empty<string>()]);
                 if (carried.Count > 0) modelReceipt += await CollectChecks(session, services, carried, cancellation);
+                if (activity.State is "Failed" or "Denied" && failedAttempts.Any(prior => SameOperation(prior.Action, action)))
+                    modelReceipt += "\n\nThis operation failed twice. Change approach now. Check the path and read current contents before editing. If approval is unavailable, use permitted tools or report what remains blocked.";
                 modelReceipt = CodeResultBudget.Fit(action.Tool, activity.State, modelReceipt, session.ContextTokens);
                 session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, CodeHookRun.Join(note, hookNote))));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
@@ -858,17 +933,20 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             // Every way out of a request leaves one ending, which the terminal and the app draw from a single table.
             if (session.State is not ("Running" or "Awaiting review"))
             {
-                session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State), changedFiles.Count);
+                var generated = commandFiles.Where(p => p.Value.From != p.Value.To).Select(p => p.Key).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                user.CommandPaths = generated.Length == 0 ? null : generated;
+                session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State),
+                    changedFiles.Union(generated, StringComparer.OrdinalIgnoreCase).Count());
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 // "Also commit after each run" (agent-loop.md §10): a finished run's files, its commands' included, become one local commit.
                 if (session.State == "Completed" && session.Mode == "build" && (changedFiles.Count > 0 || commandFiles.Count > 0) && session.BackgroundTask == null &&
-                    CodeChangesSettings.CommitOf(session, store.SettingsRoot))
+                    !invalidJson && (!verificationRequired || verified) && CodeChangesSettings.CommitOf(session, store.SettingsRoot))
                 {
                     var commit = new CodeActivity { Tool = "commit_run", State = "Running" };
                     session.Activities.Add(commit);
                     try
                     {
-                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles);
+                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles, commandLast);
                         // A run that changed nothing, by tool or command, has nothing to say about a commit.
                         if (said == null) session.Activities.Remove(commit);
                         commit.Result = said ?? "Nothing to commit."; commit.State = "Completed";
@@ -889,19 +967,50 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         async Task<ReviewFinding[]> Reviewed(ICodeChangeReviewer reviewer)
         {
             var sources = new List<ReviewSource>();
-            foreach (var change in session.Changes.Where(c => !c.Restored && changedFiles.Contains(c.Path) && CodeChangeReview.Supported(c.Path)))
-                try { var current = scope.Read(change.Path); sources.Add(new(change.Path, change.Before, current.Content, current.Sha256)); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { }
-            if (sources.Count == 0) return [];
+            var skipped = new List<string>();
+            var edits = user.Edits.ToLookup(c => c.Path, StringComparer.OrdinalIgnoreCase);
+            var paths = CodeChangeDecisions.RunPaths(session, user, commandFiles);
+            foreach (string path in paths)
+            {
+                try
+                {
+                    if (!CodeChangeReview.Supported(path)) { skipped.Add(path); continue; }
+                    var current = scope.Read(path);
+                    var first = edits[path].FirstOrDefault();
+                    string? before = first?.Before;
+                    if (commandFiles.TryGetValue(path, out var command))
+                    {
+                        if (current.Sha256 != (commandLast.Contains(path) ? command.To : first?.AfterHash))
+                        { skipped.Add(path); continue; }
+                        if (commandFirst.Contains(path))
+                            before = command.From == null ? null : new System.Text.UTF8Encoding(false, true)
+                                .GetString(CodeSnapshots.Content(store.SettingsRoot, session.Workspace, command.From)).TrimStart('\uFEFF');
+                    }
+                    else if (current.Sha256 != first?.AfterHash) { skipped.Add(path); continue; }
+                    if (before != current.Content) sources.Add(new(path, before, current.Content, current.Sha256));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+                { skipped.Add(path); }
+            }
+            string coverage = skipped.Count == 0 ? "" : " · skipped " + string.Join(", ", skipped.Take(5)) + (skipped.Count > 5 ? " …" : "");
+            if (sources.Count == 0)
+            {
+                if (skipped.Count > 0) session.ReviewStatus = "No files reviewed" + coverage;
+                return [];
+            }
             var receipt = new CodeActivity { Tool = "independent_source_review", State = "Running", Arguments = JsonSerializer.Serialize(new { paths = sources.Select(s => s.Path) }) };
             session.Activities.Add(receipt); session.Detail = "Having the reviewer read the changes"; Save();
             try
             {
                 var found = await CodeChangeReview.Review(reviewer, input!, sources, cancellation);
+                session.ReviewStatus = "Reviewed " + sources.Count + (sources.Count == 1 ? " file" : " files") +
+                    (found.Length == 0 ? "" : " · findings " + found.Length) + coverage;
+                if (sources.Any(s => scope.Read(s.Path).Sha256 != s.Hash))
+                    throw new InvalidDataException("Source changed during independent review.");
                 receipt.Result = JsonSerializer.Serialize(found); receipt.State = found.Length == 0 ? "Completed" : "Failed";
                 return found;
             }
-            catch (Exception e) when (e is not OperationCanceledException) { receipt.State = "Failed"; receipt.Result = e.Message; return []; }
+            catch (Exception e) when (e is not OperationCanceledException) { session.ReviewStatus = "Independent review unavailable" + coverage; receipt.State = "Failed"; receipt.Result = e.Message; return []; }
             finally { Save(); }
         }
         async Task RunHooks(string phase)
@@ -915,7 +1024,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var hook=new CodeActivity{Tool=phase=="beforeVerify"?"workflow_before_verify":"workflow_"+phase,Arguments=JsonSerializer.Serialize(new{name}),State="Running"};
                 session.Activities.Add(hook);Save();
                 try{
-                    var run=await services.Workflow(name,cancellation);hook.Result=JsonSerializer.Serialize(run);
+                    var run=await services.Workflow(name,cancellation);hook.Result=JsonSerializer.Serialize(run);hook.ExitCode=run.ExitCode;
                     if(run.ExitCode!=0||run.Truncated)throw new InvalidOperationException("Workflow hook "+name+" failed. "+run.Output);
                     hook.State="Completed";
                 }catch(Exception e){hook.State="Failed";hook.Result=e.Message;throw;}finally{Save();}
@@ -984,6 +1093,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             _ => node.DeepClone()
         };
         return action.Tool + "|" + (Sorted(System.Text.Json.Nodes.JsonNode.Parse(action.Arguments.GetRawText()))?.ToJsonString() ?? "null");
+    }
+
+    static bool ValidJson(string text)
+    {
+        try { using var parsed = JsonDocument.Parse(text.TrimStart('\uFEFF'), new JsonDocumentOptions { MaxDepth = 512 }); return true; }
+        catch (JsonException) { return false; }
     }
 
     static bool SameOperation(CodeAction left, CodeAction right) =>
@@ -1588,6 +1703,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if(services.Hooks is {} hooks){if(hooks.AllowsCurrent){activity.Authorization="Allowed by a PreToolUse hook";return;}await hooks.Notify(request.Description,ct);}
             session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
             bool allowed = await AskOncePerRun(request, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
+            if (!allowed && Unattended)
+            {
+                activity.Authorization = "Approval unavailable";
+                throw new UnauthorizedAccessException("This unattended run cannot obtain approval. The operation did not run. Do not repeat it. Report the limitation if it prevents completion.");
+            }
             activity.Authorization = !allowed ? "Declined" : CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
             if (!allowed) throw new UnauthorizedAccessException("The user declined this operation. Do not repeat it without new user instructions.");
         }

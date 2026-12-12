@@ -392,6 +392,8 @@ public struct Session: Codable, Identifiable {
     /// earlier version, keeps automatically under review edits and otherwise reviews (see `changes`).
     public var changesMode: ChangesMode?
     /// Also commit after each run (off by default).
+    public var verification: String?
+    public var reviewStatus: String?
     public var commitAfterRun: Bool?
     /// What the user decided about each changed file: kept or undone, against the request that last changed it.
     public var decisions: [FileDecision]?
@@ -559,7 +561,9 @@ public final class SessionStore: @unchecked Sendable {
     /// Writes a session file and notes its modified time in the index entry. Runs on the writer.
     private func write(_ data: Data, for id: UUID) throws {
         let file = folder.appendingPathComponent(id.uuidString + ".json")
-        try data.write(to: file, options: .atomic)
+        do { try data.write(to: file, options: .atomic) }
+        catch { writeFailures[id] = error; throw error }
+        writeFailures[id] = nil
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         if let index = order.firstIndex(where: { $0.id == id }) { order[index].saved = modified }
@@ -577,6 +581,15 @@ public final class SessionStore: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock(); let entries = self.order; self.indexPending = false; self.lock.unlock()
             if let data = try? self.encoder.encode(entries) { try? data.write(to: self.indexFile, options: .atomic) }
+        }
+    }
+
+    // Accessed only on the serial writer. A successful retry clears only its own session.
+    private var writeFailures: [UUID: Error] = [:]
+
+    public func flush(_ id: UUID) throws {
+        try writer.sync {
+            if let error = writeFailures[id] { throw error }
         }
     }
 
@@ -600,8 +613,9 @@ public final class SessionStore: @unchecked Sendable {
         let generation = remember(copy)
         let encoder = encoder
         writer.async { [weak self] in
-            guard let self, self.isLatest(copy.id, generation), let data = try? encoder.encode(copy) else { return }
-            try? self.write(data, for: copy.id)
+            guard let self, self.isLatest(copy.id, generation) else { return }
+            do { try self.write(encoder.encode(copy), for: copy.id) }
+            catch { self.writeFailures[copy.id] = error }
         }
     }
 

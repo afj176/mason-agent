@@ -89,11 +89,8 @@ Score score(const fs::path& fixture, const fs::path& folder, const CancelToken& 
         for (const int width : kWidths) {
             json steps = json::array({{{"action", "viewport"}, {"width", width}}});
             steps.insert(steps.end(), scenario.steps.begin(), scenario.steps.end());
-            try {
-                holds = browser::run(workspace, scenario.page, steps, cancel).passed();
-            } catch (const Error&) {
-                holds = false;  // the page is gone or is no longer a page
-            }
+            // A missing page is a model miss. Browser failures must leave the previous score intact.
+            holds = workspace.exists(scenario.page) && browser::run(workspace, scenario.page, steps, cancel).passed();
             if (!holds) break;
         }
         score.passing += holds ? 1 : 0;
@@ -156,10 +153,13 @@ models_view::TestRecord run(ChatModel& model, const std::string& key, const std:
     if (is_cancelled(cancel)) throw Cancelled();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
+    finished = true;
     // The fixture's scenarios decide the score, not the model's word.
     if (progress) progress("Scoring the page");
     const Score scored = score(fixture, folder, cancel);
-    const models_view::TestRecord result = models_view::score(session, scored.passing, scored.total, seconds);
+    check_cancel(cancel);
+    models_view::TestRecord result = models_view::score(session, scored.passing, scored.total, seconds);
+    if (seconds >= minutes * 60.0 || is_cancelled(stop)) result.finished = false;
     models_view::save_test(key, name, result, home);
     return models_view::load_test(key, home).value_or(result);
 }
