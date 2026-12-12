@@ -22,6 +22,13 @@ public sealed partial class MainWindow
     /// <summary>The Models page found or forgot model files: the "Load …" button above a message box may now know its file.</summary>
     event Action? ModelLibraryChanged;
 
+    AiEndpointProfile[] RunningChatModels(bool coding, Guid? selected = null) => modelServing.Running
+        .Where(s => s.Owner.IsRunning && s.Model.Task == "Chat" && (s.Profile.Id == selected || !coding || canWriteCode(s.Model)))
+        .Select(s => s.Profile).ToArray();
+
+    ComposerModels ComposerChoices(bool coding, Guid? selected = null) =>
+        new(Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [], RunningChatModels(coding, selected));
+
     /// <summary>small-model-harness.md §7: whether <paramref name="profile"/> can answer now, and for a stopped model Mason
     /// runs, the library file to load it from (the same file always has the same connection id).</summary>
     (CodeModelGate Gate, LocalModel? Model) ModelGateFor(AiEndpointProfile? profile)
@@ -37,7 +44,7 @@ public sealed partial class MainWindow
 
     /// <summary>The line above a message box while nothing can answer: "No model is running." with Load and Open Models,
     /// or "Choose a model to start." with Open Models. <c>Show</c> hides it when the gate allows sending.</summary>
-    (Border Box, Action<CodeModelGate, LocalModel?> Show) ModelGateLine()
+    (Border Box, Action<CodeModelGate, LocalModel?> Show) ModelGateLine(ComboBox profiles, bool coding)
     {
         var text = new TextBlock { Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         LocalModel? shown = null;
@@ -48,20 +55,55 @@ public sealed partial class MainWindow
         }, true);
         var open = Button(CodeModelWords.OpenModels, (_, _) => Navigate("Models"));
         open.Style = Token("MasonToolButton");
+        void Pick(Guid id)
+        {
+            if (!profiles.IsEnabled || !RunningChatModels(coding).Any(p => p.Id == id)) return;
+            if (profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == id) is { } choice)
+                profiles.SelectedItem = choice;
+        }
+        var use = Button("Use running model", (sender, _) =>
+        {
+            var running = RunningChatModels(coding);
+            if (running.Length == 1) { Pick(running[0].Id); return; }
+            var menu = new MenuFlyout();
+            foreach (var profile in running)
+            {
+                var item = new MenuFlyoutItem { Text = profile.DisplayName };
+                item.Click += (_, _) => Pick(profile.Id);
+                menu.Items.Add(item);
+            }
+            if (menu.Items.Count > 0) menu.ShowAt((Button)sender);
+        }, true);
         var row = new Grid { ColumnSpacing = 8 };
-        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        row.Children.Add(text); Grid.SetColumn(load, 1); row.Children.Add(load); Grid.SetColumn(open, 2); row.Children.Add(open);
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(text);
+        foreach (var button in new[] { use, load, open })
+        {
+            Grid.SetColumn(button, row.ColumnDefinitions.Count);
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            row.Children.Add(button);
+        }
         var box = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
         box.Child = row;
         return (box, (gate, model) =>
         {
             shown = model;
             box.Visibility = CodeModelGates.CanSend(gate) ? Visibility.Collapsed : Visibility.Visible;
-            text.Text = gate == CodeModelGate.None ? CodeModelWords.ChooseToStart : CodeModelWords.NotRunning;
+            if (CodeModelGates.CanSend(gate)) return;
+            bool available = RunningChatModels(coding).Length > 0;
+            use.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+            text.Text = gate == CodeModelGate.None
+                ? (available ? "Choose a running model." : CodeModelWords.ChooseToStart)
+                : (modelServing.Running.Any(s => s.Owner.IsRunning) ? "The selected model is stopped." : CodeModelWords.NotRunning);
             load.Visibility = model != null ? Visibility.Visible : Visibility.Collapsed;
-            if (model != null) { load.Content = CodeModelWords.Load(ModelLibraryCard.FriendlyName(model.Name)); AutomationProperties.SetName(load, CodeModelWords.Load(model.Name)); }
+            if (model != null)
+            {
+                load.Content = available ? "Load selected" : CodeModelWords.Load(ModelLibraryCard.FriendlyName(model.Name));
+                load.Style = Token(available ? "MasonToolButton" : "AccentButtonStyle");
+                AutomationProperties.SetName(load, CodeModelWords.Load(model.Name));
+            }
             // With nothing to load here, Open Models is the way forward, so it takes the accent.
-            open.Style = Token(model != null ? "MasonToolButton" : "AccentButtonStyle");
+            open.Style = Token(available || model != null ? "MasonToolButton" : "AccentButtonStyle");
         });
     }
     LlamaNotice? llamaNotice;
@@ -151,14 +193,26 @@ public sealed partial class MainWindow
         return (ChipState.Idle, "No model running", "No managed model is running. Select to open Models.");
     }
 
+    Guid[] liveChatServers = [];
     void UpdateTitleModel()
     {
         var (state, text, tip) = ChipNow();
         // Loading needs quick updates for its percent; otherwise a slow look is enough.
         titleModelTimer.Interval = state is ChipState.Loading or ChipState.WarmingUp ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(2);
         bool ready = chipPreview != null || ModelReady;
+        // Compare server instances, not names. A reload can change the port without changing the chip.
+        if (ready && chipPreview == null)
+        {
+            var live = modelServing.Running.Where(s => s.Model.Task == "Chat" && s.Owner.IsRunning).Select(s => s.Id).ToArray();
+            if (!liveChatServers.SequenceEqual(live))
+            {
+                liveChatServers = live;
+                if (currentRoute == "Code") refreshCodeProfiles?.Invoke();
+                if (currentRoute == "Chat") refreshNativeChatProfiles?.Invoke();
+            }
+        }
         if (ready != modelReadyShown) { modelReadyShown = ready; ModelReadyChanged?.Invoke(); }
-        string key = state + "|" + text + "|" + root.ActualTheme;
+        string key = state + "|" + text + "|" + tip + "|" + root.ActualTheme;
         if (key == titleModelShown) return;
         titleModelShown = key;
         bool dark = root.ActualTheme == ElementTheme.Dark, contrast = BrandHighContrast;

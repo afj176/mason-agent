@@ -699,8 +699,11 @@ std::pair<std::string, bool> launch_browser(const std::string& program, const st
                                               "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                                               "--virtual-time-budget=20000",
                                               // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
-                                              // Under virtual time animation frames are rare unless the frame rate is unlimited.
-                                              "--enable-unsafe-swiftshader", "--disable-frame-rate-limit"};
+                                              "--enable-unsafe-swiftshader"};
+        // Canvas checks need animation frames under virtual time. Uncapped frames can stall
+        // Chrome's screenshot writer, so keep normal scheduling for PNG captures.
+        if (std::none_of(extra.begin(), extra.end(), [](const std::string& arg) { return starts_with(arg, "--screenshot="); }))
+            arguments.push_back("--disable-frame-rate-limit");
         arguments.insert(arguments.end(), extra.begin(), extra.end());
         arguments.push_back(address);
         int out[2];

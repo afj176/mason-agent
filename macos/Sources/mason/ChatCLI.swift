@@ -27,11 +27,13 @@ final class ChatFeed: @unchecked Sendable {
 
 /// `mason chat`: a conversation with the running model, kept in the same store as the app's Chat, so a chat started in
 /// either place continues in the other. It has no file, shell or code tools; it may read the web, skills and MCP servers.
-final class ChatCLI {
+final class ChatCLI: ModelSelection {
     let store: ChatStore
     var conversation: ChatConversation
     var endpoint: ModelEndpoint?
     var endpointName = ""
+    var pinned = false
+    var needsModelChoice = false
     var attachments: [ChatAttachment] = []
     var home: URL { store.folder.deletingLastPathComponent() }
 
@@ -59,7 +61,7 @@ final class ChatCLI {
                 conversation = try store.conversations.first(where: { $0.messages.count <= 1 }) ?? store.create()
             }
             let chat = ChatCLI(store: store, conversation: conversation)
-            await chat.findModel()
+            await chat.resolveModel(startup: true)
             chat.banner(resumed: arguments.contains("--resume"))
             await chat.loop()
             return 0
@@ -71,19 +73,14 @@ final class ChatCLI {
 
     // MARK: the loop
 
-    func findModel() async {
-        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) { endpoint = last; endpointName = last.model; return }
-        if let first = await LocalServers.detect().first { endpoint = first.endpoint; endpointName = first.endpoint.model + " (\(first.name))" }
-    }
-
     func banner(resumed: Bool) {
         Term.line()
-        Term.line("  " + Term.paint(Term.bold + Term.accent, "Mason Chat") + Term.paint(Term.dim, "  ·  model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName) + Term.paint(Term.dim, "  ·  /help for commands"))
+        Term.line("  " + Term.paint(Term.bold + Term.accent, "Mason Chat") + Term.paint(Term.dim, "  ·  model ") + (endpoint == nil ? Term.paint(Term.yellow, needsModelChoice ? "choose with /model" : "none running") : endpointName) + Term.paint(Term.dim, "  ·  /help for commands"))
         if resumed {
             Term.line(Term.paint(Term.dim, "  resumed ") + conversation.title)
             showHistory()
         }
-        if endpoint == nil { Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here.")) }
+        if endpoint == nil && !needsModelChoice { Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here.")) }
     }
 
     /// The end of a resumed conversation, so it is clear where it stands.
@@ -235,9 +232,8 @@ final class ChatCLI {
         let servers = await LocalServers.detect()
         guard !servers.isEmpty else { Term.line(Term.paint(Term.dim, "  No model server is running on this computer. Start one with mason (/models).")); return }
         if let number = Int(rest), number >= 1, number <= servers.count {
-            endpoint = servers[number - 1].endpoint
-            endpointName = servers[number - 1].endpoint.model + " (\(servers[number - 1].name))"
-            var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
+            let chosen = servers[number - 1]
+            use(chosen.endpoint, name: chosen.endpoint.model + " (\(chosen.name))", pinned: true)
             Term.line("  Model: " + Term.paint(Term.bold, endpointName)); return
         }
         Term.line()
@@ -251,6 +247,7 @@ final class ChatCLI {
     // MARK: sending
 
     func send(_ text: String) async {
+        guard await resolveModel() else { return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here."))
             return

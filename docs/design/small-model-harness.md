@@ -58,6 +58,10 @@ sitting in the thread with no reply and no error. Now the composer says so befor
 - **When it applies.** No model is chosen, or the chosen model is one Mason runs and it is not running or loading. A server
   the user runs themselves (LM Studio, Ollama, their own llama.cpp) is not gated: Mason cannot tell whether it is up, and a
   failure there shows in the thread as before.
+- **Switching models.** On Windows, opening a session or changing the running models refreshes the connection in Coding
+  and Chat. If the saved managed model has stopped, Mason uses the sole running replacement that can do the job.
+  When several qualify, **Use running model** lets the user choose above the draft. A running selection or an external
+  connection stays selected. A reload of the same model uses its new port.
 - **What it looks like.** Send is disabled; typing still works and the draft is kept. A line sits above the message box,
   in the same box style as "Your message will send when the model is ready.":
   - stopped model Mason knows: `No model is running.` · primary button `Load <model name>` · button `Open Models`
@@ -65,4 +69,7 @@ sitting in the thread with no reply and no error. Now the composer says so befor
 - **Load** starts that model the way Models does (its remembered context and device) and the line turns into the existing
   "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running.
 - **The line updates by itself** when a model starts or stops anywhere in the app (Models page, title-bar chip, CLI).
-- The CLI already starts the last model or asks before a request; it is unchanged.
+- **Interactive CLI.** Coding and Chat check the selected model ID before a new request. If an automatically chosen
+  local model disappears, the CLI can use a single available local replacement, even when it reuses the same port.
+  With several options, use `/model` to list them and `/model NUMBER` to choose. An explicit `--endpoint` or
+  `/model` choice stays pinned during the session. A failed request is never replayed on a different model.

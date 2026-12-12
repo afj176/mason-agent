@@ -72,13 +72,20 @@ std::string projector_for(const fs::path& weights) {
 
 std::string LocalModel::projector() const { return transformers ? "" : projector_for(path); }
 
-std::string LocalModel::role() const {
-    if (transformers) return "coding";
+static std::string role_from_name(const std::string& name) {
     const std::string lower = to_lower(name);
     if (starts_with(lower, "mmproj") || lower.find("-mmproj") != std::string::npos) return "projector";
     if (lower.find("rerank") != std::string::npos) return "reranker";
     if (lower.find("embed") != std::string::npos || starts_with(lower, "bge-")) return "embeddings";
-    return projector().empty() ? "coding" : "vision";
+    return "coding";
+}
+
+bool LocalModel::chat_name(const std::string& name) { return role_from_name(name) == "coding"; }
+
+std::string LocalModel::role() const {
+    if (transformers) return "coding";
+    const auto kind = role_from_name(name);
+    return kind == "coding" && !projector().empty() ? "vision" : kind;
 }
 
 std::string LocalModel::verdict() const {

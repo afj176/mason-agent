@@ -67,6 +67,26 @@ static class GapFeatureChecks
             && CodeModelGates.Of(true, true, true, false) == CodeModelGate.Ready && CodeModelGates.Of(true, false, false, false) == CodeModelGate.Ready
             && CodeModelGates.Of(true, true, false, true) == CodeModelGate.Loading && !CodeModelGates.CanSend(CodeModelGate.Stopped) && !CodeModelGates.CanSend(CodeModelGate.None) && CodeModelGates.CanSend(CodeModelGate.Loading),
             "Send waits for a model: none chosen or a stopped Mason model blocks it, loading or a user's own server does not");
+        var inkling = new AiEndpointProfile { Model = "Inkling", ManagedCapability = AiCapability.Chat };
+        var qwen = new AiEndpointProfile { Model = "Qwen4", ManagedCapability = AiCapability.Chat, Endpoint = "http://127.0.0.1:18310/" };
+        var external = new AiEndpointProfile { Model = "External" };
+        var embed = new AiEndpointProfile { Model = "Search", ManagedCapability = AiCapability.Embeddings };
+        var rank = new AiEndpointProfile { Model = "Rank", ManagedCapability = AiCapability.Reranking };
+        var models = new ComposerModels([inkling, external, embed, rank], [embed, qwen, rank]);
+        Check(models.Resolve(inkling.Id) == qwen && models.Resolve(null) == qwen && models.Resolve(Guid.NewGuid()) == qwen &&
+            models.Choices.SequenceEqual([inkling, external, qwen]), "a stopped, new or missing selection follows the one running chat model even before its connection is saved");
+        Check(models.Resolve(external.Id) == external, "a running local model never replaces a selected external server");
+        var previous = qwen with { Endpoint = "http://127.0.0.1:18111/", Sampling = new CodeSampling(Temperature: 0.25) };
+        models = new ComposerModels([inkling, previous], [qwen]);
+        Check(models.Choices.Length == 2 && models.Resolve(qwen.Id) == (qwen with { Sampling = previous.Sampling }),
+            "a reload uses the live port and preserves the saved sampling settings");
+        models = new ComposerModels([inkling], [embed, rank]);
+        Check(models.Resolve(inkling.Id) == inkling && models.Resolve(null) == null && models.Running.Length == 0,
+            "search services alone leave the stopped model available to load");
+        var otherModel = qwen with { Id = Guid.NewGuid(), Model = "Other" };
+        models = new ComposerModels([inkling], [qwen, otherModel]);
+        Check(models.Resolve(otherModel.Id) == otherModel && models.Resolve(inkling.Id) == inkling && models.Resolve(null) == null,
+            "multiple running models keep a live selection and require a choice for a stopped or empty selection");
         // §2: results sized to the window; a write answers with one line.
         Check(CodeResultBudget.Characters(32768) == 13107 && CodeResultBudget.Characters(null) == 13107 && CodeResultBudget.Characters(4096) == 4000 && CodeResultBudget.Characters(262144) == 30000, "the result cap is a tenth of the window, 4,000 to 30,000 characters");
         var fitted = CodeResultBudget.Fit("run_shell", "Completed", "start\n" + new string('x', 80_000) + "\nend", 32768);

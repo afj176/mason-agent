@@ -126,7 +126,7 @@ public sealed partial class MainWindow
         string? previewDrawn = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
-        var (chatModelLine, showChatGate) = ModelGateLine();
+        var (chatModelLine, showChatGate) = ModelGateLine(profiles, coding: false);
         Grid libraryPanel = null!, previewPanel = null!;
         // Preview's width: 0 follows the window (27%, 300–420 px); dragging its left edge keeps the width chosen.
         double previewWidth = preferences.ChatPreviewWidth;
@@ -505,19 +505,25 @@ public sealed partial class MainWindow
             var profile = SelectedChatProfile(profiles);
             var owned = modelServing.Running.FirstOrDefault(s => s.Profile.Id == profile?.Id);
             var (gate, gateModel) = ModelGateFor(profile);
-            modelState.Text = profile == null ? "Choose a model to begin" : owned?.Owner.IsRunning == true ? "● Running locally" : gate == CodeModelGate.Stopped ? "Model stopped · load it to send" : "Local connection · checked when you send";
+            modelState.Text = profile == null ? "Choose a model to begin" : owned?.Owner.IsRunning == true ? "● Running locally" : gate == CodeModelGate.Stopped ? "Selected model stopped" : "Local connection · checked when you send";
             showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate);
             if (profile != null) ToolTipService.SetToolTip(profiles, profile.Model + "\n" + profile.Endpoint);
         }
         refreshNativeChatProfiles = () =>
         {
+            if (busy) return;
             loading = true;
             try
             {
-                // Same saved connections the Code page offers: any external endpoint with a model, or a managed chat model.
-                var choices = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.Model.Length > 0 && p.ForChat).ToArray();
-                PresentChatModels(profiles, choices);
-                profiles.SelectedItem = (profiles.ItemsSource as IEnumerable<ChatModelChoice>)?.FirstOrDefault(p => p.Id == conversation.ProfileId);
+                var models = ComposerChoices(coding: false);
+                var pick = models.Resolve(conversation.ProfileId);
+                PresentChatModels(profiles, models.Choices);
+                profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(p => p.Id == pick?.Id);
+                if (pick != null && conversation.ProfileId != pick.Id)
+                {
+                    conversation.ProfileId = pick.Id;
+                    SaveSoon();
+                }
             }
             catch (Exception error) { state.Text = "Models could not be loaded: " + error.Message; }
             finally { loading = false; ProfileState(); _ = RefreshServer(); }

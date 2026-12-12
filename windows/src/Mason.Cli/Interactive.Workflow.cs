@@ -456,7 +456,7 @@ internal sealed partial class Interactive
 
     async Task ReviewChanges()
     {
-        if (profile == null && !await SelectModel(null)) return;
+        if (!await EnsureModel()) return;
         var sources = new List<ReviewSource>();
         foreach (var path in session.Changes.Where(c => !c.Restored).Select(c => c.Path).Distinct(StringComparer.OrdinalIgnoreCase))
         {
