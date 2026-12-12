@@ -5,7 +5,7 @@ name: Windows
 
 on:
   pull_request:
-    paths: ['windows/**', '.github/workflows/windows.yml']
+    paths: ['windows/**', 'shared/tests/cli_model_recovery.py', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:
@@ -33,6 +33,8 @@ jobs:
       - name: Build the command line
         shell: pwsh
         run: dotnet build windows/src/Mason.Cli/Mason.Cli.csproj -c Release -nologo
+      - name: Check CLI model switching and chat resume
+        run: python -X utf8 shared/tests/cli_model_recovery.py windows/src/Mason.Cli/bin/Release/net10.0/mason.exe
       # Without the detached terminal check, which drives a real console: it runs on a PC with
       # windows/scripts/Run-Checks.ps1.
       - name: Coding checks

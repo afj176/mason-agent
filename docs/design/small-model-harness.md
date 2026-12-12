@@ -69,4 +69,7 @@ sitting in the thread with no reply and no error. Now the composer says so befor
 - **Load** starts that model the way Models does (its remembered context and device) and the line turns into the existing
   "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running.
 - **The line updates by itself** when a model starts or stops anywhere in the app (Models page, title-bar chip, CLI).
-- The CLI already starts the last model or asks before a request; it is unchanged.
+- **Interactive CLI.** Coding and Chat check the selected model ID before a new request. If an automatically chosen
+  local model disappears, the CLI can use a single available local replacement, even when it reuses the same port.
+  With several options, use `/model` to list them and `/model NUMBER` to choose. An explicit `--endpoint` or
+  `/model` choice stays pinned during the session. A failed request is never replayed on a different model.

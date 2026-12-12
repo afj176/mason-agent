@@ -18,6 +18,8 @@ struct LocalModel {
 
     /// coding, vision, projector, embeddings or reranker.
     std::string role() const;
+    /// Exclude known non-chat model IDs from automatic server selection without probing files.
+    static bool chat_name(const std::string& name);
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     std::string verdict() const;
     bool startable() const;

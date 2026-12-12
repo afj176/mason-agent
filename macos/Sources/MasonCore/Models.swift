@@ -28,11 +28,16 @@ public struct LocalModel: Equatable, Identifiable {
 
     public var role: Role {
         if transformers { return .coding }
+        if let role = Self.nonChatRole(name) { return role }
+        return projector != nil ? .vision : .coding
+    }
+    /// Exclude known non-chat IDs during server discovery without looking for files beside them.
+    public static func nonChatRole(_ name: String) -> Role? {
         let lower = name.lowercased()
         if lower.hasPrefix("mmproj") || lower.contains("-mmproj") { return .projector }
         if lower.contains("rerank") { return .reranker }
         if lower.contains("embed") || lower.hasPrefix("bge-") || lower.contains("nomic-embed") { return .embeddings }
-        return projector != nil ? .vision : .coding
+        return nil
     }
     /// The vision projector (mmproj) that goes with these weights: beside them, else one folder up (run-fixes.md §4).
     public var projector: URL? { transformers ? nil : Projector.find(for: path) }

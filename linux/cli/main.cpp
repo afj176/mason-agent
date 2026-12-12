@@ -318,36 +318,60 @@ private:
     bool line_open_ = false;
 };
 
-/// When the model's server last answered a request, so the next one need not ask it first whether it is up.
-/// The model server found at launch: the one used last if it still lists its model, else the first one running.
+/// Use the last model if still listed, otherwise require a unique local replacement.
 /// Worked out on its own thread while the session store loads (docs/design/harness-speed.md §9).
 struct Discovered {
     std::optional<ModelEndpoint> endpoint;
     std::string name;
     bool recent = false;
+    bool multiple = false;
 };
-Discovered discover_running_model() {
+bool lists_model(const ModelEndpoint& target) {
+    const auto listed = OpenAIClient::models(target.url, target.key);
+    return listed && std::find(listed->begin(), listed->end(), target.model) != listed->end();
+}
+
+Discovered replacement_model() {
     Discovered found;
-    try {
-        if (const auto last = Preferences::load().last_endpoint) {
-            const auto listed = OpenAIClient::models(last->url);
-            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) return {*last, last->model, true};
-        }
-        const std::vector<RunningServer> servers = detect_servers();
-        if (!servers.empty()) found = {servers[0].endpoint, servers[0].endpoint.model + " (" + servers[0].name + ")", false};
-    } catch (const std::exception&) {
+    for (const auto& server : detect_servers()) {
+        const auto& target = server.endpoint;
+        if (target.model.empty() || !LocalModel::chat_name(target.model) || found.endpoint == target) continue;
+        if (found.endpoint) return {std::nullopt, "", false, true};
+        found = {target, target.model + " (" + server.name + ")"};
     }
     return found;
 }
+Discovered discover_running_model() {
+    try {
+        if (const auto last = Preferences::load().last_endpoint; last && !last->model.empty() &&
+            LocalModel::chat_name(last->model) && lists_model(*last)) return {*last, last->model, true};
+        return replacement_model();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
 
-struct LastAnswer {
-    std::string url;
-    std::chrono::steady_clock::time_point at{};
-    void mark(const ModelEndpoint& endpoint) { url = endpoint.url; at = std::chrono::steady_clock::now(); }
-};
-LastAnswer g_last_answer;
-bool answered_lately(const ModelEndpoint& endpoint) {
-    return g_last_answer.url == endpoint.url && std::chrono::steady_clock::now() - g_last_answer.at < std::chrono::seconds(60);
+constexpr auto choose_running = "Several local models are running. Choose one with /model NUMBER.";
+
+// A server can replace its model on the same port between two turns. Never replay a request after it started.
+bool ensure_model(std::optional<ModelEndpoint>& endpoint, std::string& name, bool pinned) {
+    if (endpoint && lists_model(*endpoint)) return true;
+    if (!endpoint || (!pinned && !is_remote_url(endpoint->url) && endpoint->key.empty())) {
+        const auto found = replacement_model();
+        if (found.multiple) { term::line(paint(term::yellow, choose_running)); return false; }
+        if (found.endpoint) {
+            endpoint = found.endpoint;
+            name = found.name;
+            Preferences preferences = Preferences::load();
+            preferences.last_endpoint = endpoint;
+            preferences.save();
+            term::line(paint(term::dim, "  Using " + name + " at " + endpoint->url));
+            return true;
+        }
+    }
+    term::line(paint(term::yellow, endpoint ? "  " + name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."
+                                          : "  No model is running. Start one or choose a connection with /model."));
+    return false;
 }
 
 /// A StreamSink that hands each piece to `emit` as the engine's events.
@@ -489,7 +513,8 @@ public:
     std::optional<ModelEndpoint> endpoint;
     std::string endpoint_name;
 
-    void remember(const ModelEndpoint& chosen, const std::string& name) { use(chosen, name); }
+    bool pinned = false;
+    void remember(const ModelEndpoint& chosen, const std::string& name) { use(chosen, name, true); }
 
     void set_permission(Permission permission) {
         session_.permission = permission;
@@ -503,7 +528,7 @@ public:
         if (!endpoint) find_running_model();
         std::vector<std::string> lines = {
             paint(std::string(term::bold) + term::accent, "Mason Agent") + paint(term::dim, "  ·  " + workspace_.root()),
-            paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, "none running")) + paint(term::dim, "  ·  " + access_status() + "  ·  /help for commands"),
+            paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, needs_choice_ ? "choose with /model" : "none running")) + paint(term::dim, "  ·  " + access_status() + "  ·  /help for commands"),
         };
         if (resumed) lines.push_back(paint(term::dim, "resumed ") + session_.title + paint(term::dim, "  ·  " + std::to_string(session_.turns.size()) + " requests  ·  " + session_.state));
         term::line();
@@ -532,7 +557,8 @@ public:
         }
         // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
         if (endpoint && !picked_.empty()) term::line("  " + paint(term::dim, picked_));
-        if (!endpoint) first_run();
+        if (needs_choice_) term::line(paint(term::yellow, choose_running));
+        else if (!endpoint) first_run();
         announce_background();
         while (true) {
             announce_background();
@@ -813,6 +839,10 @@ private:
         };
         auto run = [&](const std::string& arguments) { return background::bg_command(arguments, workspace_, endpoint, run_permission(), background::own_program(), store_.home()); };
         const bool numbered = words.size() >= 2 && words[1].find_first_not_of("0123456789") == std::string::npos;
+        static const std::set<std::string> actions = {"allow", "deny", "open", "apply", "discard", "stop"};
+        const bool inspect = verb.empty() || (words.size() == 1 && (verb == "help" || verb == "list")) ||
+                             (numbered && actions.contains(verb));
+        if (!inspect && !ensure_model(endpoint, endpoint_name, pinned)) return;
         if (verb == "apply" && numbered && words.size() == 2) {
             say(run(rest));
             if (!term::interactive) return;
@@ -872,14 +902,7 @@ private:
     // ---- running a request -------------------------------------------------------------------------------------
 
     void send(const std::string& input) {
-        if (!endpoint) {
-            term::line(paint(term::yellow, std::string("  ") + model_words::kNoModelTitle + ". " + model_words::kNoModel) + paint(term::dim, " /models list shows the ones on this computer; /models setup finds one to download."));
-            return;
-        }
-        if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {
-            term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
-            return;
-        }
+        if (!ensure_model(endpoint, endpoint_name, pinned)) return;
         // After /design open the session went on in Mason Agent too: read it again, and say what was done there.
         if (handed_off_) {
             SessionStore::flush();
@@ -1029,7 +1052,6 @@ private:
         worker.join();
         g_running_cancel = nullptr;
         printer.finish();
-        if (session_.state == "Completed" || !printer.last_text().empty()) g_last_answer.mark(*endpoint);
         term::set_rows({});
         term::set_status("");
         term::raw(false);
@@ -1643,6 +1665,7 @@ private:
             return true;
         }
         if (name == "/task" || name == "/tasks") {
+            if (starts_with(to_lower(rest), "start ") && !ensure_model(endpoint, endpoint_name, pinned)) return true;
             const std::string said = background::command(rest, workspace_, endpoint, auto_or_full(session_.permission) && !session_.ask_only, background::own_program(), store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
@@ -1674,7 +1697,7 @@ private:
             return true;
         }
         if (name == "/review") {
-            if (!endpoint) throw Error("No model is running. /models list shows the ones on this computer.");
+            if (!ensure_model(endpoint, endpoint_name, pinned)) return true;
             OpenAIClient model(*endpoint);
             const std::unique_ptr<RoleModel> reviewer = roles::reviewer(model, &workspace_, store_.home());
             const ReviewFindings found = busy<ReviewFindings>("Reviewing what this session changed", [&](const auto&, const CancelToken& cancel) { return review::findings(session_, workspace_, *reviewer, cancel); });
@@ -2196,7 +2219,7 @@ private:
 
     void compact() {
         if (session_.messages.size() <= 2) { term::line(paint(term::dim, "  There is nothing to compact yet.")); return; }
-        if (!endpoint) throw Error("Compaction needs a running model. /models list shows the ones on this computer.");
+        if (!ensure_model(endpoint, endpoint_name, pinned)) return;
         term::line(paint(term::dim, "  Compacting the conversation… the original messages are kept."));
         const size_t before = session_.messages.size();
         OpenAIClient model(*endpoint);
@@ -2565,16 +2588,16 @@ private:
 
     // ---- models ------------------------------------------------------------------------------------------------
 
-    void use(const ModelEndpoint& chosen, const std::string& name) {
+    void use(const ModelEndpoint& chosen, const std::string& name, bool explicit_choice = false) {
         endpoint = chosen;
+        pinned = explicit_choice;
         // A server on another computer is marked remote wherever its name shows (§15).
         endpoint_name = is_remote_url(chosen.url) && name.find("(remote)") == std::string::npos ? name + " (remote)" : name;
         Preferences preferences = Preferences::load();
         preferences.last_endpoint = chosen;
         preferences.save();
         // What the server declares about the model, kept for /models info and the checks that need images.
-        // A server that just described its model is answering: the first request need not ask again.
-        if (!abilities::read_server(chosen, store_.home()).source.empty()) g_last_answer.mark(chosen);
+        abilities::read_server(chosen, store_.home());
     }
 
     /// When the model in use does not read images: says so, lists the models here that do with their record for
@@ -2609,6 +2632,7 @@ private:
     void find_running_model() {
         // Usually already found: the search began when the program started.
         const Discovered found = discovery_.valid() ? discovery_.get() : discover_running_model();
+        needs_choice_ = found.multiple;
         if (!found.endpoint) return;
         if (found.recent) {
             endpoint = *found.endpoint;
@@ -2620,6 +2644,7 @@ private:
         picked_ = model_words::picked(endpoint_name, model_words::kPickRunning);
     }
     std::string picked_;
+    bool needs_choice_ = false;
     std::future<Discovered> discovery_;
 
 public:
@@ -2633,7 +2658,7 @@ private:
         const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
         if (number >= 1 && static_cast<size_t>(number) <= servers.size()) {
             const RunningServer& chosen = servers[static_cast<size_t>(number) - 1];
-            use(chosen.endpoint, chosen.endpoint.model + " (" + chosen.name + ")");
+            use(chosen.endpoint, chosen.endpoint.model + " (" + chosen.name + ")", true);
             term::line("  Model: " + paint(term::bold, endpoint_name));
             return;
         }
@@ -2996,7 +3021,7 @@ private:
                 if (!listed || listed->empty()) throw Error("Nothing answered at " + url + ".");
                 name = listed->front();
             }
-            use(ModelEndpoint{url, name, ""}, name);
+            use(ModelEndpoint{url, name, ""}, name, true);
             term::line(paint(term::green, "  ✓ ") + "Using " + name + paint(term::dim, " at " + url + " for code"));
             return;
         }
@@ -3938,14 +3963,22 @@ public:
     explicit ChatCli(ChatStore& store) : store_(store) {}
     std::optional<ModelEndpoint> endpoint;
     std::string endpoint_name;
+    bool pinned = false;
 
     void loop(bool resume) {
-        if (!endpoint) find_running_model();
+        bool needs_choice = false;
+        if (!endpoint) {
+            auto found = discover_running_model();
+            endpoint = found.endpoint;
+            endpoint_name = found.name;
+            needs_choice = found.multiple;
+            if (needs_choice) term::line(paint(term::yellow, choose_running));
+        }
         if (resume && !store_.conversations().empty()) conversation_ = store_.conversations().front();
         else fresh();
         term::line();
         term::line("  " + paint(std::string(term::bold) + term::accent, "Mason Chat") + paint(term::dim, "  ·  not tied to a project: no files, no commands"));
-        term::line("  " + paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, "none running")) + paint(term::dim, "  ·  /help for commands"));
+        term::line("  " + paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, needs_choice ? "choose with /model" : "none running")) + paint(term::dim, "  ·  /help for commands"));
         if (resume && conversation_.messages.size() > 1) {
             term::line("  " + paint(term::dim, "resumed ") + conversation_.title + paint(term::dim, "  ·  " + std::to_string(conversation_.messages.size()) + " messages"));
             show_last_answer();
@@ -4009,15 +4042,6 @@ private:
         conversation_ = store_.create();
     }
 
-    void find_running_model() {
-        if (const auto last = Preferences::load().last_endpoint) {
-            const auto listed = OpenAIClient::models(last->url);
-            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) { endpoint = *last; endpoint_name = last->model; return; }
-        }
-        const std::vector<RunningServer> servers = detect_servers();
-        if (!servers.empty()) { endpoint = servers[0].endpoint; endpoint_name = servers[0].endpoint.model + " (" + servers[0].name + ")"; }
-    }
-
     ChatTools tools() const {
         ChatTools made;
         made.home = home_;
@@ -4066,14 +4090,7 @@ private:
     }
 
     void send(const std::string& text) {
-        if (!endpoint) {
-            term::line(paint(term::yellow, std::string("  ") + model_words::kNoModelTitle + ". " + model_words::kNoModel) + paint(term::dim, " Start one with mason, then /models; or /model lists running servers."));
-            return;
-        }
-        if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {
-            term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
-            return;
-        }
+        if (!ensure_model(endpoint, endpoint_name, pinned)) return;
         OpenAIClient model(*endpoint);
         ChatFeed feed;
         ChatTools with = tools();
@@ -4150,7 +4167,6 @@ private:
             term::line(paint(problem == "Stopped." ? term::yellow : term::red, "  " + problem));
             return;
         }
-        g_last_answer.mark(*endpoint);
         // The answer streamed into scrollback as it was written; it is printed here only if it did not.
         if (!answered_with(printer.last_text())) show_last_answer();
     }
@@ -4271,6 +4287,7 @@ private:
             if (number >= 1 && static_cast<size_t>(number) <= servers.size()) {
                 const RunningServer& chosen = servers[static_cast<size_t>(number) - 1];
                 endpoint = chosen.endpoint;
+                pinned = true;
                 endpoint_name = chosen.endpoint.model + " (" + chosen.name + ")";
                 Preferences preferences = Preferences::load();
                 preferences.last_endpoint = chosen.endpoint;
@@ -4353,6 +4370,7 @@ int main(int argc, char** argv) {
             ChatCli chat(store);
             if (!url.empty()) {
                 chat.endpoint = ModelEndpoint{validated_endpoint(url), id, ""};
+                chat.pinned = true;
                 chat.endpoint_name = id;
             }
             chat.loop(resume_chat);

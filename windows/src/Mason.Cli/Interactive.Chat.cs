@@ -58,8 +58,7 @@ internal sealed partial class Interactive
             using var store = Open(host, place);
             var session = (store.Summaries.FirstOrDefault(s => s.Workspace.Equals(place, StringComparison.OrdinalIgnoreCase)) is { } row ? store.Find(row.Id) : null) ?? store.New(place);
             var app = new Interactive(host, new CodeWorkspace(place), store, session) { chats = library };
-            if (values.TryGetValue("endpoint", out var endpoint))
-                app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
+            if (values.TryGetValue("endpoint", out var endpoint)) app.PinEndpoint(endpoint, values["model"]);
             try { return await app.ChatLoop(resume); }
             finally { app.StopAllModels(); }
         }
@@ -76,14 +75,12 @@ internal sealed partial class Interactive
         }
         if (conversation == null) { conversation = library.New(); SaveChats(); }
         else library.State.Selected = conversation.Id;
-        // The conversation keeps the model it last used; otherwise the first saved connection that answers.
-        if (profile == null && Saved().FirstOrDefault(p => p.Id == conversation.ProfileId) is { } saved) await SelectModel(saved.Model, quiet: true);
         if (profile == null) await SelectModel(null, quiet: true);
         Term.Line();
-        Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
+        Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, needsModelChoice ? "choose with /model" : "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
         UpdateNotice();
         if (resume && conversation.Turns.Count > 0) ShowRecent(conversation);
-        if (profile == null) NoModelHelp();
+        if (profile == null && !needsModelChoice) NoModelHelp();
         while (true)
         {
             var input = await ReadInput("chat");
@@ -185,7 +182,7 @@ internal sealed partial class Interactive
             }
             case "/model":
                 if (rest.Length == 0) await ListModels();
-                else if (await SelectModel(rest)) { Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName)); chat.ProfileId = profile.Id; SaveChats(); }
+                else if (await SelectModel(rest)) Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName));
                 return true;
             case "/models": await ModelsCommand(rest); return true;
         }
@@ -207,8 +204,7 @@ internal sealed partial class Interactive
     async Task ChatSend(string input)
     {
         var library = chats!; var chat = conversation!;
-        if (profile == null && !await SelectModel(null)) return;
-        if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
+        if (!await EnsureModel()) return;
         using var cancellation = new CancellationTokenSource(); run = cancellation;
         using var client = new LocalAiClient();
         var attached = chat.DraftAttachments.ToList();

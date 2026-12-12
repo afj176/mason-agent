@@ -54,7 +54,7 @@ final class RunFeed: @unchecked Sendable {
     func takeChoice() -> (ApprovalRequest, CheckedContinuation<Int?, Never>)? { lock.lock(); defer { choosing = nil; lock.unlock() }; return choosing }
 }
 
-final class CLI {
+final class CLI: ModelSelection {
     let store: SessionStore
     let workspace: Workspace
     var session: Session
@@ -72,8 +72,8 @@ final class CLI {
     var listed: [LocalModel] = []
     var found: [HubModel] = []
     let current = Box<Task<Void, Never>?>(nil)
-    /// Whether the model server answered the last request, so the next one need not ask it first.
-    var modelAnswered = false
+    var pinned = false
+    var needsModelChoice = false
     /// `See it live: /design open NAME` is printed once, after the first frame (design-live.md §0).
     var seeItLiveShown = false
     let lastInterrupt = Box<Date>(.distantPast)
@@ -160,7 +160,7 @@ final class CLI {
                 // A server on the local network is added by naming it here, and marked remote (harness-parity §15).
                 let checked = try Connections.explicitlyAdded(url)
                 // Remembered, so the next plain "mason" and the app use the same server while it is running.
-                cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model)
+                cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model, pinned: true)
             }
             await cli.loop(resumed: flags.contains("resume"))
             cli.server?.stop()
@@ -202,7 +202,7 @@ final class CLI {
 
     func loop(resumed: Bool) async {
         watchInterrupts()
-        if endpoint == nil { await findRunningModel() }
+        if endpoint == nil { await resolveModel(startup: true) }
         banner(resumed: resumed)
         // A newer release the last check found; the cache is refreshed in the background, at most once a day.
         if let release = UpdateCheck.available(UpdateCheck.load(home: home)) { Term.line(Term.paint(Term.dim, "  " + UpdateCheck.cliLine(release))) }
@@ -215,7 +215,7 @@ final class CLI {
             await UpdateCheck.refresh(home: updateHome)
             await RuntimeCheck.refresh(home: updateHome)
         }
-        if endpoint == nil { await firstRun() }
+        if endpoint == nil && !needsModelChoice { await firstRun() }
         // A resumed session still waiting on an ask shows its answers again.
         if resumed { showAsk() }
         // A design system proposal read from the project still waits for review (design-live.md §4).
@@ -239,7 +239,7 @@ final class CLI {
     func banner(resumed: Bool) {
         var lines = [
             Term.paint(Term.bold + Term.accent, "Mason Agent") + Term.paint(Term.dim, "  ·  " + workspace.root.path),
-            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName + (endpoint?.isRemote == true ? Term.paint(Term.dim, " · remote") : "")) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
+            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, needsModelChoice ? "choose with /model" : "none running") : endpointName + (endpoint?.isRemote == true ? Term.paint(Term.dim, " · remote") : "")) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
         ]
         if resumed { lines.append(Term.paint(Term.dim, "resumed ") + session.title + Term.paint(Term.dim, "  ·  \(session.turns.count) requests  ·  \(session.state)")) }
         // A project's .mcp.json is offered for import, never used by itself (harness-parity §11).
@@ -395,6 +395,9 @@ final class CLI {
             try await BackgroundTasks.command(text, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home)
         }
         let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
+        if !verbs.contains(verb) || verb == "here" || verb == "init" {
+            guard await resolveModel() else { return }
+        }
         if !verbs.contains(verb), !BackgroundTasks.isRepository(workspace) {
             say(BackgroundTasks.notGitQuestion)
             guard Term.interactive else { say("/bg init REQUEST makes it one; /bg here REQUEST runs in this folder."); return }
@@ -428,15 +431,10 @@ final class CLI {
         // What was done in Mason Agent on this session since (comments, knob keeps, Build it) is part of it: the
         // terminal goes on from the session as saved (design-tools.md §4.7).
         if let latest = store.reload(session.id), latest.updated > session.updated { session = latest }
+        guard await resolveModel() else { return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
             Term.line(Term.paint(Term.dim, "  /models lists the ones on this computer; /models setup finds one to download."))
-            return
-        }
-        // The server is asked whether it answers only before the first request, or after one it did not answer: the
-        // request itself says so otherwise, and every round trip before generation is time the user waits.
-        if !modelAnswered, await OpenAIClient.models(at: endpoint.url) == nil {
-            Term.line(Term.paint(Term.yellow, "  \(endpointName) is not answering at \(endpoint.url). Start it again or choose another with /model."))
             return
         }
         // Files named with @path go with the request (FileMentions.attach); the request itself is unchanged.
@@ -511,7 +509,6 @@ final class CLI {
         Term.raw(false)
         for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
-        modelAnswered = !["model_unavailable", "model_dropped"].contains(session.ending?.code ?? "")
         let drew = await drawnFrames(turnsBefore: turnsBefore)
         outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered, drew: drew)
         offerSuggestedNote(turnsBefore: turnsBefore)
@@ -1021,6 +1018,7 @@ final class CLI {
             Term.line("  " + said.text)
         case "/compact":
             guard session.messages.count > 2 else { Term.line(Term.paint(Term.dim, "  There is nothing to compact yet.")); break }
+            guard await resolveModel() else { break }
             guard let endpoint, let model = try? OpenAIClient(endpoint) else { throw MasonError("Compaction needs a running model. /models lists the ones on this computer.") }
             Term.line(Term.paint(Term.dim, "  Compacting the conversation… the original messages are kept."))
             let before = session.messages.count
@@ -1153,6 +1151,9 @@ final class CLI {
                 if declared?.vision == false { try await adviseImages(name: chosen.model, readsImages: false) }
             }
         case "/task", "/tasks":
+            if rest.split(separator: " ").first?.lowercased() == "start" {
+                guard await resolveModel() else { break }
+            }
             for line in try await BackgroundTasks.taskCommand(rest, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/bg":
             try await background(rest)
@@ -1187,6 +1188,7 @@ final class CLI {
             for line in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
         case "/review":
+            guard await resolveModel() else { break }
             guard let endpoint, let model = try? OpenAIClient(endpoint) else { throw MasonError("No model is running. /models lists the ones on this computer.") }
             let current = session, folder = workspace
             let found = try await busy("Reviewing what this session changed") { _ in try await Review.findings(current, workspace: folder, model: Roles.reviewer(main: model, workspace: folder)) }
@@ -1653,29 +1655,6 @@ final class CLI {
 
     // MARK: models
 
-    func use(_ endpoint: ModelEndpoint, name: String) {
-        self.endpoint = endpoint; endpointName = name
-        var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
-    }
-
-    /// A model that is already answering: the one used last, else the first local server found. It counts only once its
-    /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
-    func findRunningModel() async {
-        if let last = Preferences.load().lastEndpoint, PortCheck.mayAnswer(last.url), let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
-        if let first = await LocalServers.detect().first, await ready(first.endpoint) {
-            use(first.endpoint, name: first.endpoint.model + " (\(first.name))")
-            // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
-            Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(first.endpoint.model, why: ModelWords.pickRunning)))
-        }
-    }
-
-    /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
-    func ready(_ endpoint: ModelEndpoint) async -> Bool {
-        if await ModelReadiness.health(endpoint) == .loading { Term.line(Term.paint(Term.dim, "  Waiting for \(endpoint.model) to finish loading…")) }
-        // An adopted server is asked /health only: it already answers, so no warm-up reply is needed.
-        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true, warm: false, interval: ModelReadiness.pollInterval); return true } catch { return false }
-    }
-
     /// /models runtime: install the newest llama.cpp (and offer to reload a running model on it); /models runtime PATH
     /// uses your own llama-server; /models runtime mason goes back to Mason's.
     func runtimeCommand(_ argument: String) async throws {
@@ -1709,7 +1688,7 @@ final class CLI {
             return
         }
         if let number = Int(rest), number >= 1, number <= servers.count {
-            use(servers[number - 1].endpoint, name: servers[number - 1].endpoint.model + " (\(servers[number - 1].name))")
+            use(servers[number - 1].endpoint, name: servers[number - 1].endpoint.model + " (\(servers[number - 1].name))", pinned: true)
             Term.line("  Model: " + Term.paint(Term.bold, endpointName)); return
         }
         Term.line()

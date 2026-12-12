@@ -22,6 +22,8 @@ internal sealed partial class Interactive
     readonly Queue<(CodeApproval Request, TaskCompletionSource<bool> Answer)> approvals = new();
     CodeSession session;
     AiEndpointProfile? profile;
+    Guid? pinnedProfile;
+    bool needsModelChoice;
     string key = "", context = "", progress = "";
     CancellationTokenSource? run;
     int interrupts;
@@ -85,8 +87,7 @@ internal sealed partial class Interactive
 
         var app = new Interactive(host, scope, store, session);
         if (flags.Count == 1) app.SetPermission(flags.Single() switch { "full-access" => CodePermission.FullAccess, "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
-        if (values.TryGetValue("endpoint", out var endpoint))
-            app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
+        if (values.TryGetValue("endpoint", out var endpoint)) app.PinEndpoint(endpoint, values["model"]);
         try { return await app.Loop(resumed); }
         finally { await app.CloseDownloads(); app.StopAllModels(); CodeLanguageHelper.StopAll(); }
     }
@@ -116,7 +117,7 @@ internal sealed partial class Interactive
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; if (run is { } active) { try { active.Cancel(); } catch (ObjectDisposedException) { } } else Interlocked.Increment(ref interrupts); };
         if (profile == null) await SelectModel(null, quiet: true);
         Banner(resumed);
-        if (profile == null) await FirstRun();
+        if (profile == null && !needsModelChoice) await FirstRun();
         while (true)
         {
             BackgroundNews();
@@ -137,7 +138,7 @@ internal sealed partial class Interactive
         var lines = new List<string>
         {
             Term.Paint(Term.Bold + Term.Accent, "Mason Agent") + Term.Paint(Term.Dim, "  ·  " + scope.Root),
-            Term.Paint(Term.Dim, "model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, "none connected")) + Term.Paint(Term.Dim, "  ·  " + AccessLine() + "  ·  /help for commands"),
+            Term.Paint(Term.Dim, "model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, needsModelChoice ? "choose with /model" : "none connected")) + Term.Paint(Term.Dim, "  ·  " + AccessLine() + "  ·  /help for commands"),
         };
         if (resumed) lines.Add(Term.Paint(Term.Dim, "resumed ") + session.Title + Term.Paint(Term.Dim, $"  ·  {session.Turns.Count(t => t.Role == "user")} requests  ·  {session.State}"));
         Term.Line();
@@ -151,7 +152,7 @@ internal sealed partial class Interactive
                 Term.Line("  " + picture[row] + (row >= first && row - first < lines.Count ? "   " + lines[row - first] : ""));
         }
         UpdateNotice();
-        if (profile == null && !Term.Interactive) NoModelHelp();
+        if (profile == null && !needsModelChoice && !Term.Interactive) NoModelHelp();
     }
     /// <summary>The cached update result as one dim line, then a refresh in the background for next time. Never blocks or fails the start.</summary>
     void UpdateNotice()
@@ -257,8 +258,9 @@ internal sealed partial class Interactive
             using var response = await Probe.SendAsync(request);
             if (!response.IsSuccessStatusCode) return false;
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            return !json.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array ||
-                data.EnumerateArray().Any(m => m.TryGetProperty("id", out var id) && id.GetString() == candidate.Model);
+            return json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("data", out var data) &&
+                data.ValueKind == JsonValueKind.Array && data.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.Object &&
+                    m.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == candidate.Model);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or ArgumentException or System.Security.Cryptography.CryptographicException) { return false; }
     }
@@ -270,22 +272,63 @@ internal sealed partial class Interactive
         var alive = await Task.WhenAll(saved.Select(async p => { try { return await Serves(p, Secret(p)); } catch (System.Security.Cryptography.CryptographicException) { return false; } }));
         return saved.Select((p, i) => new Candidate(p, alive[i])).ToList();
     }
-    /// <summary>Selects the session's model, a named one, or the first saved connection that is answering.</summary>
+    void PinEndpoint(string endpoint, string model)
+    {
+        profile = new AiEndpointProfile { Name = model, Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = model };
+        pinnedProfile = profile.Id;
+    }
+
+    // Check once per user request, before consuming attachments, writing the turn or starting tools.
+    async Task<bool> EnsureModel()
+    {
+        if (profile == null) return await SelectModel(null);
+        if (await Serves(profile, key)) return true;
+        if (profile.Id != pinnedProfile && !profile.Remote && key.Length == 0)
+        {
+            if (await SelectModel(null, quiet: true)) return true;
+            if (needsModelChoice) return false;
+        }
+        Term.Line(Term.Paint(Term.Yellow, "  " + profile.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model."));
+        return false;
+    }
+
+    /// <summary>Restore by connection ID. Only an explicit /model command matches by number or name.</summary>
     async Task<bool> SelectModel(string? wanted, bool quiet = false)
     {
         var all = await Candidates();
+        needsModelChoice = false;
         Candidate? pick;
         if (wanted is { Length: > 0 })
             pick = int.TryParse(wanted, out var number) && number >= 1 && number <= all.Count ? all[number - 1]
                 : all.FirstOrDefault(c => c.Profile.DisplayName.Contains(wanted, StringComparison.OrdinalIgnoreCase) || c.Profile.Model.Contains(wanted, StringComparison.OrdinalIgnoreCase));
-        else pick = all.FirstOrDefault(c => c.Alive && c.Profile.Id == session.Model) ?? all.FirstOrDefault(c => c.Alive);
+        else
+        {
+            var previous = profile?.Id ?? conversation?.ProfileId ?? session.Model;
+            pick = all.FirstOrDefault(c => c.Alive && c.Profile.Id == previous);
+            if (pick == null)
+            {
+                var available = all.Where(c => c.Alive && !c.Profile.Remote && c.Profile.Secret.Length == 0)
+                    .DistinctBy(c => c.Profile.Id).ToArray();
+                if (available.Length > 1)
+                {
+                    needsModelChoice = true;
+                    Term.Line(Term.Paint(Term.Yellow, "  Several local models are running. Choose one with /model NUMBER."));
+                    return false;
+                }
+                pick = available.SingleOrDefault();
+            }
+        }
         if (pick == null)
         {
             if (!quiet) { if (wanted is { Length: > 0 }) Term.Line(Term.Paint(Term.Yellow, "  No saved connection matches \"" + wanted + "\".")); else NoModelHelp(); }
             return false;
         }
         if (!pick.Alive && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + pick.Profile.DisplayName + " is not answering yet; it will be used once its server is running."));
+        if (string.IsNullOrEmpty(wanted) && profile != null)
+            Term.Line(Term.Paint(Term.Dim, "  Using " + pick.Profile.DisplayName + " at " + pick.Profile.Endpoint + "."));
+        pinnedProfile = string.IsNullOrEmpty(wanted) ? null : pick.Profile.Id;
         profile = pick.Profile; key = Secret(pick.Profile); session.Model = pick.Profile.Id; store.Save(session);
+        if (conversation != null && conversation.ProfileId != profile.Id) { conversation.ProfileId = profile.Id; SaveChats(); }
         return true;
     }
     async Task ListModels()
@@ -343,8 +386,7 @@ internal sealed partial class Interactive
             input = picked.Message;
             Term.Line(Term.Paint(Term.Dim, "  › " + input));
         }
-        if (profile == null && !await SelectModel(null)) return;
-        if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
+        if (!await EnsureModel()) return;
         AttachMentions(input);
         // harness-like-codex-claude.md §1: no step limit unless one is set with /steps.
         session.ActionLimit = CodeStepLimit.ForRun(DataHome());
@@ -799,7 +841,7 @@ internal sealed partial class Interactive
                 return true;
             case "/compact":
                 if (verb == "auto") { AutoCompact(argument); return true; }
-                if (profile == null && !await SelectModel(null)) return true;
+                if (!await EnsureModel()) return true;
                 using (var stop = new CancellationTokenSource())
                 {
                     run = stop;

@@ -6,7 +6,7 @@ on:
     branches: [cross-platform]
     paths: ['linux/**', '.github/workflows/linux.yml']
   pull_request:
-    paths: ['linux/**', '.github/workflows/linux.yml']
+    paths: ['linux/**', 'shared/tests/cli_model_recovery.py', '.github/workflows/linux.yml']
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project"
           printf '/status\n/models\n/exit\n' | MASON_DATA_HOME="$RUNNER_TEMP/home" mason | tee "$RUNNER_TEMP/session.txt"
           grep -q "Stored in" "$RUNNER_TEMP/session.txt"
+      - name: Check CLI model switching
+        run: python3 shared/tests/cli_model_recovery.py "$(command -v mason)"
       - name: The app starts and stays up
         run: |
           MASON_DATA_HOME="$RUNNER_TEMP/home" GSK_RENDERER=cairo xvfb-run -a bash -c 'mason-agent & pid=$!; sleep 8; kill -0 $pid && kill $pid'

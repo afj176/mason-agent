@@ -1,0 +1,120 @@
+"""Run against a built interactive mason CLI on an isolated test host, without model weights."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, kind="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.reply(json.dumps({"data": [{"id": m} for m in self.server.models]}))
+        elif self.path == "/props":
+            self.reply('{"build_info":"fixture","chat_template":"test","default_generation_settings":{"n_ctx":32768}}')
+        elif self.path == "/health":
+            self.reply('{"status":"ok"}')
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            return self.reply('{"prompt":"test"}')
+        if self.path == "/tokenize":
+            return self.reply('{"tokens":[1,2,3]}')
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        self.server.requests.append(request["model"])
+        if self.server.after_first is not None:
+            self.server.models = self.server.after_first
+            self.server.after_first = None
+        answer = {"role": "assistant", "content": "Done."}
+        if request.get("stream"):
+            chunk = json.dumps({"choices": [{"index": 0, "delta": answer, "finish_reason": "stop"}]})
+            self.reply(f"data: {chunk}\n\ndata: [DONE]\n\n", "text/event-stream")
+        else:
+            self.reply(json.dumps({"choices": [{"message": answer, "finish_reason": "stop"}]}))
+
+
+def exercise(binary, server, mode, models, expected, *, after_first=None, resume=False, pinned=False, pick=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "profile"
+        project = Path(tmp) / "project"
+        home.mkdir()
+        project.mkdir()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        server.models = models
+        server.after_first = after_first
+        server.requests = []
+        connections = [dict(Id=str(uuid.uuid4()), Name=m, Model=m, Endpoint=url, ManagedCapability=role)
+                       for m, role in (("inkling", 1), ("qwen", 1), ("other", 1), ("embed", 2))]
+        (home / "ai-connections.json").write_text(json.dumps(connections))
+        (home / "preferences.json").write_text(json.dumps({"lastEndpoint": {"url": url, "model": "inkling", "key": ""}}))
+        args = ["chat"] if mode == "chat" else ["--workspace", str(project), "--plan"]
+        if resume:
+            chat = dict(Id=str(uuid.uuid4()), ProfileId=connections[0]["Id"], Title="Resume",
+                        Turns=[dict(Role="user", Text="Earlier message")])
+            (home / "chat-library.json").write_text(json.dumps(dict(Version=1, Conversations=[chat])))
+            args.append("--resume")
+        if pinned:
+            args += ["--endpoint", url, "--model", "inkling"]
+        prompts = f"/model {pick}\n" if pick else ""
+        prompts += "Say done\n" + ("Say done again\n" if after_first is not None else "")
+        result = subprocess.run([binary, *args], input=prompts + "/exit\n", cwd=project,
+                                env=dict(os.environ, MASON_DATA_HOME=str(home)), timeout=40,
+                                capture_output=True, encoding="utf-8", errors="replace")
+        output = result.stdout + result.stderr
+        ambiguous = not (pinned or pick) and "other" in (after_first or models) and "inkling" not in (after_first or models)
+        if result.returncode or server.requests != expected or (ambiguous and "Several local models" not in output):
+            raise AssertionError(f"{args}: expected {expected}, got {server.requests}\n{output[-2200:]}")
+        if resume:
+            saved = json.loads((home / "chat-library.json").read_text())
+            assert saved["Conversations"][0]["ProfileId"] == next(c["Id"] for c in connections if c["Model"] == expected[-1])
+        print("PASS", mode, "resume" if resume else "pinned" if pinned else "auto", models, after_first, server.requests)
+
+
+def main(binary):
+    # Discovery on macOS and Linux uses these well-known ports. Avoid involving any real server.
+    if os.name != "nt":
+        for port in [8080, 1234, 11434, *range(18310, 18320)]:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    raise RuntimeError(f"Use an isolated host. Port {port} already has a listener.")
+    with ThreadingHTTPServer(("127.0.0.1", 0 if os.name == "nt" else 18319), Server) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for mode in ("chat", "code"):
+                exercise(binary, server, mode, ["inkling"], ["inkling", "qwen"], after_first=["qwen", "embed"])
+                exercise(binary, server, mode, ["inkling"], ["inkling"], after_first=["qwen", "other"])
+                exercise(binary, server, mode, ["qwen", "other"], [])
+                exercise(binary, server, mode, ["qwen", "embed"], ["qwen"])
+                exercise(binary, server, mode, ["inkling"], ["inkling"], after_first=["qwen"], pick=1)
+                exercise(binary, server, mode, ["inkling", "qwen"], ["qwen"], pick=2)
+                if os.name != "nt":
+                    exercise(binary, server, mode, ["inkling", "other"], ["inkling"])
+            exercise(binary, server, "code", ["qwen"], [], pinned=True)
+            if os.name == "nt":
+                exercise(binary, server, "chat", ["qwen"], ["qwen"], resume=True)
+                exercise(binary, server, "chat", ["inkling", "other"], ["inkling"], resume=True)
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(strict=True))
