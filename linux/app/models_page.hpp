@@ -64,6 +64,12 @@ private:
     std::string downloads_shown_;  ///< what the popover's rows are, so progress alone doesn't rebuild them
     SegmentBar* running_bar_ = nullptr;
     Gtk::Label* running_facts_ = nullptr;
+    void prepare(const LocalModel& model);
+    void take_pick(const models_view::Pick& pick);
+    void confirm(const std::string& heading, const char* action, std::function<void()> accepted);
+    std::string setup_path_, draft_thinking_;
+    bool remember_setup_ = true;
+    CachePlan draft_cache_;
     void refresh_downloads();
     bool switching_ = false;
     void build_header();

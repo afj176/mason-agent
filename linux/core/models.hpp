@@ -3,6 +3,7 @@
 #pragma once
 #include <chrono>
 #include <ctime>
+#include <map>
 
 #include "model.hpp"
 
@@ -163,6 +164,13 @@ constexpr int kPromptBatch = 2048, kGpuMicrobatch = 1024, kCpuMicrobatch = 512, 
 /// The llama-server command line for a model: context, layers on the GPU or none, batch sizes and --cache-reuse.
 std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only);
 
+struct CachePlan {
+    std::string kv = "f16";
+    int layers = -1;
+    void validate(int blocks) const;
+    void apply(std::vector<std::string>& args) const;
+};
+
 class ModelServer {
 public:
     /// Starts the model and waits until the server lists it, up to five minutes. Progress carries the last log line while it loads.
@@ -170,7 +178,7 @@ public:
     /// 0 inspect, 1 load, 2 check, 3 ready.
     static std::unique_ptr<ModelServer> start(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                               const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr,
-                                              const std::function<void(int)>& stage = nullptr);
+                                              const std::function<void(int)>& stage = nullptr, CachePlan cache = {});
     ~ModelServer();
     ModelServer(const ModelServer&) = delete;
     ModelServer& operator=(const ModelServer&) = delete;
@@ -181,6 +189,7 @@ public:
     ModelEndpoint endpoint;
     int context = 0;
     bool cpu_only = false;
+    CachePlan cache;
     fs::path log;
     /// Said once it started, when it started at a smaller size than asked: "Started at 64K: 128K did not fit in the
     /// graphics card's memory." (docs/design/run-fixes.md §3).
@@ -188,7 +197,7 @@ public:
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage);
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;
@@ -206,7 +215,10 @@ struct Preferences {
     std::optional<ModelEndpoint> last_endpoint;
     std::string last_model_path;
     int last_context = 0;
+    struct Setup { int context; bool cpu; CachePlan cache{}; };
+    std::map<std::string, Setup> setups;
     bool last_cpu = false;
+    CachePlan last_cache;
     /// The Python that serves Transformers models, when the user chose one.
     std::string python;
     /// The user's own llama-server, when they chose one; it is used before any build Mason installed.

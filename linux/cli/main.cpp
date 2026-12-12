@@ -2164,6 +2164,7 @@ private:
             {"/model [number]", "List running model servers, or switch to one"},
             {"/models", "The model in use: its state, memory, what it can do, and the jobs"},
             {"/models list", "List the models on this computer and what each is for"},
+            {"/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --thinking off|on|planning, --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"},
             {"/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"},
             {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
             {"/models all", "The list with vision companion files as rows of their own"},
@@ -2659,6 +2660,7 @@ private:
         else if (verb == "connections") connections(argument);
         else if (verb == "test") coding_test(argument);
         else if (verb == "info") model_info(argument);
+        else if (verb == "setup" && !argument.empty()) start_named(argument, true);
         else if (verb == "start") start_named(argument);
         else if (verb == "python") {
             if (!argument.empty()) {
@@ -2935,6 +2937,7 @@ private:
         if (job.empty()) throw Error("Use /models library, or /models library code, pages, search or other.");
         listed_ = scan_models();
         const Machine machine = read_machine();
+        const auto available = recent_memory(std::chrono::seconds(5));
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
         std::map<std::string, int> counts;
         std::vector<std::vector<std::string>> jobs;
@@ -2963,8 +2966,9 @@ private:
             const char* fit_style = term::dim;
             if (!not_for_mason) {
                 const Placement where = place(need_at(profile, weights, searching ? 2048 : 16384), machine);
-                fits = placement_text(where, machine);
-                fit_style = tone_style(placement_tone(where));
+                const bool tight = assess(profile, available, searching ? 2048 : 16384).fit == Fit::Tight;
+                fits = tight ? "Tight fit" : placement_text(where, machine);
+                fit_style = tone_style(tight ? Tone::Tight : placement_tone(where));
             }
             const auto record = all.find(abilities::key_of_file(model.path));
             const ModelRecord* runs = record == all.end() ? nullptr : &record->second;
@@ -3388,10 +3392,11 @@ private:
 
     /// Asks before starting at a size that is tight or too large on the GPU. Returns the context and device to use,
     /// or nothing to cancel.
-    std::optional<std::pair<int, bool>> check_typed_size(const LocalModel& model, int context, bool cpu) {
+    std::optional<std::pair<int, bool>> check_typed_size(const LocalModel& model, int context, bool cpu, CachePlan plan = {}) {
         if (cpu) return std::make_pair(context, cpu);
-        const MemoryProfile profile = profile_of(model);
+        auto profile = configured(profile_of(model), plan);
         memory_ = read_memory();
+        load_fit(profile, fit_file(model, llama::find(), memory_, plan, false));
         const FitAssessment fit = assess(profile, memory_, context);
         if (fit.fit != Fit::Tight && fit.fit != Fit::TooLarge) return std::make_pair(context, cpu);
         const std::string label = context_label(context);
@@ -3434,13 +3439,40 @@ private:
 
     LocalModel named_folder_;
 
-    void start_named(const std::string& argument) {
+    void start_named(const std::string& argument, bool setup = false) {
         std::vector<std::string> words = split(argument, ' ', false);
-        bool cpu = false;
+        bool cpu = false, explicit_device = false, preview = false;
+        std::string thinking;
+        CachePlan plan;
+        bool kv_given = false;
+        for (auto it = words.begin(); it != words.end();) {
+            if (*it == "--kv" && !kv_given) {
+                it = words.erase(it);
+                if (it == words.end()) throw Error("Missing KV format.");
+                plan.kv = *it;
+                kv_given = true;
+                it = words.erase(it);
+            } else if (*it == "--gpu-layers" && plan.layers == -1) {
+                it = words.erase(it);
+                if (it == words.end() || it->empty() || it->size() > 4 || it->find_first_not_of("0123456789") != std::string::npos)
+                    throw Error("Choose a positive GPU layer count.");
+                plan.layers = std::stoi(*it);
+                it = words.erase(it);
+            } else if (*it == "--dry-run" && !preview) {
+                preview = true;
+                it = words.erase(it);
+            } else if (*it == "--thinking" && thinking.empty()) {
+                it = words.erase(it);
+                if (it == words.end() || (*it != "off" && *it != "on" && *it != "planning")) throw Error("Use --thinking off, on or planning.");
+                thinking = *it;
+                it = words.erase(it);
+            } else if (starts_with(*it, "--")) throw Error("Unknown or repeated model option.");
+            else ++it;
+        }
         int context = 0;
         for (size_t i = words.size(); i-- > 1;) {
             const std::optional<int> tokens = parse_context_size(words[i]);  // 16384, 16k or 16K
-            if (to_lower(words[i]) == "cpu") { cpu = true; words.erase(words.begin() + static_cast<std::ptrdiff_t>(i)); }
+            if (to_lower(words[i]) == "cpu" || to_lower(words[i]) == "gpu") { explicit_device = true; cpu = to_lower(words[i]) == "cpu"; words.erase(words.begin() + static_cast<std::ptrdiff_t>(i)); }
             else if (tokens) { context = *tokens; words.erase(words.begin() + static_cast<std::ptrdiff_t>(i)); }
         }
         const std::string wanted = join(words, " ");
@@ -3460,10 +3492,48 @@ private:
         if (!model) throw Error("No model on this computer matches \"" + wanted + "\". /models list shows them.");
         if (!model->startable()) throw Error(model->name + " cannot be started here: " + model->verdict() + ".");
         const LocalModel chosen = *model;
+        bool advanced = kv_given || plan.layers != -1;
+        if (advanced && (cpu || chosen.transformers)) throw Error("Cache and layer settings require GPU compute and GGUF.");
+        if (advanced) explicit_device = true;
+        if (setup || preview || !thinking.empty() || advanced) {
+            memory_ = read_memory();
+            const auto prefs = Preferences::load();
+            if (!advanced && !cpu && prefs.setups.count(chosen.path)) plan = prefs.setups.at(chosen.path).cache;
+            const auto& base = profile_of(chosen);
+            auto profile = configured(base, plan);
+            load_fit(profile, fit_file(chosen, llama::find(), memory_, plan, false));
+            const auto record = records::find(abilities::key_of_file(chosen.path));
+            const auto suggested = records::suggest(profile, memory_, record ? &*record : nullptr);
+            if (!context) {
+                const auto saved = prefs.setups.find(chosen.path);
+                if (saved != prefs.setups.end() && saved->second.context <= profile.context_cap()) {
+                    context = saved->second.context;
+                    if (!explicit_device) cpu = saved->second.cpu || !memory_.gpu;
+                } else if (!explicit_device) cpu = !suggested.gpu || !memory_.gpu;
+            }
+            context = std::min(context ? context : suggested.context, profile.context_cap());
+            const auto mode = models_view::thinking_choice(chosen.path, models_view::declares_thinking(abilities::known(chosen, store_.home())), store_.home());
+            term::line("  " + chosen.name + "  " + std::to_string(context) + " tokens  " + (cpu ? "CPU" : "GPU") + "  Thinking " + (thinking.empty() ? mode : thinking));
+            if (!cpu && !chosen.transformers) term::line("  " + plan_detail(plan, base));
+            if (!cpu && !profile.evidence(context).empty()) term::line("  " + profile.evidence(context));
+            const auto fit = assess(profile, memory_, context);
+            if (!cpu && fit.fit == Fit::Tight) term::line("  Possible with limited headroom.");
+            term::line("  " + (cpu ? "" : fit.label() + "  ") + fit_detail(fit, profile, cpu));
+            term::line("  " + suggested.text);
+            if (preview || (setup && !term::interactive)) return;
+            if (setup && !confirm(server_ ? "Stop the running model and load this setup?" : "Load this setup?")) return;
+        }
         // No size: the picker, or the suggestion without a terminal. A typed size that may not fit asks first.
         if (context == 0) { picker(chosen, cpu); return; }
-        const auto settled = check_typed_size(chosen, context, cpu);
-        if (settled) start(chosen, settled->first, settled->second);
+        const auto settled = check_typed_size(chosen, context, cpu, plan);
+        if (settled && start(chosen, settled->first, settled->second, plan)) {
+            if (setup && server_) {
+                auto prefs = Preferences::load();
+                prefs.setups[chosen.path] = {server_->context, server_->cpu_only, server_->cache};
+                prefs.save();
+            }
+            if (!thinking.empty()) models_view::save_thinking(chosen.path, thinking, store_.home());
+        }
     }
 
     /// The start steps on one line: done ones ticked, the current one spinning (or crossed when it failed).
@@ -3487,7 +3557,7 @@ private:
     }
 
     /// Starts a model and makes it this session's model, showing each start step in place.
-    bool start(const LocalModel& chosen, int context = 0, bool cpu_only = false) {
+    bool start(const LocalModel& chosen, int context = 0, bool cpu_only = false, CachePlan plan = {}) {
         const LocalModel model = chosen;  // `listed_` may change while this runs
         // Transformers weights run through Python, not llama.cpp.
         std::string runtime = model.transformers ? "python" : llama::find();
@@ -3509,7 +3579,7 @@ private:
         const CancelToken cancel = make_cancel();
         std::atomic<int> stage{0};
         std::future<std::unique_ptr<ModelServer>> pending = std::async(std::launch::async, [&] {
-            return ModelServer::start(model, runtime, context, cpu_only, nullptr, cancel, [&](int step) { stage = step; });
+            return ModelServer::start(model, runtime, context, cpu_only, nullptr, cancel, [&](int step) { stage = step; }, plan);
         });
         g_running_cancel = cancel.get();
         const bool live = term::interactive;
@@ -3558,6 +3628,7 @@ private:
         preferences.last_model_path = model.path;
         preferences.last_context = server_->context;
         preferences.last_cpu = server_->cpu_only;
+        preferences.last_cache = server_->cache;
         preferences.save();
         std::string host = server_->endpoint.url;
         if (starts_with(host, "http://")) host = host.substr(7);
@@ -3810,7 +3881,7 @@ private:
                 const fs::path file = preferences.last_model_path;
                 const LocalModel model{file.stem().string(), file.string(), static_cast<int64_t>(fs::file_size(fs::canonical(file, failure), failure)), "Last used"};
                 term::line(paint(term::dim, "  Nothing is answering yet, so Mason is starting the model you used last."));
-                if (start(model, preferences.last_context, preferences.last_cpu)) return;
+                if (start(model, preferences.last_context, preferences.last_cpu, preferences.last_cache)) return;
             }
             listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return scan_models(); });
             std::vector<LocalModel> choices;

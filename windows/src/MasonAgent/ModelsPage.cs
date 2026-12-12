@@ -243,7 +243,18 @@ public static class ModelsPage
         }
         return at16 <= (pc.UsableGiB ?? 0) + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge;
     }
-    public static PcFitKind Fit(ModelMemoryProfile? profile, long bytes, PcMemory pc) => Fit(t => NeededGiB(profile, t), bytes, pc);
+    public static PcFitKind Fit(ModelMemoryProfile? profile, long bytes, PcMemory pc)
+    {
+        var result = Fit(t => NeededGiB(profile, t), bytes, pc);
+        // For installed files use the same 16K context and reserve as the setup assessment.
+        // The catalog heuristic above only has a file size and uses 32K to rank downloads.
+        if (result == PcFitKind.Tiny || profile is not { Unknown: null, WeightBytes: > 0 } ||
+            pc.GpuGiB is not double total || pc.FreeGiB is not double free) return result;
+        int tokens = Math.Min(PickContext, profile.MaxContext);
+        if (NeededGiB(profile, tokens) + Math.Max(.5, total * .05) <= free) return PcFitKind.OnGraphicsCard;
+        double low = (profile.WeightBytes + profile.WorkspaceBytes + tokens * (profile.KvBytesPerToken + profile.WorkspacePerToken)) / GiB;
+        return low <= free ? PcFitKind.JustFits : result;
+    }
     public static PcFitKind Fit(long bytes, PcMemory pc) => Fit(t => NeededGiB(bytes, t), bytes, pc);
 
     /// <summary>The one set of words for how a model fits this PC. In use, Picks, Library and Discover all start from it,

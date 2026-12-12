@@ -32,7 +32,6 @@ struct RunningDownload {
     let build: HubBuild
     let repository: HubRepository
     let projector: HubBuild?
-    let startAfter: Bool
     var name: String { ModelPicks.name(repository.id) + (build.variant.isEmpty ? "" : " " + build.variant) }
     var total: Int64 { build.bytes + (projector?.bytes ?? 0) }
     var targets: [URL] { [projector, build].compactMap { $0 }.flatMap(\.files).map { PartialDownloads.target($0.file, repository: repository.id) } }
@@ -56,6 +55,13 @@ struct FinishedDownload: Equatable {
 }
 
 final class ModelsPage: ObservableObject {
+    @Published var setupPath: String?
+    @Published var rememberSetup = true
+    @Published var draftCache: CachePlan?
+    @Published var draftContext: Int?
+    @Published var draftGPU: Bool?
+    @Published var draftThinking: ModelThinking?
+    @Published var review: RunningDownload?
     @Published var tab: ModelsTab = .inUse
     // In use
     @Published var speed: SpeedReading?
@@ -101,6 +107,18 @@ final class ModelsPage: ObservableObject {
 
 extension AppModel {
     // MARK: what the page shows
+
+    func prepareModel(_ item: LocalModel) {
+        let page = modelsPage
+        if page.setupPath != item.path {
+            page.draftCache = nil
+            page.draftContext = nil
+            page.draftGPU = nil
+            page.draftThinking = nil
+        }
+        page.setupPath = item.path == server?.model.path ? nil : item.path
+        page.tab = .inUse
+    }
 
     /// The library rows: every file but companion files, with its job.
     var libraryRows: [(model: LocalModel, job: LibraryJob)] {
@@ -148,7 +166,7 @@ extension AppModel {
         guard let running = server else { return }
         let page = modelsPage
         // Thinking is saved for the model when it starts. Off is a server setting; the others switch per request.
-        start(running.model, context: page.context ?? running.context, cpuOnly: !page.allLayers, thinking: page.thinking)
+        start(running.model, context: page.context ?? running.context, cpuOnly: !page.allLayers, thinking: page.thinking, cache: running.cache)
     }
 
     // MARK: the coding test
@@ -211,13 +229,12 @@ extension AppModel {
         return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name }
     }
 
-    /// A pick's button: use the file already here, or download it (and its picture reader) and, for the recommended
-    /// pick, start it.
+    /// Review either a local setup or a download, including the picture reader.
     func takePick(_ pick: ModelPick) {
-        if let local = localFile(for: pick.build) { start(local); return }
+        if let local = localFile(for: pick.build) { prepareModel(local); return }
         guard let candidate = modelsPage.candidates.first(where: { $0.id == pick.repository }) else { return }
         // A repository tagged image-text-to-text brings its projector along (run-fixes.md §4).
-        downloadModel(pick.build, from: candidate.repository, projector: candidate.repository.projectorForDownload, startAfter: pick.kind == .balanced)
+        modelsPage.review = RunningDownload(build: pick.build, repository: candidate.repository, projector: candidate.repository.projectorForDownload)
     }
 
     // MARK: Library
@@ -274,11 +291,11 @@ extension AppModel {
     /// Downloads a file, with its picture reader first when asked, and verifies each against its published hash.
     /// The header chip and the downloads strip follow it; when it is done it reads `Ready · Use` for a minute.
     /// A paused download of the same file continues where it stopped.
-    func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?, startAfter: Bool = false) {
+    func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?) {
         guard download == nil else { return }
         let files = [projector, build].compactMap { $0 }
         let started = Date()
-        let running = RunningDownload(build: build, repository: repository, projector: projector, startAfter: startAfter)
+        let running = RunningDownload(build: build, repository: repository, projector: projector)
         let name = running.name, total = running.total
         modelsPage.running = running
         modelsPage.stopKeeps = true
@@ -305,7 +322,6 @@ extension AppModel {
                 await self.refreshModels()
                 if let item = self.localFile(for: build) {
                     self.modelsPage.finished = FinishedDownload(name: name, path: item.path, at: Date())
-                    if startAfter, item.startable { self.start(item) }
                 }
             } catch is CancellationError {
                 self.download = nil
@@ -341,7 +357,7 @@ extension AppModel {
         guard download == nil else { return }
         if let last = modelsPage.lastPaused, last.targets.contains(paused.target) {
             modelsPage.lastPaused = nil
-            downloadModel(last.build, from: last.repository, projector: last.projector, startAfter: last.startAfter)
+            downloadModel(last.build, from: last.repository, projector: last.projector)
         } else {
             downloadModel(paused.download.build, from: paused.download.hubRepository, projector: nil)
         }
@@ -358,7 +374,7 @@ extension AppModel {
     func retryDownload(_ failed: FailedDownload) {
         guard download == nil else { return }
         let job = failed.download
-        downloadModel(job.build, from: job.repository, projector: job.projector, startAfter: job.startAfter)
+        downloadModel(job.build, from: job.repository, projector: job.projector)
     }
 
     /// Cancel on a download that needs attention: its bytes are deleted and it leaves the list.

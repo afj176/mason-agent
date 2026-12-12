@@ -1079,7 +1079,7 @@ final class AppModel: ObservableObject {
         }
         endpoint = nil; endpointName = ""
         if startLastIfNeeded, let path = Preferences.load().lastModelPath, let model = files.first(where: { $0.path == path }), runtimePath != nil {
-            start(model, context: Preferences.load().lastContext, cpuOnly: Preferences.load().lastCpuOnly ?? false)
+            start(model, context: Preferences.load().lastContext, cpuOnly: Preferences.load().lastCpuOnly ?? false, cache: Preferences.load().lastCache ?? CachePlan())
         }
     }
 
@@ -1087,7 +1087,7 @@ final class AppModel: ObservableObject {
     /// Loading or Warming up and a message sent meanwhile is held. Every load checks the model's architecture against
     /// the llama.cpp build first, before the model in use is stopped. `runtime` overrides the llama.cpp in use;
     /// `fallback` is the build to go back to when the load fails (a reload on a new build).
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, runtime chosen: String? = nil, fallback: String? = nil) {
+    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan(), runtime chosen: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
@@ -1111,7 +1111,7 @@ final class AppModel: ObservableObject {
             }
             self.server = nil
             do {
-                let started = try await ModelServer.start(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking,
+                let started = try await ModelServer.start(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking, cache: cache,
                                                           stage: { [weak self] stage in Task { @MainActor in self?.startStage = stage } }) { [weak self] line in
                     Task { @MainActor in
                         guard let self, !line.isEmpty else { return }
@@ -1120,8 +1120,13 @@ final class AppModel: ObservableObject {
                     }
                 }
                 self.server = started
+                let remember = self.modelsPage.setupPath == model.path && self.modelsPage.rememberSetup
+                self.modelsPage.setupPath = nil
                 self.use(started.endpoint, name: model.name)
-                var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.save()
+                var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly
+                preferences.lastCache = started.cache
+                if remember { preferences.remember(model.path, context: started.context, cpu: cpuOnly, cache: started.cache) }
+                preferences.save()
                 done()
                 // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
                 if let said = started.startNote { self.notice = said }
@@ -1135,7 +1140,7 @@ final class AppModel: ObservableObject {
                 // A reload on a new llama.cpp that failed goes back to the build that was working.
                 if let fallback, fallback != runtime {
                     self.notice = "\(model.name) did not load on the new llama.cpp, so it was started again on the build it ran on. \(self.describe(error))"
-                    self.start(model, context: context, cpuOnly: cpuOnly, thinking: thinking, runtime: fallback)
+                    self.start(model, context: context, cpuOnly: cpuOnly, thinking: thinking, cache: cache, runtime: fallback)
                     return
                 }
             }

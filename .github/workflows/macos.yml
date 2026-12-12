@@ -35,9 +35,26 @@ jobs:
           tests=$!
           ( sleep 600; echo "::error::The tests ran for ten minutes. Sampling them, then stopping them."; sample xctest 2 2>/dev/null | grep -v "^ *$" | head -220; pkill -9 xctest ) &
           watchdog=$!
-          wait $tests; status=$?
+          status=0
+          wait "$tests" || status=$?
           kill $watchdog 2>/dev/null || true
           exit $status
+      - name: Show the crashing XCTest thread
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+          for path in reports.glob("xctest*.ips"):
+              with path.open() as report:
+                  next(report)  # Apple incident header
+                  crash = json.load(report)
+              print(path.name, crash.get("exception"), crash.get("termination"))
+              for thread in crash.get("threads", []):
+                  if thread.get("triggered"):
+                      for frame in thread.get("frames", [])[:50]:
+                          print(frame.get("symbol", "<unknown>"), frame.get("symbolLocation", ""))
+          PY
       - name: Build the app, zip and installer
         working-directory: macos
         run: Scripts/build-app.sh

@@ -260,14 +260,16 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                     action->append(*link(queued == "Paused" ? "Resume" : "Retry", [this, key] { controller_.resume_download(key); }, !busy));
                 } else if (!queued.empty()) {
                     action->append(*link("Downloads", [this] { download_chip_.popup(); }));
-                } else if (too_large) {
-                    action->append(*label("—", {"mp-small-text", "mp-muted"}));
                 } else {
                     const bool with_reader = projector && (picture_reader_ || repository.reads_images());
                     const double total = static_cast<double>(build.bytes) + (with_reader ? static_cast<double>(projector->bytes) : 0);
                     std::optional<HubBuild> companion;
                     if (with_reader) companion = projector;
-                    action->append(*button("Download · " + gb_text(total), [this, build, repository, companion] { controller_.fetch(build, repository, false, companion); }, is_best, !busy));
+                    action->append(*button("Review " + gb_text(total), [this, build, repository, companion, total, too_large] {
+                        confirm("Download " + repository.id + " (" + gb_text(total) + ")? " +
+                            (too_large ? "This may exceed available memory. " : "") + "Set up after download.",
+                            "Download", [this, build, repository, companion] { controller_.fetch(build, repository, false, companion); });
+                    }, is_best, !busy));
                 }
                 grid->attach(*action, 3, 0);
                 parts::center_cells(*grid);
@@ -301,9 +303,8 @@ void ModelsPage::refresh_downloads() {
     const std::string text = downloads::button_text(c.download ? (c.download->name.empty() ? c.download->title : c.download->name) : "",
                                                     c.download ? static_cast<int>(std::lround(c.download->fraction * 100)) : 0, c.paused_downloads,
                                                     ready ? c.finished_download->name : "");
-    chip_label_.set_text(text);
-    download_chip_.set_visible(!text.empty());
-    if (text.empty()) downloads_popover_.popdown();
+    chip_label_.set_text(text.empty() ? "Downloads" : text);
+    download_chip_.set_visible(true);
     fill_downloads();
 }
 
@@ -329,6 +330,7 @@ void ModelsPage::fill_downloads() {
     running_facts_ = nullptr;
     while (Gtk::Widget* child = downloads_list_.get_first_child()) downloads_list_.remove(*child);
     downloads_list_.set_spacing(14);
+    if (!c.download && !c.finished_download && c.paused_downloads.empty()) downloads_list_.append(*label("No downloads in progress", {"mp-note"}));
     // One row: the name, then a bar across, then the bytes or the state under it; what can be done at the right.
     auto row_for = [&](const std::string& name, double fraction, const char* colour) {
         auto* item = column(6);
@@ -386,7 +388,7 @@ void ModelsPage::fill_downloads() {
         top->append(*link(loaded ? "In use" : "Use", [this, path = finished.path] {
             downloads_popover_.popdown();
             for (const LocalModel& model : controller_.local_models) {
-                if (model.path == path) controller_.start_model(model);
+                if (model.path == path) prepare(model);
             }
         }, !loaded && c.model_busy.empty()));
         item->append(*label("Ready · in the Library", {"mp-small-text", "mp-good"}));
@@ -460,6 +462,7 @@ void ModelsPage::probe_servers() {
 }
 
 void ModelsPage::build_engines(Gtk::Box& body) {
+    if (!setup_path_.empty()) body.append(*link("Return to model setup", [this] { show_tab("in-use"); }));
     Controller& c = controller_;
     const bool busy = !c.model_busy.empty() || c.download.has_value();
     const int widths[] = {-1, 260, 260};

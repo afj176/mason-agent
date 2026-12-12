@@ -30,6 +30,12 @@ struct ModelsFrame: View {
         }
         .background(Brand.background)
         .navigationTitle(ModelsWords.title)
+        .alert("Review download", isPresented: Binding(get: { page.review != nil }, set: { if !$0 { page.review = nil } }), presenting: page.review) { request in
+            Button("Download") { model.downloadModel(request.build, from: request.repository, projector: request.projector) }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text("\(request.name) \u{00b7} \(ModelsWords.gb(request.total))\n\(request.targets.map(\.lastPathComponent).joined(separator: "\n"))\nChoose settings after download. Your current model will keep running.")
+        }
         .task { await model.refreshModels(); model.refreshPausedDownloads() }
         .task(id: page.finished) {
             // A finished download reads Ready · Use for a minute, then it is only in the Library.
@@ -91,7 +97,8 @@ struct ModelsFrame: View {
     /// last minute: while one runs, its chip with a 44×4 bar; otherwise what waits. It opens the Downloads list.
     @ViewBuilder var downloadsButton: some View {
         let running = model.download.map { (name: $0.title, fraction: $0.fraction) }
-        if let words = DownloadsWords.button(running: running, paused: page.paused.count, attention: page.failed.count, ready: page.finished?.name) {
+        let words = DownloadsWords.button(running: running, paused: page.paused.count, attention: page.failed.count, ready: page.finished?.name) ?? "Downloads"
+        Group {
             Button { page.downloadsShown.toggle() } label: {
                 HStack(spacing: 8) {
                     if let running {
@@ -130,6 +137,9 @@ struct DownloadsList: View {
             Text(DownloadsWords.title).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 16).frame(height: 40)
             Rectangle().fill(Brand.seam).frame(height: 1)
             VStack(alignment: .leading, spacing: 0) {
+                if model.download == nil && page.failed.isEmpty && page.paused.isEmpty && page.finished == nil {
+                    Text("No downloads in progress").foregroundStyle(Brand.muted).padding()
+                }
                 if let download = model.download, let running = page.running {
                     row(running.name, fraction: download.fraction, color: Brand.accent, line: download.detail) {
                         QuietButton(title: ModelsWords.pause) { model.pauseDownload() }.disabled(page.downloadTask == nil)
@@ -153,8 +163,8 @@ struct DownloadsList: View {
                 }
                 if let finished = page.finished {
                     row(finished.name, fraction: 1, color: Brand.fitGood, line: DownloadsWords.ready) {
-                        AccentButton(title: DownloadsWords.ready + " · " + DownloadsWords.use) {
-                            if let item = model.localModels.first(where: { $0.path == finished.path }) { model.start(item); page.tab = .inUse }
+                        AccentButton(title: "Set up model") {
+                            if let item = model.localModels.first(where: { $0.path == finished.path }) { model.prepareModel(item); page.downloadsShown = false }
                             page.finished = nil
                             page.downloadsShown = false
                         }

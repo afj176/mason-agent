@@ -25,7 +25,7 @@ public enum ModelsWords {
     public static let openOnHub = "Open on Hugging Face ↗"
     public static let bestFit = "BEST FIT"
     public static let onThisPC = "✓ On this PC"
-    public static let tooLargeForThisPC = "Too large for this PC"
+    public static let tooLargeForThisPC = "Above estimated capacity"
     public static let chooseMyOwn = "Choose my own…"
     public static let addServer = "Add a server…"
     public static let openLog = "Open log"
@@ -209,12 +209,12 @@ public enum LibraryJobs {
         return ("\(coding.completed) of \(coding.runs) finished", coding.completed * 2 < coding.runs)
     }
 
-    /// The Fits column: "● On graphics card", "◐ Graphics + memory" or "● Too large".
+    /// The Fits column: "● Likely fits", "◐ Tight fit" or "● Over budget".
     public static func fits(_ state: FitState?) -> String? {
         switch state {
-        case .likelyFits?: return "● On graphics card"
-        case .tight?: return "◐ Graphics + memory"
-        case .tooLarge?: return "● Too large"
+        case .likelyFits?: return "● Likely fits"
+        case .tight?: return "◐ Tight fit"
+        case .tooLarge?: return "● Over budget"
         default: return nil
         }
     }
@@ -345,20 +345,20 @@ public enum PickSizing {
     /// The fit sentence a pick card shows.
     public static func sentence(_ fit: DownloadFit) -> String {
         switch fit {
-        case .fits(let room): return "All on the graphics card, room for \(ModelsWords.k(room)) tokens"
+        case .fits(let room): return "Estimated room for \(ModelsWords.k(room)) tokens"
         case .justFits(let near): return "Just fits · keep the context near \(ModelsWords.k(near))"
-        case .spills: return "Graphics + memory · slower"
+        case .spills: return "Above suggested budget"
         case .tooLarge: return ModelsWords.tooLargeForThisPC
         }
     }
 
-    /// The fit cell on Discover's files table: "● All on graphics card · 32k context · about 40 tok/s".
+    /// The fit cell on Discover's files table: "● Likely fits · 32k context · about 40 tok/s".
     public static func fileCell(_ fit: DownloadFit, aboutTokensPerSecond: Double?) -> String {
         let speed = aboutTokensPerSecond.map { " · about \(Int($0.rounded())) tok/s" } ?? ""
         switch fit {
-        case .fits(let room): return "● All on graphics card · \(ModelsWords.k(min(room, 32768))) context" + speed
+        case .fits(let room): return "● Likely fits · \(ModelsWords.k(min(room, 32768))) context" + speed
         case .justFits(let near): return "◐ Just fits · keep context near \(ModelsWords.k(near))" + speed
-        case .spills: return "◐ Graphics + memory" + speed
+        case .spills: return "◐ Above suggested budget" + speed
         case .tooLarge: return "● " + ModelsWords.tooLargeForThisPC
         }
     }
@@ -660,16 +660,16 @@ public enum AbilityTable {
 // MARK: fit rows in the detail panel
 
 public enum FitRows {
-    /// `FIT ON THIS PC` at 8k, 32k and 128k (or the model's max): "fits", "spills to RAM" or "too large".
+    /// Compare the suggested unified memory budget at common context sizes up to the declared limit.
     public static func rows(_ profile: ModelMemoryProfile, memory: MemoryReading) -> [(size: String, text: String, state: FitState)] {
-        let top = profile.contextDeclared ? min(131072, profile.maxContext) : 131072
-        return Array(Set([8192, 32768, top].filter { $0 <= max(top, 8192) })).sorted().map { tokens in
+        let top = min(131072, profile.capacity)
+        return Array(Set([8192, 16384, 32768, 65536, top].filter { $0 <= top })).sorted().map { tokens in
             let fit = ModelMemory.assess(profile, memory: memory, context: tokens)
             let text: String
             switch fit.state {
             case .likelyFits: text = "fits"
-            case .tight: text = "spills to RAM"
-            case .tooLarge: text = "too large"
+            case .tight: text = "tight fit"
+            case .tooLarge: text = "above budget"
             case .unverified, .waiting: text = "not known"
             }
             return (ModelsWords.k(tokens), text, fit.state)

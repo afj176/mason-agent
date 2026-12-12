@@ -350,6 +350,7 @@ public enum Projector {
 
 /// One llama-server process owned by this app or command line session. It stops when `stop` is called or the owner exits.
 public final class ModelServer {
+    public private(set) var cache = CachePlan()
     public let model: LocalModel
     public let endpoint: ModelEndpoint
     public let context: Int
@@ -437,21 +438,27 @@ public final class ModelServer {
     /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
     /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
     /// `thinking` nil starts the model the way it was last set (model-thinking.json); a mode given is saved for it.
-    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, stage: @escaping (ModelStartStage) -> Void = { _ in },
+    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, cache requested: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path)
         var size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
-        if let chosen { try? ModelThinking.save(chosen, file: model.path) }
         let thinking = chosen ?? ModelThinking.saved(file: model.path)
+        let cache = cpuOnly || model.transformers ? CachePlan() : requested
+        if cache != CachePlan() && !cache.valid(ModelMemory.read(model).blocks) { throw MasonError("Invalid KV cache or GPU layer count.") }
+        let history = FitObservation.file(model, runtime: runtime, cpu: cpuOnly, cache: cache)
         // The size that last ran out of memory, for the words when a smaller one started (run-fixes.md §3).
         var didNotFit: Int?
         while true {
             do {
-                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, thinking: thinking, stage: stage, progress: progress)
+                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, thinking: thinking, cache: cache, stage: stage, progress: progress)
+                server.cache = cache
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
+                if let chosen { try? ModelThinking.save(chosen, file: model.path) }
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
-                ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measuredGiB(pidFile: server.pidFile, measure: measureBytes))
+                let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
+                FitObservation.save(history, tokens: server.context, gib: measured)
+                ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measured)
                 if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
                 if let didNotFit { server.startNote = ContextStart.steppedDown(started: server.context, failed: didNotFit) }
                 return server
@@ -468,7 +475,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: ModelThinking = .on, stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: ModelThinking = .on, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
@@ -495,7 +502,8 @@ public final class ModelServer {
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
         let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
+        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : cache.layers > 0 ? String(cache.layers) : "999"]
+        arguments += cache.arguments
         arguments += serverThinkingArguments(thinking)
         arguments += batchArguments(cpuOnly: cpuOnly)
         // A started model with a projector reads pictures (run-fixes.md §4).
@@ -629,6 +637,18 @@ public struct Preferences: Codable {
     public var lastContext: Int?
     /// True when the model used last ran on the CPU only.
     public var lastCpuOnly: Bool?
+    public var lastCache: CachePlan?
+    public struct Setup: Codable {
+        public let context: Int
+        public let cpu: Bool
+        public let cache: CachePlan?
+        public init(context: Int, cpu: Bool, cache: CachePlan? = nil) { self.context = context; self.cpu = cpu; self.cache = cache }
+    }
+    public var modelSetups: [String: Setup]?
+    public mutating func remember(_ path: String, context: Int, cpu: Bool, cache: CachePlan? = nil) {
+        if modelSetups == nil { modelSetups = [:] }
+        modelSetups?[path] = Setup(context: context, cpu: cpu, cache: cache)
+    }
     /// The Python that serves Transformers models, when the user chose one.
     public var python: String?
     /// The llama-server the user chose over Mason's own (`/models runtime PATH`, or Choose on the Models page).

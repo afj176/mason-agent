@@ -254,11 +254,11 @@ struct RepositoryPanel: View {
                 } else if here {
                     Text(ModelsWords.onThisPC).font(.system(size: 12)).foregroundStyle(Brand.fitGood)
                 } else if fit == .tooLarge {
-                    Text(ModelsWords.tooLargeForThisPC).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    QuietButton(title: "Review anyway") { fetch(build) }.disabled(model.download != nil)
                 } else if isBest {
-                    AccentButton(title: "Download · " + ModelsWords.gb(withProjector)) { fetch(build) }.disabled(model.download != nil)
+                    AccentButton(title: "Review " + ModelsWords.gb(withProjector)) { fetch(build) }.disabled(model.download != nil)
                 } else {
-                    QuietButton(title: "Download · " + ModelsWords.gb(withProjector)) { fetch(build) }.disabled(model.download != nil)
+                    QuietButton(title: "Review " + ModelsWords.gb(withProjector)) { fetch(build) }.disabled(model.download != nil)
                 }
             }
             .frame(width: 170, alignment: .trailing)
@@ -267,6 +267,6 @@ struct RepositoryPanel: View {
     }
 
     func fetch(_ build: HubBuild) {
-        model.downloadModel(build, from: repository, projector: page.includeProjector ? projector : nil)
+        page.review = RunningDownload(build: build, repository: repository, projector: page.includeProjector ? projector : nil)
     }
 }

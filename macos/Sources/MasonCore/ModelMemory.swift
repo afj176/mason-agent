@@ -6,6 +6,12 @@ import Foundation
 
 /// What a model needs: its weights, the KV cache per token of context and the runtime's working memory.
 public struct ModelMemoryProfile: Equatable {
+    public var blocks = 0
+    public var windowBytes = 0.0
+    public var projectorBytes = 0.0
+    public var experts = false
+    public var scoped = false
+    public var observations: [FitObservation] = []
     public var weightBytes: Double
     public var kvBytesPerToken: Double
     public var workspaceBytes: Double
@@ -50,7 +56,7 @@ public struct MemoryReading: Equatable {
     public var totalGiB: Double { totalBytes / ModelMemory.gib }
     public var usable: Bool { freeBytes >= 0 && totalBytes > 0 && freeBytes <= totalBytes }
     /// The device line in the panel, such as "Unified memory · 19.2 GiB free".
-    public var deviceLabel: String { "\(label) · \(ModelMemory.one(freeGiB)) GiB free" }
+    public var deviceLabel: String { "\(label) · \(ModelMemory.one(freeGiB)) GiB budget" }
 
     /// This Mac's reading: the memory budget Mason uses for a model, out of the physical memory.
     public static func unified() -> MemoryReading {
@@ -61,7 +67,7 @@ public struct MemoryReading: Equatable {
 public enum FitState: String, Equatable {
     case likelyFits = "Likely fits"
     case tight = "Tight fit"
-    case tooLarge = "Too large for free memory"
+    case tooLarge = "Above suggested budget"
     case unverified = "Fit unverified"
     case waiting = "Waiting for a memory reading"
 }
@@ -169,15 +175,19 @@ public enum ModelMemory {
             low = (profile.weightBytes + cache + work) / gib
             high = (profile.weightBytes * 1.12 + cache * 1.15 + work * 1.5) / gib
         }
+        if let lower = low, let upper = high, let range = FitObservation.range(profile.observations, tokens, lower, upper) {
+            low = range.0
+            high = range.1
+        }
         guard let memory, memory.usable else {
             return FitAssessment(state: .waiting, tokens: tokens, lowGiB: low, highGiB: high, weightsGiB: weights, freeGiB: nil, spareGiB: nil, lowerBound: false)
         }
         let free = memory.freeGiB, spare = max(0.5, memory.totalGiB * 0.05)
         guard let low, let high else {
-            let over = weights + spare > free
+            let over = weights > free
             return FitAssessment(state: over ? .tooLarge : .unverified, tokens: tokens, lowGiB: nil, highGiB: nil, weightsGiB: weights, freeGiB: free, spareGiB: spare, lowerBound: over)
         }
-        let state: FitState = high + spare <= free ? .likelyFits : low + spare <= free ? .tight : .tooLarge
+        let state: FitState = high + spare <= free ? .likelyFits : low <= free ? .tight : .tooLarge
         return FitAssessment(state: state, tokens: tokens, lowGiB: low, highGiB: high, weightsGiB: weights, freeGiB: free, spareGiB: spare, lowerBound: false)
     }
 
@@ -230,8 +240,8 @@ public enum ModelMemory {
         case .likelyFits: return (fit.state.rawValue, "\(range) at \(name) · \(one(fit.spareGiB ?? 0)) GiB kept spare. An estimate, not a guarantee.")
         case .tight: return (fit.state.rawValue, "\(range) at \(name) · other apps could push it over. Try a smaller context or close apps using the GPU.")
         case .tooLarge where fit.lowerBound:
-            return (fit.state.rawValue, "The weights alone are \(one(fit.weightsGiB)) GiB and \(one(fit.freeGiB ?? 0)) GiB is free. Context memory for \(arch) is not estimated yet.")
-        case .tooLarge: return (fit.state.rawValue, "\(range) at \(name) · more than the \(one(fit.freeGiB ?? 0)) GiB free.")
+            return (fit.state.rawValue, "The weights alone are \(one(fit.weightsGiB)) GiB and \(one(fit.freeGiB ?? 0)) GiB budgeted. Context memory for \(arch) is not estimated yet.")
+        case .tooLarge: return (fit.state.rawValue, "\(range) at \(name) · more than the \(one(fit.freeGiB ?? 0)) GiB budgeted.")
         case .unverified: return (fit.state.rawValue, "The weights are \(one(fit.weightsGiB)) GiB. Context memory for \(arch) is not estimated, so fit is checked when it starts.")
         case .waiting: return (fit.state.rawValue, range.isEmpty ? "Mason needs a reading of free memory to estimate the fit." : "\(range) at \(name) · Mason needs a reading of free memory to check the fit.")
         }
@@ -289,11 +299,18 @@ public enum ModelMemory {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
         let key = "\(model.path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
         profileLock.lock()
-        if let known = profiles[key] { profileLock.unlock(); return known }
+        func includingProjector(_ base: ModelMemoryProfile) -> ModelMemoryProfile {
+            guard model.role == .vision, let projector = model.projector else { return base }
+            var profile = base
+            profile.projectorBytes = Double(size(projector))
+            profile.workspaceBytes += profile.projectorBytes
+            return profile
+        }
+        if let known = profiles[key] { profileLock.unlock(); return includingProjector(known) }
         profileLock.unlock()
         let profile = readGguf(url)
         profileLock.lock(); profiles[key] = profile; profileLock.unlock()
-        return profile
+        return includingProjector(profile)
     }
     private static let profileLock = NSLock()
     private static var profiles: [String: ModelMemoryProfile] = [:]
@@ -302,7 +319,7 @@ public enum ModelMemory {
         ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: 0, workspaceBytes: 0, maxContext: maxContext, contextDeclared: declared, unknownReason: why, architecture: architecture, sizeLabel: sizeLabel)
     }
 
-    enum Value { case number(Double), text(String), flag(Bool) }
+    enum Value { case numbers([Double]), number(Double), text(String), flag(Bool) }
     struct Invalid: Error {}
 
     /// Reads a GGUF file's header in chunks, bounded to 16 MiB.
@@ -391,6 +408,17 @@ public enum ModelMemory {
             case 9:
                 let element = try reader.u32(), length = try reader.u64()
                 guard element != 9, length <= 1_000_000 else { throw Invalid() }
+                if keep, length <= 4096, widths[element] != nil {
+                    var numbers = [Double]()
+                    for _ in 0..<length {
+                        switch try value(element, keep: false) {
+                        case .number(let n): numbers.append(n)
+                        case .flag(let flag): numbers.append(flag ? 1 : 0)
+                        default: throw Invalid()
+                        }
+                    }
+                    return .numbers(numbers)
+                }
                 if let width = widths[element] { reader.skip(width * Int64(length)); try reader.bound() }
                 else { for _ in 0..<length { _ = try value(element, keep: false) } }
                 return nil
@@ -424,7 +452,8 @@ public enum ModelMemory {
             let keep = key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "general.file_type" || key == "tokenizer.chat_template" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
                 || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
                 || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
-                || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
+                || key.contains(".attention.sliding_window") || key.hasSuffix("_length_swa") || key.contains(".loop.")
+                || key.hasSuffix(".expert_count") || key.hasSuffix(".attention.shared_kv_layers") || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
             let found = try value(type, keep: keep)
             templateNext = false
             if keep { values[key] = found ?? .text("unsupported array") }
@@ -455,6 +484,71 @@ public enum ModelMemory {
             guard case .number(let n)? = values[architecture + "." + key], n.isFinite, n > 0 else { return fallback }
             return n
         }
+        let blockCount = number("block_count")
+        func layout(_ original: ModelMemoryProfile) -> ModelMemoryProfile {
+            var profile = original
+            if blockCount <= 1000, blockCount == blockCount.rounded() { profile.blocks = Int(blockCount) }
+            profile.experts = number("expert_count") > 1
+            return profile
+        }
+        func array(_ key: String) -> [Double]? {
+            if case .numbers(let values)? = values[architecture + "." + key] { return values }
+            return nil
+        }
+        let loop = architecture == "inkling2_loop" || values[architecture + ".loop.count"] != nil
+        let pattern = array("attention.sliding_window_pattern")
+        let kvMap = array("attention.head_count_kv")
+        let recurrent = array("attention.recurrent_layers")
+        if let recurrent, recurrent.count != Int(min(blockCount, 1000)) || recurrent.contains(where: { $0 != 0 && $0 != 1 }) {
+            return unavailable("Custom recurrent-layer maps need a dedicated estimate.")
+        }
+        let shared = number("attention.shared_kv_layers")
+        if loop || pattern != nil || kvMap != nil || recurrent != nil || shared > 0 {
+            guard blockCount > 0, blockCount <= 1000, blockCount == blockCount.rounded(), shared < blockCount, shared.rounded() == shared else { return unavailable(unsupportedArchitecture) }
+            let n = Int(blockCount)
+            let begin = loop ? number("loop.start", values[architecture + ".loop.start"] == nil ? -1 : 0) : 0
+            let end = loop ? number("loop.end") : blockCount
+            let repeats = loop ? number("loop.count") : 1
+            let window = number("attention.sliding_window")
+            let heads = number("attention.head_count")
+            let key = number("attention.key_length", heads > 0 ? number("embedding_length") / heads : 0)
+            let value = number("attention.value_length", key)
+            let localKey = number("attention.key_length_swa", key), localValue = number("attention.value_length_swa", value)
+            let counts = kvMap ?? Array(repeating: number("attention.head_count_kv", heads), count: n)
+            let mask = pattern ?? Array(repeating: 0.0, count: n)
+            let flags = recurrent ?? Array(repeating: 0.0, count: n)
+            guard mask.count == n, counts.count == n, flags.count == n,
+                  !loop || pattern != nil, begin >= 0, end > begin, end <= blockCount, repeats >= 1, repeats <= 64,
+                  pattern == nil || (window >= 1 && window <= 1048576),
+                  [begin, end, repeats, window].allSatisfy({ $0.rounded() == $0 }),
+                  [key, value, localKey, localValue].allSatisfy({ $0 > 0 && $0 <= 8192 && $0.rounded() == $0 })
+            else { return unavailable(unsupportedArchitecture) }
+            var globalBytes = 0.0, windowBytes = 0.0, fixedLayers = 0.0
+            for (i, headsHere) in counts.enumerated() {
+                guard headsHere >= 0, headsHere <= 1024, headsHere.rounded() == headsHere,
+                      mask[i] == 0 || mask[i] == 1, flags[i] == 0 || flags[i] == 1 else { return unavailable(unsupportedArchitecture) }
+                if flags[i] == 1 || headsHere == 0 { fixedLayers += 1; continue }
+                if Double(i) >= blockCount - shared { continue }
+                let scale = 2 * headsHere * (Double(i) >= begin && Double(i) < end ? repeats : 1)
+                if mask[i] == 1 { windowBytes += scale * (localKey + localValue) }
+                else { globalBytes += scale * (key + value) }
+            }
+            let state = number("ssm.state_size"), inner = number("ssm.inner_size")
+            let groups = number("ssm.group_count", 1), kernel = number("ssm.conv_kernel", 4)
+            guard fixedLayers == 0 || (state > 0 && state <= 4096 && inner > 0 && inner <= 1000000 && kernel <= 64 && groups <= 1024)
+                else { return unavailable(unsupportedArchitecture) }
+            let stateBytes = fixedLayers * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 8
+            let fixed = windowBytes * (window + 1024)
+            var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: globalBytes,
+                workspaceBytes: gib * 0.75 + batchBytes() + fixed + stateBytes,
+                maxContext: capacity, contextDeclared: declared, architecture: architecture,
+                basis: "Per-layer KV caches and fixed state, one slot", sizeLabel: sizeLabel)
+            profile.windowBytes = fixed
+            profile.parameterCount = parameterCount
+            profile.chatTemplate = chatTemplate
+            profile.fileType = fileType
+            return layout(profile)
+        }
         // An architecture without a formula of its own is estimated from the header fields it has (run-fixes.md §3).
         guard architectures.contains(architecture) else {
             guard !architecture.isEmpty, var generic = headerEstimate(architecture, values: values, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel) else {
@@ -463,7 +557,7 @@ public enum ModelMemory {
             generic.parameterCount = parameterCount
             generic.chatTemplate = chatTemplate
             generic.fileType = fileType
-            return generic
+            return layout(generic)
         }
         let layers = number("block_count"), heads = number("attention.head_count"), kvHeads = number("attention.head_count_kv", heads), hidden = number("embedding_length")
         let keyLength = number("attention.key_length", heads > 0 ? hidden / heads : 0), valueLength = number("attention.value_length", keyLength)
@@ -489,7 +583,7 @@ public enum ModelMemory {
             hybrid.parameterCount = parameterCount
             hybrid.chatTemplate = chatTemplate
             hybrid.fileType = fileType
-            return hybrid
+            return layout(hybrid)
         }
         var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes(),
                                          maxContext: capacity, contextDeclared: declared, architecture: architecture,
@@ -497,7 +591,7 @@ public enum ModelMemory {
         profile.parameterCount = parameterCount
         profile.chatTemplate = chatTemplate
         profile.fileType = fileType
-        return profile
+        return layout(profile)
     }
 
     /// The context memory of any architecture from the header fields that exist (run-fixes.md §3): `block_count`,

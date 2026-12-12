@@ -2,18 +2,154 @@ import SwiftUI
 import Darwin
 import MasonCore
 
+private struct ModelSetup: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    let item: LocalModel
+    @State private var reviewing = false
+    @State private var fallback: ModelMemoryProfile?
+    @State private var history: ModelRecord?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                PoseImage(pose: .chooseModel, height: 72)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("SET UP FOR CODING").font(.caption).foregroundStyle(Brand.accent)
+                    Text(item.name).font(.title3.bold()).lineLimit(2)
+                    Text(ModelsWords.gb(item.bytes)).foregroundStyle(Brand.muted)
+                }
+                Spacer()
+                QuietButton(title: "Choose model") { page.tab = .library }
+            }
+            if let endpoint = model.endpoint {
+                HStack {
+                    Text("Running now: \(endpoint.model)").foregroundStyle(Brand.fitGood)
+                    Button("Cancel switch") { page.setupPath = nil }.buttonStyle(.link)
+                }
+            }
+            if let problem = model.modelFailure, problem.model?.path == item.path { Text(problem.reason).foregroundStyle(Brand.caution) }
+            if let profile = model.memoryProfiles[item.path] ?? fallback { controls(profile) }
+            else { ProgressView("Reading model metadata") }
+        }
+        .padding(20).modelsCard(radius: 12)
+        .task {
+            if page.setupPath != item.path { model.prepareModel(item) }
+            let home = model.dataHome, file = item
+            if model.memoryProfiles[item.path] == nil {
+                fallback = await Task.detached { ModelMemory.read(file) }.value
+            }
+            history = await Task.detached { ModelRecords.record(ModelRecords.key(file: file.path), home: home) }.value
+        }
+    }
+
+    private func cacheControls(_ plan: CachePlan, blocks: Int) -> some View {
+        let choices = Array(Set([-1, blocks/4, blocks/2, blocks*3/4, plan.layers].filter { $0 != 0 })).sorted()
+        return HStack {
+            Picker("KV cache", selection: Binding(get: { plan.kv }, set: { page.draftCache = CachePlan(kv: $0, layers: plan.layers) })) {
+                ForEach(CachePlan.formats, id: \.self) { Text($0).tag($0) }
+            }
+            Picker("GPU layers", selection: Binding(get: { plan.layers }, set: { page.draftCache = CachePlan(kv: plan.kv, layers: $0) })) {
+                ForEach(choices, id: \.self) { Text($0 < 0 ? "All" : "\($0) of \(blocks)").tag($0) }
+            }
+        }
+    }
+
+    private func controls(_ raw: ModelMemoryProfile) -> some View {
+        let memory = MemoryReading.unified()
+        let preferences = Preferences.load()
+        let saved = preferences.modelSetups?[item.path].flatMap { $0.context >= 64 && $0.context <= raw.capacity ? $0 : nil }
+        let requested = page.draftCache ?? saved?.cache ?? CachePlan()
+        let plan = requested.valid(raw.blocks) ? requested : CachePlan()
+        var profile = plan.configured(raw)
+        profile.observations = FitObservation.read(FitObservation.file(item, runtime: model.runtimePath, cpu: false, cache: plan, home: model.dataHome))
+        let best = ContextAdvice.recommend(profile, memory: memory, record: history)
+        let size = min(profile.capacity, page.draftContext ?? saved?.context ?? best.context)
+        let gpu = page.draftGPU ?? !(saved?.cpu ?? !best.gpu)
+        let thinking = page.draftThinking ?? ModelThinking.saved(file: item.path, home: model.dataHome)
+        let steps = Array(Set(ModelMemory.ladder(profile) + [size, best.context])).sorted()
+        let fit = ModelMemory.assess(profile, memory: memory, context: size)
+        let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: gpu == false, running: false)
+        let launch = {
+            guard !model.runWorking else { model.notice = "Wait for the active request to finish before switching models."; return }
+            model.start(item, context: size, cpuOnly: !gpu, thinking: page.draftThinking, cache: plan)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading) {
+                    Text("Context window")
+                    Picker("Context window", selection: Binding(get: { size }, set: { page.draftContext = $0 })) {
+                        ForEach(steps, id: \.self) { Text(ModelsWords.tokens($0)).tag($0) }
+                    }.labelsHidden()
+                }
+                VStack(alignment: .leading) {
+                    Text("Compute")
+                    Picker("Compute", selection: Binding(get: { gpu }, set: { page.draftGPU = $0 })) {
+                        Text("GPU").tag(true)
+                        Text("CPU only").tag(false)
+                    }.labelsHidden()
+                }
+                if model.fileDeclarations[item.path]?.reasoning == true {
+                    VStack(alignment: .leading) {
+                        Text("Thinking")
+                        Picker("Thinking", selection: Binding(get: { thinking }, set: { page.draftThinking = $0 })) {
+                            ForEach(ModelThinking.allCases, id: \.self) { Text($0.words).tag($0) }
+                        }.labelsHidden()
+                    }
+                }
+            }
+            if !item.transformers && gpu {
+                cacheControls(plan, blocks: raw.blocks)
+                Text(plan.detail(profile)).font(.caption).foregroundStyle(Brand.muted)
+                if let verified = FitObservation.evidence(profile, size) { Text(verified).foregroundStyle(Brand.fitGood) }
+            }
+            Text(fit.state == .tight && gpu ? "Possible / tight fit" : card.title).font(.headline).foregroundStyle(fit.state == .likelyFits ? Brand.fitGood : Brand.caution)
+            if let low = fit.lowGiB, memory.freeGiB > 0 {
+                SegmentBar(parts: [(min(1, low / memory.freeGiB), Brand.accent)])
+            }
+            Text(card.detail).foregroundStyle(Brand.muted)
+            Text("\(ModelMemory.one(memory.freeGiB)) GiB suggested budget out of \(ModelMemory.one(memory.totalGiB)) GiB unified memory. CPU and GPU share this pool.").font(.caption)
+            Toggle("Remember context and compute after a successful load", isOn: $page.rememberSetup)
+            HStack {
+                if model.runtimePath == nil && !item.transformers {
+                    AccentButton(title: "Set up engine") { page.tab = .engines }
+                } else {
+                    AccentButton(title: model.endpoint == nil ? "Load model" : "Switch model") {
+                        if model.endpoint != nil || fit.state == .tight || fit.state == .tooLarge { reviewing = true }
+                        else { launch() }
+                    }.disabled(model.modelBusy != nil)
+                }
+                QuietButton(title: "Use recommended") { page.draftContext = best.context; page.draftGPU = best.gpu }
+                    .disabled(size == best.context && gpu == best.gpu)
+                Text(best.text).font(.caption).foregroundStyle(Brand.muted)
+            }
+        }
+        .alert("Review model setup", isPresented: $reviewing) {
+            Button("Load", action: launch)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text((model.endpoint == nil ? "" : "This will replace the current model.\n") + "\(item.name) at \(ModelMemory.label(size)) on \(gpu ? "GPU" : "CPU").\n" + card.detail)
+        }
+    }
+}
+
 /// M1 · In use: the loaded model card, the jobs, and this Mac.
 struct ModelsInUse: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     @State private var graphics: [GpuAdapter] = []
     @State private var changed = false
+    @State private var confirmingReload = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if let release = model.runtimeUpdate { RuntimeUpdateCard(release: release) }
-                loadedCard
+                if let candidate, model.startingPath == nil {
+                    ModelSetup(page: page, item: candidate).id(candidate.path)
+                } else {
+                    loadedCard
+                }
                 jobs
                 thisMac
             }
@@ -30,7 +166,19 @@ struct ModelsInUse: View {
             guard let path = model.runtimePath else { page.runtimeBuild = nil; return }
             page.runtimeBuild = await Task.detached { LlamaRuntime.build(at: path) }.value
         }
-        .onChange(of: model.server?.model.path) { _, _ in changed = false; page.context = nil; page.speed = nil; page.thinking = nil }
+        .onChange(of: model.server?.model.path, initial: true) { _, _ in
+            changed = false
+            page.context = nil
+            page.allLayers = !(Preferences.load().lastCpuOnly ?? false)
+            page.speed = nil
+            page.thinking = nil
+        }
+    }
+
+    private var candidate: LocalModel? {
+        if let path = page.setupPath, let file = model.localModels.first(where: { $0.path == path }) { return file }
+        guard model.endpoint == nil && model.modelFailure == nil else { return nil }
+        return model.libraryRows.first { $0.job.writesCode && $0.model.startable }?.model
     }
 
     // MARK: the loaded model
@@ -70,7 +218,7 @@ struct ModelsInUse: View {
                 if let best = bestPick {
                     Text("\(best.name) · \(best.detail)").font(.system(size: 13)).foregroundStyle(Brand.muted)
                     Text(PickSizing.sentence(best.fit)).font(.system(size: 12)).foregroundStyle(best.fit.green ? Brand.fitGood : Brand.fitTight)
-                    AccentButton(title: best.button(onThisPC: model.localFile(for: best.build) != nil)) { model.takePick(best) }
+                    AccentButton(title: model.localFile(for: best.build) == nil ? "Review download" : "Set up model") { model.takePick(best) }
                         .disabled(model.download != nil || model.modelBusy != nil)
                 } else if let busy = page.picksBusy {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.system(size: 12)).foregroundStyle(Brand.muted) }
@@ -206,8 +354,12 @@ struct ModelsInUse: View {
     var buttons: some View {
         HStack(spacing: 8) {
             if running != nil {
-                AccentButton(title: ModelsWords.reloadWithChanges) { changed = false; model.reloadWithChanges() }
-                    .disabled(!changed || model.modelBusy != nil)
+                AccentButton(title: ModelsWords.reloadWithChanges) { confirmingReload = true }
+                    .alert("Stop the current model and apply these settings?", isPresented: $confirmingReload) {
+                        Button("Reload") { changed = false; model.reloadWithChanges() }
+                        Button("Cancel", role: .cancel) {}
+                    }
+                    .disabled(!changed || model.modelBusy != nil || model.runWorking)
             }
             QuietButton(title: page.measuring ? "Testing…" : ModelsWords.testSpeed) { model.testSpeed() }
                 .disabled(model.endpoint == nil || page.measuring || !model.modelReady)
@@ -357,7 +509,7 @@ struct CodeModelChange: View {
         Button("Change") { open = true }.buttonStyle(LinkButtonStyle())
             .disabled(model.modelBusy != nil)
             .popover(isPresented: $open, arrowEdge: .bottom) {
-                ModelPicker(fitting: true) { open = false }.environmentObject(model)
+                ModelPicker { open = false }.environmentObject(model)
             }
     }
 }

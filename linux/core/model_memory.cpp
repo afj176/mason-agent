@@ -1,5 +1,6 @@
 #include "model_memory.hpp"
 #include "gpu.hpp"
+#include "planning.hpp"
 #include <cstdlib>
 #include <unistd.h>
 #include <chrono>
@@ -78,7 +79,7 @@ public:
             const uint32_t element = get<uint32_t>();
             const uint64_t length = get<uint64_t>();
             if (element == 9 || length > 1'000'000) throw Invalid{};
-            const bool numeric = element != 8 && element != 7 && element <= 12;
+            const bool numeric = element != 8 && element <= 12;
             if (keep && numeric && length <= 4096) {
                 out.kind = Value::Kind::Numbers;
                 for (uint64_t i = 0; i < length; i++) out.numbers.push_back(value(element, true).number);
@@ -116,7 +117,8 @@ private:
 bool kept_key(const std::string& key) {
     return key == "general.architecture" || key == "general.parameter_count" || key == "general.file_type" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
            ends_with(key, ".attention.key_length") || ends_with(key, ".attention.value_length") || ends_with(key, ".context_length") || key.find(".ssm.") != std::string::npos ||
-           ends_with(key, ".full_attention_interval") || ends_with(key, ".nextn_predict_layers") || ends_with(key, ".attention.recurrent_layers");
+           key.find(".attention.sliding_window") != std::string::npos || ends_with(key, "_length_swa") || key.find(".loop.") != std::string::npos ||
+           ends_with(key, ".expert_count") || ends_with(key, ".attention.shared_kv_layers") || ends_with(key, ".full_attention_interval") || ends_with(key, ".nextn_predict_layers") || ends_with(key, ".attention.recurrent_layers");
 }
 
 bool whole(double value) { return value == std::floor(value); }
@@ -232,7 +234,44 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         const double layers = number("block_count"), heads = number("attention.head_count"), kv_heads = number("attention.head_count_kv", heads), hidden = number("embedding_length");
         const double key_length = number("attention.key_length", heads > 0 ? hidden / heads : 0), value_length = number("attention.value_length", key_length);
         if (layers <= 0 || layers > 1000) return unavailable(insufficient);
-        if (architecture == "qwen35") {
+        if (!whole(layers)) return unavailable(insufficient);
+        profile.blocks = static_cast<int>(layers);
+        profile.experts = number("expert_count") > 1;
+        const double shared = number("attention.shared_kv_layers");
+        if (!whole(shared) || shared >= layers) return unavailable(insufficient);
+        const bool loop = architecture == "inkling2_loop" || values.count(architecture + ".loop.count");
+        if (loop || per_layer("attention.sliding_window_pattern")) {
+            // One slot. The loop repeats [start, end), with bounded KV on the local layers.
+            const auto* mask = per_layer("attention.sliding_window_pattern");
+            const auto* counts = per_layer("attention.head_count_kv");
+            const std::vector<double> uniform(profile.blocks, kv_heads);
+            if (!counts) counts = &uniform;
+            const double begin = loop ? number("loop.start", values.count(architecture + ".loop.start") ? 0 : -1) : 0;
+            const double end = loop ? number("loop.end") : layers, repeats = loop ? number("loop.count") : 1;
+            if (number("ssm.state_size") || number("ssm.inner_size")) return unavailable(insufficient);
+            const double window = number("attention.sliding_window");
+            const double local_key = number("attention.key_length_swa", key_length), local_value = number("attention.value_length_swa", value_length);
+            if (!mask || !counts || mask->size() != layers || counts->size() != layers || begin < 0 || end <= begin || end > layers ||
+                repeats < 1 || repeats > 64 || window < 1 || window > 1048576 ||
+                !whole(begin) || !whole(end) || !whole(repeats) || !whole(window)) return unavailable(insufficient);
+            for (double length : {key_length, value_length, local_key, local_value})
+                if (length <= 0 || length > 8192 || !whole(length)) return unavailable(insufficient);
+            double global_bytes = 0, window_bytes = 0;
+            for (size_t i = 0; i < counts->size(); ++i) {
+                const double n = counts->at(i);
+                if (n <= 0 || n > 1024 || !whole(n) || (mask->at(i) != 0 && mask->at(i) != 1)) return unavailable(insufficient);
+                if (i >= layers - shared) continue;
+                const double scale = 2 * n * (i >= begin && i < end ? repeats : 1);
+                if (mask->at(i) == 1) window_bytes += scale * (local_key + local_value);
+                else global_bytes += scale * (key_length + value_length);
+            }
+            profile.kv_bytes_per_token = global_bytes;
+            profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + window_bytes * (window + 1024);
+            profile.window_bytes = window_bytes * (window + kGpuMicrobatch);
+            profile.basis = "Full and sliding-window FP16 caches, one slot";
+            return profile;
+        }
+        if (architecture == "qwen35" && !per_layer("attention.recurrent_layers") && !per_layer("attention.head_count_kv")) {
             if (kv_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192) return unavailable(insufficient);
             // One request at a time, no speculative decoder. A second FP32 state allowance is included.
             if (values.count("qwen35.attention.recurrent_layers")) return unavailable("Custom recurrent-layer maps need a dedicated estimate.");
@@ -257,10 +296,18 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         const bool recurrent = std::any_of(values.begin(), values.end(), [&](const auto& entry) { return starts_with(entry.first, ssm_prefix); });
         double cached_heads = 0, attention_layers = 0;
         const std::vector<double>* kv_map = per_layer("attention.head_count_kv");
-        if (kv_map && static_cast<double>(kv_map->size()) == layers) {
-            for (double count : *kv_map) {
-                if (std::isfinite(count) && count > 0) {
-                    cached_heads += count;
+        const auto* recurrent_map = per_layer("attention.recurrent_layers");
+        if (kv_map || recurrent_map) {
+            if ((kv_map && kv_map->size() != layers) || (recurrent_map && recurrent_map->size() != layers)) return unavailable(insufficient);
+            for (int i = 0; i < profile.blocks; ++i) {
+                double count = kv_map ? kv_map->at(i) : kv_heads;
+                if (!whole(count) || count < 0 || count > 1024) return unavailable(insufficient);
+                if (recurrent_map && recurrent_map->at(i) != 0) {
+                    if (recurrent_map->at(i) != 1) return unavailable(insufficient);
+                    continue;
+                }
+                if (count > 0) {
+                    if (i < layers - shared) cached_heads += count;
                     attention_layers++;
                 }
             }
@@ -272,8 +319,9 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
             cached_heads = attention_layers * kv_heads;
         } else {
             attention_layers = layers;
-            cached_heads = layers * kv_heads;
+            cached_heads = (layers - shared) * kv_heads;
         }
+        if (attention_layers == 0 && !recurrent) return unavailable(insufficient);
         if (attention_layers > 0 && (cached_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192)) return unavailable(insufficient);
         const double recurrent_layers = std::max(0.0, layers - attention_layers);
         // A recurrent layer keeps a fixed state instead: counted when the header gives its size, in FP32, twice.
@@ -438,7 +486,14 @@ MemoryProfile read_transformers_profile(const fs::path& folder) {
 }
 
 MemoryProfile read_profile(const LocalModel& model) {
-    return model.transformers ? read_transformers_profile(model.path) : read_gguf_profile(model.path);
+    if (model.transformers) return read_transformers_profile(model.path);
+    auto profile = read_gguf_profile(model.path);
+    if (model.role() == "vision") {
+        std::error_code ec;
+        const auto bytes = fs::file_size(model.projector(), ec);
+        if (!ec) { profile.projector_bytes = bytes; profile.workspace_bytes += bytes; }
+    }
+    return profile;
 }
 
 // ---- memory readings ---------------------------------------------------------------------------------------------
@@ -458,6 +513,7 @@ std::string MemoryReading::label() const {
 
 std::optional<MemoryReading> parse_nvidia_memory(const std::string& output) {
     std::optional<MemoryReading> best;
+    int devices = 0;
     for (const std::string& line : split(output, '\n', false)) {
         const size_t second = line.rfind(',');
         if (second == std::string::npos || second == 0) continue;
@@ -472,10 +528,12 @@ std::optional<MemoryReading> parse_nvidia_memory(const std::string& output) {
             if (used != total_text.size()) continue;
             MemoryReading reading{trim(line.substr(0, first)), free_mib * 1048576.0, total_mib * 1048576.0, true};
             if (!reading.usable() || reading.device.empty()) continue;
+            ++devices;
             if (!best || reading.free_bytes > best->free_bytes) best = reading;
         } catch (const std::exception&) {
         }
     }
+    if (best) best->ambiguous = devices > 1;
     return best;
 }
 
@@ -520,8 +578,10 @@ MemoryReading read_memory() {
         reading = *gpu;
     }
     // Dedicated AMD/Intel VRAM is distinct from system RAM. Compare individual adapters, never pool them.
+    bool multiple = reading.ambiguous;
     for (const auto& adapter : gpu::read_drm("/sys/class/drm")) {
         if (adapter.total_bytes <= 0 || adapter.used_bytes < 0 || adapter.used_bytes > adapter.total_bytes) continue;
+        multiple = multiple || reading.gpu;
         const double free = static_cast<double>(adapter.total_bytes - adapter.used_bytes);
         if (!reading.usable() || free > reading.free_bytes)
             reading = {adapter.name, free, static_cast<double>(adapter.total_bytes), true};
@@ -532,6 +592,7 @@ MemoryReading read_memory() {
         } catch (const std::exception&) {
         }
     }
+    reading.ambiguous = multiple;
     std::lock_guard<std::mutex> guard(reading_lock);
     last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
     return reading;
@@ -563,6 +624,92 @@ std::string fit_label(Fit fit) {
     return "Waiting for a memory reading";
 }
 
+void CachePlan::validate(int blocks) const {
+    if ((kv != "f16" && kv != "q8_0" && kv != "q4_0") || (layers != -1 && (layers < 1 || layers > blocks)))
+        throw Error("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.");
+}
+
+void CachePlan::apply(std::vector<std::string>& args) const {
+    if (layers > 0) {
+        auto found = std::find(args.begin(), args.end(), "-ngl");
+        if (found != args.end() && ++found != args.end()) *found = std::to_string(layers);
+    }
+    if (kv != "f16") args.insert(args.end(), {"-ctk", kv, "-ctv", kv, "-fa", "on"});
+}
+
+MemoryProfile configured(MemoryProfile p, const CachePlan& plan) {
+    plan.validate(p.blocks);
+    p.scoped = true;
+    const double scale = plan.kv == "q8_0" ? 34./64 : plan.kv == "q4_0" ? 18./64 : 1;
+    const double share = plan.layers < 0 ? 1. : static_cast<double>(plan.layers) / p.blocks;
+    p.weight_bytes *= share;
+    p.kv_bytes_per_token *= scale * share;
+    p.workspace_bytes += p.window_bytes * (scale * share - 1);
+    return p;
+}
+
+std::string plan_detail(const CachePlan& plan, const MemoryProfile& p) {
+    std::string label = "KV " + plan.kv + " / ";
+    label += plan.layers < 0 ? "all layers" : std::to_string(plan.layers) + "/" + std::to_string(p.blocks) + " layers, about " +
+        gib_text((1. - static_cast<double>(plan.layers) / p.blocks) * p.weight_bytes / kGiB) + " GiB weights in RAM";
+    if (p.projector_bytes) label += " / projector " + gib_text(p.projector_bytes / kGiB) + " GiB";
+    if (p.experts) label += " / all expert weights counted";
+    return label;
+}
+
+fs::path fit_file(const LocalModel& model, const std::string& runtime, const MemoryReading& memory, const CachePlan& plan, bool cpu) {
+    if (model.transformers || runtime.empty() || (!cpu && (!memory.gpu || memory.ambiguous || !memory.usable()))) return {};
+    try {
+        json key = {1, cpu ? "CPU" : memory.device, cpu ? 0. : memory.total_bytes, plan.layers, plan.kv, kGpuMicrobatch};
+        auto files = gguf_parts(model.path);
+        files.emplace_back(runtime);
+        if (model.role() == "vision" && !model.projector().empty()) files.emplace_back(model.projector());
+        for (const auto& path : files)
+            key.push_back({path.string(), fs::canonical(path).string(), fs::file_size(path), fs::last_write_time(path).time_since_epoch().count()});
+        return data_home() / "fit-history" / (sha256_hex(key.dump()) + ".json");
+    } catch (const std::exception&) { return {}; }
+}
+
+static json recent_starts(const fs::path& path) {
+    json rows = json::array();
+    if (path.empty() || !fs::exists(path) || fs::file_size(path) > 65536) return rows;
+    const auto raw = json::parse(read_file(path), nullptr, false);
+    if (!raw.is_array()) return rows;
+    const auto now = std::time(nullptr);
+    for (const auto& row : raw) {
+        if (row.is_array() && row.size() == 3 && row[0].is_number_integer() && row[1].is_number() &&
+            row[2].is_number_integer() && row[2] <= now && row[2] >= now - 30 * 86400 && row[1] >= 0 && row[1] < 65536)
+            rows.push_back(row);
+    }
+    return rows;
+}
+
+void learn_fit(const fs::path& path, int context, double gib) {
+    if (path.empty()) return;
+    try {
+        auto rows = recent_starts(path);
+        rows.push_back({context, gib, std::time(nullptr)});
+        while (rows.size() > 24) rows.erase(rows.begin());
+        fs::create_directories(path.parent_path());
+        write_file_atomic(path, rows.dump());
+    } catch (const std::exception&) {}
+}
+
+void load_fit(MemoryProfile& profile, const fs::path& path) {
+    profile.observations.clear();
+    try {
+        for (const auto& row : recent_starts(path))
+            profile.observations[row[0].get<int>()].push_back(row[1].get<double>());
+    } catch (const std::exception&) {}
+}
+
+std::string MemoryProfile::evidence(int context) const {
+    auto found = observations.find(context);
+    if (found == observations.end() || found->second.empty()) return "";
+    const double last = found->second.back();
+    return last > 0 ? "Verified start / " + gib_text(last) + " GiB observed" : "Verified start";
+}
+
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context) {
     FitAssessment out;
     out.tokens = std::min(context, profile.context_cap());
@@ -572,6 +719,15 @@ FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, 
         const double work = profile.workspace_bytes + profile.workspace_per_token * out.tokens;
         out.low_gib = (profile.weight_bytes + cache + work) / kGiB;
         out.high_gib = (profile.weight_bytes * 1.12 + cache * 1.15 + work * 1.5) / kGiB;
+        if (auto found = profile.observations.find(out.tokens); found != profile.observations.end()) {
+            std::vector<double> valid;
+            for (double value : found->second)
+                if (value > 0 && value >= out.low_gib*.65 && value <= out.high_gib*1.5) valid.push_back(value);
+            if (valid.size() >= 2) {
+                auto [lo, hi] = std::minmax_element(valid.end() - std::min<size_t>(3, valid.size()), valid.end());
+                if (*hi <= *lo*1.15) { out.low_gib = *lo*.97; out.high_gib = *hi*1.10; }
+            }
+        }
         out.estimated = true;
     }
     if (!memory.usable()) return out;
@@ -579,11 +735,11 @@ FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, 
     out.total_gib = memory.total_gib();
     out.spare_gib = std::max(0.5, out.total_gib * 0.05);
     if (!profile.estimated()) {
-        out.lower_bound = out.weight_gib > 0 && out.weight_gib + out.spare_gib > out.free_gib;
+        out.lower_bound = out.weight_gib > 0 && out.weight_gib > out.free_gib;
         out.fit = out.lower_bound ? Fit::TooLarge : Fit::Unverified;
         return out;
     }
-    out.fit = out.high_gib + out.spare_gib <= out.free_gib ? Fit::Likely : out.low_gib + out.spare_gib <= out.free_gib ? Fit::Tight : Fit::TooLarge;
+    out.fit = out.high_gib + out.spare_gib <= out.free_gib ? Fit::Likely : out.low_gib <= out.free_gib ? Fit::Tight : Fit::TooLarge;
     return out;
 }
 

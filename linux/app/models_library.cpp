@@ -249,7 +249,8 @@ void ModelsPage::build_library(Gtk::Box& body) {
             cell(label("—", {"mp-small-text", "mp-muted"}), 2);
         } else {
             const Placement where = place(need_at(profile ? *profile : MemoryProfile{}, weights, in_job(model_jobs, "search") ? 2048 : 16384), machine_);
-            cell(label(placement_text(where, machine_), {"mp-small-text", tone_class(placement_tone(where))}), 2);
+            const bool tight = profile && profile->estimated() && assess(*profile, memory_, in_job(model_jobs, "search") ? 2048 : 16384).fit == Fit::Tight;
+            cell(label(tight ? "Tight fit" : placement_text(where, machine_), {"mp-small-text", tone_class(tight ? Tone::Tight : placement_tone(where))}), 2);
         }
         const auto record = all.find(abilities::key_of_file(model.path));
         const ModelRecord* runs = record == all.end() ? nullptr : &record->second;
@@ -279,7 +280,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
             popover->set_child(*words);
             why->set_popover(*popover);
             action->append(*why);
-        } else if (in_job(model_jobs, "code")) action->append(*button("Load", [this, model] { controller_.start_model(model); }, false, !busy && model.startable()));
+        } else if (in_job(model_jobs, "code")) action->append(*button("Set up", [this, model] { prepare(model); }, false, !busy && model.startable()));
         else if (in_job(model_jobs, "pages")) action->append(*button("Use for pages", [this, model] { controller_.use_for_pages(model); }, false, !busy && model.startable()));
         cell(action, 5);
         // Choosing a row shows it in the panel.
@@ -360,10 +361,13 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
             auto* bar = Gtk::make_managed<SegmentBar>(6, false);
             bar->set_parts({{fit.share, fit.tone == Tone::Good ? "mason_fit_good" : fit.tone == Tone::Tight ? "mason_fit_tight" : "mason_fit_over", 0.85}});
             line->attach(*bar, 1, 0);
-            auto* words = label(fit.words, {"mp-small-text", tone_class(fit.tone)});
+            const auto estimate = assess(profile, memory_, fit.tokens);
+            const bool tight = estimate.fit == Fit::Tight;
+            auto* words = label(tight ? "tight fit" : fit.words, {"mp-small-text", tone_class(tight ? Tone::Tight : fit.tone)});
+            line->set_tooltip_text(fit_detail(estimate, profile, false));
             words->set_size_request(90, -1);
             line->attach(*words, 2, 0);
-            accessible(*line, fit.label + " context: " + fit.words);
+            accessible(*line, fit.label + " context: " + (tight ? "tight fit" : fit.words));
             rows->append(*line);
         }
         // What the record says about the context used last, or the estimate.
@@ -440,9 +444,9 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
         actions->append(*button("Unload", [this] { controller_.stop_server(); }, false, !busy));
     } else if (in_job(jobs, "code") && in_job(jobs, "pages")) {
         actions->append(*button("Use for pages", [this, model] { controller_.use_for_pages(model); }, true, !busy && model.startable()));
-        actions->append(*button("Load for code", [this, model] { controller_.start_model(model); }, false, !busy && model.startable()));
+        actions->append(*button("Set up for code", [this, model] { prepare(model); }, false, !busy && model.startable()));
     } else if (in_job(jobs, "code")) {
-        actions->append(*button("Load for code", [this, model] { controller_.start_model(model); }, true, !busy && model.startable()));
+        actions->append(*button("Set up for code", [this, model] { prepare(model); }, true, !busy && model.startable()));
     } else if (in_job(jobs, "pages")) {
         actions->append(*button("Use for pages", [this, model] { controller_.use_for_pages(model); }, true, !busy && model.startable()));
     }

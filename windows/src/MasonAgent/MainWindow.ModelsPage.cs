@@ -27,7 +27,7 @@ public sealed partial class MainWindow
         public required Func<LocalModel, ModelRecord?> Record;
         /// <summary>Starts a model with a context, on the graphics card or not, a Thinking choice (null: the model's saved
         /// one), with an optional draft model.</summary>
-        public required Func<LocalModel, int?, bool?, ThinkingMode?, string?, Task<AiEndpointProfile?>> Start;
+        public required Func<LocalModel, int?, bool?, ThinkingMode?, string?, CachePlan?, Task<AiEndpointProfile?>> Start;
         public required Func<Task> Scan;
         public required Func<DateTimeOffset?> LastScan;
         public required Action AddFolder;
@@ -48,6 +48,18 @@ public sealed partial class MainWindow
     FrameworkElement BuildModelsPage(ModelsHost h, FrameworkElement classic)
     {
         int tab = 0;
+        string? setupPath = null;
+        int origin = 0;
+        var drafts = new Dictionary<string, (int Context, bool Gpu, ThinkingMode Thinking)>(StringComparer.OrdinalIgnoreCase);
+        var cacheDrafts = new Dictionary<string, CachePlan>();
+        var rememberSetup = true;
+        async Task<bool> ConfirmAction(string title, string message, string action)
+        {
+            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme,
+                Title = title, Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close };
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        }
         const double GiB = ModelsPage.GiB;
         double systemGiB = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / GiB;
         PcMemory Pc() => PcMemory.From(h.Gpu(), systemGiB, llamaBuild?.Backend ?? "");
@@ -63,7 +75,7 @@ public sealed partial class MainWindow
             var folder = Path.GetDirectoryName(m.Path);
             var projector = h.Models().FirstOrDefault(x => x.Role == AgentRole.Projector && string.Equals(Path.GetDirectoryName(x.Path), folder, StringComparison.OrdinalIgnoreCase));
             return new(m, ModelsPage.Job(m, about?.Merged, about?.Specialty), about?.Merged, about?.Specialty, h.Record(m), profile,
-                ModelsPage.Fit(Need, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext), ModelPickState(m), projector);
+                profile == null ? ModelsPage.Fit(Need, m.Bytes, pc) : ModelsPage.Fit(profile, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext), ModelPickState(m), projector);
         }
         ModelItem[] Items() => h.Models().Where(m => !hidden.Contains(m.Path)).Select(Info).ToArray();
 
@@ -125,7 +137,7 @@ public sealed partial class MainWindow
         void DownloadsButton()
         {
             var shown = ModelsPage.DownloadsShown(Queue(), DateTimeOffset.UtcNow);
-            if (shown.Length == 0) { chipHost.Content = null; downloadsFlyout.Hide(); return; }
+            if (shown.Length == 0) { downloadsButton.Content = Txt("Downloads", 12); chipHost.Content = downloadsButton; return; }
             if (ModelsPage.DownloadsLabel(shown) is { } words) downloadsButton.Content = Txt(words, 12, Ink.Muted);
             else
             {
@@ -148,7 +160,7 @@ public sealed partial class MainWindow
                 var id = j.Id;
                 // Pause or Resume (Retry after a failure) and Cancel as links; a finished one offers Ready · Use for a minute.
                 var actions = Across(12);
-                if (j.State == "Ready in library") actions.Children.Add(Act("Ready · Use", () => { downloadsFlyout.Hide(); var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase) && x.Task == "Chat") ?? h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true, 26));
+                if (j.State == "Ready in library") actions.Children.Add(Act("Set up model", () => { downloadsFlyout.Hide(); var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase) && x.Task == "Chat") ?? h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true, 26));
                 foreach (var word in ModelsPage.DownloadActions(j.State))
                 {
                     var w = word;
@@ -218,14 +230,139 @@ public sealed partial class MainWindow
         Grid TableHead(string widths, params string[] labels) => Columns(widths, 12, labels.Select(l => (UIElement)Caps(l)).ToArray());
         string StateWord(ModelItem i) => LiveFor(i.Model) != null ? "● Ready" : "";
         Ink FitInk(PcFitKind fit) => fit switch { PcFitKind.OnGraphicsCard or PcFitKind.Tiny => Ink.Good, PcFitKind.JustFits or PcFitKind.GraphicsAndMemory => Ink.Warn, PcFitKind.TooLarge => Ink.Bad, _ => Ink.Muted };
-        async Task Load(LocalModel m)
+        async Task Load(LocalModel m, bool pages = false)
         {
             if (ModelPickState(m) is { Kind: ModelPickKind.NeedsRuntime }) { await UpdateRuntimeAndLoad(m); return; }
-            await h.Start(m, null, null, null, null); Show();
+            if (!pages && m.Task == "Chat" && ModelsPage.Codes(Info(m).Job))
+            {
+                setupPath = m.Path;
+                origin = tab;
+                selectModelsTab?.Invoke(0);
+                return;
+            }
+            await h.Start(m, null, null, null, null, null); Show();
         }
         async Task Say(string heading, string text) => await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = heading, Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, CloseButtonText = "OK" }.ShowAsync();
 
         // ---- M1 · In use ------------------------------------------------------------------------------------------
+        UIElement SetupCard(ModelItem item, ServedModel? current)
+        {
+            var m = item.Model;
+            var profile = item.Profile;
+            var saved = LaunchPreset.Read(Store.Root, m.Path);
+            var plan = cacheDrafts.GetValueOrDefault(m.Path, saved?.Cache ?? new CachePlan());
+            int blocks = profile?.Blocks ?? 0;
+            if (!CachePlan.Formats.Contains(plan.Kv) || plan.Layers > blocks || plan.Layers < -1 || plan.Layers == 0) plan = new();
+            var counts = new[] { -1, plan.Layers, blocks / 4, blocks / 2, blocks * 3 / 4 }.Where(n => n != 0).Distinct().Order().ToArray();
+            var layers = Select("GPU layers", counts.Select(n => n < 0 ? "All" : $"{n} of {blocks}").ToArray(), Array.IndexOf(counts,plan.Layers));
+            var kv = Select("KV cache", CachePlan.Formats, Array.IndexOf(CachePlan.Formats,plan.Kv));
+            ModelMemoryProfile? Tuned(CachePlan cache) => profile == null ? null : cache.Apply(profile) with {
+                History = FitHistory.Open(Store.Root, m, h.LlamaPath(), FitHistory.Device(h.Gpu()), cache) };
+            var best = ModelMemory.Recommend(Tuned(plan), h.Gpu(), item.Record);
+            var steps = ModelLadder.Steps(profile).Append(best.Context).Distinct().Order().ToArray();
+            var modes = ModelsPage.ThinkingChoices(item.Declared?.Thinks == true || item.Declared?.Reasoning.Length > 0);
+            var initial = drafts.GetValueOrDefault(m.Path, (Context:saved?.Context ?? best.Context, Gpu:saved?.Gpu ?? best.Gpu, Thinking:ModelThinking.Read(Store.Root, m.Path)));
+            int index = Array.IndexOf(steps, initial.Context);
+            var context = Select("Context window", steps.Select(t => ModelLadder.Label(t) + " tokens").ToArray(), index < 0 ? Math.Max(0, Array.IndexOf(steps,best.Context)) : index);
+            var compute = Select("Compute", ["GPU", "CPU only"], initial.Gpu ? 0 : 1);
+            var thinking = Select("Thinking", modes.Select(ModelsPage.ThinkingWord).ToArray(), Math.Max(0,Array.IndexOf(modes, initial.Thinking)));
+            var estimate = Down(8);
+            var remember = new CheckBox { Content = "Remember context and compute after a successful load", IsChecked = rememberSetup };
+            remember.Click += (_,_) => rememberSetup = remember.IsChecked == true;
+            var load = Act(current == null ? "Load model" : "Switch model", () => {}, true, 34);
+            var recommended = Act("Use recommended", () => {
+                context.Box.SelectedIndex = Math.Max(0, Array.IndexOf(steps, best.Context));
+                compute.Box.SelectedIndex = best.Gpu ? 0 : 1;
+            });
+            void Update()
+            {
+                int tokens = steps[Math.Max(0,context.Box.SelectedIndex)];
+                bool gpu = compute.Box.SelectedIndex == 0;
+                var mode = modes[Math.Max(0,thinking.Box.SelectedIndex)];
+                drafts[m.Path] = (tokens, gpu, mode);
+                kv.Box.IsEnabled = gpu;
+                layers.Box.IsEnabled = gpu && blocks > 1;
+                plan = new(CachePlan.Formats[Math.Max(0,kv.Box.SelectedIndex)],counts[Math.Max(0,layers.Box.SelectedIndex)]);
+                cacheDrafts[m.Path] = plan;
+                var tuned = Tuned(plan);
+                best = ModelMemory.Recommend(tuned,h.Gpu(),item.Record);
+                var fit = ModelMemory.Assess(tuned, h.Gpu(), tokens);
+                estimate.Children.Clear();
+                estimate.Children.Add(Caps(gpu ? "GPU MEMORY ESTIMATE" : "SYSTEM MEMORY"));
+                if (gpu)
+                {
+                    if (tuned?.History?.Evidence(tokens) is { Length: >0 } history)
+                        estimate.Children.Add(Wrapped(history, 13, Ink.Good));
+                    if (profile != null) estimate.Children.Add(Wrapped(plan.Explain(profile),12,Ink.Muted));
+                    estimate.Children.Add(Wrapped(fit.State == ModelFit.Tight ? "Possible / tight fit" : fit.State, 15, fit.State == ModelFit.Fits ? Ink.Good : Ink.Warn));
+                    if (fit.FreeGiB is > 0 && fit.LowGiB is double low)
+                        estimate.Children.Add(Meter(Math.Min(1, low/fit.FreeGiB.Value), fit.State == ModelFit.Fits ? Ink.Good : Ink.Warn, 8));
+                    estimate.Children.Add(Wrapped(fit.Detail, 12, Ink.Muted));
+                    if (fit.HighGiB is double high && fit.FreeGiB is double free && fit.LowGiB is double lower)
+                    {
+                        string room = free >= high ? $"At least {free - high:0.0} GiB estimated spare"
+                            : free >= lower ? "May fit with little room for other apps" : "Try a shorter context or CPU";
+                        estimate.Children.Add(Wrapped(room, 12, fit.State == ModelFit.Fits ? Ink.Good : Ink.Warn));
+                    }
+                    if (current != null) estimate.Children.Add(Wrapped("Includes current model usage. More memory may be available after switching.", 12));
+                }
+                else estimate.Children.Add(Wrapped($"CPU only. {systemGiB:0.0} GiB total RAM. Available RAM is not verified. Expect slower replies.", 13));
+                if (item.Record?.At(tokens) is { } prior && (prior.Runs > 0 || prior.Starts > 0))
+                    estimate.Children.Add(Wrapped(ContextAdvice.Note(tokens, item.Record, null), 12));
+                context.Hint.Text = ModelLadder.Label(best.Context) + " suggested";
+                compute.Hint.Text = best.Gpu ? "GPU suggested" : "CPU suggested";
+                thinking.Hint.Text = ModelsPage.ThinkingHint(mode);
+                recommended.IsEnabled = tokens != best.Context || gpu != best.Gpu;
+            }
+            context.Box.SelectionChanged += (_,_) => Update();
+            compute.Box.SelectionChanged += (_,_) => Update();
+            thinking.Box.SelectionChanged += (_,_) => Update();
+            kv.Box.SelectionChanged += (_,_) => Update();
+            layers.Box.SelectionChanged += (_,_) => Update();
+            bool wasEdited = drafts.ContainsKey(m.Path);
+            Update();
+            if (!wasEdited) drafts.Remove(m.Path);
+            load.Click += async (_,_) => {
+                if (aiOperation != null || modelServing.Starting != null) { await Say("Model in use", "Wait for the current operation to finish before switching models."); return; }
+                Update();
+                var choice = drafts[m.Path];
+                var fit = ModelMemory.Assess(Tuned(plan), h.Gpu(), choice.Context);
+                bool risk = choice.Gpu && fit.State is ModelFit.Tight or ModelFit.TooLarge;
+                if ((current != null || risk) && !await ConfirmAction("Review model setup",
+                    (current == null ? "" : $"Stop {ModelsPage.Name(current.Model)} before loading {ModelsPage.Name(m)}?\n") +
+                    $"{ModelLadder.Label(choice.Context)} / {(choice.Gpu ? "GPU" : "CPU")} / {ModelsPage.ThinkingWord(choice.Thinking)}\n" +
+                    (risk ? fit.Detail : ""), current == null ? "Try anyway" : "Stop and load")) return;
+                if (aiOperation != null || modelServing.Starting != null) return;
+                if (current != null) try { modelServing.Stop(current); } catch (InvalidOperationException e) { await Say("Switch model", e.Message); return; }
+                setupPath = m.Path;
+                if (await h.Start(m, choice.Context, choice.Gpu, choice.Thinking, null, choice.Gpu ? plan : null) != null)
+                {
+                    if (rememberSetup && LiveFor(m) is { } actual)
+                        LaunchPreset.Save(Store.Root, m.Path, actual.Options?.ContextTokens ?? choice.Context, actual.OnGpu, actual.OnGpu ? plan : null);
+                    drafts.Remove(m.Path); cacheDrafts.Remove(m.Path); setupPath = null; origin = 0;
+                }
+                Show();
+            };
+            var left = Down(12);
+            left.Children.Add(Columns("auto * auto",14, MascotImage(PoseChooseModel,76,"choosing a model"),
+                Down(4,Caps("SET UP FOR CODING", Ink.Accent),Txt(ModelsPage.Name(m),20,strong:true),
+                Txt($"{ModelLadder.QuantLabel(m)} / {ModelsPage.Size(m.Bytes)}",12,Ink.Muted)), Act("Choose model", () => { tab=2; libraryFilter=1; libraryText=""; Show(); })));
+            if (current != null) left.Children.Add(Wrapped("Running now: " + ModelsPage.Name(current.Model),13,Ink.Good));
+            if (modelServing.LastFailure is { } failure && failure.Model.Path == m.Path) left.Children.Add(Wrapped(failure.Reason,13,Ink.Bad));
+            if (ModelLadder.PrecisionWarning(m) is { } warning) left.Children.Add(Wrapped(warning, 12, Ink.Warn));
+            left.Children.Add(Columns("* * *",12, context.View, compute.View, thinking.View));
+            if (m.Format == "GGUF")
+            {
+                kv.Hint.Text = "Quantized KV requires Flash Attention";
+                layers.Hint.Text = "Fewer layers use more system RAM";
+                left.Children.Add(Columns("* *",12,kv.View,layers.View));
+            }
+            left.Children.Add(remember);
+            left.Children.Add(Across(8,load,recommended,Act("Engines",()=>{ Update(); setupPath=m.Path; tab=4; Show(); })));
+            if (current != null || origin != 0) left.Children.Add(Link(current != null ? "Keep current model" : "Back to " + ModelsPage.Tabs[origin],()=>{setupPath=null;tab=origin;origin=0;Show();}));
+            return Panel(Top(Columns("1.65* *",22,left,Panel(estimate,new Thickness(16)))),new Thickness(22));
+        }
+
         FrameworkElement InUse()
         {
             var items = Items();
@@ -237,20 +374,21 @@ public sealed partial class MainWindow
                 card = Panel(Down(8, Across(8, Spot(Ink.Warn), Caps("LOADING · " + starting.Phase.ToString().ToUpperInvariant() + (starting.Percent is { } p ? $" · {p}%" : ""), Ink.Warn)),
                     Txt(ModelsPage.Name(starting.Model), 24, strong: true), Across(8, Act("Cancel", CancelModelLoad))), new Thickness(24));
             }
+            else if (items.FirstOrDefault(i => i.Model.Path == setupPath && i.Model.Launchable && i.Pick.CanPick) is { } candidate && candidate.Model.Path != chat?.Model.Path)
+                card = SetupCard(candidate, chat);
             else if (chat == null)
             {
-                var best = items.Where(i => ModelsPage.Codes(i.Job) && i.Model.Launchable && i.Pick.CanPick && i.Fit != PcFitKind.TooLarge)
-                    .OrderByDescending(i => i.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(i => i.Model.Bytes).FirstOrDefault();
+                var best = items.Where(i => ModelsPage.Codes(i.Job) && i.Model.Launchable && i.Pick.CanPick)
+                    .OrderByDescending(i => i.Fit == PcFitKind.OnGraphicsCard)
+                    .ThenByDescending(i => i.Fit == PcFitKind.JustFits)
+                    .ThenByDescending(i => i.Record?.Jobs.Coding.Completed ?? 0)
+                    .ThenByDescending(i => ModelLadder.PrecisionWarning(i.Model) == null)
+                    .ThenByDescending(i => i.Model.Bytes).FirstOrDefault();
                 var failed = modelServing.LastFailure;
                 var lines = Down(8, Txt("No model is loaded", 20, strong: true));
                 if (failed != null) lines.Children.Add(Wrapped($"{ModelsPage.Name(failed.Model)} didn't load: {failed.Reason}", 13, Ink.Bad));
-                if (best != null)
-                {
-                    lines.Children.Add(Wrapped($"{ModelsPage.Name(best.Model)} is on this PC. {ModelsPage.FitSentence(best.Fit, best.Room)}.", 13));
-                    lines.Children.Add(Across(8, Act("Load " + ModelsPage.Name(best.Model), () => _ = Load(best.Model), true), Act("Picks for this PC", () => { tab = 1; Show(); })));
-                }
-                else lines.Children.Add(Across(8, Wrapped("Nothing on this PC is ready to write code yet.", 13), Act("Picks for this PC", () => { tab = 1; Show(); }, true)));
-                card = Panel(Columns("auto *", 20, MascotImage(PoseChooseModel, 88, "choosing a model"), lines), new Thickness(24));
+                if (best == null) lines.Children.Add(Across(8, Wrapped("Nothing on this PC is ready to write code yet.", 13), Act("Picks for this PC", () => { tab = 1; Show(); }, true)));
+                card = best != null ? SetupCard(best, null) : Panel(Columns("auto *", 20, MascotImage(PoseChooseModel, 88, "choosing a model"), lines), new Thickness(24));
             }
             else card = LoadedCard(chat, Info(chat.Model), gpu);
 
@@ -265,7 +403,7 @@ public sealed partial class MainWindow
                 jobs.Children.Add(Rule(Columns("150 * 200 90", 12, Txt(job), name, Txt(state, 12, stateInk), change), new Thickness(0), 46));
             }
             var coder = chat != null ? Info(chat.Model) : null;
-            var bestCoder = coder ?? Best(i => ModelsPage.Codes(i.Job) && i.Model.Launchable && i.Pick.CanPick);
+            var bestCoder = coder;
             JobRow("Writes code", bestCoder != null ? ModelsPage.Name(bestCoder.Model) : "None", coder != null ? " · loaded" : "", coder != null ? "● Ready" : "○ Not loaded", coder != null ? Ink.Good : Ink.Muted,
                 i => ModelsPage.Codes(i.Job) && i.Model.Launchable, i => _ = Load(i.Model));
             var looker = coder != null && (coder.Declared?.ReadsImages == true || coder.Projector != null) ? coder : Best(i => ModelsPage.LooksAtPages(i.Job) && i.Model.Launchable);
@@ -273,7 +411,7 @@ public sealed partial class MainWindow
             var downloadingLooker = modelDownloads?.Snapshot().FirstOrDefault(j => j.Active && j.Tags.Contains("image-text-to-text"));
             JobRow("Looks at pages", looker != null ? ModelsPage.Name(looker.Model) : downloadingLooker?.Name ?? "None", looker == coder && looker != null ? " · loaded" : "",
                 lookerLive ? "● Ready" : downloadingLooker != null ? $"◐ Downloading · {downloadingLooker.Percent:0}%" : looker != null ? "○ Not loaded" : "○ Optional", lookerLive ? Ink.Good : Ink.Muted,
-                i => ModelsPage.LooksAtPages(i.Job) && i.Model.Launchable, i => _ = Load(i.Model));
+                i => ModelsPage.LooksAtPages(i.Job) && i.Model.Launchable, i => _ = Load(i.Model, pages: true));
             var searchLive = live.FirstOrDefault(s => s.Model.Task is "Embeddings");
             var searcher = searchLive != null ? Info(searchLive.Model) : Best(i => i.Job == ModelJob.SearchesCode && i.Model.Launchable);
             JobRow("Searches code", searcher != null ? ModelsPage.Name(searcher.Model) : "None", searcher != null ? " · " + ModelsPage.Size(searcher.Model.Bytes) : "",
@@ -308,8 +446,10 @@ public sealed partial class MainWindow
 
         async Task Reload(ServedModel served, int? context, bool? gpu, ThinkingMode thinking, string? draft)
         {
-            try { modelServing.Stop(served); } catch (InvalidOperationException) { }
-            await h.Start(served.Model, context, gpu, thinking, draft); Show();
+            if (!await ConfirmAction("Reload model", $"Stop {ModelsPage.Name(served.Model)} and apply the new settings?", "Reload")) return;
+            if (aiOperation != null || modelServing.Starting != null) return;
+            try { modelServing.Stop(served); } catch (InvalidOperationException e) { await Say("Reload model", e.Message); return; }
+            await h.Start(served.Model, context, gpu, thinking, draft, served.Options?.Cache); Show();
         }
 
         UIElement LoadedCard(ServedModel served, ModelItem item, GpuReading? gpu)
@@ -328,7 +468,12 @@ public sealed partial class MainWindow
             tags.Children.Add(Tag(ModelsPage.Size(m.Bytes)));
             if (profile?.MaxContext is > 0 && profile.ContextDeclared) tags.Children.Add(Tag(ModelsPage.K(profile.MaxContext) + " max context"));
             left.Children.Add(tags);
-            if (gpu?.TotalMiB is > 0 && gpu.UsedMiB is { } usedMiB)
+            if (served.OnGpu && profile != null && m.Format == "GGUF")
+            {
+                left.Children.Add(Wrapped(options.Cache.Explain(profile), 12, Ink.Muted));
+                if (options.Cache.Layers <= profile.Blocks) profile = options.Cache.Apply(profile);
+            }
+            if (served.OnGpu && gpu?.TotalMiB is > 0 && gpu.UsedMiB is { } usedMiB)
             {
                 double total = gpu.TotalMiB.Value / 1024, used = usedMiB / 1024;
                 double weights = (profile?.WeightBytes ?? m.Bytes) / GiB, context = (profile?.KvBytesPerToken ?? 0) * options.ContextTokens / GiB;
@@ -343,8 +488,8 @@ public sealed partial class MainWindow
             if (!steps.Contains(options.ContextTokens)) steps = steps.Append(options.ContextTokens).Order().ToArray();
             var best = ModelMemory.Recommend(profile, h.Gpu(), item.Record);
             var contextSelect = Select("Context window", steps.Select(s => s.ToString("N0", CultureInfo.InvariantCulture) + " tokens").ToArray(), Array.IndexOf(steps, options.ContextTokens));
-            bool onGpu = !served.Profile.Name.Contains("CPU", StringComparison.OrdinalIgnoreCase);
-            var layers = Select("On the graphics card", ["All layers", "None · processor only"], onGpu ? 0 : 1);
+            bool onGpu = served.OnGpu;
+            var layers = Select("On the graphics card", [options.Cache.Layers > 0 ? $"{options.Cache.Layers} layers" : "All layers", "None · processor only"], onGpu ? 0 : 1);
             // "On for planning only" is offered when the model declares thinking (its chat template or the server says so).
             bool declaresThinking = item.Declared?.Thinks == true || item.Declared?.Reasoning.Length > 0 || options.Mode == ThinkingMode.Planning;
             var thinkingModes = ModelsPage.ThinkingChoices(declaresThinking);
@@ -443,7 +588,7 @@ public sealed partial class MainWindow
                     var family = items.FirstOrDefault(x => x.Record is { Jobs.Coding.Runs: > 0 } && x.Model.Architecture.Length > 0 && pick.Name.Contains(ModelsPage.Name(x.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
                     if (family != null) lines.Children.Add(Across(6, Txt("✓", 12, Ink.Good), Txt("Same family you use now: ", 12), Txt($"{family.Record!.Jobs.Coding.Completed} of {family.Record.Jobs.Coding.Runs} runs finished", 12, strong: true)));
                     var p = pick;
-                    lines.Children.Add(Act(ModelsPage.PickButton(pick, recommended, onPc != null), () => { if (onPc != null) _ = Load(onPc.Model); else Get(p, recommended); }, recommended));
+                    lines.Children.Add(Act(onPc != null ? "Set up model" : "Review download", () => { if (onPc != null) _ = Load(onPc.Model); else Get(p); }, recommended));
                 }
                 cards[i] = Panel(lines, new Thickness(18), 12, recommended ? Ink.Accent : Ink.Line);
             }
@@ -498,12 +643,18 @@ public sealed partial class MainWindow
             finally { picksLoading = false; }
             if (tab is 0 or 1 && overlay.Visibility != Visibility.Visible) Show();
         }
-        void Get(PickOption pick, bool use)
+        async Task ReviewDownload(HubRepository repo, HubVariant variant)
+        {
+            var folder = downloadSettings.Folder;
+            if (modelDownloads == null || !await ConfirmAction("Review download", $"{repo.Id}\n{string.Join("\n",variant.Files.Select(f=>f.Path))}\n{ModelsPage.Size(variant.Bytes)} to {folder}\nYour running model will not change.", "Download")) return;
+            try { modelDownloads.Enqueue(repo, variant, folder); }
+            catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException) { await Say("Download", e.Message); }
+            Show();
+        }
+        async void Get(PickOption pick)
         {
             if (modelDownloads == null || picksState?.Repos.GetValueOrDefault(pick) is not { } repo) return;
-            var job = modelDownloads.Enqueue(repo, pick.Variant, downloadSettings.Folder);
-            if (use) useWhenReady.Add(job.Id);
-            tab = 3; Show();
+            await ReviewDownload(repo, pick.Variant);
         }
 
         async Task CodingTest(LocalModel m)
@@ -513,7 +664,7 @@ public sealed partial class MainWindow
             try
             {
                 var served = LiveFor(m);
-                var profile = served?.Profile ?? await h.Start(m, null, null, null, null);
+                var profile = served?.Profile ?? await h.Start(m, null, null, null, null, null);
                 if (profile == null) { testProgress = ""; return; }
                 using var ct = new CancellationTokenSource();
                 var model = new CodeLocalModel(profile, aiSessionKeys.GetValueOrDefault(profile.Id, ""), "default", _ => { });
@@ -554,12 +705,17 @@ public sealed partial class MainWindow
             var segments = Filters(ModelsPage.JobFilters.Select((_, i) => ModelsPage.FilterLabel(i, counts[i])).ToArray(), i => { libraryFilter = i; Show(); }, libraryFilter);
             var table = Down(0);
             const string Widths = "2.6* 1.1* 1.3* 1.2* 70 120";
-            table.Children.Add(Rule(TableHead(Widths, "MODEL", "JOB", "FITS", "YOUR RUNS", "SIZE", ""), new Thickness(12, 0, 12, 8)));
-            var rows = shown.Where(i => ModelsPage.InFilter(i.Job, libraryFilter) && (libraryText.Length == 0 || (i.Model.Name + " " + i.Model.Path).Contains(libraryText, StringComparison.OrdinalIgnoreCase))).OrderByDescending(i => LiveFor(i.Model) != null).ThenBy(i => i.Job).ThenByDescending(i => i.Model.Bytes).ToArray();
+            table.Children.Add(Rule(TableHead(Widths, "MODEL", "JOB", "FIT AT 16K", "YOUR RUNS", "SIZE", ""), new Thickness(12, 0, 12, 8)));
+            var details = new ContentControl();
+            ModelItem[] VisibleRows() => shown.Where(i => ModelsPage.InFilter(i.Job, libraryFilter) && (libraryText.Length == 0 || (i.Model.Name + " " + i.Model.Path).Contains(libraryText, StringComparison.OrdinalIgnoreCase))).OrderByDescending(i => LiveFor(i.Model) != null).ThenBy(i => i.Job).ThenByDescending(i => i.Model.Bytes).ToArray();
             void Rows()
             {
                 while (table.Children.Count > 1) table.Children.RemoveAt(1);
-                foreach (var i in rows.Where(i => libraryText.Length == 0 || (i.Model.Name + " " + i.Model.Path).Contains(libraryText, StringComparison.OrdinalIgnoreCase)))
+                var rows = VisibleRows();
+                var picked = rows.FirstOrDefault(i => i.Model.Path == librarySelected) ?? rows.FirstOrDefault();
+                librarySelected = picked?.Model.Path;
+                details.Content = picked == null ? null : Detail(picked,all,Managed(picked.Model));
+                foreach (var i in rows)
                 {
                     var item = i; bool selected = librarySelected == i.Model.Path;
                     string second = i.Pick.CanPick ? string.Join(" · ", new[] { ModelLadder.Repository(i.Model)?.Split('/')[0] ?? (Managed(i.Model) ? "Mason download" : null), i.Model.Architecture, ModelsPage.Shape(i.Declared?.Parameters, null), i.Projector != null ? "+ picture reader" : null }.Where(x => !string.IsNullOrEmpty(x))) : i.Pick.Text;
@@ -569,9 +725,9 @@ public sealed partial class MainWindow
                     UIElement action = live != null ? Txt(i.Model.Task == "Chat" ? "Loaded" : "In use", 12, Ink.Good)
                         : i.Pick.Kind == ModelPickKind.NeedsRuntime ? Act("Update and load", () => _ = UpdateRuntimeAndLoad(item.Model))
                         : i.Job == ModelJob.NotForMason || !i.Pick.CanPick || !i.Model.Launchable ? Act("Why?", () => _ = Say(ModelsPage.Name(item.Model), item.Pick.CanPick ? item.Specialty != null ? $"Its model card says it is for {item.Specialty}, not for writing code." : item.Model.Support : item.Pick.Text + "."))
-                        : Act(i.Job == ModelJob.LooksAtPages ? "Use for pages" : "Load", () => _ = Load(item.Model));
+                        : Act(i.Job == ModelJob.LooksAtPages ? "Use for pages" : ModelsPage.Codes(i.Job) ? "Set up" : "Load", () => _ = Load(item.Model));
                     var cells = Columns(Widths, 12, name, Txt(i.Job == ModelJob.NotForMason ? "Not for Mason" : ModelsPage.JobLabel(i.Job), 12),
-                        Txt(i.Job == ModelJob.NotForMason ? "—" : ModelsPage.FitCell(i.Fit, Pc().GpuGiB != null), 12, FitInk(i.Fit)), Txt(i.Job == ModelJob.NotForMason ? "—" : runs, 12, bad ? Ink.Bad : Ink.Muted), Txt(ModelsPage.Size(i.Model.Bytes), 12, Ink.Muted), action);
+                        Txt(i.Job == ModelJob.NotForMason ? "—" : i.Fit switch { PcFitKind.OnGraphicsCard => "Likely fits", PcFitKind.JustFits => "Tight fit", PcFitKind.GraphicsAndMemory => "GPU + RAM", _ => ModelsPage.FitCell(i.Fit, Pc().GpuGiB != null) }, 12, FitInk(i.Fit)), Txt(i.Job == ModelJob.NotForMason ? "—" : runs, 12, bad ? Ink.Bad : Ink.Muted), Txt(ModelsPage.Size(i.Model.Bytes), 12, Ink.Muted), action);
                     var row = Painted(new Border { Child = cells, Height = 54, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0, 0, 0, 1) },
                         (b, dark) => { b.Background = selected ? InkBrush(Ink.Tint, dark) : new SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderBrush = InkBrush(Ink.Hair, dark); });
                     row.Tapped += (_, _) => { librarySelected = item.Model.Path; Show(); };
@@ -582,9 +738,8 @@ public sealed partial class MainWindow
             }
             Rows();
             filterBox.TextChanged += (_, _) => { libraryText = filterBox.Text.Trim(); Rows(); };
-            var selectedItem = all.FirstOrDefault(i => i.Model.Path == librarySelected) ?? rows.FirstOrDefault();
             var left = Down(14, top, chips, Columns("auto * auto", 10, segments.View, new Border(), filterBox), Panel(table, new Thickness(4, 12, 4, 4)));
-            return selectedItem == null ? left : Top(Columns("* 360", 20, left, Detail(selectedItem, all, Managed(selectedItem.Model))));
+            return Top(Columns("* 360", 20, left, details));
         }
 
         UIElement Detail(ModelItem i, ModelItem[] all, bool managed)
@@ -599,8 +754,16 @@ public sealed partial class MainWindow
             if (!i.Pick.CanPick) lines.Children.Add(Wrapped(i.Pick.Text, 12, Ink.Warn));
             var fit = Down(0, Caps("FIT ON THIS PC"));
             var pc = Pc(); int max = i.Profile is { MaxContext: > 0 } p && p.ContextDeclared ? p.MaxContext : 131072;
-            foreach (var t in new[] { 8192, 32768, Math.Min(131072, max) }.Distinct())
+            foreach (var t in new[] { 8192, 16384, 32768, 65536, 131072, max }.Where(t => t <= max).Distinct())
             {
+                var assessment = ModelMemory.Assess(i.Profile, h.Gpu(), t);
+                if (assessment.Estimated && assessment.LowGiB is double low && assessment.HighGiB is double high)
+                {
+                    var color = assessment.State == ModelFit.Fits ? Ink.Good : Ink.Warn;
+                    fit.Children.Add(Rule(Columns("48 *", 6, Txt(ModelLadder.Label(t), 12, mono: true),
+                        Wrapped($"{low:0.0}\u2013{high:0.0} GiB \u00b7 {assessment.State}", 12, color)), new Thickness(0, 6, 0, 6)));
+                    continue;
+                }
                 var need = ModelsPage.NeededGiB(i.Profile, t) ?? ModelsPage.NeededGiB(m.Bytes, t);
                 // The same words as the Fits column and In use (ModelsPage.FitWords), per context size.
                 var kind = pc.UsableGiB is not { } u ? PcFitKind.Unknown : need <= u * .92 ? PcFitKind.OnGraphicsCard : need <= u ? PcFitKind.JustFits : need <= u + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge;
@@ -626,8 +789,8 @@ public sealed partial class MainWindow
             else if (m.Launchable && i.Pick.CanPick && i.Job != ModelJob.NotForMason)
             {
                 // The accent action comes first (models-page.md, Library detail).
-                if (ModelsPage.Codes(i.Job) || i.Job == ModelJob.SearchesCode) actions.Children.Add(Act(i.Job == ModelJob.SearchesCode ? "Load" : "Load for code", () => _ = Load(m), true));
-                if (ModelsPage.LooksAtPages(i.Job)) actions.Children.Add(Act("Use for pages", () => _ = Load(m), !ModelsPage.Codes(i.Job) && i.Job != ModelJob.SearchesCode));
+                if (ModelsPage.Codes(i.Job) || i.Job == ModelJob.SearchesCode) actions.Children.Add(Act(i.Job == ModelJob.SearchesCode ? "Load" : "Set up model", () => _ = Load(m), true));
+                if (ModelsPage.LooksAtPages(i.Job)) actions.Children.Add(Act("Use for pages", () => _ = Load(m, pages: true), !ModelsPage.Codes(i.Job) && i.Job != ModelJob.SearchesCode));
             }
             var more = Act("⋯", () => { }); Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "More actions");
             var menu = new MenuFlyout();
@@ -733,8 +896,8 @@ public sealed partial class MainWindow
                         var label = Across(6, Txt(name, 12, mono: true));
                         if (v == best) label.Children.Add(Pill2("BEST FIT", Ink.Accent));
                         var variant = v;
-                        UIElement act = onPc ? Txt("✓ On this PC", 12, Ink.Good) : inQueue != null || fitKind == PcFitKind.TooLarge ? Txt("—", 12, Ink.Faint)
-                            : Act("Download · " + ModelsPage.Size(v.Bytes), () => { if (modelDownloads != null && discoverRepo != null) { try { modelDownloads.Enqueue(discoverRepo, variant, downloadSettings.Folder); } catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException) { _ = Say("Download", e.Message); } Show(); } }, v == best);
+                        UIElement act = onPc ? Txt("✓ On this PC", 12, Ink.Good) : inQueue != null ? Txt("—", 12, Ink.Faint)
+                            : Act("Review " + ModelsPage.Size(v.Bytes), () => { if (discoverRepo != null) _ = ReviewDownload(discoverRepo,variant); }, v == best);
                         var fit = inQueue != null && !onPc ? Txt(inQueue, 12, inQueue == "Needs attention" ? Ink.Warn : Ink.Accent) : Txt(ModelsPage.FileFit(fitKind, room, ModelsPage.SimilarSpeed(v.Bytes, measured)), 12, FitInk(fitKind));
                         files.Children.Add(Rule(Columns("1.2* 80 2.6* 150", 8, label, Txt(ModelsPage.Size(v.Bytes), 12, Ink.Muted), fit, act), new Thickness(0, 6, 0, 6)));
                     }
@@ -828,7 +991,9 @@ public sealed partial class MainWindow
             var dash = Painted(new Microsoft.UI.Xaml.Shapes.Rectangle { RadiusX = 12, RadiusY = 12, StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 4, 3 }, IsHitTestVisible = false },
                 (r, dark) => r.Stroke = InkBrush(Ink.Line, dark));
             var output = new Grid(); output.Children.Add(dash); output.Children.Add(new Border { Padding = new Thickness(16, 12, 16, 12), Child = outputRow });
-            return Down(20, engines, connections, output);
+            var stack = Down(20, engines, connections, output);
+            if (setupPath != null || drafts.Count > 0) stack.Children.Insert(0, Link("Return to model setup", () => { tab = 0; Show(); }));
+            return stack;
         }
         string? NewestLog()
         {
@@ -860,22 +1025,12 @@ public sealed partial class MainWindow
             openCodeWithModel?.Invoke(existing.Id);
         }
 
-        // Downloads move on by themselves: the header chip and Discover's strip follow them; "Download and use" starts
-        // the model once it is in the library.
+        // Downloads update the header and Discover without changing the running model.
         var tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         tick.Tick += (_, _) =>
         {
             if (currentRoute != "Models and connections") return;
             var jobs = Queue();
-            foreach (var id in useWhenReady.ToArray())
-            {
-                var job = jobs.FirstOrDefault(j => j.Id == id);
-                if (job == null || job.State == "Cancelled") { useWhenReady.Remove(id); continue; }
-                if (job.State != "Ready in library") continue;
-                var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(job.Folder, StringComparison.OrdinalIgnoreCase) && x.Task == "Chat");
-                if (m == null) continue;
-                useWhenReady.Remove(id); _ = Load(m);
-            }
             bool moving = jobs.Any(j => !j.Terminal && j.State != "Paused" && j.State != "Needs attention");
             // A state change (Pausing → Paused, Paused → Downloading) redraws too, not only moving bytes.
             // Discover's table shows each queued file's state, so it redraws on a state change; the Downloads button and
@@ -899,7 +1054,6 @@ public sealed partial class MainWindow
     int libraryFilter; string libraryText = ""; string? librarySelected;
     string discoverQuery = ""; int discoverJob; HubModel[]? discoverFound; bool discoverBusy; string? discoverError; string? discoverSelected; HubRepository? discoverRepo; bool discoverReader;
     (LocalAiClient.FoundServer Server, double Seconds)[]? connectionsFound; bool connectionsBusy;
-    readonly HashSet<Guid> useWhenReady = [];
     int lastJobCount = -1; string lastJobStates = "";
     /// <summary>Design review only: stand-in downloads shown instead of the real queue.</summary>
     ModelDownload[]? downloadsPreview;
