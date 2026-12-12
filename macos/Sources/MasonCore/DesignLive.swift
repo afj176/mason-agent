@@ -252,6 +252,8 @@ public struct DesignFrameCheck: Codable, Equatable, Sendable {
     /// The model's verdict: empty for ok, else its issues; nil when it gave none.
     public var verdict: [String]?
     public var sawPicture = false
+    /// Presentation only, excluded from CodingKeys.
+    public var activity: String?
 
     public init() {}
 
@@ -266,7 +268,7 @@ public struct DesignFrameCheck: Codable, Equatable, Sendable {
         blocked = try c.decodeIfPresent([String].self, forKey: .blocked) ?? []
         offSystem = try c.decodeIfPresent([String].self, forKey: .offSystem) ?? []
         missingLinks = try c.decodeIfPresent([String].self, forKey: .missingLinks) ?? []
-        verdict = try c.decodeIfPresent([String].self, forKey: .verdict)
+        verdict = try c.decodeIfPresent([String].self, forKey: .verdict)?.flatMap(DesignChecks.verdict)
         sawPicture = try c.decodeIfPresent(Bool.self, forKey: .sawPicture) ?? false
     }
 
@@ -280,20 +282,22 @@ public struct DesignFrameCheck: Codable, Equatable, Sendable {
 
     /// The open issues: overflow, console errors, off-system values, missing links and the verdict's issues.
     public var issues: [String] {
-        overflow + console.filter { $0.lowercased().hasPrefix("error") } + offSystem.map { DesignWords.offSystem([$0]) } + missingLinks + (verdict ?? [])
+        guard lookedAfterWrite else { return [] }
+        return overflow + console.filter { $0.lowercased().hasPrefix("error") } + offSystem.map { DesignWords.offSystem([$0]) } + missingLinks + (verdict ?? [])
     }
 
     public var caption: Caption {
-        guard lookedAfterWrite else { return .notChecked }
+        guard activity == nil, lookedAfterWrite else { return .notChecked }
         let open = issues.count
         return open == 0 ? .checked : .issues(open)
     }
 
     public var captionText: String {
+        if let activity { return activity }
         switch caption {
         case .checked: return DesignWords.checked
         case .issues(let count): return DesignWords.issues(count)
-        case .notChecked: return DesignWords.notChecked
+        case .notChecked: return viewed == nil ? DesignWords.notChecked : "Needs recheck"
         }
     }
 }
@@ -328,30 +332,51 @@ public enum DesignChecks {
         session.designState = state
     }
 
-    /// `ok` → no issues; otherwise one issue per line, without list marks.
+    /// Ignore inspection intent and clean status lines, retaining findings in mixed lists.
     public static func verdict(_ text: String) -> [String] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.lowercased() == "ok" || trimmed.lowercased() == "ok." { return [] }
-        return trimmed.components(separatedBy: "\n").map { line in
-            var item = line.trimmingCharacters(in: .whitespaces)
-            while let first = item.first, "-*•".contains(first) { item.removeFirst(); item = item.trimmingCharacters(in: .whitespaces) }
-            return item
-        }.filter { !$0.isEmpty }
+        let status = #"^(?:(?:ok|looks good|no issues(?: found)?|all clear|fixed|resolved)[.!]?|(?:re-?checking|checking|verifying|inspecting)\b(?!.*(?:[:;]|\b(?:but|still|failed|broken|missing|overflows?|clipped)\b)).*)$"#
+        return text.components(separatedBy: "\n").compactMap { line in
+            let item = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"^(?:[-*•]+|\d+[.)])\s*"#, with: "", options: .regularExpression)
+            return item.isEmpty || item.range(of: status, options: [.regularExpression, .caseInsensitive]) != nil ? nil : item
+        }
     }
 
-    /// A frame's caption state, or nil when this session has no record of it.
-    public static func caption(_ session: Session?, frame: String) -> DesignFrameCheck? {
-        session?.design?.checks[DesignState.normalize(frame)]
+    public static func generating(_ session: Session) -> Bool {
+        session.state == "Running" || session.state == "Awaiting review"
     }
 
-    /// The frames this request changed that have not been looked at since their last write, and were not asked about
-    /// yet in this request (at most once per frame per request).
-    public static func needsLook(_ session: Session, workspace: Workspace, asked: Set<String>) -> [String] {
+    /// Project transient activity and the current destinations onto the last inspection.
+    public static func caption(_ session: Session?, frame: String, workspace: Workspace? = nil, activity: Activity? = nil) -> DesignFrameCheck? {
+        guard let session else { return nil }
+        let path = DesignState.normalize(frame)
+        var check = session.design?.checks[path]
+        if generating(session) {
+            check?.missingLinks = []
+            if let step = activity ?? session.activities.last, step.state == .running, DesignState.normalize(step.subject) == path {
+                if step.tool == "view_design" {
+                    if check == nil { check = DesignFrameCheck() }
+                    check?.activity = "Checking…"
+                } else if ["write_file", "edit_file"].contains(step.tool), var prior = check {
+                    prior.activity = prior.issues.isEmpty ? "Updating…" : "Fixing…"
+                    check = prior
+                }
+            }
+        } else if check?.missingLinks.isEmpty == false, let workspace, let source = try? workspace.read(path) {
+            check?.missingLinks = DesignLinks.missing(source, from: path, workspace: workspace)
+        }
+        return check
+    }
+
+    /// At most one follow-up, only after an inspection and another edit.
+    public static func needsLook(_ session: Session, workspace: Workspace, asked: [String: Int]) -> [String] {
         guard let turn = session.turns.last, !turn.undone else { return [] }
         let root = DesignState.root(workspace)
         var found: [String] = []
         for change in turn.changes where !change.deleted && DesignState.isFramePath(change.path, root: root) && workspace.exists(change.path) {
-            guard !asked.contains(change.path), session.design?.checks[change.path]?.lookedAfterWrite != true else { continue }
+            let check = session.design?.checks[change.path]
+            guard check?.lookedAfterWrite != true else { continue }
+            if let previous = asked[change.path], (check?.viewed ?? 0) <= previous { continue }
             if !found.contains(change.path) { found.append(change.path) }
         }
         return found
@@ -502,12 +527,14 @@ public enum DesignLinks {
     }
 
     /// Every link between frames, for Flow; a link to no frame is marked missing.
-    public static func graph(_ state: DesignState, workspace: Workspace) -> [Link] {
+    public static func graph(_ state: DesignState, workspace: Workspace, generating: Bool = false, drawing: Set<String> = []) -> [Link] {
         var links: [Link] = []
-        for frame in state.frames where frame.variantOf == nil {
+        for frame in state.frames where frame.variantOf == nil && !drawing.contains(frame.path) {
             guard let source = try? workspace.read(frame.path) else { continue }
             for target in targets(source, from: frame.path) where target.to != frame.path {
-                links.append(Link(from: frame.path, to: target.to, label: target.label, missing: state.frame(target.to) == nil))
+                let missing = state.frame(target.to) == nil
+                if drawing.contains(target.to) || (missing && (generating || !drawing.isEmpty)) { continue }
+                links.append(Link(from: frame.path, to: target.to, label: target.label, missing: missing))
             }
         }
         return links

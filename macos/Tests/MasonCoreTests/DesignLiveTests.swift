@@ -206,6 +206,29 @@ final class DesignLiveTests: XCTestCase {
         _ = store
     }
 
+    func testLiveChecksAndUnfinishedDestinations() throws {
+        var (_, session) = try session()
+        let path = "design/home.html", target = "design/shop.html"
+        try write(path, "<a href=\"shop.html\">Shop</a>")
+        let state = DesignState.load(workspace, home: home)
+        var view = DesignView(path: path, width: 1440, height: 900)
+        view.missingLinks = [DesignWords.missingLink("shop.html")]
+        DesignChecks.viewed(&session, view: view, verdict: "Checking card 1 text color fixed")
+        XCTAssertEqual(DesignChecks.verdict("Checking hero, ticker, and product grid\n- Checking nav: still broken\n2. Footer overlaps"), ["Checking nav: still broken", "Footer overlaps"])
+        session.state = "Running"
+        XCTAssertTrue(DesignLinks.graph(state, workspace: workspace, generating: true).isEmpty)
+        XCTAssertEqual(DesignChecks.caption(session, frame: path, workspace: workspace)?.caption, .checked)
+        session.activities.append(Activity(tool: "view_design", subject: path, state: .running, result: ""))
+        XCTAssertEqual(DesignChecks.caption(session, frame: path)?.captionText, "Checking…")
+        session.state = "Completed"
+        XCTAssertEqual(DesignChecks.caption(session, frame: path, workspace: workspace)?.caption, .issues(1))
+        try write(target, "<h1>Shop</h1>")
+        XCTAssertTrue(DesignLinks.graph(DesignState.load(workspace, home: home), workspace: workspace, drawing: [target]).isEmpty)
+        XCTAssertEqual(DesignChecks.caption(session, frame: path, workspace: workspace)?.caption, .checked)
+        DesignChecks.wrote(&session, path)
+        XCTAssertEqual(DesignChecks.caption(session, frame: path)?.issues, [])
+    }
+
     func testTheVerdictIsRecordedAndTheCaptionStates() throws {
         var (_, session) = try session()
         DesignChecks.wrote(&session, "design/pricing.html")
@@ -238,7 +261,7 @@ final class DesignLiveTests: XCTestCase {
         var turn = Turn(request: "Design")
         turn.changes = [FileChange(path: "design/home.html", before: nil, after: "<h1>Home</h1>"), FileChange(path: "design/pricing.html", before: nil, after: "<h1>Pricing</h1>")]
         let card = DesignCard.cards(turn, state: DesignState.load(workspace, home: home), workspace: workspace, session: session).first
-        XCTAssertEqual(card?.rows.map(\.check), ["Not checked", "3 issues"])
+        XCTAssertEqual(card?.rows.map(\.check), ["Needs recheck", "3 issues"])
     }
 
     // MARK: Compare (§2)

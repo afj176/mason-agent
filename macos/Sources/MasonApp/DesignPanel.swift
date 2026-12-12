@@ -97,7 +97,7 @@ struct DesignPanel: View {
                             else if design.knobsShown { DesignKnobsColumn(design: design) }
                         }
                     } else {
-                        DesignCanvas(design: design, session: session, scale: scale(for: design.frames))
+                        DesignCanvas(design: design, session: session, activity: model.runningHere ? model.liveActivities.last : nil, scale: scale(for: design.frames))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -257,12 +257,13 @@ struct DesignPanel: View {
         if design.flow {
             let paths = Set(design.frames.map(\.path))
             let linked = (try? Workspace(path: session.workspace)).map {
-                DesignLinks.graph(design.state, workspace: $0).contains { paths.contains($0.from) && ($0.missing || paths.contains($0.to)) }
+                DesignLinks.graph(design.state, workspace: $0, generating: DesignChecks.generating(session), drawing: Set(design.drafts.keys)).contains { paths.contains($0.from) && ($0.missing || paths.contains($0.to)) }
             } ?? false
+            if !linked && (DesignChecks.generating(session) || !design.drafts.isEmpty) { return "Flow · Links appear as pages finish" }
             return linked ? "Flow · Click a link count to trace that page · F to fit" : "No links between these pages"
         }
         if session.design?.checks.isEmpty == false { return DesignWords.checkedHint }
-        if !design.frames.isEmpty, (try? Workspace(path: session.workspace)).map({ !DesignLinks.graph(design.state, workspace: $0).isEmpty }) == true { return DesignWords.playHint }
+        if !design.frames.isEmpty, (try? Workspace(path: session.workspace)).map({ !DesignLinks.graph(design.state, workspace: $0, generating: DesignChecks.generating(session), drawing: Set(design.drafts.keys)).isEmpty }) == true { return DesignWords.playHint }
         return DesignWords.canvasHint
     }
 
@@ -348,11 +349,12 @@ struct DesignPanel: View {
 struct DesignCanvas: View {
     @ObservedObject var design: DesignModel
     let session: Session
+    let activity: Activity?
     let scale: Double
 
     private var links: [DesignLinks.Link] {
         guard let workspace = try? Workspace(path: session.workspace) else { return [] }
-        return DesignLinks.graph(design.state, workspace: workspace)
+        return DesignLinks.graph(design.state, workspace: workspace, generating: DesignChecks.generating(session), drawing: Set(design.drafts.keys))
     }
 
     var body: some View {
@@ -429,7 +431,7 @@ struct DesignCanvas: View {
     func tile(_ frame: DesignFrame, scale: Double, count: Int = 0, source: Bool = false) -> some View {
         let width = Double(frame.width) * scale, height = Double(design.previewHeight(frame)) * scale
         let live = design.drafts[frame.path] != nil
-        let check = session.design?.checks[frame.path]
+        let check = DesignChecks.caption(session, frame: frame.path, workspace: try? Workspace(path: session.workspace), activity: activity)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Text(live ? DesignWords.drawingLive(frame.name, lines: design.draftLines[frame.path] ?? 0) : frame.name)

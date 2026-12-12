@@ -161,6 +161,21 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         }
     }
 
+    /// An edit streams a patch, not a full page. Keep the previous render visible during the edit.
+    public string? EditingFrame
+    {
+        get
+        {
+            lock (gate)
+            {
+                var item = Open(CodeLiveKind.Tool);
+                if (item == null || item.Tool is not ("edit_file" or "apply_edits") ||
+                    item.Activity is { State: not ("Pending" or "Running") }) return null;
+                return CodeLiveLabels.FramePath(item.Path ?? (item.Activity is { } a ? CodeLiveLabels.PathOf(a) : null));
+            }
+        }
+    }
+
     /// <summary>Where a design frame's streamed text goes (the engine points it at the session's design state).</summary>
     public Action<string, string>? DesignContent { get; set; }
     public void ToolContent(string path, string content) => DesignContent?.Invoke(path, content);

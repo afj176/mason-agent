@@ -203,7 +203,7 @@ public struct LiveTurn: Equatable {
             append(.marker, mark.line, now: now)
             items[items.count - 1].ended = now
             items[items.count - 1].activity = mark.id
-        case .followUp, .caught, .progress, .steered:
+        case .followUp, .caught, .progress, .designChecks, .steered:
             break
         }
     }

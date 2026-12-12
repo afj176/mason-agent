@@ -107,7 +107,57 @@ static class DesignLiveChecks
         state.Viewed("design/a.html", new DesignView("", "", [], ["h1 overflows"], [], 100, 100), "the button is cut off\nthe footer overlaps", true);
         check(state.Check("design/a.html") is { State: "issues" } c2 && c2.Caption == "3 issues" && c2.Issues.Contains("the button is cut off"), "check: overflow and verdict issues count, 3 issues");
         state.Wrote("design/a.html");
-        check(state.NotLooked(["design/a.html"]).Count == 1 && state.Check("design/a.html")?.State == "unchecked", "check: a write after the look makes it Not checked again");
+        check(state.NotLooked(["design/a.html"]).Count == 1 && state.Check("design/a.html")?.State == "stale", "check: a write invalidates the prior inspection");
+
+        check(state.Check("design/a.html") is { Caption: "Needs recheck", Issues.Count: 0 }, "check: stale findings disappear after an edit");
+        check(DesignCheck.ParseVerdict("Checking card 1 text color fixed\nChecking hero, ticker, and product grid\nChecking orb now renders in hero right column").Count == 0,
+            "check: inspection intent is not a finding");
+        var mixed = state.Viewed("design/a.html", new DesignView("", "", ["error: bad script"], [], [], 100, 100),
+            "1. Checking spacing\n- No issues found.\n- Checking nav: still broken\n- Footer overlaps", false);
+        check(mixed.Issues.SequenceEqual(["error: bad script", "Checking nav: still broken", "Footer overlaps"]), "check: keep measured errors and individual findings");
+        state.Checking("design/a.html", true);
+        check(state.Checks()["design/a.html"].Caption == "Checking…", "check: active inspection temporarily replaces the previous badge");
+        state.Checking("design/a.html", false);
+        check(state.Checks()["design/a.html"].Caption == "3 issues", "check: cancellation restores findings");
+        var runState = session.State;
+        session.State = "Running";
+        var priorLive = session.Live;
+        session.Live = new CodeLiveTurn();
+        session.Live.ToolCallStarted("edit_file");
+        session.Live.ToolArgs("design/home.html", 18, 1);
+        check(DesignState.Load(workspace, session).CheckOf("design/home.html")?.Caption == "Updating…",
+            "check: a streaming edit replaces the old badge and keeps the render");
+        session.Live = priorLive;
+        var pendingLinks = DesignState.Load(workspace, session);
+        check(DesignLinks.All(pendingLinks).Count == 0 && pendingLinks.CheckOf("design/home.html")?.Issues.Count == 0,
+            "flow: no premature missing destinations between writes");
+        var shopFile = Path.Combine(workspace, "design", "shop.html");
+        File.WriteAllText(shopFile, "<h1>Shop</h1>");
+        CodeDesign.Live(session.Id).Draw("design/shop.html", "<h1>");
+        check(DesignLinks.All(DesignState.Load(workspace, session)).Count == 0, "flow: unfinished destinations stay out of the graph");
+        CodeDesign.Live(session.Id).Done("design/shop.html");
+        check(DesignLinks.All(DesignState.Load(workspace, session)).Count == 1, "flow: completed destinations appear during generation");
+        session.State = runState;
+        var finished = DesignState.Load(workspace, session);
+        check(DesignLinks.All(finished).Count(l => l.Missing) == 1 && finished.CheckOf("design/home.html")?.Issues.SequenceEqual(["Link to checkout.html: no such frame"]) == true,
+            "flow: only unresolved targets remain, without a second look at the source");
+        File.Delete(shopFile);
+
+        var repair = store.New(Directory.CreateDirectory(Path.Combine(root, "repair")).FullName);
+        repair.Permission = CodePermission.WorkspaceEdits;
+        repair.Mode = "build";
+        var repairModel = new StepModel((_, step) => step switch
+        {
+            0 => Tool("write_file", new { path = "design/home.html", content = "<h1>Before</h1>" }),
+            2 => Tool("view_design", new { path = "design/home.html", verdict = "Wrong title" }),
+            3 => Tool("edit_file", new { path = "design/home.html", old_text = "Before", new_text = "After" }),
+            5 => Tool("view_design", new { path = "design/home.html", verdict = "Checking title fixed" }),
+            _ => Done("Finished.")
+        });
+        await new CodeEngine(store, repairModel, (_, _) => Task.FromResult(true), () => { }).Run(repair, "Design a home page.", default);
+        check(repair.Messages.Count(m => m.Role == "user" && m.Content.StartsWith("Look at the frames you changed")) == 2
+            && CodeDesign.Live(repair.Id).Check("design/home.html")?.State == "checked",
+            "check: a repair after the first prompted inspection earns a fresh inspection and clears the old finding");
 
         // ── §5 versions ──────────────────────────────────────────────────────────────────────────────────────
         var saved = DesignVersions.List(workspace, "design/home.html");

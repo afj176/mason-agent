@@ -1342,11 +1342,23 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // design-live.md §1: the model's own verdict after looking: "ok", or the issues it still sees, one per line.
                 string? frameVerdict = a.TryGetProperty("verdict", out var said0) && said0.ValueKind == JsonValueKind.String ? said0.GetString() : null;
                 session.Detail = "Looking at " + framePath; Changed();
-                var seen = await CodeDesignRender.View(scope.Root, framePath, frameSize, frameRegion, ct);
-                bool framePicture = model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct);
-                // The look is recorded per frame in the design state, so captions and the Drew card show it.
-                CodeDesign.Live((session.HelperParent ?? session).Id).Viewed(CodeDesign.Normalize(scope.Alias(framePath) ?? framePath), seen, frameVerdict, framePicture);
-                CodeDesign.RaiseLive(scope.Root);
+                var liveDesign = CodeDesign.Live((session.HelperParent ?? session).Id);
+                var checkedPath = CodeDesign.Normalize(scope.Alias(framePath) ?? framePath);
+                DesignView seen;
+                bool framePicture;
+                liveDesign.Checking(checkedPath, true);
+                try
+                {
+                    CodeDesign.RaiseLive(scope.Root);
+                    seen = await CodeDesignRender.View(scope.Root, framePath, frameSize, frameRegion, ct);
+                    framePicture = model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct);
+                    liveDesign.Viewed(checkedPath, seen, frameVerdict, framePicture);
+                }
+                finally
+                {
+                    liveDesign.Checking(checkedPath, false);
+                    CodeDesign.RaiseLive(scope.Root);
+                }
                 if (framePicture)
                     return new(seen.Text + (seen.Described.Length > 0 ? "\nWhat it shows:\n" + seen.Described : "")) { Image = "data:image/png;base64," + seen.Png, ImagePath = CodeDesign.Normalize(framePath) };
                 // A model that does not read images gets the visual role's description when one is set, and the frame's

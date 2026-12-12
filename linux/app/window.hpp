@@ -662,7 +662,9 @@ private:
     void show_design_issues(Gtk::Widget& anchor, const std::string& path);
     /// §8: one source and its direct destinations in Flow.
     Gtk::Widget* design_links_layer(Gtk::Widget& grid);
-    std::vector<design::Link> design_links_, design_routes_;
+    std::shared_ptr<const design::Snapshot> design_link_snapshot_;
+    std::vector<design::Link> design_graph_, design_links_, design_routes_;
+    design::Presentation design_presentation_;
     std::map<std::string, Gtk::Widget*> design_missing_;
     /// §2: Compare: side by side, overlay or difference.
     std::string design_compare_mode_ = "side";

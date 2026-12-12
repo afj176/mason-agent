@@ -616,6 +616,7 @@ extension Agent {
             // What Mason saw, and the model's own verdict, are recorded on the frame (design-live.md §1).
             let verdict = text("verdict")
             DesignChecks.viewed(&session, view: view, verdict: verdict)
+            if let design = session.design { emit(.designChecks(design.checks, tick: design.tick)) }
             if let verdict, !verdict.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let issues = DesignChecks.verdict(verdict)
                 report += "\nVerdict recorded: " + (issues.isEmpty ? "ok" : DesignWords.issues(issues.count))

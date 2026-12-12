@@ -513,11 +513,11 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
     }
     if (label) *label = words;
     if (!state) return column;
-    const std::map<std::string, design::FrameCheck> checks = state->checks();
+    const auto& checks = design_presentation_.checks;
     const auto check = checks.find(frame.path);
     const design::FrameCheck* record = check == checks.end() ? nullptr : &check->second;
     const std::string said = design::check_state(record);
-    if (!said.empty() && (!overview || (record && !record->issues().empty()))) {
+    if (!said.empty() && (!overview || (said != design::kNotChecked && said != design::kChecked))) {
         row->append(*live_words("·", "design-caption"));
         if (record && !record->issues().empty()) {
             // "2 issues": clicking lists them (board G).
@@ -531,12 +531,8 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
             row->append(*live_words(said, said == design::kChecked ? "design-check-ok" : "design-check-none"));
         }
     }
-    // design-live.md §8: a link to a frame that is not there, under the caption.
-    if (const Session* session = controller_.session()) {
-        const auto snapshot = state->now();
-        for (const design::Link& link : design::links(*snapshot, Workspace(session->workspace).root())) {
-            if (link.from == frame.path && link.missing) column->append(*live_words(design::missing_link_line(design::frame_name(link.to)), "design-missing-link"));
-        }
+    for (const auto& link : design_presentation_.routes) {
+        if (link.from == frame.path && link.missing) column->append(*live_words(design::missing_link_line(design::frame_name(link.to)), "design-missing-link"));
     }
     return column;
 }
@@ -544,7 +540,7 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
 void MainWindow::show_design_issues(Gtk::Widget& anchor, const std::string& path) {
     design::DesignState* state = controller_.design_state();
     if (!state) return;
-    const std::map<std::string, design::FrameCheck> checks = state->checks();
+    const auto& checks = design_presentation_.checks;
     const auto check = checks.find(path);
     if (check == checks.end()) return;
     auto* popover = Gtk::make_managed<Gtk::Popover>();

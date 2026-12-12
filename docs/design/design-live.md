@@ -62,18 +62,23 @@ autoVerify does.
   write.
 - The step says: `Look at the frames you changed before you finish: home.html, shop.html. Use view_design, compare
   each with the request and design/DESIGN.md, and fix what does not match.`
-- The model is given this at most once per frame per request.
+- Ask once per frame per request. If Mason inspects the frame and then edits it again, allow one
+  follow-up. Ignoring a reminder never triggers another one.
 
 **Recording the result.**
 - `view_design` results are recorded per frame: overflow, console errors, blocked requests, and whether a picture
   was seen.
 - The model's own verdict comes from a new optional `verdict` parameter on `view_design`: `ok`, or a short list of
-  issues. It records what it concluded after looking.
+  issues. Inspection notes such as “Checking hero spacing” do not count as findings.
+- During generation, Flow connects only finished pages. When the run ends, check missing destinations
+  against the final set of files, including links recorded in earlier inspections.
 
 **Frame captions on the canvas show the state:**
 - `✓ Checked`: viewed after the last write, nothing open.
 - `2 issues`: an open overflow, console error or issue from the verdict. Clicking it lists them.
-- `Not checked`: written but never viewed. This is muted, not an alarm.
+- A live edit shows “Fixing…” or “Updating…” and an active inspection shows “Checking…”.
+- “Needs recheck” means a write superseded the last inspection. “Not checked” means the frame has
+  never been inspected. Both use muted text.
 
 **Thread.** The Drew card lists each frame with the same state.
 

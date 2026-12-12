@@ -958,7 +958,7 @@ public struct DesignCard: Equatable, Sendable {
         if !frames.isEmpty {
             var card = DesignCard(kind: .frames, headline: DesignWords.drew(frames.count), line: DesignWords.systemLine(state.system?.name), action: DesignWords.openInDesign)
             card.rows = frames.map { frame in
-                let check = DesignChecks.caption(session, frame: frame.path)
+                let check = DesignChecks.caption(session, frame: frame.path, workspace: workspace)
                 return Row(path: frame.path, name: frame.name, size: frame.size, check: check?.captionText, caption: check?.caption)
             }
             card.focus = frames.first?.path

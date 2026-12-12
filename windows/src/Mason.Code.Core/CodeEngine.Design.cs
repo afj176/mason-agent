@@ -4,8 +4,8 @@ namespace Mason.Code;
 
 public sealed partial class CodeEngine
 {
-    // design-live.md §1, §2: what this request was already given (each frame's look once, Compare once).
-    readonly HashSet<string> designLookAsked = new(StringComparer.OrdinalIgnoreCase);
+    // design-live.md §1, §2: what this request was already given (one initial look and one follow-up after a repair, Compare once).
+    readonly Dictionary<string, long> designLookAsked = new(StringComparer.OrdinalIgnoreCase);
     bool designCompared;
     Guid designRequest;
 
@@ -21,7 +21,7 @@ public sealed partial class CodeEngine
     }
 
     /// <summary>Before a run ends: the frames this request wrote and the model has not looked at since (§1), then for Build
-    /// it, Compare's differences (§2). Each is given at most once a request; null when there is nothing to give.</summary>
+    /// it, Compare's differences (§2). A new edit after the requested inspection earns one bounded recheck.</summary>
     async Task<string?> DesignFinish(CodeSession session, CodeWorkspace scope, CancellationToken ct)
     {
         if (session.HelperParent != null || session.Mode != "build" || session.Permission == CodePermission.ReadOnly) return null;
@@ -30,10 +30,11 @@ public sealed partial class CodeEngine
         var folder = CodeDesign.FolderOf(scope.Root) ?? CodeDesign.Folder;
         var live = CodeDesign.Live(session.Id);
         var written = request.Edits.Select(e => CodeDesign.Normalize(e.Path)).Where(p => CodeDesign.IsFrame(p, folder) && File.Exists(Path.Combine(scope.Root, p))).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var due = live.NotLooked(written).Where(f => !designLookAsked.Contains(f)).ToArray();
+        var due = live.NotLooked(written).Where(f => !designLookAsked.TryGetValue(f, out var at) || live.Check(f)?.Viewed > at).ToArray();
         if (due.Length > 0)
         {
-            foreach (var f in due) designLookAsked.Add(f);
+            foreach (var f in due)
+                designLookAsked[f] = designLookAsked.ContainsKey(f) ? long.MaxValue : live.Check(f)?.Viewed ?? 0;
             return CodeDesign.Words.LookFirst(due);
         }
         if (!designCompared && CodeDesign.BuiltFrame(request.Text) is { } frame && request.Edits.Any(e => !CodeDesign.InDesign(e.Path)))

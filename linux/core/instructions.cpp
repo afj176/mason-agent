@@ -152,7 +152,7 @@ const std::vector<Skill>& all() {
          "A deck is a folder of slides ordered by file name. Link design/tokens.css and use its variables, never raw colours or sizes, so the design system stays the one source. Read design/DESIGN.md first when it exists. "
          "Frames load only local files: copy fonts and pictures into design/assets/. Declare a knob by putting /* knob: Label, min–max */ after a CSS variable. Look at every frame you write with view_design before you finish, and fix what it reports."
          // docs/design/design-live.md §1, §6 and §8.
-         " When you look again after a fix, give view_design your verdict: ok, or the issues you still see, one per line. Link screens with real links (<a href=\"shop.html\">) so the flow can be played. "
+         " When you look again after a fix, give view_design your verdict: ok, or the issues you still see, one per line. Omit if unknown. Never describe what you plan to check. Link screens with real links (<a href=\"shop.html\">) so the flow can be played. "
          "When the request already gives the look (Sketch is a rough wireframe in greys; Finished), the design system or references, skip the questions it answers."},
         {"design-system", "the request is Make a design system",
          "Make the project's design system from what it already uses. Read its stylesheets, theme files and main components (buttons, cards, inputs, navigation) and any pictures or documents attached. "

@@ -71,7 +71,7 @@ extension AgentEvent {
     var streamsOnly: Bool {
         switch self {
         case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan, .compacted: return true
-        case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress, .steered: return false
+        case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress, .designChecks, .steered: return false
         }
     }
 }

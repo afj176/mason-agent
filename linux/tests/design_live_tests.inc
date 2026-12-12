@@ -138,6 +138,12 @@ static void test_design_live_check() {
     CHECK(!rule.step());  // at most once per frame per request
     rule.wrote("design/shop.html");  // written again after it was viewed
     CHECK(rule.step() == std::optional<std::string>(design::look_step({"shop.html"})));
+    rule.viewed("design/shop.html");
+    rule.wrote("design/shop.html");
+    CHECK(rule.step() == std::optional<std::string>(design::look_step({"shop.html"})));
+    rule.viewed("design/shop.html");
+    rule.wrote("design/shop.html");
+    CHECK(!rule.step());
     rule.reset();
     CHECK(!rule.step());
 
@@ -154,6 +160,9 @@ static void test_design_live_check() {
     CHECK(design::issues_title(record, "pricing.html") == "3 issues · pricing.html");
     record.looked_at = "3:44 PM";
     CHECK(design::issues_line(record) == "From Mason's last look, 3:44 PM");
+    CHECK(design::verdict_issues("Checking card 1 text color fixed\n- Checking hero, ticker, and product grid\nNo issues found.").empty());
+    CHECK(design::verdict_issues("Checking layout\n- Checking nav: still broken\n2. Footer overlaps") ==
+          (std::vector<std::string>{"Checking nav: still broken", "Footer overlaps"}));
     CHECK(design::verdict_issues("ok").empty() && design::verdict_issues("OK.").empty());
 
     // The state records each write and each look; log lines are not issues.
@@ -635,6 +644,17 @@ static void test_design_live_play() {
     seen.height = 900;
     seen.missing_links = {design::missing_link_line("checkout.html")};
     CHECK(seen.text().find("\nLink to checkout.html: no such frame") != std::string::npos);
+    design::FrameCheck record;
+    record.viewed = true;
+    record.missing_links = seen.missing_links;
+    record.looked_at = "12:00";
+    const auto pending = design::present(found, {{seen.path, record}}, {}, true, nullptr);
+    CHECK(pending.routes.size() == 2 && pending.checks.at(seen.path).issues().empty());
+    CHECK(design::present(found, {}, {{"design/shop.html", "<h1>"}}, true, nullptr).routes.empty());
+    const auto final = design::present(found, {{seen.path, record}}, {}, false, nullptr);
+    CHECK(final.routes.size() == 3 && final.checks.at(seen.path).issues() == seen.missing_links);
+    record.viewed = false;
+    CHECK(design::check_state(&record) == "Needs recheck" && record.issues().empty());
     // Play starts at home.html (or index.html), else the first frame; the trail names where it went.
     CHECK(design::start_frame(snapshot) == "design/home.html");
     CHECK(design::play_trail({"design/home.html", "design/shop.html", "design/sign-in.html"}) == "home → shop → sign-in");
