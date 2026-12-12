@@ -584,6 +584,9 @@ private:
         Gtk::Box* box = nullptr;
         std::string path;
         int width = 0, height = 0;
+        int page_width = 0, page_height = 0;
+        double scale = 1;
+        bool full_page = false;
         std::string loaded;  ///< "file" or the partial text last shown
         /// Serves design/ to this frame alone: each frame has an origin of its own (its own port).
         std::shared_ptr<browser::PageServer> pages;
@@ -603,6 +606,9 @@ private:
     std::shared_ptr<bool> design_alive_ = std::make_shared<bool>(true);
     std::string design_shown_;       ///< What the canvas was built for.
     std::string design_focus_;       ///< The focused frame, or empty for the canvas.
+    bool design_flow_ = false;
+    std::string design_source_, design_canvas_session_;
+    void size_design_page(GtkWidget* view, int height);
     std::string design_filter_ = "all";  ///< all, desktop or phone
     std::string design_tool_;        ///< "", comment, text, knobs or variants
     double design_zoom_ = 0;         ///< 0 is Fit
@@ -654,9 +660,10 @@ private:
     /// §1: "home.html · 1440×900 · ✓ Checked", the issues badge opening its list, or the drawing label.
     Gtk::Widget* design_caption(const design::Frame& frame, bool drawing, size_t lines, Gtk::Label** label = nullptr);
     void show_design_issues(Gtk::Widget& anchor, const std::string& path);
-    /// §8: link arrows between the frames on All frames.
+    /// §8: one source and its direct destinations in Flow.
     Gtk::Widget* design_links_layer(Gtk::Widget& grid);
-    std::vector<design::Link> design_links_;
+    std::vector<design::Link> design_links_, design_routes_;
+    std::map<std::string, Gtk::Widget*> design_missing_;
     /// §2: Compare: side by side, overlay or difference.
     std::string design_compare_mode_ = "side";
     double design_overlay_ = 0.5;

@@ -888,9 +888,8 @@ struct DesignTileBounds: PreferenceKey {
     }
 }
 
-/// The links between frames on the All frames canvas: an arrow from a frame to each frame it links to; a link to no
-/// frame ends in a short red stub with `?`.
-struct DesignLinkArrows: View {
+/// A single source fans out into the dedicated space between columns.
+struct DesignConnections: View {
     let links: [DesignLinks.Link]
     let bounds: [String: Anchor<CGRect>]
     let proxy: GeometryProxy
@@ -900,21 +899,27 @@ struct DesignLinkArrows: View {
             for (index, link) in links.enumerated() {
                 guard let fromAnchor = bounds[link.from] else { continue }
                 let from = proxy[fromAnchor]
-                let step = CGFloat(16 + (index % 6) * 14)
-                let start = CGPoint(x: from.maxX, y: from.minY + min(from.height - 8, step))
-                if let toAnchor = bounds[link.to], !link.missing {
-                    let to = proxy[toAnchor]
-                    let end = to.minX > from.maxX ? CGPoint(x: to.minX, y: to.minY + 16) : CGPoint(x: to.midX, y: to.minY)
-                    var path = Path()
-                    path.move(to: start)
-                    path.addCurve(to: end, control1: CGPoint(x: start.x + 40, y: start.y), control2: CGPoint(x: end.x - 40, y: end.y))
-                    context.stroke(path, with: .color(Brand.accent.opacity(0.7)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                    context.stroke(DesignMarksDrawing.path(.arrow, [CGPoint(x: end.x - 10, y: end.y), end]), with: .color(Brand.accent.opacity(0.7)), lineWidth: 1.5)
-                } else {
-                    let end = CGPoint(x: start.x + 18, y: start.y)
-                    var path = Path(); path.move(to: start); path.addLine(to: end)
-                    context.stroke(path, with: .color(Brand.critical), style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
-                    context.draw(Text("?").font(.system(size: 11, weight: .bold)).foregroundColor(Brand.critical), at: CGPoint(x: end.x + 6, y: end.y))
+                guard let target = bounds[link.to] else { continue }
+                let to = proxy[target]
+                let fraction = (CGFloat(index) + 0.5) / CGFloat(links.count)
+                let start = CGPoint(x: from.maxX, y: from.minY + from.height * (0.2 + 0.6 * fraction))
+                let end = CGPoint(x: to.minX, y: to.midY)
+                let mid = (start.x + end.x) / 2
+                let color = link.missing ? Brand.critical : Brand.accent
+                var path = Path()
+                path.move(to: start)
+                path.addCurve(to: end, control1: CGPoint(x: mid, y: start.y), control2: CGPoint(x: mid, y: end.y))
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.75, dash: link.missing ? [4, 3] : []))
+                for point in [start, end] {
+                    context.fill(Path(ellipseIn: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)), with: .color(color))
+                }
+                let label = context.resolve(Text(link.label).font(.system(size: 12)).foregroundColor(Brand.ink))
+                let width = label.measure(in: CGSize(width: 1000, height: 24)).width
+                if width > 0, width + 32 < end.x - start.x {
+                    let cy = (start.y + end.y) / 2
+                    let rect = CGRect(x: mid - width / 2 - 8, y: cy - 11, width: width + 16, height: 22)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 5), with: .color(Brand.surface))
+                    context.draw(label, at: CGPoint(x: mid, y: cy))
                 }
             }
         }

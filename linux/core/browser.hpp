@@ -74,6 +74,7 @@ struct Render {
     /// parts inside, aria-hidden decoration marked "(decoration)" (docs/design/run-fixes.md §5).
     std::vector<std::string> shows;
     bool region_missing = false;
+    int document_height = 0;
     /// With render_page: every element you can see, {selector, text, x, y, width, height, color, background, font}.
     json elements = json::array();
 };
@@ -84,7 +85,7 @@ Render render_page(const Workspace& workspace, const std::string& page, int widt
 /// Renders `page` (a project-relative HTML or SVG file) at width × height in a fresh headless browser and reports what
 /// it found. With `picture`, a PNG is written there too: the whole frame, or only `region` (a CSS selector), at
 /// `scale` (1 or 2).
-Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale = 1, const CancelToken& cancel = nullptr);
+Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale = 1, const CancelToken& cancel = nullptr, bool full_page = false);
 /// Prints pages into one PDF, each page its frame's size: {path, width, height}.
 void print_pdf(const Workspace& workspace, const std::vector<std::tuple<std::string, int, int>>& pages, const fs::path& pdf, const CancelToken& cancel = nullptr);
 /// Saves a capture's pictures under the project's design/assets/ and says so: "Captured #hero: 12 elements, 2 pictures

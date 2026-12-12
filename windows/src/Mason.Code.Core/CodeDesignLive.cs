@@ -250,7 +250,7 @@ public static partial class CodeDesign
         public const string Play = "Play", EscToLeave = "Esc to leave", LinksMove = "Links move between frames", BackWord = "‹ Back", StartWord = "start";
         public static string MissingLink(string target) => $"Link to {Path.GetFileName(target)}: no such frame";
         public static string PlayHeader(string frame) => "Play · " + Path.GetFileName(frame);
-        public static string PlayHint(string start) => $"Frames in design/ · arrows are the links between frames · Play opens {Path.GetFileName(start)} full size";
+        public static string PlayHint(string start) => $"Pages · Click a link count to see its flow · Play opens {Path.GetFileName(start)} full size";
         public const string CliMore = "/design new · /design history NAME · /design restore NAME N · /design compare NAME [PAGE]";
     }
 }

@@ -89,7 +89,7 @@ public extension DesignWords {
     static func missingLink(_ target: String) -> String { "Link to \(target): no such frame" }
     static func playHeader(_ frame: String) -> String { "Play · \(frame)" }
     static let escToLeave = "Esc to leave", linksMove = "Links move between frames", start = "start"
-    static let playHint = "Frames in design/ · arrows are the links between frames"
+    static let playHint = "Pages · Click a link count to see its flow"
 }
 
 // MARK: the session's part of the design state
@@ -448,7 +448,7 @@ public enum DesignSystemCheck {
     }
 }
 
-/// Links between frames (§8): the model writes normal links, the canvas draws them as arrows, Play follows them, and
+/// Links between frames (§8): the model writes normal links, Flow groups them by source, Play follows them, and
 /// view_design reports the ones that point to no frame.
 public enum DesignLinks {
     public struct Link: Equatable, Sendable {
@@ -501,7 +501,7 @@ public enum DesignLinks {
             .map { DesignWords.missingLink(DesignState.name(of: $0.to)) }
     }
 
-    /// Every link between frames, for the canvas's arrows; a link to no frame is marked missing.
+    /// Every link between frames, for Flow; a link to no frame is marked missing.
     public static func graph(_ state: DesignState, workspace: Workspace) -> [Link] {
         var links: [Link] = []
         for frame in state.frames where frame.variantOf == nil {

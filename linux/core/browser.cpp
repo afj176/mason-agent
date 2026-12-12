@@ -236,7 +236,7 @@ const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><
   var w = Number(q.get('w')) || 1440, h = Number(q.get('h')) || 900, shot = q.get('shot') === '1';
   var x = Number(q.get('x')) || 0, y = Number(q.get('y')) || 0, rw = Number(q.get('rw')) || w, rh = Number(q.get('rh')) || h;
   box.style.width = (shot ? rw : w) + 'px'; box.style.height = (shot ? rh : h) + 'px';
-  f.style.width = w + 'px'; f.style.height = h + 'px';
+  f.style.width = w + 'px'; f.style.height = (shot && q.has('full') ? rh : h) + 'px';
   var region = q.get('region');
   if (shot) { f.style.left = -x + 'px'; f.style.top = -y + 'px'; document.getElementById('mason-result').style.display = 'none'; }
   await new Promise(function (r) { f.onload = r; f.src = q.get('page'); });
@@ -258,6 +258,7 @@ const char* const kDesignHarness = R"html(<!doctype html><meta charset="utf-8"><
   var out = { console: [], overflow: [], requests: [], region: null, shows: [] };
   try {
     var win = f.contentWindow, d = f.contentDocument;
+    out.pageHeight = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0);
     out.console = (win.__masonErrors || []).slice(0, 20).concat((win.__masonConsole || []).slice(0, 20));
     // The part of an element you can see (docs/design/run-fixes.md §5): its box cut by every ancestor that clips it
     // (overflow hidden, clip, auto or scroll, and clip-path inset). Hidden, see-through and empty boxes have none.
@@ -754,11 +755,11 @@ json result_of(const std::string& dom) {
 
 namespace {
 Render render_with(const Workspace& workspace, const std::string& upstream, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale,
-                   bool elements, const CancelToken& cancel);
+                   bool elements, const CancelToken& cancel, bool full_page = false);
 }  // namespace
 
-Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale, const CancelToken& cancel) {
-    return render_with(workspace, "", page, width, height, region, picture, scale, false, cancel);
+Render render(const Workspace& workspace, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale, const CancelToken& cancel, bool full_page) {
+    return render_with(workspace, "", page, width, height, region, picture, scale, false, cancel, full_page);
 }
 
 Render render_page(const Workspace& workspace, const std::string& page, int width, int height, const fs::path& picture, const CancelToken& cancel) {
@@ -775,7 +776,7 @@ Render render_page(const Workspace& workspace, const std::string& page, int widt
 
 namespace {
 Render render_with(const Workspace& workspace, const std::string& upstream, const std::string& page, int width, int height, const std::string& region, const fs::path& picture, int scale,
-                   bool elements, const CancelToken& cancel) {
+                   bool elements, const CancelToken& cancel, bool full_page) {
     const std::string program = find();
     if (program.empty()) throw Error("No Chrome, Chromium, Edge or Brave was found on this computer, so the frame cannot be rendered. Install one, or set MASON_BROWSER to its program.");
     const std::string kind = to_lower(fs::path(page).extension().string());
@@ -801,6 +802,10 @@ Render render_with(const Workspace& workspace, const std::string& upstream, cons
             if (item.is_string() && std::find(into.begin(), into.end(), item.get<std::string>()) == into.end()) into.push_back(item.get<std::string>());
         }
     }
+    // Only canvas previews expand. Keep export, Compare and view_design at their requested viewport.
+    const int limit = std::max(height, std::min(60000, 64000000 / width));
+    found.document_height = std::clamp(object.value("pageHeight", height), height, limit);
+    if (full_page && region.empty()) height = found.document_height;
     found.region_missing = object.value("regionMissing", false);
     if (!picture.empty()) {
         int x = 0, y = 0, w = width, h = height;
@@ -811,7 +816,7 @@ Render render_with(const Workspace& workspace, const std::string& upstream, cons
             h = std::clamp(object["region"].value("h", height), 1, height);
         }
         const bool cropped = object.contains("region") && object["region"].is_object();
-        const std::string address = base + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h) +
+        const std::string address = base + (full_page ? "&full=1" : "") + "&shot=1&x=" + std::to_string(x) + "&y=" + std::to_string(y) + "&rw=" + std::to_string(w) + "&rh=" + std::to_string(h) +
                                     (cropped ? "&region=" + percent_encode(region) : "");
         // A headless browser now and then ends without its picture on a busy computer: try again, with a short pause.
         bool made = false;

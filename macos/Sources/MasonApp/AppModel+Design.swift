@@ -18,6 +18,14 @@ final class DesignModel: ObservableObject {
     /// The frame shown alone, or nil for the canvas.
     @Published var focus: String?
     /// All frames · Desktop · Phone.
+    @Published var flow = false
+    @Published var flowSource: String?
+    @Published var pageHeights: [String: Int] = [:]
+
+    func previewHeight(_ frame: DesignFrame) -> Int {
+        frame.kind == .page ? max(frame.height, pageHeights[frame.path] ?? 0) : frame.height
+    }
+
     @Published var segment = DesignWords.allFrames
     /// The focused frame's tool: none, comment or text.
     @Published var tool = "none"
@@ -107,6 +115,7 @@ final class DesignModel: ObservableObject {
         guard folder != workspace else { return }
         watcher?.stop(); watcher = nil
         pages?.stop(); pages = nil
+        flow = false; flowSource = nil; pageHeights = [:]; segment = DesignWords.allFrames
         workspace = folder
         focus = nil; drafts = [:]; revisions = [:]; knobValues = [:]; picking = nil; variantsOf = nil; saved = nil; note = ""
         draftLines = [:]; lastDrafted = nil; selection = []; comparing = false; comparison = nil; reviewing = false
@@ -130,7 +139,8 @@ final class DesignModel: ObservableObject {
 
     private func heard(_ folder: String, _ paths: [String]) {
         guard URL(fileURLWithPath: folder).standardizedFileURL.path == URL(fileURLWithPath: workspace).standardizedFileURL.path else { return }
-        for path in paths { revisions[path, default: 0] += 1; drafts[path] = nil; draftLines[path] = nil }
+        if paths.contains(where: { $0.hasSuffix(".css") }) { pageHeights = [:] }
+        for path in paths { pageHeights[path] = nil; revisions[path, default: 0] += 1; drafts[path] = nil; draftLines[path] = nil }
         reload()
     }
 

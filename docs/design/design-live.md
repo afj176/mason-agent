@@ -198,8 +198,11 @@ There is a new tool: `Draw` (keyboard D). It gives a pen in the accent colour, a
 ## 8. Linked screens and Play (board N)
 
 **Linking.**
-- Frames can link to each other. The model writes normal links (`<a href="shop.html">`), and the canvas draws the
-  link as a thin arrow between frames in `All frames`.
+- Pages opens by default. HTML previews use their document height at the declared width. Pan the canvas to see
+  longer pages. Focus and Play keep the device viewport, and slides and SVGs keep their original dimensions.
+- Click a page's link count to open Flow with that page on the left. The Flow toggle starts at the start page
+  when possible. Each distinct destination appears once on the right, with a labeled curve in the gap.
+  Desktop and Phone filter the visible frames. Missing destinations remain visible as warnings.
 - A user can link without code: select an element with Select, then choose `Link to…` and a frame. This writes the
   `href` as a user change.
 
@@ -274,4 +277,4 @@ Each platform tests:
 - Versions: saved on write, pruned to 50 except named ones, Restore as a user change.
 - Start: the panel's choices end up in the request; the CLI prompt.
 - Draw: the marks described by element.
-- Play: link arrows, a missing-link report, navigation.
+- Pages and Flow: full-height previews, direct destinations, a missing-link report and Play navigation.

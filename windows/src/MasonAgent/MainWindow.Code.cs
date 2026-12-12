@@ -1230,7 +1230,8 @@ public sealed partial class MainWindow
             designPanel.Focus(null); OpenPanel("design");
             then();
         }
-        extraCaptures.Add(("design-tab", () => CaptureDesign(() => { })));
+        extraCaptures.Add(("design-tab", () => CaptureDesign(() => designPanel.Flow(false))));
+        extraCaptures.Add(("design-flow", () => CaptureDesign(() => designPanel.Flow(true))));
         extraCaptures.Add(("design-card", () => CaptureDesign(() => { ClosePanel(); })));
         extraCaptures.Add(("design-system-card", () => CaptureDesign(() =>
         {
@@ -1419,7 +1420,7 @@ public sealed partial class MainWindow
             CodeDesign.RaiseLive(s.Workspace); RenderTranscript();
             if (play) _ = Task.Delay(700).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => { if (session == s) designPanel.PlayFrom(null); }));
         }
-        extraCaptures.Add(("design-links", () => PlayBoard(false)));
+        extraCaptures.Add(("design-links", () => { PlayBoard(false); designPanel.Flow(true); }));
         extraCaptures.Add(("design-play", () => PlayBoard(true)));
         // computer-use.md boards A and C: the ask card for Paint, for Windows Terminal (Click only and its warning), and
         // the thread's "Used Paint · 4 steps" opened to its lines.

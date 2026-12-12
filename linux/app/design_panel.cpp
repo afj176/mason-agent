@@ -275,6 +275,12 @@ void MainWindow::refresh_design() {
         design_shown_.clear();
         return;
     }
+    if (design_canvas_session_ != session->id) {
+        design_canvas_session_ = session->id;
+        design_flow_ = false;
+        design_source_.clear();
+        design_filter_ = "all";
+    }
     const auto snapshot = state->now();
     const std::map<std::string, std::string> drawing = state->drawing();
     if (!design_focus_.empty() && !snapshot->find(design_focus_) && !drawing.count(design_focus_)) design_focus_.clear();
@@ -304,6 +310,8 @@ void MainWindow::refresh_design() {
     if (print == design_shown_) return;
     design_shown_ = print;
     design_tiles_.clear();
+    design_missing_.clear();
+    design_routes_.clear();
     design_progress_.clear();
     clear(design_row_);
     clear(design_canvas_);
@@ -329,7 +337,7 @@ void MainWindow::refresh_design() {
         if (!design_focus_.empty() && frame.path == design_focus_) focused = &frame;
     }
     if (focused) {
-        auto* back = Gtk::make_managed<Gtk::Button>("‹ All frames");
+        auto* back = Gtk::make_managed<Gtk::Button>(design_flow_ ? "‹ Flow" : "‹ Pages");
         back->add_css_class("flat");
         back->add_css_class("panel-tab");
         back->set_tooltip_text("Back to every frame");
@@ -350,14 +358,31 @@ void MainWindow::refresh_design() {
         name->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
         design_row_.append(*name);
     } else {
+        auto* modes = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+        modes->add_css_class("segmented");
+        for (bool flow : {false, true}) {
+            auto* button = Gtk::make_managed<Gtk::ToggleButton>(flow ? "Flow" : "Pages");
+            button->add_css_class("segment");
+            button->set_active(flow == design_flow_);
+            button->signal_clicked().connect([this, flow] {
+                design_flow_ = flow;
+                design_source_.clear();
+                design_zoom_ = 0;
+                Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
+            });
+            modes->append(*button);
+        }
+        design_row_.append(*modes);
         auto* segments = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
         segments->add_css_class("segmented");
-        for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{{"all", "All frames"}, {"desktop", "Desktop"}, {"phone", "Phone"}}) {
+        for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{{"all", "All"}, {"desktop", "Desktop"}, {"phone", "Phone"}}) {
             auto* button = Gtk::make_managed<Gtk::ToggleButton>(text);
             button->add_css_class("segment");
             button->set_active(design_filter_ == key);
             button->signal_clicked().connect([this, key] {
                 design_filter_ = key;
+                design_source_.clear();
+                design_zoom_ = 0;
                 Glib::signal_idle().connect_once([this] { design_shown_.clear(); refresh_design(); });
             });
             segments->append(*button);
@@ -368,6 +393,7 @@ void MainWindow::refresh_design() {
     // at the right of a focused frame.
     for (const auto& [key, text] : std::vector<std::pair<std::string, std::string>>{
              {"select", "Select"}, {"comment", "Comment"}, {"text", "Edit text"}, {"draw", "Draw"}, {"knobs", "Knobs"}, {"variants", "Variants"}}) {
+        if (!focused && key != "knobs") continue;
         auto* button = Gtk::make_managed<Gtk::ToggleButton>(text);
         button->add_css_class("panel-tab");
         if (design_tool_ == key) button->add_css_class("panel-tab-selected");
@@ -644,44 +670,95 @@ void MainWindow::refresh_design() {
         }
         zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
     } else {
-        // The canvas: decks as a row of slides, the other frames in a grid, each named under it.
-        double widest = 1;
-        for (const design::Frame& frame : frames) widest = std::max<double>(widest, frame.width);
-        const double fit = std::min(1.0, 300.0 / widest);
-        design_fit_ = fit;
-        const double scale = design_zoom_ > 0 ? design_zoom_ : fit;
-        auto* grid = Gtk::make_managed<Gtk::FlowBox>();
-        grid->set_selection_mode(Gtk::SelectionMode::NONE);
-        grid->set_homogeneous(false);
-        grid->set_column_spacing(20);
-        grid->set_row_spacing(20);
-        grid->set_valign(Gtk::Align::START);
-        grid->set_halign(Gtk::Align::START);
-        grid->set_max_children_per_line(12);
-        std::set<std::string> decks;
-        for (const design::Frame& frame : frames) {
-            if (!frame.deck.empty()) {
-                if (!decks.insert(frame.deck).second) continue;
-                auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
-                const std::vector<design::Frame> slides = snapshot->deck(frame.deck);
-                row->append(*design_words(fs::path(frame.deck).filename().string() + " · " + plural(slides.size(), "slide", "slides") + " · " + frame.size(), "caption"));
-                auto* slides_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
-                for (const design::Frame& slide : slides) slides_row->append(*design_tile(slide, scale * 0.6, false));
-                row->append(*slides_row);
-                design_canvas_.append(*row);
-                continue;
-            }
-            grid->append(*design_tile(frame, scale, false));
+        // Pages and Flow share the filtered list. Collapse duplicate anchors to one destination.
+        const auto start = design::start_frame(*snapshot);
+        const auto find_page = [&](const std::string& path) {
+            return std::find_if(frames.begin(), frames.end(), [&](const auto& f) { return f.path == path; });
+        };
+        if (auto first = find_page(start); first != frames.end()) std::rotate(frames.begin(), first, first + 1);
+        design_links_.clear();
+        std::set<std::pair<std::string, std::string>> seen;
+        for (const auto& link : design::links(*snapshot, Workspace(session->workspace).root())) {
+            if (link.from != link.to && find_page(link.from) != frames.end() && (link.missing || find_page(link.to) != frames.end())
+                && seen.emplace(link.from, link.to).second) design_links_.push_back(link);
         }
-        // design-live.md §8: the links between frames are drawn as thin arrows over the grid.
-        design_links_ = design::links(*snapshot, Workspace(session->workspace).root());
-        design_canvas_.append(*design_links_layer(*grid));
-        zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
-        const bool checked = std::any_of(checks.begin(), checks.end(), [](const auto& item) { return item.second.viewed; });
-        design_hint_.set_text(design_export_open_       ? design::kExportHint
-                              : !design_links_.empty()  ? "Frames in design/ · arrows are the links between frames · Play opens " + design::frame_name(design::start_frame(*snapshot)) + " full size"
-                              : checked                 ? "Frames in design/ · captions show what Mason checked · Ctrl+wheel to zoom · F to fit"
-                                                        : design::kCanvasHint);
+        if (design_flow_) {
+            auto root = find_page(design_source_);
+            if (root == frames.end()) root = std::find_if(frames.begin(), frames.end(), [&](const auto& f) {
+                return std::any_of(design_links_.begin(), design_links_.end(), [&](const auto& link) { return link.from == f.path; });
+            });
+            if (root != frames.end()) {
+                design_source_ = root->path;
+                for (const auto& link : design_links_) if (link.from == design_source_) design_routes_.push_back(link);
+            }
+        }
+        if (!design_routes_.empty()) {
+            const int lane = std::clamp(available / 4, 112, 260);
+            const auto& root = *find_page(design_source_);
+            design_fit_ = std::min(1.0, (available - lane) * 0.55 / root.width);
+            const double scale = design_zoom_ > 0 ? design_zoom_ : design_fit_;
+            auto* columns = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, lane);
+            auto* from = design_tile(root, scale, false);
+            from->set_valign(Gtk::Align::CENTER);
+            columns->append(*from);
+            auto* destinations = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 24);
+            destinations->set_valign(Gtk::Align::CENTER);
+            for (const auto& link : design_routes_) {
+                auto frame = find_page(link.to);
+                if (!link.missing && frame != frames.end()) {
+                    const double width = std::clamp((available - lane) * 0.39, 120.0, 200.0);
+                    destinations->append(*design_tile(*frame, std::min(scale, width / frame->width), false));
+                } else {
+                    auto* missing = design_words(design::missing_link_line(design::frame_name(link.to)), "design-missing-link");
+                    missing->set_size_request(120, 72);
+                    design_missing_[link.to] = missing;
+                    destinations->append(*missing);
+                }
+            }
+            columns->append(*destinations);
+            design_canvas_.append(*design_links_layer(*columns));
+            zoom->set_label(std::to_string(static_cast<int>(std::lround(scale * 100))) + "%");
+            design_hint_.set_text("Flow · Click a link count to trace that page · F to fit");
+        } else {
+            // Pages: group slides by deck, with full-length pages in the wrapping grid.
+            double widest = 1;
+            for (const design::Frame& frame : frames) widest = std::max<double>(widest, frame.width);
+            const int columns = std::clamp((available + 28) / 224, 1, std::max(1, std::min(4, static_cast<int>(frames.size()))));
+            const double fit = std::min(1.0, ((available + 28.0) / columns - 38.0) / widest);
+            design_fit_ = fit;
+            const double scale = design_zoom_ > 0 ? design_zoom_ : fit;
+            auto* grid = Gtk::make_managed<Gtk::FlowBox>();
+            grid->set_selection_mode(Gtk::SelectionMode::NONE);
+            grid->set_homogeneous(false);
+            grid->set_column_spacing(28);
+            grid->set_row_spacing(28);
+            grid->set_valign(Gtk::Align::START);
+            grid->set_halign(Gtk::Align::START);
+            grid->set_max_children_per_line(12);
+            std::set<std::string> decks;
+            for (const design::Frame& frame : frames) {
+                if (!frame.deck.empty()) {
+                    if (!decks.insert(frame.deck).second) continue;
+                    auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
+                    const std::vector<design::Frame> slides = snapshot->deck(frame.deck);
+                    row->append(*design_words(fs::path(frame.deck).filename().string() + " · " + plural(slides.size(), "slide", "slides") + " · " + frame.size(), "caption"));
+                    auto* slides_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+                    for (const design::Frame& slide : slides) slides_row->append(*design_tile(slide, scale * 0.6, false));
+                    row->append(*slides_row);
+                    design_canvas_.append(*row);
+                    continue;
+                }
+                grid->append(*design_tile(frame, scale, false));
+            }
+            design_canvas_.append(*grid);
+            zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
+            const bool checked = std::any_of(checks.begin(), checks.end(), [](const auto& item) { return item.second.viewed; });
+            design_hint_.set_text(design_export_open_       ? design::kExportHint
+                                  : design_flow_            ? "No links between these pages"
+                                  : !design_links_.empty()  ? "Pages · Click a link count to see its flow · Play opens " + design::frame_name(design::start_frame(*snapshot)) + " full size"
+                                  : checked                 ? "Frames in design/ · captions show what Mason checked · Ctrl+wheel to zoom · F to fit"
+                                                            : design::kCanvasHint);
+        }
     }
     zoom->set_tooltip_text("Fit, or 100%");
     zoom->signal_clicked().connect([this] {
@@ -693,6 +770,10 @@ void MainWindow::refresh_design() {
 Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, bool focused) {
     DesignTile tile;
     tile.path = frame.path;
+    tile.scale = scale;
+    tile.page_width = frame.width;
+    tile.page_height = frame.height;
+    tile.full_page = !focused && design_focus_.empty() && frame.kind == "page";
     tile.width = std::max(1, static_cast<int>(std::lround(frame.width * scale)));
     tile.height = std::max(1, static_cast<int>(std::lround(frame.height * scale)));
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
@@ -707,7 +788,7 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
     design::DesignState* state = controller_.design_state();
     const std::map<std::string, std::string> drawing = state ? state->drawing() : std::map<std::string, std::string>{};
     const bool being_drawn = drawing.count(frame.path) > 0;
-    if (being_drawn) overlay->add_css_class("design-frame-drawing");
+    if (being_drawn || (!design_routes_.empty() && frame.path == design_source_)) overlay->add_css_class("design-frame-drawing");
 #ifdef MASON_HAVE_WEBKIT
     // A fresh origin per frame: each tile's server serves design/ alone, on its own port.
     WebKitUserContentManager* manager = webkit_user_content_manager_new();
@@ -738,6 +819,31 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
             const std::string script = window->design_mode_script();
             webkit_web_view_evaluate_javascript(web, script.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
         }), this);
+    }
+    if (tile.full_page) {
+        // A dedicated numeric channel is bound to this view, never a path supplied by the page.
+        webkit_user_content_manager_register_script_message_handler(manager, "pageHeight", nullptr);
+        g_object_set_data(G_OBJECT(manager), "design-view", view);
+        g_signal_connect(manager, "script-message-received::pageHeight", G_CALLBACK(+[](WebKitUserContentManager* sender, JSCValue* value, gpointer self) {
+            if (!jsc_value_is_number(value)) return;
+            auto* view = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(sender), "design-view"));
+            static_cast<MainWindow*>(self)->size_design_page(view, jsc_value_to_int32(value));
+        }), this);
+        g_signal_connect(view, "load-changed", G_CALLBACK(+[](WebKitWebView* web, WebKitLoadEvent event, gpointer) {
+            if (event != WEBKIT_LOAD_FINISHED) return;
+            const char* measure = R"JS((()=>{
+              let viewport=innerHeight,last=0;
+              const measure=()=>{
+                const height=Math.max(document.documentElement.scrollHeight,document.body.scrollHeight);
+                if(viewport===innerHeight && height!==last)window.webkit.messageHandlers.pageHeight.postMessage(height);
+                viewport=innerHeight;last=height;
+              };
+              const size=new ResizeObserver(measure);
+              size.observe(document.body);size.observe(document.documentElement);
+              document.fonts.ready.then(measure);
+            })())JS";
+            webkit_web_view_evaluate_javascript(web, measure, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }), nullptr);
     }
     tile.view = view;
     // The web view asks to be as big as its page; a clip of the frame's size keeps it to the tile.
@@ -823,11 +929,13 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
     }
     // §7: the marks sit over the frame, in a layer of their own.
     if (focused && design_tool_ == "draw") overlay->add_overlay(*design_draw_layer(frame, scale));
-    box->append(*overlay);
     // "{name} · {W}×{H} · ✓ Checked", or "Drawing {name} · 212 lines" in the accent colour while it is written.
     const auto partial_now = drawing.find(frame.path);
     Gtk::Label* caption = nullptr;
-    box->append(*design_caption(frame, being_drawn, partial_now == drawing.end() ? 0 : design::count_lines(partial_now->second), &caption));
+    auto* title = design_caption(frame, being_drawn, partial_now == drawing.end() ? 0 : design::count_lines(partial_now->second), &caption);
+    if (!focused) box->append(*title);
+    box->append(*overlay);
+    if (focused) box->append(*title);
     tile.overlay = overlay;
     tile.caption = caption;
     tile.box = box;
@@ -837,6 +945,24 @@ Gtk::Widget* MainWindow::design_tile(const design::Frame& frame, double scale, b
     return box;
 }
 
+void MainWindow::size_design_page(GtkWidget* view, int height) {
+    for (auto& [path, tile] : design_tiles_) {
+        if (tile.view != view || !tile.full_page || !tile.overlay) continue;
+        height = std::clamp(height, tile.page_height, std::max(tile.page_height, 60000));
+        const int pixels = std::max(1, static_cast<int>(std::lround(height * tile.scale)));
+        if (tile.height == pixels) return;
+        tile.height = pixels;
+#ifdef MASON_HAVE_WEBKIT
+        set_frame_scale(view, tile.page_width, height, tile.scale);
+#else
+        gtk_widget_set_size_request(view, tile.width, pixels);
+#endif
+        tile.overlay->get_child()->set_size_request(tile.width, pixels);
+        tile.overlay->set_size_request(tile.width, pixels);
+        return;
+    }
+}
+
 void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) {
     const Session* session = controller_.session();
     if (!session || !tile.view) return;
@@ -844,6 +970,7 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     const std::string root = (fs::path(Workspace(session->workspace).root()) / folder).string();
 #ifdef MASON_HAVE_WEBKIT
     WebKitWebView* web = WEBKIT_WEB_VIEW(tile.view);
+    if (tile.full_page) size_design_page(tile.view, tile.page_height);
     std::error_code failure;
     if (!tile.pages && fs::is_directory(root, failure)) {
         // design/ alone is served, and to this frame alone: no files outside design/, a fresh origin per frame.
@@ -889,16 +1016,20 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     const std::string workspace = session->workspace;
     const fs::path picture = fs::path(Workspace(workspace).root()) / ".mason" / "out" / ("tab-" + fs::path(path).stem().string() + ".png");
     GtkWidget* target = tile.view;
-    std::thread([this, path, workspace, picture, target, alive = std::weak_ptr<bool>(design_alive_)] {
+    const int width = tile.page_width, height = tile.page_height;
+    std::thread([this, path, workspace, picture, target, width, height, full = tile.full_page, alive = std::weak_ptr<bool>(design_alive_)] {
+        int measured = height;
         try {
-            design::view(Workspace(workspace), path, "", "", picture);
+            if (full) measured = browser::render(Workspace(workspace), path, width, height, "", picture, 1, nullptr, true).document_height;
+            else design::view(Workspace(workspace), path, "", "", picture);
         } catch (const std::exception&) {
         }
-        Glib::signal_idle().connect_once([this, path, picture, target, alive] {
+        Glib::signal_idle().connect_once([this, path, picture, target, measured, alive] {
             if (alive.expired()) return;
             const auto tile = design_tiles_.find(path);
             if (tile == design_tiles_.end() || tile->second.view != target) return;
             std::error_code failure;
+            size_design_page(target, measured);
             if (fs::exists(picture, failure)) gtk_picture_set_filename(GTK_PICTURE(target), picture.c_str());
         });
     }).detach();
