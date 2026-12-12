@@ -27,10 +27,10 @@ public enum Snapshot {
         for path in listing.paths {
             let url = workspace.root.appendingPathComponent(path)
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date else { continue }
+                  let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date else { complete = false; continue }
             if size > maxFileBytes || total + size > maxTotalBytes { complete = false; continue }
             if let known = previous[path], known.settled, known.size == size, known.modified == modified { entries[path] = known; total += size; continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
+            guard let data = try? Data(contentsOf: url) else { complete = false; continue }
             entries[path] = Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle))
             total += data.count
         }

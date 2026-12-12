@@ -470,16 +470,33 @@ public enum ContextAdvice {
     /// else, when the architecture has no estimate, not yet recorded as failing to start (it is measured when it
     /// starts). A recorded start at a smaller size says that size fits, not that more does not.
     static func fits(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
-        if started(record?.contexts[String(tokens)]) { return true }
+        guard tokens <= profile.capacity else { return false }
+        let fit = ModelMemory.assess(profile, memory: memory, context: tokens).state
+        guard fit != .tooLarge else { return false }
+        let previous = record?.contexts[String(tokens)]
+        if let previous, previous.runs > 0 { return workedThere(previous) }
+        if started(previous) { return true }
         if failedAtOrBelow(tokens, record: record) { return false }
-        guard !profile.isUnknown else { return true }
-        return ModelMemory.assess(profile, memory: memory, context: tokens).state == .likelyFits
+        return profile.isUnknown || fit == .likelyFits
     }
 
     /// The suggested size (harness-speed.md §4, run-fixes.md §3): the largest size of 16K or more that fits, up to the
     /// model's declared maximum and at most 131,072; nil when none is known to.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
         sizes.filter { $0 >= agentMinimum && $0 <= ModelMemory.suggestionCap && fits($0, profile: profile, memory: memory, record: record) }.max()
+    }
+
+    /// Shared by the noninteractive CLI and the app when the user did not specify a size.
+    public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
+        let sizes = ModelMemory.allSteps(profile)
+        if let size = suggest(sizes, profile: profile, memory: memory, record: record) {
+            return ContextRecommendation(gpu: true, context: size, text: "Suggested: \(ModelMemory.label(size)) · " + note(size, profile: profile, memory: memory, record: record))
+        }
+        let fallback = ModelMemory.recommend(profile, memory: memory)
+        if fallback.context >= agentMinimum || failedAtOrBelow(fallback.context, record: record) {
+            return ContextRecommendation(gpu: false, context: min(profile.capacity, agentMinimum), text: "No reliable agent context. Review the run history or try another model.")
+        }
+        return ContextRecommendation(gpu: fallback.gpu, context: fallback.context, text: fallback.text + " · " + tooSmall)
     }
 
     /// The note for one size: the record first, else an estimate made for that size, else "memory measured when started".

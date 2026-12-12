@@ -327,6 +327,13 @@ public sealed partial class LocalAiClient
         var body = options.Body(profile, messages, 1, server.Llama, server.RestrictedTextAdapter);
         if (server.ManagedTokenCount)
         {
+            // Share the exact count only within this verified server instance. Re-routing or
+            // refreshing the server creates a new identity, even at the same endpoint.
+            var slot = managedCounts.GetOrCreateValue(server);
+            string inputKey = MeasureKey(profile, server, body);
+            ct.ThrowIfCancellationRequested();
+            lock (slot)
+                if (slot.Key == inputKey && slot.Count != null) return slot.Count;
             using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, deadline.Token).ConfigureAwait(false);
             if (counted == null) throw new InvalidOperationException("The Transformers token counter is unavailable. Restart this managed model; no approximate count is substituted.");
             var value = counted.RootElement;
@@ -336,7 +343,9 @@ public sealed partial class LocalAiClient
                 !value.TryGetProperty("output_context_tokens", out var outputWindow) ||
                 (server.DecoderContext.HasValue ? outputWindow.ValueKind != JsonValueKind.Number || !outputWindow.TryGetInt32(out int decoder) || decoder != server.DecoderContext : outputWindow.ValueKind != JsonValueKind.Null))
                 throw new InvalidDataException("The token counter no longer matches the selected model or its context windows. Refresh the connection before sending.");
-            return new(count, inputContext, 1, server.DecoderContext);
+            var result = new ChatTokenBudget(count, inputContext, 1, server.DecoderContext);
+            lock (slot) { slot.Key = inputKey; slot.Count = result; }
+            return result;
         }
         // The same template input is measured once (live-runs.md): context preparation, the step and its plan reuse it.
         var cacheKey = MeasureKey(profile, server, body);
@@ -353,6 +362,12 @@ public sealed partial class LocalAiClient
     }
     /// <summary>Token counts by template input, so one step is measured once. Only what the chat template reads is part of the key.</summary>
     static readonly Dictionary<string, (int Tokens, DateTime At)> Measured = [];
+    sealed class ManagedCount
+    {
+        public string? Key;
+        public ChatTokenBudget? Count;
+    }
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ChatServerInfo, ManagedCount> managedCounts = new();
     static readonly string[] TemplateFields = ["messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs", "reasoning_format", "reasoning_effort"];
     string MeasureKey(AiEndpointProfile profile, ChatServerInfo server, Dictionary<string, object> body)
     {

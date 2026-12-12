@@ -4233,7 +4233,7 @@ const char* const kUsage =
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
     "mason --run-due\n"
     "  Starts the scheduled requests that are due as background runs, and exits. For cron or a systemd timer; the app does this itself while open.\n"
-    "mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]\n"
+    "mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]\n"
     "  Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.\n";
 
 }  // namespace

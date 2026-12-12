@@ -94,7 +94,7 @@ final class CLI {
         mason chat [--resume]
           A conversation with the running model, shared with the app's Chat. It can read the web, your skills and your
           MCP servers, asking first; it cannot read your files or run commands. --resume continues the latest chat.
-        mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]
+        mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.
         """
 
@@ -1958,8 +1958,9 @@ final class CLI {
 
     /// The context picker. Not a terminal: it prints once and takes the suggestion without asking.
     func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?) -> (context: Int, cpu: Bool)? {
-        let steps = ModelMemory.ladder(profile), suggestion = ModelMemory.recommend(profile, memory: memory)
+        let steps = ModelMemory.ladder(profile)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
+        let suggestion = ContextAdvice.recommend(profile, memory: memory, record: record)
         // The agent's own rule: the largest size of 16K or more that fits, up to 128K (harness-speed.md §4).
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
         var index = steps.lastIndex(where: { $0 <= (agentSize ?? suggestion.context) }) ?? 0
@@ -2020,7 +2021,7 @@ final class CLI {
         guard Term.interactive, Term.tty, !steps.isEmpty else {
             lines().forEach { Term.line($0) }
             Term.line(Term.paint(Term.dim, "  " + suggestion.text))
-            return (suggestion.context, !suggestion.gpu)
+            return (suggestion.context, cpu)
         }
         Term.raw(true)
         defer { Term.raw(false) }

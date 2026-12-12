@@ -389,13 +389,15 @@ public static class ContextAdvice
 
     /// <summary>The size to suggest. <paramref name="fits"/> says whether a size fits in free memory (null: unknown).
     /// A recorded start at a size counts as fitting; a recorded failure to start as not fitting.</summary>
-    public static (int? Tokens, bool Known) Suggest(IReadOnlyList<int> sizes, Func<int, bool?> fits, ModelRecord? record = null, bool measured = false)
+    public static (int? Tokens, bool Known) Suggest(IReadOnlyList<int> sizes, Func<int, bool?> fits, ModelRecord? record = null, bool measured = false, Func<int, bool>? exceedsMemory = null)
     {
         bool? Fits(int t)
         {
+            if (exceedsMemory?.Invoke(t) == true) return false;
             if (record?.At(t) is { } r)
             {
-                if (r.Runs > 0 && r.RanOutOfRoom < r.Runs || r.Starts > r.StartFailures) return true;
+                if (r.Runs > 0) return r.RanOutOfRoom < r.Runs;
+                if (r.Starts > r.StartFailures) return true;
                 if (r.Starts > 0 && r.StartFailures == r.Starts) return false;
             }
             return fits(t);
@@ -409,7 +411,6 @@ public static class ContextAdvice
                 if (record?.At(t) is { Runs: > 0 } ran && ran.RanOutOfRoom == ran.Runs) continue;
                 if (Fits(t) is var known && known != false) return (t, known == true);
             }
-        if (usable.Contains(ModelRecords.SuggestedContext) && Fits(ModelRecords.SuggestedContext) == true) return (ModelRecords.SuggestedContext, true);
         foreach (var t in usable) if (Fits(t) == true) return (t, true);
         // Nothing is known to fit: suggest the smallest size the agent can use and let the start measure it.
         var floor = usable.Where(t => Fits(t) != false).OrderBy(t => t).FirstOrDefault();

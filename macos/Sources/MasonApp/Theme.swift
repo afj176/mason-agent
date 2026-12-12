@@ -183,12 +183,12 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     }
 }
 
-/// The five theme families as cards, each split into the family's light and dark window colours with its accent.
+/// The theme families as cards, each split into the family's light and dark window colours with its accent.
 struct ThemeFamilyPicker: View {
     @ObservedObject var theme = ThemeStore.shared
 
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 8) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
             ForEach(ThemeFamilies.all) { family in
                 let on = family == theme.family
                 Button { theme.choose(family) } label: {
@@ -258,6 +258,7 @@ struct NoticeSheet: View {
             }
             HStack {
                 Spacer()
+                if model.retrySessionID != nil { Button("Retry save") { model.retrySessionSave() } }
                 Button("OK") { model.notice = nil }.keyboardShortcut(.defaultAction)
             }
         }

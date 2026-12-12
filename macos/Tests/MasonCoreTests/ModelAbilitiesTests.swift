@@ -278,10 +278,17 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertEqual(ContextAdvice.note(131072, profile: profile, memory: roomy, record: record), "didn't start: out of memory")
         XCTAssertEqual(ContextAdvice.note(8192, profile: profile, memory: roomy, record: record), "worked in 2 runs · peak 7.0K", "a size below 16K that worked is not too small")
         XCTAssertFalse(ContextAdvice.rows(sizes, profile: profile, memory: roomy, record: record).first { $0.tokens == 8192 }!.tooSmall)
-        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: record), 65536, "a size the record shows started counts as fitting")
+        XCTAssertNil(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: record), "current pressure overrides past starts")
+        XCTAssertEqual(MemoryFit.budget(physical: 1000, available: 200), 200)
+        XCTAssertEqual(MemoryFit.budget(physical: 1000, available: 900), 600)
+        XCTAssertEqual(MemoryFit.budget(physical: 1000, available: nil), 600)
 
         // No estimate for this architecture: no figure is repeated across sizes.
         let unknown = ModelMemoryProfile(weightBytes: 10 * ModelMemory.gib, kvBytesPerToken: 0, workspaceBytes: 0, maxContext: 65536, unknownReason: "no estimate")
+        XCTAssertNil(ContextAdvice.suggest(sizes, profile: unknown, memory: tiny, record: record))
+        XCTAssertFalse(ContextAdvice.recommend(unknown, memory: tiny, record: record).gpu)
+        XCTAssertEqual(ContextAdvice.recommend(unknown, memory: roomy, record: nil).context, 65536)
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: unknown, memory: roomy, record: nil), 65536)
         let notes = sizes.prefix(5).map { ContextAdvice.note($0, profile: unknown, memory: roomy, record: nil) }
         XCTAssertEqual(notes.suffix(3), ["memory measured when started", "memory measured when started", "memory measured when started"])
         XCTAssertTrue(ModelRecords.ranOutOfRoom(compactions: 4, detail: ""))

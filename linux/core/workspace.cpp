@@ -146,12 +146,13 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
         std::vector<fs::directory_entry> entries;
         std::error_code failure;
         for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) entries.push_back(*it);
-        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.path().filename() < b.path().filename(); });
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.path().native() < b.path().native(); });
         for (const auto& entry : entries) {
             const std::string name = entry.path().filename().string();
             if (forbidden(name) || entry.is_symlink(failure)) continue;
             const bool folder = entry.is_directory(failure);
-            if (rules.ignored_here(entry.path().string().substr(root_.size() + 1), folder)) continue;
+            auto relative = entry.path().native().substr(root_.size() + 1);
+            if (rules.ignored_here(relative, folder)) continue;
             if (folder) {
                 pending.push_back(entry.path());
                 continue;
@@ -161,7 +162,7 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
                 listing.truncated = true;
                 break;
             }
-            listing.paths.push_back(entry.path().string().substr(root_.size() + 1));
+            listing.paths.push_back(std::move(relative));
         }
     }
     std::sort(listing.paths.begin(), listing.paths.end());

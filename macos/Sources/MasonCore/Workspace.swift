@@ -171,15 +171,18 @@ public struct Workspace {
         var pending = [(start, startPrefix)]
         var truncated = false
         while let (folder, prefix) = pending.popLast(), !truncated {
-            let entries = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let name = entry.lastPathComponent
+            // Sort names once. Construct URLs only for folders and inspect links without following them.
+            let directory = folder.path
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+            for name in entries.sorted() {
                 if Workspace.forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" { continue }
-                let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if values?.isSymbolicLink == true { continue }
-                let folder = values?.isDirectory == true
-                if ignore.ignored(prefix + name, isFolder: folder, parentsChecked: true) { continue }
-                if folder { pending.append((entry, prefix + name + "/")); continue }
+                var metadata = stat()
+                guard lstat(directory + "/" + name, &metadata) == 0 else { continue }
+                let kind = metadata.st_mode & mode_t(S_IFMT)
+                let isFolder = kind == mode_t(S_IFDIR)
+                guard isFolder || kind == mode_t(S_IFREG) else { continue }
+                if ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) { continue }
+                if isFolder { pending.append((folder.appendingPathComponent(name, isDirectory: true), prefix + name + "/")); continue }
                 if found.count >= limit { truncated = true; break }
                 found.append(prefix + name)
             }

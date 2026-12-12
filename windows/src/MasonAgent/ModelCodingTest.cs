@@ -50,7 +50,7 @@ public static class ModelCodingTest
         int repaired = session.Caught.Count(c => c.Kind is CodeCaught.Format or CodeCaught.RecoveredCall or CodeCaught.PathFix or CodeCaught.StaleEdit);
         return new TestRecord
         {
-            Runs = 1, Finished = !stoppedByLimit && session.Turns.Count > 0 && passing == Scenarios, Seconds = Math.Round(elapsed.TotalSeconds, 1),
+            Runs = 1, Finished = !stoppedByLimit && elapsed < Limit && session.State == "Completed" && session.Turns.Count > 0 && passing == Scenarios, Seconds = Math.Round(elapsed.TotalSeconds, 1),
             ToolsRight = right, ToolsWrong = wrong, ToolsFixed = repaired, Passing = Math.Clamp(passing, 0, Scenarios), Of = Scenarios,
             TokensPerSecond = CodeRunStrip.TokensPerSecond(session), At = at
         };
@@ -85,6 +85,7 @@ public static class ModelCodingTest
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { timedOut = true; }
                 catch (Exception e) when (e is not OperationCanceledException) { session.Detail = e.Message; }
                 clock.Stop();
+                timedOut |= limit.IsCancellationRequested;
                 ct.ThrowIfCancellationRequested();
                 progress?.Invoke("Scoring the page in a browser");
                 int passing = await Verify(folder, ct);

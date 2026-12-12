@@ -3,7 +3,7 @@ import XCTest
 
 final class ThemeFamiliesTests: XCTestCase {
     func testFindsFamiliesByNameOrSlug() {
-        XCTAssertEqual(ThemeFamilies.all.map(\.slug), ["blueprint", "evergreen", "graphite", "kiln", "retro-neon"])
+        XCTAssertEqual(ThemeFamilies.all.map(\.slug), ["blueprint", "evergreen", "graphite", "kiln", "retro-neon", "tidepool", "saffron", "rosewood", "ultraviolet"])
         XCTAssertEqual(ThemeFamilies.find("retro-neon"), ThemeFamilies.retroNeon)
         XCTAssertEqual(ThemeFamilies.find("  KILN "), ThemeFamilies.kiln)
         XCTAssertEqual(ThemeFamilies.find("plaid"), ThemeFamilies.blueprint)

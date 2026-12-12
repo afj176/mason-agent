@@ -143,8 +143,8 @@ public sealed partial class CodeEngine
         {
             live.Sync(session.Activities, session.Turns); live.Finish();
             activeSession = null; CodeLive.Sink.Value = priorSink;
-            try { store.EndRun(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or AggregateException) { diagnostic?.Invoke(e); }
-            Changed();
+            try { store.EndRun(session); }
+            finally { Changed(); }
         }
     }
 }

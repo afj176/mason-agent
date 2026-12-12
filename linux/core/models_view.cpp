@@ -42,8 +42,10 @@ std::string k_text(int tokens) {
 // ---- this PC ------------------------------------------------------------------------------------------------------
 
 double usable_bytes(const Machine& machine) {
-    if (machine.has_gpu()) return machine.gpu_total * 0.94;
-    return machine.ram_total * 0.94;
+    const double total = machine.has_gpu() ? machine.gpu_total : machine.ram_total;
+    const double used = machine.has_gpu() ? machine.gpu_used : machine.ram_used;
+    if (used < 0 || used > total) return 0;
+    return std::max(0.0, total - used - std::max(0.5 * kGiB, total * 0.06));
 }
 
 std::pair<std::string, int> parse_cpuinfo(const std::string& text) {
@@ -99,7 +101,7 @@ Machine read_machine() {
     Machine machine;
     const GpuSample sample = gpu::read();
     for (const GpuAdapter& adapter : sample.adapters) {
-        if (static_cast<double>(adapter.total_bytes) > machine.gpu_total) {
+        if (adapter.total_bytes > 0 && (machine.gpu.empty() || static_cast<double>(adapter.total_bytes - adapter.used_bytes) > machine.gpu_total - machine.gpu_used)) {
             machine.gpu = adapter.name;
             machine.gpu_total = static_cast<double>(adapter.total_bytes);
             machine.gpu_used = static_cast<double>(adapter.used_bytes);
@@ -135,7 +137,7 @@ double need_at(const MemoryProfile& profile, double weight_bytes, int tokens) {
 Placement place(double need, const Machine& machine) {
     const double usable = usable_bytes(machine);
     if (need <= usable) return Placement::Graphics;
-    if (machine.has_gpu() && need <= usable + machine.ram_total * 0.6) return Placement::Split;
+    if (machine.has_gpu() && need <= usable + std::min(machine.ram_total * 0.6, std::max(0.0, machine.ram_total - machine.ram_used))) return Placement::Split;
     return Placement::TooLarge;
 }
 
@@ -353,7 +355,8 @@ TestRecord score(const Session& session, int passing, int of, double seconds) {
     TestRecord result;
     result.of = of;
     result.passing = std::clamp(passing, 0, of);
-    result.finished = of > 0 && result.passing == of;
+    result.finished = session.state == "Completed" && !session.turns.empty() && seconds >= 0 && seconds < 20 * 60 &&
+                      of == 4 && passing == of;
     result.seconds = seconds;
     result.tokens_per_second = session.tokens_per_second;
     const std::vector<Activity>& steps = session.activities;
@@ -438,7 +441,7 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
     std::optional<HubBuild> best;
     for (const HubBuild& build : repository.builds) {
         // One file only: a part of a split model would look far smaller than the model.
-        if (build.is_projector() || split_part(build) || draft_head(build) || too_coarse(build)) continue;
+        if (build.bytes <= 0 || build.is_projector() || split_part(build) || draft_head(build) || too_coarse(build)) continue;
         if (estimate_need(static_cast<double>(build.bytes), kPickContext) > usable) continue;
         if (!best || build.bytes > best->bytes) best = build;
     }
@@ -455,6 +458,7 @@ std::string expected_speed(double weight_bytes, const std::vector<std::pair<doub
 std::optional<Candidate> candidate_of(const HubRepository& repository) {
     const json entry = repository.entry.is_object() ? repository.entry : json{{"pipeline_tag", repository.pipeline_tag}, {"tags", repository.tags}};
     const DeclaredAbilities declared = abilities::parse_hub(entry);
+    if (declared.context_train > 0 && declared.context_train < records::kAgentMinimum) return std::nullopt;
     if (!declared.tool_calls.value_or(false) || !abilities::card_specialty(declared).empty()) return std::nullopt;
     Candidate candidate;
     candidate.repository = repository;
@@ -614,19 +618,16 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
     }
     if (sized.empty()) return {};
     // The user's own runs with models of an architecture: (finished, runs).
-    auto family_record = [&](const std::string& architecture) {
-        std::pair<int, int> tally{0, 0};
-        if (architecture.empty()) return tally;
-        for (const LocalModel& model : local) {
-            const auto found = architectures.find(model.path);
-            if (found == architectures.end() || found->second != architecture) continue;
-            const auto record = records.find(abilities::key_of_file(model.path));
-            if (record == records.end()) continue;
-            tally.first += record->second.coding.completed;
-            tally.second += record->second.coding.runs;
-        }
-        return tally;
-    };
+    std::map<std::string, std::pair<int64_t, int64_t>> history;
+    for (const LocalModel& model : local) {
+        const auto found = architectures.find(model.path);
+        if (found == architectures.end() || found->second.empty()) continue;
+        const auto record = records.find(abilities::key_of_file(model.path));
+        if (record == records.end()) continue;
+        auto& tally = history[found->second];
+        tally.first += record->second.coding.completed;
+        tally.second += record->second.coding.runs;
+    }
     // QUICK the smallest that fits, MOST CAREFUL the largest, BALANCED the most downloaded in between.
     std::vector<const Sized*> order;
     for (const Sized& item : sized) order.push_back(&item);
@@ -636,8 +637,8 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
     const Sized* balanced = nullptr;
     auto better = [&](const Sized* a, const Sized* b) {
         // A family the user's own runs mostly finished with moves up; then the most downloaded.
-        const auto [a_done, a_runs] = family_record(a->candidate->architecture);
-        const auto [b_done, b_runs] = family_record(b->candidate->architecture);
+        const auto [a_done, a_runs] = history[a->candidate->architecture];
+        const auto [b_done, b_runs] = history[b->candidate->architecture];
         const bool a_proven = a_runs > 0 && a_done * 2 >= a_runs, b_proven = b_runs > 0 && b_done * 2 >= b_runs;
         if (a_proven != b_proven) return a_proven;
         return a->candidate->downloads > b->candidate->downloads;

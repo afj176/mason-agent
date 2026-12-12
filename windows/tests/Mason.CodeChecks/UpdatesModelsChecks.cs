@@ -155,7 +155,14 @@ internal static class UpdatesModelsChecks
         start.Environment["PATH"] = gitTools + ";" + start.Environment["PATH"];
         bool waitedFor = !mason.HasExited;
         using var run = Process.Start(start)!;
-        await run.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try { await run.WaitForExitAsync(deadline.Token); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            // A blocked tasklist can outlive the test and keep the runner's output pipes open.
+            if (!run.HasExited) run.Kill(entireProcessTree: true);
+            throw;
+        }
         await mason.WaitForExitAsync();
         var args = File.Exists(log + ".args") ? File.ReadAllText(log + ".args") : "";
         var exit = File.Exists(log + ".exit") ? File.ReadAllText(log + ".exit").Trim() : "";

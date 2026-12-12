@@ -274,6 +274,7 @@ public:
     static void close_open_calls(Session& session);
 
 private:
+    bool commit_allowed_ = false;
     void run_turn(Session& session, const std::string& request, const CancelToken& cancel);
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
@@ -360,7 +361,7 @@ private:
     bool hooks_need_sandbox_ = true;
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
     /// Returns what failed, or an empty string.
-    std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel);
+    std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel, bool* ran_all = nullptr);
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     std::unique_ptr<NetworkRelay> network_;
     NetworkRelay* relay(const Session& session);

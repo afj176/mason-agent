@@ -36,6 +36,10 @@ public sealed class CodeTurn
     public int? MessageIndex {get;set;}
     public Guid? SnapshotBefore {get;set;}
     public Guid? SnapshotAfter {get;set;}
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? VerifiedSnapshot { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? CommandPaths { get; set; }
+    [JsonIgnore] public string CommandSummary => CommandPaths is not { Length: > 0 } paths ? "" :
+        "Changed by commands · " + string.Join(", ", paths.Take(5)) + (paths.Length > 5 ? $" and {paths.Length - 5} more" : "");
     public bool Undone {get;set;}
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Role { get; set; } = "user";
@@ -272,6 +276,10 @@ public sealed class CodeSession
     public CodeRepeatStop? RepeatStop { get; set; }
     /// <summary>How the latest request ended and how many files it left changed; null while a request runs.</summary>
     public CodeRunEnding? Ending { get; set; }
+    [JsonIgnore] public string? SaveWarning { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Verification { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ReviewStatus { get; set; }
+    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification, ReviewStatus }.Where(s => !string.IsNullOrEmpty(s)));
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public List<CodeTurn> Turns { get; set; } = [];
     public List<CodeMessage> Messages { get; set; } = [];
@@ -325,7 +333,7 @@ public sealed class CodeSession
     /// state stays as the user left it here.</summary>
     public void TakeRun(CodeSession from)
     {
-        Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; RepeatStop = from.RepeatStop; Updated = from.Updated;
+        Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; Verification = from.Verification; ReviewStatus = from.ReviewStatus; RepeatStop = from.RepeatStop; Updated = from.Updated;
         Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
         Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
@@ -479,13 +487,11 @@ public sealed partial class CodeStore : IDisposable
         // A helper's session is never a journal of its own: its steps are copied into the parent's helper record.
         if (session.HelperParent is { } parent && session.HelperRun is { } helper) { helper.Follow(session); Save(parent); return; }
         if (deleted.Contains(session.Id)) throw new InvalidOperationException("This session was deleted and cannot be saved again.");
-        var data = JsonSerializer.SerializeToUtf8Bytes(session, Json);
-        if (data.Length > 24 * 1024 * 1024) throw new InvalidDataException("Session storage exceeds 24 MiB. Start a new session; the previous snapshot is retained.");
+        var data = new CodeJournal(session, Json);
         var path = System.IO.Path.Combine(directory, session.Id.ToString("N") + ".json");
         Index(session);
         lock (writes)
         {
-            if (writeFailure is { } failed) { writeFailure = null; throw new IOException("Saving the session failed: " + failed.Message, failed); }
             if (runs > 0)
             {
                 // During a run (live-runs.md) the snapshot is taken here, on the caller's thread, and written in the
@@ -494,48 +500,94 @@ public sealed partial class CodeStore : IDisposable
                 if (!draining) { draining = true; writer = Task.Run(Drain); }
                 return;
             }
+            WriteSnapshot(path, data);
+            failures.Remove(path);
+            unsynced.Remove(path);
+            session.SaveWarning = null;
         }
-        WriteSnapshot(path,data);
     }
     readonly object writes = new();
-    readonly Dictionary<string, byte[]> pending = [];
+    readonly Dictionary<string, CodeJournal> pending = [];
     readonly HashSet<string> unsynced = [];
-    Task writer = Task.CompletedTask; bool draining; int runs; Exception? writeFailure;
+    Task writer = Task.CompletedTask;
+    bool draining;
+    int runs;
+    readonly Dictionary<string, Exception> failures = [];
     /// <summary>A run starts: saves are written in the background without waiting for the disk.</summary>
     public void BeginRun() { lock (writes) runs++; }
     /// <summary>A run ends: pending saves are written and flushed to disk.</summary>
-    public void EndRun() { lock (writes) runs = Math.Max(0, runs - 1); Flush(); }
+    public void EndRun(CodeSession? session = null)
+    {
+        var owner = session?.HelperParent ?? session;
+        string? path = owner == null ? null : Path.Combine(directory, owner.Id.ToString("N") + ".json");
+        try
+        {
+            Flush(path, ending: true);
+            if (owner != null) owner.SaveWarning = null;
+        }
+        catch (IOException error)
+        {
+            if (owner != null) owner.SaveWarning = error.Message;
+            throw;
+        }
+    }
     void Drain()
     {
         while (true)
         {
-            string path; byte[] data;
+            string path; CodeJournal data;
             lock (writes)
             {
                 if (pending.Count == 0) { draining = false; return; }
                 (path, data) = pending.First(); pending.Remove(path);
             }
-            try { WriteSnapshot(path, data, durable: false); lock (writes) unsynced.Add(path); }
-            catch (Exception error) { lock (writes) writeFailure = error; }
+            try { WriteSnapshot(path, data, durable: false); lock (writes) { failures.Remove(path); unsynced.Add(path); } }
+            catch (Exception error) { lock (writes) failures[path] = error; }
         }
     }
     /// <summary>Waits for background saves and flushes what they wrote to disk.</summary>
-    public void Flush()
+    public void Flush() => Flush(null);
+    void Flush(string? target, bool ending = false)
     {
         while (true)
         {
             Task wait;
-            lock (writes) { if (!draining && pending.Count == 0) break; wait = writer; }
-            wait.Wait();
+            lock (writes)
+            {
+                if (!draining && pending.Count == 0)
+                {
+                    if (ending) runs = Math.Max(0, runs - 1);
+                    // No synchronous save or new writer can interleave with this durability barrier.
+                    foreach (var path in unsynced.Where(p => target == null || p == target).ToArray())
+                    {
+                        try
+                        {
+                            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                            RandomAccess.FlushToDisk(handle);
+                            unsynced.Remove(path);
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                        {
+                            throw new IOException("Session changes could not be flushed. " + e.Message, e);
+                        }
+                    }
+                    foreach (var (path, error) in failures)
+                        if (target == null || target == path)
+                            throw new IOException("Session changes were not saved. " + error.Message, error);
+                    return;
+                }
+                wait = writer;
+            }
+            wait.GetAwaiter().GetResult();
         }
-        string[] written; lock (writes) { written = unsynced.ToArray(); unsynced.Clear(); }
-        foreach (var path in written)
-            try { using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite); RandomAccess.FlushToDisk(handle); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
-    static void WriteSnapshot(string path,byte[] data,bool durable=true)
+    static void WriteSnapshot(string path, byte[] data, bool durable = true) =>
+        WriteSnapshot(path, file => file.Write(data), durable);
+    static void WriteSnapshot(string path, CodeJournal data, bool durable = true) =>
+        WriteSnapshot(path, data.Write, durable);
+    static void WriteSnapshot(string path, Action<Stream> write, bool durable)
     {
-        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { file.Write(data); file.Flush(durable); }
+        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { write(file); file.Flush(durable); }
         for(int attempt=0;;attempt++)
         {
             try { File.Move(path+".tmp",path,true);break; }
@@ -559,7 +611,13 @@ public sealed partial class CodeStore : IDisposable
         try{if(affected.Length>0)SaveProjects();}
         catch{foreach(var project in affected)project.LastSessionId=id;throw;}
         lock (writes) pending.Remove(path);
-        Flush();
+        // Drain a write already in flight before removing its destination.
+        while (true)
+        {
+            Task wait;
+            lock (writes) { if (!draining) { failures.Remove(path); unsynced.Remove(path); break; } wait = writer; }
+            wait.GetAwaiter().GetResult();
+        }
         File.Delete(path + ".tmp"); File.Delete(path);
         lock (loading) { deleted.Add(id); sessions.Remove(session); }
         Unindex(id);

@@ -298,6 +298,8 @@ json to_json(const Session& session) {
     }
     if (!session.project.empty()) result["project"] = session.project;
     if (!session.changes_mode.empty()) result["changesMode"] = session.changes_mode;
+    if (!session.verification.empty()) result["verification"] = session.verification;
+    if (!session.review_status.empty()) result["reviewStatus"] = session.review_status;
     if (session.commit_after_run) result["commitAfterRun"] = *session.commit_after_run;
     if (!session.decisions.empty()) {
         result["decisions"] = json::array();
@@ -327,6 +329,8 @@ Session session_from_json(const json& value) {
     session.compactions = value.value("compactions", 0);
     session.automatic_compaction = value.value("automaticCompaction", true);
     session.changes_mode = value.value("changesMode", "");
+    session.verification = value.value("verification", "");
+    session.review_status = value.value("reviewStatus", "");
     if (value.contains("commitAfterRun") && value["commitAfterRun"].is_boolean()) session.commit_after_run = value["commitAfterRun"].get<bool>();
     for (const json& item : value.value("decisions", json::array())) {
         if (item.is_object()) session.decisions.push_back({item.value("path", ""), item.value("state", ""), item.value("version", "")});

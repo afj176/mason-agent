@@ -28,6 +28,7 @@ try{
             mason task-start --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--auto] [--same-folder]
             task-start works in its own worktree (branch mason/NAME) unless --same-folder; a folder without Git runs in place.
             mason compare-decision --trace FILE --endpoint LOOPBACK --model ID
+            exec --fail-on-approval exits 2 if any tool needed interactive approval, even after recovery.
             exec accepts --review-model ID --review-endpoint LOOPBACK --visual-model ID --visual-endpoint LOOPBACK and --trace-dir LOCAL_FOLDER.
             mason terminal-start --workspace PATH --executable PROGRAM --arguments JSON_ARRAY [--directory RELATIVE_PATH]
             mason terminal-send --id TASK_ID --line TEXT
@@ -40,8 +41,9 @@ try{
             Each invocation uses a separate journal by default. Use --profile PATH --resume SESSION_ID to continue.
             """);return 0;
     }
-    var values=new Dictionary<string,string>(StringComparer.Ordinal);bool auto=false,edits=false;var images=new List<string>();string? positional=null;
+    var values=new Dictionary<string,string>(StringComparer.Ordinal);bool auto=false,edits=false,failOnApproval=false;var images=new List<string>();string? positional=null;
     for(int i=1;i<args.Length;i++){
+        if(args[0]=="exec"&&args[i]=="--fail-on-approval"){failOnApproval=true;continue;}
         if(args[i]=="--auto"){auto=true;continue;}
         // docs/design/harness-parity.md §14: --plan (the default), --edits, -o FILE, -i IMAGE and a plain prompt for exec.
         if(args[0]=="exec"&&args[i]=="--edits"){edits=true;continue;}
@@ -83,7 +85,8 @@ try{
     }
     string profile=values.GetValueOrDefault("profile")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent","cli-runs",Guid.NewGuid().ToString("N"));
     if(CodePaths.Contains(scope.Root,Path.GetFullPath(profile)))throw new ArgumentException("Keep the journal outside the project.");
-    var model=new CodeLocalModel(new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model"),ManagedCapability=AiCapability.Chat},execKey,"default",_=>{});
+    string reasoning = args[0] == "exec" ? Interactive.ExecReasoning(values) : "default";
+    var model=new CodeLocalModel(new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model"),ManagedCapability=AiCapability.Chat},execKey,reasoning,_=>{});
     if(args[0] is "browse" or "serve"){
         await using var live=args[0]=="serve"?await CodePreviewServer.Start(scope,Get("workflow"),int.Parse(Get("port")),ct):null;
         if(live!=null)Event("server.ready",new{workflow=Get("workflow"),port=int.Parse(Get("port"))});
@@ -105,6 +108,7 @@ try{
     if(!scope.Root.Equals(session.Workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Resumed workspace mismatch.");
     session.Mode=auto||edits?"build":"ask";session.Permission=auto?CodePermission.Auto:edits?CodePermission.WorkspaceEdits:CodePermission.ReadOnly;
     session.ActionLimit=Interactive.ExecSteps(values,host);
+    session.Reasoning = reasoning;
     Event("run.started",new{session.Id,workspace=scope.Root,profile,model=Get("model"),session.Mode});int emitted=0;
     void Progress(){
         while(emitted<session.Activities.Count && session.Activities[emitted].State is not ("Pending" or "Running")){
@@ -116,7 +120,8 @@ try{
     if(trace!=null && CodePaths.Contains(scope.Root,Path.GetFullPath(trace)))throw new ArgumentException("Keep decision traces outside the project.");
     var roles=new RoleModels(model,Role("review"),Role("visual"),host,traceDirectory:trace,inspectBrowserFrames:values.ContainsKey("visual-model"));
     // agent-loop.md §12: nobody can answer during exec; questions get the standard reply and the run continues.
-    var engine=new CodeEngine(store,roles,(approval,_)=>{Event("approval.required",approval);return Task.FromResult(false);},Progress){Unattended=true};
+    int approvalsUnavailable=0;
+    var engine=new CodeEngine(store,roles,(approval,_)=>{Interlocked.Increment(ref approvalsUnavailable);Event("approval.required",approval);return Task.FromResult(false);},Progress){Unattended=true};
     int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
     try{await engine.Run(session,prompt,ct);}catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
     finally{Progress();ModelAbilities.RecordRun(session,new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model")},firstActivity,runStarted,failure:runFailure,dataRoot:host,visualProfile:values.TryGetValue("visual-model",out var visualId)?new AiEndpointProfile{Endpoint=values.GetValueOrDefault("visual-endpoint")??Get("endpoint"),Model=visualId}:null);}
@@ -135,7 +140,9 @@ try{
         try{File.WriteAllText(outFile,outputSchema!=null&&follows?JsonSerializer.Serialize(output,new JsonSerializerOptions{WriteIndented=true}):answer);}
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException){throw new IOException("The -o file could not be written.");}
     }
+    var request = session.Turns.LastOrDefault(t => t.Role == "user");
+    Event("run.checks", new { approvalsUnavailable, session.Verification, session.ReviewStatus, session.SaveWarning, paths = request?.CommandPaths, snapshot = request?.VerifiedSnapshot });
     Event("run.finished",outputSchema==null?new{session.Id,session.State,session.Detail,answer}:follows?new{session.Id,session.State,session.Detail,answer,output}:(object)new{session.Id,session.State,session.Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
-    return session.State=="Completed"&&follows?0:2;
+    return session.State=="Completed"&&follows&&(!failOnApproval||approvalsUnavailable==0)?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
 

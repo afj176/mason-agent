@@ -48,7 +48,7 @@ public struct MemoryReading: Equatable {
 
     public var freeGiB: Double { freeBytes / ModelMemory.gib }
     public var totalGiB: Double { totalBytes / ModelMemory.gib }
-    public var usable: Bool { freeBytes > 0 && totalBytes > 0 && freeBytes <= totalBytes }
+    public var usable: Bool { freeBytes >= 0 && totalBytes > 0 && freeBytes <= totalBytes }
     /// The device line in the panel, such as "Unified memory · 19.2 GiB free".
     public var deviceLabel: String { "\(label) · \(ModelMemory.one(freeGiB)) GiB free" }
 

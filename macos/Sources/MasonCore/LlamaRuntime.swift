@@ -251,7 +251,7 @@ public final class LibraryNames: @unchecked Sendable {
         let wanted = Data(name.utf8)
         var found = bytes.range(of: wanted) != nil
         if !found, wanted.count > 8 {
-            let head = wanted.prefix(8), rest = wanted.dropFirst(8)
+            let head = wanted.prefix(8), rest = Data(wanted.dropFirst(8))
             var from = bytes.startIndex
             while !found, let at = bytes.range(of: head, in: from..<bytes.endIndex) {
                 let start = at.upperBound, end = min(bytes.endIndex, start + 24)

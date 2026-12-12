@@ -42,7 +42,7 @@ public enum ModelTestProgress: Equatable {
 public enum ModelTest {
     public static let scenarios = 4
     /// One test run stops after this long, as a stuck model would otherwise hold the page forever.
-    public static let timeLimit: TimeInterval = 15 * 60
+    public static let timeLimit: TimeInterval = 20 * 60
 
     // MARK: the cells, as the table shows them
 
@@ -95,7 +95,8 @@ public enum ModelTest {
         test.runs = (previous?.runs ?? 0) + 1
         test.passing = passing
         test.of = total
-        test.finished = passing == total && total > 0
+        test.finished = session.state == "Completed" && !session.turns.isEmpty && seconds >= 0
+            && Double(seconds) < timeLimit && passing == scenarios && total == scenarios
         test.seconds = max(0, seconds)
         test.toolsRight = counts.right; test.toolsWrong = counts.wrong; test.toolsFixed = counts.fixed
         test.tokensPerSecond = ((session.tokensPerSecond ?? 0) * 10).rounded() / 10
@@ -141,13 +142,14 @@ public enum ModelTest {
             if case .activityStarted(let activity) = event { progress(.working(Activity.label(activity.tool))) }
         })
         agent.timeLimit = timeLimit
-        let started = Date()
+        let started = ProcessInfo.processInfo.systemUptime
         await ModelPurpose.$current.withValue("test") { await agent.run(&session, request: request) }
-        let seconds = Int(Date().timeIntervalSince(started).rounded())
+        let seconds = Int(ProcessInfo.processInfo.systemUptime - started)
         try Task.checkCancellation()
         // The scenarios come from the fixture, not from the copy in the project the model worked in.
         let results = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, ModelTestFixture.scenarios)) { text in progress(.checking(text)) }
         let test = score(session, passing: results.filter(\.passed).count, of: results.count, seconds: seconds, previous: ModelRecords.record(key, home: home)?.jobs.test)
+        try Task.checkCancellation()
         record(test, key: key, name: name, home: home)
         return test
     }

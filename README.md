@@ -46,7 +46,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Uses your apps.** Turn on computer use in Settings and Mason can see the screen and click, type and scroll in apps on your computer. It asks before using each app: **Allow for this session**, **Always allow** or **Deny**. Browsers are view only and terminals click only, other apps are hidden while it works, and Esc stops it.
 - **Design.** Ask Mason to design a page, a screen or a design system and it draws them as HTML and SVG frames in `design/`, so Git, review and Undo cover them like any other file. The Design tab beside Changes, Preview and Files shows the frames redrawing as Mason writes them. Click an element to comment on it, change text in place, try values with knobs, or ask for variants side by side. Export a frame as PNG, PDF, SVG or a standalone HTML page, or choose **Build it** to have Mason build it into your app. Drawings in Mason's replies show inline.
 - **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
-- **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
+- **Themes.** Nine theme families in light and dark, shared by the app and `mason`. Try `mason theme tidepool`, `saffron`, `rosewood` or `ultraviolet`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
 
@@ -56,7 +56,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/design-dark.png"><img src="docs/images/design-light.png" alt="A design session: the Drew 2 frames card and a logo drawn inline in the conversation, and the Design tab with home.html open, two numbered comment pins on it, and the chip 2 comments · home.html above the message box"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in five theme families, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
 
 
 
@@ -158,7 +158,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 
 **Options.** `mason --workspace PATH` opens another folder and `--resume` continues the last session. `--plan`, `--review`, `--edits`, `--auto` or `--full-access` sets the access level. To use a server Mason didn't start, pass `--endpoint URL --model ID`.
 
-**In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It runs at Plan unless you pass `--auto`.
+**In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It defaults to Plan. Use `--edits` for file edits or `--auto` for commands subject to the platform and project permissions. Add `--fail-on-approval` to exit with status 2 if any operation required interactive approval, even when the model recovered. The `run.checks` event reports the count in `approvalsUnavailable`.
 
 ```sh
 mason exec --workspace . --endpoint http://127.0.0.1:8080 --model MODEL_ID --auto --prompt-file request.txt

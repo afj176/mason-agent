@@ -32,7 +32,7 @@ const std::set<std::string>& names() {
 const char* const kUsage =
     "mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]\n"
     "           [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]\n"
-    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N]\n"
+    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N] [--reasoning default|off|low|medium|high]\n"
     "mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE\n"
     "mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]\n"
     "mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]\n"
@@ -47,6 +47,7 @@ const char* const kUsage =
     "mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID\n"
     "mason task-cancel --id TASK_ID\n"
     "  For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.\n"
+    "  exec --fail-on-approval exits 2 if any tool needed interactive approval, even after recovery.\n"
     "  exec runs at Plan (it only reads) unless you pass --edits (it edits files; commands are declined) or --auto, which\n"
     "  runs it at Auto: it edits files and runs commands in the sandbox. Nothing is ever asked: an approval it would need is\n"
     "  reported and declined. Without --endpoint and --model it uses the model interactive mason last used, else the first\n"
@@ -70,10 +71,11 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (arguments.empty() || !names().count(arguments[0])) throw Error("Unknown operation.");
         const std::string& operation = arguments[0];
         std::map<std::string, std::string> values;
-        bool automatic = false, here = false, edits_only = false;
+        bool automatic = false, here = false, edits_only = false, fail_on_approval = false;
         std::vector<std::string> images;
         std::string positional;
         for (size_t i = 1; i < arguments.size(); i++) {
+            if (operation == "exec" && arguments[i] == "--fail-on-approval") { fail_on_approval = true; continue; }
             if (arguments[i] == "--auto") { automatic = true; continue; }
             if (arguments[i] == "--edits") { edits_only = true; continue; }
             if (arguments[i] == "--plan") continue;
@@ -366,8 +368,10 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             if ((fs::weakly_canonical(place, unused).string() + "/").rfind(fs::weakly_canonical(workspace.root(), unused).string() + "/", 0) == 0) throw Error("Keep decision traces outside the project.");
             traced = std::make_unique<RoleModel>(*model, "implementer", 0, place);
         }
+        std::atomic<int> approvals_unavailable{0};
         Agent agent(store, traced ? static_cast<ChatModel&>(*traced) : *model,
                     [&](const ApprovalRequest& request) {
+                        ++approvals_unavailable;
                         event("approval.required", {{"tool", request.tool}, {"title", request.title}, {"subject", request.subject}});
                         return false;
                     },
@@ -382,6 +386,12 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             const Preferences chosen = Preferences::load();
             // mason exec (§1): no step limit unless the user saved one, or gives --max-steps N.
             agent.action_limit = Agent::step_limit(chosen.step_limit);
+            if (values.count("reasoning")) {
+                const auto& level = values.at("reasoning");
+                if (level != "default" && level != "off" && level != "low" && level != "medium" && level != "high")
+                    throw Error("Use --reasoning default, off, low, medium or high.");
+                session->reasoning = level == "default" ? "" : level;
+            }
             if (values.count("max-steps")) {
                 const std::string given = trim(values["max-steps"]);
                 if (given.empty() || given.size() > 3 || given.find_first_not_of("0123456789") != std::string::npos || std::stoi(given) < Agent::kMinActionLimit || std::stoi(given) > Agent::kMaxActionLimit) throw Error("--max-steps takes a number from 1 to 500.");
@@ -410,6 +420,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                 follows = judge();
             }
         }
+        if (const auto error = store.take_write_error(session->id); !error.empty()) throw Error(error);
         json finished = {{"id", session->id}, {"state", session->state}, {"detail", session->detail}, {"answer", answer}};
         if (schema) {
             if (follows) finished["output"] = output;
@@ -420,8 +431,12 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             if (!file) throw Error("The -o file could not be written.");
             file << (schema && follows ? finished["output"].dump(2) : answer);
         }
+        std::vector<std::string> paths;
+        if (!session->turns.empty()) for (const auto& change : session->turns.back().changes)
+            if (change.by_command) paths.push_back(change.path);
+        event("run.checks", {{"approvalsUnavailable", approvals_unavailable.load()}, {"verification", session->verification}, {"reviewStatus", session->review_status}, {"paths", paths}});
         event("run.finished", finished);
-        return session->state == "Completed" && follows ? 0 : 2;
+        return session->state == "Completed" && follows && (!fail_on_approval || approvals_unavailable == 0) ? 0 : 2;
     } catch (const std::exception& error) {
         event("error", {{"message", error.what()}});
         return 1;

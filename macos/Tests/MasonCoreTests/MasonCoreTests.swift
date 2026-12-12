@@ -105,6 +105,20 @@ final class MasonCoreTests: XCTestCase {
 
     // MARK: workspace
 
+    func testSortedInventoryAppliesLimitAfterExclusions() throws {
+        let src = folder.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        for name in ["z.txt", "a.txt", ".env", "m.txt"] {
+            try Data().write(to: src.appendingPathComponent(name))
+        }
+        try FileManager.default.createSymbolicLink(at: src.appendingPathComponent("b.txt"), withDestinationURL: src.appendingPathComponent("z.txt"))
+        let workspace = try Workspace(path: folder.path)
+        let first = try workspace.files(under: "src", limit: 2)
+        XCTAssertEqual(first.paths, ["src/a.txt", "src/m.txt"])
+        XCTAssertTrue(first.truncated)
+        XCTAssertFalse(try workspace.files(under: "src", limit: 3).truncated)
+    }
+
     func testWorkspaceKeepsPathsInsideTheProject() throws {
         let workspace = try Workspace(path: folder.path)
         XCTAssertThrowsError(try workspace.resolve("../outside.txt"))
@@ -524,8 +538,10 @@ final class MasonCoreTests: XCTestCase {
         try "node_modules/\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         let original = try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8)
         let command = "printf 'made' > made.txt && printf 'changed' > calc.py && rm keep.txt && printf '\\377\\376\\000x' > image.bin && printf dep > node_modules/dep.js"
-        let script = [call("run_shell", ["command": command]), ModelReply(text: "Done.")]
+        let script = [call("write_file", ["path": "made.txt", "content": "first"]),
+                      call("run_shell", ["command": command]), ModelReply(text: "Done.")]
         await Agent(store: store, model: ScriptedModel(script), approve: { _ in true }, emit: { _ in }).run(&session, request: "Run the script")
+        XCTAssertEqual(session.turns.last?.changes.first { $0.path == "made.txt" }?.after, "made")
 
         let changes = session.turns.last!.changes
         XCTAssertEqual(changes.map(\.path).sorted(), ["calc.py", "image.bin", "keep.txt", "made.txt"], "dependency folders are not followed")
@@ -697,10 +713,19 @@ final class MasonCoreTests: XCTestCase {
         let script = ScriptedModel([call("read_file", ["path": "calc.py"]), call("write_file", ["path": "calc.py", "content": "x"]), ModelReply(text: "It subtracts.")])
         code = await ScriptOperations.run(["exec", "--workspace", folder.path, "--prompt", "What does add do?", "--profile", journal], model: script) { lines.append($0) }
         XCTAssertEqual(code, 0, lines.joined(separator: "\n"))
-        XCTAssertEqual(events().map { $0["type"] as? String }, ["run.started", "tool.result", "tool.result", "run.finished"])
+        XCTAssertEqual(events().map { $0["type"] as? String }, ["run.started", "tool.result", "tool.result", "run.checks", "run.finished"])
         XCTAssertEqual((events()[0]["data"] as? [String: Any])?["mode"] as? String, "ask")
         XCTAssertEqual((events()[1]["data"] as? [String: Any])?["tool"] as? String, "read_file")
         XCTAssertEqual((events().last?["data"] as? [String: Any])?["answer"] as? String, "It subtracts.")
+        XCTAssertEqual((events()[3]["data"] as? [String: Any])?["paths"] as? [String], [])
+        XCTAssertEqual((events()[3]["data"] as? [String: Any])?["approvalsUnavailable"] as? Int, 0)
+        let editing = ScriptedModel([ModelReply(text: "Done.")])
+        code = await ScriptOperations.run(["exec", "--fail-on-approval", "--edits", "--reasoning", "off", "--workspace", folder.path, "--profile", journal, "--prompt", "Check it"], model: editing) { lines.append($0) }
+        XCTAssertEqual(code, 0)
+        XCTAssertFalse(editing.seenTools.first?.contains("run_command") ?? true)
+        XCTAssertTrue(editing.seenTools.first?.contains("write_file") == true)
+        code = await ScriptOperations.run(["exec", "--reasoning", "invalid", "--workspace", folder.path, "--profile", journal, "--prompt", "x"], model: editing) { lines.append($0) }
+        XCTAssertEqual(code, 1)
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def add(a, b):\n    return a - b\n", "without --auto the run only reads")
 
         lines = []
@@ -957,6 +982,54 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(String(decoding: buffer[0..<max(0, count)], as: UTF8.self).hasPrefix("HTTP/1.1 502"), "a public name that points at a private address is not connected to")
     }
 
+    func testInvalidJSONIsReturnedForRepair() async throws {
+        var (store, run) = try session(.auto)
+        run.commitAfterRun = true
+        let model = ScriptedModel([call("write_file", ["path": "broken.json", "content": "{"]), ModelReply(text: "Done."), ModelReply(text: "Still broken.")])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&run, request: "Write a result")
+        XCTAssertEqual(run.verification, "Invalid JSON after editing: broken.json")
+        XCTAssertTrue(run.messages.contains { $0.role == "user" && $0.content.contains("broken.json") })
+    }
+
+    func testOnlyStablePassingChecksAuthorizeAutomaticCommits() async throws {
+        let workspace = try Workspace(path: folder.path)
+        let setup = try await Shell.run("git init -q && git config user.name t && git config user.email t@t.invalid && git add . && git commit -qm start", in: workspace, sandboxed: false)
+        try XCTSkipIf(setup.exitCode != 0, setup.output)
+        _ = try Policies.command("hooks on", workspace: workspace, home: home)
+        for (command, expected) in [("exit 1", "failed"), ("touch side.txt", "stale or incomplete"), ("true", "passed")] {
+            try #"{"version":1,"workflows":{"gate":{"executable":"sh","arguments":["-c","\#(command)"],"beforeVerify":true}}}"#
+                .write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
+            var (store, run) = try session(.auto)
+            run.commitAfterRun = true
+            let path = expected + ".txt"
+            let model = ScriptedModel([call("write_file", ["path": path, "content": "result"]), ModelReply(text: "Done."), ModelReply(text: "Still broken.")])
+            let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+            agent.hooksNeedSandbox = false
+            await agent.run(&run, request: "Write a result")
+            XCTAssertEqual(run.state, "Completed")
+            XCTAssertEqual(run.verification, "Project verification " + expected)
+            let log = try await Shell.run("git rev-list --count HEAD", in: workspace, sandboxed: false)
+            XCTAssertEqual(log.output.trimmingCharacters(in: .whitespacesAndNewlines), expected == "passed" ? "2" : "1", run.detail)
+        }
+    }
+
+    func testAsyncSaveFailureIsIsolatedAndRetryClearsIt() throws {
+        let (store, first) = try session(.auto)
+        let second = try store.create(workspace: folder.path)
+        let file = home.appendingPathComponent("sessions/\(first.id.uuidString).json")
+        let fm = FileManager.default
+        try fm.moveItem(at: file, to: home.appendingPathComponent("previous.json"))
+        try fm.createDirectory(at: file, withIntermediateDirectories: false)
+        store.saveSoon(first)
+        store.saveSoon(second)
+        XCTAssertThrowsError(try store.flush(first.id))
+        XCTAssertNoThrow(try store.flush(second.id))
+        try fm.removeItem(at: file)
+        try store.save(first)
+        XCTAssertNoThrow(try store.flush(first.id))
+        XCTAssertNotNil(try SessionStore(home: home).session(first.id))
+    }
+
     func testAPolicySwitchesToolsOffAndHooksGateTheWork() async throws {
         let workspace = try Workspace(path: folder.path)
         try #"{"version": 1, "workflows": {"lint": {"executable": "sh", "arguments": ["-c", "! grep -q TODO calc.py"], "events": ["afterEdit"]}, "gate": {"executable": "sh", "arguments": ["-c", "grep -q 'a + b' calc.py"], "beforeVerify": true}, "deploy": {"executable": "sh", "arguments": ["-c", "touch deployed"]}}}"#
@@ -987,6 +1060,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(session.activities[1].result.contains("does not allow the workflow deploy"), session.activities[1].result)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("made").path) || FileManager.default.fileExists(atPath: folder.appendingPathComponent("deployed").path))
         let afterEdit = session.messages.first { $0.role == "tool" && $0.content.contains("The hook lint (afterEdit) failed") }
+        XCTAssertEqual(session.verification, "Project verification passed")
         XCTAssertNotNil(afterEdit, "an afterEdit hook's failure is on the edit's result")
         XCTAssertTrue(session.messages.contains { $0.role == "user" && $0.content.contains("The hook gate (beforeVerify) failed") }, "a failed gate goes back to the model")
         XCTAssertEqual(session.state, "Completed")
@@ -996,7 +1070,10 @@ final class MasonCoreTests: XCTestCase {
         var (store2, stuck) = try self.session(.auto)
         let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "The gate needs a fix I can't make.")]), approve: { _ in true }, emit: { _ in })
         giving.hooksNeedSandbox = false
+        stuck.commitAfterRun = true
         await giving.run(&stuck, request: "Fix add")
+        XCTAssertEqual(stuck.verification, "Project verification failed")
+        XCTAssertFalse(stuck.detail.contains("not a Git repository"))
         XCTAssertEqual(stuck.state, "Completed")
         XCTAssertEqual(stuck.messages.filter { $0.role == "user" && $0.content.contains("beforeVerify") }.count, 1)
         XCTAssertEqual(stuck.turns.last?.answer, "The gate needs a fix I can't make.")

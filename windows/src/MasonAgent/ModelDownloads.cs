@@ -166,12 +166,28 @@ public sealed class ModelDownloads : IAsyncDisposable
         catch(Exception e) when(e is IOException or UnauthorizedAccessException){return "Download cancelled · the partial file couldn't be deleted: "+j.Staging;}
     }
     ModelDownload Find(Guid id)=>jobs.First(j=>j.Id==id);
-    void Set(ModelDownload j,bool persist=false){jobs[jobs.FindIndex(x=>x.Id==j.Id)]=j;if(persist)Persist();}
+    void Set(ModelDownload j,bool persist=false)
+    {
+        int index=jobs.FindIndex(x=>x.Id==j.Id);
+        var previous=jobs[index];
+        jobs[index]=j;
+        if(!persist)return;
+        try{Persist();}
+        catch{jobs[index]=previous;throw;}
+    }
     void Persist()
     {
         var temporary=statePath+".tmp";
         using(var stream=new FileStream(temporary,FileMode.Create,FileAccess.Write,FileShare.None)){JsonSerializer.Serialize(stream,jobs,new JsonSerializerOptions{WriteIndented=true});stream.Flush(true);}
-        File.Move(temporary,statePath,true);
+        // A scanner or briefly open reader can block atomic replacement on Windows.
+        for(int retry=0;;retry++)
+        {
+            try{File.Move(temporary,statePath,true);return;}
+            catch(Exception e) when(retry<4 && (e.HResult & 0xffff) is 5 or 32 or 33 && e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(10 << retry);
+            }
+        }
     }
     void Pump(){if(!stopping&&worker.IsCompleted)worker=Task.Run(Run);}
     async Task Run()

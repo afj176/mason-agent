@@ -33,7 +33,7 @@ struct Machine {
     int cpu_percent = -1;
     bool has_gpu() const { return !gpu.empty() && gpu_total > 0; }
 };
-/// The memory models can use: the graphics card's, less about 6% the desktop keeps; the computer's memory without one.
+/// The memory models can use: free graphics memory less a reserve, or available RAM without a GPU.
 double usable_bytes(const Machine& machine);
 /// /proc/cpuinfo: the processor's model name ("Intel(R) Core(TM) Ultra 9 275HX" becomes "Core Ultra 9 275HX") and its count.
 std::pair<std::string, int> parse_cpuinfo(const std::string& text);

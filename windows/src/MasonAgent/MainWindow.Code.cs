@@ -2209,7 +2209,7 @@ public sealed partial class MainWindow
             if (owner != session) return;
             gitStatus = observed; branch.Content = observed.Branch=="Folder workspace"?"Repository":observed.Branch; ToolTipService.SetToolTip(branch, observed.Detail); folderPath.Text = project == null ? "" : observed.Branch == "Folder workspace" ? project.Name : project.Name + " · " + observed.Branch;
             RefreshSessionChips(owner);
-            footerText.Text = (project?.Name??Path.GetFileName(owner.Workspace))+" · "+observed.Branch + " · Session saved locally"; RenderFiles();
+            footerText.Text = (project?.Name??Path.GetFileName(owner.Workspace))+" · "+observed.Branch + (owner.SaveWarning == null ? " · Session saved locally" : " · Session not saved"); RenderFiles();
         }
         void RefreshSessionChips(CodeSession owner)
         {
@@ -2266,7 +2266,14 @@ public sealed partial class MainWindow
         bool TrySaveCurrent()
         {
             if (session == null) return true;
-            try { store.Save(session);return true; } catch (Exception error) { state.Text = "Session save failed · " + error.Message;return false; }
+            try { store.Save(session); return true; }
+            catch (Exception error)
+            {
+                session.SaveWarning = "Session save failed · " + error.Message;
+                state.Text = session.SaveWarning;
+                footerText.Text = "Session not saved";
+                return false;
+            }
         }
         void Save()=>TrySaveCurrent();
         // A session the app starts can change files after asking, as on macOS and Linux; "Look only" is a choice under Access, never the default.
@@ -2582,6 +2589,8 @@ public sealed partial class MainWindow
                 bool latest = request == latestRequest;
                 bool running = latest && owner.State is "Running" or "Awaiting review";
                 if (running) return;
+                if (request.CommandSummary.Length > 0)
+                    desired.Add(new TextBlock { Text = request.CommandSummary, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
                 var paths = request.Edits.Select(e => e.Path.Replace('\\', '/')).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var runChanges = owner.Changes.Where(c => !c.Restored && paths.Contains(c.Path.Replace('\\', '/'))).ToList();
                 // design-tools.md §9.3: a run that drew frames ends with "Drew N frames"; one that made the design system with
@@ -2739,6 +2748,20 @@ public sealed partial class MainWindow
             AddResultCard();
             if (session.State is not ("Running" or "Awaiting review"))
             {
+                if (session.RunStatus.Length > 0)
+                    desired.Add(new TextBlock { Text = session.RunStatus, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                if (session.SaveWarning != null)
+                {
+                    var retry = new Button { Content = "Retry saving session" };
+                    retry.Click += (_, _) =>
+                    {
+                        if (!TrySaveCurrent()) return;
+                        footerText.Text = "Session saved locally";
+                        state.Text = "Session saved";
+                        RenderTranscript();
+                    };
+                    desired.Add(retry);
+                }
                 if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending, CodeContinue.Offered(session) ? () => _ = ContinueRun() : null));
                 if (session.SuggestedNote is { Length: > 0 } suggested)
                 {
@@ -3338,7 +3361,15 @@ public sealed partial class MainWindow
             catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
             finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
                 // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
-                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood(); footerText.Text = (project?.Name??Path.GetFileName(active.Workspace)) + " · Session saved locally"; Save(); }
+                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
+                bool saved = active == session && TrySaveCurrent() && active.SaveWarning == null;
+                if (active == session)
+                {
+                    footerText.Text = (project?.Name ?? Path.GetFileName(active.Workspace)) +
+                        (saved ? " · Session saved locally" : " · Session not saved");
+                    if (!saved || runFailure != null) RenderTranscript();
+                }
+            }
         }
     }
 }

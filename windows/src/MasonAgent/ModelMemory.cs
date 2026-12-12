@@ -278,8 +278,9 @@ public static class ModelMemory
     public static (bool Gpu,int Context,string Text) Recommend(ModelMemoryProfile? profile,GpuSample? sample,Mason.Code.ModelRecord? record=null)
     {
         var steps=ModelLadder.Steps(profile);
-        bool? Fits(int tokens)=>Assess(profile,sample,tokens).State switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
-        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0});
+        var assessments = steps.ToDictionary(t => t, t => Assess(profile, sample, t).State);
+        bool? Fits(int tokens)=>assessments[tokens] switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
+        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0}, exceedsMemory:t=>assessments[t]==ModelFit.TooLarge);
         if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
         // No size of at least 16K is known to fit on the GPU.
         int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();
@@ -287,6 +288,8 @@ public static class ModelMemory
         var fit=Assess(profile,sample,floor);
         if(fit.State==ModelFit.TooLarge)return (false,floor,(fit.Estimated?"Suggested: CPU · GPU headroom is limited":"Suggested: CPU · weights exceed free memory")+small);
         if(fit.State==ModelFit.Tight)return (false,floor,"Suggested: CPU · GPU headroom is limited"+small);
+        if(pick==null && floor>=Mason.Code.ModelRecords.AgentMinimumContext)
+            return (false,floor,"No reliable GPU context in the run history. Review the model or try CPU.");
         if(fit.State==ModelFit.Fits)return (true,floor,$"Suggested: {ModelLadder.Label(floor)} on GPU · likely fits"+small);
         return (true,floor,$"Suggested starting point: GPU · {ModelLadder.Label(floor)} · {Mason.Code.ContextAdvice.MeasuredWhenStarted}"+small);
     }
@@ -303,30 +306,8 @@ public static class ModelLadder
     /// <summary>The size to suggest: the largest usable size up to <see cref="SuggestedMax"/> that fits (<paramref name="fits"/>
     /// null: unknown). A recorded start at a size counts as fitting, a recorded failure to start as not fitting. When nothing
     /// is known to fit, the smallest size the agent can use, to be measured when started.</summary>
-    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null,bool measured=false)
-    {
-        bool? Fits(int t)
-        {
-            if(record?.At(t) is {} r)
-            {
-                if(r.Runs>0&&r.RanOutOfRoom<r.Runs || r.Starts>r.StartFailures)return true;
-                if(r.Starts>0&&r.StartFailures==r.Starts)return false;
-            }
-            return fits(t);
-        }
-        var usable=sizes.Where(t=>Mason.Code.ContextAdvice.Usable(t,record)&&t<=SuggestedMax).OrderByDescending(t=>t).ToArray();
-        // run-fixes.md §3: with no estimate for the architecture, the largest size not recorded as failing to start or
-        // running out of room; a start at 32K says 32K fits, not that more does not. It is measured when it starts.
-        if(measured)
-            foreach(var t in usable)
-            {
-                if(record?.At(t) is {Runs:>0} ran&&ran.RanOutOfRoom==ran.Runs)continue;
-                if(Fits(t) is var known&&known!=false)return (t,known==true);
-            }
-        foreach(var t in usable)if(Fits(t)==true)return (t,true);
-        var floor=usable.Where(t=>Fits(t)!=false).OrderBy(t=>t).FirstOrDefault();
-        return floor>0?(floor,false):(null,false);
-    }
+    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null,bool measured=false,Func<int,bool>? exceedsMemory=null)
+        => Mason.Code.ContextAdvice.Suggest(sizes,fits,record,measured,exceedsMemory);
     /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to this.</summary>
     public const int StepDownFloor=32768;
     /// <summary>The size to try after a start at <paramref name="tokens"/> ran out of memory: half, at least 32K; null at 32K or below.</summary>

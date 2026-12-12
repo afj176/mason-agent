@@ -67,7 +67,7 @@ public enum ScriptOperations {
     public static let usage = """
         mason exec [--workspace PATH] [--endpoint URL --model ID] [--prompt TEXT | --prompt-file PATH] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]… [--profile PATH] [--resume SESSION_ID]
-                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N]
+                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N] [--reasoning default|off|low|medium|high]
         mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE
         mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]
         mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]
@@ -82,6 +82,7 @@ public enum ScriptOperations {
         mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID
         mason task-cancel --id TASK_ID
           For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.
+          exec --fail-on-approval exits 2 if any tool needed interactive approval, even after recovery.
           exec runs at Plan unless you pass --edits (Edit files) or --auto (Auto: it edits files and runs commands in the sandbox). Nothing is
           ever asked: an approval it would need is reported and declined. Without --endpoint and --model it uses the same model as mason.
           The request is --prompt, --prompt-file PATH, or stdin. --output-schema FILE makes the final answer JSON that follows the schema;
@@ -112,10 +113,11 @@ public enum ScriptOperations {
         }
         do {
             guard let operation = arguments.first, names.contains(operation) else { throw MasonError("Unknown operation.") }
-            var values: [String: String] = [:], auto = false, index = 1
+            var values: [String: String] = [:], auto = false, failOnApproval = false, index = 1
             var level: Permission?, images: [String] = []
             while index < arguments.count {
                 var name = arguments[index]; index += 1
+                if operation == "exec", name == "--fail-on-approval" { failOnApproval = true; continue }
                 if name == "--auto" { auto = true; level = .auto; continue }
                 if name == "--edits" { level = .workspaceEdits; continue }
                 if name == "--plan" { level = .readOnly; continue }
@@ -316,7 +318,9 @@ public enum ScriptOperations {
                     guard !(realPath(place.path) + "/").hasPrefix(realPath(workspace.root.path) + "/") else { throw MasonError("Keep decision traces outside the project.") }
                     working = RoleModel(chosen, role: "implementer", trace: place)
                 }
+                var approvalsUnavailable = 0
                 let agent = Agent(store: store, model: working, approve: { request in
+                    approvalsUnavailable += 1
                     event("approval.required", ["tool": request.tool, "title": request.title, "subject": request.subject])
                     return false
                 }, emit: { change in
@@ -327,11 +331,16 @@ public enum ScriptOperations {
                 // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true
                 // No step limit unless the user set one; --max-steps N sets one for this run.
+                if let level = values["reasoning"] {
+                    guard level == "default" || Chat.reasoningLevels.contains(level) else { throw MasonError("Use --reasoning default, off, low, medium or high.") }
+                    session.reasoning = level == "default" ? nil : level
+                }
                 if let given = values["max-steps"] { agent.stepLimit = try Agent.maxSteps(given) }
                 if let visual = values["visual-model"] {
                     agent.seer = VisualRoleSeer(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
                 }
                 await agent.run(&session, request: schema.map { prompt + "\n\n" + ExecOutput.instruction($0) } ?? prompt)
+                try store.flush(session.id)
                 var answer = session.turns.last?.answer ?? ""
                 var valid = true
                 if let schema {
@@ -341,13 +350,15 @@ public enum ScriptOperations {
                         answer = (try? await ExecOutput.ask(chosen, messages: session.messages, schema: schema)) ?? answer
                     }
                     if let problem = ExecOutput.check(answer, schema: schema) { valid = false; event("output.invalid", ["message": problem]) }
-                    if !session.turns.isEmpty { session.turns[session.turns.count - 1].answer = answer; try? store.save(session) }
+                    if !session.turns.isEmpty { session.turns[session.turns.count - 1].answer = answer; try store.save(session) }
                 }
                 if let path = values["output-last-message"] {
                     try Data((answer.hasSuffix("\n") ? answer : answer + "\n").utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
                 }
+                event("run.checks", ["approvalsUnavailable": approvalsUnavailable, "verification": session.verification ?? "", "reviewStatus": session.reviewStatus ?? "",
+                                     "paths": session.turns.last?.changes.filter { $0.byCommand == true }.map(\.path) ?? []])
                 event("run.finished", ["id": session.id.uuidString, "state": session.state, "detail": session.detail, "answer": answer])
-                return session.state == "Completed" && valid ? 0 : 2
+                return session.state == "Completed" && valid && (!failOnApproval || approvalsUnavailable == 0) ? 0 : 2
             }
         } catch {
             event("error", ["message": (error as? MasonError)?.description ?? error.localizedDescription])

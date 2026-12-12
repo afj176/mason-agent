@@ -400,9 +400,14 @@ std::vector<std::string> arguments(const Policy& policy) {
         failure.clear();
     };
     auto mask = [&](const std::string& target) {
-        mask_one(target);
+        // Bubblewrap mounts on the resolved object. Mounting twice through a directory link can
+        // fail on WSL, where the destination lives on a separate filesystem.
         const std::string resolved = real(target);
-        if (resolved != target && !inside(resolved, policy.workspace) && !inside(policy.workspace, resolved)) mask_one(resolved);
+        if (resolved != target && !inside(resolved, policy.workspace) && !inside(policy.workspace, resolved)) {
+            mask_one(resolved);
+        } else {
+            mask_one(target);
+        }
     };
     if (home_usable && !policy.project.hide_home) {
         for (const std::string& secret : secret_paths()) {
@@ -431,7 +436,9 @@ std::vector<std::string> arguments(const Policy& policy) {
     // The relay's folder comes after the private /tmp, so it shows through when it lives there.
     if (!policy.relay_folder.empty()) args.insert(args.end(), {"--ro-bind", policy.relay_folder, policy.relay_folder});
     // This program starts the command inside; it stays visible when the home folder is hidden.
-    if (!policy.executable.empty() && fs::exists(policy.executable, failure) && (policy.project.hide_home || inside(policy.executable, policy.data_folder))) {
+    if (!policy.executable.empty() && fs::exists(policy.executable, failure) &&
+        (policy.project.hide_home || inside(policy.executable, policy.data_folder) ||
+         starts_with(policy.executable, "/tmp/") || starts_with(policy.executable, "/var/tmp/"))) {
         args.insert(args.end(), {"--ro-bind", policy.executable, policy.executable});
     }
     args.insert(args.end(), {"--unshare-ipc", "--unshare-pid", "--unshare-uts", "--unshare-cgroup-try"});
@@ -507,7 +514,9 @@ std::vector<std::string> refused_paths(const std::string& output, const Policy& 
             !contains_ci(line, "Operation not permitted")) {
             continue;
         }
-        for (std::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end; ++it) {
+        // GNU tools quote filenames with typographic single quotes under UTF-8 locales.
+        const auto normalized = replace_all(replace_all(line, "\xe2\x80\x98", "'"), "\xe2\x80\x99", "'");
+        for (std::sregex_iterator it(normalized.begin(), normalized.end(), absolute), end; it != end; ++it) {
             std::string path = (*it)[1].str();
             while (!path.empty() && (path.back() == '.' || path.back() == ';')) path.pop_back();
             path = expand(path, policy.home, policy.workspace);
