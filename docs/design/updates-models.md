@@ -51,7 +51,10 @@ Only for the llama.cpp Mason manages (path under the managed runtimes folder). C
 
 Bug fixes that come with it:
 - Windows: preselect the backend the current build uses (or `QuickSetup.Backend(gpu)`), never blindly CUDA 13.
-- Windows: `Latest` picks the newest release that has the asset for this backend; skip prereleases.
+- All platforms use the latest stable llama.cpp release. When it publishes `nightly-tag.txt`, verify the file's
+  size and SHA-256 and allow only the numbered build it names, even if GitHub marks that build as a prerelease.
+  Require official GitHub download URLs and SHA-256 digests for the platform's archives, including matching CUDA
+  runtime libraries on Windows.
 - An unknown current build number never counts as outdated.
 - Install into a fresh folder name when the target is in use (no delete of a loaded build).
 - macOS/Linux: sort managed builds by build number, not as strings; a user's own build chosen in settings is not

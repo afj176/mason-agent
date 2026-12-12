@@ -81,6 +81,8 @@ struct Release {
 std::string asset_suffix();
 /// The newest non-draft, non-prerelease release in GitHub's list that has a pinned asset with `suffix`. Nothing when none has.
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix);
+/// Resolve the stable release. Fetch receives zero for metadata or the exact size of nightly-tag.txt.
+Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch);
 Release latest(const CancelToken& cancel = nullptr);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
 /// name when the build's folder is in use) and returns the llama-server path. Older builds are kept.

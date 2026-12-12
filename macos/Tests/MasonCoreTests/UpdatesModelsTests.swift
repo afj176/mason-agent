@@ -209,6 +209,41 @@ final class UpdatesModelsTests: XCTestCase {
         XCTAssertEqual(found.first?.page.absoluteString, "https://github.com/ggml-org/llama.cpp/releases/tag/b10001")
     }
 
+    func testLlamaStableReleaseSelectsOnlyItsVerifiedNightly() async throws {
+        let api = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+        let downloads = "https://github.com/ggml-org/llama.cpp/releases/download"
+        let pointer = "\(downloads)/v1.1.1/nightly-tag.txt"
+        let stable = #"{"tag_name":"v1.1.1","prerelease":false,"assets":[{"name":"nightly-tag.txt","size":7,"digest":"sha256:309288df91dc128bd9512ef5e754a11c08f2adf3fc2b9dbd5da345f1a666b847","browser_download_url":"\#(pointer)"}]}"#
+        let name = "llama-b12977-bin-macos-arm64.tar.gz"
+        let url = "\(downloads)/b12977/\(name)"
+        let nightly = #"{"tag_name":"b12977","prerelease":true,"draft":false,"assets":[{"name":"\#(name)","size":17066377,"browser_download_url":"\#(url)","digest":"sha256:\#(Self.sha)"}]}"#
+        func resolve(_ version: String, _ tag: String, _ build: String) async throws -> LlamaRuntime.Release {
+            let replies = ["\(api)/latest": version, pointer: tag, "\(api)/tags/b12977": build]
+            return try await LlamaRuntime.latest(suffix: "bin-macos-arm64.tar.gz") { request in
+                let response = try XCTUnwrap(replies[request.url!.absoluteString])
+                return Data(response.utf8)
+            }
+        }
+        let result = try await resolve(stable, "b12977\n", nightly)
+        XCTAssertEqual(result.tag, "b12977")
+        XCTAssertEqual(result.url.absoluteString, url)
+        XCTAssertEqual(result.size, 17066377)
+        XCTAssertEqual(result.sha256, Self.sha)
+        for (version, tag, build) in [
+            (stable, "b12978\n", nightly),
+            (stable.replacingOccurrences(of: pointer, with: "https://example.com/nightly-tag.txt"), "b12977\n", nightly),
+            (stable, "b12977\n", nightly.replacingOccurrences(of: "b12977", with: "b12978")),
+            (stable, "b12977\n", nightly.replacingOccurrences(of: "false", with: "true")),
+            (stable, "b12977\n", nightly.replacingOccurrences(of: Self.sha, with: "bad")),
+            (stable, "b12977\n", nightly.replacingOccurrences(of: "arm64", with: "x64"))
+        ] {
+            do {
+                _ = try await resolve(version, tag, build)
+                XCTFail("An unverified llama.cpp build was accepted")
+            } catch is MasonError {}
+        }
+    }
+
     func testTheRuntimeNoticeIsOnlyForAKnownManagedBuild() {
         let managed = LlamaRuntime.managedFolder.appendingPathComponent("b7102/build/bin/llama-server").path
         var cache = RuntimeCheck.Cache()

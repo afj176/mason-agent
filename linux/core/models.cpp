@@ -360,35 +360,81 @@ std::string asset_suffix() {
     return std::string("bin-ubuntu-") + (vulkan && gpu ? "vulkan-" : "") + arch + ".tar.gz";
 }
 
+namespace {
+std::optional<Release> verified_asset(const json& release, const std::string& tag, const std::string& name) {
+    if (!release.contains("assets") || !release["assets"].is_array()) return std::nullopt;
+    const std::string url = "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name;
+    static const std::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
+    for (const auto& asset : release["assets"]) {
+        if (!asset.is_object() || asset.value("name", "") != name || asset.value("browser_download_url", "") != url ||
+            !asset.contains("size") || !asset["size"].is_number_integer() || !asset.contains("digest") || !asset["digest"].is_string()) continue;
+        const auto size = asset["size"].get<int64_t>();
+        const auto digest = asset["digest"].get<std::string>();
+        if (size > 0 && std::regex_match(digest, digest_pattern))
+            return Release{tag, name, url, to_lower(digest.substr(7)), size, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
+    }
+    return std::nullopt;
+}
+
+std::optional<Release> build_release(const json& release, const std::string& suffix, const std::string& pinned = "") {
+    if (!release.is_object() || release.value("draft", false)) return std::nullopt;
+    const std::string tag = release.value("tag_name", "");
+    if (build_number(tag) == 0 || tag.find('-') != std::string::npos) return std::nullopt;
+    if (pinned.empty() ? release.value("prerelease", false) : tag != pinned) return std::nullopt;
+    return verified_asset(release, tag, "llama-" + tag + "-" + suffix);
+}
+}  // namespace
+
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix) {
     const json releases = json::parse(body, nullptr, false);
     if (!releases.is_array()) return std::nullopt;
     std::optional<Release> best;
-    for (const json& release : releases) {
-        if (!release.is_object() || release.value("draft", false) || release.value("prerelease", false)) continue;
-        const std::string tag = release.contains("tag_name") && release["tag_name"].is_string() ? release["tag_name"].get<std::string>() : "";
-        if (build_number(tag) == 0 || !release.contains("assets") || !release["assets"].is_array()) continue;
-        for (const json& asset : release["assets"]) {
-            if (!asset.is_object()) continue;
-            const std::string name = asset.value("name", ""), url = asset.contains("browser_download_url") && asset["browser_download_url"].is_string() ? asset["browser_download_url"].get<std::string>() : "";
-            // Only the official release's own file for this computer.
-            if (name != "llama-" + tag + "-" + suffix || url != "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name) continue;
-            const std::string digest = asset.contains("digest") && asset["digest"].is_string() ? to_lower(asset["digest"].get<std::string>()) : "";
-            const std::string sha = starts_with(digest, "sha256:") && std::regex_match(digest.substr(7), std::regex("[a-f0-9]{64}")) ? digest.substr(7) : "";
-            Release found{tag, name, url, sha, asset.contains("size") && asset["size"].is_number_integer() ? asset["size"].get<int64_t>() : 0, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
-            if (!best || found.build() > best->build()) best = found;
-            break;
-        }
+    for (const auto& release : releases) {
+        auto found = build_release(release, suffix);
+        if (found && (!best || found->build() > best->build())) best = found;
     }
     return best;
 }
 
+Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
+    const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
+    const json stable = json::parse(fetch(api + "latest", 0), nullptr, false);
+    if (!stable.is_object() || stable.value("draft", false) || stable.value("prerelease", false))
+        throw Error("GitHub did not return a stable llama.cpp release.");
+    if (auto direct = build_release(stable, suffix)) return *direct;
+
+    // Only the numbered build referenced by the stable v-tag may be a prerelease.
+    const std::string version = stable.value("tag_name", "");
+    if (!std::regex_match(version, std::regex(R"(v[0-9]+\.[0-9]+\.[0-9]+)"))) throw Error("No verified llama.cpp build for " + suffix + ".");
+    const auto pointer = verified_asset(stable, version, "nightly-tag.txt");
+    if (!pointer || pointer->size > 32) throw Error("The stable llama.cpp release has no verified build reference.");
+    const std::string bytes = fetch(pointer->url, pointer->size);
+    Sha256 hash;
+    hash.update(bytes.data(), bytes.size());
+    const std::string tag = trim(bytes);
+    if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !std::regex_match(tag, std::regex("b[0-9]{1,9}")))
+        throw Error("Could not verify the llama.cpp build reference for " + version + ".");
+    const json build = json::parse(fetch(api + "tags/" + tag, 0), nullptr, false);
+    if (auto result = build_release(build, suffix, tag)) return *result;
+    throw Error("llama.cpp " + version + " points to " + tag + ", but it has no verified " + suffix + " download.");
+}
+
 Release latest(const CancelToken& cancel) {
-    const HttpResponse response = http_get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", {"Accept: application/vnd.github+json"}, 30, cancel);
-    if (response.status != 200) throw Error("GitHub did not return the llama.cpp releases (HTTP " + std::to_string(response.status) + ").");
-    const std::string suffix = asset_suffix();
-    if (auto release = parse_releases(response.body, suffix)) return *release;
-    throw Error("No llama.cpp release has a build for this computer (" + suffix + ").");
+    return resolve_release(asset_suffix(), [&](const std::string& url, int64_t size) {
+        if (size == 0) {
+            const HttpResponse response = http_get(url, {"Accept: application/vnd.github+json"}, 30, cancel);
+            if (response.status != 200) throw Error("GitHub did not return the llama.cpp release (HTTP " + std::to_string(response.status) + ").");
+            return response.body;
+        }
+        fs::create_directories(managed_folder());
+        const fs::path file = managed_folder() / (".nightly-tag-" + new_id());
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() { std::error_code ignored; fs::remove(path, ignored); }
+        } cleanup{file};
+        http_download(url, file, size, {"github.com", "githubusercontent.com"}, nullptr, cancel);
+        return read_file(file);
+    });
 }
 
 namespace {
