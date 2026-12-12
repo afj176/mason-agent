@@ -10521,13 +10521,18 @@ int main(int argc, char** argv) {
     for (const auto& [name, function] : tests) {
         if (only && *only && std::string(name).find(only) == std::string::npos) continue;
         const int before = failures;
+        // Flush before entering the test so a timeout leaves the active case in the CI log.
+        std::cout << "run     " << name << std::endl;
+        const auto started = std::chrono::steady_clock::now();
         try {
             function();
         } catch (const std::exception& error) {
             failures++;
             std::cerr << "  FAILED with an unexpected error: " << error.what() << "\n";
         }
-        std::cout << (failures == before ? "ok      " : "FAILED  ") << name << "\n";
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        std::cout << (failures == before ? "ok      " : "FAILED  ") << name
+                  << " (" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms)" << std::endl;
     }
     std::cout << (failures == 0 ? "All tests passed." : std::to_string(failures) + " check(s) failed.") << "\n";
     return failures == 0 ? 0 : 1;

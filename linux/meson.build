@@ -67,7 +67,7 @@ endif
 tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep)
 # A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
 # tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.
-test('engine', tests, timeout: 600, env: ['MASON_BROWSER_SECONDS=120'])
+test('engine', tests, timeout: 900, env: ['MASON_BROWSER_SECONDS=120'])
 
 if get_option('app')
   gtkmm = dependency('gtkmm-4.0', version: '>= 4.10')
