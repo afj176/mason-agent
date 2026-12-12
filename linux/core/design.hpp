@@ -452,6 +452,7 @@ struct FrameCheck {
     bool picture = false;  ///< the model was given the picture (or a description of it)
     std::vector<std::string> overflow, console, blocked, off_system, missing_links, verdict_issues;
     std::string verdict;   ///< "ok", the issues as given, or empty when the model gave none
+    std::string activity;  ///< transient caption during an edit or inspection
     std::string looked_at; ///< "3:44 PM"
     /// The open issues, each as a line: overflow, console errors, verdict issues, off-system colours and fonts.
     std::vector<std::string> issues() const;
@@ -468,7 +469,7 @@ std::string issues_line(const FrameCheck& check);
 std::vector<std::string> verdict_issues(const std::string& verdict);
 /// The extra step's words (§1).
 std::string look_step(const std::vector<std::string>& names);
-/// The host's look-before-you-finish rule for one request: frames written and not viewed since, each asked about once.
+/// The host's look-before-you-finish rule for one request: frames written and not viewed since, one reminder plus one recheck after a subsequent edit.
 class LookRule {
 public:
     void wrote(const std::string& path);
@@ -479,7 +480,7 @@ public:
 
 private:
     std::vector<std::string> written_;
-    std::set<std::string> viewed_, asked_;
+    std::set<std::string> viewed_, asked_, rechecked_;
 };
 
 // ---- §2 compare ---------------------------------------------------------------------------------------------------
@@ -682,6 +683,13 @@ struct Link {
 };
 /// The links between frames: <a href> to another .html/.svg in the design folder.
 std::vector<Link> links(const Snapshot& snapshot, const std::string& project);
+/// A snapshot shared by the gallery, Flow, issue popovers and the thread card.
+struct Presentation {
+    std::vector<Link> routes;
+    std::map<std::string, FrameCheck> checks;
+};
+Presentation present(std::vector<Link> routes, std::map<std::string, FrameCheck> checks,
+                     const std::map<std::string, std::string>& drawing, bool running, const Activity* step);
 /// "Link to checkout.html: no such frame".
 std::string missing_link_line(const std::string& target);
 /// Play's start frame: home.html (or index.html), else the first frame.

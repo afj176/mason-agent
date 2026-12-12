@@ -155,6 +155,7 @@ void LiveOpen::closed(const std::string& request) {
 // ---- §1 checked frames -------------------------------------------------------------------------------------------
 
 std::vector<std::string> FrameCheck::issues() const {
+    if (!viewed || !activity.empty()) return {};
     std::vector<std::string> out;
     for (const std::string& line : overflow) out.push_back(line);
     for (const std::string& line : console) out.push_back(line);
@@ -166,7 +167,8 @@ std::vector<std::string> FrameCheck::issues() const {
 
 std::string check_state(const FrameCheck* check) {
     if (!check) return "";
-    if (!check->viewed) return kNotChecked;
+    if (!check->activity.empty()) return check->activity;
+    if (!check->viewed) return check->looked_at.empty() ? kNotChecked : "Needs recheck";
     const size_t count = check->issues().size();
     return count == 0 ? kChecked : plural(count, "issue", "issues");
 }
@@ -180,10 +182,11 @@ std::vector<std::string> verdict_issues(const std::string& verdict) {
     const std::string all = trim(verdict);
     if (all.empty() || to_lower(all) == "ok" || to_lower(all) == "ok.") return out;
     static const std::regex marker("^(?:[-*•]|[0-9]+[.)])\\s+");
+    static const std::regex status(R"(^(?:(?:ok|looks good|no issues(?: found)?|all clear|fixed|resolved)[.!]?|(?:re-?checking|checking|verifying|inspecting)\b(?!.*(?:[:;]|\b(?:but|still|failed|broken|missing|overflows?|clipped)\b)).*)$)", std::regex::icase);
     for (const std::string& raw : split(all, '\n')) {
         std::string line = std::regex_replace(trim(raw), marker, "");
         line = trim(line);
-        if (!line.empty() && to_lower(line) != "ok") out.push_back(line);
+        if (!line.empty() && !std::regex_match(line, status)) out.push_back(line);
     }
     return out;
 }
@@ -195,7 +198,8 @@ std::string look_step(const std::vector<std::string>& names) {
 
 void LookRule::wrote(const std::string& path) {
     if (std::find(written_.begin(), written_.end(), path) == written_.end()) written_.push_back(path);
-    viewed_.erase(path);
+    // Only an actual look followed by another write can earn the second reminder.
+    if (viewed_.erase(path) && asked_.count(path) && rechecked_.insert(path).second) asked_.erase(path);
 }
 
 void LookRule::viewed(const std::string& path) { viewed_.insert(path); }
@@ -215,6 +219,7 @@ void LookRule::reset() {
     written_.clear();
     viewed_.clear();
     asked_.clear();
+    rechecked_.clear();
 }
 
 // ---- the round-2 state ------------------------------------------------------------------------------------------
@@ -2074,6 +2079,29 @@ Picture with_marks(const Picture& frame, const std::vector<Mark>& marks, double 
 }
 
 // ---- §8 links and Play -------------------------------------------------------------------------------------------
+
+Presentation present(std::vector<Link> routes, std::map<std::string, FrameCheck> checks,
+                     const std::map<std::string, std::string>& drawing, bool running, const Activity* step) {
+    std::erase_if(routes, [&](const Link& link) {
+        return drawing.count(link.from) || drawing.count(link.to) || (link.missing && (running || !drawing.empty()));
+    });
+    for (auto& [path, check] : checks) {
+        if (!check.missing_links.empty()) {
+            check.missing_links.clear();
+            for (const auto& link : routes)
+                if (link.from == path && link.missing) check.missing_links.push_back(missing_link_line(frame_name(link.to)));
+        }
+        if (drawing.count(path)) check.activity = check.issues().empty() ? "Updating…" : "Fixing…";
+    }
+    if (running && step && step->state == "running") {
+        if (step->tool == "view_design") checks[step->subject].activity = "Checking…";
+        else if ((step->tool == "edit_file" || step->tool == "write_file") && checks.count(step->subject)) {
+            auto& check = checks.at(step->subject);
+            check.activity = check.issues().empty() ? "Updating…" : "Fixing…";
+        }
+    }
+    return {std::move(routes), std::move(checks)};
+}
 
 std::vector<Link> links(const Snapshot& snapshot, const std::string& project) {
     std::vector<Link> out;

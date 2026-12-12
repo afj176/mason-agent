@@ -382,6 +382,8 @@ public static class CodeDesignCanvas
             if(c&&c.state==='issues'){
               const b=document.createElement('button');b.className='issues';b.textContent=c.text;
               b.onclick=()=>{const r=b.getBoundingClientRect();post({issues:f.path,cx:r.left,cy:r.bottom})};lab.appendChild(b);
+            }else if(c&&(c.state==='active'||c.state==='stale')){
+              const note=document.createElement('span');note.className=c.state==='active'?'drawing':'muted';note.style.marginLeft='auto';note.textContent=c.text;lab.appendChild(note);
             }
             if(out.length&&(!flow||source!==f.path)){
               const b=document.createElement('button');b.className='routes';b.textContent=out.length+(out.length===1?' link':' links');
@@ -391,7 +393,7 @@ public static class CodeDesignCanvas
             }
             return;
           }
-          if(drawing[f.path]!==undefined){name.className='drawing';const s=document.createElement('i');s.className='spin';lab.appendChild(s);name.textContent=drawing[f.path]||f.name;lab.appendChild(name);return}
+          if(drawing[f.path]!==undefined){name.className='drawing';const s=document.createElement('i');s.className='spin';lab.appendChild(s);name.textContent=checks[f.path]?.state==='active'?f.name+' · '+checks[f.path].text:drawing[f.path]||f.name;lab.appendChild(name);return}
           const nm=(marks[f.path]||[]).length;name.textContent=f.name+' · '+f.w+'×'+f.h+(links.length&&start===f.path&&!focus?' · '+(window.__startWord||'start'):'')+(nm?' · '+(nm===1?'1 mark':nm+' marks'):'');lab.appendChild(name);
           const c=checks[f.path];if(!c||thumb)return;const dot=document.createElement('span');dot.className='muted';dot.textContent='·';lab.appendChild(dot);
           if(c.state==='issues'){const b=document.createElement('button');b.className='issues';b.textContent=c.text;b.addEventListener('click',e=>{e.stopPropagation();const r=b.getBoundingClientRect();post({issues:f.path,cx:Math.round(r.left),cy:Math.round(r.bottom)})});lab.appendChild(b)}

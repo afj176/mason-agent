@@ -892,6 +892,13 @@ final class AppModel: ObservableObject {
         case .helper(let activity):
             // The helper's card follows it step by step.
             if let index = liveActivities.firstIndex(where: { $0.id == activity.id }) { liveActivities[index] = activity }
+        case .designChecks(let checks, let tick):
+            guard let id = runningSession, var shown = sessions.first(where: { $0.id == id }) else { return }
+            var design = shown.designState
+            design.checks = checks
+            design.tick = tick
+            shown.designState = design
+            replace(shown)
         case .progress(let turn):
             // A saved step: the files changed so far, for the counts the window shows. Only a change redraws.
             guard let id = runningSession, var shown = sessions.first(where: { $0.id == id }), let last = shown.turns.indices.last,

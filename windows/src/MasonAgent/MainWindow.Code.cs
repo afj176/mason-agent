@@ -222,6 +222,7 @@ public sealed partial class MainWindow
         var reasoningViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
         var steerViews = new Dictionary<string, FrameworkElement>();
         var workedViews = new Dictionary<int, (string Key, FrameworkElement View)>(); var workedOpen = new HashSet<int>();
+        string? editingFrame = null;
         string shownShape = ""; long shownLiveVersion = -1; long lastClock = 0, lastPhrase = 0; string shownPhrase = "";
         var runClock = System.Diagnostics.Stopwatch.StartNew(); CodeLiveTurn? clockFor = null;
         Microsoft.UI.Dispatching.DispatcherQueueTimer? frameTick = null;
@@ -3033,6 +3034,12 @@ public sealed partial class MainWindow
             {
                 shownLiveVersion = live.Version; lastClock = now;
                 liveTurn.Update(live.Snapshot()); liveTurn.Version = shownLiveVersion;
+                var editing = live.EditingFrame;
+                if (editingFrame != editing)
+                {
+                    editingFrame = editing;
+                    designPanel.Reload(null);
+                }
             }
             if (clockFor != live) { clockFor = live; runClock.Restart(); }
             if (now - lastPhrase >= 500)
@@ -3338,7 +3345,10 @@ public sealed partial class MainWindow
                 if (custom == null) submittedDraft = draft.Text;
                 // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
                 var task = custom != null ? custom(engine, active, cancellation.Token) : resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
-                await task; updating = true; if (custom == null) draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
+                await task;
+                // Resolve deferred link findings before the completed turn builds its frame card.
+                if (active == session) designPanel.Reload(null);
+                updating = true; if (custom == null) draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
                 // design-live.md §2: Build it that changed files ends with Compare: the approved frame and the built page.
                 if (custom == null && CodeDesign.IsBuildRequest(input) && active == session && active.Turns.LastOrDefault(t => t.Role == "user") is { } built
                     && built.Edits.Any(e => !CodeDesign.InDesign(e.Path)) && CodeDesign.BuiltFrame(input) is { } builtFrame)
@@ -3362,7 +3372,7 @@ public sealed partial class MainWindow
             catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
             finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
                 // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
-                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
+                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (runFailure != null && active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
                 bool saved = active == session && TrySaveCurrent() && active.SaveWarning == null;
                 if (active == session)
                 {

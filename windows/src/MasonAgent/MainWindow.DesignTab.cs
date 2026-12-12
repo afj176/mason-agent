@@ -420,7 +420,7 @@ public sealed partial class MainWindow
                 : mode == "select" && Focused() != null ? Words.SelectHint
                 : historyOpen && Focused() != null ? Words.HistoryHint
                 : Focused() != null ? Words.FocusHint
-                : flow ? (links ? "Flow · Click a link count to trace that page · F to fit" : "No links between these pages")
+                : flow ? (links ? "Flow · Click a link count to trace that page · F to fit" : state?.DeferMissingLinks == true ? "Flow · Links appear as pages finish" : "No links between these pages")
                 : links && DesignLinks.Start(state!) is { } start ? Words.PlayHint(start.Path)
                 : state?.Checks.Count > 0 ? Words.CheckedHint : Words.CanvasHint);
             hint.Visibility = Visibility.Visible;
@@ -978,7 +978,8 @@ public sealed partial class MainWindow
             // design-live.md §0: HTML is cut at its last whole tag, so a half-written tag never shows as text.
             SendPatches();
             var finished = drawingShown.Where(p => !drawing.ContainsKey(p)).ToList();
-            var reload = (paths ?? []).Select(CodeDesign.Normalize).Where(p => !drawing.ContainsKey(p)).Concat(finished).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            // Check and activity notifications update captions without reloading the page under inspection.
+            var reload = (paths ?? []).Select(CodeDesign.Normalize).Where(p => p != CodeDesign.LivePath && !drawing.ContainsKey(p)).Concat(finished).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             // A token file or anything a frame links (css, pictures) redraws every frame.
             if (reload.Any(p => panel.State.Frame(p) == null)) reload = reload.Concat(panel.State.Frames.Select(f => f.Path)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (reload.Count > 0) Post(new { reload });

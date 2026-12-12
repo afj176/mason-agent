@@ -67,7 +67,7 @@ public enum DesignRender {
                 "path": string.merging(["description": "A frame under design/, such as design/home.html."]) { $1 },
                 "size": string.merging(["description": "Optional: WxH, such as 390x844. Default: the frame's own size."]) { $1 },
                 "region": string.merging(["description": "Optional: a CSS selector to crop the picture to."]) { $1 },
-                "verdict": string.merging(["description": "Optional: what you concluded from the last look at this frame: ok, or the issues you still see, one per line. Mason shows it on the frame's caption."]) { $1 },
+                "verdict": string.merging(["description": "Optional: what you concluded from the last look at this frame: ok, or the issues you still see, one per line. Omit if unknown. Never describe what you plan to check."]) { $1 },
             ] as [String: Any],
         ])
     }

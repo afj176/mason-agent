@@ -33,17 +33,20 @@ public sealed record DesignCheck(string Frame)
     /// and fonts, and links to missing frames.</summary>
     public IReadOnlyList<string> Issues => !Looked ? [] :
         Overflow.Concat(Console.Where(c => c.StartsWith("error", StringComparison.OrdinalIgnoreCase))).Concat(Verdict).Concat(OffSystem).Concat(Links).ToArray();
-    /// <summary>"checked", "issues" or "unchecked".</summary>
-    public string State => !Looked ? "unchecked" : Issues.Count == 0 ? "checked" : "issues";
-    public string Caption => State switch { "checked" => CodeDesign.Words.Checked, "issues" => CodeDesign.Words.Issues(Issues.Count), _ => CodeDesign.Words.NotChecked };
+    // Transient presentation only. A failed or cancelled render must leave the previous result intact.
+    public string? Activity { get; init; }
+    public string State => Activity != null ? "active" : !Looked ? (Viewed > 0 ? "stale" : "unchecked") : Issues.Count == 0 ? "checked" : "issues";
+    public string Caption => Activity ?? State switch { "checked" => CodeDesign.Words.Checked, "issues" => CodeDesign.Words.Issues(Issues.Count), "stale" => "Needs recheck", _ => CodeDesign.Words.NotChecked };
 
-    /// <summary>view_design's verdict: "ok" means nothing open; anything else is one issue per line (bullets dropped).</summary>
+    // Some models supply the intent of the upcoming inspection instead of findings.
+    static readonly Regex StatusNote = new(@"^(?:(?:ok|looks good|no issues(?: found)?|all clear|fixed|resolved)[.!]?|(?:re-?checking|checking|verifying|inspecting)\b(?!.*(?:[:;]|\b(?:but|still|failed|broken|missing|overflows?|clipped)\b)).*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static IReadOnlyList<string> ParseVerdict(string? verdict)
     {
         if (verdict == null) return [];
         var text = verdict.Trim();
         if (text.Length == 0 || Regex.IsMatch(text, @"^ok[.!]?$", RegexOptions.IgnoreCase)) return [];
-        return text.Replace("\r", "").Split('\n').Select(l => Regex.Replace(l.Trim(), @"^([-*•]|\d+[.)])\s*", "").Trim()).Where(l => l.Length > 0).Take(20).ToArray();
+        return text.Replace("\r", "").Split('\n').Select(l => Regex.Replace(l.Trim(), @"^([-*•]|\d+[.)])\s*", "").Trim()).Where(l => l.Length > 0 && !StatusNote.IsMatch(l)).Take(20).ToArray();
     }
 }
 
@@ -85,7 +88,27 @@ public sealed partial class DesignLive
     readonly Dictionary<string, List<DesignMark>> marks = new(StringComparer.OrdinalIgnoreCase);
     int openedFor = -1;
 
-    public IReadOnlyDictionary<string, DesignCheck> Checks() { lock (gate) return new Dictionary<string, DesignCheck>(checks, StringComparer.OrdinalIgnoreCase); }
+    readonly Dictionary<string, int> checking = new(StringComparer.OrdinalIgnoreCase);
+    public void Checking(string frame, bool started)
+    {
+        lock (gate)
+        {
+            var count = checking.GetValueOrDefault(frame) + (started ? 1 : -1);
+            if (count > 0) checking[frame] = count;
+            else checking.Remove(frame);
+        }
+    }
+
+    public Dictionary<string, DesignCheck> Checks()
+    {
+        lock (gate)
+        {
+            var snapshot = new Dictionary<string, DesignCheck>(checks, StringComparer.OrdinalIgnoreCase);
+            foreach (var path in checking.Keys)
+                snapshot[path] = (snapshot.GetValueOrDefault(path) ?? new DesignCheck(path)) with { Activity = "Checking…" };
+            return snapshot;
+        }
+    }
     public DesignCheck? Check(string frame) { lock (gate) return checks.GetValueOrDefault(CodeDesign.Normalize(frame)); }
 
     /// <summary>A run wrote the frame: its last look is now out of date.</summary>
@@ -638,7 +661,12 @@ public static class DesignLinks
         var all = new List<DesignLink>();
         foreach (var f in state.Frames.Where(f => f.VariantOf == null && !f.Svg))
         {
-            try { all.AddRange(Of(f.Path, File.ReadAllText(Path.Combine(state.Workspace, f.Path)), to => state.Frame(to) != null)); }
+            if (state.Drawing.ContainsKey(f.Path)) continue;
+            try
+            {
+                var links = Of(f.Path, File.ReadAllText(Path.Combine(state.Workspace, f.Path)), to => state.Frame(to) != null);
+                all.AddRange(links.Where(l => !state.Drawing.ContainsKey(l.To) && !(l.Missing && state.DeferMissingLinks)));
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return all;

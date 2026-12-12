@@ -286,12 +286,19 @@ void MainWindow::refresh_design() {
     if (!design_focus_.empty() && !snapshot->find(design_focus_) && !drawing.count(design_focus_)) design_focus_.clear();
     const std::vector<design::VariantRun> runs = state->variants();
     const std::vector<ReviewComment> comments = design::comments(*session);
-    const std::map<std::string, design::FrameCheck> checks = state->checks();
+    if (design_link_snapshot_ != snapshot) {
+        design_graph_ = design::links(*snapshot, state->project());
+        design_link_snapshot_ = snapshot;
+    }
+    design_presentation_ = design::present(design_graph_, state->checks(), drawing, controller_.running && controller_.running_session == session->id,
+                                            controller_.live_activities.empty() ? nullptr : &controller_.live_activities.back());
+    const auto& checks = design_presentation_.checks;
     const std::optional<design::Comparison> comparison = state->comparison();
     const std::vector<design::Proposal> proposal = state->proposal();
     std::string print = session->id + "|" + design_focus_ + "|" + design_filter_ + "|" + design_tool_ + "|" + std::to_string(design_zoom_) + "|" +
                         std::to_string(side_.get_width()) + "|" + (design_export_open_ ? "x" : "-") + (snapshot->system ? snapshot->system->name : "") + "|" +
                         (design_history_ ? "h" + design_version_ + (design_version_before_ ? "b" : "") : "-") + (design_play_ ? "p" : "-") + design_pen_ + design_compare_mode_ + "|";
+    for (const auto& link : design_presentation_.routes) print += link.from + ">" + link.to + (link.missing ? "?" : "=") + link.label + "|";
     for (const design::Frame& frame : snapshot->frames) print += frame.path + ":" + frame.size() + ",";
     print += "|";
     // A frame being drawn redraws itself; the canvas is rebuilt only when one starts or ends.
@@ -678,7 +685,7 @@ void MainWindow::refresh_design() {
         if (auto first = find_page(start); first != frames.end()) std::rotate(frames.begin(), first, first + 1);
         design_links_.clear();
         std::set<std::pair<std::string, std::string>> seen;
-        for (const auto& link : design::links(*snapshot, Workspace(session->workspace).root())) {
+        for (const auto& link : design_presentation_.routes) {
             if (link.from != link.to && find_page(link.from) != frames.end() && (link.missing || find_page(link.to) != frames.end())
                 && seen.emplace(link.from, link.to).second) design_links_.push_back(link);
         }
@@ -754,7 +761,7 @@ void MainWindow::refresh_design() {
             zoom->set_label(std::to_string(static_cast<int>(std::lround((design_zoom_ > 0 ? design_zoom_ : design_fit_) * 100))) + "%");
             const bool checked = std::any_of(checks.begin(), checks.end(), [](const auto& item) { return item.second.viewed; });
             design_hint_.set_text(design_export_open_       ? design::kExportHint
-                                  : design_flow_            ? "No links between these pages"
+                                  : design_flow_            ? (controller_.running || !drawing.empty() ? "Flow · Links appear as pages finish" : "No links between these pages")
                                   : !design_links_.empty()  ? "Pages · Click a link count to see its flow · Play opens " + design::frame_name(design::start_frame(*snapshot)) + " full size"
                                   : checked                 ? "Frames in design/ · captions show what Mason checked · Ctrl+wheel to zoom · F to fit"
                                                             : design::kCanvasHint);
@@ -1488,6 +1495,9 @@ Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
     if (frames) {
         auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
         list->add_css_class("result-file-list");
+        const auto checks = design::present(design::links(*state->now(), state->project()), state->checks(), state->drawing(),
+                                            controller_.running && controller_.running_session == session->id,
+                                            controller_.live_activities.empty() ? nullptr : &controller_.live_activities.back()).checks;
         for (const auto& [name, size] : frames->rows) {
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
             row->add_css_class("result-file");
@@ -1503,11 +1513,10 @@ Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
             measure->set_valign(Gtk::Align::CENTER);
             row->append(*measure);
             // design-live.md §1: each frame with its check state, as on the canvas.
-            const std::map<std::string, design::FrameCheck> checks = state->checks();
             const auto check = checks.find(folder + "/" + name);
             const std::string said = design::check_state(check == checks.end() ? nullptr : &check->second);
             if (!said.empty()) {
-                auto* status = design_words(said, said == design::kChecked ? "design-check-ok" : said == design::kNotChecked ? "design-check-none" : "design-check-issues");
+                auto* status = design_words(said, said == design::kChecked ? "design-check-ok" : check != checks.end() && !check->second.issues().empty() ? "design-check-issues" : "design-check-none");
                 status->set_valign(Gtk::Align::CENTER);
                 status->set_size_request(84, -1);
                 status->set_xalign(1);

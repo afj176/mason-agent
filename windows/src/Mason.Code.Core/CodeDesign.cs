@@ -57,6 +57,7 @@ public sealed class DesignState
     public IReadOnlyList<DesignToken> Tokens { get; init; } = [];
     public IReadOnlyList<CodeDesignComment> Comments { get; init; } = [];
     public string? Focus { get; init; }
+    public bool DeferMissingLinks { get; init; }
     public IReadOnlyDictionary<string, string> Drawing { get; init; } = new Dictionary<string, string>();
     public IReadOnlyList<DesignVariant> Variants { get; init; } = [];
     /// <summary>design-live.md §1: what Mason saw when it last looked at each frame written or viewed in this session.</summary>
@@ -100,11 +101,14 @@ public sealed class DesignState
         var live = session == null ? null : CodeDesign.Live(session.Id);
         var comments = session == null ? [] : session.DesignComments.Concat(CodeDesign.Pending(session)).ToArray();
         var checks = live?.Checks() ?? new Dictionary<string, DesignCheck>();
+        var drawing = live?.Drawing() ?? new Dictionary<string, string>();
+        bool deferLinks = session?.State is "Running" or "Awaiting review" || drawing.Count > 0;
+        var editing = deferLinks ? session?.Live?.EditingFrame : null;
         var adjustments = live?.Adjustments() ?? [];
         var marks = live?.Marks() ?? new Dictionary<string, IReadOnlyList<DesignMark>>();
         var proposal = DesignProposal.Load(workspace);
         if (folder == null)
-            return new() { Workspace = workspace, Comments = comments, Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? [],
+            return new() { Workspace = workspace, Comments = comments, Focus = live?.Focus, Drawing = drawing, DeferMissingLinks = deferLinks, Variants = live?.VariantList() ?? [],
                 Checks = checks, Adjustments = adjustments, Marks = marks, Compare = live?.Compare, Proposal = proposal };
         var root = Path.Combine(workspace, folder);
         var frames = new List<DesignFrame>();
@@ -115,6 +119,15 @@ public sealed class DesignState
             string text;
             try { var info = new FileInfo(file); text = info.Length > 4 * 1024 * 1024 ? "" : File.ReadAllText(file); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { text = ""; }
+            // A later write to another page can resolve a link without changing the source.
+            if (checks.TryGetValue(relative, out var check))
+            {
+                if (check.Links.Count > 0)
+                    check = check with { Links = deferLinks ? [] : DesignLinks.Missing(workspace, relative, text) };
+                if (check.Activity == null && (drawing.ContainsKey(relative) || relative.Equals(editing, StringComparison.OrdinalIgnoreCase)))
+                    check = check with { Activity = check.Issues.Count > 0 ? "Fixing…" : "Updating…" };
+                checks[relative] = check;
+            }
             frames.Add(CodeDesign.Describe(relative, folder, text));
         }
         frames.Sort((a, b) => string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase));
@@ -128,7 +141,7 @@ public sealed class DesignState
         return new()
         {
             Workspace = workspace, Folder = folder, Frames = frames, System = system, Systems = systems, Tokens = tokens, Comments = comments,
-            Focus = live?.Focus, Drawing = live?.Drawing() ?? new Dictionary<string, string>(), Variants = live?.VariantList() ?? [],
+            Focus = live?.Focus, Drawing = drawing, DeferMissingLinks = deferLinks, Variants = live?.VariantList() ?? [],
             Checks = checks, Adjustments = adjustments, Marks = marks, Compare = live?.Compare, Proposal = proposal
         };
     }

@@ -27,6 +27,8 @@ public enum AgentEvent {
     case text(String)
     case activityStarted(Activity)
     case activityFinished(Activity)
+    /// A frame changed or was inspected. Update the live canvas before the final session arrives.
+    case designChecks([String: DesignFrameCheck], tick: Int)
     case status(String)
     /// A follow-up is about to run: the session as the previous request left it, and the follow-up's text.
     case followUp(Session, String)
@@ -1110,7 +1112,7 @@ public final class Agent {
             // What Mason finds hands the work back at most once a request.
             var handedBack = false
             // Frames the model was asked to look at in this request, and whether Build it's compare ran (design-live.md).
-            var lookAsked: Set<String> = [], compared = false
+            var lookAsked: [String: Int] = [:], compared = false
             pendingAsk = nil
             noteSuggested = false
             runAnswers.clear()
@@ -1280,12 +1282,13 @@ public final class Agent {
                             continue
                         }
                     }
-                    // Frames this request wrote or changed and the model has not looked at since: one more step, at most
-                    // once per frame per request, as Claude Code's autoVerify does (design-live.md §1).
+                    // Ask once, then allow one more inspection if the model edited a frame after looking.
                     if !session.askOnly, offeredNames.contains("view_design") {
                         let unchecked = DesignChecks.needsLook(session, workspace: workspace, asked: lookAsked)
                         if !unchecked.isEmpty {
-                            lookAsked.formUnion(unchecked)
+                            for path in unchecked {
+                                lookAsked[path] = lookAsked[path] == nil ? (session.design?.checks[path]?.viewed ?? 0) : Int.max
+                            }
                             heldAnswer = reply.text; answered = nil
                             session.messages.append(ChatMessage(role: "user", content: DesignWords.lookAtFrames(unchecked.map { DesignState.name(of: $0) })))
                             persist(session)
@@ -2222,6 +2225,7 @@ public final class Agent {
         let clean = DesignState.normalize(path)
         guard DesignState.isFramePath(clean, root: DesignState.root(workspace)) else { return }
         DesignChecks.wrote(&session, clean)
+        if let design = session.design { emit(.designChecks(design.checks, tick: design.tick)) }
         DesignVersions.save(workspace, frame: clean, content: text, who: "mason", request: session.turns.last?.request ?? "")
     }
 
