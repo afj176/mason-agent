@@ -198,13 +198,36 @@ internal static class UpdatesModelsChecks
             new { tag_name = "b8990", prerelease = false, draft = false, assets = new[] { Asset("b8990", "llama-b8990-bin-win-vulkan-x64.zip") } },
             new { tag_name = "b8980", prerelease = false, draft = false, assets = new[] { Asset("b8980", "llama-b8980-bin-win-cpu-x64.zip"), Asset("b8980", "llama-b8980-bin-win-vulkan-x64.zip"), Asset("b8980", "llama-b8980-bin-win-cuda-12.4-x64.zip") } },
         });
-        var fake = new Fake((_, _) => Status(200, json));
-        using var http = new HttpClient(fake);
-        var cpu = await LlamaRuntime.Latest(http, "cpu", CancellationToken.None);
-        var vulkan = await LlamaRuntime.Latest(http, "vulkan", CancellationToken.None);
-        var cuda = await LlamaRuntime.Latest(http, "cuda-12.4", CancellationToken.None);
-        check(cpu?.Tag == "b8980" && vulkan?.Tag == "b8990" && cuda == null && fake.Seen.All(s => s == "GET /repos/ggml-org/llama.cpp/releases"),
-            "llama.cpp: Latest skips prereleases and releases without the backend's asset (CUDA also needs its cudart archive)");
+        using var list = JsonDocument.Parse(json);
+        var releases = LlamaRuntime.ParseReleases(list.RootElement).ToArray();
+        var cpu = LlamaRuntime.Pick(releases, "cpu");
+        check(cpu?.Tag == "b8980" && LlamaRuntime.Pick(releases, "vulkan")?.Tag == "b8990" && LlamaRuntime.Pick(releases, "cuda-12.4") == null,
+            "llama.cpp: skip unpinned prereleases and releases without the backend's asset (CUDA also needs its cudart archive)");
+        const string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases";
+        const string pointer = "https://github.com/ggml-org/llama.cpp/releases/download/v1.1.1/nightly-tag.txt";
+        var stable = JsonSerializer.Serialize(new { tag_name = "v1.1.1", assets = new[] {
+            new { name = "nightly-tag.txt", size = 7, digest = "sha256:" + Sha("b12977\n"u8.ToArray()), browser_download_url = pointer } } });
+        var nightly = JsonSerializer.Serialize(new { tag_name = "b12977", prerelease = true, draft = false, assets = new[] {
+            Asset("b12977", "llama-b12977-bin-win-cpu-x64.zip"), Asset("b12977", "llama-b12977-bin-win-cuda-13.5-x64.zip"),
+            Asset("b12977", "cudart-llama-bin-win-cuda-13.5-x64.zip") } });
+        async Task<LlamaRelease?> Resolve(string build, string tag = "b12977\n", string backend = "cpu")
+        {
+            using var client = new HttpClient(new Fake((request, _) => request.RequestUri!.AbsoluteUri switch
+            {
+                api + "/latest" => Status(200, stable),
+                pointer => Redirect("https://release-assets.githubusercontent.com/pointer"),
+                "https://release-assets.githubusercontent.com/pointer" => Bytes(Encoding.UTF8.GetBytes(tag)),
+                api + "/tags/b12977" => Status(200, build),
+                _ => throw new Exception("Unexpected llama.cpp URL")
+            }));
+            return await LlamaRuntime.Latest(client, backend, CancellationToken.None);
+        }
+        check((await Resolve(nightly))?.Tag == "b12977" && (await Resolve(nightly, backend: "cuda-13.5"))?.For("cuda-13.5")?.Length == 2 &&
+              await Resolve(nightly, backend: "vulkan") == null, "llama.cpp: resolve the stable release's exact build and backend");
+        check(await Throws<InvalidDataException>(() => Resolve(nightly, "b12978\n")) &&
+              await Resolve(nightly.Replace("b12977", "b12978")) == null && await Resolve(nightly.Replace("false", "true")) == null &&
+              await Resolve(nightly.Replace(sha, new string('z', 64))) == null && await Resolve(nightly.Replace("github.com", "example.com")) == null,
+            "llama.cpp: reject changed pointers, wrong tags, drafts, invalid hashes and foreign assets");
         check(!LlamaRuntime.Outdated(null, cpu) && LlamaRuntime.Outdated(8000, cpu) && !LlamaRuntime.Outdated(8980, cpu) && !LlamaRuntime.Outdated(8000, null),
             "llama.cpp: an unknown build never counts as outdated");
 

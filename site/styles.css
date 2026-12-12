@@ -266,6 +266,7 @@ h4 { font-family: var(--font-display); font-size: 1.05rem; font-weight: 700; lin
   margin: 28px 0 0; padding: 14px 16px; border-radius: 12px;
   background: var(--surface-2); border: 1px solid var(--line); font-size: 0.95rem;
 }
+.note ol { margin: 8px 0 0; padding-left: 1.4em; }
 .all-releases { margin: 18px 0 0; font-weight: 600; }
 
 /* Footer */

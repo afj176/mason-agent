@@ -123,30 +123,66 @@ public static partial class LlamaRuntime
         return File.Exists(System.IO.Path.Combine(folder, "ggml-vulkan.dll")) ? "vulkan" : "cpu";
     }
 
-    public static async Task<LlamaRelease?> Latest(HttpClient http, string backend, CancellationToken ct)
+    static async Task<JsonDocument> ReleaseMetadata(HttpClient http, string path, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20");
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases/" + path);
         request.Headers.UserAgent.ParseAdd("MasonAgent/1.1"); request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException("GitHub release check failed (HTTP " + (int)response.StatusCode + ").");
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        return Pick(ParseReleases(doc.RootElement).ToArray(), backend);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+    }
+
+    public static async Task<LlamaRelease?> Latest(HttpClient http, string backend, CancellationToken ct)
+    {
+        using var latest = await ReleaseMetadata(http, "latest", ct).ConfigureAwait(false);
+        var stable = latest.RootElement;
+        if (Flag(stable, "draft") || Flag(stable, "prerelease")) return null;
+        string version = stable.GetProperty("tag_name").GetString() ?? "";
+        if (TagPattern().IsMatch(version)) return ParseRelease(stable) is { } direct && direct.For(backend) != null ? direct : null;
+
+        // A stable v-tag ships a checksum-protected reference to one numbered prerelease.
+        if (!Regex.IsMatch(version, @"^v[0-9]+\.[0-9]+\.[0-9]+\z")) return null;
+        var pointer = Assets(stable, version).FirstOrDefault(a => a.Name == "nightly-tag.txt" && a.Size <= 32);
+        if (pointer == null) return null;
+        using var bytes = new MemoryStream();
+        await Download(http, pointer, bytes, _ => { }, ct).ConfigureAwait(false);
+        string tag = Encoding.UTF8.GetString(bytes.ToArray()).Trim();
+        if (!TagPattern().IsMatch(tag)) throw new IOException("The stable llama.cpp release references an invalid build.");
+        using var build = await ReleaseMetadata(http, "tags/" + tag, ct).ConfigureAwait(false);
+        return ParseRelease(build.RootElement) is { } found && found.Tag == tag && found.For(backend) != null ? found : null;
+    }
+
+    static bool Flag(JsonElement release, string name) => release.TryGetProperty(name, out var flag) && flag.GetBoolean();
+
+    static IEnumerable<LlamaAsset> Assets(JsonElement release, string tag)
+    {
+        foreach (var item in release.GetProperty("assets").EnumerateArray())
+        {
+            string name = item.GetProperty("name").GetString() ?? "";
+            long size = item.GetProperty("size").GetInt64();
+            string url = $"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}";
+            if (size <= 0 || item.GetProperty("browser_download_url").GetString() != url ||
+                !item.TryGetProperty("digest", out var digest) || digest.ValueKind != JsonValueKind.String ||
+                digest.GetString() is not { Length: 71 } hash || !hash.StartsWith("sha256:", StringComparison.Ordinal) ||
+                !hash[7..].All(char.IsAsciiHexDigit)) continue;
+            yield return new(name, size, hash[7..].ToLowerInvariant(), new Uri(url));
+        }
+    }
+
+    static LlamaRelease? ParseRelease(JsonElement release)
+    {
+        string tag = release.GetProperty("tag_name").GetString() ?? "";
+        var match = TagPattern().Match(tag);
+        if (!match.Success || Flag(release, "draft")) return null;
+        var published = release.TryGetProperty("published_at", out var p) && p.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.MinValue;
+        return new(int.Parse(match.Groups[1].Value), tag, published, new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + tag), Assets(release, tag).ToArray(), Flag(release, "prerelease"));
     }
 
     public static IEnumerable<LlamaRelease> ParseReleases(JsonElement releases)
     {
-        foreach (var r in releases.EnumerateArray())
-        {
-            var tag = r.GetProperty("tag_name").GetString() ?? "";
-            var m = TagPattern().Match(tag); if (!m.Success || r.TryGetProperty("draft", out var d) && d.GetBoolean()) continue;
-            var assets = r.GetProperty("assets").EnumerateArray().Select(a =>
-            {
-                var digest = a.TryGetProperty("digest", out var dg) && dg.ValueKind == JsonValueKind.String ? dg.GetString() ?? "" : "";
-                return new LlamaAsset(a.GetProperty("name").GetString() ?? "", a.GetProperty("size").GetInt64(), digest.StartsWith("sha256:", StringComparison.Ordinal) ? digest[7..].ToLowerInvariant() : "", new Uri(a.GetProperty("browser_download_url").GetString()!));
-            }).Where(a => a.Sha256.Length == 64 && a.Url.Scheme == "https" && a.Url.Host == "github.com" && a.Url.AbsolutePath.StartsWith("/ggml-org/llama.cpp/releases/download/" + tag + "/", StringComparison.Ordinal)).ToArray();
-            yield return new(int.Parse(m.Groups[1].Value), tag, r.TryGetProperty("published_at", out var p) && p.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.MinValue, new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + tag), assets, r.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True);
-        }
+        foreach (var release in releases.EnumerateArray())
+            if (ParseRelease(release) is { } parsed) yield return parsed;
     }
 
     /// <summary>Downloads, verifies and unpacks a release into Mason's runtime folder. Returns the new llama-server.exe.</summary>
@@ -161,7 +197,8 @@ public static partial class LlamaRuntime
             foreach (var asset in assets)
             {
                 var zip = System.IO.Path.Combine(staging, asset.Name);
-                await Download(http, asset, zip, progress, ct).ConfigureAwait(false);
+                await using (var output = new FileStream(zip, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, true))
+                    await Download(http, asset, output, progress, ct).ConfigureAwait(false);
                 progress("Unpacking " + asset.Name + "…");
                 Extract(zip, staging);
                 File.Delete(zip);
@@ -181,7 +218,7 @@ public static partial class LlamaRuntime
         catch { try { Directory.Delete(staging, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } throw; }
     }
 
-    static async Task Download(HttpClient http, LlamaAsset asset, string file, Action<string> progress, CancellationToken ct)
+    static async Task Download(HttpClient http, LlamaAsset asset, Stream output, Action<string> progress, CancellationToken ct)
     {
         var uri = asset.Url;
         for (int hops = 0; ; hops++)
@@ -193,9 +230,8 @@ public static partial class LlamaRuntime
             if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } next) { uri = next.IsAbsoluteUri ? next : new Uri(uri, next); continue; }
             if (!response.IsSuccessStatusCode) throw new IOException("Download failed (HTTP " + (int)response.StatusCode + ").");
             await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            await using var output = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, true);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[1 << 20]; long total = 0; int read; var shown = DateTime.MinValue;
+            var buffer = new byte[Math.Min(asset.Size, 1 << 20)]; long total = 0; int read; var shown = DateTime.MinValue;
             while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
                 total += read; if (total > asset.Size) throw new IOException("Download is larger than the release declares.");
@@ -272,7 +308,7 @@ public static partial class LlamaRuntime
             var have = await Inspect(server!, ct).ConfigureAwait(false);
             saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend);
         }
-        catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
             if (ct.IsCancellationRequested) throw;
             saved = saved with { Checked = at };
@@ -298,5 +334,5 @@ public static partial class LlamaRuntime
     static readonly IReadOnlySet<string> EmptyNames = new HashSet<string>();
 
     [GeneratedRegex(@"build[:\s]+(\d+)")] private static partial Regex BuildPattern();
-    [GeneratedRegex(@"^b(\d+)$")] private static partial Regex TagPattern();
+    [GeneratedRegex(@"^b([0-9]{1,9})\z")] private static partial Regex TagPattern();
 }

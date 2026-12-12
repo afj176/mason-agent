@@ -5347,6 +5347,43 @@ static void test_updates_and_models() {
     const auto picked = llama::parse_releases(listing, "bin-ubuntu-x64.tar.gz");
     CHECK(picked && picked->tag == "b10100" && picked->sha256 == std::string(64, 'd') && picked->size == 7 && picked->page == "https://github.com/ggml-org/llama.cpp/releases/tag/b10100");
     CHECK(!llama::parse_releases(listing, "bin-ubuntu-vulkan-x64.tar.gz") && !llama::parse_releases("junk", "x"));
+    // Stable releases point to exactly one numbered build, even when GitHub labels it a prerelease.
+    const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
+    const std::string downloads = "https://github.com/ggml-org/llama.cpp/releases/download/";
+    const std::string pointer = downloads + "v1.1.1/nightly-tag.txt";
+    const std::string name = "llama-b12977-bin-ubuntu-x64.tar.gz";
+    json stable = {{"tag_name", "v1.1.1"}, {"assets", json::array({{
+        {"name", "nightly-tag.txt"}, {"size", 7}, {"browser_download_url", pointer},
+        {"digest", "sha256:309288df91dc128bd9512ef5e754a11c08f2adf3fc2b9dbd5da345f1a666b847"}}})}};
+    json nightly = {{"tag_name", "b12977"}, {"prerelease", true}, {"assets", json::array({{
+        {"name", name}, {"size", 23770604}, {"browser_download_url", downloads + "b12977/" + name},
+        {"digest", "sha256:" + std::string(64, 'a')}}})}};
+    auto resolve = [&](const std::string& text = "b12977\n", const std::string& suffix = "bin-ubuntu-x64.tar.gz") {
+        return llama::resolve_release(suffix, [&](const std::string& url, int64_t size) {
+            if (url == api + "latest" && size == 0) return stable.dump();
+            if (url == pointer && size == 7) return text;
+            if (url == api + "tags/b12977" && size == 0) return nightly.dump();
+            CHECK(false);
+            return std::string{};
+        });
+    };
+    CHECK(resolve().asset == name);
+    CHECK_THROWS(resolve("b12978\n"));
+    CHECK_THROWS(resolve("b12977\n", "bin-ubuntu-vulkan-x64.tar.gz"));
+    nightly["draft"] = true;
+    CHECK_THROWS(resolve());
+    nightly["draft"] = false;
+    const auto original_build = nightly;
+    nightly["tag_name"] = "b12978";
+    nightly["assets"][0]["name"] = "llama-b12978-bin-ubuntu-x64.tar.gz";
+    nightly["assets"][0]["browser_download_url"] = downloads + "b12978/llama-b12978-bin-ubuntu-x64.tar.gz";
+    CHECK_THROWS(resolve());
+    nightly = original_build;
+    nightly["assets"][0]["digest"] = "sha256:bad";
+    CHECK_THROWS(resolve());
+    nightly = original_build;
+    stable["assets"][0]["browser_download_url"] = "https://example.com/nightly-tag.txt";
+    CHECK_THROWS(resolve());
     // The daily check, cached beside update-check.json; only a managed build with a known number is ever outdated.
     int llama_asked = 0;
     const llama::CheckState runtime_state = llama::check(box.home, false, 1'900'000'000, [&] { llama_asked++; return picked; });

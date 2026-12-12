@@ -117,46 +117,69 @@ public enum LlamaRuntime {
         public init(tag: String, asset: String, url: URL, size: Int64, sha256: String?) { self.tag = tag; self.asset = asset; self.url = url; self.size = size; self.sha256 = sha256 }
     }
 
-    /// The releases that have a build for this computer, newest build first. Drafts and prereleases are skipped, and an
-    /// asset counts only from ggml-org's own download path for that tag, with a well-formed SHA-256 when one is given.
+    /// A directly published build, or the exact nightly named by a stable release.
+    private static func buildRelease(_ release: [String: Any], suffix: String, pinnedTag: String? = nil) -> Release? {
+        guard let tag = release["tag_name"] as? String, tag.range(of: #"^b[0-9]{1,9}\z"#, options: .regularExpression) != nil,
+              release["draft"] as? Bool != true,
+              pinnedTag.map({ tag == $0 }) ?? (release["prerelease"] as? Bool != true) else { return nil }
+        let name = "llama-\(tag)-\(suffix)"
+        guard let asset = verifiedAsset(in: release, tag: tag, name: name) else { return nil }
+        return Release(tag: tag, asset: name, url: asset.url, size: asset.size, sha256: asset.sha)
+    }
+
+    private static func verifiedAsset(in release: [String: Any], tag: String, name: String) -> (url: URL, size: Int64, sha: String)? {
+        let link = "https://github.com/ggml-org/llama.cpp/releases/download/\(tag)/\(name)"
+        guard let assets = release["assets"] as? [[String: Any]],
+              let asset = assets.first(where: { $0["name"] as? String == name && $0["browser_download_url"] as? String == link }),
+              let url = URL(string: link), let size = asset["size"] as? Int64, size > 0,
+              let digest = asset["digest"] as? String, digest.hasPrefix("sha256:") else { return nil }
+        let hex = digest.dropFirst(7)
+        guard hex.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return (url, size, hex.lowercased())
+    }
+
+    /// Older releases published their binaries directly under stable b-number tags.
     public static func releases(from data: Data, suffix: String = assetSuffix) -> [Release] {
         guard let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        var found: [Release] = []
-        for release in list {
-            guard let tag = release["tag_name"] as? String, buildNumber(tag) != nil,
-                  release["draft"] as? Bool != true, release["prerelease"] as? Bool != true else { continue }
-            for asset in release["assets"] as? [[String: Any]] ?? [] {
-                guard let name = asset["name"] as? String, name == "llama-\(tag)-\(suffix)", let link = asset["browser_download_url"] as? String,
-                      let url = URL(string: link), url.scheme == "https", url.host == "github.com",
-                      url.path == "/ggml-org/llama.cpp/releases/download/\(tag)/\(name)" else { continue }
-                var sha: String?
-                if let digest = asset["digest"] as? String, digest.hasPrefix("sha256:") {
-                    let hex = String(digest.dropFirst(7)).lowercased()
-                    guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else { continue }
-                    sha = hex
-                }
-                found.append(Release(tag: tag, asset: name, url: url, size: (asset["size"] as? NSNumber)?.int64Value ?? 0, sha256: sha))
-                break
-            }
-        }
-        return found.sorted { ($0.build ?? 0) > ($1.build ?? 0) }
+        return list.compactMap { buildRelease($0, suffix: suffix) }.sorted { ($0.build ?? 0) > ($1.build ?? 0) }
     }
 
-    static var releasesRequest: URLRequest {
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")!)
-        request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 15
-        return request
-    }
-
-    /// The newest release with a build for this computer.
     public static func latest(fetch: UpdateCheck.Fetch? = nil) async throws -> Release {
-        let data: Data
-        if let fetch { data = try await fetch(releasesRequest) } else { data = try await Net.data(releasesRequest) }
-        guard (try? JSONSerialization.jsonObject(with: data)) is [[String: Any]] else { throw MasonError("GitHub did not return the llama.cpp releases.") }
-        guard let newest = releases(from: data).first else { throw MasonError("No recent llama.cpp release has a build for this computer (\(assetSuffix)).") }
-        return newest
+        try await latest(suffix: assetSuffix, fetch: fetch ?? { try await Net.data($0) })
+    }
+
+    /// Stable v-tags carry nightly-tag.txt. Only that numbered build can bypass the prerelease filter.
+    static func latest(suffix: String, fetch: UpdateCheck.Fetch) async throws -> Release {
+        func get(_ url: URL) async throws -> Data {
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
+            if url.host == "api.github.com" { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
+            return try await fetch(request)
+        }
+        let api = URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases")!
+        let data = try await get(api.appendingPathComponent("latest"))
+        guard let stable = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              stable["draft"] as? Bool != true, stable["prerelease"] as? Bool != true,
+              let version = stable["tag_name"] as? String else { throw MasonError("GitHub did not return a stable llama.cpp release.") }
+        if let direct = buildRelease(stable, suffix: suffix) { return direct }
+        guard version.range(of: #"^v[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
+              let pointer = verifiedAsset(in: stable, tag: version, name: "nightly-tag.txt"), pointer.size <= 32 else {
+            throw MasonError("The stable llama.cpp release has no verified build reference for this computer (\(suffix)).")
+        }
+        let bytes = try await get(pointer.url)
+        var hash = Sha256()
+        hash.update(bytes)
+        let tag = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard bytes.count == pointer.size, hash.hex() == pointer.sha,
+              tag.range(of: #"^b[0-9]{1,9}\z"#, options: .regularExpression) != nil else {
+            throw MasonError("Could not verify the llama.cpp build reference for \(version).")
+        }
+        let metadata = try await get(api.appendingPathComponent("tags").appendingPathComponent(tag))
+        guard let build = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
+              let result = buildRelease(build, suffix: suffix, pinnedTag: tag) else {
+            throw MasonError("llama.cpp \(version) points to \(tag), but it has no verified \(suffix) download.")
+        }
+        return result
     }
 
     /// A folder name for a release that is not in use: the tag, or the tag with -2, -3… when a build is already there.

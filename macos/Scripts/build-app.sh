@@ -58,8 +58,7 @@ pkgbuild --analyze --root "$ROOT/Applications" "$ROOT/component.plist" >/dev/nul
 mkdir -p "$ROOT/packages" "$ROOT/resources"
 pkgbuild --root "$ROOT/Applications" --component-plist "$ROOT/component.plist" --install-location /Applications --scripts "$ROOT/scripts" \
   --identifier site.masonagent.MasonAgent --version "$VERSION" "$ROOT/packages/MasonAgent-component.pkg"
-# The installer people open: the component package with a background (the welcome pose) and Welcome and
-# Summary pages (the installed pose), described by Packaging/Installer/Distribution.xml.
+# Keep artwork in the sidebar background. Installer can show a broken image for inline PNGs in Summary.
 cp Packaging/Installer/background.png Packaging/Installer/welcome.html Packaging/Installer/conclusion.html "$ROOT/resources/"
 sed "s/__VERSION__/$VERSION/g" Packaging/Installer/Distribution.xml > "$ROOT/Distribution.xml"
 productbuild --distribution "$ROOT/Distribution.xml" --resources "$ROOT/resources" --package-path "$ROOT/packages" \
