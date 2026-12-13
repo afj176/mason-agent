@@ -150,6 +150,15 @@ public enum ModelsWords {
 
 /// The job a model file has on the Library tab.
 public enum LibraryJob: String, CaseIterable, Equatable {
+    public var workspaceLabel: String {
+        switch self {
+        case .code: return "Code"
+        case .codeAndPages: return "Code + vision"
+        case .search: return "Code search"
+        case .pages: return "Vision"
+        case .notForMason: return "Unknown"
+        }
+    }
     case code = "Writes code", pages = "Looks at pages", codeAndPages = "Code and pages", search = "Searches code", notForMason = "Not for Mason"
 
     /// True when the model counts under a filter.
@@ -639,12 +648,13 @@ public struct AbilityRow: Equatable {
 public enum AbilityTable {
     public static func rows(declared: DeclaredAbilities?, readsImages: Bool, record: ModelRecord?) -> [AbilityRow] {
         let coding = record?.jobs.coding ?? ModelRecord.Coding()
-        let toolsUsed = (record?.tools.values.reduce(0) { $0 + $1.ok + $1.failed }) ?? 0
+        let toolsUsed = record?.tools.values.reduce(0) { $0 + $1.ok } ?? 0
+        let failed = record?.tools.values.contains { $0.failed > 0 } ?? false
         let peak = record?.contexts.values.map(\.peakPromptTokens).max() ?? 0
         let looks = record?.jobs.visual ?? ModelRecord.Visual()
         func said(_ value: Bool?) -> String { value == true ? "declared" : value == false ? "not declared" : "—" }
         var rows = [
-            AbilityRow(ability: "Calls tools", declared: said(declared?.toolCalls), proven: toolsUsed > 0 ? "proven · \(coding.runs) runs" : "not yet used"),
+            AbilityRow(ability: "Calls tools", declared: said(declared?.toolCalls), proven: toolsUsed > 0 ? "proven · \(coding.runs) runs" : failed ? "no successes" : "not yet used"),
             AbilityRow(ability: "Finishes coding requests", declared: "—", proven: coding.runs > 0 ? "\(coding.completed) of \(coding.runs)" : "not yet used"),
             AbilityRow(ability: "Long context", declared: declared?.contextTrain.map { ModelsWords.k($0) + " declared" } ?? "—", proven: peak > 0 ? "proven to \(max(1, peak / 1000))k" : "not yet used"),
             AbilityRow(ability: "Thinking", declared: said(declared?.reasoning), proven: coding.runs > 0 ? "—" : "not yet used"),

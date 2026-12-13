@@ -8,8 +8,8 @@ using Mason.Code;
 namespace Mason;
 
 /// <summary>
-/// The Models page (docs/design/models-page.md, boards M1–M5): a header with five tabs — In use, Picks for this PC,
-/// Library, Discover, Engines — over the tab bodies. The page reads what the library closure in
+/// One workspace for the running model and local files. Existing navigation targets open focused
+/// sheets over that workspace. The page reads the library state through
 /// MainWindow.ModelLibrary.cs knows (models found, memory profiles, declarations, records, the GPU reading) through
 /// <see cref="ModelsHost"/>, and starts, stops and sets up models through the same code paths as before. Earlier panels
 /// that keep working as they are (runtime setup, connection editor, model folders) open over the page from the tab that
@@ -47,9 +47,41 @@ public sealed partial class MainWindow
 
     FrameworkElement BuildModelsPage(ModelsHost h, FrameworkElement classic)
     {
-        int tab = 0;
-        string? setupPath = null;
-        int origin = 0;
+        int tab = 0, libraryPage = 0, pageSize = 6, picksPage = 0, searchPage = 0, filePage = 0;
+        string? setupPath = null, selectedPick = null;
+        CancellationTokenSource? testCancel = null;
+        LocalModel[]? captureModels = null;
+        bool classicOpen = false;
+        bool Compact() => root.ActualWidth is > 0 and < 1180;
+        static int ClampPage(int page, int count, int size) => Math.Clamp(page, 0, Math.Max(0, count - 1) / size);
+        UIElement Pager(int page, int count, int size, Action<int> change, Action<int>? resize = null)
+        {
+            int last = Math.Max(0, count - 1) / size;
+            var buttons = Across(5);
+            if (resize != null)
+            {
+                var sizes = new[] { 6, 12, 24 };
+                var sizeBox = new ComboBox { ItemsSource = sizes.Select(n => $"{n} per page").ToArray(), SelectedIndex = Array.IndexOf(sizes, size), MinHeight = 28, Height = 28, FontSize = 12 };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sizeBox, "Models per page");
+                sizeBox.SelectionChanged += (_, _) => { if (sizeBox.SelectedIndex >= 0) resize(sizes[sizeBox.SelectedIndex]); };
+                buttons.Children.Add(sizeBox);
+            }
+            if (last > 0)
+            {
+                void Add(string text, int index)
+                {
+                    var button = Act(text, () => change(index));
+                    button.MinWidth = 30; button.Padding = new Thickness(6,0,6,0);
+                    button.IsEnabled = index >= 0 && index <= last && index != page;
+                    buttons.Children.Add(button);
+                }
+                Add("‹", page - 1);
+                int first = Math.Max(0, Math.Min(page - 2, last - 4));
+                for (int n = first; n <= Math.Min(last, first + 4); n++) Add((n + 1).ToString(), n);
+                Add("›", page + 1);
+            }
+            return Columns("* auto", 8, Txt($"{(count == 0 ? 0 : page * size + 1)}–{Math.Min(count, (page + 1) * size)} of {count}",12,Ink.Muted), buttons);
+        }
         var drafts = new Dictionary<string, (int Context, bool Gpu, ThinkingMode Thinking)>(StringComparer.OrdinalIgnoreCase);
         var cacheDrafts = new Dictionary<string, CachePlan>();
         var rememberSetup = true;
@@ -64,7 +96,7 @@ public sealed partial class MainWindow
         double systemGiB = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / GiB;
         PcMemory Pc() => PcMemory.From(h.Gpu(), systemGiB, llamaBuild?.Backend ?? "");
         ServedModel[] Live() => modelServing.Running.Where(s => s.Owner.IsRunning).ToArray();
-        ServedModel? LiveFor(LocalModel m) => Live().FirstOrDefault(s => s.Model.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase));
+        ServedModel? LiveFor(LocalModel m) => inUsePreview?.Model.Path == m.Path ? inUsePreview : Live().FirstOrDefault(s => s.Model.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase));
         HashSet<string> hidden;
         try { hidden = new(Store.Read<List<string>>("hidden-models.json") ?? [], StringComparer.OrdinalIgnoreCase); } catch { hidden = new(StringComparer.OrdinalIgnoreCase); }
 
@@ -74,65 +106,73 @@ public sealed partial class MainWindow
             double? Need(int t) => ModelsPage.NeededGiB(profile, t) ?? ModelsPage.NeededGiB(m.Bytes, t);
             var folder = Path.GetDirectoryName(m.Path);
             var projector = h.Models().FirstOrDefault(x => x.Role == AgentRole.Projector && string.Equals(Path.GetDirectoryName(x.Path), folder, StringComparison.OrdinalIgnoreCase));
-            return new(m, ModelsPage.Job(m, about?.Merged, about?.Specialty), about?.Merged, about?.Specialty, h.Record(m), profile,
+            var declared = inUsePreview?.Model.Path == m.Path ? new ModelDeclaration { ToolCalls = true, Thinks = true } : about?.Merged;
+            return new(m, ModelsPage.Job(m, declared, about?.Specialty), declared, about?.Specialty, h.Record(m), profile,
                 profile == null ? ModelsPage.Fit(Need, m.Bytes, pc) : ModelsPage.Fit(profile, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext), ModelPickState(m), projector);
         }
-        ModelItem[] Items() => h.Models().Where(m => !hidden.Contains(m.Path)).Select(Info).ToArray();
+        ModelItem[] Items() => (captureModels ?? h.Models()).Where(m => !hidden.Contains(m.Path)).Select(Info).ToArray();
 
         // ---- frame ------------------------------------------------------------------------------------------------
         var body = new Grid { VerticalAlignment = VerticalAlignment.Top };
         var bodyScroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(32, 24, 32, 24) };
-        var tabRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 22 };
+
         var chipHost = new ContentControl { VerticalAlignment = VerticalAlignment.Center };
         var downloadsList = new StackPanel { Spacing = 14, Width = 400 };
         var downloadsFlyout = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight, Content = downloadsList };
-        var downloadsButton = new Button { Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(14), Flyout = downloadsFlyout };
+        var downloadsButton = new Button { Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), Flyout = downloadsFlyout };
         var overlay = new Grid { Visibility = Visibility.Collapsed };
         var title = Txt("Models", 20, strong: true);
-        var headerGrid = Columns("auto auto *  auto", 28, title, tabRow, new Border(), chipHost);
-        var header = Painted(new Border { Child = headerGrid, Padding = new Thickness(32, 14, 32, 0), BorderThickness = new Thickness(0, 0, 0, 1) }, (b, dark) => b.BorderBrush = InkBrush(Ink.Hair, dark));
         var page = new Grid();
         page.RowDefinitions.Add(new() { Height = GridLength.Auto }); page.RowDefinitions.Add(new() { Height = GridLength.Auto }); page.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        page.Children.Add(header); Grid.SetRow(h.Status, 1); page.Children.Add(h.Status); Grid.SetRow(bodyScroll, 2); page.Children.Add(bodyScroll);
-        Grid.SetRowSpan(overlay, 3); page.Children.Add(overlay);
+        Grid.SetRowSpan(overlay, 3);
 
         // An earlier panel over the page, closed with Close or Escape.
         var overlayTitle = Txt("", 17, strong: true);
         var overlayBody = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         var overlayGrid = new Grid { RowSpacing = 12 }; overlayGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); overlayGrid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        void CloseOverlay() { overlay.Visibility = Visibility.Collapsed; overlayBody.Content = null; Show(); }
-        overlayGrid.Children.Add(Columns("* auto", 8, overlayTitle, Act("Close", CloseOverlay))); Grid.SetRow(overlayBody, 1); overlayGrid.Children.Add(overlayBody);
+        void CloseOverlay()
+        {
+            if (setupPath != null) { drafts.Remove(setupPath); cacheDrafts.Remove(setupPath); }
+            setupPath = null; classicOpen = false; tab = 0; overlayBody.Content = null; Show();
+        }
+        var closeSheet = Act("Close", () => { });
+        overlayGrid.Children.Add(Columns("* auto", 8, overlayTitle, closeSheet)); Grid.SetRow(overlayBody, 1); overlayGrid.Children.Add(overlayBody);
         var overlayPanel = Panel(overlayGrid, new Thickness(20), 12); overlayPanel.Margin = new Thickness(32, 24, 32, 24);
+        var enginesButton = Act("Engines", () => { });
+        var findButton = Act("Find models", () => { }, true, 30);
+        var headerGrid = Columns("* auto auto auto", 8, title, enginesButton, chipHost, findButton);
+        closeSheet.Click += (_,_) => CloseOverlay();
+        enginesButton.Click += (_,_) => { tab = 4; Show(); };
+        findButton.Click += (_,_) => { tab = 1; Show(); };
+        var header = Painted(new Border { Child = headerGrid, Padding = new Thickness(24, 9, 24, 9), BorderThickness = new Thickness(0, 0, 0, 1) }, (b, dark) => b.BorderBrush = InkBrush(Ink.Hair, dark));
+        page.Children.Add(header); Grid.SetRow(h.Status, 1); page.Children.Add(h.Status); Grid.SetRow(bodyScroll, 2); page.Children.Add(bodyScroll);
+        page.Children.Add(overlay);
         overlay.Children.Add(new Border { Background = new SolidColorBrush(Windows.UI.Color.FromArgb(75, 0, 0, 0)) }); overlay.Children.Add(overlayPanel);
         overlay.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Escape) { e.Handled = true; CloseOverlay(); } };
         void Open(string name, int classicPage)
         {
+            classicOpen = true;
+            overlayPanel.VerticalAlignment = VerticalAlignment.Stretch;
+            overlayPanel.MaxWidth = double.PositiveInfinity;
+            overlayPanel.MaxHeight = double.PositiveInfinity;
             overlayTitle.Text = name; overlayBody.Content = classic; overlay.Visibility = Visibility.Visible; h.Classic(classicPage);
             if (classicPage == -1) h.OpenLocations();
         }
 
-        void Tabs()
+        void Present(string title, UIElement content, bool tray = false, double width = 680)
         {
-            tabRow.Children.Clear();
-            int count = Items().Count(i => i.Job != ModelJob.Companion);
-            for (int i = 0; i < ModelsPage.Tabs.Length; i++)
+            overlayTitle.Text = title;
+            overlayPanel.MaxWidth = width;
+            overlayPanel.VerticalAlignment = tray ? VerticalAlignment.Bottom : VerticalAlignment.Center;
+            overlayPanel.MaxHeight = Math.Max(340, (page.ActualHeight > 0 ? page.ActualHeight : 900) - 52);
+            overlayBody.Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            if (overlay.Visibility != Visibility.Visible)
             {
-                int at = i; bool on = i == tab;
-                var label = Txt(ModelsPage.Tabs[i], 13, on ? Ink.Text : Ink.Muted, strong: on);
-                var inner = Across(6, label);
-                if (i == 2 && count > 0) inner.Children.Add(Txt(count.ToString(CultureInfo.InvariantCulture), 12, Ink.Faint));
-                if (i == 4 && (RuntimeUpdateAvailable)) inner.Children.Add(Spot(Ink.Accent));
-                var face = Painted(new Border { Child = inner, Height = 36, BorderThickness = new Thickness(0, 0, 0, 2) }, (b, dark) => b.BorderBrush = on ? InkBrush(Ink.Accent, dark) : new SolidColorBrush(Microsoft.UI.Colors.Transparent));
-                var button = new Button { Content = face, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), MinHeight = 0 };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, ModelsPage.Tabs[i] + (i == 2 ? " " + count : "") + (on ? ", selected" : ""));
-                button.Click += (_, _) => { tab = at; Show(); };
-                tabRow.Children.Add(button);
+                overlay.Visibility = Visibility.Visible;
+                overlay.DispatcherQueue.TryEnqueue(() => closeSheet.Focus(FocusState.Programmatic));
             }
-            DownloadsButton();
         }
-        // models-page.md frame: the header's Downloads button, on every tab, while any download exists. While one runs it
-        // is the progress chip; otherwise it says what waits ("Downloads · 2 paused", "Ready · <name>"). It opens the
-        // Downloads flyout, which lists every download with its own actions.
+        overlayGrid.TabFocusNavigation = Microsoft.UI.Xaml.Input.KeyboardNavigationMode.Cycle;
         ModelDownload[] Queue() => downloadsPreview ?? modelDownloads?.Snapshot() ?? [];
         void DownloadsButton()
         {
@@ -176,36 +216,61 @@ public sealed partial class MainWindow
         }
         void Show()
         {
-            Tabs(); if (picksState == null && modelHub != null) _ = LoadPicks();
+            DownloadsButton();
+            foreach (var control in headerGrid.Children.OfType<Control>()) control.IsEnabled = testRunning == null;
+            if (classicOpen) return;
             body.Children.Clear();
+            overlay.Visibility = Visibility.Collapsed;
+            overlayBody.Content = null;
             try
             {
-                body.Children.Add(tab switch { 0 => InUse(), 1 => Picks(), 2 => Library(), 3 => Discover(), _ => Engines() });
+                var runningCard = new ContentControl { Content = InUse(), HorizontalContentAlignment = HorizontalAlignment.Stretch, IsEnabled = testRunning == null };
+                body.Children.Add(Down(22, runningCard, Library()));
+                if (tab == 1) Present("Find models", Picks(), true, 1220);
+                else if (tab == 3) Present("Find models", Discover(), true, 1220);
+                else if (tab == 4) Present("Engines & connections", Engines(), false, 1120);
+                else if (tab == 5 && Items().FirstOrDefault(i => i.Model.Path == librarySelected) is { } item)
+                    Present("Model details", Detail(item, Items(), ManagedDownload(item.Model)));
+                else if (setupPath != null && Items().FirstOrDefault(i => i.Model.Path == setupPath) is { } candidate && modelServing.Starting == null)
+                {
+                    var current = inUsePreview ?? Live().FirstOrDefault(s => s.Model.Task == "Chat");
+                    Present(current == null ? "Load model" : current.Model.Path == setupPath ? "Launch settings" : "Switch model", SetupCard(candidate, current), false, 720);
+                }
             }
-            catch (Exception e) { body.Children.Add(Wrapped("This tab couldn't be drawn: " + e.Message, 13, Ink.Bad)); }
+            catch (Exception e) { body.Children.Clear(); body.Children.Add(Wrapped("Models couldn't be drawn: " + e.Message, 13, Ink.Bad)); }
         }
-        selectModelsTab = i => { tab = Math.Clamp(i, 0, 4); if (overlay.Visibility == Visibility.Visible) { overlay.Visibility = Visibility.Collapsed; overlayBody.Content = null; } Show(); };
-        // Earlier sections map to tabs: 0 library, 1 running, 2 runtimes, 3 discover, 4 downloads, 5 connections.
+        selectModelsTab = i => { classicOpen = false; setupPath = null; tab = Math.Clamp(i, 0, 4); Show(); };
         selectModelView = old => selectModelsTab(old switch { 0 => 2, 1 => 0, 2 => 4, 3 or 4 => 3, 5 => 4, _ => 0 });
-        refreshModelsPage = () => { if (overlay.Visibility != Visibility.Visible) Show(); else Tabs(); };
+        refreshModelsPage = Show;
         findOnHub = query => { discoverQuery = query; discoverFound = null; selectModelsTab(3); _ = Search(); };
         discoverRole = role => { discoverJob = role switch { 1 => 0, 2 => 1, 3 => 2, _ => 3 }; selectModelsTab(3); _ = Search(); };
         // Design review only (MASON_UI_CAPTURE): the In use card for a stand-in loaded model that declares thinking, so
         // the Thinking select is captured without starting a model server. Nothing runs and nothing is saved.
         if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
-            extraCaptures.Add(("models-inuse-thinking", () =>
+        {
+            foreach (var shot in new[] { "models-inuse-thinking", "models-switch", "models-details" })
+            extraCaptures.Add((shot, () =>
             {
                 var stand = new LocalModel("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M", @"C:\models\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", "capture", "GGUF", "Chat", 18L << 30, "") { Role = AgentRole.Implementer, Architecture = "qwen3moe" };
                 inUsePreview = new ServedModel(Guid.Empty, stand, new AiEndpointProfile { Name = "capture", Endpoint = "http://127.0.0.1:18310/", Model = "capture", ManagedCapability = AiCapability.Chat, PlanningOnlyThinking = true },
                     new PreviewHost(), "", new ModelLaunchOptions(16384).With(ThinkingMode.Planning));
+                LocalModel Example(string name, int size) => new(name, @"C:\models\" + name + ".gguf", "Local models", "GGUF", "Chat", size * (1L << 20), "") { Role = AgentRole.Implementer };
+                chipPreview = (ChipState.Ready, "Qwen3-Coder-30B · local");
+                titleModelShown = ""; UpdateTitleModel();
+                captureModels = [stand, Example("Qwen3.5-4B-Q8_0", 4915), Example("Inkling-2-Mini-IQ4_NL", 7987),
+                    Example("Qwen3-4B-Instruct-Q8_0",4096), Example("Gemma-3-1B-IT-Q8_0",1024), Example("Qwen2.5-Coder-7B-Q5_K_M",5837), Example("Qwen3.5-2B-Q8_0",2560)];
                 Navigate("Models and connections"); selectModelsTab(0);
+                if (shot == "models-switch") { setupPath = captureModels[1].Path; Show(); }
+                if (shot == "models-details") { librarySelected = captureModels[1].Path; tab = 5; Show(); }
             }));
+        }
         // Design review only: Discover on a repository with many quants (read from Hugging Face while the earlier screens
         // are captured), with stand-in downloads in the queue, and the header's Downloads flyout open. Nothing downloads.
         if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
         {
             const string Sample = "unsloth/Qwen3.8-27B-GGUF";
-            if (modelHub != null) _ = PrefetchSample();
+            var only = Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_ONLY");
+            if (modelHub != null && (string.IsNullOrEmpty(only) || only.Contains("models-discover") || only.Contains("models-downloads"))) _ = PrefetchSample();
             async Task PrefetchSample() { discoverQuery = "Qwen3.8-27B"; discoverJob = 3; await Search(); discoverSelected = Sample; discoverRepo = null; await Inspect(Sample); }
             ModelDownload Stand(string quant, long size, string state, double share, double rate = 0) => new()
             {
@@ -222,13 +287,14 @@ public sealed partial class MainWindow
         }
 
         // ---- shared rows ------------------------------------------------------------------------------------------
+
         FrameworkElement Section(string heading, string? caption, UIElement content, UIElement? right = null)
         {
             var top = Columns("* auto", 12, caption == null ? Txt(heading, 15, strong: true) : Down(2, Txt(heading, 15, strong: true), Txt(caption, 12, Ink.Muted)), right ?? new Border());
             return Down(10, top, content);
         }
         Grid TableHead(string widths, params string[] labels) => Columns(widths, 12, labels.Select(l => (UIElement)Caps(l)).ToArray());
-        string StateWord(ModelItem i) => LiveFor(i.Model) != null ? "● Ready" : "";
+
         Ink FitInk(PcFitKind fit) => fit switch { PcFitKind.OnGraphicsCard or PcFitKind.Tiny => Ink.Good, PcFitKind.JustFits or PcFitKind.GraphicsAndMemory => Ink.Warn, PcFitKind.TooLarge => Ink.Bad, _ => Ink.Muted };
         async Task Load(LocalModel m, bool pages = false)
         {
@@ -236,8 +302,7 @@ public sealed partial class MainWindow
             if (!pages && m.Task == "Chat" && ModelsPage.Codes(Info(m).Job))
             {
                 setupPath = m.Path;
-                origin = tab;
-                selectModelsTab?.Invoke(0);
+                tab = 0; Show();
                 return;
             }
             await h.Start(m, null, null, null, null, null); Show();
@@ -269,7 +334,7 @@ public sealed partial class MainWindow
             var estimate = Down(8);
             var remember = new CheckBox { Content = "Remember context and compute after a successful load", IsChecked = rememberSetup };
             remember.Click += (_,_) => rememberSetup = remember.IsChecked == true;
-            var load = Act(current == null ? "Load model" : "Switch model", () => {}, true, 34);
+            var load = Act(current == null ? "Load model" : current.Model.Path == m.Path ? "Apply & reload" : "Switch model", () => {}, true, 28);
             var recommended = Act("Use recommended", () => {
                 context.Box.SelectedIndex = Math.Max(0, Array.IndexOf(steps, best.Context));
                 compute.Box.SelectedIndex = best.Gpu ? 0 : 1;
@@ -328,7 +393,7 @@ public sealed partial class MainWindow
                 var choice = drafts[m.Path];
                 var fit = ModelMemory.Assess(Tuned(plan), h.Gpu(), choice.Context);
                 bool risk = choice.Gpu && fit.State is ModelFit.Tight or ModelFit.TooLarge;
-                if ((current != null || risk) && !await ConfirmAction("Review model setup",
+                if (risk && !await ConfirmAction("Review model setup",
                     (current == null ? "" : $"Stop {ModelsPage.Name(current.Model)} before loading {ModelsPage.Name(m)}?\n") +
                     $"{ModelLadder.Label(choice.Context)} / {(choice.Gpu ? "GPU" : "CPU")} / {ModelsPage.ThinkingWord(choice.Thinking)}\n" +
                     (risk ? fit.Detail : ""), current == null ? "Try anyway" : "Stop and load")) return;
@@ -339,15 +404,20 @@ public sealed partial class MainWindow
                 {
                     if (rememberSetup && LiveFor(m) is { } actual)
                         LaunchPreset.Save(Store.Root, m.Path, actual.Options?.ContextTokens ?? choice.Context, actual.OnGpu, actual.OnGpu ? plan : null);
-                    drafts.Remove(m.Path); cacheDrafts.Remove(m.Path); setupPath = null; origin = 0;
+                    drafts.Remove(m.Path); cacheDrafts.Remove(m.Path); setupPath = null;
                 }
                 Show();
             };
             var left = Down(12);
-            left.Children.Add(Columns("auto * auto",14, MascotImage(PoseChooseModel,76,"choosing a model"),
-                Down(4,Caps("SET UP FOR CODING", Ink.Accent),Txt(ModelsPage.Name(m),20,strong:true),
-                Txt($"{ModelLadder.QuantLabel(m)} / {ModelsPage.Size(m.Bytes)}",12,Ink.Muted)), Act("Choose model", () => { tab=2; libraryFilter=1; libraryText=""; Show(); })));
-            if (current != null) left.Children.Add(Wrapped("Running now: " + ModelsPage.Name(current.Model),13,Ink.Good));
+            left.Children.Add(MascotImage(PoseLoadingModel, 136, "loading a model"));
+            UIElement Identity(string label, LocalModel model) => Down(3, Txt(label, 12, label == "Running now" ? Ink.Good : Ink.Muted),
+                Txt(ModelsPage.Name(model), 17, strong:true), Txt($"{ModelLadder.QuantLabel(model)} · {ModelsPage.Size(model.Bytes)}",12,Ink.Muted));
+            left.Children.Add(current == null || current.Model.Path == m.Path ? Identity("Model",m) :
+                Columns("* auto *",12,Identity("Running now",current.Model),Txt("→",20,Ink.Accent),Identity("Load next",m)));
+            var advanced = Down(10);
+            advanced.Visibility = Visibility.Collapsed;
+            left.Children.Add(Columns("* auto",8,Txt("Launch settings",15,strong:true),
+                Link("Advanced", () => advanced.Visibility = advanced.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible)));
             if (modelServing.LastFailure is { } failure && failure.Model.Path == m.Path) left.Children.Add(Wrapped(failure.Reason,13,Ink.Bad));
             if (ModelLadder.PrecisionWarning(m) is { } warning) left.Children.Add(Wrapped(warning, 12, Ink.Warn));
             left.Children.Add(Columns("* * *",12, context.View, compute.View, thinking.View));
@@ -355,12 +425,14 @@ public sealed partial class MainWindow
             {
                 kv.Hint.Text = "Quantized KV requires Flash Attention";
                 layers.Hint.Text = "Fewer layers use more system RAM";
-                left.Children.Add(Columns("* *",12,kv.View,layers.View));
+                advanced.Children.Add(Columns("* *",12,kv.View,layers.View));
             }
+            advanced.Children.Add(estimate);
+            left.Children.Add(advanced);
             left.Children.Add(remember);
-            left.Children.Add(Across(8,load,recommended,Act("Engines",()=>{ Update(); setupPath=m.Path; tab=4; Show(); })));
-            if (current != null || origin != 0) left.Children.Add(Link(current != null ? "Keep current model" : "Back to " + ModelsPage.Tabs[origin],()=>{setupPath=null;tab=origin;origin=0;Show();}));
-            return Panel(Top(Columns("1.65* *",22,left,Panel(estimate,new Thickness(16)))),new Thickness(22));
+            if (current != null) left.Children.Add(Wrapped("Mason will unload the running model before starting this configuration.",12,Ink.Muted));
+            left.Children.Add(Columns("auto * auto auto",8,recommended,new Border(),Act("Cancel",CloseOverlay),load));
+            return left;
         }
 
         FrameworkElement InUse()
@@ -374,8 +446,7 @@ public sealed partial class MainWindow
                 card = Panel(Down(8, Across(8, Spot(Ink.Warn), Caps("LOADING · " + starting.Phase.ToString().ToUpperInvariant() + (starting.Percent is { } p ? $" · {p}%" : ""), Ink.Warn)),
                     Txt(ModelsPage.Name(starting.Model), 24, strong: true), Across(8, Act("Cancel", CancelModelLoad))), new Thickness(24));
             }
-            else if (items.FirstOrDefault(i => i.Model.Path == setupPath && i.Model.Launchable && i.Pick.CanPick) is { } candidate && candidate.Model.Path != chat?.Model.Path)
-                card = SetupCard(candidate, chat);
+
             else if (chat == null)
             {
                 var best = items.Where(i => ModelsPage.Codes(i.Job) && i.Model.Launchable && i.Pick.CanPick)
@@ -387,33 +458,37 @@ public sealed partial class MainWindow
                 var failed = modelServing.LastFailure;
                 var lines = Down(8, Txt("No model is loaded", 20, strong: true));
                 if (failed != null) lines.Children.Add(Wrapped($"{ModelsPage.Name(failed.Model)} didn't load: {failed.Reason}", 13, Ink.Bad));
-                if (best == null) lines.Children.Add(Across(8, Wrapped("Nothing on this PC is ready to write code yet.", 13), Act("Picks for this PC", () => { tab = 1; Show(); }, true)));
-                card = best != null ? SetupCard(best, null) : Panel(Columns("auto *", 20, MascotImage(PoseChooseModel, 88, "choosing a model"), lines), new Thickness(24));
+                if (best != null) lines.Children.Add(Across(8, Txt(ModelsPage.Name(best.Model),13), Act("Load", () => _ = Load(best.Model))));
+                else lines.Children.Add(Wrapped("Find a model for this PC or add a folder from your library.",13));
+                card = Panel(Columns("auto *", 20, MascotImage(PoseChooseModel, 96, "choosing a model"), lines), new Thickness(16));
             }
             else card = LoadedCard(chat, Info(chat.Model), gpu);
 
             // Jobs: which model does what while Mason works.
-            var jobs = Down(0, Columns("150 * 200 90", 12, Caps("JOB"), Caps("MODEL"), Caps("STATE"), new Border()));
+            var jobs = Down(0, Txt("Assignments",17,strong:true));
             ModelItem? Best(Func<ModelItem, bool> wanted) => items.Where(wanted).OrderByDescending(i => i.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(i => i.Model.Bytes).FirstOrDefault();
             void JobRow(string job, string model, string detail, string state, Ink stateInk, Func<ModelItem, bool> fits, Action<ModelItem>? use, string action = "Change")
             {
-                var name = Across(0, Txt(model, 13, strong: model != "None"), Txt(detail, 13, Ink.Muted));
-                var change = Act(action, () => { });
+                var name = Txt(model == "None" ? "Choose model" : model, 13, Ink.Muted);
+                var change = Act("⌄", () => { });
+                change.MinWidth = 30; change.Padding = new Thickness(4,0,4,0);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(change, job + " · " + action);
+                ToolTipService.SetToolTip(change, state + detail);
                 change.Click += (s, _) => Choices((FrameworkElement)s, job, items.Where(fits).Select(i => (ModelsPage.Name(i.Model) + " " + (ModelLadder.QuantLabel(i.Model) ?? ""), ModelsPage.Size(i.Model.Bytes) + " · " + ModelsPage.FitCell(i.Fit).TrimStart('●', '◐', ' '), (Action)(() => use?.Invoke(i)))));
-                jobs.Children.Add(Rule(Columns("150 * 200 90", 12, Txt(job), name, Txt(state, 12, stateInk), change), new Thickness(0), 46));
+                jobs.Children.Add(Rule(Columns("1* 1.45* auto", 8, Txt(job), name, change), new Thickness(0), 39));
             }
             var coder = chat != null ? Info(chat.Model) : null;
             var bestCoder = coder;
             JobRow("Writes code", bestCoder != null ? ModelsPage.Name(bestCoder.Model) : "None", coder != null ? " · loaded" : "", coder != null ? "● Ready" : "○ Not loaded", coder != null ? Ink.Good : Ink.Muted,
                 i => ModelsPage.Codes(i.Job) && i.Model.Launchable, i => _ = Load(i.Model));
-            var looker = coder != null && (coder.Declared?.ReadsImages == true || coder.Projector != null) ? coder : Best(i => ModelsPage.LooksAtPages(i.Job) && i.Model.Launchable);
+            var looker = coder != null && (coder.Declared?.ReadsImages == true || coder.Projector != null) ? coder : Best(i => ModelsPage.LooksAtPages(i.Job) && LiveFor(i.Model) != null);
             var lookerLive = looker != null && LiveFor(looker.Model) != null;
             var downloadingLooker = modelDownloads?.Snapshot().FirstOrDefault(j => j.Active && j.Tags.Contains("image-text-to-text"));
-            JobRow("Looks at pages", looker != null ? ModelsPage.Name(looker.Model) : downloadingLooker?.Name ?? "None", looker == coder && looker != null ? " · loaded" : "",
+            JobRow("Reads images", looker != null ? ModelsPage.Name(looker.Model) : downloadingLooker?.Name ?? "None", looker == coder && looker != null ? " · loaded" : "",
                 lookerLive ? "● Ready" : downloadingLooker != null ? $"◐ Downloading · {downloadingLooker.Percent:0}%" : looker != null ? "○ Not loaded" : "○ Optional", lookerLive ? Ink.Good : Ink.Muted,
                 i => ModelsPage.LooksAtPages(i.Job) && i.Model.Launchable, i => _ = Load(i.Model, pages: true));
             var searchLive = live.FirstOrDefault(s => s.Model.Task is "Embeddings");
-            var searcher = searchLive != null ? Info(searchLive.Model) : Best(i => i.Job == ModelJob.SearchesCode && i.Model.Launchable);
+            var searcher = searchLive != null ? Info(searchLive.Model) : null;
             JobRow("Searches code", searcher != null ? ModelsPage.Name(searcher.Model) : "None", searcher != null ? " · " + ModelsPage.Size(searcher.Model.Bytes) : "",
                 searchLive != null || CodeSemanticIndex.Available ? "● Ready" : "○ Optional", searchLive != null || CodeSemanticIndex.Available ? Ink.Good : Ink.Muted,
                 i => i.Job == ModelJob.SearchesCode && i.Model.Launchable, i => _ = Load(i.Model));
@@ -425,23 +500,12 @@ public sealed partial class MainWindow
                 i => i.Model.Role == AgentRole.Draft && coder != null && i.Model.Architecture == coder.Model.Architecture,
                 i => { if (chat != null) _ = Reload(chat, chat.Options?.ContextTokens, null, chat.Options?.Mode ?? ThinkingMode.On, i.Model.Path); }, draft != null && draftOn == null ? "Add · " + ModelsPage.Size(draft.Model.Bytes) : "Change");
 
-            // This PC: graphics card, memory, processor, llama.cpp.
-            UIElement Fact(string caps, string? badge, string big, string small, UIElement? extra = null)
-            {
-                var top = Across(8, Caps(caps)); if (badge != null) top.Children.Add(Pill2(badge, Ink.Good));
-                var lines = Down(4, top, Txt(big, 14, strong: true), Txt(small, 12, Ink.Muted));
-                if (extra != null) lines.Children.Add(extra);
-                return Panel(lines, new Thickness(16, 14, 16, 14));
-            }
-            var info = GC.GetGCMemoryInfo();
-            string cpu = "Processor"; try { cpu = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0")?.GetValue("ProcessorNameString") as string ?? cpu; } catch { }
-            UIElement? update = llamaNotice is { } n ? Across(8, Txt($"b{n.New} is out", 12, Ink.Accent), Act("Update", () => { if (installLatestLlama != null) _ = installLatestLlama(true); })) : null;
-            var strip = Columns("* * * *", 12,
-                Fact("GRAPHICS CARD", gpu != null && live.Length > 0 ? "RUNS MODELS" : null, gpu?.Name.Replace("NVIDIA GeForce ", "") ?? "No graphics card reading", gpu?.TotalMiB is > 0 ? $"{(gpu.UsedMiB ?? 0) / 1024:0.0} / {gpu.TotalMiB / 1024:0.0} GB" + (gpu.Load is { } load ? $" · {load:0}%" : "") : ""),
-                Fact("MEMORY", null, $"{systemGiB:0} GB", $"{info.MemoryLoadBytes / GiB:0.0} / {systemGiB:0.0} GB in use"),
-                Fact("PROCESSOR", null, cpu.Trim(), $"{Environment.ProcessorCount} threads"),
-                Fact("LLAMA.CPP", null, llamaBuild?.Build is { } b ? $"b{b} · {llamaBuild.Backend}" : File.Exists(h.LlamaPath()) ? "Installed" : "Not set up", LlamaRuntime.IsManaged(h.LlamaPath()) ? "managed by Mason" : h.LlamaPath().Length > 0 ? "your own" : "", update));
-            return Down(24, card, Section("Jobs", "Which model does what while Mason works", jobs), strip);
+            var facts = Down(0, Txt("Capabilities",17,strong:true),TableHead("1.1* * *","CAPABILITY","DECLARED","OBSERVED"));
+            if (coder == null) facts.Children.Add(Wrapped("Load a model to see its capabilities.",13, Ink.Muted));
+            else foreach (var (ability, declared, proven, good) in ModelsPage.CanDo(coder.Declared, coder.Record,
+                coder.Profile?.ContextDeclared == true ? coder.Profile.MaxContext : null, coder.Projector != null))
+                facts.Children.Add(Rule(Columns("1.1* * *",8,Txt(ability,12),Txt(declared,12,Ink.Muted),Txt(proven,12,good ? Ink.Good : Ink.Muted)),new Thickness(0),28));
+            return Down(18, card, Compact() ? Down(16,jobs,facts) : Top(Columns("* 1.12*",38,jobs,facts)));
         }
 
         async Task Reload(ServedModel served, int? context, bool? gpu, ThinkingMode thinking, string? draft)
@@ -462,27 +526,7 @@ public sealed partial class MainWindow
             var publisher = ModelLadder.Repository(m)?.Split('/')[0];
             left.Children.Add(Txt(string.Join(" · ", new[] { ModelLadder.QuantLabel(m), publisher }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted, mono: true));
             if (ModelLadder.PrecisionWarning(m) is { } lowPrecision) left.Children.Add(Wrapped(lowPrecision, 12, Ink.Warn));
-            var tags = Across(6);
-            if (m.Architecture.Length > 0) tags.Children.Add(Tag(m.Architecture));
-            if (ModelsPage.Shape(item.Declared?.Parameters, null) is { Length: > 0 } shape) tags.Children.Add(Tag(shape));
-            tags.Children.Add(Tag(ModelsPage.Size(m.Bytes)));
-            if (profile?.MaxContext is > 0 && profile.ContextDeclared) tags.Children.Add(Tag(ModelsPage.K(profile.MaxContext) + " max context"));
-            left.Children.Add(tags);
-            if (served.OnGpu && profile != null && m.Format == "GGUF")
-            {
-                left.Children.Add(Wrapped(options.Cache.Explain(profile), 12, Ink.Muted));
-                if (options.Cache.Layers <= profile.Blocks) profile = options.Cache.Apply(profile);
-            }
-            if (served.OnGpu && gpu?.TotalMiB is > 0 && gpu.UsedMiB is { } usedMiB)
-            {
-                double total = gpu.TotalMiB.Value / 1024, used = usedMiB / 1024;
-                double weights = (profile?.WeightBytes ?? m.Bytes) / GiB, context = (profile?.KvBytesPerToken ?? 0) * options.ContextTokens / GiB;
-                double others = Math.Max(0, used - weights - context);
-                var bar = Segments(10, (weights / total, Ink.Weights), (context / total, Ink.Context), (others / total, Ink.Others));
-                var (usedText, spare, spills) = ModelsPage.MemoryLine(used, total);
-                left.Children.Add(Down(6, bar, Columns("auto * auto", 8, Txt(usedText + " graphics memory", 12, strong: true),
-                    Txt($"weights {weights:0.0} · context {context:0.0} · other apps {others:0.0}", 12, Ink.Muted), Txt(spare, 12, spills ? Ink.Warn : Ink.Good))));
-            }
+
             // Context window, layers and thinking, applied by reloading.
             var steps = ModelLadder.Steps(profile).Where(s => s >= 2048).ToArray(); if (steps.Length == 0) steps = [4096, 8192, 16384, 32768];
             if (!steps.Contains(options.ContextTokens)) steps = steps.Append(options.ContextTokens).Order().ToArray();
@@ -495,7 +539,7 @@ public sealed partial class MainWindow
             var thinkingModes = ModelsPage.ThinkingChoices(declaresThinking);
             var thinking = Select("Thinking", thinkingModes.Select(ModelsPage.ThinkingWord).ToArray(), Math.Max(0, Array.IndexOf(thinkingModes, options.Mode)));
             ThinkingMode Chosen() => thinkingModes[Math.Max(0, thinking.Box.SelectedIndex)];
-            var reload = Act("Reload with changes", () => { }, true); reload.IsEnabled = false;
+            var reload = Act("Reload", () => { }); reload.IsEnabled = false;
             void Hints()
             {
                 bool bestContext = steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex) == best.Context, bestLayers = (layers.Box.SelectedIndex == 0) == best.Gpu;
@@ -506,7 +550,7 @@ public sealed partial class MainWindow
             }
             contextSelect.Box.SelectionChanged += (_, _) => Hints(); layers.Box.SelectionChanged += (_, _) => Hints(); thinking.Box.SelectionChanged += (_, _) => Hints(); Hints();
             reload.Click += async (_, _) => await Reload(served, steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex), layers.Box.SelectedIndex == 0, Chosen(), options.DraftPath);
-            left.Children.Add(Columns("* * *", 12, contextSelect.View, layers.View, thinking.View));
+
             var lastRun = Txt(speed.Tps is { } tps ? $"Last run {tps:0} tok/s" + (speed.First is { } f ? $" · first token {f:0.00} s" : "") : "", 12, Ink.Muted);
             var test = Act("Test speed", () => { }); test.Click += async (_, _) =>
             {
@@ -521,17 +565,16 @@ public sealed partial class MainWindow
                 catch (Exception e) when (e is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException) { lastRun.Text = "The test reply didn't finish: " + e.Message; test.IsEnabled = true; }
             };
             var unload = Act("Unload", () => { try { modelServing.Stop(served); } catch (InvalidOperationException) { } refreshModelLibrary?.Invoke(); Show(); });
-            left.Children.Add(Columns("auto auto auto * auto", 8, reload, test, unload, new Border(), lastRun));
-
-            var table = Down(0, Caps("WHAT IT CAN DO"));
-            foreach (var (ability, declared, proven, good) in ModelsPage.CanDo(item.Declared, item.Record, profile?.ContextDeclared == true ? profile.MaxContext : null, item.Projector != null))
-            {
-                UIElement provenCell = proven == "Pick a helper" ? Link(proven, () => { libraryFilter = 2; tab = 2; Show(); }) : Txt(proven, 12, good ? Ink.Good : Ink.Muted);
-                table.Children.Add(Rule(Columns("* 100 120", 8, Txt(ability, 13), Txt(declared, 12, Ink.Muted), provenCell), new Thickness(0, 8, 0, 8)));
-            }
-            table.Children.Add(Wrapped(ModelsPage.CanDoFootnote, 11, Ink.Faint));
-            var right = Panel(table, new Thickness(16, 14, 16, 14), 10, Ink.Hair, Ink.Paper);
-            return Panel(Top(Columns("* 380", 28, left, right)), new Thickness(24));
+            var runtime = Down(6, lastRun, Txt(inUsePreview == served ? "GPU" : gpu?.Name ?? (served.OnGpu ? "GPU" : "CPU"),13),
+                Txt($"llama.cpp · {llamaBuild?.Backend ?? m.Format}",12,Ink.Muted));
+            var art = MascotImage("running",116,"running a model locally");
+            var identity = Compact() ? Columns("auto *",16,art,Down(4,left,runtime)) : Columns("220 1.3* *",22,art,left,runtime);
+            var controls = Columns("* * *",12,contextSelect.View,layers.View,thinking.View);
+            var actions = Across(8,Link("Advanced", () => {
+                drafts[m.Path] = (steps[Math.Max(0,contextSelect.Box.SelectedIndex)],layers.Box.SelectedIndex == 0,Chosen());
+                cacheDrafts[m.Path] = options.Cache; setupPath = m.Path; tab = 0; Show();
+            }),test,unload,reload);
+            return Panel(Down(6,Rule(identity,new Thickness(0)), Compact() ? Down(6,controls,actions) : Columns("* auto",16,controls,actions)),new Thickness(14,10,14,10));
         }
 
         // ---- M2 · Picks for this PC -------------------------------------------------------------------------------
@@ -546,88 +589,43 @@ public sealed partial class MainWindow
                 var sized = ModelsPage.PickOptions(picksCache, pc, Own);
                 picksState = new(ModelsPage.Choose(sized.Select(o => o.Option)), sized.ToDictionary(o => o.Option, o => o.Repository), null);
             }
-            var usable = pc.PickBudgetGiB;
-            var thisPc = Down(8, Caps("THIS PC"), Txt(pc.GpuName.Length > 0 ? pc.GpuName : "No graphics card reading", 15, strong: true),
-                Txt(string.Join(" · ", new[] { pc.GpuGiB is { } g ? $"{g:0.0} GB graphics memory" : null, $"{systemGiB:0.0} GB system memory", llamaBuild?.Backend }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted));
-            if (usable is > 0)
-            {
-                double u = usable;
-                double loaded = chat != null ? ModelsPage.NeededGiB(h.Profile(chat.Model), chat.Options?.ContextTokens ?? ModelsPage.PickContext) ?? chat.Model.Bytes / GiB : 0;
-                var balanced = picksState?.Picks.FirstOrDefault();
-                thisPc.Children.Add(Columns("* auto", 8, Txt(pc.UsableGiB == null ? "System memory budget for a model" : "Graphics memory budget for a model", 12, Ink.Muted), Txt($"about {u:0.0} GB", 12, strong: true)));
-                // As on board M2: the model in use in a neutral fill, the balanced pick laid over it in the accent.
-                var bar = Meter(loaded / u, Ink.Neutral, 8);
-                if (balanced != null)
-                {
-                    var over = Meter(balanced.NeededGiB / u, Ink.Accent, 8, Ink.Track);
-                    over.Children.RemoveAt(0); over.Opacity = .85; bar.Children.Add(over);
-                }
-                thisPc.Children.Add(bar);
-                var marks = Across(16);
-                UIElement Dot(Ink ink) => Painted(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center }, (b, dark) => b.Background = InkBrush(ink, dark));
-                if (chat != null) marks.Children.Add(Across(5, Dot(Ink.Neutral), Txt($"In use now: {ModelsPage.Name(chat.Model)} · {loaded:0.0} GB", 12, Ink.Muted)));
-                if (balanced != null) marks.Children.Add(Across(5, Dot(Ink.Accent), Txt($"Top pick · about {balanced.NeededGiB:0.0} GB", 12, Ink.Muted)));
-                thisPc.Children.Add(marks);
-            }
             var ranked = picksState?.Picks ?? [];
-            var cards = Down(8);
-            if (ranked.Length == 0)
-                cards.Children.Add(Wrapped(picksState?.Error ?? (modelHub == null ? "Model search is unavailable in this window." :
-                    picksLoading ? "Finding models that fit this PC…" : picksCache?.Repositories.Length is not > 0 ?
-                    "Couldn’t load model details from Hugging Face." : "None of the models checked fit the current budget, even at 4k context."), 13));
-            var header = Across(10, Txt($"{ranked.Length} model{(ranked.Length == 1 ? "" : "s")} likely to fit", 15, strong: true));
-            if (ranked.Length > 1) header.Children.Add(Act(smallestFirst ? "Sort by recommendation" : "Smallest download first", () => { smallestFirst = !smallestFirst; Show(); }));
-            if (!picksLoading && modelHub != null) header.Children.Add(Act("Look again", () => _ = LoadPicks(true)));
-            foreach (var pick in smallestFirst ? ranked.OrderBy(p => p.Variant.Bytes).ToArray() : ranked)
+            var results = smallestFirst ? ranked.OrderBy(o => o.Variant.Bytes).ToArray() : ranked;
+            picksPage = ClampPage(picksPage, results.Length, 5);
+            var visible = results.Skip(picksPage * 5).Take(5).ToArray();
+            var focus = visible.FirstOrDefault(p => p.Repository == selectedPick) ?? visible.FirstOrDefault();
+            var query = new TextBox { PlaceholderText = "Search Hugging Face", Text = discoverQuery, Height = 30, MinHeight = 30 };
+            void Submit() { discoverQuery = query.Text.Trim(); discoverJob = 3; tab = 3; _ = Search(); }
+            query.KeyDown += (_,e) => { if (e.Key == Windows.System.VirtualKey.Enter) Submit(); };
+            var find = Columns("* auto auto",8,query,Act("Search",Submit),Act("Refresh",() => _ = LoadPicks(true)));
+            var cards = Down(6,Columns("* auto",6, Txt($"{ranked.Length} picks for this PC",14,strong:true),
+                Act(smallestFirst ? "Recommended order" : "Smallest first", () => { smallestFirst = !smallestFirst; picksPage = 0; Show(); })));
+            if (focus == null) cards.Children.Add(Wrapped(picksState?.Error ?? (picksLoading ? "Finding compatible models…" : "No suggestions available. Search the catalog or refresh."),13));
+            foreach (var pick in visible)
             {
-                bool recommended = pick == ranked[0];
-                var onPc = items.FirstOrDefault(x => Path.GetFileName(x.Model.Path).Equals(Path.GetFileName(pick.Variant.Files[0].Path), StringComparison.OrdinalIgnoreCase));
-                var name = Down(4);
-                if (recommended) name.Children.Add(Caps("TOP PICK", Ink.Accent));
-                name.Children.Add(Wrapped(pick.Name, 14));
-                name.Children.Add(Txt($"{pick.Publisher} · {QuickSetup.Quant(pick.Variant.Name)} · {ModelsPage.Size(pick.Variant.Bytes)}", 12, Ink.Muted, mono: true));
-                var facts = Down(4, Wrapped(ModelsPage.Declares(pick.ToolCalls, pick.Thinking), 12));
-                if (pick.PictureReader) facts.Children.Add(Txt("Picture reader included", 12, Ink.Muted));
-                if (pick.OwnRecord) facts.Children.Add(Txt("Worked here before", 12, Ink.Muted));
-                var memory = Down(6, Txt(pick.Estimate, 12), Meter(pick.NeededGiB / usable, pick.Room >= 32768 ? Ink.Good : Ink.Warn));
-                var action = Act(onPc != null ? "Set up model" : "Review download", () => { if (onPc != null) _ = Load(onPc.Model); else Get(pick); }, recommended);
-                cards.Children.Add(Panel(Columns("* 180 190 140", 12, name, facts, memory, action), new Thickness(16), 12, recommended ? Ink.Accent : Ink.Line));
+                var row = Act(pick.Name, () => { selectedPick = pick.Repository; Show(); });
+                row.HorizontalAlignment = HorizontalAlignment.Stretch; row.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+                row.Content = Columns("* auto",8, Down(3,Txt(pick.Name,13,strong:true), Txt($"{pick.Publisher} · {ModelsPage.Size(pick.Variant.Bytes)}",12,Ink.Muted)),Txt("›",16));
+                row.Height = 58;
+                if (pick == focus) Painted(row,(b,dark) => { b.Background = InkBrush(Ink.Tint,dark); b.BorderBrush = InkBrush(Ink.Accent,dark); });
+                cards.Children.Add(row);
             }
-            // The coding test table: every model on this PC that could write code.
-            var rows = Down(0, TableHead("* 120 150 90 90 120", "MODEL", "FINISHED", "TOOL CALLS", "SCENARIOS", "SPEED", ""));
-            foreach (var i in items.Where(i => i.Job is not ModelJob.Companion and not ModelJob.SearchesCode && i.Model.Task == "Chat").OrderByDescending(i => LiveFor(i.Model) != null).ThenByDescending(i => i.Record?.Jobs.Test != null))
+            cards.Children.Add(Pager(picksPage, results.Length, 5, p => { picksPage = p; Show(); }));
+            var detail = Down(14);
+            if (focus != null)
             {
-                var name = Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.Quant(i.Model) ?? "", 11, Ink.Muted, mono: true));
-                if (LiveFor(i.Model) != null) name.Children.Add(Txt("· in use", 12, Ink.Muted));
-                UIElement[] cells;
-                if (!ModelsPage.Codes(i.Job))
-                {
-                    name.Children.Add(Txt(i.Job == ModelJob.LooksAtPages ? "· reads pictures, can't write code" : "· " + (i.Specialty ?? "not for coding"), 12, Ink.Muted));
-                    cells = [name, Txt("not for coding", 12, Ink.Faint), new Border(), new Border(), new Border(), new Border()];
-                }
-                else
-                {
-                    bool running = testRunning == i.Model.Path;
-                    var item = i;
-                    var go = Act(running ? testProgress : i.Record?.Jobs.Test == null ? ModelsPage.TestButton(i.Model.Bytes, measuredSpeed.GetValueOrDefault(i.Model.Path).Tps) : "Run again", () => _ = CodingTest(item.Model));
-                    go.IsEnabled = testRunning == null && i.Pick.CanPick && i.Model.Launchable;
-                    if (i.Record?.Jobs.Test is { } t)
-                    {
-                        var (finished, tools, tests, tps, good) = ModelsPage.TestRow(t);
-                        cells = [name, Txt(finished, 12, good ? Ink.Good : Ink.Bad), Txt(tools, 12), Txt(tests, 12, t.Passing == t.Of ? Ink.Good : Ink.Warn), Txt(tps, 12, Ink.Muted), go];
-                    }
-                    else cells = [name, Txt("not tested", 12, Ink.Faint), new Border(), new Border(), new Border(), go];
-                }
-                rows.Children.Add(Rule(Columns("* 120 150 90 90 120", 12, cells), new Thickness(0), 46));
+                var onPc = items.FirstOrDefault(x => Path.GetFileName(x.Model.Path).Equals(Path.GetFileName(focus.Variant.Files[0].Path), StringComparison.OrdinalIgnoreCase));
+                detail.Children.Add(Columns("* auto",12, Down(6,Caps(focus == ranked[0] ? "TOP PICK" : "MODEL",Ink.Accent),
+                    Wrapped(focus.Name,19), Txt(focus.Publisher,13,Ink.Muted)),MascotImage(PoseReading,100,"comparing model files")));
+                detail.Children.Add(Wrapped(ModelsPage.Declares(focus.ToolCalls,focus.Thinking) + (focus.PictureReader ? " · Picture reader included" : ""),13));
+                detail.Children.Add(Txt(QuickSetup.Quant(focus.Variant.Name) + (focus.Room is int room ? " · " + ModelsPage.K(room) + " context" : ""),13));
+                detail.Children.Add(Link("All builds and picture readers",() => { discoverQuery = focus.Repository; discoverJob = 3; tab = 3; _ = Search(); }));
+                detail.Children.Add(Wrapped("Your running model stays active during a download.",12,Ink.Muted));
+                detail.Children.Add(Act(onPc == null ? "Review download · " + ModelsPage.Size(focus.Variant.Bytes) : "View in library", () => {
+                    if (onPc == null) Get(focus); else { librarySelected = onPc.Model.Path; tab = 5; Show(); }
+                },true));
             }
-            if (rows.Children.Count == 1) rows.Children.Add(Txt("No model on this PC writes code yet.", 13, Ink.Muted));
-            // Searches code.
-            var searcher = items.FirstOrDefault(i => i.Job == ModelJob.SearchesCode);
-            var search = Panel(Columns("auto * auto", 12, Caps("SEARCHES CODE"),
-                Txt(searcher != null ? $"{ModelsPage.Name(searcher.Model)} · {ModelsPage.Size(searcher.Model.Bytes)} · installed" + (CodeSemanticIndex.Available ? " · on" : "") : "No code-search model on this PC", 13),
-                Link("See code-search models", () => { discoverJob = 2; discoverFound = null; tab = 3; Show(); _ = Search(); })), new Thickness(16, 12, 16, 12));
-            return Down(20, Panel(thisPc, new Thickness(18)), header, Wrapped(ModelsPage.PicksFootnote, 12, Ink.Muted), cards,
-                Section("How your models do on Mason's coding test", ModelsPage.TestCaption, rows), search);
+            return Down(16,find,Compact() ? Down(14,cards,detail) : Top(Columns("1* 1.3*",24,cards,Panel(detail,new Thickness(18)))));
         }
 
         async Task LoadPicks(bool force = false)
@@ -642,7 +640,7 @@ public sealed partial class MainWindow
             }
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or InvalidDataException) { picksState = new([], [], "Picks need Hugging Face, which didn't answer: " + e.Message); }
             finally { picksLoading = false; }
-            if (tab is 0 or 1 && overlay.Visibility != Visibility.Visible) Show();
+            if (tab == 1) Show();
         }
         async Task ReviewDownload(HubRepository repo, HubVariant variant)
         {
@@ -660,87 +658,96 @@ public sealed partial class MainWindow
 
         async Task CodingTest(LocalModel m)
         {
-            if (testRunning != null) return;
-            testRunning = m.Path; testProgress = "Loading the model…"; Show();
+            if (testRunning != null || aiOperation != null || modelServing.Starting != null) return;
+            var previous = h.Record(m)?.Jobs.Test;
+            string summary = previous == null ? ModelsPage.TestCaption : previous.NeedsRetest ? "Retest needed. The earlier checks have changed." :
+                $"{ModelsPage.TestRow(previous).Tests} · {ModelsPage.TestRow(previous).Tools} · {ModelsPage.TestRow(previous).Finished}" +
+                (previous.FailedScenarios.Length > 0 ? "\nFailed: " + string.Join(", ", previous.FailedScenarios) : "");
+            if (!await ConfirmAction("Coding test · " + ModelsPage.Name(m),summary + "\nChecks count, clear, add and empty at two widths." +
+                (LiveFor(m) == null ? "\nThis loads the selected model." : ""), previous == null ? "Run test" : "Run again")) return;
+            using var ct = new CancellationTokenSource();
+            testCancel = ct; testRunning = m.Path; testProgress = "Loading the model…"; Show();
             try
             {
                 var served = LiveFor(m);
                 var profile = served?.Profile ?? await h.Start(m, null, null, null, null, null);
                 if (profile == null) { testProgress = ""; return; }
-                using var ct = new CancellationTokenSource();
+                ct.Token.ThrowIfCancellationRequested();
                 var model = new CodeLocalModel(profile, aiSessionKeys.GetValueOrDefault(profile.Id, ""), "default", _ => { });
-                await ModelCodingTest.Run(model, Store.Root, ModelAbilities.KeyFor(m), ModelsPage.Name(m), text => DispatcherQueue.TryEnqueue(() => { testProgress = text; if (tab == 1) Show(); }), ct.Token);
+                var result = await ModelCodingTest.Run(model, Store.Root, ModelAbilities.KeyFor(m), ModelsPage.Name(m), text => DispatcherQueue.TryEnqueue(() => { if (testCancel == ct) { testProgress = text; Show(); } }), ct.Token);
                 refreshDeclarations?.Invoke(); refreshModelLibrary?.Invoke();
+                var row = ModelsPage.TestRow(result);
+                await Say("Coding test · " + ModelsPage.Name(m), $"{row.Tests} · {row.Tools} · {row.Speed}\nFinished: {row.Finished}" +
+                    (result.FailedScenarios.Length > 0 ? "\nFailed: " + string.Join(", ",result.FailedScenarios) : ""));
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch (Exception e) when (e is not OutOfMemoryException) { await Say("Coding test", "The test stopped: " + e.Message); }
-            finally { testRunning = null; testProgress = ""; Show(); }
+            finally { testRunning = null; testCancel = null; testProgress = ""; Show(); }
         }
 
         // ---- M3 · Library -----------------------------------------------------------------------------------------
+        bool ManagedDownload(LocalModel m) => CompletedDownloads().Any(d => m.Path.StartsWith(d.Folder.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
         FrameworkElement Library()
         {
             var all = Items(); var shown = all.Where(i => i.Job != ModelJob.Companion).ToArray();
-            var downloads = CompletedDownloads();
-            bool Managed(LocalModel m) => downloads.Any(d => m.Path.StartsWith(d.Folder, StringComparison.OrdinalIgnoreCase));
-            var places = shown.GroupBy(i => Managed(i.Model) ? "Mason downloads" : i.Model.Source.Split(" · ")[0]).ToArray();
+
+            var places = shown.GroupBy(i => ManagedDownload(i.Model) ? "Mason downloads" : i.Model.Source.Split(" · ")[0]).ToArray();
             if (h.LastScan() is { } scanAt && scanAt != seenScan)
             {
                 var paths = h.Models().Select(x => x.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 addedSinceScan = seenScan == null ? 0 : paths.Count(x => !knownPaths.Contains(x));
                 knownPaths = paths; seenScan = scanAt;
             }
-            var (count, detail) = ModelsPage.LibraryLine(shown.Length, shown.Sum(i => i.Model.Bytes), places.Length, h.LastScan(), addedSinceScan, DateTimeOffset.Now);
-            var top = Columns("auto * auto auto", 10, Txt(count, 15, strong: true), Txt(detail, 12, Ink.Muted), Act("Look again", () => _ = h.Scan()), Act("Add a folder or drive…", h.AddFolder));
-            var chips = Across(8);
-            foreach (var place in places)
-            {
-                bool mason = place.Key == "Mason downloads";
-                var folder = mason ? downloadSettings.Folder : Path.GetDirectoryName(place.First().Model.Path) ?? "";
-                var chip = new Button { Height = 30, MinHeight = 30, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(15),
-                    Content = Across(6, Txt(place.Key, 12, strong: true), Txt($"{place.Count()} {(place.Count() == 1 ? "model" : "models")} · {ModelsPage.Size(place.Sum(i => i.Model.Bytes))}", 12, Ink.Muted), Txt(mason ? "· the only ones Mason can delete" : "· used where they are, never copied", 12, Ink.Faint)) };
-                ToolTipService.SetToolTip(chip, folder); chip.Click += (_, _) => Open("Model folders", -1);
-                chips.Children.Add(chip);
-            }
-            var counts = ModelsPage.Counts(shown.Select(i => i.Job));
-            var filterBox = new TextBox { PlaceholderText = "Filter models", Text = libraryText, Width = 220, Height = 30, MinHeight = 30, VerticalAlignment = VerticalAlignment.Center };
-            var segments = Filters(ModelsPage.JobFilters.Select((_, i) => ModelsPage.FilterLabel(i, counts[i])).ToArray(), i => { libraryFilter = i; Show(); }, libraryFilter);
+            var filter = new TextBox { PlaceholderText = "Filter your library", Text = libraryText, Height = 30, MinHeight = 30 };
+            var jobs = new ComboBox { ItemsSource = ModelsPage.JobFilters, SelectedIndex = libraryFilter, MinHeight = 30, Height = 30, FontSize = 12 };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(jobs,"Filter by job");
+            var title = Across(10,Txt("Your library",17,strong:true), Txt(shown.Length.ToString(),16,Ink.Accent),
+                Link($"{places.Length} folders",() => Open("Library folders",-1)),Link("Rescan",() => _ = h.Scan()));
+            var tools = Columns("* auto auto",8, filter,jobs,Act("Add folder",h.AddFolder));
             var table = Down(0);
-            const string Widths = "2.6* 1.1* 1.3* 1.2* 70 120";
-            table.Children.Add(Rule(TableHead(Widths, "MODEL", "JOB", "FIT AT 16K", "YOUR RUNS", "SIZE", ""), new Thickness(12, 0, 12, 8)));
-            var details = new ContentControl();
-            ModelItem[] VisibleRows() => shown.Where(i => ModelsPage.InFilter(i.Job, libraryFilter) && (libraryText.Length == 0 || (i.Model.Name + " " + i.Model.Path).Contains(libraryText, StringComparison.OrdinalIgnoreCase))).OrderByDescending(i => LiveFor(i.Model) != null).ThenBy(i => i.Job).ThenByDescending(i => i.Model.Bytes).ToArray();
             void Rows()
             {
-                while (table.Children.Count > 1) table.Children.RemoveAt(1);
-                var rows = VisibleRows();
-                var picked = rows.FirstOrDefault(i => i.Model.Path == librarySelected) ?? rows.FirstOrDefault();
-                librarySelected = picked?.Model.Path;
-                details.Content = picked == null ? null : Detail(picked,all,Managed(picked.Model));
-                foreach (var i in rows)
+                table.Children.Clear();
+                var rows = shown.Where(i => ModelsPage.InFilter(i.Job,libraryFilter) && (i.Model.Name+" "+i.Model.Path).Contains(libraryText,StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(i => LiveFor(i.Model) != null).ThenBy(i => i.Job).ThenByDescending(i => i.Model.Bytes).ToArray();
+                libraryPage = ClampPage(libraryPage,rows.Length,pageSize);
+                bool small = Compact();
+                string widths = small ? "* 100 120 96" : "2* 1* 1.2* 90 144 110";
+                table.Children.Add(Rule(small ? TableHead(widths,"MODEL","JOB","CODING TEST","ACTION") :
+                    TableHead(widths,"MODEL","QUANT","JOB","ON DISK","CODING TEST","ACTION"),new Thickness(6,5,6,5)));
+                foreach (var i in rows.Skip(libraryPage * pageSize).Take(pageSize))
                 {
-                    var item = i; bool selected = librarySelected == i.Model.Path;
-                    string second = i.Pick.CanPick ? string.Join(" · ", new[] { ModelLadder.Repository(i.Model)?.Split('/')[0] ?? (Managed(i.Model) ? "Mason download" : null), i.Model.Architecture, ModelsPage.Shape(i.Declared?.Parameters, null), i.Projector != null ? "+ picture reader" : null }.Where(x => !string.IsNullOrEmpty(x))) : i.Pick.Text;
-                    var name = Down(2, Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.QuantLabel(i.Model) ?? "", 11, Ink.Muted, mono: true)), Txt(second, 12, i.Pick.CanPick ? Ink.Muted : Ink.Warn));
-                    var (runs, bad) = ModelsPage.Runs(i.Record);
-                    var live = LiveFor(i.Model);
-                    UIElement action = live != null ? Txt(i.Model.Task == "Chat" ? "Loaded" : "In use", 12, Ink.Good)
-                        : i.Pick.Kind == ModelPickKind.NeedsRuntime ? Act("Update and load", () => _ = UpdateRuntimeAndLoad(item.Model))
-                        : i.Job == ModelJob.NotForMason || !i.Pick.CanPick || !i.Model.Launchable ? Act("Why?", () => _ = Say(ModelsPage.Name(item.Model), item.Pick.CanPick ? item.Specialty != null ? $"Its model card says it is for {item.Specialty}, not for writing code." : item.Model.Support : item.Pick.Text + "."))
-                        : Act(i.Job == ModelJob.LooksAtPages ? "Use for pages" : ModelsPage.Codes(i.Job) ? "Set up" : "Load", () => _ = Load(item.Model));
-                    var cells = Columns(Widths, 12, name, Txt(i.Job == ModelJob.NotForMason ? "Not for Mason" : ModelsPage.JobLabel(i.Job), 12),
-                        Txt(i.Job == ModelJob.NotForMason ? "—" : i.Fit switch { PcFitKind.OnGraphicsCard => "Likely fits", PcFitKind.JustFits => "Tight fit", PcFitKind.GraphicsAndMemory => "GPU + RAM", _ => ModelsPage.FitCell(i.Fit, Pc().GpuGiB != null) }, 12, FitInk(i.Fit)), Txt(i.Job == ModelJob.NotForMason ? "—" : runs, 12, bad ? Ink.Bad : Ink.Muted), Txt(ModelsPage.Size(i.Model.Bytes), 12, Ink.Muted), action);
-                    var row = Painted(new Border { Child = cells, Height = 54, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0, 0, 0, 1) },
-                        (b, dark) => { b.Background = selected ? InkBrush(Ink.Tint, dark) : new SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderBrush = InkBrush(Ink.Hair, dark); });
-                    row.Tapped += (_, _) => { librarySelected = item.Model.Path; Show(); };
-                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, ModelsPage.Name(i.Model));
-                    table.Children.Add(row);
+                    var m = i.Model;
+                    bool live = LiveFor(m) != null;
+                    void Details() { librarySelected = m.Path; tab = 5; Show(); }
+                    var name = Link((live ? "●  " : "") + ModelsPage.Name(m),Details,13);
+                    name.HorizontalAlignment = HorizontalAlignment.Left;
+                    ToolTipService.SetToolTip(name,m.Path);
+                    var quant = Txt(ModelLadder.QuantLabel(m) ?? "—",12,Ink.Muted,mono:true);
+                    var job = Txt(ModelsPage.WorkspaceJob(i.Job),12);
+                    var score = i.Record?.Jobs.Test;
+                    var test = Act(score == null ? "Run test" : score.NeedsRetest ? "Retest needed" : $"{score.Passing} of {score.Of} passed", () => _ = CodingTest(m));
+                    test.IsEnabled = testRunning == null && aiOperation == null && modelServing.Starting == null && m.Launchable && i.Pick.CanPick;
+                    UIElement result = ModelsPage.Codes(i.Job) ? test : Txt("—",12,Ink.Faint);
+                    bool inspect = !i.Pick.CanPick || !m.Launchable || i.Job == ModelJob.NotForMason;
+                    var action = Act(live ? "Details" : inspect ? "Inspect" : ModelsPage.Codes(i.Job) ? "Load" : "Assign", () => {
+                        if (live || inspect) Details(); else _ = Load(m,i.Job == ModelJob.LooksAtPages);
+                    });
+                    action.IsEnabled = testRunning == null;
+                    name.IsEnabled = testRunning == null;
+                    var cells = small ? Columns(widths,12,name,job,result,action) :
+                        Columns(widths,12,name,quant,job,Txt(ModelsPage.Size(m.Bytes),12,Ink.Muted),result,action);
+                    table.Children.Add(Rule(cells,new Thickness(6,0,6,0),44));
                 }
-                if (table.Children.Count == 1) table.Children.Add(Wrapped(h.Models().Length == 0 ? "No models found yet. Look again, or add a folder or drive where you keep models." : "No models match.", 13, Ink.Muted));
+                if (rows.Length == 0) table.Children.Add(Wrapped(shown.Length == 0 ? "No models yet. Find a model or add a folder." : "No models match your filters.",13,Ink.Muted));
+                else table.Children.Add(Pager(libraryPage,rows.Length,pageSize,n => { libraryPage = n; Rows(); }, n => { pageSize = n; libraryPage = 0; Rows(); }));
             }
+            filter.TextChanged += (_,_) => { libraryText = filter.Text.Trim(); libraryPage = 0; Rows(); };
+            jobs.SelectionChanged += (_,_) => { libraryFilter = Math.Max(0,jobs.SelectedIndex); libraryPage = 0; Rows(); };
             Rows();
-            filterBox.TextChanged += (_, _) => { libraryText = filterBox.Text.Trim(); Rows(); };
-            var left = Down(14, top, chips, Columns("auto * auto", 10, segments.View, new Border(), filterBox), Panel(table, new Thickness(4, 12, 4, 4)));
-            return Top(Columns("* 360", 20, left, details));
+            var list = Down(12,Compact() ? Down(8,title,tools) : Columns("auto *",30,title,tools),table);
+            if (testRunning != null) list.Children.Insert(0, Columns("auto * auto",12,MascotImage(PoseChecks,42,"testing a model"),Txt(testProgress),Act("Cancel test",() => testCancel?.Cancel())));
+            return list;
         }
 
         UIElement Detail(ModelItem i, ModelItem[] all, bool managed)
@@ -831,7 +838,7 @@ public sealed partial class MainWindow
             var jobs = Filters(["Writes code", "Looks at pages", "Searches code", "Any"], i => { discoverJob = i; _ = Search(); }, discoverJob);
             var tries = Across(6, Txt("Try", 12, Ink.Muted));
             foreach (var t in new[] { "unsloth", "bartowski", "ggml-org", "Qwen" }) { var q = t; tries.Children.Add(Act(t, () => { discoverQuery = q; _ = Search(); }, false, 26)); }
-            var top = Down(10, Columns("* auto", 12, box, jobs.View), Columns("auto * auto", 12, tries, new Border(), Txt($"All GGUF sizes · About {Pc().PickBudgetGiB:0.0} GB available for a model", 12, Ink.Muted)));
+            var top = Down(10,Columns("auto * auto",12,Link("‹ Picks for this PC",()=>{tab=1; Show();}),box,Act("Search",()=>{discoverQuery = box.Text.Trim();_ = Search();})),jobs.View);
             if (discoverFound == null && !discoverBusy) _ = Search();
             var list = Down(0);
             if (discoverBusy) list.Children.Add(Txt("Searching…", 13, Ink.Muted));
@@ -840,7 +847,8 @@ public sealed partial class MainWindow
             {
                 list.Children.Add(Caps($"{discoverFound?.Length ?? 0} RESULTS · MOST DOWNLOADED"));
                 var mine = h.Models();
-                foreach (var hub in discoverFound ?? [])
+                searchPage = ClampPage(searchPage, discoverFound?.Length ?? 0, 5);
+                foreach (var hub in (discoverFound ?? []).Skip(searchPage * 5).Take(5))
                 {
                     var facts = Across(10);
                     if (hub.Declared?.ToolCalls == true) facts.Children.Add(Txt("tool calls", 12, Ink.Muted)); else if (hub.Role == AgentRole.Implementer) facts.Children.Add(Txt("tool calls not declared", 12, Ink.Faint));
@@ -858,6 +866,10 @@ public sealed partial class MainWindow
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, hub.Name);
                     list.Children.Add(row);
                 }
+                list.Children.Add(Pager(searchPage, discoverFound?.Length ?? 0, 5, p => {
+                    searchPage = p; discoverSelected = discoverFound?[p * 5].Id; discoverRepo = null;
+                    if (discoverSelected != null) _ = Inspect(discoverSelected); Show();
+                }));
             }
             var panel = Down(12);
             var chosen = discoverFound?.FirstOrDefault(x => x.Id == discoverSelected);
@@ -887,7 +899,8 @@ public sealed partial class MainWindow
                     var measured = h.Models().Select(x => (x.Bytes, measuredSpeed.GetValueOrDefault(x.Path).Tps ?? 0)).ToArray();
                     var queue = Queue().Where(j => j.Repository.Equals(discoverRepo.Id, StringComparison.OrdinalIgnoreCase) && j.Files.Length > 0).ToArray();
                     var files = Down(0, Rule(TableHead("1.2* 80 2.6* 150", "FILE", "SIZE", "ON THIS PC", ""), new Thickness(0, 0, 0, 6)));
-                    foreach (var (name, v) in rows)
+                    filePage = ClampPage(filePage,rows.Length,6);
+                    foreach (var (name, v) in rows.Skip(filePage * 6).Take(6))
                     {
                         var option = ModelsPage.Option(chosen.Id, v, pc, chosen.Declared);
                         var fitKind = option.Fit; var room = option.Room;
@@ -905,14 +918,16 @@ public sealed partial class MainWindow
                     }
                     if (rows.Length == 0) files.Children.Add(Txt("No GGUF files in this repository.", 12, Ink.Muted));
                     panel.Children.Add(files);
+                    if (rows.Length > 6) panel.Children.Add(Pager(filePage,rows.Length,6,p => { filePage=p; Show(); }));
                 }
             }
-            return Down(16, top, Top(Columns("440 *", 20, Panel(new ScrollViewer { Content = list, MaxHeight = 820, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, new Thickness(8)), Panel(panel, new Thickness(18)))));
+            return Down(16,top, Compact() ? Down(16,list,panel) : Top(Columns("1* 1.55*",18,list,panel)));
         }
 
         async Task Search()
         {
             if (modelHub == null) { discoverError = "Discover isn't available in this window. Another Mason window may own the download queue."; Show(); return; }
+            searchPage = filePage = 0; discoverSelected = null; discoverRepo = null;
             discoverBusy = true; discoverError = null; if (tab == 3) Show();
             try
             {
@@ -1017,7 +1032,7 @@ public sealed partial class MainWindow
             }
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException) { connectionsFound = []; }
             finally { connectionsBusy = false; }
-            if (tab == 4 && overlay.Visibility != Visibility.Visible) Show();
+            if (tab == 4) Show();
         }
         void UseServer(LocalAiClient.FoundServer server, string model)
         {
@@ -1040,7 +1055,7 @@ public sealed partial class MainWindow
             var states = string.Join(",", jobs.Select(j => j.State)) + "|" + ModelsPage.DownloadsShown(jobs, DateTimeOffset.UtcNow).Length;
             bool changed = jobs.Length != lastJobCount || states != lastJobStates;
             if (moving || changed) { lastJobCount = jobs.Length; lastJobStates = states; DownloadsButton(); }
-            if (changed && tab == 3 && overlay.Visibility != Visibility.Visible && !downloadsFlyout.IsOpen) Show();
+            if (changed && tab == 3 && !downloadsFlyout.IsOpen) Show();
         };
         tick.Start(); Closed += (_, _) => tick.Stop();
         downloadsFlyout.Opening += (_, _) => DownloadsList();

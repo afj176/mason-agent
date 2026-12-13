@@ -16,6 +16,7 @@ fs::path prepare(const fs::path& fixture, const fs::path& parent);
 /// How many of the fixture's scenarios hold for the project in `folder`.
 struct Score {
     int passing = 0, total = 0;
+    std::vector<std::string> failed;
 };
 /// Runs each of the fixture's scenarios against `folder` in a real browser, at a phone width and a desktop width. A
 /// scenario holds when every step does at both widths and the page raises no script error. Throws Error when the

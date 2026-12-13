@@ -36,6 +36,10 @@ public sealed class ContextRecord
 /// every platform: {"runs","finished","seconds","toolsRight","toolsWrong","toolsFixed","passing","of","tokensPerSecond","at"}.</summary>
 public sealed class TestRecord
 {
+    public const int CurrentRevision = 2;
+    public int Revision { get; set; }
+    public string[] FailedScenarios { get; set; } = [];
+    [JsonIgnore] public bool NeedsRetest => Revision != CurrentRevision || Of != 4;
     public int Runs { get; set; }
     public bool Finished { get; set; }
     public double Seconds { get; set; }
@@ -325,6 +329,7 @@ public static class ModelRecords
             int runs = (record.Jobs.Test?.Runs ?? 0) + 1;
             record.Jobs.Test = new()
             {
+                Revision = result.Revision, FailedScenarios = result.FailedScenarios.ToArray(),
                 Runs = runs, Finished = result.Finished, Seconds = Math.Round(result.Seconds, 1), ToolsRight = result.ToolsRight, ToolsWrong = result.ToolsWrong,
                 ToolsFixed = result.ToolsFixed, Passing = result.Passing, Of = result.Of, TokensPerSecond = result.TokensPerSecond is { } t ? Math.Round(t, 1) : null, At = result.At
             };

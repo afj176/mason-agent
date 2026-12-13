@@ -62,7 +62,14 @@ extension CLI {
     }
 
     /// /models library [job]: every model here with its job, fit, your runs and size.
-    func modelsLibrary(_ word: String) async throws {
+    private func modelPage<T>(_ items: [T], _ page: Int, _ size: Int) throws -> ArraySlice<T> {
+        let pages = max(1, (items.count + size - 1) / size)
+        guard (1...pages).contains(page) else { throw MasonError("Choose a page from 1 to \(pages).") }
+        if pages > 1 { Term.line(Term.paint(Term.dim, "  Page \(page) of \(pages) · --page NUMBER")) }
+        return items.dropFirst((page - 1) * size).prefix(size)
+    }
+
+    func modelsLibrary(_ word: String, page: Int) async throws {
         guard let filter = LibraryFilter(word: word) else { throw MasonError("Use /models library, or with a job: code, pages, search or other.") }
         let found = try await busy("Looking for models on this computer") { progress -> [(LocalModel, LibraryJob, DeclaredAbilities, FitState?)] in
             let home = self.home
@@ -86,12 +93,14 @@ extension CLI {
         let shown = found.filter { $0.1.counts(under: filter) }
         listed = shown.map(\.0)
         Term.line(Term.paint(Term.dim, "   #  " + "MODEL".padding(toLength: 40, withPad: " ", startingAt: 0) + "JOB".padding(toLength: 16, withPad: " ", startingAt: 0) + "FITS".padding(toLength: 22, withPad: " ", startingAt: 0) + "YOUR RUNS".padding(toLength: 20, withPad: " ", startingAt: 0) + "SIZE"))
-        for (index, row) in shown.enumerated() {
+        let visible = try modelPage(shown, page, 6)
+        for index in visible.indices {
+            let row = visible[index]
             let (model, job, _, fit) = row
             let runs = LibraryJobs.runs(ModelRecords.record(ModelRecords.key(file: model.path), home: home))
             let pick = model.startable && !model.transformers ? RuntimeGate.check(model, runtime: LlamaRuntime.find()) : .selectable
             Term.line(Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, Term.clip(model.name, 38).padding(toLength: 40, withPad: " ", startingAt: 0))
-                      + job.rawValue.padding(toLength: 16, withPad: " ", startingAt: 0)
+                + job.workspaceLabel.padding(toLength: 16, withPad: " ", startingAt: 0)
                       + Term.paint(fit == .likelyFits ? Term.green : fit == .tight ? Term.yellow : fit == .tooLarge ? Term.red : Term.dim, (LibraryJobs.fits(fit) ?? "—").padding(toLength: 22, withPad: " ", startingAt: 0))
                       + Term.paint(runs.poor ? Term.red : Term.dim, runs.text.padding(toLength: 20, withPad: " ", startingAt: 0)) + ModelsWords.gb(model.bytes))
             if let why = pick.text { Term.line(Term.paint(Term.yellow, "        " + why)) }
@@ -102,7 +111,7 @@ extension CLI {
     }
 
     /// /models picks: models ranked to this Mac, then how your models do on the coding test.
-    func modelsPicks(smallest: Bool) async throws {
+    func modelsPicks(smallest: Bool, page: Int) async throws {
         let graphics = MemoryFit.budgetBytes, memory = Int64(ProcessInfo.processInfo.physicalMemory)
         let candidates = try await busy("Reading Mason's picks on Hugging Face") { progress in await ModelPicks.read(progress: progress) }
         let local = ModelLibrary.scan()
@@ -113,7 +122,7 @@ extension CLI {
         Term.line()
         if picks.isEmpty { Term.line(Term.paint(Term.yellow, "  " + ModelPicks.emptyMessage(candidates) + " /models search TEXT looks on Hugging Face.")) }
         let displayed = smallest ? picks.sorted { $0.bytes < $1.bytes } : picks
-        for pick in displayed {
+        for pick in try modelPage(displayed, page, 5) {
             let onThisPC = local.contains { $0.path.hasSuffix("/" + URL(fileURLWithPath: pick.build.file).lastPathComponent) }
             Term.line("  " + Term.paint(Term.bold, pick.name) + Term.paint(Term.dim, "  " + pick.detail) + (pick == picks.first ? " · TOP PICK" : ""))
             Term.line(Term.paint(pick.fit.green ? Term.green : Term.yellow, "  About \(ModelsWords.gb(pick.estimatedBytes)) at \(ModelsWords.k(pick.context)) context · " + pick.declares + (pick.projector != nil ? " · Picture reader included" : "")))
@@ -122,43 +131,55 @@ extension CLI {
         }
         Term.line(Term.paint(Term.dim, "  " + ModelsWords.picksFootnote))
         Term.line()
-        if local.contains(where: \.startable) { printTestTable(local) }
     }
 
     /// How your models do on Mason's coding test.
-    func printTestTable(_ local: [LocalModel]) {
+    func printTestTable(_ local: [LocalModel], page: Int) throws {
         Term.line("  " + Term.paint(Term.bold, ModelsWords.testTitle))
         Term.line(Term.paint(Term.dim, "  " + ModelsWords.testNote))
         Term.line(Term.paint(Term.dim, "  " + "MODEL".padding(toLength: 40, withPad: " ", startingAt: 0) + "FINISHED".padding(toLength: 16, withPad: " ", startingAt: 0) + "TOOL CALLS".padding(toLength: 24, withPad: " ", startingAt: 0) + "TESTS".padding(toLength: 14, withPad: " ", startingAt: 0) + "SPEED"))
         let records = ModelRecords.load(home: home).models
         let measured = local.compactMap { model in records[ModelRecords.key(file: model.path)]?.jobs.test.map { (bytes: model.bytes, seconds: $0.seconds) } }
-        for model in local {
-            guard let job = LibraryJobs.job(model, declared: ModelAbilities.fromFile(model, home: home)), job != .search, job != .notForMason else { continue }
-            let name = Term.clip(model.name, 38).padding(toLength: 40, withPad: " ", startingAt: 0)
-            guard job.writesCode else { Term.line("  " + name + Term.paint(Term.dim, ModelsWords.notForCoding)); continue }
+        listed = local.filter { $0.startable && LibraryJobs.job($0, declared: ModelAbilities.fromFile($0, home: home))?.writesCode == true }
+        let visible = try modelPage(listed, page, 6)
+        for i in visible.indices {
+            let model = visible[i]
+            let name = Term.clip("\(i + 1)  \(model.name)", 38).padding(toLength: 40, withPad: " ", startingAt: 0)
             if let test = records[ModelRecords.key(file: model.path)]?.jobs.test {
                 Term.line("  " + name + Term.paint(test.finished ? Term.green : Term.yellow, ModelTest.finished(test).padding(toLength: 16, withPad: " ", startingAt: 0))
                           + ModelTest.tools(test).padding(toLength: 24, withPad: " ", startingAt: 0) + ModelTest.tests(test).padding(toLength: 14, withPad: " ", startingAt: 0) + ModelTest.speed(test))
+                if !test.failedScenarios.isEmpty { Term.line("      Failed · " + test.failedScenarios.joined(separator: ", ")) }
             } else {
-                Term.line("  " + name + Term.paint(Term.dim, ModelsWords.notTested.padding(toLength: 54, withPad: " ", startingAt: 0)) + ModelTest.testButton(bytes: model.bytes, measured: measured) + Term.paint(Term.dim, ": /models test " + model.name))
+                Term.line("  " + name + Term.paint(Term.dim, ModelsWords.notTested.padding(toLength: 54, withPad: " ", startingAt: 0)) + ModelTest.testButton(bytes: model.bytes, measured: measured) + Term.paint(Term.dim, ": /models test " + String(i + 1)))
             }
         }
     }
 
     /// /models test [name]: runs Mason's coding test on the model in use, or loads the named one first.
     func modelsTest(_ name: String) async throws {
+        var wanted = server?.model
         if !name.isEmpty {
             if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
-            let wanted = listed.first { $0.name.caseInsensitiveCompare(name) == .orderedSame } ?? listed.first { $0.startable && $0.name.localizedCaseInsensitiveContains(name) }
-            guard let wanted else { throw MasonError("No model on this computer matches \"\(name)\". /models library lists them.") }
-            if server?.model.path != wanted.path {
-                guard try await start(wanted) else { return }
+            if let n = Int(name) {
+                wanted = n >= 1 && n <= listed.count ? listed[n - 1] : nil
+            } else {
+                let matches = listed.filter { $0.startable && $0.name.localizedCaseInsensitiveContains(name) }
+                let exact = matches.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                let choices = exact.isEmpty ? matches : exact
+                guard choices.count <= 1 else { throw MasonError("Multiple matches. Use /models test NUMBER from /models library.") }
+                wanted = choices.first
             }
         }
-        guard let endpoint, let client = try? OpenAIClient(endpoint) else { throw MasonError("No model is running. /models start NUMBER loads one, then /models test runs the test on it.") }
-        let file = server?.model
-        let key = file.map { ModelRecords.key(file: $0.path) } ?? ModelRecords.key(endpoint: endpoint)
-        let shown = file?.name ?? endpointName
+        guard let file = wanted, file.startable, LibraryJobs.job(file, declared: ModelAbilities.fromFile(file, home: home))?.writesCode == true else {
+            throw MasonError("Choose a local coding model from /models library code.")
+        }
+        if !name.isEmpty && (server?.model.path != file.path || server?.isRunning != true || server?.endpoint.url != endpoint?.url) {
+            guard try await start(file) else { return }
+        }
+        guard let server, server.isRunning, server.model.path == file.path, let endpoint, endpoint.url == server.endpoint.url,
+              !endpoint.isRemote, let client = try? OpenAIClient(server.endpoint) else { throw MasonError("Load a local model with /models start NUMBER first.") }
+        let key = ModelRecords.key(file: file.path)
+        let shown = file.name
         Term.line("  " + Term.paint(Term.bold, "Mason's coding test · \(shown)") + Term.paint(Term.dim, " · the chores project, 4 checks, in a temp folder"))
         let home = self.home
         let test = try await busy("Running the coding test") { progress in
@@ -166,7 +187,8 @@ extension CLI {
         }
         Term.line("  " + Term.paint(test.finished ? Term.green : Term.yellow, (test.finished ? "✓ " : "✗ ") + "Finished " + ModelTest.finished(test))
                   + Term.paint(Term.dim, " · tool calls " + ModelTest.tools(test) + " · " + ModelTest.tests(test) + " · " + ModelTest.speed(test)))
-        Term.line(Term.paint(Term.dim, "  Saved on this model's record. /models picks compares your models."))
+        if !test.failedScenarios.isEmpty { Term.line("  Failed · " + test.failedScenarios.joined(separator: ", ")) }
+        Term.line(Term.paint(Term.dim, "  Saved on this model's record. /models tests compares your models."))
     }
 
     /// /models connections: servers already running on this computer, and the ones you added.

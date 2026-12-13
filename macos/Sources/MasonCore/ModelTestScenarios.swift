@@ -78,6 +78,8 @@ enum ModelTestScenarios {
                 if let failed = result.steps.firstIndex(where: { !$0.ok }) {
                     passed = false
                     detail = ["at \(width)px, step \(failed + 1), \(result.steps[failed].action): \(result.steps[failed].detail)"]
+                } else if result.steps.count != scenario.steps.count {
+                    throw MasonError("The browser did not report all coding test steps. No score was saved.")
                 } else if !result.errors.isEmpty {
                     passed = false
                     detail = ["at \(width)px the page raised: " + result.errors.prefix(3).joined(separator: "; ")]

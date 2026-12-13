@@ -47,10 +47,11 @@ public static class ModelCodingTest
     {
         var run = ModelRecords.FromRun(session, firstActivity);
         int right = run.Tools.Values.Sum(t => t.Ok), wrong = run.Tools.Values.Sum(t => t.Failed);
+        wrong += session.Activities.Skip(firstActivity).Count(a => a.State is "Denied" or "Skipped" && ModelRecords.Family(a.Tool) != null);
         int repaired = session.Caught.Count(c => c.Kind is CodeCaught.Format or CodeCaught.RecoveredCall or CodeCaught.PathFix or CodeCaught.StaleEdit);
         return new TestRecord
         {
-            Runs = 1, Finished = !stoppedByLimit && elapsed < Limit && session.State == "Completed" && session.Turns.Count > 0 && passing == Scenarios, Seconds = Math.Round(elapsed.TotalSeconds, 1),
+            Revision = TestRecord.CurrentRevision, Runs = 1, Finished = elapsed >= TimeSpan.Zero && !stoppedByLimit && elapsed < Limit && session.State == "Completed" && session.Turns.Count > 0 && passing == Scenarios, Seconds = Math.Round(elapsed.TotalSeconds, 1),
             ToolsRight = right, ToolsWrong = wrong, ToolsFixed = repaired, Passing = Math.Clamp(passing, 0, Scenarios), Of = Scenarios,
             TokensPerSecond = CodeRunStrip.TokensPerSecond(session), At = at
         };
@@ -83,14 +84,16 @@ public static class ModelCodingTest
                 var clock = Stopwatch.StartNew(); bool timedOut = false;
                 try { await engine.Run(session, Request, limit.Token); }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { timedOut = true; }
-                catch (Exception e) when (e is not OperationCanceledException) { session.Detail = e.Message; }
                 clock.Stop();
                 timedOut |= limit.IsCancellationRequested;
                 ct.ThrowIfCancellationRequested();
                 progress?.Invoke("Scoring the page in a browser");
-                int passing = await Verify(folder, ct);
+                var failed = new List<string>();
+                int passing = await ModelTestScorer.Passing(folder, ModelTestScorer.Parse(Read(ScenariosFile)), ct, failed);
                 result = Score(session, 0, clock.Elapsed, passing, timedOut, DateTimeOffset.UtcNow);
+                result.FailedScenarios = failed.ToArray();
             }
+            ct.ThrowIfCancellationRequested();
             var saved = ModelRecords.RecordTest(dataRoot, key, name, result);
             return saved.Jobs.Test!;
         }

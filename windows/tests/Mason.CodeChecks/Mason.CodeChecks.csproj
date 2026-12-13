@@ -31,6 +31,7 @@
     <Compile Include="../../src/MasonAgent/ModelCodingTest.cs" Link="ModelCodingTest.cs" />
     <Compile Include="../../src/MasonAgent/CodeContinue.cs" Link="CodeContinue.cs" />
     <Compile Include="../../src/MasonAgent/CodeApprovalChoices.cs" Link="CodeApprovalChoices.cs" />
+    <EmbeddedResource Include="../../../shared/model-test-controls/repair.js" LogicalName="Mason.ModelTest.repair.js" />
     <EmbeddedResource Include="../../../shared/model-test/*" Exclude="../../../shared/model-test/README.md" LogicalName="Mason.ModelTest.%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../scripts/ModelAdapters.json" LogicalName="Mason.ModelAdapters.json" />
   </ItemGroup>

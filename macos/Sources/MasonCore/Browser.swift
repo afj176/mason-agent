@@ -181,14 +181,14 @@ public enum BrowserCheck {
                 }
                 else if (s.action === 'accept') {
                   var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
-                  var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
+                  var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0 && e.ownerDocument.defaultView.getComputedStyle(e).visibility === "visible"; }) : []; };
                   r.action = op + (target ? ' ' + target : '');
                   if (op === 'reload') {
                     out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
                     await new Promise(function (done) { f.onload = done; f.contentWindow.location.reload(); }); track();
                     await sleep(300); r.ok = true;
                   } else if (op === 'click' || op === 'double_click' || op === 'click_if_enabled' || op === 'fill') {
-                    var n = nodes()[0]; if (!n) throw new Error('nothing visible matches');
+                    var matches = nodes(); if (matches.length !== 1) throw new Error('expected one visible match'); var n = matches[0];
                     if (op === 'click') n.click();
                     else if (op === 'double_click') { n.click(); n.click(); n.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); }
                     else if (op === 'click_if_enabled') { if (!n.disabled) n.click(); }
@@ -479,8 +479,13 @@ public enum BrowserCheck {
     /// are the project's own, served locally, and the network is blocked, so canvas checks can draw. Animation frames
     /// are not held to the display rate, so a canvas has drawn by the time it is sampled.
     static func browserArguments(profile: URL) -> [String] {
-        ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--disable-frame-rate-limit", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
+        var arguments = ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--disable-frame-rate-limit", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
          "--user-data-dir=" + profile.path, "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900", "--virtual-time-budget=20000"]
+        #if os(Linux)
+        // This profile is disposable. A headless check must not wait for a desktop keyring.
+        arguments.append("--password-store=basic")
+        #endif
+        return arguments
     }
 
     /// Takes a picture of the page after the same steps, in a browser run of its own with a fresh profile. It waits up

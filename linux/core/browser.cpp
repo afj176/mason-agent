@@ -170,14 +170,14 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
         }
         else if (s.action === 'accept') {
           var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
-          var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
+          var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0 && e.ownerDocument.defaultView.getComputedStyle(e).visibility === "visible"; }) : []; };
           r.action = op + (target ? ' ' + target : '');
           if (op === 'reload') {
             out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
             await new Promise(function (done) { f.onload = done; f.contentWindow.location.reload(); }); track();
             await sleep(300); r.ok = true;
           } else if (op === 'click' || op === 'double_click' || op === 'click_if_enabled' || op === 'fill') {
-            var n = nodes()[0]; if (!n) throw new Error('nothing visible matches');
+            var matches = nodes(); if (matches.length !== 1) throw new Error('expected one visible match'); var n = matches[0];
             if (op === 'click') n.click();
             else if (op === 'double_click') { n.click(); n.click(); n.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); }
             else if (op === 'click_if_enabled') { if (!n.disabled) n.click(); }
@@ -697,7 +697,8 @@ std::pair<std::string, bool> launch_browser(const std::string& program, const st
         // No profile, no extensions, no first-run screens, and no name resolves except this computer.
         std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
                                               "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-                                              "--virtual-time-budget=20000",
+                                              // The disposable headless profile must not wait on a desktop keyring in WSL or CI.
+                                              "--password-store=basic", "--virtual-time-budget=20000",
                                               // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
                                               "--enable-unsafe-swiftshader"};
         // Canvas checks need animation frames under virtual time. Uncapped frames can stall

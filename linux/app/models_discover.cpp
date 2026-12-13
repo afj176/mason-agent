@@ -109,7 +109,8 @@ void ModelsPage::build_discover(Gtk::Box& body) {
             list->append(*hint);
         }
         const std::time_t now = std::time(nullptr);
-        for (size_t i = 0; i < results.size() && i < 40; i++) {
+        auto* pages = pager(result_page_,results.size(),5);
+        for (size_t i = result_page_*5; i < std::min(results.size(),result_page_*5+5); i++) {
             const HubModel& result = *results[i];
             auto* item = column(3, {"mp-result"});
             item->set_margin_start(0);
@@ -139,6 +140,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
             item->add_controller(click);
             list->append(*item);
         }
+        list->append(*pages);
         split->append(*list);
     }
     // The repository panel (downloads are in the header's Downloads popover).
@@ -223,8 +225,12 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 none->set_margin(18);
                 panel->append(*none);
             }
+            const auto total_builds = std::count_if(repository.builds.begin(),repository.builds.end(),[](const HubBuild& b) { return !b.is_projector() && !draft_head(b); });
+            auto* build_pages = pager(file_page_,total_builds,6);
+            size_t ordinal = 0;
             for (const HubBuild& build : repository.builds) {
                 if (build.is_projector() || draft_head(build)) continue;  // a prediction head is not a model
+                if (ordinal++ < file_page_ * 6 || ordinal > (file_page_ + 1) * 6) continue;
                 const bool is_best = best && *best == build.file;
                 auto* grid = make_row({"mp-row"});
                 if (is_best) grid->add_css_class("mp-best-row");
@@ -275,6 +281,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 parts::center_cells(*grid);
                 panel->append(*grid);
             }
+            panel->append(*build_pages);
         } else {
             top->append(*label("Choose a result to see its files and how each fits this PC.", {"mp-note"}));
             top->set_margin_bottom(16);

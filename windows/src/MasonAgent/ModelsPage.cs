@@ -53,6 +53,12 @@ public static class ModelsPage
     public const int PickContext = 16384;
     /// <summary>Context memory per 1,000 tokens for a file whose shape is unknown (a Hugging Face file not yet on this PC).</summary>
     public const double UnknownGiBPerThousand = .08;
+    public static string WorkspaceJob(ModelJob job) => job switch
+    {
+        ModelJob.WritesCode => "Code", ModelJob.CodeAndPages => "Code + vision",
+        ModelJob.LooksAtPages => "Vision", ModelJob.SearchesCode => "Code search",
+        _ => "Unknown"
+    };
     public static readonly string[] JobFilters = ["All", "Writes code", "Looks at pages", "Searches code", "Not for Mason"];
     public static readonly string[] Tabs = ["In use", "Picks for this PC", "Library", "Discover", "Engines"];
 
@@ -459,7 +465,7 @@ public static class ModelsPage
         var proven = ProvenContext(record);
         return
         [
-            ("Calls tools", tools, right + wrong > 0 ? $"proven · {coding?.Runs ?? 0} runs" : "not yet used", right + wrong > 0),
+            ("Calls tools", tools, right > 0 ? $"proven · {coding?.Runs ?? 0} runs" : wrong > 0 ? "no successes" : "not yet used", right > 0),
             ("Finishes coding requests", "—", coding is { Runs: > 0 } c ? $"{c.Completed} of {c.Runs}" : "not yet used", coding is { Runs: > 0 } d && d.Completed * 2 >= d.Runs),
             ("Long context", max is { } m ? K(m) + " declared" : "not declared", proven is { } p ? "proven to " + K(p) : "not yet used", proven != null),
             ("Thinking", thinking, "not yet used", false),
@@ -475,12 +481,13 @@ public static class ModelsPage
     /// <summary>Finished, Tool calls, Tests and Speed for a test record: ("yes · 3m 10s", "21 right · 1 fixed", "4 of 4 pass", "131 tok/s").</summary>
     public static (string Finished, string Tools, string Tests, string Speed, bool Good) TestRow(TestRecord test)
     {
+        if (test.NeedsRetest) return ("Retest needed", "", "", "", false);
         var time = TimeSpan.FromSeconds(Math.Max(0, test.Seconds));
         string took = time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes}m {time.Seconds}s" : $"{time.Seconds}s";
         var tools = new List<string> { test.ToolsRight + " right" };
         if (test.ToolsWrong > 0) tools.Add(test.ToolsWrong + " wrong");
         if (test.ToolsFixed > 0) tools.Add(test.ToolsFixed + " fixed");
-        return (test.Finished ? "yes · " + took : "no · stuck", string.Join(" · ", tools), $"{test.Passing} of {test.Of} pass",
+        return (test.Finished ? "yes · " + took : "no · " + took, string.Join(" · ", tools), $"{test.Passing} of {test.Of} pass",
             test.TokensPerSecond is > 0 ? test.TokensPerSecond.Value.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : "", test.Finished);
     }
     /// <summary>"Test · ~2 min": from a measured speed when there is one (about 6,000 generated tokens), else from the file

@@ -1,7 +1,7 @@
 import SwiftUI
 import MasonCore
 
-/// The Models page (docs/design/models-page.md): a header, five tabs and their bodies. The sidebar is the shell's.
+/// Running model and library share one workspace. Secondary routes present focused sheets.
 struct ModelsView: View {
     @EnvironmentObject var model: AppModel
 
@@ -17,16 +17,26 @@ struct ModelsFrame: View {
             header
             Rectangle().fill(Brand.seam).frame(height: 1)
             notices
-            Group {
-                switch page.tab {
-                case .inUse: ModelsInUse(page: page)
-                case .picks: ModelsPicks(page: page)
-                case .library: ModelsLibrary(page: page)
-                case .discover: ModelsDiscover(page: page)
-                case .engines: ModelsEngines(page: page)
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        ModelsInUse(page: page).disabled(page.testing != nil)
+                        ModelsLibrary(page: page).id("library")
+                    }.padding(24)
+                }
+                .disabled(presenting)
+                .accessibilityHidden(presenting)
+                if presenting {
+                    Color.black.opacity(0.42).onTapGesture { dismissPanel() }
+                    panel.padding(18)
+                        .frame(maxWidth: page.tab == .inUse ? 710 : 1210)
+                        .background(Brand.background, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Brand.seam))
+                        .shadow(color: .black.opacity(0.25), radius: 20, y: 6)
+                        .padding(20)
+                        .frame(maxHeight: .infinity, alignment: page.tab == .picks || page.tab == .discover ? .bottom : .center)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .background(Brand.background)
         .navigationTitle(ModelsWords.title)
@@ -52,45 +62,57 @@ struct ModelsFrame: View {
         }
     }
 
-    var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
-                Text(ModelsWords.title).font(.system(size: 20, weight: .semibold)).foregroundStyle(Brand.ink)
-                Spacer()
-                downloadsButton
-            }
-            HStack(spacing: 22) {
-                ForEach(ModelsTab.allCases) { tab in tabButton(tab) }
-                Spacer()
-            }
-        }
-        .padding(.horizontal, 32).padding(.top, 18)
+    var candidate: LocalModel? {
+        guard let path = page.setupPath, model.startingPath == nil else { return nil }
+        return model.localModels.first { $0.path == path }
     }
 
-    func tabButton(_ tab: ModelsTab) -> some View {
-        let selected = page.tab == tab
-        return Button { page.tab = tab } label: {
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                HStack(spacing: 6) {
-                    Text(tab.rawValue).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Brand.ink : Brand.muted)
-                    if tab == .library {
-                        Text("\(model.libraryRows.count)").font(.system(size: 11, weight: .medium)).foregroundStyle(Brand.muted)
-                            .padding(.horizontal, 6).padding(.vertical, 1).background(Brand.track, in: Capsule())
-                    }
-                    if tab == .engines, model.runtimeUpdate != nil {
-                        Circle().fill(Brand.accent).frame(width: 6, height: 6).accessibilityLabel("llama.cpp update available")
-                    }
-                }
-                Spacer(minLength: 0)
-                Rectangle().fill(selected ? Brand.accent : .clear).frame(height: 2)
-            }
-            .frame(height: 36)
-            .contentShape(Rectangle())
+    var presenting: Bool {
+        switch page.tab {
+        case .inUse: return candidate != nil
+        case .library: return false
+        default: return true
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    func dismissPanel() {
+        if page.tab == .inUse { page.setupPath = nil }
+        page.tab = .inUse
+    }
+    var panel: some View {
+        VStack(spacing: 12) {
+            HStack {
+                if page.tab == .discover { Button("‹ Picks for this Mac") { page.tab = .picks }.buttonStyle(.link) }
+                Text(panelTitle).font(.system(size: 18, weight: .semibold))
+                Spacer()
+                QuietButton(title: "Close", action: dismissPanel).keyboardShortcut(.cancelAction)
+            }
+            switch page.tab {
+            case .inUse:
+                if let candidate { ScrollView { ModelSetup(page: page, item: candidate).id(candidate.path) }.frame(maxHeight: 630) }
+            case .picks: ModelsPicks(page: page).frame(maxHeight: 510)
+            case .discover: ModelsDiscover(page: page).frame(maxHeight: 640)
+            case .engines: ModelsEngines(page: page).frame(maxHeight: 650)
+            case .library: EmptyView()
+            }
+        }
+    }
+    var panelTitle: String {
+        switch page.tab {
+        case .engines: return "Engines & connections"
+        case .inUse: return candidate?.path == model.loadedFile?.path ? "Model settings" : model.endpoint == nil ? "Load model" : "Switch model"
+        default: return "Find models"
+        }
+    }
+    var header: some View {
+        HStack(spacing: 8) {
+            Text(ModelsWords.title).font(.system(size: 20, weight: .semibold)).foregroundStyle(Brand.ink)
+            Spacer()
+            QuietButton(title: "Engines") { page.tab = .engines }
+            downloadsButton
+            AccentButton(title: "Find models") { page.tab = .picks }
+        }
+        .padding(.horizontal, 24).frame(height: 48)
+        .disabled(presenting || page.testing != nil)
     }
 
     /// The Downloads button, on every tab whenever a download is running, paused, needs attention or finished in the
@@ -114,9 +136,8 @@ struct ModelsFrame: View {
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Brand.muted)
                 }
                 .padding(.horizontal, 10).frame(height: 28)
-                .background(Brand.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(Brand.seam))
-                .contentShape(Capsule())
+                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Brand.seam))
             }
             .buttonStyle(.plain)
             .help("Show the downloads")
@@ -374,5 +395,27 @@ func fitColor(_ state: FitState?) -> Color {
     case .tight?: return Brand.fitTight
     case .tooLarge?: return Brand.fitOver
     default: return Brand.muted
+    }
+}
+
+struct ModelsPager: View {
+    @Binding var page: Int
+    let count: Int
+    let size: Int
+    var last: Int { max(0, count - 1) / size }
+    var body: some View {
+        let current = min(page, last)
+        let first = max(0, min(current - 2, last - 4))
+        HStack(spacing: 5) {
+            Text("\(count == 0 ? 0 : current * size + 1)–\(min(count, (current + 1) * size)) of \(count)").foregroundStyle(Brand.muted)
+            Spacer()
+            if last > 0 {
+                Button("‹") { page = current - 1 }.disabled(current == 0).accessibilityLabel("Previous page")
+                ForEach(first...min(first + 4, last), id: \.self) { index in
+                    Button(String(index + 1)) { page = index }.disabled(index == current)
+                }
+                Button("›") { page = current + 1 }.disabled(current == last).accessibilityLabel("Next page")
+            }
+        }.font(.system(size: 12)).onChange(of: last) { _, end in page = min(page, end) }
     }
 }

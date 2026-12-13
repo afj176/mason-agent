@@ -79,12 +79,27 @@ internal sealed partial class Interactive
         string verb = (space < 0 ? rest : rest[..space]).ToLowerInvariant(), argument = space < 0 ? "" : rest[(space + 1)..].Trim();
         try
         {
+            int page = 1;
+            if (verb is "library" or "picks" or "tests")
+            {
+                var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                int flag = Array.IndexOf(words, "--page");
+                if (flag >= 0)
+                {
+                    if (flag != words.Length - 2 || !int.TryParse(words[^1], out page) || page < 1)
+                        throw new ArgumentException("Use --page NUMBER after the filter.");
+                    argument = string.Join(" ", words[..flag]);
+                }
+                if ((verb == "tests" && argument != "") || (verb == "picks" && argument is not ("" or "smallest")))
+                    throw new ArgumentException("Use /models tests or /models picks [smallest] followed by --page NUMBER.");
+            }
             switch (verb)
             {
-                case "": showCompanions = false; await InUseSummary(); break;
+                case "": showCompanions = false; await InUseSummary(); await LibraryTable("", 1); break;
                 case "list": showCompanions = false; await ListLocal(); break;
-                case "picks": await PicksTable(argument == "smallest"); break;
-                case "library": await LibraryTable(argument); break;
+                case "picks": await PicksTable(argument == "smallest", page); break;
+                case "library": await LibraryTable(argument, page); break;
+                case "tests": TestTable((await PageRows()).Rows, page); break;
                 case "test": await TestCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
@@ -98,7 +113,7 @@ internal sealed partial class Interactive
                 case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, test, start, stop, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, tests, test, start, stop, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }

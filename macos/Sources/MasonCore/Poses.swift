@@ -6,7 +6,7 @@ public enum Pose: String, CaseIterable, Sendable {
     case openProject = "open-project", listening, readingFiles = "reading-files", planning, editing
     case runningChecks = "running-checks", readyToReview = "ready-to-review", chooseModel = "choose-model", downloading
     case loadingModel = "loading-model", connected, awaitingApproval = "awaiting-approval", checkFailed = "check-failed"
-    case restored, needsAttention = "needs-attention", firstLaunch = "first-launch"
+    case running, restored, needsAttention = "needs-attention", firstLaunch = "first-launch"
 
     /// What a running session is doing, from the tool it is using (read, edit, check), or planning between calls.
     public static func forTool(_ tool: String?) -> Pose {
@@ -51,6 +51,7 @@ public enum Pose: String, CaseIterable, Sendable {
     /// What assistive technology reads for the pose.
     public var meaning: String {
         switch self {
+        case .running: return "running a local model"
         case .openProject: return "opening the project"
         case .listening: return "listening"
         case .readingFiles: return "reading files"

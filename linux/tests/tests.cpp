@@ -6539,7 +6539,7 @@ static void test_models_page_coding_test() {
     kept = load_test("coder.gguf", box.home);
     CHECK(kept && kept->runs == 2 && kept->finished && kept->passing == 4);
     CHECK(test_finished(*kept) == "yes · 3m 10s" && test_tools(*kept) == "21 right · 1 fixed" && test_tests(*kept) == "4 of 4 pass" && test_speed(*kept) == "131 tok/s");
-    CHECK(test_finished(first) == "no · stuck" && test_tools(first) == "6 right · 4 wrong" && test_tests(first) == "1 of 4 pass");
+    CHECK(test_finished(first) == "no · 10m 0s" && test_tools(first) == "6 right · 4 wrong" && test_tests(first) == "1 of 4 pass");
     CHECK(test_button(4 * kGiB) == "Test · ~2 min" && test_button(20 * kGiB) == "Test · ~3 min" && duration_text(45) == "45s");
     // Scoring from a recorded run: a failed call put right by a later call of the same tool counts as fixed.
     Session session;
@@ -6561,8 +6561,11 @@ static void test_models_page_coding_test() {
     CHECK(!score(session, 4, 4, 100).finished);
     session.state = "Completed";
     CHECK(!score(session, 4, 4, 1200).finished);
+    CHECK(score(session, 3, 4, 250).tools_fixed == 0);
+    session.caught.push_back(Caught{"recovered_call"});
+    session.caught.push_back(Caught{"loop"});
     const TestRecord scored = score(session, 3, 4, 250);
-    CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 1 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
+    CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 2 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
     CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
     // The fixture: Mason's coding test ships with a request and the four scenarios that score it. The copy the model
     // works in leaves out the README and the scenarios, which only the scorer reads.
@@ -6577,7 +6580,16 @@ static void test_models_page_coding_test() {
         } else {
             // The page as it ships has its three bugs, so it does not pass; the scorer reads the fixture, not the copy.
             const model_test::Score untouched = model_test::score(fixture, copy);
-            CHECK(untouched.total == 4 && untouched.passing < 4);
+            CHECK(untouched.total == 4 && untouched.passing == 0);
+            const auto shared = fs::path(__FILE__).parent_path().parent_path().parent_path() / "shared";
+            const auto working = read_file(copy / "app.js") + "\n" + read_file(shared / "model-test-controls" / "repair.js");
+            std::ofstream(copy / "app.js") << working;
+            const auto repaired = model_test::score(fixture, copy);
+            CHECK(repaired.passing == 4 && repaired.failed.empty());
+            std::ofstream(copy / "app.js") << replace_all(working, "if (chores[i].done)", "if (i > 0)");
+            const auto partial = model_test::score(fixture, copy);
+            const std::vector<std::string> failures_expected{"clear", "empty"};
+            CHECK(partial.passing == 2 && partial.failed == failures_expected);
         }
     }
 }

@@ -109,6 +109,7 @@ extension AppModel {
     // MARK: what the page shows
 
     func prepareModel(_ item: LocalModel) {
+        modelsPage.selected = nil
         let page = modelsPage
         if page.setupPath != item.path {
             page.draftCache = nil
@@ -174,25 +175,31 @@ extension AppModel {
     /// Runs Mason's coding test on a library model. A model that is not loaded is loaded first; the one in use stays
     /// in use afterwards.
     func runCodingTest(_ item: LocalModel) {
-        guard modelsPage.testing == nil else { return }
+        guard modelsPage.testing == nil, !runWorking, modelBusy == nil, item.startable,
+              LibraryJobs.job(item, declared: fileDeclarations[item.path])?.writesCode == true else { return }
         modelsPage.testing = RunningTest(path: item.path, step: "Loading \(item.name)")
         let home = dataHome
         modelsPage.testTask = Task {
-            if self.server?.model.path != item.path {
+            if self.server?.model.path != item.path || self.server?.isRunning != true || self.server?.endpoint.url != self.endpoint?.url {
                 self.start(item)
                 while self.startingPath != nil || self.modelBusy != nil {
                     if Task.isCancelled { self.modelsPage.testing = nil; return }
                     try? await Task.sleep(nanoseconds: 300_000_000)
                 }
             }
-            guard self.server?.model.path == item.path, let endpoint = self.endpoint, let client = try? OpenAIClient(endpoint) else {
+            guard !Task.isCancelled, let server = self.server, server.isRunning, server.model.path == item.path,
+                  server.endpoint.url == self.endpoint?.url, !server.endpoint.isRemote,
+                  let client = try? OpenAIClient(server.endpoint) else {
+                if !Task.isCancelled { self.notice = "Could not start the selected local model. No test result was saved." }
                 self.modelsPage.testing = nil
                 return
             }
             do {
-                _ = try await ModelTest.run(model: client, key: ModelRecords.key(file: item.path), name: item.name, home: home) { step in
+                let report = try await ModelTest.run(model: client, key: ModelRecords.key(file: item.path), name: item.name, home: home) { step in
                     Task { @MainActor in self.modelsPage.testing?.step = step.text }
                 }
+                self.notice = "Coding test · " + ModelTest.tests(report) + " · " + ModelTest.tools(report)
+                    + (report.failedScenarios.isEmpty ? "" : " · Failed: " + report.failedScenarios.joined(separator: ", "))
             } catch is CancellationError {
             } catch { self.notice = "The coding test did not finish. \(self.describe(error))" }
             self.modelsPage.testing = nil

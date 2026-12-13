@@ -47,8 +47,11 @@ public static class ModelTestScorer
     public static Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct) =>
         Passing(folder, scenarios, ct, CodeIsolatedBrowser.Launch);
 
+    public static Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct, List<string> failed) =>
+        Passing(folder, scenarios, ct, CodeIsolatedBrowser.Launch, failed);
+
     internal static async Task<int> Passing(string folder, Scenario[] scenarios, CancellationToken ct,
-        Func<IPlaywright, Task<IBrowser>> launch)
+        Func<IPlaywright, Task<IBrowser>> launch, List<string>? failed = null)
     {
         var scope = new CodeWorkspace(folder);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -67,12 +70,12 @@ public static class ModelTestScorer
                     foreach (var width in Widths)
                     {
                         deadline.Token.ThrowIfCancellationRequested();
-                        await CodeIsolatedBrowser.Visit(browser, scope, scenario.Page, width, (page, token) => Observe(page, scenario.Steps, token), deadline.Token);
+                        await CodeIsolatedBrowser.Visit(browser, scope, scenario.Page, width, (page, token) => Observe(page, scenario.Steps, token), deadline.Token, modelTest: true);
                     }
                     passing++;
                 }
                 catch (Exception e) when (!deadline.IsCancellationRequested && browser.IsConnected &&
-                    e is InvalidDataException or FileNotFoundException or DirectoryNotFoundException or TimeoutException) { }
+                    e is InvalidDataException or FileNotFoundException or DirectoryNotFoundException or TimeoutException) { failed?.Add(scenario.Id); }
             }
         }
         catch (Exception e)

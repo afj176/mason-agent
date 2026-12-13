@@ -1368,9 +1368,10 @@ final class CLI: ModelSelection {
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/model [number]", "List running model servers, or switch to one"),
             ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
-            ("/models library [JOB]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
-            ("/models picks [smallest]", "Models ranked for this Mac, and how yours do on Mason's coding test"),
-            ("/models test [NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
+            ("/models library [JOB] [--page N]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
+            ("/models picks [smallest] [--page N]", "Models ranked for this Mac"),
+            ("/models tests [--page N]", "Compare local coding test results"),
+            ("/models test [NUMBER|NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
@@ -1701,13 +1702,31 @@ final class CLI: ModelSelection {
 
     func models(_ rest: String) async throws {
         let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
-        let verb = parts.first?.lowercased() ?? "", argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        let verb = parts.first?.lowercased() ?? ""
+        var argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        var page = 1
+        if ["library", "picks", "tests"].contains(verb) {
+            let words = argument.split(separator: " ")
+            if let flag = words.firstIndex(of: "--page") {
+                guard flag + 2 == words.count, let number = Int(words[flag + 1]), number > 0 else {
+                    throw MasonError("Use --page NUMBER after the filter.")
+                }
+                page = number
+                argument = words[..<flag].joined(separator: " ")
+            }
+            if (verb == "tests" && !argument.isEmpty) || (verb == "picks" && !["", "smallest"].contains(argument)) {
+                throw MasonError("Use /models tests or /models picks [smallest] followed by --page NUMBER.")
+            }
+        }
         switch verb {
-        case "": try await modelsSummary()
+        case "":
+            try await modelsSummary()
+            try await modelsLibrary("", page: 1)
         case "list": try await listModels()
         case "all": try await listModels(companions: true)
-        case "library": try await modelsLibrary(argument)
-        case "picks": try await modelsPicks(smallest: argument == "smallest")
+        case "library": try await modelsLibrary(argument, page: page)
+        case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
+        case "tests": try printTestTable(ModelLibrary.scan(), page: page)
         case "test": try await modelsTest(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
@@ -1743,7 +1762,7 @@ final class CLI: ModelSelection {
         case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, tests, test, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
         }
     }
 
