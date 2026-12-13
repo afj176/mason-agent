@@ -92,6 +92,8 @@ def exercise(binary, server, mode, models, expected, *, after_first=None, resume
 def exercise_models(binary, server):
     """Paging and selection must work offline without loading a model or sending a prompt."""
     with tempfile.TemporaryDirectory() as tmp:
+        if os.name == "nt":
+            tmp = Path(tmp).resolve()  # GitHub's runner has a short name (RUNNER~1) here; mason prints the long one
         profile = Path(tmp) / "profile"
         models = profile / "Models"
         models.mkdir(parents=True)
