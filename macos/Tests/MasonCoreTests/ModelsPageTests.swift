@@ -175,13 +175,14 @@ final class ModelsPageTests: XCTestCase {
         var all = (0..<40).map { listed("p/Model\($0)-GGUF", downloads: 1000 - $0, modified: nil) }
         var tiny = listed("p/Tiny-GGUF", downloads: 20, modified: "2024-11-01T00:00:00Z", tools: false)
         tiny.declared?.parameters = 135_000_000
-        all += [tiny, tiny, listed("p/Gated", downloads: 99_999, modified: nil, gated: true),
+        var small = listed("p/Small-GGUF", downloads: 30, modified: nil)
+        small.declared?.parameters = 2_000_000_000
+        all += [tiny, tiny, small, listed("p/Gated", downloads: 99_999, modified: nil, gated: true),
                 listed("p/NotGGUF", downloads: 99_998, modified: nil, gguf: false),
                 listed("p/Embedding", downloads: 99_997, modified: nil), listed("p/GLM-OCR", downloads: 99_996, modified: nil)]
         let shortlist = ModelPicks.shortlist(all)
-        XCTAssertEqual(shortlist.count, 30)
-        XCTAssertEqual(shortlist.filter { $0.id == tiny.id }.count, 1)
-        XCTAssertTrue(shortlist.allSatisfy { $0.id == tiny.id || $0.id.hasPrefix("p/Model") })
+        let expected = [tiny.id, small.id] + all.prefix(28).map(\.id)
+        XCTAssertEqual(shortlist.map(\.id), expected)
     }
 
     func testPicksAreCachedForADay() {

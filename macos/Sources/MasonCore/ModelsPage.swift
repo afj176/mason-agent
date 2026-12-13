@@ -514,8 +514,14 @@ public enum ModelPicks {
         }
         let tiny = eligible.filter { (1...1_000_000_000).contains($0.declared?.parameters ?? 0) }.prefix(8)
         let small = eligible.filter { (1_000_000_001...3_000_000_000).contains($0.declared?.parameters ?? 0) }.prefix(8)
-        let reserved = Set((tiny + small).map(\.id))
-        return Array((tiny + small + eligible.filter { !reserved.contains($0.id) }).prefix(considered))
+        var picks = Array(tiny)
+        picks.append(contentsOf: small)
+        let reserved = Set(picks.map(\.id))
+        for model in eligible {
+            if picks.count >= considered { break }
+            if !reserved.contains(model.id) { picks.append(model) }
+        }
+        return picks
     }
 
     /// What the user's own runs say per family: every coding run of local files of that family, added up.
