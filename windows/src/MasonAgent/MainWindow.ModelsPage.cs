@@ -546,14 +546,15 @@ public sealed partial class MainWindow
                 var sized = ModelsPage.PickOptions(picksCache, pc, Own);
                 picksState = new(ModelsPage.Choose(sized.Select(o => o.Option)), sized.ToDictionary(o => o.Option, o => o.Repository), null);
             }
-            var usable = pc.UsableGiB;
+            var usable = pc.PickBudgetGiB;
             var thisPc = Down(8, Caps("THIS PC"), Txt(pc.GpuName.Length > 0 ? pc.GpuName : "No graphics card reading", 15, strong: true),
                 Txt(string.Join(" · ", new[] { pc.GpuGiB is { } g ? $"{g:0.0} GB graphics memory" : null, $"{systemGiB:0.0} GB system memory", llamaBuild?.Backend }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted));
-            if (usable is { } u)
+            if (usable is > 0)
             {
+                double u = usable;
                 double loaded = chat != null ? ModelsPage.NeededGiB(h.Profile(chat.Model), chat.Options?.ContextTokens ?? ModelsPage.PickContext) ?? chat.Model.Bytes / GiB : 0;
-                var balanced = picksState?.Picks.Balanced;
-                thisPc.Children.Add(Columns("* auto", 8, Txt("Graphics memory models can use", 12, Ink.Muted), Txt($"about {u:0.0} GB", 12, strong: true)));
+                var balanced = picksState?.Picks.FirstOrDefault();
+                thisPc.Children.Add(Columns("* auto", 8, Txt(pc.UsableGiB == null ? "System memory budget for a model" : "Graphics memory budget for a model", 12, Ink.Muted), Txt($"about {u:0.0} GB", 12, strong: true)));
                 // As on board M2: the model in use in a neutral fill, the balanced pick laid over it in the accent.
                 var bar = Meter(loaded / u, Ink.Neutral, 8);
                 if (balanced != null)
@@ -565,32 +566,32 @@ public sealed partial class MainWindow
                 var marks = Across(16);
                 UIElement Dot(Ink ink) => Painted(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center }, (b, dark) => b.Background = InkBrush(ink, dark));
                 if (chat != null) marks.Children.Add(Across(5, Dot(Ink.Neutral), Txt($"In use now: {ModelsPage.Name(chat.Model)} · {loaded:0.0} GB", 12, Ink.Muted)));
-                if (balanced != null) marks.Children.Add(Across(5, Dot(Ink.Accent), Txt($"Balanced pick · about {balanced.NeededGiB:0.0} GB", 12, Ink.Muted)));
+                if (balanced != null) marks.Children.Add(Across(5, Dot(Ink.Accent), Txt($"Top pick · about {balanced.NeededGiB:0.0} GB", 12, Ink.Muted)));
                 thisPc.Children.Add(marks);
             }
-            var cards = new UIElement[3];
-            var (quick, balancedPick, careful) = picksState?.Picks ?? (null, null, null);
-            var slots = new (string Caps, string Purpose, PickOption? Pick, bool Recommended)[] { ("QUICK", "Fast replies for small fixes and questions", quick, false), ("BALANCED · RECOMMENDED", "The best fit for coding on this PC", balancedPick, true), ("MOST CAREFUL", "The largest that fits this PC", careful, false) };
-            for (int i = 0; i < 3; i++)
+            var ranked = picksState?.Picks ?? [];
+            var cards = Down(8);
+            if (ranked.Length == 0)
+                cards.Children.Add(Wrapped(picksState?.Error ?? (modelHub == null ? "Model search is unavailable in this window." :
+                    picksLoading ? "Finding models that fit this PC…" : picksCache?.Repositories.Length is not > 0 ?
+                    "Couldn’t load model details from Hugging Face." : "None of the models checked fit the current budget, even at 4k context."), 13));
+            var header = Across(10, Txt($"{ranked.Length} model{(ranked.Length == 1 ? "" : "s")} likely to fit", 15, strong: true));
+            if (ranked.Length > 1) header.Children.Add(Act(smallestFirst ? "Sort by recommendation" : "Smallest download first", () => { smallestFirst = !smallestFirst; Show(); }));
+            if (!picksLoading && modelHub != null) header.Children.Add(Act("Look again", () => _ = LoadPicks(true)));
+            foreach (var pick in smallestFirst ? ranked.OrderBy(p => p.Variant.Bytes).ToArray() : ranked)
             {
-                var (caps, purpose, pick, recommended) = slots[i];
-                var lines = Down(8, Caps(caps, recommended ? Ink.Accent : Ink.Faint), Txt(purpose, 12, Ink.Muted));
-                if (pick == null) lines.Children.Add(Wrapped(picksState?.Error ?? (picksState == null ? "Finding models that fit this PC…" : "Nothing else fits this PC."), 13));
-                else
-                {
-                    var onPc = items.FirstOrDefault(x => Path.GetFileName(x.Model.Path).Equals(Path.GetFileName(pick.Variant.Files[0].Path), StringComparison.OrdinalIgnoreCase));
-                    lines.Children.Add(Txt(pick.Name, 17, strong: true));
-                    lines.Children.Add(Txt(string.Join(" · ", new[] { pick.Publisher, QuickSetup.Quant(pick.Variant.Name) is { Length: > 0 } pq ? pq : pick.Variant.Name, ModelsPage.Size(pick.Variant.Bytes) }.Where(x => x.Length > 0)), 12, Ink.Muted, mono: true));
-                    if (usable is { } uu) lines.Children.Add(Meter(pick.NeededGiB / uu, pick.Fit == PcFitKind.OnGraphicsCard ? Ink.Good : Ink.Warn));
-                    lines.Children.Add(Txt(ModelsPage.FitSentence(pick.Fit, pick.Room), 12, pick.Fit == PcFitKind.OnGraphicsCard ? Ink.Good : Ink.Warn));
-                    lines.Children.Add(Across(6, Txt(pick.ToolCalls ? "✓" : "○", 12, pick.ToolCalls ? Ink.Good : Ink.Faint), Txt(ModelsPage.Declares(pick.ToolCalls, pick.Thinking), 12)));
-                    lines.Children.Add(Across(6, Txt(pick.PictureReader ? "✓" : "○", 12, pick.PictureReader ? Ink.Good : Ink.Faint), Txt(pick.PictureReader ? "Picture reader included" : "No picture reader", 12)));
-                    var family = items.FirstOrDefault(x => x.Record is { Jobs.Coding.Runs: > 0 } && x.Model.Architecture.Length > 0 && pick.Name.Contains(ModelsPage.Name(x.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
-                    if (family != null) lines.Children.Add(Across(6, Txt("✓", 12, Ink.Good), Txt("Same family you use now: ", 12), Txt($"{family.Record!.Jobs.Coding.Completed} of {family.Record.Jobs.Coding.Runs} runs finished", 12, strong: true)));
-                    var p = pick;
-                    lines.Children.Add(Act(onPc != null ? "Set up model" : "Review download", () => { if (onPc != null) _ = Load(onPc.Model); else Get(p); }, recommended));
-                }
-                cards[i] = Panel(lines, new Thickness(18), 12, recommended ? Ink.Accent : Ink.Line);
+                bool recommended = pick == ranked[0];
+                var onPc = items.FirstOrDefault(x => Path.GetFileName(x.Model.Path).Equals(Path.GetFileName(pick.Variant.Files[0].Path), StringComparison.OrdinalIgnoreCase));
+                var name = Down(4);
+                if (recommended) name.Children.Add(Caps("TOP PICK", Ink.Accent));
+                name.Children.Add(Wrapped(pick.Name, 14));
+                name.Children.Add(Txt($"{pick.Publisher} · {QuickSetup.Quant(pick.Variant.Name)} · {ModelsPage.Size(pick.Variant.Bytes)}", 12, Ink.Muted, mono: true));
+                var facts = Down(4, Wrapped(ModelsPage.Declares(pick.ToolCalls, pick.Thinking), 12));
+                if (pick.PictureReader) facts.Children.Add(Txt("Picture reader included", 12, Ink.Muted));
+                if (pick.OwnRecord) facts.Children.Add(Txt("Worked here before", 12, Ink.Muted));
+                var memory = Down(6, Txt(pick.Estimate, 12), Meter(pick.NeededGiB / usable, pick.Room >= 32768 ? Ink.Good : Ink.Warn));
+                var action = Act(onPc != null ? "Set up model" : "Review download", () => { if (onPc != null) _ = Load(onPc.Model); else Get(pick); }, recommended);
+                cards.Children.Add(Panel(Columns("* 180 190 140", 12, name, facts, memory, action), new Thickness(16), 12, recommended ? Ink.Accent : Ink.Line));
             }
             // The coding test table: every model on this PC that could write code.
             var rows = Down(0, TableHead("* 120 150 90 90 120", "MODEL", "FINISHED", "TOOL CALLS", "SCENARIOS", "SPEED", ""));
@@ -625,21 +626,21 @@ public sealed partial class MainWindow
             var search = Panel(Columns("auto * auto", 12, Caps("SEARCHES CODE"),
                 Txt(searcher != null ? $"{ModelsPage.Name(searcher.Model)} · {ModelsPage.Size(searcher.Model.Bytes)} · installed" + (CodeSemanticIndex.Available ? " · on" : "") : "No code-search model on this PC", 13),
                 Link("See code-search models", () => { discoverJob = 2; discoverFound = null; tab = 3; Show(); _ = Search(); })), new Thickness(16, 12, 16, 12));
-            return Down(20, Panel(thisPc, new Thickness(18)), Columns("* * *", 14, cards), Wrapped(ModelsPage.PicksFootnote, 12, Ink.Faint),
+            return Down(20, Panel(thisPc, new Thickness(18)), header, Wrapped(ModelsPage.PicksFootnote, 12, Ink.Muted), cards,
                 Section("How your models do on Mason's coding test", ModelsPage.TestCaption, rows), search);
         }
 
-        async Task LoadPicks()
+        async Task LoadPicks(bool force = false)
         {
             if (modelHub == null || picksLoading) return;
             picksLoading = true;
             try
             {
                 using var ct = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                picksCache = await ModelsPage.ReadPicks(modelHub, Store.Root, null, ct.Token);
-                picksState = new((null, null, null), [], null);
+                picksCache = await ModelsPage.ReadPicks(modelHub, Store.Root, null, ct.Token, force);
+                picksState = new([], [], null);
             }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or InvalidDataException) { picksState = new((null, null, null), [], "Picks need Hugging Face, which didn't answer: " + e.Message); }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or InvalidDataException) { picksState = new([], [], "Picks need Hugging Face, which didn't answer: " + e.Message); }
             finally { picksLoading = false; }
             if (tab is 0 or 1 && overlay.Visibility != Visibility.Visible) Show();
         }
@@ -830,7 +831,7 @@ public sealed partial class MainWindow
             var jobs = Filters(["Writes code", "Looks at pages", "Searches code", "Any"], i => { discoverJob = i; _ = Search(); }, discoverJob);
             var tries = Across(6, Txt("Try", 12, Ink.Muted));
             foreach (var t in new[] { "unsloth", "bartowski", "ggml-org", "Qwen" }) { var q = t; tries.Children.Add(Act(t, () => { discoverQuery = q; _ = Search(); }, false, 26)); }
-            var top = Down(10, Columns("* auto", 12, box, jobs.View), Columns("auto * auto", 12, tries, new Border(), Txt($"Only GGUF releases that fit in {systemGiB:0} GB of memory", 12, Ink.Muted)));
+            var top = Down(10, Columns("* auto", 12, box, jobs.View), Columns("auto * auto", 12, tries, new Border(), Txt($"All GGUF sizes · About {Pc().PickBudgetGiB:0.0} GB available for a model", 12, Ink.Muted)));
             if (discoverFound == null && !discoverBusy) _ = Search();
             var list = Down(0);
             if (discoverBusy) list.Children.Add(Txt("Searching…", 13, Ink.Muted));
@@ -865,7 +866,7 @@ public sealed partial class MainWindow
             {
                 panel.Children.Add(Columns("* auto", 8, Down(2, Txt(chosen.Name, 17, strong: true), Txt(chosen.Publisher, 12, Ink.Muted)), Link("Open on Hugging Face ↗", () => _ = Windows.System.Launcher.LaunchUriAsync(new Uri("https://huggingface.co/" + chosen.Id)))));
                 var shape = ModelsPage.Shape(chosen.Parameters > 0 ? chosen.Parameters : chosen.Declared?.Parameters, null);
-                var good = chosen.Role switch { AgentRole.Implementer => "Good for writing code", AgentRole.Vision => "Good for looking at pages", AgentRole.CodeSearch or AgentRole.Reranker => "Good for searching code", _ => "Not for Mason's jobs" };
+                var good = chosen.Role switch { AgentRole.Implementer => chosen.Declared?.ToolCalls == true ? "Chat model" : "Tool calls not declared. Mason uses its action format and may miss steps", AgentRole.Vision => "Good for looking at pages", AgentRole.CodeSearch or AgentRole.Reranker => "Good for searching code", _ => "Not for Mason's jobs" };
                 var mineHere = h.Models().Where(x => ModelLadder.Repository(x)?.Equals(chosen.Id, StringComparison.OrdinalIgnoreCase) == true).Select(Info).FirstOrDefault(x => x.Record is { Jobs.Coding.Runs: > 0 });
                 panel.Children.Add(Wrapped((shape.Length > 0 ? shape + " parameters. " : "") + good + (chosen.Declared?.ToolCalls == true ? " — declares tool calls" + (chosen.Declared.Thinks == true || chosen.Declared.Reasoning.Length > 0 ? " and thinking." : ".") : ".")
                     + (mineHere != null ? $" Mason's record on this PC: the {ModelLadder.Quant(mineHere.Model)} file finished {mineHere.Record!.Jobs.Coding.Completed} of {mineHere.Record.Jobs.Coding.Runs} runs." : ""), 13));
@@ -882,13 +883,14 @@ public sealed partial class MainWindow
                         panel.Children.Add(check);
                     }
                     var rows = ModelsPage.DiscoverRows(discoverRepo.Variants, discoverReader && readerSize > 0);
-                    var pc = Pc(); var best = ModelsPage.BestFit(rows.Select(r => r.Variant), pc);
+                    var pc = Pc(); var best = ModelsPage.BestFit(rows.Select(r => r.Variant), pc, chosen.Declared?.TrainContext);
                     var measured = h.Models().Select(x => (x.Bytes, measuredSpeed.GetValueOrDefault(x.Path).Tps ?? 0)).ToArray();
                     var queue = Queue().Where(j => j.Repository.Equals(discoverRepo.Id, StringComparison.OrdinalIgnoreCase) && j.Files.Length > 0).ToArray();
                     var files = Down(0, Rule(TableHead("1.2* 80 2.6* 150", "FILE", "SIZE", "ON THIS PC", ""), new Thickness(0, 0, 0, 6)));
                     foreach (var (name, v) in rows)
                     {
-                        var fitKind = ModelsPage.Fit(v.Bytes, pc); var room = ModelsPage.Room(t => ModelsPage.NeededGiB(v.Bytes, t), pc.UsableGiB);
+                        var option = ModelsPage.Option(chosen.Id, v, pc, chosen.Declared);
+                        var fitKind = option.Fit; var room = option.Room;
                         // The weights decide "On this PC"; a projector shared by every quant would match them all.
                         var weights = Path.GetFileName(v.Files[0].Path);
                         bool onPc = h.Models().Any(x => Path.GetFileName(x.Path).Equals(weights, StringComparison.OrdinalIgnoreCase));
@@ -898,7 +900,7 @@ public sealed partial class MainWindow
                         var variant = v;
                         UIElement act = onPc ? Txt("✓ On this PC", 12, Ink.Good) : inQueue != null ? Txt("—", 12, Ink.Faint)
                             : Act("Review " + ModelsPage.Size(v.Bytes), () => { if (discoverRepo != null) _ = ReviewDownload(discoverRepo,variant); }, v == best);
-                        var fit = inQueue != null && !onPc ? Txt(inQueue, 12, inQueue == "Needs attention" ? Ink.Warn : Ink.Accent) : Txt(ModelsPage.FileFit(fitKind, room, ModelsPage.SimilarSpeed(v.Bytes, measured)), 12, FitInk(fitKind));
+                        var fit = inQueue != null && !onPc ? Txt(inQueue, 12, inQueue == "Needs attention" ? Ink.Warn : Ink.Accent) : Txt(pc.UsableGiB == null && room != null ? option.Estimate : ModelsPage.FileFit(fitKind, room, ModelsPage.SimilarSpeed(v.Bytes, measured)), 12, FitInk(fitKind));
                         files.Children.Add(Rule(Columns("1.2* 80 2.6* 150", 8, label, Txt(ModelsPage.Size(v.Bytes), 12, Ink.Muted), fit, act), new Thickness(0, 6, 0, 6)));
                     }
                     if (rows.Length == 0) files.Children.Add(Txt("No GGUF files in this repository.", 12, Ink.Muted));
@@ -1048,8 +1050,8 @@ public sealed partial class MainWindow
     }
 
     sealed record ModelItem(LocalModel Model, ModelJob Job, ModelDeclaration? Declared, string? Specialty, ModelRecord? Record, ModelMemoryProfile? Profile, PcFitKind Fit, int? Room, ModelPick Pick, LocalModel? Projector);
-    sealed record PicksResult((PickOption? Quick, PickOption? Balanced, PickOption? Careful) Picks, Dictionary<PickOption, HubRepository> Repos, string? Error);
-    PicksResult? picksState; bool picksLoading; ModelsPage.PicksCache? picksCache;
+    sealed record PicksResult(PickOption[] Picks, Dictionary<PickOption, HubRepository> Repos, string? Error);
+    PicksResult? picksState; bool picksLoading, smallestFirst; ModelsPage.PicksCache? picksCache;
     string? testRunning; string testProgress = "";
     int libraryFilter; string libraryText = ""; string? librarySelected;
     string discoverQuery = ""; int discoverJob; HubModel[]? discoverFound; bool discoverBusy; string? discoverError; string? discoverSelected; HubRepository? discoverRepo; bool discoverReader;

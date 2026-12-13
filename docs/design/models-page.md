@@ -149,20 +149,20 @@ Library rows and the detail panel, context ladder → In use's context select an
 
 ## M2 · Picks for this PC
 
-- **This PC** card: device, memory, backend; bar of graphics memory models can use, with the loaded model and the
-  balanced pick marked.
-- **Three picks**: QUICK, BALANCED · RECOMMENDED (accent border, the one accent button), MOST CAREFUL. Each: one-line
-  purpose, name, `<publisher> · <quant> · <size>`, fit bar (green fits / amber just fits), fit sentence, a checklist
-  (`Declares tool calls · thinking`, picture reader, and the user's own record for that family when there is one),
-  button `Download and use · <size>`, `Download · <size>`, or `On this PC · Use`. Picks are read live, never from a hand-kept model
-  list: Mason asks Hugging Face for the GGUF repositories of the publishers `ggml-org`, `unsloth`, `bartowski`, `Qwen`,
-  `lmstudio-community` (`/api/models?author=<p>&filter=gguf&sort=downloads&direction=-1&limit=20`), takes the 30 with
-  the most downloads updated in the last 12 months, keeps those whose chat template declares tool calls, sizes each to
-  this PC (largest quant that fits with 16k context, never below `Q3_K_M`/`IQ3_M` — a model that only fits at IQ1/IQ2/Q2
-  is left out; prediction heads such as `mtp-*` files are not models), then QUICK = smallest that fits, MOST CAREFUL = largest that fits,
-  BALANCED = the most-downloaded fitting one in between (the user's own record for a family moves it up). Cached 24 h.
-  Footnote exactly: `Picks are models that declare tool calls, from publishers whose conversions are widely
-  used. Sizes include a 16k context. Your own results below count for more than any list.`
+- **Device** shows the hardware and the estimated budget for a model. The Mac tab says “Picks for this Mac”.
+- **One ranked list** shows all fitting chat models from the inspected sample, with the top pick highlighted.
+  Each row shows publisher, quantization, download size, tool declaration, estimated memory at the shown context,
+  and a download review or setup action. Users can sort by smallest download without losing the top pick marker.
+- Query the 100 most downloaded GGUF repositories per publisher from ggml-org, unsloth, bartowski, Qwen and
+  lmstudio-community. Exclude gated releases, non-chat tasks and duplicate conversions. Reserve up to eight
+  of 30 file checks for models up to 1B parameters and eight for models over 1B through 3B. Fill the remaining
+  slots by downloads. Cache file listings for 24 hours. Older releases stay eligible.
+- Prefer a quality build that fits at 16k, then 8k or 4k if necessary, respecting the declared context limit.
+  Keep the quantization floor and exclude companion files. Estimate working memory in GiB as
+  `1.05 × weights + 0.5 + max(1, 0.1 × weights) × context / 16384`, including bundled picture readers.
+  Rank by declared tool calls, fitting context up to 16k, successful local history and downloads.
+  Show shorter contexts as options for short tasks. Models without declared tool calls can use Mason’s action
+  format. Fit estimates do not establish coding ability or guarantee a successful load.
 - **How your models do on Mason's coding test**: every coding-capable model on the PC, columns Finished, Tool calls,
   Tests, Speed, action. Untested rows: `not tested` + `Test · ~<n> min`. Models that can't code: `not for coding`, no
   button. The test is new: a small fixed project in `shared/model-test/` (the chores page and its 4 browser scenarios; see
@@ -191,14 +191,13 @@ Library rows and the detail panel, context ladder → In use's context select an
 ## M4 · Discover
 
 - Search field (36 px) + job filter (Writes code, Looks at pages, Searches code, Any) + `Try` chips; right note
-  `Only GGUF releases that fit in <ram> of memory`.
+  `All GGUF sizes · About <budget> available for a model`.
 - Results list (440 px): name, publisher, downloads, date, and job facts (`tool calls`, `reads pictures`, `thinking`,
   `tool calls not declared` muted, `needs llama.cpp b<n>` amber, `<n> on this PC` green).
 - Repository panel: name, publisher, `Open on Hugging Face ↗`; a plain summary (shape, what it's good for, Mason's
   record for files of this repo already on the PC); picture-reader checkbox with size (shown when the repository has a
   projector); files table (File, Size, On this PC, action): fit sentence with context and expected speed (`about <n>
-  tok/s` only when Mason has a measured rate for a similar size on this PC), `BEST FIT` pill on one row (largest that
-  fits all on the graphics card at 16k), `✓ On this PC`, `Download · <size incl. projector>` (accent on the best fit
+  tok/s` only when Mason has a measured rate for a similar size on this PC), `BEST FIT` pill on one row (same sizing as Picks), `✓ On this PC`, `Download · <size incl. projector>` (accent on the best fit
   only), `Too large for this PC`.
 - **File rows**: one row per quant in the repository, whether at the top level or in a folder (unsloth keeps `BF16/` in
   one); a split file (`-00001-of-0000n`) is one row with the size of all its parts. Never rows: projectors (`mmproj-*`,
@@ -225,4 +224,4 @@ Library rows and the detail panel, context ladder → In use's context select an
 
 `/models` shows the same In use summary (model, state, memory line, what it can do, jobs); `/models picks`,
 `/models library [job]`, `/models search <text>`, `/models test [name]`, `/models runtime` (as today) and
-`/models connections` print the matching tables with the same words.
+`/models connections` print the matching tables with the same words. Use `/models picks smallest` to sort by download size.

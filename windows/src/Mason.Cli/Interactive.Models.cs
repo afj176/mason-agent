@@ -83,7 +83,7 @@ internal sealed partial class Interactive
             {
                 case "": showCompanions = false; await InUseSummary(); break;
                 case "list": showCompanions = false; await ListLocal(); break;
-                case "picks": await PicksTable(); break;
+                case "picks": await PicksTable(argument == "smallest"); break;
                 case "library": await LibraryTable(argument); break;
                 case "test": await TestCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
@@ -414,24 +414,29 @@ internal sealed partial class Interactive
         string id = int.TryParse(words[0], out var number) && number >= 1 && number <= hubResults.Length ? hubResults[number - 1].Id : HubFormat.Repo(words[0]);
         using var hub = Hub();
         var (repository, sample) = await Busy("Reading " + id, async (ct, _) => (await hub.Inspect(id, ct), await GpuTelemetry.Read(ct)));
-        double budget = QuickSetup.BudgetGiB(sample);
+        var pc = PcMemory.From(sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB);
+        double budget = pc.PickBudgetGiB;
+        ModelDeclaration? declared = null;
         try
         {
-            var declared = await hub.Declared(id, CancellationToken.None);
+            declared = await hub.Declared(id, CancellationToken.None);
             Term.Line(Term.Paint(Term.Dim, "  " + (declared.Chips() is { Length: > 0 } chips ? ModelDeclaration.SourceLabel("hub") + ": " + string.Join(" · ", chips) : ModelDeclaration.NotDeclared)));
         }
         catch (Exception e) when (e is IOException or HttpRequestException or System.Text.Json.JsonException or OperationCanceledException) { }
         var variants = repository.Variants;
         if (variants.Length == 0) { Term.Line(Term.Paint(Term.Yellow, "  " + id + " has no downloadable model files.")); return; }
-        var best = QuickSetup.Fit(repository, budget)?.Variant;
+        var best = ModelsPage.BestFit(variants, pc, declared?.TrainContext);
         if (words.Length < 2)
         {
             Term.Line();
             Term.Line("  " + Term.Paint(Term.Bold, repository.Id) + Term.Paint(Term.Dim, $"  license {(repository.License.Length > 0 ? repository.License : "not stated")}{(repository.Gated ? " · access terms apply" : "")} · {budget:0.0} GiB of memory available for a model"));
             for (int i = 0; i < variants.Length && i < 40; i++)
             {
-                var v = variants[i]; double needed = QuickSetup.NeededGiB(v.Bytes);
-                string fit = v.Format != "GGUF" ? Term.Paint(Term.Dim, "runs in the desktop app") : needed <= budget ? Term.Paint(Term.Green, $"fits · about {needed:0.0} GiB") : Term.Paint(Term.Yellow, $"needs about {needed:0.0} GiB");
+                var v = variants[i];
+                var estimate = ModelsPage.Option(id, v, pc, declared);
+                string fit = v.Format != "GGUF" ? Term.Paint(Term.Dim, "runs in the desktop app") : estimate.Room != null
+                    ? Term.Paint(estimate.Room >= 32768 ? Term.Green : Term.Yellow, estimate.Estimate)
+                    : Term.Paint(Term.Yellow, "Above suggested budget");
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Clip(v.Name, 46).PadRight(46)} {Term.Paint(Term.Dim, (HubFormat.Size(v.Bytes) + (v.Quality.Length > 0 ? " · " + v.Quality : "")).PadRight(40))} {fit}{(v == best ? Term.Paint(Term.Accent, "  ← suggested") : "")}");
             }
             Term.Line(Term.Paint(Term.Dim, $"  Download one with /models download {repository.Id} NUMBER."));
@@ -473,33 +478,25 @@ internal sealed partial class Interactive
     async Task QuickSetupFlow()
     {
         using var hub = Hub();
-        var (sample, picks) = await Busy("Finding coding models that fit this computer", async (ct, progress) =>
+        var sample = await GpuTelemetry.Read(CancellationToken.None);
+        var pc = PcMemory.From(sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB);
+        var options = await Busy("Finding models for this PC", (ct, progress) => ModelsPage.Picks(hub, host, pc, _ => false, progress, ct));
+        var picks = ModelsPage.Choose(options.Select(item => item.Option).Where(pick => QuickSetup.Suggestible(pick.Repository)));
+        Term.Line($"  {pc.GpuName}" + Term.Paint(Term.Dim, $"  ·  {pc.PickBudgetGiB:0.0} GiB available for a model"));
+        if (picks.Length == 0) { Term.Line(Term.Paint(Term.Yellow, "  No fitting model found. Try /models search.")); return; }
+        for (int i = 0; i < picks.Length; i++)
         {
-            var gpu = await GpuTelemetry.Read(ct); double room = QuickSetup.BudgetGiB(gpu);
-            var found = await hub.Search("coder", "", "GGUF", ct);
-            var fits = new List<QuickSetup.Choice>();
-            foreach (var candidate in found.Where(m => m.Role == AgentRole.Implementer && QuickSetup.Suggestible(m.Id)).OrderByDescending(m => QuickSetup.Trusted(m.Id)).Take(10))
-            {
-                progress("Checking " + candidate.Id);
-                try { var repo = await hub.Inspect(candidate.Id, ct); if (!repo.Gated && QuickSetup.Fit(repo, room) is { } fit) fits.Add(fit); }
-                catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException) { }
-                if (fits.Count >= 4) break;
-            }
-            return (gpu, QuickSetup.Rank(fits).ToList());
-        });
-        double budget = QuickSetup.BudgetGiB(sample);
-        Term.Line($"  {sample?.Adapters.FirstOrDefault()?.Name ?? "No GPU detected"}" + Term.Paint(Term.Dim, $"  ·  {budget:0.0} GiB available for a model"));
-        if (picks.Count == 0) { Term.Line(Term.Paint(Term.Yellow, $"  No coding model on Hugging Face fits in {budget:0.0} GiB. Free some GPU memory, or pick one with /models search.")); return; }
-        for (int i = 0; i < picks.Count; i++)
-        {
-            Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, picks[i].Repository.Id)} · {picks[i].Variant.Name} · {HubFormat.Size(picks[i].Variant.Bytes)}");
-            Term.Line(Term.Paint(Term.Dim, "      " + picks[i].Reason));
+            var pick = picks[i];
+            Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, pick.Repository)} · {pick.Variant.Name} · {HubFormat.Size(pick.Variant.Bytes)}");
+            Term.Line(Term.Paint(Term.Dim, "      " + pick.Estimate + " · " + ModelsPage.Declares(pick.ToolCalls, pick.Thinking)));
         }
+        Term.Line(Term.Paint(Term.Dim, ModelsPage.PicksFootnote));
         if (!Term.Interactive) return;
         Term.Write("  Download which? Type a number, or press Enter to skip: ");
         var answer = Console.ReadLine()?.Trim();
-        if (!int.TryParse(answer, out var number) || number < 1 || number > picks.Count) return;
-        await DownloadVariant(hub, picks[number - 1].Repository, picks[number - 1].Variant);
+        if (!int.TryParse(answer, out var number) || number < 1 || number > picks.Length) return;
+        var choice = picks[number - 1];
+        await DownloadVariant(hub, options.First(o => o.Option == choice).Repository, choice.Variant);
     }
 
     // ---- updates -----------------------------------------------------------------------------------------------

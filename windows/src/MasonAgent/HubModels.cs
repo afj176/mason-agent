@@ -14,6 +14,7 @@ public sealed record HubModel(string Id, string Task, string[] Tags, long Downlo
     public string Architecture { get; init; } = "";
     public long Parameters { get; init; }
     public long Likes { get; init; }
+    public bool HasChatTemplate { get; init; }
     public bool Gated { get; init; }
     /// <summary>What the Hugging Face entry declares (gguf.total, gguf.context_length, gguf.chat_template, pipeline tag, card tags).</summary>
     public Mason.Code.ModelDeclaration? Declared { get; init; }
@@ -151,9 +152,9 @@ public sealed class HubClient : IDisposable
         }
         return await List((query.Length == 0 ? "" : "&search=" + Uri.EscapeDataString(query)) + Filters(), sort, ct).ConfigureAwait(false);
     }
-    /// <summary>Picks for this PC: one publisher's 20 most-downloaded GGUF repositories (ModelsPage.PickQuery).</summary>
+    /// <summary>Picks for this PC: one publisher's 100 most-downloaded GGUF repositories (ModelsPage.PickQuery).</summary>
     public async Task<HubModel[]> ByPublisher(string publisher, CancellationToken ct) =>
-        await List("&author=" + Uri.EscapeDataString(publisher) + "&filter=gguf", "downloads", ct, 20).ConfigureAwait(false);
+        await List("&author=" + Uri.EscapeDataString(publisher) + "&filter=gguf", "downloads", ct, 100).ConfigureAwait(false);
     /// <summary>Landing lists: what is trending for one agent job.</summary>
     public Task<HubModel[]> Trending(string pipelineTag, CancellationToken ct, string filter = "") =>
         List((pipelineTag.Length == 0 ? "" : "&pipeline_tag=" + Uri.EscapeDataString(pipelineTag)) + (filter.Length == 0 ? "" : "&filter=" + Uri.EscapeDataString(filter)), "trendingScore", ct, 24);
@@ -174,7 +175,8 @@ public sealed class HubClient : IDisposable
         if (architecture.Length == 0 && config.ValueKind == JsonValueKind.Object) architecture = String(config, "model_type");
         bool gated = m.TryGetProperty("gated", out var gate) && gate.ValueKind is not (JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined);
         return new(m.GetProperty("id").GetString()!, String(m, "pipeline_tag"), tags, m.TryGetProperty("downloads", out var d) && d.ValueKind == JsonValueKind.Number ? d.GetInt64() : 0, String(m, "lastModified"))
-        { Library = String(m, "library_name"), Architecture = architecture, Parameters = Math.Max(Long(gguf, "total"), Long(tensors, "total")), Likes = m.TryGetProperty("likes", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt64() : 0, Gated = gated, Declared = Mason.Code.ModelDeclaration.FromHub(m) };
+        { HasChatTemplate = gguf.ValueKind == JsonValueKind.Object && String(gguf, "chat_template").Length > 0,
+          Library = String(m, "library_name"), Architecture = architecture, Parameters = Math.Max(Long(gguf, "total"), Long(tensors, "total")), Likes = m.TryGetProperty("likes", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt64() : 0, Gated = gated, Declared = Mason.Code.ModelDeclaration.FromHub(m) };
     }
     static string String(JsonElement e, string key) => e.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
     /// <summary>Plain-text model card for the inspector. Front matter, HTML, images and link targets are dropped.</summary>

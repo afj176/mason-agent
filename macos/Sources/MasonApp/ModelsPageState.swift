@@ -6,7 +6,7 @@ import MasonCore
 // ModelsPage.swift and ModelTest.swift; this file holds what the page remembers while it is open and starts the work.
 
 enum ModelsTab: String, CaseIterable, Identifiable {
-    case inUse = "In use", picks = "Picks for this PC", library = "Library", discover = "Discover", engines = "Engines"
+    case inUse = "In use", picks = "Picks for this Mac", library = "Library", discover = "Discover", engines = "Engines"
     var id: String { rawValue }
 }
 
@@ -204,10 +204,10 @@ extension AppModel {
 
     // MARK: Picks
 
-    /// The three picks for this computer, from the candidates read; the user's own family record moves Balanced.
-    var picks: [ModelPick] {
+    /// Rank all models against a single memory reading.
+    func picks(budget: Int64) -> [ModelPick] {
         let families = ModelPicks.familyRecords(localModels, records: ModelRecords.load(home: dataHome).models)
-        return ModelPicks.choose(modelsPage.candidates, graphics: graphicsBytes, memory: memoryBytes, families: families)
+        return ModelPicks.choose(modelsPage.candidates, graphics: budget, memory: memoryBytes, families: families)
     }
 
     /// Reads Mason's picks from Hugging Face (or the copy read within a day); Look again reads them live again.
@@ -234,7 +234,7 @@ extension AppModel {
         if let local = localFile(for: pick.build) { prepareModel(local); return }
         guard let candidate = modelsPage.candidates.first(where: { $0.id == pick.repository }) else { return }
         // A repository tagged image-text-to-text brings its projector along (run-fixes.md §4).
-        modelsPage.review = RunningDownload(build: pick.build, repository: candidate.repository, projector: candidate.repository.projectorForDownload)
+        modelsPage.review = RunningDownload(build: pick.build, repository: candidate.repository, projector: pick.projector)
     }
 
     // MARK: Library

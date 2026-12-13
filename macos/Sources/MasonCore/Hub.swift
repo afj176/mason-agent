@@ -344,10 +344,10 @@ public enum Hub {
         }
     }
 
-    /// A publisher's 20 most-downloaded GGUF repositories.
+    /// A publisher's 100 most-downloaded GGUF repositories.
     public static func byAuthor(_ author: String) async throws -> [HubModel] {
         guard author.range(of: #"^[A-Za-z0-9_.\-]+$"#, options: .regularExpression) != nil else { throw MasonError("Use a publisher name.") }
-        guard let list = try await get("models?author=\(author)&filter=gguf&sort=downloads&direction=-1&limit=20&" + listFields) as? [[String: Any]] else { return [] }
+        guard let list = try await get("models?author=\(author)&filter=gguf&sort=downloads&direction=-1&limit=100&" + listFields) as? [[String: Any]] else { return [] }
         return parseList(list)
     }
 

@@ -330,7 +330,7 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
                  }() + "|" +
                  std::to_string(use_context_) + (use_cpu_ ? "c" : "g") + use_for_ + setup_path_ + draft_cache_.kv + std::to_string(draft_cache_.layers) + draft_thinking_ + "|" + gib_text(memory_.free_gib()) + "|" + (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) : "") + "|" + std::to_string(c.profiles.size());
     } else if (tab == "picks") {
-        print += "|" + std::to_string(c.picks_searched) + std::to_string(c.pick_candidates.size()) + "|" + c.testing_status + "|" + std::to_string(c.models_checked_at);
+        print += "|" + std::to_string(smallest_first_) + std::to_string(c.picks_searched) + std::to_string(c.pick_candidates.size()) + "|" + c.testing_status + "|" + std::to_string(c.models_checked_at);
         try {
             print += std::to_string(fs::last_write_time(data_home() / records::kFile).time_since_epoch().count());
         } catch (const std::exception&) {
@@ -889,7 +889,7 @@ void ModelsPage::take_pick(const Pick& pick) {
             if (model.path == pick.local_path) { prepare(model); return; }
         return;
     }
-    confirm("Download " + pick.repository.id + " (" + gb_text(pick.build.bytes) + ") without loading it?", "Download",
+    confirm("Download " + pick.repository.id + " (" + gb_text(pick.download) + ") without loading it?", "Download",
             [this, pick] { controller_.fetch(pick.build, pick.repository, false); });
 }
 
@@ -910,10 +910,10 @@ Gtk::Widget* ModelsPage::empty_card() {
     const std::vector<Pick> found = picks();
     const auto best = std::find_if(found.begin(), found.end(), [](const Pick& pick) { return pick.recommended; });
     if (best != found.end()) {
-        words->append(*label(best->kind, {"mp-caps"}));
+        words->append(*label("TOP PICK", {"mp-caps"}));
         words->append(*label(best->name, {"mp-strong"}));
-        words->append(*label(best->publisher + " · " + (best->quant.empty() ? "" : best->quant + " · ") + gb_text(static_cast<double>(best->build.bytes)), {"mp-mono", "mp-muted"}));
-        words->append(*label(best->fit, {"mp-note"}));
+        words->append(*label(best->publisher + " · " + (best->quant.empty() ? "" : best->quant + " · ") + gb_text(best->download), {"mp-mono", "mp-muted"}));
+        words->append(*label(best->fit + " · " + best->checklist.front().second, {"mp-note"}));
         card->append(*words);
         auto* act = button(best->local_path.empty() ? "Review download" : "Set up model", [this, pick = *best] { take_pick(pick); }, true, c.model_busy.empty() && !c.download);
         act->add_css_class("mp-tall");
@@ -1162,7 +1162,7 @@ void ModelsPage::build_picks(Gtk::Box& body) {
     Controller& c = controller_;
     const bool busy = !c.model_busy.empty() || c.download.has_value();
     const Machine& m = machine_;
-    const std::vector<Pick> found = picks();
+    auto found = picks();
     const double usable = usable_bytes(m);
     const double total = m.has_gpu() ? m.gpu_total : m.ram_total;
 
@@ -1212,9 +1212,9 @@ void ModelsPage::build_picks(Gtk::Box& body) {
         }
         const auto balanced = std::find_if(found.begin(), found.end(), [](const Pick& pick) { return pick.recommended; });
         if (balanced != found.end() && total > 0) {
-            const double need = estimate_need(static_cast<double>(balanced->build.bytes), 16384);
+            const double need = balanced->needed;
             layers.push_back({need / total, "accent_bg_color", 0.85});
-            key("accent_bg_color", 0.85, "Balanced pick · about " + gb_text(need));
+            key("accent_bg_color", 0.85, "Top pick · about " + gb_text(need));
         }
         bar->set_parts(layers);
         bar_side->append(*bar);
@@ -1223,7 +1223,7 @@ void ModelsPage::build_picks(Gtk::Box& body) {
         body.append(*card);
     }
 
-    // The three picks.
+    // All fitting models in one list.
     if (found.empty()) {
         auto* card = column(10, {"mp-card", "mp-pad"});
         if (!c.picks_searched || busy) {
@@ -1239,53 +1239,52 @@ void ModelsPage::build_picks(Gtk::Box& body) {
                 card->append(*look);
             }
         } else {
-            card->append(*label("No release that declares tool calls fits this PC.", {"mp-muted"}));
+            card->append(*label(c.pick_candidates.empty() ? "Couldn’t load model details from Hugging Face." : "None of the models checked fit the current budget, even at 4k context.", {"mp-muted"}));
             auto* look = button("Look again", [this] { controller_.find_picks(true); }, false, !busy);
             look->set_halign(Gtk::Align::START);
             card->append(*look);
         }
         body.append(*card);
     } else {
-        auto* grid = Gtk::make_managed<Gtk::Grid>();
-        grid->set_column_spacing(14);
-        grid->set_column_homogeneous(true);
-        int at = 0;
+        auto* header = row(10);
+        header->append(*label(std::to_string(found.size()) + (found.size() == 1 ? " model likely to fit" : " models likely to fit"), {"mp-strong"}));
+        header->append(*spacer());
+        header->append(*button(smallest_first_ ? "Sort by recommendation" : "Smallest download first", [this] {
+            smallest_first_ = !smallest_first_;
+            Glib::signal_idle().connect_once([this] { refresh(); });
+        }));
+        header->append(*button("Look again", [this] { controller_.find_picks(true); }, false, !busy));
+        body.append(*header);
+        if (smallest_first_) std::stable_sort(found.begin(), found.end(), [](const Pick& a, const Pick& b) { return a.download < b.download; });
+        auto* list = column(8);
         for (const Pick& pick : found) {
-            auto* card = column(10, {"mp-card", "mp-pick"});
-            card->set_margin(0);
-            if (pick.recommended) card->add_css_class("mp-accent-card");
-            auto* inner = column(10);
-            inner->set_margin(18);
-            inner->set_vexpand(true);
-            const char* colour = pick.recommended ? "mp-accent" : pick.kind == "QUICK" ? "mp-blue" : "mp-tight";
-            inner->append(*label(pick.kind, {"mp-caps", colour}));
-            inner->append(*wrapped(pick.purpose, {"mp-muted"}));
-            inner->append(*clipped(pick.name, {"mp-pick-name"}));
-            inner->append(*label(pick.publisher + " · " + (pick.quant.empty() ? "" : pick.quant + " · ") + gb_text(static_cast<double>(pick.build.bytes)), {"mp-mono", "mp-muted"}));
+            auto* line = row(16, {"mp-card", "mp-pad"});
+            if (pick.recommended) line->add_css_class("mp-accent-card");
+            auto* name = column(4);
+            name->set_hexpand(true);
+            if (pick.recommended) name->append(*label("TOP PICK", {"mp-caps", "mp-accent"}));
+            name->append(*clipped(pick.name, {"mp-strong"}));
+            name->append(*clipped(pick.publisher + " · " + pick.quant + " · " + gb_text(pick.download), {"mp-mono", "mp-muted"}));
+            line->append(*name);
+            auto* facts = column(4);
+            facts->set_size_request(200, -1);
+            for (const auto& check : pick.checklist) facts->append(*wrapped(check.second, {"mp-small-text"}));
+            line->append(*facts);
+            auto* memory = column(6);
+            memory->append(*label(pick.fit, {"mp-note"}));
             auto* bar = Gtk::make_managed<SegmentBar>(6, false);
             bar->set_parts({{pick.share, pick.tight ? "mason_fit_tight" : "mason_fit_good", 0.85}});
-            inner->append(*bar);
-            inner->append(*wrapped(pick.fit, {"mp-note"}));
-            auto* checks = column(4, {"mp-split"});
-            for (const auto& [good, words] : pick.checklist) {
-                auto* item = row(5);
-                item->append(*label(good ? "✓" : "○", {"mp-small-text", good ? "mp-good" : "mp-muted"}));
-                item->append(*wrapped(words, {"mp-small-text"}));
-                checks->append(*item);
-            }
-            inner->append(*checks);
+            memory->append(*bar);
+            line->append(*memory);
             auto* act = button(pick.local_path.empty() ? "Review download" : "Set up model", [this, pick] { take_pick(pick); }, pick.recommended, !busy);
-            act->add_css_class("mp-wide");
-            act->set_vexpand(true);
-            act->set_valign(Gtk::Align::END);
-            inner->append(*act);
-            card->append(*inner);
-            grid->attach(*card, at++, 0);
+            act->set_valign(Gtk::Align::CENTER);
+            line->append(*act);
+            list->append(*line);
         }
-        body.append(*grid);
         auto* note = wrapped(kPicksNote, {"mp-note"});
         note->set_margin_top(-6);
         body.append(*note);
+        body.append(*list);
     }
 
     // How your models do on Mason's coding test, and the code-search model.

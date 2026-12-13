@@ -1,23 +1,46 @@
 import SwiftUI
 import MasonCore
 
-/// M2 · Picks for this PC: this Mac, three picks sized to it, how your models do on Mason's coding test, and the
-/// code-search model.
+/// Ranked local models, coding tests and code search.
 struct ModelsPicks: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     @State private var adapter = ""
-
-    var picks: [ModelPick] { model.picks }
+    @State private var smallestFirst = false
 
     var body: some View {
+        let budget = model.graphicsBytes
+        let picks = model.picks(budget: budget)
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                thisMac
-                pickRow
-                Text(ModelsWords.picksFootnote).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 14) {
+                    Image(systemName: "memorychip").font(.title2).foregroundStyle(Brand.accent).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(adapter.isEmpty ? "This Mac" : adapter) · \(ModelsWords.gb(model.memoryBytes)) unified memory · \(LlamaRuntime.backend)")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("About \(ModelsWords.gb(budget)) available for a model, including context. This changes as other apps use memory.")
+                            .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    QuietButton(title: ModelsWords.lookAgain) { model.loadPicks(force: true) }.disabled(page.picksBusy != nil)
+                }
+                .padding(16).modelsCard(radius: 12)
+                if let busy = page.picksBusy {
+                    HStack { ProgressView().controlSize(.small); Text(busy).foregroundStyle(Brand.muted) }
+                } else if picks.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(page.picksRead ? ModelPicks.emptyMessage(page.candidates) : "Checking Hugging Face…")
+                        QuietButton(title: "Discover models") { page.tab = .discover }
+                    }
+                } else {
+                    ranked(picks, budget: budget)
+                }
                 if model.libraryRows.contains(where: { $0.job.writesCode || $0.job == .pages }) { testTable }
-                searchCard
+                if EmbeddingSettings.load(home: model.dataHome) != nil || model.libraryRows.contains(where: { $0.job == .search }) {
+                    searchCard
+                } else {
+                    codeSearchLink
+                }
             }
             .padding(.horizontal, 32).padding(.vertical, 24)
         }
@@ -25,97 +48,65 @@ struct ModelsPicks: View {
         .task { adapter = await Task.detached { Gpu.read().adapters.first?.name ?? "" }.value }
     }
 
-    // MARK: this Mac
-
-    var thisMac: some View {
-        let total = Double(max(1, model.graphicsBytes))
-        let loaded = model.loadedFile
-        let balanced = picks.first { $0.kind == .balanced }
+    func ranked(_ picks: [ModelPick], budget: Int64) -> some View {
+        let displayed = smallestFirst ? picks.sorted { $0.bytes < $1.bytes } : picks
+        let record = model.loadedFile.flatMap { ModelRecords.record(ModelRecords.key(file: $0.path), home: model.dataHome) }
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                CapsLabel(text: "THIS PC")
-                Text(adapter.isEmpty ? "This Mac" : adapter).font(.system(size: 13, weight: .semibold))
-                Text("\(ModelsWords.gb(model.memoryBytes)) unified memory · \(LlamaRuntime.backend)").font(.system(size: 12)).foregroundStyle(Brand.muted)
+            HStack {
+                ModelsSectionTitle(title: "\(picks.count) model\(picks.count == 1 ? "" : "s") likely to fit")
                 Spacer()
+                Picker("Sort models", selection: $smallestFirst) {
+                    Text("Recommended").tag(false)
+                    Text("Smallest download").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 264)
             }
-            Text("Graphics memory models can use about \(ModelsWords.gb(model.graphicsBytes))").font(.system(size: 12)).foregroundStyle(Brand.muted)
-            ZStack(alignment: .leading) {
-                SegmentBar(parts: [(Double(loaded?.bytes ?? 0) / total, Brand.muted.opacity(0.6))], height: 10)
-                if let balanced {
-                    GeometryReader { geometry in
-                        Rectangle().fill(Brand.accent).frame(width: 2, height: 16)
-                            .offset(x: geometry.size.width * min(1, Double(balanced.build.bytes) / total) - 1, y: -3)
-                    }
-                    .frame(height: 10)
+            Text(ModelsWords.picksFootnote).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                ForEach(displayed, id: \.repository) { pick in
+                    if pick.repository != displayed.first?.repository { Rectangle().fill(Brand.seam).frame(height: 1) }
+                    pickRow(pick, top: pick.repository == picks.first?.repository, budget: budget, record: record)
                 }
-            }
-            HStack(spacing: 16) {
-                if let loaded { legend(Brand.muted.opacity(0.6), "In use now: \(loaded.name) · \(ModelsWords.gb(loaded.bytes))") }
-                if let balanced { legend(Brand.accent, "Balanced pick · about \(ModelsWords.gb(balanced.build.bytes))") }
-            }
-        }
-        .padding(18)
-        .modelsCard(radius: 12)
-    }
-
-    func legend(_ color: Color, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
-            Text(text).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            }.modelsCard(radius: 12)
         }
     }
 
-    // MARK: the three picks
-
-    @ViewBuilder var pickRow: some View {
-        if let busy = page.picksBusy {
-            HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.system(size: 12)).foregroundStyle(Brand.muted) }
-        } else if picks.isEmpty {
-            HStack(spacing: 10) {
-                Text(page.picksRead ? ModelPicks.emptyMessage(page.candidates) : "Mason's picks are read from Hugging Face.")
-                    .font(.system(size: 13)).foregroundStyle(Brand.muted)
-                QuietButton(title: "Discover models") { page.tab = .discover }
-                QuietButton(title: ModelsWords.lookAgain) { model.loadPicks(force: true) }
-            }
-        } else {
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(picks, id: \.repository) { pick in pickCard(pick) }
-            }
-        }
-    }
-
-    func pickCard(_ pick: ModelPick) -> some View {
-        let balanced = pick.kind == .balanced
+    func pickRow(_ pick: ModelPick, top: Bool, budget: Int64, record: ModelRecord?) -> some View {
         let local = model.localFile(for: pick.build)
-        let family = ModelPicks.familyLine(pick: pick, inUse: model.loadedFile?.name ?? (model.endpointName.isEmpty ? nil : model.endpointName),
-                                           record: model.loadedFile.flatMap { ModelRecords.record(ModelRecords.key(file: $0.path), home: model.dataHome) })
-        let fill = Double(PickSizing.needed(weights: pick.build.bytes, context: 16384)) / Double(max(1, model.graphicsBytes))
-        return VStack(alignment: .leading, spacing: 10) {
-            CapsLabel(text: pick.kind.rawValue, color: balanced ? Brand.accent : Brand.muted)
-            Text(pick.purpose).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            Text(pick.name).font(.system(size: 17, weight: .semibold)).lineLimit(2)
+        let family = ModelPicks.familyLine(pick: pick, inUse: model.loadedFile?.name ?? model.endpointName, record: record)
+        let title = local == nil ? "Review download" : "Set up model"
+        let name = VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text(pick.name).font(.system(size: 14, weight: .semibold)).textSelection(.enabled)
+                if top { CapsLabel(text: "TOP PICK", color: Brand.accent).fixedSize() }
+            }
             Text(pick.detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
-            SegmentBar(parts: [(fill, pick.fit.green ? Brand.fitGood : Brand.fitTight)], height: 6)
-            Text(PickSizing.sentence(pick.fit)).font(.system(size: 12)).foregroundStyle(pick.fit.green ? Brand.fitGood : Brand.fitTight)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("✓ " + pick.declares).font(.system(size: 12))
-                Text(pick.pictureReader).font(.system(size: 12)).foregroundStyle(pick.projector == nil ? Brand.muted : Brand.ink)
-                if let family { Text(family).font(.system(size: 12)) }
-            }
-            Spacer(minLength: 0)
-            Group {
-                if balanced {
-                    AccentButton(title: local == nil ? "Review download" : "Set up model") { model.takePick(pick) }
-                } else {
-                    QuietButton(title: local == nil ? "Review download" : "Set up model") { model.takePick(pick) }
-                }
-            }
+            if let family { Text(family).font(.system(size: 12)) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        let features = [pick.thinking ? "Thinking" : nil, pick.projector != nil ? "Picture reader" : nil].compactMap { $0 }
+        let tools = VStack(alignment: .leading, spacing: 5) {
+            Text(pick.toolCalls ? "Declares tool calls" : "Tool calls not declared")
+            if !pick.toolCalls { Text("Mason action format").foregroundStyle(Brand.muted) }
+            if !features.isEmpty { Text(features.joined(separator: " · ")).foregroundStyle(Brand.muted) }
+        }.font(.system(size: 12)).frame(width: 170, alignment: .leading)
+        let memory = VStack(alignment: .leading, spacing: 6) {
+            Text("~\(ModelsWords.gb(pick.estimatedBytes)) at \(ModelsWords.k(pick.context)) context")
+                .font(.system(size: 12)).monospacedDigit()
+            SegmentBar(parts: [(Double(pick.estimatedBytes) / Double(max(1, budget)), pick.fit.green ? Brand.fitGood : Brand.fitTight)], height: 5)
+        }.frame(width: 166)
+        let action = Group {
+            if top { AccentButton(title: title) { model.takePick(pick) } }
+            else { QuietButton(title: title) { model.takePick(pick) } }
+        }.fixedSize().frame(width: 130, alignment: .trailing)
+            .accessibilityLabel("\(title) for \(pick.name)")
             .disabled(local == nil ? model.download != nil : model.modelBusy != nil)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) { name.frame(minWidth: 225); tools; memory; action }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack { name; action }
+                HStack { tools; Spacer(); memory }
+            }
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, minHeight: 300, alignment: .topLeading)
-        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(balanced ? Brand.accent : Brand.seam, lineWidth: balanced ? 2 : 1))
+        .padding(16).background(top ? Brand.accent.opacity(0.07) : .clear)
     }
 
     // MARK: the coding test
@@ -183,6 +174,11 @@ struct ModelsPicks: View {
 
     // MARK: code search
 
+    var codeSearchLink: some View {
+        Button(ModelsWords.seeCodeSearchModels) { page.discoverJob = "Searches code"; model.searchText = "embedding"; page.tab = .discover; model.search() }
+            .buttonStyle(.link).font(.system(size: 12))
+    }
+
     var searchCard: some View {
         let embeddings = EmbeddingSettings.load(home: model.dataHome)
         let file = model.libraryRows.first { $0.job == .search }?.model
@@ -191,14 +187,11 @@ struct ModelsPicks: View {
             if let embeddings {
                 Text("\(embeddings.model) · \(embeddings.url)").font(.system(size: 13, weight: .medium))
             } else if let file {
-                Text("\(file.name) · \(ModelsWords.gb(file.bytes)) · on this PC").font(.system(size: 13, weight: .medium))
+                Text("\(file.name) · \(ModelsWords.gb(file.bytes)) · on this Mac").font(.system(size: 13, weight: .medium))
                 Text("Mason doesn't start code-search models on a Mac yet; serve it with llama-server --embedding and choose it with /embeddings URL MODEL in mason.")
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("None").font(.system(size: 13)).foregroundStyle(Brand.muted)
             }
-            Button(ModelsWords.seeCodeSearchModels) { page.discoverJob = "Searches code"; model.searchText = "embedding"; page.tab = .discover; model.search() }
-                .buttonStyle(.link).font(.system(size: 12))
+            codeSearchLink
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)

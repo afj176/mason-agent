@@ -10,7 +10,7 @@ namespace Mason;
 public static partial class QuickSetup
 {
     /// <summary>Best quality first; the first that fits wins. Q4_K_M is the usual balance point.</summary>
-    static readonly string[] QualityOrder = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M", "IQ3_XS"];
+    internal static readonly string[] QualityOrder = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M", "IQ3_XS"];
 
     public sealed record Choice(HubRepository Repository, HubVariant Variant, double NeededGiB, string Reason);
 

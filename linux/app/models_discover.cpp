@@ -169,9 +169,9 @@ void ModelsPage::build_discover(Gtk::Box& body) {
             if (!shape.empty()) summary = "A " + join(shape, ", ") + " model. ";
             const bool tools = declared.tool_calls.value_or(false);
             const bool thinks = declared.reasons || !declared.reasoning.empty();
-            if (tools && abilities::card_specialty(declared).empty()) summary += std::string("Good for writing code — declares tool calls") + (thinks ? " and thinking." : ".");
+            if (tools && abilities::card_specialty(declared).empty()) summary += std::string("Declares tool calls") + (thinks ? " and thinking." : ".");
             else if (!abilities::card_specialty(declared).empty()) summary += "Its card says it is for " + abilities::card_specialty(declared) + ", not for writing code.";
-            else summary += "It doesn't declare tool calls, so Mason can't write code with it.";
+            else summary += "Tool calls not declared. Mason uses its action format and may miss steps.";
             if (declared.reads_images()) summary += " Reads pictures.";
             for (const LocalModel& model : c.local_models) {
                 if (model.repository() != repository.id || model.role() == "projector") continue;
@@ -216,7 +216,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 }
                 panel->append(*head);
             }
-            const std::optional<std::string> best = best_fit(repository, machine_);
+            const std::optional<std::string> best = best_fit(repository, machine_, picture_reader_);
             const std::vector<std::pair<double, double>> speeds = measured_speeds();
             if (repository.builds.empty()) {
                 auto* none = wrapped("This repository has no GGUF builds Mason can download and run directly.", {"mp-note"});
@@ -229,7 +229,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 auto* grid = make_row({"mp-row"});
                 if (is_best) grid->add_css_class("mp-best-row");
                 const std::string quant = quant_of(build).empty() ? fs::path(build.file).filename().string() : quant_of(build);
-                const FileFit fit = file_fit(build, machine_, speeds);
+                const FileFit fit = file_fit(build, machine_, speeds, declared.context_train, projector && (picture_reader_ || repository.reads_images()) ? projector->bytes : 0);
                 const bool too_large = fit.placement == Placement::TooLarge;
                 auto* file = clipped(quant, {"mp-mono", too_large ? "mp-muted" : "mp-plain"});
                 if (is_best) file->add_css_class("mp-medium");

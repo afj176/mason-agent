@@ -1,7 +1,7 @@
 import Foundation
 
 // The Models page (docs/design/models-page.md): its words, and the decisions behind each tab that do not need a
-// window: which job a model file has, how a download would fit this computer, the three picks, the coding test's
+// window: which job a model file has, how a download would fit this computer, ranked picks, the coding test's
 // record, and the abilities table. The app and the mason command line both read these, so they say the same thing.
 
 // MARK: words
@@ -9,9 +9,9 @@ import Foundation
 /// Words that appear on the page and in the command line exactly as the boards draw them.
 public enum ModelsWords {
     public static let title = "Models"
-    public static let tabs = ["In use", "Picks for this PC", "Library", "Discover", "Engines"]
+    public static let tabs = ["In use", "Picks for this Mac", "Library", "Discover", "Engines"]
     public static let abilitiesFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC."
-    public static let picksFootnote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list."
+    public static let picksFootnote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps."
     public static let noModel = "No model is loaded"
     public static let bestForThisPC = "Best for this PC"
     public static let reloadWithChanges = "Reload with changes", testSpeed = "Test speed", unload = "Unload"
@@ -120,8 +120,7 @@ public enum ModelsWords {
         return "checked \(when), " + (change.isEmpty ? "nothing new" : change.joined(separator: " · "))
     }
 
-    /// "Only GGUF releases that fit in 64 GB of memory".
-    public static func discoverNote(memoryBytes: Int64) -> String { "Only GGUF releases that fit in \(Int((Double(memoryBytes) / 1_073_741_824).rounded())) GB of memory" }
+    public static func discoverNote(budget: Int64) -> String { "All GGUF sizes · About \(gb(budget)) available for a model" }
 
     /// "↓ 11.2M", "↓ 870K".
     public static func downloads(_ count: Int) -> String {
@@ -322,7 +321,7 @@ public enum DownloadFit: Equatable {
 
 public enum PickSizing {
     static let gib = 1_073_741_824.0
-    public static let ladder = [8192, 16384, 32768, 65536, 131072, 262144]
+    public static let ladder = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
 
     /// About how much memory a file needs at a context size: the weights, a working allowance, and a cache that grows
     /// with the context. It is an estimate before the file's header can be read, so every sentence built on it says
@@ -335,12 +334,12 @@ public enum PickSizing {
 
     /// The fit of a file of `weights` bytes against `graphics` bytes models can use and `memory` bytes of the computer.
     public static func fit(weights: Int64, graphics: Int64, memory: Int64, maxContext: Int? = nil) -> DownloadFit {
-        let sizes = ladder.filter { maxContext == nil || $0 <= max(16384, maxContext!) }
-        if let room = sizes.filter({ $0 >= 16384 && needed(weights: weights, context: $0) <= graphics }).max() {
-            return room >= 32768 ? .fits(room: room) : .justFits(near: 16384)
+        let limit = maxContext ?? ladder.last!
+        if let room = ladder.last(where: { $0 <= limit && needed(weights: weights, context: $0) <= graphics }) {
+            return room >= 32768 ? .fits(room: room) : .justFits(near: room)
         }
-        if needed(weights: weights, context: 8192) <= graphics { return .justFits(near: 8192) }
-        if needed(weights: weights, context: 16384) <= memory { return .spills }
+        if limit < ladder[0], needed(weights: weights, context: limit) <= graphics { return .justFits(near: limit) }
+        if needed(weights: weights, context: min(16384, limit)) <= memory { return .spills }
         return .tooLarge
     }
 
@@ -365,9 +364,12 @@ public enum PickSizing {
         }
     }
 
-    /// The one row that gets BEST FIT: the largest file that sits all on the graphics card at 16k.
-    public static func bestFit(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
-        ModelPicks.sized(builds, graphics: graphics)
+    /// Prefer 16k, then try shorter contexts before giving up. Respect the model's own limit.
+    public static func bestFit(_ builds: [HubBuild], graphics: Int64, maxContext: Int? = nil, extraBytes: Int64 = 0) -> HubBuild? {
+        for context in ladder.reversed() where context <= min(maxContext ?? 16384, 16384) {
+            if let build = ModelPicks.sized(builds, graphics: graphics, context: context, extraBytes: extraBytes) { return build }
+        }
+        return nil
     }
 
     /// "about 40 tok/s" only from a measured rate here for a file of a similar size (within a quarter), scaled by size.
@@ -395,7 +397,7 @@ public struct PickCandidate: Codable, Equatable {
     public init(_ repository: HubRepository, downloads: Int, lastModified: String?) {
         id = repository.id; self.downloads = downloads; self.lastModified = lastModified; revision = repository.revision
         license = repository.license; gated = repository.gated; declared = repository.declared
-        builds = repository.builds.map { Build(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) }
+        builds = repository.builds.filter { $0.parts.isEmpty }.map { Build(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) }
     }
 
     /// Recheck cached listings too, including entries saved before companion filtering.
@@ -405,14 +407,12 @@ public struct PickCandidate: Codable, Equatable {
     }
     /// The repository as Hub.download takes it, pinned to the commit that was read.
     public var repository: HubRepository {
-        HubRepository(id: id, revision: revision, license: license, gated: gated, builds: hubBuilds, declared: declared)
+        HubRepository(id: id, revision: revision, license: license, gated: gated, builds: hubBuilds, task: declared?.cardTask ?? "", tags: declared?.cardTags ?? [], declared: declared)
     }
 }
 
-/// One of the three pick cards.
+/// One standalone model in the ranked list.
 public struct ModelPick: Equatable {
-    public enum Kind: String, CaseIterable { case quick = "QUICK", balanced = "BALANCED · RECOMMENDED", careful = "MOST CAREFUL" }
-    public var kind: Kind
     public var repository: String
     public var name: String
     public var build: HubBuild
@@ -422,38 +422,33 @@ public struct ModelPick: Equatable {
     public var thinking: Bool
     public var downloads: Int = 0
 
-    public var purpose: String {
-        switch kind {
-        case .quick: return "Fast replies for small fixes and questions"
-        case .balanced: return "The best fit for coding on this PC"
-        case .careful: return "Slower; worth it for big changes across many files"
+    public var bytes: Int64 { build.bytes + (projector?.bytes ?? 0) }
+    public var context: Int {
+        switch fit {
+        case .justFits(let near): return near
+        case .fits(let room): return min(room, 32768)
+        default: return 0
         }
     }
+    public var estimatedBytes: Int64 { PickSizing.needed(weights: bytes, context: context) }
     public var publisher: String { String(repository.split(separator: "/").first ?? "") }
     /// "unsloth · Q4_K_M · 9.1 GB".
-    public var detail: String { [publisher, build.quant.isEmpty ? nil : build.quant, ModelsWords.gb(build.bytes)].compactMap { $0 }.joined(separator: " · ") }
-    public var declares: String { "Declares tool calls" + (thinking ? " · thinking" : "") }
-    public var pictureReader: String { projector == nil ? "○ No picture reader" : "✓ Picture reader · \(ModelsWords.gb(projector!.bytes))" }
-
-    /// The card's button: "On this PC · Use", "Download and use · <size>" on the recommended card, else "Download · <size>".
-    public func button(onThisPC: Bool) -> String {
-        if onThisPC { return "On this PC · Use" }
-        return (kind == .balanced ? "Download and use · " : "Download · ") + ModelsWords.gb(build.bytes)
-    }
+    public var detail: String { [publisher, build.quant.isEmpty ? nil : build.quant, ModelsWords.gb(bytes)].compactMap { $0 }.joined(separator: " · ") }
+    public var declares: String { (toolCalls ? "Declares tool calls" : "Tool calls not declared") + (thinking ? " · thinking" : "") }
+    public var pictureReader: String { projector == nil ? "No picture reader" : "Picture reader included" }
 }
 
 public enum ModelPicks {
     public static func emptyMessage(_ candidates: [PickCandidate]) -> String {
-        candidates.isEmpty ? "Mason couldn't find any candidates on Hugging Face."
-            : "No standalone coding model on this list fits the available memory at 16k context."
+        candidates.isEmpty ? "Couldn’t load model details from Hugging Face. Check your connection and try again."
+            : "None of the models checked fit the current budget, even at 4k context. Close other apps and check again."
     }
 
     /// Publishers whose GGUF conversions are widely used. Picks are read live from their repositories on Hugging
     /// Face; there is no hand-kept list of models.
     public static let publishers = ["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]
-    /// How many repositories, by downloads, are looked at; how recently each must have changed; how long a read lasts.
+    /// Bound the number of file inspections independently of the listing size.
     public static let considered = 30
-    public static let freshDays = 365
     public static let cacheHours = 24.0
 
     /// Best quality first; the largest of these that fits with a 16k context is the one sized for this computer.
@@ -469,15 +464,16 @@ public enum ModelPicks {
     /// with integrated prediction layers can still have MTP elsewhere in its name.
     public static func isPredictionHead(_ file: String) -> Bool {
         let parts = file.lowercased().split(separator: "/")
-        return parts.last?.hasPrefix("mtp-") == true || parts.dropLast().contains("mtp")
+        let base = parts.last ?? ""
+        return base.hasPrefix("mtp-") || parts.dropLast().contains("mtp") || base.hasPrefix("draft") || base.hasPrefix("eagle") || base.contains("-draft")
     }
 
     /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
-    /// or F16 releases) that sits on the graphics card at 16k context; nil when none does. Never below Q3_K_M / IQ3_M,
+    /// or F16 releases) that fits at the chosen context; nil when none does. Never below Q3_K_M / IQ3_M,
     /// so a model that only fits at IQ1/IQ2/Q2 is left out.
-    public static func sized(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
+    public static func sized(_ builds: [HubBuild], graphics: Int64, context: Int = 16384, extraBytes: Int64 = 0) -> HubBuild? {
         let models = builds.filter { $0.bytes > 0 && !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
-        let fitting = models.filter { PickSizing.needed(weights: $0.bytes, context: 16384) <= graphics }
+        let fitting = models.filter { PickSizing.needed(weights: $0.bytes + extraBytes, context: context) <= graphics }
         for quant in quality { if let build = fitting.filter({ $0.quant == quant }).max(by: { $0.bytes < $1.bytes }) { return build } }
         return fitting.max { $0.bytes < $1.bytes }
     }
@@ -498,18 +494,28 @@ public enum ModelPicks {
         return name
     }
 
-    /// The repositories worth reading: GGUF, not gated, changed in the last 12 months, the 30 with the most
-    /// downloads, and of those only the ones whose chat template declares tool calls.
-    public static func shortlist(_ listed: [HubModel], now: Date = Date()) -> [HubModel] {
-        let parser = ISO8601DateFormatter(); parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let since = now.addingTimeInterval(-Double(freshDays) * 86_400)
+    // A chat template can explicitly lack native tools. Missing chat metadata alone
+    // isn't enough evidence to recommend a base model or a specialist as an assistant.
+    static func chatModel(_ id: String, declared: DeclaredAbilities?) -> Bool {
+        guard let declared, LocalModel.nonChatRole(name(id)) == nil, !name(id).lowercased().contains("ocr"), ModelAbilities.specialty(declared) == nil,
+              ["", "text-generation", "image-text-to-text", "any-to-any"].contains(declared.cardTask ?? ""),
+              (declared.contextTrain ?? 16384) >= 4096 else { return false }
+        return declared.toolCalls != nil || declared.cardTags?.contains("conversational") == true
+    }
+
+    /// Reserve file checks for popular models below 1B and 3B. Stable releases
+    /// need no recent edit. Fill unused slots from the overall popularity ranking.
+    public static func shortlist(_ listed: [HubModel]) -> [HubModel] {
         var seen = Set<String>()
-        let fresh = listed.filter { model in
-            guard model.isGGUF, !model.gated, seen.insert(model.id.lowercased()).inserted, let text = model.lastModified,
-                  let date = parser.date(from: text) ?? ISO8601DateFormatter().date(from: text) else { return false }
-            return date >= since
+        let ranked = listed.sorted { $0.downloads != $1.downloads ? $0.downloads > $1.downloads : $0.id < $1.id }
+        let eligible = ranked.filter {
+            $0.isGGUF && !$0.gated && $0.verdict.hasPrefix("Coding agent") && chatModel($0.id, declared: $0.declared)
+                && seen.insert(name($0.id).lowercased().replacingOccurrences(of: #"^([^_]+)_(?=\1)"#, with: "", options: .regularExpression)).inserted
         }
-        return Array(fresh.sorted { $0.downloads > $1.downloads }.prefix(considered)).filter { $0.declared?.toolCalls == true }
+        let tiny = eligible.filter { (1...1_000_000_000).contains($0.declared?.parameters ?? 0) }.prefix(8)
+        let small = eligible.filter { (1_000_000_001...3_000_000_000).contains($0.declared?.parameters ?? 0) }.prefix(8)
+        let reserved = Set((tiny + small).map(\.id))
+        return Array((tiny + small + eligible.filter { !reserved.contains($0.id) }).prefix(considered))
     }
 
     /// What the user's own runs say per family: every coding run of local files of that family, added up.
@@ -526,67 +532,63 @@ public enum ModelPicks {
         return families
     }
 
-    /// The three picks: each candidate sized to this computer (largest quant that fits with 16k context); QUICK the
-    /// smallest that fits, MOST CAREFUL the largest that fits, BALANCED the most-downloaded fitting one in between,
-    /// where a family that finished at least half of the user's own runs comes first. With two that fit: Quick and
-    /// Balanced; with one: Balanced. A repository that does not declare tool calls is never a pick.
+    /// Fit every candidate before ranking. A smaller context or Mason's action
+    /// format can still be useful when a full coding setup won't fit.
     public static func choose(_ candidates: [PickCandidate], graphics: Int64, memory: Int64, families: [String: ModelRecord.Coding] = [:]) -> [ModelPick] {
         var fitting: [ModelPick] = []
-        for candidate in candidates {
-            let builds = candidate.hubBuilds
-            guard candidate.declared?.toolCalls == true, (candidate.declared?.contextTrain ?? 16384) >= 16384, let build = sized(builds, graphics: graphics) else { continue }
-            let fit = PickSizing.fit(weights: build.bytes, graphics: graphics, memory: memory, maxContext: candidate.declared?.contextTrain)
-            fitting.append(ModelPick(kind: .balanced, repository: candidate.id, name: name(candidate.id), build: build, projector: projector(builds),
-                                     fit: fit, toolCalls: true, thinking: candidate.declared?.reasoning == true, downloads: candidate.downloads))
+        for candidate in candidates where !candidate.gated && chatModel(candidate.id, declared: candidate.declared) {
+            let repository = candidate.repository
+            let projector = repository.projectorForDownload
+            let limit = candidate.declared?.contextTrain
+            guard let build = PickSizing.bestFit(repository.builds, graphics: graphics, maxContext: limit, extraBytes: projector?.bytes ?? 0) else { continue }
+            let fit = PickSizing.fit(weights: build.bytes + (projector?.bytes ?? 0), graphics: graphics, memory: memory, maxContext: limit)
+            fitting.append(ModelPick(repository: candidate.id, name: name(candidate.id), build: build, projector: projector,
+                                     fit: fit, toolCalls: candidate.declared?.toolCalls == true, thinking: candidate.declared?.reasoning == true, downloads: candidate.downloads))
         }
-        let bySize = fitting.sorted { $0.build.bytes != $1.build.bytes ? $0.build.bytes < $1.build.bytes : $0.downloads > $1.downloads }
-        guard var smallest = bySize.first, var largest = bySize.last else { return [] }
-        if bySize.count == 1 { return [smallest] }
-        smallest.kind = .quick
-        if bySize.count == 2 { return [smallest, largest] }
-        largest.kind = .careful
-        func proven(_ pick: ModelPick) -> Int { families[family(pick.name)].map { $0.runs > 0 && $0.completed * 2 >= $0.runs ? 1 : 0 } ?? 0 }
-        let between = bySize.dropFirst().dropLast()
-        guard var balanced = between.max(by: { proven($0) != proven($1) ? proven($0) < proven($1) : $0.downloads < $1.downloads }) else { return [smallest, largest] }
-        balanced.kind = .balanced
-        return [smallest, balanced, largest]
+        func rank(_ pick: ModelPick) -> (Int, Int, Int, Int) {
+            let proven = families[family(pick.name)].map { $0.runs > 0 && $0.completed * 2 >= $0.runs } ?? false
+            return (pick.toolCalls ? 1 : 0, min(16384, pick.context), proven ? 1 : 0, pick.downloads)
+        }
+        return fitting.sorted { rank($0) != rank($1) ? rank($0) > rank($1) : $0.repository < $1.repository }
     }
 
     // MARK: reading Hugging Face, cached a day
 
-    struct Cache: Codable { var at: Date; var candidates: [PickCandidate] }
+    struct Cache: Codable { var version: Int; var at: Date; var candidates: [PickCandidate] }
     static func cacheFile(_ home: URL) -> URL { home.appendingPathComponent("model-picks.json") }
 
     /// The candidates read within the last 24 hours, or nil.
     public static func cached(home: URL = DataHome.url, now: Date = Date()) -> [PickCandidate]? {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: cacheFile(home)), let cache = try? decoder.decode(Cache.self, from: data),
-              now >= cache.at, now.timeIntervalSince(cache.at) < cacheHours * 3600 else { return nil }
+              cache.version == 2, now >= cache.at, now.timeIntervalSince(cache.at) < cacheHours * 3600 else { return nil }
         return cache.candidates
     }
 
     public static func store(_ candidates: [PickCandidate], home: URL = DataHome.url, at: Date = Date()) {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? encoder.encode(Cache(at: at, candidates: candidates)) { try? data.write(to: cacheFile(home), options: .atomic) }
+        if let data = try? encoder.encode(Cache(version: 2, at: at, candidates: candidates)) { try? data.write(to: cacheFile(home), options: .atomic) }
     }
 
-    /// The candidates: from the cache when it is under a day old, otherwise read live (each publisher's 20 most
-    /// downloaded GGUF repositories, the shortlist, then each one's files) and cached.
+    /// Only the shortlist needs detailed file metadata. No weights are fetched.
     public static func read(home: URL = DataHome.url, force: Bool = false, progress: @escaping (String) -> Void = { _ in }) async -> [PickCandidate] {
         if !force, let cached = cached(home: home) { return cached }
-        var listed: [HubModel] = []
-        for publisher in publishers {
-            if Task.isCancelled { return [] }
-            progress("Reading \(publisher) on Hugging Face")
-            listed += (try? await Hub.byAuthor(publisher)) ?? []
+        progress("Finding popular GGUF models on Hugging Face…")
+        let listed = await withTaskGroup(of: [HubModel].self) { group in
+            for publisher in publishers {
+                group.addTask { (try? await Hub.byAuthor(publisher)) ?? [] }
+            }
+            var models: [HubModel] = []
+            for await entries in group { models += entries }
+            return models
         }
         let shortlist = shortlist(listed)
         var read: [(Int, PickCandidate)] = []
         for start in stride(from: 0, to: shortlist.count, by: 4) {
             if Task.isCancelled { return [] }
             let batch = Array(shortlist.enumerated())[start..<min(shortlist.count, start + 4)]
-            progress("Sizing \(batch.map { name($0.element.id) }.joined(separator: ", "))")
+            progress("Checking model files · \(start) of \(shortlist.count)")
             await withTaskGroup(of: (Int, PickCandidate?).self) { group in
                 for (index, model) in batch {
                     group.addTask { (index, (try? await Hub.inspect(model.id)).map { PickCandidate($0, downloads: model.downloads, lastModified: model.lastModified) }) }

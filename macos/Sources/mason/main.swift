@@ -1369,7 +1369,7 @@ final class CLI: ModelSelection {
             ("/model [number]", "List running model servers, or switch to one"),
             ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
             ("/models library [JOB]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
-            ("/models picks", "Three models sized to this Mac, and how yours do on Mason's coding test"),
+            ("/models picks [smallest]", "Models ranked for this Mac, and how yours do on Mason's coding test"),
             ("/models test [NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
@@ -1707,7 +1707,7 @@ final class CLI: ModelSelection {
         case "list": try await listModels()
         case "all": try await listModels(companions: true)
         case "library": try await modelsLibrary(argument)
-        case "picks": try await modelsPicks()
+        case "picks": try await modelsPicks(smallest: argument == "smallest")
         case "test": try await modelsTest(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
@@ -2275,16 +2275,20 @@ final class CLI: ModelSelection {
         if let number = Int(first), number >= 1, number <= found.count { id = found[number - 1].id } else { id = first }
         let repository = try await busy("Reading \(id)") { _ in try await Hub.inspect(id) }
         guard !repository.builds.isEmpty else { Term.line(Term.paint(Term.yellow, "  \(id) has no single-file GGUF builds to download.")); return }
-        let best = repository.suggested()
         guard words.count > 1 else {
+            let budget = MemoryFit.budgetBytes
+            let cap = repository.declared?.contextTrain
+            let extra = repository.projectorForDownload?.bytes ?? 0
+            let best = PickSizing.bestFit(repository.builds, graphics: budget, maxContext: cap, extraBytes: extra)
             Term.line()
-            Term.line("  " + Term.paint(Term.bold, repository.id) + Term.paint(Term.dim, "  license \(repository.license.isEmpty ? "not stated" : repository.license)\(repository.gated ? " · access terms apply" : "") · \(ByteText.size(MemoryFit.budgetBytes)) of memory available for a model"))
+            Term.line("  " + Term.paint(Term.bold, repository.id) + Term.paint(Term.dim, "  license \(repository.license.isEmpty ? "not stated" : repository.license)\(repository.gated ? " · access terms apply" : "") · \(ByteText.size(budget)) of memory available for a model"))
             if let declared = repository.declared {
                 let group = ModelAbilities.hubGroup(declared)
                 Term.line("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
             }
             for (index, build) in repository.builds.prefix(40).enumerated() {
-                let fit = build.isProjector ? Term.paint(Term.dim, "vision companion file") : MemoryFit.fits(weights: build.bytes) ? Term.paint(Term.green, "fits · about \(ByteText.size(MemoryFit.neededBytes(weights: build.bytes)))") : Term.paint(Term.yellow, "needs about \(ByteText.size(MemoryFit.neededBytes(weights: build.bytes)))")
+                let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
+                let fit = build.isProjector ? Term.paint(Term.dim, "vision companion file") : Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
                 Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.clip(build.file, 46).padding(toLength: 46, withPad: " ", startingAt: 0)) \(Term.paint(Term.dim, ByteText.size(build.bytes).padding(toLength: 12, withPad: " ", startingAt: 0))) \(fit)\(build == best ? Term.paint(Term.accent, "  ← suggested") : "")")
             }
             Term.line(Term.paint(Term.dim, "  Download one with /models download \(repository.id) NUMBER."))
@@ -2322,17 +2326,23 @@ final class CLI: ModelSelection {
     }
 
     func setup() async throws {
-        let picks = try await busy("Finding coding models that fit this Mac") { progress in try await Hub.suggestions(progress: progress) }
-        Term.line("  " + Term.paint(Term.dim, "\(ByteText.size(MemoryFit.budgetBytes)) of memory available for a model"))
-        guard !picks.isEmpty else { Term.line(Term.paint(Term.yellow, "  No suggested coding model fits. Pick one with /models search.")); return }
+        let candidates = try await busy("Finding models for this Mac") { progress in await ModelPicks.read(progress: progress) }
+        let budget = MemoryFit.budgetBytes
+        let picks = ModelPicks.choose(candidates, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory))
+        Term.line("  " + Term.paint(Term.dim, "\(ModelsWords.gb(budget)) available for a model"))
+        guard !picks.isEmpty else { Term.line(Term.paint(Term.yellow, "  " + ModelPicks.emptyMessage(candidates))); return }
         for (index, pick) in picks.enumerated() {
-            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, pick.repository.id)) · \(pick.build.file) · \(ByteText.size(pick.build.bytes))")
-            Term.line(Term.paint(Term.dim, "      \(pick.build.quant) is the highest-quality build that fits: about \(ByteText.size(MemoryFit.neededBytes(weights: pick.build.bytes)))."))
+            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, pick.name)) · \(pick.detail)")
+            Term.line(Term.paint(Term.dim, "      About \(ModelsWords.gb(pick.estimatedBytes)) at \(ModelsWords.k(pick.context)) context · \(pick.declares)"))
         }
+        Term.line(Term.paint(Term.dim, ModelsWords.picksFootnote))
         guard Term.interactive else { return }
         Term.write("  Download which? Type a number, or press Enter to skip: ")
         guard let number = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? ""), number >= 1, number <= picks.count else { return }
-        _ = try await fetch(picks[number - 1].build, from: picks[number - 1].repository)
+        let choice = picks[number - 1]
+        if let candidate = candidates.first(where: { $0.id == choice.repository }) {
+            _ = try await fetch(choice.build, from: candidate.repository)
+        }
     }
 
     /// Runs when nothing is answering at startup: restart the model used last, else offer the coding models here, else offer a download.

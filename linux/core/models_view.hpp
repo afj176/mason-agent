@@ -141,33 +141,30 @@ std::string duration_text(double seconds);
 
 // ---- picks --------------------------------------------------------------------------------------------------------
 
-/// A repository Mason could suggest: from a publisher whose conversions are widely used, declaring tool calls.
+/// A chat model eligible for the ranked list.
 struct Candidate {
     HubRepository repository;
     bool thinking = false;
     std::string architecture;
     int64_t downloads = 0;
+    bool tools = false;
 };
 /// The candidate from a repository read with hub_inspect: what its entry declares (tool calls, thinking, architecture).
-/// Nothing when it doesn't declare tool calls or its card names another specialty.
+/// Exclude specialist and non-chat repositories.
 std::optional<Candidate> candidate_of(const HubRepository& repository);
 /// The publishers picks are read from: ggml-org, unsloth, bartowski, Qwen, lmstudio-community.
 const std::vector<std::string>& pick_publishers();
-/// Picks are read live, never from a hand-kept list: each publisher's 20 most downloaded GGUF repositories
-/// ("author:<publisher>"), the 30 with the most downloads updated in the last 12 months, then those whose chat
-/// template declares tool calls, each read in full for its files. `search` and `inspect` stand in for Hugging Face in
-/// tests; `now` is the time the 12 months count back from.
+/// Sample 100 releases per publisher, reserving file checks for smaller models.
 std::vector<Candidate> find_candidates(const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                        const std::function<std::vector<HubModel>(const std::string&)>& search = nullptr,
-                                       const std::function<HubRepository(const std::string&)>& inspect = nullptr, std::time_t now = std::time(nullptr));
+                                       const std::function<HubRepository(const std::string&)>& inspect = nullptr);
 /// The candidates read within the last 24 hours (picks-cache.json), or nothing.
 std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home = data_home(), std::time_t now = std::time(nullptr));
 void cache_candidates(const std::vector<Candidate>& candidates, const fs::path& home = data_home(), std::time_t now = std::time(nullptr));
 /// The cached candidates when fresh, else find_candidates and cache them. `again` skips the cache (Look again).
 std::vector<Candidate> load_candidates(const std::function<void(const std::string&)>& progress, const CancelToken& cancel, bool again = false, const fs::path& home = data_home());
 struct Pick {
-    std::string kind;     ///< "QUICK", "BALANCED · RECOMMENDED", "MOST CAREFUL"
-    std::string purpose;  ///< the one line under it
+    double needed = 0, download = 0;
     std::string name, publisher, quant;
     HubRepository repository;
     HubBuild build;
@@ -187,15 +184,13 @@ bool split_part(const HubBuild& build);
 bool draft_head(const HubBuild& build);
 /// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left out.
 bool too_coarse(const HubBuild& build);
-/// The largest single-file build (not a picture reader) that fits all on the card with a 16k context.
-std::optional<HubBuild> sized_build(const HubRepository& repository, double usable);
-/// Up to three picks, each sized to this PC: QUICK (the smallest that fits), MOST CAREFUL (the largest that fits), and
-/// BALANCED · RECOMMENDED (the most downloaded in between; a family the user's own runs finished with moves up). Each checklist adds the picture reader and the user's own record for the
-/// same architecture; `speeds` are measured tok/s by weight size from the coding test.
+/// Prefer a 16k context, then try 8k and 4k within the declared limit.
+std::optional<HubBuild> sized_build(const HubRepository& repository, double usable, bool include_reader = false);
+/// Rank all fitting chat models by tool support, context, local record and downloads.
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
                                const std::map<std::string, std::string>& architectures, const std::map<std::string, ModelRecord>& records,
                                const std::string& loaded_architecture, const std::vector<std::pair<double, double>>& speeds);
-constexpr const char* kPicksNote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list.";
+constexpr const char* kPicksNote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
 /// "about 35 tok/s" when a coding test measured a model within a quarter of this size here, else empty.
 std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds);
 
@@ -212,8 +207,8 @@ std::vector<Fact> result_facts(const HubModel& result, int on_pc);
 std::string downloads_text(int64_t downloads);
 /// "3 days ago", "26 Aug", "2 Dec 2024" from an ISO date, against `now`.
 std::string date_text(const std::string& iso, std::time_t now);
-/// The row that gets BEST FIT: the largest build that fits all on the card at 16k.
-std::optional<std::string> best_fit(const HubRepository& repository, const Machine& machine);
+/// Discover uses the same sizing as Picks.
+std::optional<std::string> best_fit(const HubRepository& repository, const Machine& machine, bool include_reader = false);
 /// One file row's fit: "● All on graphics card · 16k context", "◐ Just fits · keep context near 8k",
 /// "◐ Graphics + memory", "● Too large for this PC", with "· about <n> tok/s" when measured.
 struct FileFit {
@@ -221,8 +216,8 @@ struct FileFit {
     Placement placement = Placement::Graphics;
     Tone tone = Tone::Good;
 };
-FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds);
-/// "Only GGUF releases that fit in 64 GB of memory".
+FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds, int64_t cap = 0, double extra = 0);
+/// The working budget, not a filter on the results.
 std::string discover_note(const Machine& machine);
 
 // ---- thinking -----------------------------------------------------------------------------------------------------

@@ -18,6 +18,7 @@ public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName =
     /// <summary>Use current free graphics memory when available, with a desktop and driver reserve.</summary>
     public double? UsableGiB => GpuGiB is double total && total > 0
         ? Math.Max(0, (FreeGiB ?? total) - Math.Max(.5, total * .06)) : null;
+    public double PickBudgetGiB => UsableGiB ?? SystemGiB * .5;
     public static PcMemory From(GpuSample? sample, double systemGiB, string backend = "")
     {
         var gpu = sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0] : null;
@@ -27,21 +28,22 @@ public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName =
     }
 }
 
-/// <summary>One row of Picks for this PC: a repository's largest file that fits with a 16k context.</summary>
+/// <summary>One row of Picks for this PC: a fitting build and the context used to size it.</summary>
 public sealed record PickOption(string Repository, HubVariant Variant, double NeededGiB, PcFitKind Fit, int? Room, bool ToolCalls, bool Thinking)
 {
+    public string Estimate => $"About {NeededGiB:0.0} GB at {ModelsPage.K(Room ?? ModelsPage.PickContext)} context";
     public string Publisher => Repository.Contains('/') ? Repository.Split('/')[0] : "";
     public string Name => Regex.Replace(Repository.Split('/').Last(), "(?i)-GGUF$", "");
     public bool PictureReader => Variant.Files.Any(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase));
-    /// <summary>The repository's Hugging Face downloads: BALANCED is the most-downloaded fitting one between the others.</summary>
+    /// <summary>The repository's Hugging Face downloads: used to break ties.</summary>
     public long Downloads { get; init; }
-    /// <summary>The user's own record for this family here finished coding runs: it moves up for BALANCED.</summary>
+    /// <summary>The user's own record for this family here finished coding runs: it moves up in the ranking.</summary>
     public bool OwnRecord { get; init; }
 }
 
 /// <summary>
 /// The words and numbers of the Models page (docs/design/models-page.md) that do not need a window: jobs and their
-/// filter counts, fit against this PC, sizes, the three picks, the best-fit file, run records and the coding-test row.
+/// filter counts, fit against this PC, sizes, ranked picks, the best-fit file, run records and the coding-test row.
 /// Shared by the app and the mason CLI so both say the same thing.
 /// </summary>
 public static class ModelsPage
@@ -277,7 +279,7 @@ public static class ModelsPage
     public static string FitSentence(PcFitKind fit, int? room) => FitWords(fit) + fit switch
     {
         PcFitKind.OnGraphicsCard or PcFitKind.Tiny => room is { } r ? ", room for " + K(r) + " tokens" : "",
-        PcFitKind.JustFits => " · keep the context near 16k",
+        PcFitKind.JustFits => " · keep the context near " + K(room ?? PickContext),
         PcFitKind.GraphicsAndMemory => " · slower than all on the graphics card",
         _ => ""
     };
@@ -290,7 +292,7 @@ public static class ModelsPage
         return FitCell(fit) + fit switch
         {
             PcFitKind.OnGraphicsCard or PcFitKind.Tiny => (room is { } r ? " · " + K(r) + " context" : "") + speed,
-            PcFitKind.JustFits => " · keep context near 16k",
+            PcFitKind.JustFits => " · keep context near " + K(room ?? PickContext),
             PcFitKind.GraphicsAndMemory => speed,
             _ => ""
         };
@@ -307,58 +309,72 @@ public static class ModelsPage
     public static bool BelowPickFloor(HubVariant v) => TooSmallQuant.IsMatch(v.Name) || TooSmallQuant.IsMatch(Path.GetFileName(v.Files[0].Path));
     // mtp- files are multi-token prediction heads that ride beside a model, not models of their own.
     static bool Weights(HubVariant v) => v.Bytes > 0 && v.Files.Length > 0 && v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name
-        && !name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) && !name.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase);
-    /// <summary>The repository's largest GGUF chat file that fits this PC with a 16k context (all on the graphics card or
-    /// just fitting), with its projector when the repository bundles one. Null when none fits.</summary>
-    public static HubVariant? LargestThatFits(IEnumerable<HubVariant> variants, PcMemory pc) =>
-        variants.Where(Weights).Where(v => !BelowPickFloor(v)).Where(v => Fit(v.Bytes, pc) is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).OrderByDescending(v => v.Bytes).FirstOrDefault();
-    /// <summary>Discover's BEST FIT: the largest file that fits all on the graphics card at 16k.</summary>
-    public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc) =>
-        variants.Where(Weights).Where(v => !BelowPickFloor(v)).Where(v => pc.UsableGiB is { } usable && NeededGiB(v.Bytes, PickContext) <= usable).OrderByDescending(v => v.Bytes).FirstOrDefault();
-    public static PickOption Option(string repository, HubVariant variant, PcMemory pc, ModelDeclaration? declared) =>
-        new(repository, variant, NeededGiB(variant.Bytes, PickContext), Fit(variant.Bytes, pc), Room(t => NeededGiB(variant.Bytes, t), pc.UsableGiB),
-            declared?.ToolCalls == true, declared?.Thinks == true || declared?.Reasoning.Length > 0);
+        && !Companion(name) && !Regex.IsMatch(v.Files[0].Path, @"(?i)(^|/)mtp/|(^|/)(draft|eagle)|-draft");
+    // Catalog estimates have no file header yet. A small chat file still needs a
+    // working buffer and context, even if the Library would classify it as Tiny.
+    static double CatalogNeed(long bytes, int tokens) =>
+        bytes * 1.05 / GiB + .5 + Math.Max(1, bytes * .1 / GiB) * tokens / PickContext;
+
+    static int? CatalogRoom(long bytes, PcMemory pc, long? cap)
+    {
+        foreach (int context in new[] { 32768, PickContext, 8192, 4096 })
+            if ((cap is not > 0 || context <= cap) && CatalogNeed(bytes, context) <= pc.PickBudgetGiB) return context;
+        return null;
+    }
+
+    public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc, long? cap = null) =>
+        variants.Where(Weights).Where(v => !BelowPickFloor(v))
+            .Select(v => (Variant: v, Room: CatalogRoom(v.Bytes, pc, cap), Quality: Array.IndexOf(QuickSetup.QualityOrder, QuickSetup.Quant(v.Name))))
+            .Where(v => v.Room != null).OrderByDescending(v => Math.Min(PickContext, v.Room!.Value))
+            .ThenBy(v => v.Quality < 0 ? int.MaxValue : v.Quality).ThenByDescending(v => v.Variant.Bytes)
+            .Select(v => v.Variant).FirstOrDefault();
+
+    public static PickOption Option(string repository, HubVariant variant, PcMemory pc, ModelDeclaration? declared)
+    {
+        var room = CatalogRoom(variant.Bytes, pc, declared?.TrainContext);
+        var needed = CatalogNeed(variant.Bytes, room ?? 4096);
+        var fit = room switch
+        {
+            >= 32768 => PcFitKind.OnGraphicsCard,
+            > 0 => PcFitKind.JustFits,
+            _ => pc.UsableGiB is double gpu && needed <= gpu + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge
+        };
+        return new(repository, variant, needed, fit, room, declared?.ToolCalls == true, declared?.Thinks == true || declared?.Reasoning.Length > 0);
+    }
+
     // ---- where picks come from: read live from Hugging Face, never a hand-kept list -------------------------------
 
     /// <summary>Publishers whose GGUF conversions are widely used; their repositories are the pick candidates.</summary>
     public static readonly string[] PickPublishers = ["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"];
-    /// <summary>The Hugging Face list for one publisher: its 20 most-downloaded GGUF repositories.</summary>
-    public static string PickQuery(string publisher) => "https://huggingface.co/api/models?author=" + Uri.EscapeDataString(publisher) + "&filter=gguf&sort=downloads&direction=-1&limit=20";
+    /// <summary>The Hugging Face list for one publisher: its 100 most-downloaded GGUF repositories.</summary>
+    public static string PickQuery(string publisher) => "https://huggingface.co/api/models?author=" + Uri.EscapeDataString(publisher) + "&filter=gguf&sort=downloads&direction=-1&limit=100";
     /// <summary>Picks are read again after a day.</summary>
     public static readonly TimeSpan PicksFresh = TimeSpan.FromHours(24);
-    /// <summary>The candidates: the 30 most-downloaded repositories updated in the last 12 months, then only those whose
-    /// chat template declares tool calls.</summary>
-    public static HubModel[] PickCandidates(IEnumerable<HubModel> found, DateTimeOffset now) => found
-        .Where(m => !m.Gated && DateTimeOffset.TryParse(m.Updated, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) && now - at <= TimeSpan.FromDays(365))
-        .DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase).OrderByDescending(m => m.Downloads).Take(30)
-        .Where(m => m.Declared?.ToolCalls == true).ToArray();
-
-    /// <summary>
-    /// The three picks from options that declare tool calls and fit (all on the graphics card or just fitting), one per
-    /// repository: QUICK is the smallest, MOST CAREFUL the largest, BALANCED the most-downloaded one in between, with a
-    /// family the user's own record finished runs with moved up. With only two that fit, the more downloaded is BALANCED;
-    /// with one, it is BALANCED alone. A slot with nothing left is null.
-    /// </summary>
-    public static (PickOption? Quick, PickOption? Balanced, PickOption? Careful) Choose(IEnumerable<PickOption> options)
+    /// <summary>Reserve checks for small chat models before filling the 30 available slots by downloads.</summary>
+    public static HubModel[] PickCandidates(IEnumerable<HubModel> found)
     {
-        var fitting = options.Where(o => o.ToolCalls && o.Fit is PcFitKind.OnGraphicsCard or PcFitKind.JustFits)
-            .OrderByDescending(o => o.Downloads).DistinctBy(o => o.Repository, StringComparer.OrdinalIgnoreCase).OrderBy(o => o.NeededGiB).ToList();
-        if (fitting.Count == 0) return (null, null, null);
-        if (fitting.Count == 1) return (null, fitting[0], null);
-        PickOption quick = fitting[0], careful = fitting[^1];
-        if (fitting.Count == 2)
-        {
-            var pair = quick.OwnRecord != careful.OwnRecord ? (quick.OwnRecord ? quick : careful) : quick.Downloads > careful.Downloads ? quick : careful;
-            return pair == quick ? (null, quick, careful) : (quick, careful, null);
-        }
-        var balanced = fitting.Skip(1).Take(fitting.Count - 2).OrderByDescending(o => o.OwnRecord).ThenByDescending(o => o.Downloads).First();
-        return (quick, balanced, careful);
+        var eligible = found.Where(m => !m.Gated && m.Format == "GGUF" && m.Role is AgentRole.Implementer or AgentRole.Vision
+                && (m.Declared?.ToolCalls != null || m.HasChatTemplate || m.Tags.Contains("conversational"))
+                && m.Declared?.TrainContext is not (> 0 and < 4096) && ModelDeclaration.Specialty(m.Task, m.Tags) == null
+                && !Regex.IsMatch(m.Name, @"(?i)embed|rerank|ocr|^bge-|^mtp-|^eagle|draft"))
+            .OrderByDescending(m => m.Downloads).ThenBy(m => m.Id, StringComparer.Ordinal)
+            .DistinctBy(m => Regex.Replace(m.Name.ToLowerInvariant(), @"^([^_]+)_(?=\1)|[-_]gguf$", "")).ToArray();
+        long Count(HubModel model) => model.Declared?.Parameters ?? model.Parameters;
+        return eligible.Where(m => Count(m) is > 0 and <= 1_000_000_000).Take(8)
+            .Concat(eligible.Where(m => Count(m) is > 1_000_000_000 and <= 3_000_000_000).Take(8))
+            .Concat(eligible).DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase).Take(30).ToArray();
     }
+
+    public static PickOption[] Choose(IEnumerable<PickOption> options) => options
+        .Where(o => o.Room != null && o.Fit is PcFitKind.OnGraphicsCard or PcFitKind.JustFits)
+        .OrderByDescending(o => o.ToolCalls).ThenByDescending(o => Math.Min(PickContext, o.Room!.Value))
+        .ThenByDescending(o => o.OwnRecord).ThenByDescending(o => o.Downloads).ThenBy(o => o.Repository, StringComparer.Ordinal)
+        .DistinctBy(o => o.Repository, StringComparer.OrdinalIgnoreCase).ToArray();
 
     /// <summary>A day's pick candidates as read from Hugging Face; sized to this PC each time they are shown.</summary>
     public sealed record PicksCache(DateTimeOffset At, HubRepository[] Repositories, Dictionary<string, PickFacts> Facts);
     public sealed record PickFacts(long Downloads, bool ToolCalls, bool Thinking, long? TrainContext = null);
-    public const string PicksCacheFile = "picks-cache.json";
+    public const string PicksCacheFile = "picks-cache-v2.json";
 
     /// <summary>
     /// Reads the pick candidates (from <see cref="PicksCacheFile"/> when it is less than a day old, else live from Hugging
@@ -369,13 +385,13 @@ public static class ModelsPage
         PickOptions(await ReadPicks(hub, dataRoot, say, ct), pc, ownFamily);
 
     /// <summary>The pick candidates: from <see cref="PicksCacheFile"/> when less than a day old, else read live (and saved).</summary>
-    public static async Task<PicksCache?> ReadPicks(HubClient hub, string dataRoot, Action<string>? say, CancellationToken ct)
+    public static async Task<PicksCache?> ReadPicks(HubClient hub, string dataRoot, Action<string>? say, CancellationToken ct, bool force = false)
     {
         var path = Path.Combine(dataRoot, PicksCacheFile);
         PicksCache? cache = null;
         try { if (File.Exists(path)) cache = System.Text.Json.JsonSerializer.Deserialize<PicksCache>(File.ReadAllText(path)); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
-        if (cache == null || DateTimeOffset.UtcNow - cache.At > PicksFresh || cache.Repositories.Length == 0)
+        if (force || cache == null || DateTimeOffset.UtcNow - cache.At > PicksFresh || cache.Repositories.Length == 0)
         {
             var found = new List<HubModel>();
             foreach (var publisher in PickPublishers)
@@ -384,7 +400,7 @@ public static class ModelsPage
                 try { found.AddRange(await hub.ByPublisher(publisher, ct)); }
                 catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException) { }
             }
-            var candidates = PickCandidates(found, DateTimeOffset.UtcNow);
+            var candidates = PickCandidates(found);
             var repositories = new List<HubRepository>();
             foreach (var m in candidates)
             {
@@ -395,23 +411,22 @@ public static class ModelsPage
             if (found.Count == 0 && cache != null) repositories = cache.Repositories.ToList();
             else
             {
-                cache = new(DateTimeOffset.UtcNow, repositories.ToArray(), candidates.ToDictionary(m => m.Id, m => new PickFacts(m.Downloads, true, m.Declared?.Thinks == true || m.Declared?.Reasoning.Length > 0, m.Declared?.TrainContext), StringComparer.OrdinalIgnoreCase));
+                cache = new(DateTimeOffset.UtcNow, repositories.ToArray(), candidates.ToDictionary(m => m.Id, m => new PickFacts(m.Downloads, m.Declared?.ToolCalls == true, m.Declared?.Thinks == true || m.Declared?.Reasoning.Length > 0, m.Declared?.TrainContext), StringComparer.OrdinalIgnoreCase));
                 try { File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cache)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
         return cache;
     }
 
-    /// <summary>The candidates sized to this PC now: each repository's largest file that fits with a 16k context.</summary>
+    /// <summary>The candidates sized to this PC now: the same build Discover marks as best fit.</summary>
     public static List<(PickOption Option, HubRepository Repository)> PickOptions(PicksCache? cache, PcMemory pc, Func<string, bool> ownFamily)
     {
         var options = new List<(PickOption, HubRepository)>();
         foreach (var repo in cache?.Repositories ?? [])
         {
-            if (LargestThatFits(repo.Variants, pc) is not { } variant) continue;
-            var facts = cache!.Facts.GetValueOrDefault(repo.Id) ?? new PickFacts(0, true, false);
-            if (!facts.ToolCalls || facts.TrainContext is > 0 and < PickContext) continue;
-            var declared = new ModelDeclaration { ToolCalls = facts.ToolCalls, Thinks = facts.Thinking };
+            if (repo.Gated || cache!.Facts.GetValueOrDefault(repo.Id) is not { } facts ||
+                BestFit(repo.Variants, pc, facts.TrainContext) is not { } variant) continue;
+            var declared = new ModelDeclaration { ToolCalls = facts.ToolCalls, Thinks = facts.Thinking, TrainContext = facts.TrainContext };
             options.Add((Option(repo.Id, variant, pc, declared) with { Downloads = facts.Downloads, OwnRecord = ownFamily(repo.Id) }, repo));
         }
         return options;
@@ -452,7 +467,7 @@ public static class ModelsPage
         ];
     }
     public const string CanDoFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.";
-    public const string PicksFootnote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list.";
+    public const string PicksFootnote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
     public const string TestCaption = "The same small task each time: fix a small chores page until Mason's 4 browser scenarios pass. Runs on this PC; nothing leaves it.";
 
     // ---- the coding test row ---------------------------------------------------------------------------------------

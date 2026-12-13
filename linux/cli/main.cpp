@@ -2191,7 +2191,7 @@ private:
             {"/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"},
             {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
             {"/models all", "The list with vision companion files as rows of their own"},
-            {"/models picks [NUMBER]", "Three picks sized to this PC and how your models did on Mason's coding test; a number downloads one"},
+            {"/models picks [smallest|NUMBER]", "Ranked models sized to this PC and how your models did on Mason's coding test; a number downloads one"},
             {"/models library [code|pages|search|other]", "The models on this PC by job"},
             {"/models test [NAME]", "Mason's coding test with the model in use, or the named one"},
             {"/models connections [add URL]", "The model servers running on this computer; add one to use for code"},
@@ -2678,7 +2678,7 @@ private:
         else if (verb == "list") list_models();
         else if (verb == "all") list_models(true);
         else if (verb == "picks") {
-            if (argument.empty()) picks();
+            if (argument.empty() || argument == "smallest") picks(argument == "smallest");
             else take_pick(static_cast<size_t>(std::max(0, std::atoi(argument.c_str()))));
         }
         else if (verb == "library") library(argument);
@@ -2879,8 +2879,8 @@ private:
         return speeds;
     }
 
-    /// `/models picks`: three picks sized to this PC, then how the models here did on the coding test.
-    void picks() {
+    /// `/models picks`: ranked models sized to this PC, then how the models here did on the coding test.
+    void picks(bool smallest) {
         using namespace models_view;
         const Machine machine = read_machine();
         if (listed_.empty()) listed_ = scan_models();
@@ -2894,20 +2894,21 @@ private:
             if (const auto found = architectures.find(model->path); found != architectures.end()) loaded = found->second;
         }
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
-        const std::vector<Pick> chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded, measured_speeds());
+        auto chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded, measured_speeds());
         term::line();
         std::vector<std::string> facts;
         if (machine.has_gpu()) facts.push_back(gb_number(machine.gpu_total) + " GB graphics memory");
         if (machine.ram_total > 0) facts.push_back(gb_number(machine.ram_total) + " GB system memory");
         term::line("  " + paint(term::dim, "THIS PC  ") + paint(term::bold, machine.has_gpu() ? machine.gpu : machine.cpu.empty() ? "This computer" : machine.cpu) + paint(term::dim, "  " + join(facts, " · ")));
         term::line("  " + paint(term::dim, std::string(machine.has_gpu() ? "Graphics memory models can use" : "Memory models can use") + " · about " + gb_text(usable_bytes(machine))));
-        if (chosen.empty()) term::line(paint(term::yellow, "  No pick fits this PC. /models search TEXT looks on Hugging Face."));
+        if (chosen.empty()) term::line(paint(term::yellow, candidates.empty() ? "  Couldn’t load model details from Hugging Face." : "  None of the models checked fit the current budget, even at 4k context. Try /models search TEXT."));
+        if (smallest) std::stable_sort(chosen.begin(), chosen.end(), [](const Pick& a, const Pick& b) { return a.download < b.download; });
         picks_ = chosen;
         for (size_t i = 0; i < chosen.size(); i++) {
             const Pick& pick = chosen[i];
             term::line();
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (pick.recommended ? paint(std::string(term::bold) + term::accent, pick.kind) : paint(term::dim, pick.kind)) + paint(term::dim, "  " + pick.purpose));
-            term::line("      " + paint(term::bold, pick.name) + paint(term::dim, "  " + pick.publisher + " · " + (pick.quant.empty() ? "" : pick.quant + " · ") + gb_text(static_cast<double>(pick.build.bytes))));
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, pick.name) +
+                       paint(term::dim, "  " + pick.publisher + " · " + pick.quant + " · " + gb_text(pick.download)) + (pick.recommended ? paint(term::accent, " · TOP PICK") : ""));
             term::line("      " + paint(pick.tight ? term::yellow : term::green, pick.fit));
             for (const auto& [done, words] : pick.checklist) term::line("      " + (done ? paint(term::green, "✓ ") : paint(term::dim, "○ ")) + words);
             term::line("      " + paint(term::dim, "→ ") + pick.button);
@@ -3746,22 +3747,24 @@ private:
             if (!models_view::draft_head(build)) choices.push_back(build);
         }
         if (choices.empty()) { term::line(paint(term::yellow, "  " + id + " has no GGUF builds to download.")); return; }
-        const std::optional<HubBuild> best = repository.suggested();
         if (second.empty()) {
+            const auto machine = models_view::read_machine();
+            const auto best = models_view::best_fit(repository, machine);
+            const auto cap = abilities::parse_hub(repository.entry).context_train;
+            const auto projector = repository.reads_images() ? repository.projector() : std::nullopt;
             term::line();
             term::line("  " + paint(term::bold, repository.id) + paint(term::dim, "  license " + (repository.license.empty() ? "not stated" : repository.license) + (repository.gated ? " · access terms apply" : "") +
-                       " · " + byte_text(memory_budget_bytes()) + " of " + memory_budget_source() + " available for a model"));
+                       " · " + models_view::gb_text(models_view::usable_bytes(machine)) + " available for a model"));
             if (!repository.entry.is_null()) {
                 for (const std::string& line : abilities::chip_lines(abilities::parse_hub(repository.entry))) term::line("  " + paint(term::dim, line));
             }
             for (size_t i = 0; i < choices.size() && i < 40; i++) {
                 const HubBuild& build = choices[i];
-                const std::string fit = build.is_projector() ? paint(term::dim, "vision companion file")
-                                      : memory_fits(build.bytes) ? paint(term::green, "fits · about " + byte_text(memory_needed_bytes(build.bytes)))
-                                      : paint(term::yellow, "needs about " + byte_text(memory_needed_bytes(build.bytes)));
+                const auto estimate = models_view::file_fit(build, machine, {}, cap, projector ? projector->bytes : 0);
+                const std::string fit = build.is_projector() ? paint(term::dim, "vision companion file") : estimate.text;
                 const std::string shown = build.parts.empty() ? build.file : build.file + " (" + std::to_string(build.parts.size()) + " parts)";
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + term::pad(term::clip(shown, 46), 46) + " " + paint(term::dim, term::pad(byte_text(build.bytes), 12)) + " " + fit +
-                           (best && best->file == build.file ? paint(term::accent, "  ← suggested") : ""));
+                           (best && *best == build.file ? paint(term::accent, "  ← suggested") : ""));
             }
             term::line(paint(term::dim, "  Download one with /models download " + repository.id + " NUMBER."));
             return;
@@ -3879,13 +3882,20 @@ private:
     }
 
     void setup() {
-        const auto picks = busy<std::vector<HubSuggestion>>("Finding coding models that fit this computer", [](const auto& progress, const CancelToken& cancel) { return hub_suggestions(4, progress, cancel); });
-        term::line("  " + paint(term::dim, byte_text(memory_budget_bytes()) + " of " + memory_budget_source() + " available for a model"));
-        if (picks.empty()) { term::line(paint(term::yellow, "  No suggested coding model fits. Pick one with /models search.")); return; }
+        using namespace models_view;
+        const auto candidates = busy<std::vector<Candidate>>("Finding models for this PC", [this](const auto& progress, const CancelToken& cancel) {
+            return load_candidates(progress, cancel, false, store_.home());
+        });
+        const auto machine = read_machine();
+        const auto picks = choose_picks(candidates, machine, {}, {}, {}, "", {});
+        term::line("  " + paint(term::dim, gb_text(usable_bytes(machine)) + " available for a model"));
+        if (picks.empty()) { term::line(paint(term::yellow, "  No fitting model found. Try /models search.")); return; }
         for (size_t i = 0; i < picks.size(); i++) {
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, picks[i].repository.id) + " · " + picks[i].build.file + " · " + byte_text(picks[i].build.bytes));
-            term::line(paint(term::dim, "      " + picks[i].build.quant() + " is the highest-quality build that fits: about " + byte_text(memory_needed_bytes(picks[i].build.bytes)) + "."));
+            const auto& pick = picks[i];
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, pick.repository.id) + " · " + pick.quant + " · " + gb_text(pick.download));
+            term::line(paint(term::dim, "      " + pick.fit + " · " + pick.checklist.front().second));
         }
+        term::line(paint(term::dim, kPicksNote));
         if (!term::interactive) return;
         term::write("  Download which? Type a number, or press Enter to skip: ");
         const int number = std::atoi(trim(read_line().value_or("")).c_str());

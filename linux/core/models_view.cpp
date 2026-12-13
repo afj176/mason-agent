@@ -437,13 +437,45 @@ bool too_coarse(const HubBuild& build) {
     return quant == "Q3_K_S" || quant == "IQ3_XXS" || quant == "IQ3_XS" || quant == "IQ3_S";
 }
 
-std::optional<HubBuild> sized_build(const HubRepository& repository, double usable) {
+namespace {
+double catalog_need(double bytes, int context) {
+    return bytes * 1.05 + 0.5 * kGiB + std::max<double>(kGiB, bytes * 0.1) * context / 16384;
+}
+
+int catalog_room(double bytes, double usable, int64_t cap) {
+    for (int size : {32768, 16384, 8192, 4096})
+        if ((!cap || size <= cap) && catalog_need(bytes, size) <= usable) return size;
+    return 0;
+}
+
+int quality(const HubBuild& build) {
+    static const std::vector<std::string> order = {"Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M"};
+    std::string quant = quant_of(build);
+    if (starts_with(quant, "UD-")) quant = quant.substr(3);
+    return static_cast<int>(std::find(order.begin(), order.end(), quant) - order.begin());
+}
+
+double reader_bytes(const HubRepository& repo, bool include) {
+    if (include || repo.reads_images()) {
+        if (auto reader = repo.projector()) return static_cast<double>(reader->bytes);
+    }
+    return 0;
+}
+}  // namespace
+
+std::optional<HubBuild> sized_build(const HubRepository& repository, double usable, bool include_reader) {
+    const auto declared = abilities::parse_hub(repository.entry);
+    const double extra = reader_bytes(repository, include_reader);
     std::optional<HubBuild> best;
+    int best_room = 0;
     for (const HubBuild& build : repository.builds) {
-        // One file only: a part of a split model would look far smaller than the model.
         if (build.bytes <= 0 || build.is_projector() || split_part(build) || draft_head(build) || too_coarse(build)) continue;
-        if (estimate_need(static_cast<double>(build.bytes), kPickContext) > usable) continue;
-        if (!best || build.bytes > best->bytes) best = build;
+        const int room = std::min(kPickContext, catalog_room(build.bytes + extra, usable, declared.context_train));
+        if (!room) continue;
+        if (!best || std::tuple(room, -quality(build), build.bytes) > std::tuple(best_room, -quality(*best), best->bytes)) {
+            best = build;
+            best_room = room;
+        }
     }
     return best;
 }
@@ -455,13 +487,21 @@ std::string expected_speed(double weight_bytes, const std::vector<std::pair<doub
     return "";
 }
 
+static bool chat_model(const std::string& id, const DeclaredAbilities& declared) {
+    static const std::regex other("embed|rerank|ocr|^bge-|^mtp-|^eagle|draft", std::regex::icase);
+    const auto& task = declared.pipeline_tag;
+    if ((!task.empty() && task != "text-generation" && task != "image-text-to-text" && task != "any-to-any") ||
+        (declared.context_train > 0 && declared.context_train < 4096) || !abilities::card_specialty(declared).empty() ||
+        std::regex_search(fs::path(id).filename().string(), other)) return false;
+    return declared.tool_calls.has_value() || std::find(declared.card_tags.begin(), declared.card_tags.end(), "conversational") != declared.card_tags.end();
+}
+
 std::optional<Candidate> candidate_of(const HubRepository& repository) {
-    const json entry = repository.entry.is_object() ? repository.entry : json{{"pipeline_tag", repository.pipeline_tag}, {"tags", repository.tags}};
-    const DeclaredAbilities declared = abilities::parse_hub(entry);
-    if (declared.context_train > 0 && declared.context_train < records::kAgentMinimum) return std::nullopt;
-    if (!declared.tool_calls.value_or(false) || !abilities::card_specialty(declared).empty()) return std::nullopt;
+    const DeclaredAbilities declared = abilities::parse_hub(repository.entry);
+    if (repository.gated || !chat_model(repository.id, declared)) return std::nullopt;
     Candidate candidate;
     candidate.repository = repository;
+    candidate.tools = declared.tool_calls.value_or(false);
     candidate.thinking = declared.reasons || !declared.reasoning.empty();
     candidate.architecture = declared.architecture;
     return candidate;
@@ -472,22 +512,8 @@ const std::vector<std::string>& pick_publishers() {
     return publishers;
 }
 
-namespace {
-
-/// Seconds since 1970 from an ISO date, or -1.
-std::time_t iso_time(const std::string& iso) {
-    std::tm parsed{};
-    if (iso.size() < 10 || std::sscanf(iso.c_str(), "%4d-%2d-%2d", &parsed.tm_year, &parsed.tm_mon, &parsed.tm_mday) != 3) return -1;
-    parsed.tm_year -= 1900;
-    parsed.tm_mon -= 1;
-    return timegm(&parsed);
-}
-
-}  // namespace
-
 std::vector<Candidate> find_candidates(const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
-                                       const std::function<std::vector<HubModel>(const std::string&)>& search, const std::function<HubRepository(const std::string&)>& inspect,
-                                       std::time_t now) {
+                                       const std::function<std::vector<HubModel>(const std::string&)>& search, const std::function<HubRepository(const std::string&)>& inspect) {
     std::vector<HubModel> listed;
     std::set<std::string> seen;
     for (const std::string& publisher : pick_publishers()) {
@@ -503,20 +529,30 @@ std::vector<Candidate> find_candidates(const std::function<void(const std::strin
             // One publisher that can't be read doesn't stop the others.
         }
     }
-    // The 30 with the most downloads that changed in the last 12 months.
-    const std::time_t year_ago = now - 365 * 86400;
-    listed.erase(std::remove_if(listed.begin(), listed.end(), [&](const HubModel& result) {
-        const std::time_t changed = iso_time(result.modified);
-        return !result.is_gguf() || result.gated || changed < year_ago;
-    }), listed.end());
-    std::stable_sort(listed.begin(), listed.end(), [](const HubModel& a, const HubModel& b) { return a.downloads > b.downloads; });
-    if (listed.size() > 30) listed.resize(30);
-    std::vector<Candidate> found;
+    std::sort(listed.begin(), listed.end(), [](const HubModel& a, const HubModel& b) {
+        return a.downloads != b.downloads ? a.downloads > b.downloads : a.id < b.id;
+    });
+    std::vector<const HubModel*> selected, rest;
+    std::set<std::string> names;
+    int tiny = 0, small = 0;
     for (const HubModel& result : listed) {
+        if (!result.is_gguf() || result.gated) continue;
+        const auto declared = abilities::parse_hub(result.entry);
+        if (!chat_model(result.id, declared)) continue;
+        static const std::regex alias(R"(^([^_]+)_(?=\1)|[-_]gguf$)");
+        auto key = std::regex_replace(to_lower(fs::path(result.id).filename().string()), alias, "");
+        if (!names.insert(key).second) continue;
+        const auto count = declared.parameters;
+        if ((count > 0 && count <= 1000000000 && tiny++ < 8) ||
+            (count > 1000000000 && count <= 3000000000 && small++ < 8)) selected.push_back(&result);
+        else rest.push_back(&result);
+    }
+    selected.insert(selected.end(), rest.begin(), rest.end());
+    if (selected.size() > 30) selected.resize(30);
+    std::vector<Candidate> found;
+    for (const auto* model : selected) {
         check_cancel(cancel);
-        // The listing's own entry carries the chat template; only those declaring tool calls are read in full.
-        const DeclaredAbilities declared = abilities::parse_hub(result.entry.is_object() ? result.entry : json{{"pipeline_tag", result.task}, {"tags", result.tags}});
-        if (!declared.tool_calls.value_or(false) || !abilities::card_specialty(declared).empty()) continue;
+        const auto& result = *model;
         if (progress) progress("Checking " + result.id);
         try {
             HubRepository repository = inspect ? inspect(result.id) : hub_inspect(result.id, cancel);
@@ -544,7 +580,7 @@ std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home, st
         if (!fs::exists(file)) return std::nullopt;
         const json saved = json::parse(read_file(file));
         const std::time_t at = saved.value("at", static_cast<std::time_t>(0));
-        if (at <= 0 || now - at > 24 * 3600 || now < at || !saved.contains("candidates") || !saved["candidates"].is_array()) return std::nullopt;
+        if (saved.value("version", 0) != 2 || at <= 0 || now - at > 24 * 3600 || now < at || !saved.contains("candidates") || !saved["candidates"].is_array()) return std::nullopt;
         std::vector<Candidate> candidates;
         for (const json& item : saved["candidates"]) {
             Candidate candidate;
@@ -559,6 +595,7 @@ std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home, st
                 for (const json& part : build.value("parts", json::array())) found.parts.push_back({part.value("file", ""), part.value("bytes", int64_t{0}), part.value("sha256", "")});
                 candidate.repository.builds.push_back(std::move(found));
             }
+            candidate.tools = item.value("tools", false);
             candidate.thinking = item.value("thinking", false);
             candidate.architecture = item.value("architecture", "");
             candidate.downloads = item.value("downloads", int64_t{0});
@@ -584,11 +621,11 @@ void cache_candidates(const std::vector<Candidate>& candidates, const fs::path& 
         }
         list.push_back({{"id", candidate.repository.id}, {"revision", candidate.repository.revision}, {"license", candidate.repository.license},
                         {"pipelineTag", candidate.repository.pipeline_tag}, {"tags", candidate.repository.tags}, {"entry", candidate.repository.entry}, {"builds", builds},
-                        {"thinking", candidate.thinking}, {"architecture", candidate.architecture}, {"downloads", candidate.downloads}});
+                        {"tools", candidate.tools}, {"thinking", candidate.thinking}, {"architecture", candidate.architecture}, {"downloads", candidate.downloads}});
     }
     try {
         fs::create_directories(home);
-        write_file_atomic(home / kPicksCache, json{{"at", now}, {"candidates", list}}.dump(1, ' ', false, json::error_handler_t::replace));
+        write_file_atomic(home / kPicksCache, json{{"version", 2}, {"at", now}, {"candidates", list}}.dump(1, ' ', false, json::error_handler_t::replace));
     } catch (const std::exception&) {
         // Without the cache, picks are read again next time.
     }
@@ -614,7 +651,11 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
     };
     std::vector<Sized> sized;
     for (const Candidate& candidate : candidates) {
-        if (const auto build = sized_build(candidate.repository, usable)) sized.push_back({&candidate, *build, room_for(static_cast<double>(build->bytes), usable)});
+        if (candidate.repository.gated) continue;
+        if (const auto build = sized_build(candidate.repository, usable)) {
+            const auto cap = abilities::parse_hub(candidate.repository.entry).context_train;
+            sized.push_back({&candidate, *build, catalog_room(build->bytes + reader_bytes(candidate.repository, false), usable, cap)});
+        }
     }
     if (sized.empty()) return {};
     // The user's own runs with models of an architecture: (finished, runs).
@@ -628,34 +669,15 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
         tally.first += record->second.coding.completed;
         tally.second += record->second.coding.runs;
     }
-    // QUICK the smallest that fits, MOST CAREFUL the largest, BALANCED the most downloaded in between.
-    std::vector<const Sized*> order;
-    for (const Sized& item : sized) order.push_back(&item);
-    std::stable_sort(order.begin(), order.end(), [](const Sized* a, const Sized* b) { return a->build.bytes < b->build.bytes; });
-    const Sized* quick = order.size() >= 2 ? order.front() : nullptr;
-    const Sized* careful = order.size() >= 3 ? order.back() : nullptr;
-    const Sized* balanced = nullptr;
-    auto better = [&](const Sized* a, const Sized* b) {
-        // A family the user's own runs mostly finished with moves up; then the most downloaded.
-        const auto [a_done, a_runs] = history[a->candidate->architecture];
-        const auto [b_done, b_runs] = history[b->candidate->architecture];
-        const bool a_proven = a_runs > 0 && a_done * 2 >= a_runs, b_proven = b_runs > 0 && b_done * 2 >= b_runs;
-        if (a_proven != b_proven) return a_proven;
-        return a->candidate->downloads > b->candidate->downloads;
+    auto rank = [&](const Sized& item) {
+        const auto [done, runs] = history[item.candidate->architecture];
+        return std::tuple(item.candidate->tools, std::min(item.room, kPickContext), runs > 0 && done * 2 >= runs, item.candidate->downloads);
     };
-    for (const Sized* item : order) {
-        if (item == quick || item == careful) continue;
-        if (!balanced || better(item, balanced)) balanced = item;
-    }
-    if (!balanced) {
-        // Two that fit: the larger is balanced.
-        balanced = order.back();
-    }
-
-    auto make = [&](const Sized& item, const std::string& kind, const std::string& purpose, bool recommended) {
+    std::sort(sized.begin(), sized.end(), [&](const Sized& a, const Sized& b) {
+        return rank(a) != rank(b) ? rank(a) > rank(b) : a.candidate->repository.id < b.candidate->repository.id;
+    });
+    auto make = [&](const Sized& item, bool recommended) {
         Pick pick;
-        pick.kind = kind;
-        pick.purpose = purpose;
         pick.recommended = recommended;
         pick.repository = item.candidate->repository;
         pick.build = item.build;
@@ -668,10 +690,13 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
         }
         pick.quant = quant_of(item.build);
         const double bytes = static_cast<double>(item.build.bytes);
-        pick.fit = fit_sentence(bytes, machine);
-        pick.share = usable > 0 ? std::min(1.0, estimate_need(bytes, kPickContext) / usable) : 0;
+        pick.download = bytes + reader_bytes(pick.repository, false);
+        pick.needed = catalog_need(pick.download, item.room);
+        pick.fit = "About " + gb_text(pick.needed) + " at " + k_text(item.room) + " context";
+        pick.share = usable > 0 ? std::min(1.0, pick.needed / usable) : 0;
         pick.tight = item.room < 32768;
-        pick.checklist.push_back({true, std::string("Declares tool calls") + (item.candidate->thinking ? " · thinking" : "")});
+        const bool tools = item.candidate->tools;
+        pick.checklist.push_back({tools, std::string(tools ? "Declares tool calls" : "Tool calls not declared") + (item.candidate->thinking ? " · thinking" : "")});
         int64_t projector = 0;
         for (const HubBuild& build : pick.repository.builds) {
             if (build.is_projector() && (projector == 0 || build.bytes < projector)) projector = build.bytes;
@@ -706,13 +731,11 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
                 break;
             }
         }
-        pick.button = !pick.local_path.empty() ? "On this PC · Use" : recommended ? "Download and use · " + gb_text(bytes) : "Download · " + gb_text(bytes);
+        pick.button = !pick.local_path.empty() ? "On this PC · Use" : "Download · " + gb_text(pick.download);
         return pick;
     };
     std::vector<Pick> picks;
-    if (quick) picks.push_back(make(*quick, "QUICK", "Fast replies for small fixes and questions", false));
-    picks.push_back(make(*balanced, "BALANCED · RECOMMENDED", "The best fit for coding on this PC", true));
-    if (careful) picks.push_back(make(*careful, "MOST CAREFUL", "Slower; worth it for big changes across many files", false));
+    for (const auto& item : sized) picks.push_back(make(item, picks.empty()));
     return picks;
 }
 
@@ -758,28 +781,28 @@ std::string date_text(const std::string& iso, std::time_t now) {
     return text;
 }
 
-std::optional<std::string> best_fit(const HubRepository& repository, const Machine& machine) {
-    if (const auto build = sized_build(repository, usable_bytes(machine))) return build->file;
+std::optional<std::string> best_fit(const HubRepository& repository, const Machine& machine, bool include_reader) {
+    if (const auto build = sized_build(repository, usable_bytes(machine), include_reader)) return build->file;
     return std::nullopt;
 }
 
-FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds) {
+FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds, int64_t cap, double extra) {
     FileFit fit;
     const double bytes = static_cast<double>(build.bytes);
     const double usable = usable_bytes(machine);
-    const int room = room_for(bytes, usable);
+    const int room = catalog_room(bytes + extra, usable, cap);
     const std::string speed = expected_speed(bytes, speeds);
     const std::string where = machine.has_gpu() ? "All on graphics card" : "All in memory";
-    if (room >= 16384) {
+    if (room >= 32768) {
         fit.text = "● " + where + " · " + k_text(room) + " context" + (speed.empty() ? "" : " · " + speed);
         return fit;
     }
-    if (estimate_need(bytes, 8192) <= usable) {
-        fit.text = "◐ Just fits · keep context near 8k";
+    if (room > 0) {
+        fit.text = "◐ Just fits · keep context near " + k_text(room);
         fit.tone = Tone::Tight;
         return fit;
     }
-    fit.placement = place(estimate_need(bytes, kPickContext), machine);
+    fit.placement = place(catalog_need(bytes + extra, 4096), machine);
     if (fit.placement == Placement::Split) {
         fit.text = "◐ Graphics + memory" + (speed.empty() ? "" : " · " + speed);
         fit.tone = Tone::Tight;
@@ -792,8 +815,7 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
 }
 
 std::string discover_note(const Machine& machine) {
-    const double memory = machine.ram_total > 0 ? machine.ram_total : machine.gpu_total;
-    return "Only GGUF releases that fit in " + std::to_string(static_cast<int>(std::lround(memory / kGiB))) + " GB of memory";
+    return "All GGUF sizes · About " + gb_text(usable_bytes(machine)) + " available for a model";
 }
 
 // ---- thinking -----------------------------------------------------------------------------------------------------
