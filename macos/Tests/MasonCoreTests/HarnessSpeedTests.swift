@@ -321,6 +321,18 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(lazy.session(first.id)?.turns.count, 1)
     }
 
+    func testFlushWaitsForTheIndexOfASaveStillInTheQueue() throws {
+        let store = try SessionStore(home: home)
+        var session = try store.create(workspace: folder.path)
+        for round in 0..<300 {
+            session.title = "Round \(round)"
+            store.saveSoon(session)
+            store.flush()
+            let indexed = try JSONDecoder.iso.decode([SessionSummary].self, from: Data(contentsOf: store.indexFile))
+            XCTAssertEqual(indexed.first?.title, session.title)
+        }
+    }
+
     func testTheLibraryScanWalksEachFolderOnceAndRemembersFiles() throws {
         let models = folder.appendingPathComponent("models")
         try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)

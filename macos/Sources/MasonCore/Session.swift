@@ -621,7 +621,10 @@ public final class SessionStore: @unchecked Sendable {
     }
 
     /// Waits until every save so far, and the index, is on disk.
-    public func flush() { writer.sync {} }
+    public func flush() {
+        writer.sync {}
+        writer.sync {}  // a session written just now queues the index behind the first wait
+    }
 
     /// Reads one session again from its file, as another process (a background run) may have saved it since.
     /// Unlike opening the store, a session that is running is left as it is.
