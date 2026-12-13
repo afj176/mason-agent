@@ -183,6 +183,12 @@ final class UpdatesModelsTests: XCTestCase {
         }
         let order = LlamaRuntime.managedServers(in: folder).map { URL(fileURLWithPath: $0).pathComponents.dropLast(3).last ?? "" }
         XCTAssertEqual(order, ["b10000-2", "b10000", "b9999", "custom"])
+        func installed(_ tag: String) -> String? {
+            LlamaRuntime.installed(for: .init(tag: tag, asset: "", url: folder, size: 0, sha256: nil), in: folder)
+        }
+        XCTAssertEqual(installed("b10000"), LlamaRuntime.managedServers(in: folder).first)
+        XCTAssertEqual(installed("b9999"), installed("b10000"))
+        XCTAssertNil(installed("b10001"))
         XCTAssertEqual(LlamaRuntime.buildNumber("b7240"), 7240)
         XCTAssertEqual(LlamaRuntime.buildNumber("b7240-2"), 7240)
         XCTAssertNil(LlamaRuntime.buildNumber("custom"))
@@ -207,6 +213,22 @@ final class UpdatesModelsTests: XCTestCase {
         XCTAssertEqual(found.map(\.tag), ["b10001", "b7240", "b7102"])
         XCTAssertEqual(found.first?.sha256, Self.sha)
         XCTAssertEqual(found.first?.page.absoluteString, "https://github.com/ggml-org/llama.cpp/releases/tag/b10001")
+    }
+
+    func testManualRuntimeCheckCachesVerifiedBuildEvenWithDailyChecksOff() async throws {
+        UpdateCheck.setEnabled(false, home: folder)
+        let name = "llama-b7240-\(LlamaRuntime.assetSuffix)"
+        let asset = asset(name, tag: "b7240", path: "/ggml-org/llama.cpp/releases/download/b7240/\(name)")
+        let json = #"{"tag_name":"b7240","assets":[\#(asset)]}"#
+        let release = try await RuntimeCheck.checkNow(home: folder) { _ in Data(json.utf8) }
+        let cache = RuntimeCheck.load(home: folder)
+        XCTAssertEqual(cache.latest, release)
+        XCTAssertNotNil(cache.checkedAt)
+        XCTAssertFalse(UpdateCheck.load(home: folder).enabled)
+        let path = LlamaRuntime.managedFolder.appendingPathComponent("b7240-3/llama-server").path
+        XCTAssertEqual(RuntimeCheck.status(.init(), runtime: path), .unknown)
+        XCTAssertEqual(RuntimeCheck.status(cache, runtime: path), .current)
+        XCTAssertNil(RuntimeCheck.notice(cache, runtime: path))
     }
 
     func testLlamaStableReleaseSelectsOnlyItsVerifiedNightly() async throws {

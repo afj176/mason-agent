@@ -119,6 +119,26 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertEqual(two.map(\.repository), ["a/A-4B-GGUF", "b/B-9B-GGUF"])
     }
 
+    func testPicksAndSetupRejectTinyCompanionsEvenFromOldCache() throws {
+        let main = build("Model-MTP-Q4_K_M.gguf", 15)
+        let projector = build("mmproj-F16.gguf", 0.5)
+        let files = [build("MTP/extra-Q4_K_M.gguf", 0.23), build("arbitrary-Q8_0.gguf", 0.48),
+                     build("extra/another-BF16.gguf", 3.6), main, projector]
+        var repo = repository("example/Model-GGUF", files)
+        repo.declared?.parameters = 27_000_000_000
+        XCTAssertNil(repo.suggested(budget: 8 * gb))
+        XCTAssertEqual(repo.suggested(budget: 24 * gb), main)
+        ModelPicks.store([PickCandidate(repo, downloads: 10, lastModified: nil)], home: home)
+        let cached = try XCTUnwrap(ModelPicks.cached(home: home))
+        XCTAssertEqual(cached.first?.repository.builds, [main, projector])
+        XCTAssertTrue(ModelPicks.choose(cached, graphics: 4 * gb, memory: 8 * gb).isEmpty)
+        XCTAssertEqual(ModelPicks.choose(cached, graphics: 24 * gb, memory: 32 * gb).first?.build, main)
+        XCTAssertTrue(ModelPicks.isPredictionHead("subdir/mtp/extra.gguf"))
+        XCTAssertFalse(ModelPicks.isPredictionHead(main.file))
+        XCTAssertTrue(build("small-Q8_0.gguf", 0.48).plausibleWeights(parameters: 480_000_000))
+        XCTAssertTrue(main.plausibleWeights(parameters: nil))
+    }
+
     func testTheUsersOwnFamilyRecordMovesBalancedUp() {
         let candidates = [
             candidate("unsloth/Small-4B-GGUF", [build("s-Q8_0.gguf", 4.5)]),

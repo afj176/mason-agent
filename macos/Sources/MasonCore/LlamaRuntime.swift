@@ -190,9 +190,19 @@ public enum LlamaRuntime {
         return target
     }
 
+    /// Reuse an executable managed build, including a newer one if the stable channel has moved back.
+    public static func installed(for release: Release, in folder: URL = managedFolder) -> String? {
+        guard let wanted = release.build, let path = managedServers(in: folder).first else { return nil }
+        let depth = folder.standardizedFileURL.pathComponents.count
+        let parts = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        guard parts.count > depth, let current = buildNumber(parts[depth]), current >= wanted else { return nil }
+        return path
+    }
+
     /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder and returns
     /// the llama-server path. Older builds stay where they are.
     public static func install(_ release: Release, progress: @escaping (String) -> Void) async throws -> String {
+        if let path = installed(for: release) { return path }
         try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)
         let staging = managedFolder.appendingPathComponent(".\(release.tag).partial-" + UUID().uuidString.prefix(8).lowercased())
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -210,6 +220,7 @@ public enum LlamaRuntime {
         unzip.arguments = ["-xzf", archive.path, "-C", unpacked.path]
         try unzip.run(); unzip.waitUntilExit()
         guard unzip.terminationStatus == 0, server(in: unpacked) != nil else { throw MasonError("The llama.cpp release did not unpack to a usable llama-server.") }
+        if let path = installed(for: release) { return path }
         let target = freshFolder(for: release.tag)
         try FileManager.default.moveItem(at: unpacked, to: target)
         guard let installed = server(in: target) else { throw MasonError("The llama.cpp release did not unpack to a usable llama-server.") }
@@ -375,6 +386,16 @@ public enum RuntimeCheck {
         try? encoder.encode(cache).write(to: file(home), options: .atomic)
     }
 
+    /// An explicit check or install also updates the daily check's record. Surface errors to the caller.
+    public static func checkNow(home: URL = DataHome.url, fetch: UpdateCheck.Fetch? = nil) async throws -> LlamaRuntime.Release {
+        let release = try await LlamaRuntime.latest(fetch: fetch)
+        var cache = Cache()
+        cache.checkedAt = Date()
+        cache.latest = release
+        save(cache, home: home)
+        return release
+    }
+
     /// Asks GitHub when a day has passed (or with `force`), while Check for updates is on. Failures keep what was known.
     @discardableResult
     public static func refresh(home: URL = DataHome.url, now: Date = Date(), force: Bool = false, fetch: UpdateCheck.Fetch? = nil) async -> Cache {
@@ -387,12 +408,24 @@ public enum RuntimeCheck {
         return cache
     }
 
-    /// The newer release for the runtime in use, when that runtime is Mason's own and its build is known. An unknown
-    /// current build never counts as outdated.
-    public static func notice(_ cache: Cache, runtime: String?) -> LlamaRuntime.Release? {
+    public enum Status: Equatable {
+        case unknown, current, update(LlamaRuntime.Release)
+
+        public var available: LlamaRuntime.Release? {
+            if case .update(let release) = self { return release }
+            return nil
+        }
+    }
+
+    /// Only a known managed build can be compared with a verified release.
+    public static func status(_ cache: Cache, runtime: String?) -> Status {
         guard let runtime, LlamaRuntime.isManaged(runtime), let latest = cache.latest, let newest = latest.build,
-              let current = LlamaRuntime.build(at: runtime).flatMap(LlamaRuntime.buildNumber), newest > current else { return nil }
-        return latest
+              let current = LlamaRuntime.build(at: runtime).flatMap(LlamaRuntime.buildNumber) else { return .unknown }
+        return newest > current ? .update(latest) : .current
+    }
+
+    public static func notice(_ cache: Cache, runtime: String?) -> LlamaRuntime.Release? {
+        status(cache, runtime: runtime).available
     }
 
     public static func title(_ release: LlamaRuntime.Release) -> String { "llama.cpp \(release.tag) is out" }

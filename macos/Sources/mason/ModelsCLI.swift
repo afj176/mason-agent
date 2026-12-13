@@ -78,8 +78,9 @@ extension CLI {
         let counts = LibraryJobs.counts(jobs)
         let total = found.reduce(Int64(0)) { $0 + $1.0.bytes }
         Term.line()
-        Term.line("  " + Term.paint(Term.bold, ModelsWords.libraryCount(found.count)) + Term.paint(Term.dim, " · " + ModelsWords.gb(total) + " · found in \(LibraryPlace.group(found.map(\.0)).count) places"))
-        for place in LibraryPlace.group(found.map(\.0)) { Term.line(Term.paint(Term.dim, "  \(place.name) · \(place.line)")) }
+        let places = LibraryPlace.group(found.map(\.0))
+        Term.line("  " + Term.paint(Term.bold, ModelsWords.libraryCount(found.count)) + Term.paint(Term.dim, " · " + ModelsWords.gb(total) + " · found in \(places.count) place\(places.count == 1 ? "" : "s")"))
+        for place in places { Term.line(Term.paint(Term.dim, "  \(place.name) · \(place.line)")) }
         Term.line(Term.paint(Term.dim, "  " + LibraryFilter.allCases.map { "\($0.rawValue) \(counts[$0] ?? 0)" }.joined(separator: " · ")))
         Term.line()
         let shown = found.filter { $0.1.counts(under: filter) }
@@ -94,6 +95,7 @@ extension CLI {
                       + Term.paint(fit == .likelyFits ? Term.green : fit == .tight ? Term.yellow : fit == .tooLarge ? Term.red : Term.dim, (LibraryJobs.fits(fit) ?? "—").padding(toLength: 22, withPad: " ", startingAt: 0))
                       + Term.paint(runs.poor ? Term.red : Term.dim, runs.text.padding(toLength: 20, withPad: " ", startingAt: 0)) + ModelsWords.gb(model.bytes))
             if let why = pick.text { Term.line(Term.paint(Term.yellow, "        " + why)) }
+            if model.role == .draft { Term.line(Term.paint(Term.dim, "        " + model.verdict)) }
         }
         if shown.isEmpty { Term.line(Term.paint(Term.dim, "  No models here have that job. /models picks suggests one.")) }
         Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · /models info NUMBER shows what it declares and its record"))
@@ -109,7 +111,7 @@ extension CLI {
         Term.line()
         Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "Unified memory · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · graphics memory models can use about \(ModelsWords.gb(graphics))"))
         Term.line()
-        if picks.isEmpty { Term.line(Term.paint(Term.yellow, "  None of Mason's picks could be read or fits this Mac. /models search TEXT looks on Hugging Face.")) }
+        if picks.isEmpty { Term.line(Term.paint(Term.yellow, "  " + ModelPicks.emptyMessage(candidates) + " /models search TEXT looks on Hugging Face.")) }
         for pick in picks {
             let onThisPC = local.contains { $0.path.hasSuffix("/" + URL(fileURLWithPath: pick.build.file).lastPathComponent) }
             Term.line(Term.paint(pick.kind == .balanced ? Term.bold : Term.dim, "  " + pick.kind.rawValue) + Term.paint(Term.dim, "  " + pick.purpose))
@@ -121,7 +123,7 @@ extension CLI {
         }
         Term.line(Term.paint(Term.dim, "  " + ModelsWords.picksFootnote))
         Term.line()
-        printTestTable(local)
+        if local.contains(where: \.startable) { printTestTable(local) }
     }
 
     /// How your models do on Mason's coding test.
@@ -132,7 +134,7 @@ extension CLI {
         let records = ModelRecords.load(home: home).models
         let measured = local.compactMap { model in records[ModelRecords.key(file: model.path)]?.jobs.test.map { (bytes: model.bytes, seconds: $0.seconds) } }
         for model in local {
-            guard let job = LibraryJobs.job(model, declared: ModelAbilities.fromFile(model, home: home)), job != .search else { continue }
+            guard let job = LibraryJobs.job(model, declared: ModelAbilities.fromFile(model, home: home)), job != .search, job != .notForMason else { continue }
             let name = Term.clip(model.name, 38).padding(toLength: 40, withPad: " ", startingAt: 0)
             guard job.writesCode else { Term.line("  " + name + Term.paint(Term.dim, ModelsWords.notForCoding)); continue }
             if let test = records[ModelRecords.key(file: model.path)]?.jobs.test {

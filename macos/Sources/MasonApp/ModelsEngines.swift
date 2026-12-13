@@ -61,7 +61,7 @@ struct ModelsEngines: View {
     var llamaRow: some View {
         let own = model.ownRuntimeChosen
         let where_: String = own ? "your own at \(URL(fileURLWithPath: model.runtimePath ?? "").deletingLastPathComponent().path)" : ModelsWords.managedByMason
-        let loads = cannotLoad.isEmpty ? "Loads every model in your library." : "Loads every model in your library except \(cannotLoad.prefix(3).joined(separator: ", "))."
+        let loads = cannotLoad.isEmpty ? "" : " Cannot load \(cannotLoad.prefix(3).joined(separator: ", "))."
         return HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -69,7 +69,7 @@ struct ModelsEngines: View {
                     Text(model.runtimePath == nil ? "not installed" : [page.runtimeBuild ?? "installed", LlamaRuntime.backend, where_].joined(separator: " · "))
                         .font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
                 }
-                Text("Runs GGUF files. " + (model.runtimePath == nil ? "Install it to load the models in your library." : loads))
+                Text("Runs GGUF files." + (model.runtimePath == nil ? " Install it to load the models in your library." : loads))
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -79,13 +79,23 @@ struct ModelsEngines: View {
                     Button(RuntimeCheck.releaseNotes) { NSWorkspace.shared.open(release.page) }.buttonStyle(.link).font(.system(size: 12))
                 }
                 .frame(width: 160, alignment: .leading)
+            } else if model.runtimeStatus == .current {
+                Text("Up to date").font(.system(size: 12)).foregroundStyle(Brand.fitGood)
             }
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 8) {
                     QuietButton(title: ModelsWords.chooseMyOwn) { model.chooseOwnRuntime() }.disabled(model.modelBusy != nil)
-                    AccentButton(title: model.runtimePath == nil ? "Install llama.cpp" : RuntimeCheck.updateButton) { model.installRuntime() }
-                        .disabled(model.modelBusy != nil || own)
+                    if !own {
+                        if model.runtimeUpdate != nil {
+                            AccentButton(title: RuntimeCheck.updateButton) { model.installRuntime() }
+                        } else if let path = model.runtimePath, LlamaRuntime.isManaged(path) {
+                            QuietButton(title: "Check for updates") { model.checkRuntime() }
+                        } else {
+                            AccentButton(title: "Install llama.cpp") { model.installRuntime() }
+                        }
+                    }
                 }
+                .disabled(model.modelBusy != nil)
                 if own { Button("Use Mason's llama.cpp") { model.useMasonRuntime() }.buttonStyle(.link).font(.system(size: 12)).disabled(model.modelBusy != nil) }
             }
         }

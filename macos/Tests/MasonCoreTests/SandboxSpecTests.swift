@@ -131,6 +131,12 @@ final class SandboxSpecTests: XCTestCase {
 
     // §5 environment
 
+    func testGitConfigPairsAreFilteredTogether() {
+        let variables = ["GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+                         "GIT_CONFIG_VALUE_0": "private", "GIT_AUTHOR_NAME": "Example"]
+        XCTAssertEqual(SandboxEnvironment.filtered(variables), ["GIT_AUTHOR_NAME": "Example"])
+    }
+
     func testSecretsAndAgentSocketsAreNotPassed() {
         let given = ["PATH": "/usr/bin", "HOME": "/Users/me", "GITHUB_TOKEN": "t", "aws_secret_access_key": "s", "OPENAI_API_KEY": "k", "DB_PASSWORD": "p",
                      "SSH_AUTH_SOCK": "/tmp/agent", "GPG_AGENT_INFO": "x", "DBUS_SESSION_BUS_ADDRESS": "unix:x", "MY_SESSION": "s", "NPM_AUTH": "a",

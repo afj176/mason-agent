@@ -6,6 +6,8 @@ import Foundation
 
 /// What a model needs: its weights, the KV cache per token of context and the runtime's working memory.
 public struct ModelMemoryProfile: Equatable {
+    /// The file consumes hidden states from layers of a separate target model.
+    public var requiresTargetModel = false
     public var blocks = 0
     public var windowBytes = 0.0
     public var projectorBytes = 0.0
@@ -261,6 +263,7 @@ public enum ModelMemory {
     public static func summary(_ profile: ModelMemoryProfile, memory: MemoryReading?, role: LocalModel.Role) -> FitSummary {
         switch role {
         case .projector: return FitSummary(marks: [("─", nil)], note: "vision companion")
+        case .draft: return FitSummary(marks: [("─", nil)], note: "needs a main model")
         case .embeddings, .reranker:
             let fit = assess(profile, memory: memory, context: 2048)
             if fit.state == .waiting { return FitSummary(marks: [("?", nil)], note: "waiting for a memory reading") }
@@ -294,23 +297,25 @@ public enum ModelMemory {
     /// The memory profile of a model file or folder. Problems become an unknown estimate, never an error.
     public static func read(_ model: LocalModel) -> ModelMemoryProfile {
         if model.transformers { return readSafetensors(URL(fileURLWithPath: model.path)) }
-        // Each GGUF header is parsed once per file version (path, size, modified time) and kept (harness-speed.md §9).
-        let url = URL(fileURLWithPath: model.path)
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
-        let key = "\(model.path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
-        profileLock.lock()
-        func includingProjector(_ base: ModelMemoryProfile) -> ModelMemoryProfile {
-            guard model.role == .vision, let projector = model.projector else { return base }
-            var profile = base
+        var profile = ggufProfile(at: model.path)
+        if model.role == .vision, let projector = model.projector {
             profile.projectorBytes = Double(size(projector))
             profile.workspaceBytes += profile.projectorBytes
-            return profile
         }
-        if let known = profiles[key] { profileLock.unlock(); return includingProjector(known) }
+        return profile
+    }
+
+    static func ggufProfile(at path: String) -> ModelMemoryProfile {
+        // Each GGUF header is parsed once per file version (path, size, modified time) and kept (harness-speed.md §9).
+        let url = URL(fileURLWithPath: path)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+        let key = ModelLibrary.fileKey(path, attributes)
+        profileLock.lock()
+        if let known = profiles[key] { profileLock.unlock(); return known }
         profileLock.unlock()
         let profile = readGguf(url)
         profileLock.lock(); profiles[key] = profile; profileLock.unlock()
-        return includingProjector(profile)
+        return profile
     }
     private static let profileLock = NSLock()
     private static var profiles: [String: ModelMemoryProfile] = [:]
@@ -454,6 +459,7 @@ public enum ModelMemory {
                 || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
                 || key.contains(".attention.sliding_window") || key.hasSuffix("_length_swa") || key.contains(".loop.")
                 || key.hasSuffix(".expert_count") || key.hasSuffix(".attention.shared_kv_layers") || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
+                || key.hasSuffix(".target_layers")
             let found = try value(type, keep: keep)
             templateNext = false
             if keep { values[key] = found ?? .text("unsupported array") }
@@ -478,6 +484,13 @@ public enum ModelMemory {
             profile.parameterCount = parameterCount
             profile.chatTemplate = chatTemplate
             profile.fileType = fileType
+            return profile
+        }
+        // Integrated prediction layers can be part of a full model. A list of target layers instead
+        // identifies a separate drafter, even if the publisher gave it a chat template.
+        if !architecture.isEmpty, case .numbers(let layers)? = values[architecture + ".target_layers"], !layers.isEmpty {
+            var profile = unavailable(LocalModel.draftExplanation)
+            profile.requiresTargetModel = true
             return profile
         }
         func number(_ key: String, _ fallback: Double = 0) -> Double {

@@ -156,7 +156,21 @@ extension AppModel {
 
     /// The llama.cpp notice from the last check, for the runtime in use.
     func refreshRuntimeNotice() {
-        runtimeUpdate = RuntimeCheck.notice(RuntimeCheck.load(home: dataHome), runtime: runtimePath)
+        runtimeStatus = RuntimeCheck.status(RuntimeCheck.load(home: dataHome), runtime: runtimePath)
+    }
+
+    func checkRuntime() {
+        guard modelBusy == nil else { return }
+        modelBusy = "Checking for llama.cpp updates…"
+        modelTask = Task {
+            defer { modelBusy = nil }
+            do {
+                _ = try await RuntimeCheck.checkNow(home: dataHome)
+                refreshRuntimeNotice()
+                if runtimeStatus == .unknown { notice = "Mason couldn't determine the installed llama.cpp build." }
+            } catch is CancellationError {
+            } catch { notice = "Could not check for llama.cpp updates. \(describe(error))" }
+        }
     }
 
     /// Reload: starts the running model again on the new build; if that fails it goes back to the old one.
