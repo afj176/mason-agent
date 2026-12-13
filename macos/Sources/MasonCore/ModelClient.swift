@@ -315,10 +315,11 @@ public enum ModelPurpose {
 
 /// An OpenAI-compatible chat completions client (llama.cpp, LM Studio, Ollama and others) with streaming and native tool calls.
 public final class OpenAIClient: ChatModel {
-    /// Extra fields for the request body, set by a caller that wants an output limit or a reasoning level.
+    /// Extra fields for the request body, set by a caller that wants an output limit or a thinking level.
     public var extraBody: [String: Any] = [:]
-    /// Thinking for a model Mason started (Off, On for planning only, On); nil for a server Mason did not start.
-    public var thinking: ModelThinking?
+    /// Auto in code: planning calls think and the steps of the working loop do not (PlanningThinking). Set for a run
+    /// when the model declares that it thinks and the session's level is Auto.
+    public var thinksToPlan = false
     public let endpoint: ModelEndpoint
     public var name: String { endpoint.model }
     let base: URL
@@ -368,8 +369,6 @@ public final class OpenAIClient: ChatModel {
         base = try ModelEndpoint.validated(endpoint.url)
         // The generation settings the user keeps for this connection go with every request, unless a caller sets its own.
         extraBody = Generation.body(for: endpoint)
-        // On for planning only is switched per request, so it is read with the model the address runs.
-        thinking = ModelThinking.saved(endpoint: endpoint)
     }
 
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
@@ -456,8 +455,7 @@ public final class OpenAIClient: ChatModel {
         ]
         // What a caller asked for beyond the usual: an output limit, a reasoning level.
         for (name, value) in extraBody { body[name] = value }
-        // On for planning only: planning calls think, tool-call steps do not.
-        ModelThinking.apply(thinking, messages: messages, tools: !tools.isEmpty, to: &body)
+        if thinksToPlan { PlanningThinking.apply(messages: messages, tools: !tools.isEmpty, to: &body) }
         if let limit = ModelPurpose.maxTokens { body["max_tokens"] = limit }
         if ModelPurpose.thinkingOff {
             var kwargs = body["chat_template_kwargs"] as? [String: Any] ?? [:]

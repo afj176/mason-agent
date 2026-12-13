@@ -7,7 +7,7 @@ using Windows.UI;
 namespace Mason;
 
 /// <summary>Colours of the Models page boards, each resolved from the theme family's tokens for light and dark.</summary>
-public enum Ink { Text, Muted, Faint, Line, Hair, Card, Paper, Accent, OnAccent, Good, Warn, Bad, Search, Track, Tint, Segment, Weights, Context, Others, Neutral }
+public enum Ink { Text, Muted, Faint, Line, Hair, Card, Paper, Accent, OnAccent, Good, Warn, Bad, Track, Tint, Segment, Bar, Apps, Model, Context, ContextInUse, Other }
 
 /// <summary>
 /// The small parts the Models page is drawn with (docs/design/models-page.md, sizes from thread-first.md): 13 px text,
@@ -35,14 +35,16 @@ public sealed partial class MainWindow
             Ink.Good => ThemePalette.Success(dark),
             Ink.Warn => ThemePalette.Caution(dark),
             Ink.Bad => ThemePalette.Critical(dark),
-            Ink.Search => ThemePalette.Search(dark),
             Ink.Track => Mix(line, card, .3),
             Ink.Tint => Mix(card, ThemePalette.Accent(dark), dark ? .14 : .06),
             Ink.Segment => Mix(card, text, dark ? .1 : .05),
-            Ink.Weights => Mix(ThemePalette.Success(dark), card, .2),
-            Ink.Context => Mix(ThemePalette.Success(dark), card, .55),
-            Ink.Others => Mix(ThemePalette.Caution(dark), card, .55),
-            _ => Mix(ThemePalette.Muted(dark), card, .35)
+            // The graphics memory bar: other apps, a model that isn't in use, its context, and another loaded model.
+            Ink.Bar => Mix(ThemePalette.Muted(dark), card, .45),
+            Ink.Apps => Mix(ThemePalette.Muted(dark), card, .55),
+            Ink.Model => Mix(card, ThemePalette.Accent(dark), dark ? .24 : .3),
+            Ink.ContextInUse => Mix(card, ThemePalette.Accent(dark), dark ? .48 : .38),
+            Ink.Context => Mix(card, ThemePalette.Accent(dark), dark ? .12 : .16),
+            _ => Mix(ThemePalette.Muted(dark), card, .62)
         };
     }
     static Brush InkBrush(Ink ink, bool dark)
@@ -53,7 +55,7 @@ public sealed partial class MainWindow
             var type = ink switch
             {
                 Ink.Card or Ink.Paper or Ink.Tint or Ink.Segment or Ink.Track => Windows.UI.ViewManagement.UIElementType.Window,
-                Ink.Accent or Ink.Good or Ink.Weights => Windows.UI.ViewManagement.UIElementType.Highlight,
+                Ink.Accent or Ink.Good or Ink.Model or Ink.Bar => Windows.UI.ViewManagement.UIElementType.Highlight,
                 Ink.OnAccent => Windows.UI.ViewManagement.UIElementType.HighlightText,
                 _ => Windows.UI.ViewManagement.UIElementType.WindowText
             };
@@ -82,11 +84,6 @@ public sealed partial class MainWindow
     TextBlock Wrapped(string text, double size = 13, Ink ink = Ink.Muted)
     {
         var block = Txt(text, size, ink); block.TextWrapping = TextWrapping.WrapWholeWords; block.TextTrimming = TextTrimming.None; block.LineHeight = size * 1.5; return block;
-    }
-    /// <summary>11 px semibold caps with letter spacing: "WHAT IT CAN DO".</summary>
-    TextBlock Caps(string text, Ink ink = Ink.Faint)
-    {
-        var block = Txt(text.ToUpperInvariant(), 11, ink, strong: true); block.CharacterSpacing = 50; return block;
     }
     /// <summary>A card: theme surface, 1 px hairline, 12 px radius.</summary>
     Border Panel(UIElement? child, Thickness padding, double radius = 12, Ink border = Ink.Line, Ink fill = Ink.Card) =>
@@ -124,24 +121,6 @@ public sealed partial class MainWindow
         grid.Children.Add(bar);
         return grid;
     }
-    /// <summary>A bar in segments (graphics memory: weights, context, other apps, free).</summary>
-    Grid Segments(double height, params (double Part, Ink Fill)[] parts)
-    {
-        var grid = new Grid { Height = height };
-        grid.Children.Add(Painted(new Border { CornerRadius = new CornerRadius(height / 2) }, (b, dark) => b.Background = InkBrush(Ink.Track, dark)));
-        var bar = new Grid { CornerRadius = new CornerRadius(height / 2) };
-        double rest = 1;
-        for (int i = 0; i < parts.Length; i++)
-        {
-            double part = Math.Clamp(double.IsFinite(parts[i].Part) ? parts[i].Part : 0, 0, rest); rest -= part;
-            bar.ColumnDefinitions.Add(new() { Width = new GridLength(part, GridUnitType.Star) });
-            var fill = parts[i].Fill; var piece = Painted(new Border(), (b, dark) => b.Background = InkBrush(fill, dark));
-            Grid.SetColumn(piece, i); bar.Children.Add(piece);
-        }
-        bar.ColumnDefinitions.Add(new() { Width = new GridLength(Math.Max(0, rest), GridUnitType.Star) });
-        grid.Children.Add(bar);
-        return grid;
-    }
     /// <summary>A grid row with fixed and star columns ("*" or a number), children in order.</summary>
     static Grid Columns(string widths, double spacing, params UIElement[] children)
     {
@@ -170,77 +149,87 @@ public sealed partial class MainWindow
         foreach (var item in items) panel.Children.Add(item);
         return panel;
     }
-    /// <summary>A mono tag with a hairline border: "qwen4moe", "19.8 GB".</summary>
-    Border Tag(string text) => Panel(Txt(text, 11, Ink.Muted, mono: true), new Thickness(7, 3, 7, 3), 5);
-    /// <summary>A small filled pill: "BEST FIT".</summary>
-    Border Pill2(string text, Ink ink)
+    /// <summary>A menu surface (10 or 12 px radius) built for the theme in view. The Models page holds still while one is open.</summary>
+    Flyout Menu(FrameworkElement content, Thickness padding, double radius = 10, FlyoutPlacementMode placement = FlyoutPlacementMode.BottomEdgeAlignedLeft)
     {
-        var label = Txt(text, 11, ink, strong: true);
-        return Painted(new Border { Child = label, Padding = new Thickness(6, 2, 6, 2), CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center },
-            (b, dark) => { var c = InkColor(ink, dark); var card = InkColor(Ink.Card, dark); b.Background = BrandHighContrast ? InkBrush(Ink.Card, dark) : new SolidColorBrush(Color.FromArgb(255, (byte)(card.R + (c.R - card.R) * .15), (byte)(card.G + (c.G - card.G) * .15), (byte)(card.B + (c.B - card.B) * .15))); });
+        bool dark = PageDark;
+        var style = new Style(typeof(FlyoutPresenter));
+        void Set(DependencyProperty property, object value) => style.Setters.Add(new Setter(property, value));
+        Set(Control.PaddingProperty, padding); Set(Control.CornerRadiusProperty, new CornerRadius(radius)); Set(Control.BorderThicknessProperty, new Thickness(1));
+        Set(Control.BackgroundProperty, InkBrush(Ink.Card, dark)); Set(Control.BorderBrushProperty, InkBrush(Ink.Line, dark));
+        Set(FrameworkElement.MinWidthProperty, 0d); Set(FrameworkElement.MinHeightProperty, 0d); Set(FrameworkElement.MaxWidthProperty, 720d); Set(FrameworkElement.MaxHeightProperty, 900d);
+        content.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
+        var flyout = new Flyout { Content = content, Placement = placement, FlyoutPresenterStyle = style, ShouldConstrainToRootBounds = true };
+        flyout.Opening += (_, _) => openMenus++;
+        flyout.Closed += (_, _) => { openMenus--; ShowModels(); };
+        return flyout;
+    }
+    int openMenus;
+
+    /// <summary>A row that is a button: no border, 8 px radius, filled while it is the chosen one.</summary>
+    Button RowButton(UIElement content, string name, Action click, bool selected, double height, double radius = 8, double side = 12)
+    {
+        var row = new Button
+        {
+            Content = content, Style = Token("SubtleButtonStyle"), Height = height, MinHeight = height, Padding = new Thickness(side, 0, side, 0), CornerRadius = new CornerRadius(radius),
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center
+        };
+        row.Click += (_, _) => click();
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, name);
+        if (!selected) return row;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(row, "Selected");
+        return Painted(row, (b, dark) => b.Background = InkBrush(Ink.Segment, dark));
     }
 
-    /// <summary>A segmented filter (30 px, 26 px segments). Returns the view and a way to select an index.</summary>
-    (Border View, Action<int> Select, Action<int, string> Relabel) Filters(string[] labels, Action<int> chosen, int selected = 0)
+    /// <summary>A menu of choices, each with a line saying what it does, and a check on the chosen one.</summary>
+    Flyout OptionMenu((string Name, string Hint)[] options, int selected, Action<int> chosen, double width, FlyoutPlacementMode placement = FlyoutPlacementMode.BottomEdgeAlignedLeft)
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
-        var buttons = new List<(Button Button, TextBlock Label, Border Face)>();
-        int current = selected;
-        void Paint()
+        var list = Down(2); list.Width = width;
+        var flyout = Menu(list, new Thickness(5), 10, placement);
+        for (int i = 0; i < options.Length; i++)
         {
-            foreach (var (button, label, face) in buttons)
+            int at = i; var (name, hint) = options[i];
+            var words = Down(1, Txt(name, 13, strong: true), Txt(hint, 12, Ink.Muted)); words.VerticalAlignment = VerticalAlignment.Center;
+            var check = Sign("\uE73E", 12, Ink.Accent); check.Opacity = at == selected ? 1 : 0;
+            list.Children.Add(RowButton(Columns("* auto", 10, words, check), name + ". " + hint, () => { flyout.Hide(); chosen(at); }, at == selected, 46, 7, 9));
+        }
+        return flyout;
+    }
+    /// <summary>A drop-down with its label above and what the choice does below.</summary>
+    StackPanel Option(string label, (string Name, string Hint)[] options, int selected, Action<int> chosen)
+    {
+        var button = new Button { Height = 32, MinHeight = 32, Padding = new Thickness(11, 0, 11, 0), CornerRadius = new CornerRadius(6), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, IsEnabled = options.Length > 1 };
+        button.Content = Columns("* auto", 8, Txt(options[selected].Name), Sign("\uE70D", 10, Ink.Muted));
+        button.Click += (_, _) => OptionMenu(options, selected, chosen, Math.Max(260, button.ActualWidth - 12)).ShowAt(button);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label + ": " + options[selected].Name);
+        return Down(6, Txt(label, 13, strong: true), button, Txt(options[selected].Hint, 12, Ink.Muted));
+    }
+    /// <summary>An icon in one of the page's colours.</summary>
+    FontIcon Sign(string glyph, double size, Ink ink) => Painted(Glyph(glyph, size), (g, dark) => g.Foreground = InkBrush(ink, dark));
+
+    /// <summary>What an element shows, as text: page content is replaced only when this changes, so a reading every few
+    /// seconds never moves the keyboard focus or restarts a picture.</summary>
+    static string Seen(object? element)
+    {
+        var text = new System.Text.StringBuilder();
+        void Add(object? e)
+        {
+            switch (e)
             {
-                bool on = buttons.IndexOf((button, label, face)) == current;
-                bool dark = face.ActualTheme == ElementTheme.Dark || (face.ActualTheme == ElementTheme.Default && PageDark);
-                face.Background = on ? InkBrush(Ink.Card, dark) : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                face.BorderBrush = on ? InkBrush(Ink.Line, dark) : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                label.Foreground = InkBrush(on ? Ink.Text : Ink.Muted, dark);
-                label.FontWeight = on ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(button, on ? "Selected" : "");
+                case string s: text.Append(s).Append('\n'); break;
+                case TextBlock t: text.Append(t.Text).Append('\n'); break;
+                case Border b: Add(b.Child); break;
+                case Microsoft.UI.Xaml.Controls.Panel p:
+                    if (p is Grid g) foreach (var c in g.ColumnDefinitions) if (c.Width.IsStar) text.Append(Math.Round(c.Width.Value, 2)).Append(' ');
+                    foreach (var child in p.Children) Add(child);
+                    break;
+                case ContentControl c: text.Append(c.IsEnabled ? '+' : '-').Append(Microsoft.UI.Xaml.Automation.AutomationProperties.GetItemStatus(c)).Append(c.Opacity); Add(c.Content); break;
+                case ToggleSwitch t: text.Append(t.IsOn).Append(t.IsEnabled); break;
+                case FontIcon i: text.Append(i.Glyph).Append(i.Opacity); break;
+                case FrameworkElement f: text.Append(Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(f)); break;
             }
         }
-        for (int i = 0; i < labels.Length; i++)
-        {
-            var label = new TextBlock { Text = labels[i], FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            var face = new Border { Child = label, Height = 26, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(5), BorderThickness = new Thickness(1) };
-            var button = new Button { Content = face, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), MinHeight = 0, Height = 26 };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, labels[i]);
-            int at = i; button.Click += (_, _) => { current = at; Paint(); chosen(at); };
-            buttons.Add((button, label, face)); row.Children.Add(button);
-        }
-        var view = Painted(new Border { Child = row, Height = 30, Padding = new Thickness(2), CornerRadius = new CornerRadius(7), VerticalAlignment = VerticalAlignment.Center }, (b, dark) => { b.Background = InkBrush(Ink.Segment, dark); Paint(); });
-        return (view, i => { current = i; Paint(); }, (i, text) => { if (i < buttons.Count) { buttons[i].Label.Text = text; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(buttons[i].Button, text); } });
-    }
-
-    /// <summary>A labelled select (30 px) with a hint under it, as on the In use card.</summary>
-    (StackPanel View, ComboBox Box, TextBlock Hint) Select(string label, string[] options, int selected)
-    {
-        var box = new ComboBox { ItemsSource = options, SelectedIndex = Math.Clamp(selected, -1, options.Length - 1), Height = 30, MinHeight = 30, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 0, 0, 0) };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, label);
-        var hint = Txt("", 12, Ink.Muted);
-        return (Down(5, Txt(label, 12, Ink.Muted), box, hint), box, hint);
-    }
-
-    /// <summary>A flyout with a short list of choices; picking one runs it.</summary>
-    static void Choices(FrameworkElement anchor, string title, IEnumerable<(string Label, string Detail, Action Pick)> choices)
-    {
-        var list = new StackPanel { Spacing = 2, Width = 320 };
-        var flyout = new Flyout();
-        list.Children.Add(new TextBlock { Text = title, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(8, 4, 8, 6) });
-        int n = 0;
-        foreach (var (label, detail, pick) in choices)
-        {
-            n++;
-            var body = new StackPanel { Spacing = 1 };
-            body.Children.Add(new TextBlock { Text = label, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis });
-            if (detail.Length > 0) body.Children.Add(new TextBlock { Text = detail, FontSize = 11, Opacity = .7, TextTrimming = TextTrimming.CharacterEllipsis });
-            var item = new Button { Content = body, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Style = Token("SubtleButtonStyle"), Padding = new Thickness(8, 6, 8, 6) };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, label);
-            item.Click += (_, _) => { flyout.Hide(); pick(); };
-            list.Children.Add(item);
-        }
-        if (n == 0) list.Children.Add(new TextBlock { Text = "Nothing on this PC fits this job yet. Discover finds one.", FontSize = 12, Opacity = .7, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(8, 0, 8, 6) });
-        flyout.Content = new ScrollViewer { Content = list, MaxHeight = 360 };
-        flyout.ShowAt(anchor);
+        Add(element);
+        return text.ToString();
     }
 }

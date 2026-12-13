@@ -28,6 +28,8 @@
     <Compile Include="../../src/MasonAgent/ChatRetention.cs" Link="ChatRetention.cs" />
     <Compile Include="../../src/MasonAgent/ChatTools.cs" Link="ChatTools.cs" />
     <Compile Include="../../src/MasonAgent/ModelsPage.cs" Link="ModelsPage.cs" />
+    <Compile Include="../../src/MasonAgent/ModelsCard.cs" Link="ModelsCard.cs" />
+    <Compile Include="../../src/MasonAgent/ModelInUse.cs" Link="ModelInUse.cs" />
     <Compile Include="../../src/MasonAgent/ModelCodingTest.cs" Link="ModelCodingTest.cs" />
     <Compile Include="../../src/MasonAgent/CodeContinue.cs" Link="CodeContinue.cs" />
     <Compile Include="../../src/MasonAgent/CodeApprovalChoices.cs" Link="CodeApprovalChoices.cs" />

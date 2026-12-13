@@ -11,6 +11,25 @@
 
 namespace mason {
 
+/// How much the model thinks, kept with each chat and session (docs/design/models-page.md): the Thinking button and
+/// /thinking.
+namespace thinking {
+struct Choice {
+    std::string key;    ///< "auto", "off", "low", "medium", "high"
+    std::string label;  ///< "Auto"
+    std::string chat, code;  ///< What it does, in Chat and in Code.
+};
+const std::vector<Choice>& choices();
+/// What a typed or saved choice is kept as: "" for Auto ("auto" and the older "default"), else its level ("max" is
+/// "high"). Nothing for a word that is not a choice.
+std::optional<std::string> parse(const std::string& text);
+/// The same for a saved value: one Mason no longer knows is Auto.
+std::string level_of(const std::string& saved);
+/// "Auto", "Off", "Low", "Medium", "High".
+std::string label(const std::string& level);
+constexpr const char* kUsage = "Use auto, off, low, medium or high.";
+}  // namespace thinking
+
 /// Conversations are saved on this computer, one JSON file each, apart from coding sessions.
 struct ChatConversation {
     std::string id = new_id();
@@ -18,7 +37,7 @@ struct ChatConversation {
     std::string updated = now_iso();
     std::vector<ChatMessage> messages;
     std::string model;                  ///< The model that answered last, for display.
-    std::string reasoning;              ///< off, low, medium or high; empty leaves it to the server.
+    std::string reasoning;              ///< off, low, medium or high; empty is Auto, which leaves it to the model.
     int max_tokens = 0;                 ///< The most tokens one answer may take; 0 leaves it to the server.
     std::string reference;              ///< Text the user pinned; the model is given it with every message.
     int prompt_tokens = 0;
@@ -125,9 +144,9 @@ std::string describe_tools(const ChatConversation& conversation, const ChatTools
 /// The request fields for a conversation's output limit and reasoning level. The reasoning fields are the ones
 /// llama.cpp reads; another server may ignore them.
 json extra_body(const ChatConversation& conversation);
-/// The request fields for a reasoning level, shared by Chat and coding sessions. Empty for "" or "default".
+/// The request fields for a thinking level, shared by Chat and coding sessions. Empty for Auto.
 json reasoning_body(const std::string& level);
-/// Sets a conversation's reasoning level ("default" clears it), output limit (0 clears it) and pinned reference.
+/// Sets a conversation's thinking choice ("auto" clears it), output limit (0 clears it) and pinned reference.
 void configure(ChatConversation& conversation, const std::string& reasoning, int max_tokens, const std::string& reference);
 /// The text sent for one message: what was typed, followed by each attached file in a fenced block.
 std::string compose(const std::string& text, const std::vector<ChatAttachment>& attachments);

@@ -129,13 +129,6 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("STUB_CLICK"):
                 x, y = os.environ["STUB_CLICK"].split(",")
                 decision.update(action="click", x=int(x), y=int(y))
-            # Computer use asks the visual model in a JSON schema: "screen" for a description, "point" to find a thing.
-            schema = ((request.get("response_format") or {}).get("json_schema") or {}).get("name")
-            if schema == "screen":
-                decision = {"description": decision["observation"]}
-            elif schema == "point":
-                x, y = (os.environ.get("STUB_CLICK") or ",").split(",")
-                decision = {"found": bool(x), "x": int(x or 0), "y": int(y or 0)}
             body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(decision)}, "finish_reason": "stop"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

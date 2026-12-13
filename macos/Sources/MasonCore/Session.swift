@@ -370,8 +370,10 @@ public struct Session: Codable, Identifiable {
     public var repeatStop: RepeatStop?
     /// How the latest request ended; nil while one runs and in sessions saved before endings existed.
     public var ending: RunEnding?
-    /// The reasoning level sent with this session's requests (off, low, medium, high); nil leaves it to the server.
+    /// How much the model thinks in this session (off, low, medium, high); nil is Auto. See ThinkingLevel.
     public var reasoning: String?
+    /// True once the user was asked about a model that can't read images; it is asked once per session.
+    public var askedAboutImages: Bool?
     /// Whether a long conversation is summarized when the context fills up. Nil, as in sessions saved before the
     /// setting existed, is on.
     public var automaticCompaction: Bool?
@@ -393,7 +395,6 @@ public struct Session: Codable, Identifiable {
     public var changesMode: ChangesMode?
     /// Also commit after each run (off by default).
     public var verification: String?
-    public var reviewStatus: String?
     public var commitAfterRun: Bool?
     /// What the user decided about each changed file: kept or undone, against the request that last changed it.
     public var decisions: [FileDecision]?

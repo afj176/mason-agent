@@ -1,7 +1,7 @@
 #include "abilities.hpp"
 #include "computer.hpp"
 #include "model_memory.hpp"
-#include "roles.hpp"
+#include "gpu_lock.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -617,7 +617,10 @@ std::string key_for(const ModelEndpoint& endpoint) {
 }
 
 std::string key_for(ChatModel& model) {
-    if (const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model)) return key_for(*endpoint);
+    ChatModel* inner = &model;
+    // A model that takes turns on the GPU is still the same server underneath.
+    while (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
+    if (const auto* client = dynamic_cast<OpenAIClient*>(inner)) return key_for(client->endpoint());
     return to_lower(model.name());
 }
 
@@ -790,7 +793,7 @@ void update(const fs::path& home, const std::string& key, const std::function<vo
 
 std::string tool_family(const std::string& tool) {
     static const std::set<std::string> read = {"read_file", "read_lines", "list_files", "open_file", "repository_map", "navigate_code", "inspect_symbol", "find_symbol", "git_status", "delegate_readonly", "read_documentation", "read_skill"};
-    static const std::set<std::string> search = {"search_files", "search_next", "semantic_search"};
+    static const std::set<std::string> search = {"search_files", "search_next"};
     static const std::set<std::string> edit = {"edit_file", "write_file", "apply_edits", "apply_patch"};
     static const std::set<std::string> command = {"run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"};
     static const std::set<std::string> page = {"check_page", "browse_page", "open_preview"};
@@ -871,25 +874,6 @@ void record_start(const fs::path& home, const std::string& key, const std::strin
     update(home, key, [&](ModelRecord& record) { merge(record, delta); });
 }
 
-std::vector<JobState> jobs(const DeclaredAbilities& declared, const ModelRecord* record) {
-    std::vector<JobState> list;
-    const char* untried = "Declared · not tried yet";
-    // Coding: any chat model can work through Mason's action format; a declared tool-call template is the native way.
-    JobState coding{"Coding agent", true, ""};
-    if (record && record->coding.runs > 0) coding.state = "Completed " + std::to_string(record->coding.completed) + " of " + plural(record->coding.runs, "run", "runs");
-    else if (declared.tool_calls.value_or(false)) coding.state = untried;
-    else coding.state = "Works through Mason's action format";
-    list.push_back(coding);
-    const bool images = declared.reads_images();
-    list.push_back({"Visual checks", images, images ? "Declared · not tried yet" : "Not declared"});
-    JobState use{"Computer use", images || (record && record->computer_use.steps > 0), ""};
-    if (record && record->computer_use.steps > 0) use.state = std::to_string(record->computer_use.worked) + " of " + plural(record->computer_use.steps, "step", "steps") + " worked";
-    else use.state = images ? untried : "Not declared";
-    list.push_back(use);
-    if (record && record->helper.runs > 0) list.push_back({"Helper", true, "Finished " + std::to_string(record->helper.done) + " of " + plural(record->helper.runs, "helper task", "helper tasks")});
-    return list;
-}
-
 std::string track_heading(const ModelRecord* record) {
     if (!record || record->coding.runs == 0) return kNoRuns;
     return "Track record here · from your last " + plural(record->coding.runs, "run", "runs");
@@ -919,82 +903,6 @@ std::vector<TrackRow> track(const ModelRecord& record) {
         rows.push_back({"Mason caught per run", "none yet", std::nullopt});
     }
     return rows;
-}
-
-std::vector<Readiness> readiness(const std::vector<LocalModel>& models, const fs::path& home) {
-    const std::map<std::string, ModelRecord> all = load(home);
-    struct Known {
-        const LocalModel* model;
-        DeclaredAbilities declared;
-        const ModelRecord* record;
-    };
-    std::vector<Known> known;
-    for (const LocalModel& model : models) {
-        if (!model.startable()) continue;
-        const auto found = all.find(abilities::key_of_file(model.path));
-        known.push_back({&model, abilities::known(model, home), found == all.end() ? nullptr : &found->second});
-    }
-    std::vector<Readiness> rows;
-    const auto best = [&](const std::string& job, const std::function<bool(const Known&)>& can, const std::function<int(const ModelRecord&)>& score, const std::string& missing) {
-        const Known* chosen = nullptr;
-        int chosen_score = -1;
-        for (const Known& item : known) {
-            if (!can(item)) continue;
-            // The record first; a declaration only breaks ties between models with no record.
-            const int value = item.record ? score(*item.record) : -1;
-            if (!chosen || value > chosen_score) {
-                chosen = &item;
-                chosen_score = value;
-            }
-        }
-        Readiness row{job, "", "", ""};
-        if (!chosen) {
-            row.missing = missing;
-        } else {
-            row.best = chosen->model->name;
-            for (const JobState& state : jobs(chosen->declared, chosen->record)) {
-                if (state.job == job) row.why = state.state;
-            }
-        }
-        rows.push_back(row);
-    };
-    best("Coding agent", [](const Known& item) { return abilities::card_specialty(item.declared).empty(); }, [](const ModelRecord& record) { return record.coding.completed * 1000 + record.coding.runs; },
-         "No model on this computer can run the agent");
-    best("Visual checks", [](const Known& item) { return item.declared.reads_images(); }, [](const ModelRecord&) { return 0; }, "No model that reads images");
-    best("Computer use", [](const Known& item) { return item.declared.reads_images(); }, [](const ModelRecord& record) { return record.computer_use.worked * 1000 + record.computer_use.steps; },
-         "No model that reads images");
-    return rows;
-}
-
-std::vector<std::string> specialties(const std::vector<LocalModel>& models, const fs::path& home) {
-    std::vector<std::string> found;
-    for (const LocalModel& model : models) {
-        if (!model.startable()) continue;
-        const std::string specialty = abilities::card_specialty(abilities::from_files(model, home));
-        if (!specialty.empty()) found.push_back(model.name + " · Card: " + specialty);
-    }
-    return found;
-}
-
-std::string image_warning(const std::string& name, const DeclaredAbilities& declared) {
-    if (declared.reads_images()) return "";
-    const std::string why = declared.vision.has_value() ? "its model file says text only" : "it does not declare image input";
-    return name + " doesn't read images (" + why + "). Computer use and visual checks need a model that does.";
-}
-
-std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, const std::string& job, const fs::path& home) {
-    const std::map<std::string, ModelRecord> all = load(home);
-    std::vector<ImageCandidate> found;
-    for (const LocalModel& model : models) {
-        if (!model.startable() || !abilities::known(model, home).reads_images()) continue;
-        std::string state = "not tried for this yet";
-        const auto record = all.find(abilities::key_of_file(model.path));
-        if (record != all.end()) {
-            if (job == "computerUse" && record->second.computer_use.steps > 0) state = std::to_string(record->second.computer_use.worked) + " of " + plural(record->second.computer_use.steps, "step", "steps") + " worked";
-        }
-        found.push_back({model, state});
-    }
-    return found;
 }
 
 int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits) {

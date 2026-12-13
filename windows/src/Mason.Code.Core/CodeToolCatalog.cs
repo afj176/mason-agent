@@ -26,7 +26,6 @@ public static class CodeToolCatalog
         new("open_file", "core", "Opens a file in your viewer"),
         new("find_symbol", "core", "Finds where a name is defined and used, its tests and diagnostics"),
         new("navigate_code", "core", "Finds definitions, references and tests for a name (older name)"),
-        new("semantic_search", "core", "Finds code by meaning, when a search model is connected"),
         new("ask_user", "core", "Stops to ask you a question"),
         new("request_access", "core", "At Plan, asks you for the access a change needs"),
         new("suggest_note", "core", "Suggests a note about the project for you to keep"),

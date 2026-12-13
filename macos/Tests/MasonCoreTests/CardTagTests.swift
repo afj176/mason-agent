@@ -21,8 +21,7 @@ final class CardTagTests: XCTestCase {
         let model = LocalModel(name: "ocria-1-q4_k_m", path: "/models/ocria-1-q4_k_m.gguf", bytes: 1, source: "test")
         var declared = DeclaredAbilities(source: "file")
         declared.cardTask = "image-text-to-text"; declared.cardTags = ["ocr"]
-        XCTAssertEqual(ModelAbilities.roleLabel(model, declared: declared), "OCR · reads images")
-        XCTAssertEqual(ModelAbilities.roleLabel(model, declared: nil), model.verdict)
+        XCTAssertEqual(ModelAbilities.specialty(declared), "OCR")
     }
 
     func testAFileHeaderIsReadOncePerFileVersion() throws {

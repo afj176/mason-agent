@@ -211,12 +211,17 @@ public sealed class CodeTab
     public string ViewMode { get; set; } = "";
     public string? DisplayTitle { get; set; }
     [JsonIgnore] public string Key => Kind + ":" + Target;
-    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background", "run" => DisplayTitle ?? "Background run", "roles" => "Model roles", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "answer" => "Answer", "visual" => DisplayTitle ?? "Preview", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
+    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background", "run" => DisplayTitle ?? "Background run", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "answer" => "Answer", "visual" => DisplayTitle ?? "Preview", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
 }
 public enum CodeWorkspaceView { Workbench, Review, Notebook }
 
-public sealed class CodeSession
+public sealed class CodeSession : IJsonOnDeserialized
 {
+    /// <summary>A session saved with the retired Model roles tab open opens without it.</summary>
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (Tabs.RemoveAll(t => t.Kind == "roles") > 0 && SelectedTab == "roles:") SelectedTab = null;
+    }
     /// <summary>The question or access request the session waits on (docs/design/asks.md); null once a message is sent.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CodeAsk? Ask { get; set; }
@@ -243,11 +248,6 @@ public sealed class CodeSession
     public List<Guid> Terminals { get; set; } = [];
     public DeliveryDraft? Delivery {get;set;}
     public ExperimentOrigin? Experiment { get; set; }
-    public Guid? ReviewerModel { get; set; }
-    public Guid? VisualModel { get; set; }
-    public bool ManageRoleMemory { get; set; }
-    public int RoleCallLimit { get; set; } = 64;
-    public bool RecordModelDecisions { get; set; }
     public Guid? Model { get; set; }
     public CodePermission Permission { get; set; } = CodePermission.ReadOnly;
     /// <summary>When Mason changes files (thread-first.md §5): ask, review or keep. Null reads as the computer default.</summary>
@@ -259,7 +259,13 @@ public sealed class CodeSession
     public CodeShellKind Shell { get; set; } = CodeShellKind.Direct;
     public string? ShellExecutable { get; set; }
     public string Draft { get; set; } = "";
-    public string Reasoning { get; set; } = "default";
+    /// <summary>How much the model thinks in this session: one of <see cref="CodeThinking.Choices"/>. Sessions saved with
+    /// "default" or "max" read as auto and high.</summary>
+    public string Reasoning { get => reasoning; set => reasoning = CodeThinking.Normalize(value); }
+    string reasoning = CodeThinking.Auto;
+    /// <summary>Mason offered once to switch to a model that reads images; it does not ask again in this session.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AskedForImages { get; set; }
     public string Mode { get; set; } = "build";
     /// <summary>Custom agent from .mason/agents whose instructions apply to this session, or null.</summary>
     public string? Agent { get; set; }
@@ -278,8 +284,7 @@ public sealed class CodeSession
     public CodeRunEnding? Ending { get; set; }
     [JsonIgnore] public string? SaveWarning { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Verification { get; set; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ReviewStatus { get; set; }
-    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification, ReviewStatus }.Where(s => !string.IsNullOrEmpty(s)));
+    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification }.Where(s => !string.IsNullOrEmpty(s)));
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public List<CodeTurn> Turns { get; set; } = [];
     public List<CodeMessage> Messages { get; set; } = [];
@@ -333,7 +338,7 @@ public sealed class CodeSession
     /// state stays as the user left it here.</summary>
     public void TakeRun(CodeSession from)
     {
-        Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; Verification = from.Verification; ReviewStatus = from.ReviewStatus; RepeatStop = from.RepeatStop; Updated = from.Updated;
+        Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; Verification = from.Verification; RepeatStop = from.RepeatStop; Updated = from.Updated;
         Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
         Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
@@ -403,13 +408,14 @@ public sealed partial class CodeStore : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
-    /// <summary>What Mason 2.x saved on a request for the checks it ran itself. A session that still has them opens
-    /// without them.</summary>
-    static readonly string[] RetiredTurnFields = ["Acceptance", "TestProof", "PageChecks", "PlanningInterrupted", "TriedOk"];
+    /// <summary>What Mason 2.x saved on a request for the checks it ran itself, and on a session for its other models. A
+    /// session that still has them opens without them.</summary>
+    static readonly string[] RetiredTurnFields = ["Acceptance", "TestProof", "PageChecks", "PlanningInterrupted", "TriedOk"],
+        RetiredSessionFields = ["ReviewerModel", "VisualModel", "ManageRoleMemory", "RoleCallLimit", "RecordModelDecisions", "ReviewStatus"];
     static CodeSession? Read(string text)
     {
         try { return JsonSerializer.Deserialize<CodeSession>(text, Json); }
-        catch (JsonException) when (RetiredTurnFields.Any(text.Contains))
+        catch (JsonException) when (RetiredTurnFields.Concat(RetiredSessionFields).Any(text.Contains))
         {
             var root = System.Text.Json.Nodes.JsonNode.Parse(text);
             Drop(root);
@@ -420,8 +426,11 @@ public sealed partial class CodeStore : IDisposable
                 if (node is System.Text.Json.Nodes.JsonArray items) { foreach (var item in items) Drop(item); return; }
                 if (node is not System.Text.Json.Nodes.JsonObject found) return;
                 if (found["Turns"] is System.Text.Json.Nodes.JsonArray turns)
+                {
+                    foreach (var field in RetiredSessionFields) found.Remove(field);
                     foreach (var turn in turns.OfType<System.Text.Json.Nodes.JsonObject>())
                         foreach (var field in RetiredTurnFields) turn.Remove(field);
+                }
                 foreach (var child in found.ToArray()) Drop(child.Value);
             }
         }

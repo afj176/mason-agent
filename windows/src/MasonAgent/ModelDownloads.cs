@@ -50,8 +50,6 @@ public sealed record ModelDownload
     public string Staging => Existing(Path.Combine(StorageRoot,ModelDiscovery.LegacyStagingFolder,Id.ToString("N"))) ?? Path.Combine(StorageRoot,ModelDiscovery.StagingFolder,Id.ToString("N"));
     public bool Active => State is "Downloading" or "Verifying files" or "Pausing";
     public bool Terminal => State is "Ready in library" or "Cancelled";
-    public string ProgressText => State == "Verifying files" ? $"{VerifiedFiles} / {Files.Length} files verified" : HubFormat.Size(Received)+" / "+HubFormat.Size(Total);
-    public string RateText => State == "Downloading" && BytesPerSecond > 0 && LastByteAt is {} at && DateTimeOffset.UtcNow-at<TimeSpan.FromSeconds(8) ? HubFormat.Size((long)BytesPerSecond)+"/s · about "+TimeSpan.FromSeconds(Math.Clamp((Total-Received)/BytesPerSecond,0,864000)).ToString(@"hh\:mm\:ss")+" remaining" : State=="Downloading"&&LastByteAt!=null?"Waiting for data…":"";
 }
 
 /// <summary>One durable queue per data directory, independent of page lifetime. Only verified bundles are published.</summary>

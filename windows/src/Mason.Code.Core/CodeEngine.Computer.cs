@@ -181,7 +181,7 @@ public sealed partial class CodeEngine
     {
         var host = ComputerHost;
         await TakeComputer(session, state, ct);
-        bool readsImages = model is ICodeImageReader reader && await reader.ReadsImages(ct);
+        bool readsImages = await CanLook(session, ct);
         var steps = new List<CodeComputerStep>();
         string? lastApp = state.Using;
         byte[]? picture = null; string? shot = null;
@@ -290,10 +290,10 @@ public sealed partial class CodeEngine
                         }
                         default:
                         {
-                            // Pointer actions: a point in the latest screenshot (or a target a visual model finds), the app under it.
+                            // Pointer actions: a point in the latest screenshot , the app under it.
                             var frame = state.Frame ?? throw new StepFailure("Take a screenshot first.");
                             var modifiers = Keys(act.Modifiers, modifiersOnly: true);
-                            int[]? point = act.Coordinate ?? (act.Action is "left_mouse_down" or "left_mouse_up" ? null : await Locate(act, frame, readsImages, running.Token));
+                            int[]? point = act.Coordinate;
                             if (act.Action == "left_click_drag" && act.StartCoordinate == null) throw new StepFailure("left_click_drag needs start_coordinate and coordinate.");
                             if (point == null && act.Action is not ("left_mouse_down" or "left_mouse_up")) throw new StepFailure(act.Action + " needs coordinate [x, y].");
                             if (act.Action == "scroll" && act.ScrollDirection == null) throw new StepFailure("scroll needs scroll_direction: up, down, left or right.");
@@ -377,7 +377,7 @@ public sealed partial class CodeEngine
         string? seen = null;
         CodeToolResult toolResult;
         if (picture != null && !readsImages && !stopped)
-            seen = await Describe(session, settings, state, picture, ct);
+            seen = await Describe(session, settings, state, ct);
         var result = new CodeComputerResult(lastApp, [.. steps], screenLine, shot, seen);
         toolResult = new(result.Json(), Failed: failed || stopped) { ModelContent = result.ModelText() };
         if (picture != null && readsImages && !stopped)
@@ -411,23 +411,8 @@ public sealed partial class CodeEngine
         if (app.Elevated) throw new StepFailure(CodeComputerText.Elevated(app.Name));
     }
 
-    /// <summary>§1 (C13): a coding model that does not read images may give a target; the visual model finds its point.</summary>
-    async Task<int[]?> Locate(CodeComputerAction act, CodeComputerFrame frame, bool readsImages, CancellationToken ct)
-    {
-        if (act.Target is not { Length: > 0 } target) return null;
-        if (readsImages) throw new StepFailure("Give coordinate [x, y] in pixels of the latest screenshot; target is for models that do not read images.");
-        if (model is not IDesktopVision eyes || model is ICodeVisualVerifier { Enabled: false })
-            throw new StepFailure("No visual model is set, so a target can't be found. Use app_find and app_act, or keys.");
-        var png = CodeComputerImage.Png(frame.Pixels, frame.Width, frame.Height);
-        var picture = new DesktopFrame(frame.Width, frame.Height, CodeProtocol.Hash(png), Convert.ToBase64String(png));
-        var decision = await eyes.See("Find this on the screen and give the point at its centre to click: " + target, picture, false, ct);
-        if (decision.Action == "observe" || !frame.Inside(decision.X, decision.Y)) throw new StepFailure("The visual model could not find " + target + " on the screen." + (decision.Observation.Length > 0 ? " It sees: " + decision.Observation : ""));
-        return [decision.X, decision.Y];
-    }
-
-    /// <summary>§1 (C13): for a model that does not read images, the screenshot in words: the front app's controls and,
-    /// when a visual model is set, its description.</summary>
-    async Task<string> Describe(CodeSession session, CodeComputerSettings settings, CodeComputer.State state, byte[] png, CancellationToken ct)
+    /// <summary>§1 (C13): for a model that does not read images, the screenshot in words: the front app's controls.</summary>
+    async Task<string> Describe(CodeSession session, CodeComputerSettings settings, CodeComputer.State state, CancellationToken ct)
     {
         var parts = new List<string>();
         try
@@ -441,17 +426,7 @@ public sealed partial class CodeEngine
             }
         }
         catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or JsonException) { }
-        if (model is IDesktopVision eyes && model is not ICodeVisualVerifier { Enabled: false } && state.Frame is { } shot)
-        {
-            try
-            {
-                var decision = await eyes.See("Describe this screen for an agent that cannot see it: the windows, the controls that matter with their pixel positions, and any text it needs.",
-                    new DesktopFrame(shot.Width, shot.Height, CodeProtocol.Hash(png), Convert.ToBase64String(png)), true, ct);
-                if (decision.Observation.Length > 0) parts.Add("What the screen shows (from the visual model): " + decision.Observation);
-            }
-            catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or HttpRequestException) { parts.Add("The visual model could not describe the screen: " + e.Message); }
-        }
-        else parts.Add("No visual model is set, so the screenshot can't be described. Use app_find to read controls and their centres; give target only when a visual model is set.");
+        parts.Add("This model can't read images, so the screenshot can't be shown to it. Use app_find to read controls and their centres, then app_act or keys.");
         return string.Join("\n", parts);
     }
 

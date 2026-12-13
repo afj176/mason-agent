@@ -75,8 +75,7 @@ public sealed partial class MainWindow
             var key = aiSessionKeys.TryGetValue(selectedId, out var sessionKey) ? (string.IsNullOrEmpty(sessionKey) ? "" : Store.Protect(sessionKey)) : profile.Secret;
             return new(LocalAiClient.ValidateEndpoint((live?.Profile ?? profile).Endpoint).AbsoluteUri, live?.Profile.Model ?? profile.Model, key, live?.Owner.Lifetime);
         }
-        return new TaskModelOptions(Binding(mainId), session.ReviewerModel is { } reviewer ? Binding(reviewer) : null,
-            session.VisualModel is { } visual ? Binding(visual) : null, session.Reasoning, session.RoleCallLimit, session.RecordModelDecisions);
+        return new TaskModelOptions(Binding(mainId), CodeThinking.ForCode(session));
     }
 
     /// <summary>B3 and B5: every second, copies background runs into the session list and tells the user when one is done or

@@ -10,7 +10,6 @@
 #include "language.hpp"
 #include "controller.hpp"
 #include "documents.hpp"
-#include "roles.hpp"
 #include "background.hpp"
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
@@ -74,7 +73,9 @@ Controller::~Controller() {
     update_wait_.disconnect();
     runtime_timer_.disconnect();
     if (run_cancel_) run_cancel_->store(true);
-    if (model_cancel_) model_cancel_->store(true);
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &download_task_}) {
+        if (task->cancel) task->cancel->store(true);
+    }
     if (chat_cancel_) chat_cancel_->store(true);
     if (schedule_cancel_) schedule_cancel_->store(true);
     schedule_timer_.disconnect();
@@ -91,13 +92,15 @@ Controller::~Controller() {
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
     if (plan_thread_.joinable()) plan_thread_.join();
-    if (model_thread_.joinable()) model_thread_.join();
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &download_task_}) {
+        if (task->thread.joinable()) task->thread.join();
+    }
     if (scan_cancel_) scan_cancel_->store(true);
     if (scan_thread_.joinable()) scan_thread_.join();
     if (chat_thread_.joinable()) chat_thread_.join();
     if (schedule_thread_.joinable()) schedule_thread_.join();
     if (mcp_thread_.joinable()) mcp_thread_.join();
-    server_.reset();
+    loaded_.clear();
     // When I quit: the verified update installs as Mason closes, and Mason is not reopened.
     if (update.on_quit && update.stage == UpdateStage::Ready) install_update(false);
 }
@@ -294,16 +297,31 @@ void Controller::fork_session(const std::string& turn_id, bool restore_files) {
     changed.emit();
 }
 
-void Controller::set_session_reasoning(const std::string& level) {
+std::string Controller::thinking(bool in_chat) const {
+    if (in_chat) return chat() ? chat()->reasoning : "";
+    return session() ? session()->reasoning : "";
+}
+
+void Controller::set_thinking(const std::string& choice, bool in_chat) {
+    const std::optional<std::string> level = thinking::parse(choice);
+    if (!level) {
+        notice.emit(thinking::kUsage);
+        return;
+    }
+    if (*level == thinking(in_chat)) return;
+    if (in_chat) {
+        if (const ChatConversation* current = chat()) configure_chat(*level, current->max_tokens, current->reference);
+        return;
+    }
     const Session* current = session();
-    if (!current || !store_ || running) return;
-    const std::string wanted = level == "default" ? "" : level;
-    if (wanted != "" && wanted != "off" && wanted != "low" && wanted != "medium" && wanted != "high") return;
-    if (current->reasoning == wanted) return;
+    if (!current || !store_) return;
+    if (running) {
+        notice.emit("Thinking can change when the running request ends.");
+        return;
+    }
     Session updated = *current;
-    updated.reasoning = wanted;
+    updated.reasoning = *level;
     keep(updated);
-    notice.emit("Reasoning: " + (wanted.empty() ? std::string("the server's default") : wanted));
 }
 
 const std::vector<std::string>& Controller::project_files() {
@@ -698,14 +716,13 @@ void Controller::review_changes() {
     plan_cancel_ = make_cancel();
     changed.emit();
     const auto alive = alive_;
-    plan_thread_ = std::thread([this, alive, working = *current, target = *endpoint, cancel = plan_cancel_, home = store_->home()] {
+    plan_thread_ = std::thread([this, alive, working = *current, target = *endpoint, cancel = plan_cancel_] {
         ReviewFindings found;
         std::string problem;
         try {
             OpenAIClient model(target);
             const Workspace folder(working.workspace);
-            const std::unique_ptr<RoleModel> reviewer = roles::reviewer(model, &folder, home);
-            found = review::findings(working, folder, *reviewer, cancel);
+            found = review::findings(working, folder, model, cancel);
         } catch (const Cancelled&) {
             problem = "The review was stopped.";
         } catch (const std::exception& error) {
@@ -1017,8 +1034,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
                 said = background::command(rest, workspace, target, automatic, program.string(), home);
             } else if (name == "/bg") {
                 said = background::bg_command(rest, workspace, target, permission, mason_program(), home);
-            } else if (name == "/roles" || name == "/role") said = roles::command(rest, home);
-            else if (name == "/policy") said = policies::command(rest, workspace, home);
+            } else if (name == "/policy") said = policies::command(rest, workspace, home);
             else if (name == "/remote") said = remote_command(rest, home);
             else if (name == "/bundle" || name == "/bundles") said = bundles::command(rest, home);
             else if (name == "/notes" || name == "/note") said = project_notes::command(project_notes::arguments(name, rest), workspace, home);
@@ -1084,8 +1100,18 @@ void Controller::send(const std::string& text) {
             else host_command(word, rest);
             return;
         }
-        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
+        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
+    }
+    if (lowered == "/roles" || lowered == "/role" || starts_with(lowered, "/roles ") || starts_with(lowered, "/role ")) {
+        notice.emit(model_words::kOneModel);
+        return;
+    }
+    if (lowered == "/thinking" || lowered == "/reasoning" || starts_with(lowered, "/thinking ") || starts_with(lowered, "/reasoning ")) {
+        const size_t space = input.find(' ');
+        if (space == std::string::npos) notice.emit("Thinking: " + thinking::label(current->reasoning) + ". " + thinking::kUsage);
+        else set_thinking(trim(input.substr(space)), false);
+        return;
     }
     if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
     if (!endpoint && !starting_path.empty()) {
@@ -1152,16 +1178,13 @@ void Controller::send(const std::string& text) {
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const auto alive = alive_;
-    // Models › In use › Thinking, kept per model; a session's own reasoning level, when it has one, is applied after it and wins.
-    const std::optional<LocalModel> file = server() && server()->endpoint == target ? std::optional<LocalModel>(server()->model) : std::nullopt;
-    const std::string thinking_choice = models_view::thinking_for(models_view::thinking_choice_for(target, file, store_->home()), working.permission, working.ask_only);
+    run_endpoint_ = target;
     // Variants (or other host work) replace the plain request for this one run.
     auto work = std::move(run_work_);
     run_work_ = nullptr;
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_choice, work]() mutable {
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, work]() mutable {
         try {
             OpenAIClient model(target);
-            Agent::apply_thinking(thinking_choice, model);
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
@@ -1173,6 +1196,7 @@ void Controller::send(const std::string& text) {
                     return allow;
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
+            agent.offers_model_switch = true;
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
             // Settings › Step limit: none unless the user chose 1–500. Settings › Time limit: none unless the user set one.
             const Preferences chosen = Preferences::load();
@@ -1211,6 +1235,8 @@ void Controller::send(const std::string& text) {
             // The pins the run answered clear with it.
             answering_pins.clear();
             live_activities.clear();
+            paused_model_.reset();
+            start_waiting();
         });
     });
     changed.emit();
@@ -1447,6 +1473,7 @@ void Controller::send_chat(const std::string& text) {
     const std::vector<ChatAttachment> files = chat_attachments;
     chat_attachments.clear();
     const ModelEndpoint target = *endpoint;
+    chat_endpoint_ = target;
     const CancelToken cancel = chat_cancel_;
     const fs::path home = store_ ? store_->home() : data_home();
     changed.emit();
@@ -1501,6 +1528,7 @@ void Controller::send_chat(const std::string& text) {
             chat_problem = problem;
             changed.emit();
             if (!problem.empty()) notice.emit(problem);
+            start_waiting();
         });
     });
 }
@@ -1940,51 +1968,173 @@ void Controller::undo(bool redo) {
     changed.emit();
 }
 
-// ---- models ----------------------------------------------------------------------------------------------------
+// ---- the model in use --------------------------------------------------------------------------------------------
 
-void Controller::use(const ModelEndpoint& chosen, const std::string& name) {
-    endpoint = chosen;
-    endpoint_name = name;
-    Preferences preferences = Preferences::load();
-    preferences.last_endpoint = chosen;
-    preferences.save();
-    // What the server declares about the model is read once it is connected, and kept for the model's panel.
-    std::thread([chosen] {
-        try {
-            abilities::read_server(chosen);
-        } catch (const std::exception&) {
-        }
-    }).detach();
-    changed.emit();
-}
-
-void Controller::model_task(const std::string& label, std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)> work) {
-    if (!model_busy.empty() || download) return;
-    if (model_thread_.joinable()) model_thread_.join();
-    model_busy = label;
-    model_cancel_ = make_cancel();
-    const CancelToken cancel = model_cancel_;
+void Controller::run_task(Task& task, const std::string& label, TaskWork work) {
+    if (task.busy()) return;
+    if (task.thread.joinable()) task.thread.join();
+    task.label = label;
+    task.cancel = make_cancel();
+    const CancelToken cancel = task.cancel;
     const auto alive = alive_;
-    model_thread_ = std::thread([this, work = std::move(work), cancel, alive, label] {
+    task.thread = std::thread([this, &task, work = std::move(work), cancel, alive] {
         std::function<void()> done;
         std::string failure;
         try {
-            done = work([this, alive](const std::string& text) {
-                if (*alive && !text.empty()) post([this, text] { if (!model_busy.empty()) model_busy = text; });
+            done = work([this, &task, alive](const std::string& text) {
+                if (*alive && !text.empty()) post([&task, text] { if (task.busy()) task.label = text; });
             }, cancel);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             failure = error.what();
         }
         if (!*alive) return;
-        post([this, done, failure] {
-            model_busy.clear();
-            download.reset();
+        post([this, &task, done, failure] {
+            task.label.clear();
             if (!failure.empty()) notice.emit(failure);
             if (done) done();
         });
     });
     changed.emit();
+}
+
+void Controller::after_switch() {
+    // The request that waits because its model can't read images carries on with whichever model is in use now.
+    if (image_ask() && endpoint && !(*endpoint == run_endpoint_)) answer_images(true);
+    changed.emit();
+}
+
+void Controller::use(const ModelEndpoint& chosen, const std::string& name) {
+    // A model Mason loaded is used as one, whichever list it was picked in.
+    if (const ModelServer* own = loaded_.find(chosen)) {
+        use_loaded(std::string(own->model.path));
+        return;
+    }
+    loaded_.use_none();
+    endpoint = chosen;
+    endpoint_name = name;
+    load_failure.clear();
+    Preferences preferences = Preferences::load();
+    preferences.last_endpoint = chosen;
+    preferences.save();
+    // What the server declares about the model is read once it is connected, and kept with its record.
+    const auto alive = alive_;
+    std::thread([this, alive, chosen] {
+        try {
+            abilities::read_server(chosen);
+        } catch (const std::exception&) {
+        }
+        if (*alive) post([] {});
+    }).detach();
+    after_switch();
+}
+
+void Controller::use_loaded(const std::string& path) {
+    if (!loaded_.use(path)) return;
+    show_in_use();
+    const ModelServer* now = loaded_.in_use();
+    Preferences preferences = Preferences::load();
+    preferences.last_endpoint = now->endpoint;
+    preferences.last_model_path = now->model.path;
+    preferences.last_context = now->context;
+    preferences.last_cpu = now->cpu_only;
+    preferences.last_cache = now->cache;
+    preferences.save();
+    last_speed.reset();
+    load_failure.clear();
+    after_switch();
+}
+
+void Controller::show_in_use() {
+    if (const ModelServer* now = loaded_.in_use()) {
+        endpoint = now->endpoint;
+        endpoint_name = model_card::display_name(now->model);
+    } else {
+        endpoint.reset();
+        endpoint_name.clear();
+    }
+}
+
+void Controller::pick_model(const LocalModel& model) {
+    if (loaded_.find(model.path)) use_loaded(model.path);
+    else start_model(model);
+}
+
+bool Controller::answering(const ModelServer& server) const {
+    if (running && !image_ask() && run_endpoint_ == server.endpoint) return true;
+    return (chat_running && chat_endpoint_ == server.endpoint) || (!testing_path.empty() && testing_path == server.model.path);
+}
+
+MemoryProfile Controller::profile_under(const LocalModel& model, const model_card::Settings& settings) const {
+    const auto found = profiles.find(model.path);
+    MemoryProfile profile;
+    if (found != profiles.end()) {
+        profile = found->second;
+    } else {
+        profile.unknown = "not read yet";
+        profile.weight_bytes = static_cast<double>(model.bytes);
+    }
+    return model_card::under(model, profile, settings, runtime_path, memory);
+}
+
+model_card::Settings Controller::settings_for(const LocalModel& model) const {
+    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), home());
+    return model_card::remembered(model, profile_under(model, {}), room().free_for(model.path), Preferences::load(), record ? &*record : nullptr);
+}
+
+model_card::Room Controller::room() const {
+    model_card::Room room{memory, {}, {}};
+    for (const auto& server : loaded_.all()) {
+        const model_card::Settings settings = settings_of(*server);
+        room.loaded.push_back({model_card::display_name(server->model), server->model.path,
+                               model_card::loaded_bytes(profile_under(server->model, settings), settings, memory), loaded_.in_use() == server.get()});
+    }
+    if (endpoint && !loaded_.in_use()) room.connected = endpoint_name;
+    return room;
+}
+
+void Controller::read_memory_now() {
+    if (reading_memory_) return;
+    reading_memory_ = true;
+    const auto alive = alive_;
+    std::thread([this, alive] {
+        const MemoryReading now = read_memory();
+        if (!*alive) return;
+        post([this, now] {
+            reading_memory_ = false;
+            // While a model loads it fills the memory: the reading from before says what it will have.
+            if (!starting_path.empty() && memory.usable()) return;
+            const bool moved = now.device != memory.device || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB;
+            memory = now;
+            if (moved) memory_changed.emit();
+        }, false);
+    }).detach();
+}
+
+const DeclaredAbilities& Controller::declared(const LocalModel& model) const {
+    // What a server declares is written down once it has loaded (model-declared.json): everything is read again then.
+    std::error_code failure;
+    const auto written = fs::last_write_time(home() / "model-declared.json", failure);
+    const long long stamp = failure ? 0 : static_cast<long long>(written.time_since_epoch().count());
+    if (stamp != declared_stamp_) {
+        declared_stamp_ = stamp;
+        declared_.clear();
+    }
+    const auto found = declared_.find(model.path);
+    if (found != declared_.end()) return found->second;
+    DeclaredAbilities read;
+    try {
+        read = abilities::known(model, home());
+    } catch (const std::exception&) {
+    }
+    return declared_[model.path] = read;
+}
+
+bool Controller::model_thinks() const {
+    if (const ModelServer* now = loaded_.in_use()) return declared(now->model).thinks();
+    if (!endpoint) return false;
+    const std::optional<DeclaredAbilities> said = abilities::remembered(abilities::key_for(*endpoint), home());
+    return said && said->thinks();
 }
 
 void Controller::start_remembered() {
@@ -1993,7 +2143,7 @@ void Controller::start_remembered() {
     const auto local = [](const std::string& url) { return starts_with(url, "http://127.0.0.1:") || starts_with(url, "http://localhost:"); };
     if (preferences.last_endpoint && local(preferences.last_endpoint->url) && local_port_open(preferences.last_endpoint->url)) {
         const ModelEndpoint remembered = *preferences.last_endpoint;
-        model_task("Checking that " + remembered.model + " answers…", [this, remembered](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        run_task(adopt_task_, "Checking that " + remembered.model + " answers…", [this, remembered](const auto&, const CancelToken& cancel) -> std::function<void()> {
             try {
                 wait_until_ready(remembered, std::chrono::steady_clock::now() + std::chrono::seconds(30), cancel, nullptr, nullptr, false);
             } catch (const Cancelled&) {
@@ -2002,11 +2152,11 @@ void Controller::start_remembered() {
                 // It did not answer. The scan's choice is made again (a found server, or the model used last), since
                 // the scan running beside this one left the choice to it.
                 return [this] {
-                    if (!endpoint) refresh_models(true);
+                    if (!endpoint && starting_path.empty()) refresh_models(true);
                 };
             }
             return [this, remembered] {
-                if (endpoint) return;
+                if (endpoint || !starting_path.empty()) return;
                 endpoint = remembered;
                 endpoint_name = remembered.model;
                 notice.emit(model_words::picked(endpoint_name, model_words::kPickRecent));
@@ -2021,7 +2171,7 @@ void Controller::start_remembered() {
     if (!fs::is_regular_file(file, failure) || to_lower(file.extension().string()) != ".gguf") return;
     const LocalModel last{file.stem().string(), file.string(), static_cast<int64_t>(fs::file_size(file, failure)), "Remembered"};
     if (!last.startable()) return;
-    start_model(last, preferences.last_context, preferences.last_cpu, {}, false, preferences.last_cache);
+    start_model(last, {preferences.last_context, preferences.last_cpu, preferences.last_cache});
 }
 
 void Controller::refresh_models(bool start_last_if_needed) {
@@ -2035,7 +2185,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
     scanning_ = true;
     if (scan_thread_.joinable()) scan_thread_.join();
     scan_cancel_ = make_cancel();
-    auto work = [this, start_last_if_needed, current, known_library](const std::function<void(const std::string&)>& progress, const CancelToken& cancel) -> std::function<void()> {
+    auto work = [this, start_last_if_needed, current, known_library](const CancelToken& cancel) -> std::function<void()> {
         std::vector<RunningServer> found = detect_servers();
         std::vector<LocalModel> files = scan_models();
         // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
@@ -2043,7 +2193,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
             abilities::fetch_cards(files);
         } catch (const std::exception&) {
         }
-        // Headers (and their chat templates) are read here, off the main loop; the panels then read the cached results.
+        // Headers (and their chat templates) are read here, off the main loop; the pages then read the cached results.
         for (const LocalModel& model : files) {
             try {
                 abilities::known(model);
@@ -2053,6 +2203,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
         // Metadata only: headers are read, never the weights.
         std::map<std::string, MemoryProfile> read;
         for (const LocalModel& model : files) read[model.path] = read_profile(model);
+        const MemoryReading free = read_memory();
         std::string runtime = llama::find();
         // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
         const Preferences remembered = Preferences::load();
@@ -2074,7 +2225,6 @@ void Controller::refresh_models(bool start_last_if_needed) {
             }
             for (const RunningServer& candidate : candidates) {
                 try {
-                    progress("Checking that " + candidate.endpoint.model + " answers…");
                     wait_until_ready(candidate.endpoint, std::chrono::steady_clock::now() + std::chrono::minutes(2), cancel, nullptr, nullptr, false);  // /health only
                     adopted = candidate;
                     break;
@@ -2085,24 +2235,13 @@ void Controller::refresh_models(bool start_last_if_needed) {
                 }
             }
         }
-        return [this, found, files, read, runtime, start_last_if_needed, library, adopted] {
+        return [this, found, files, read, free, runtime, start_last_if_needed, library, adopted] {
             servers = found;
-            // What changed since the last look, for the Library's line.
-            {
-                std::set<std::string> before, after;
-                for (const LocalModel& model : local_models) before.insert(model.path);
-                for (const LocalModel& model : files) after.insert(model.path);
-                int added = 0, gone = 0;
-                for (const std::string& path : after) added += before.count(path) ? 0 : 1;
-                for (const std::string& path : before) gone += after.count(path) ? 0 : 1;
-                std::vector<std::string> parts;
-                if (models_checked_at != 0 && added > 0) parts.push_back(std::to_string(added) + " new");
-                if (models_checked_at != 0 && gone > 0) parts.push_back(std::to_string(gone) + " gone");
-                models_change = parts.empty() ? "nothing new" : join(parts, ", ");
-                models_checked_at = std::time(nullptr);
-            }
+            models_checked_at = std::time(nullptr);
+            companions = companion_files(files);
             local_models = files;
             profiles = read;
+            if (starting_path.empty() || !memory.usable()) memory = free;
             runtime_path = runtime;
             if (library) {
                 runtime_library_ = library;
@@ -2112,15 +2251,21 @@ void Controller::refresh_models(bool start_last_if_needed) {
                 runtime_library_path_.clear();
             }
             runtime_update = llama::update_for(runtime_path, llama::load_check(data_home()));
+            // A model whose program ended on its own is no longer loaded.
+            const bool own = endpoint && loaded_.find(*endpoint);
+            if (loaded_.drop_ended() && own && !loaded_.find(*endpoint)) show_in_use();
             auto listed = [&](const ModelEndpoint& wanted) { return std::any_of(found.begin(), found.end(), [&](const RunningServer& s) { return s.endpoint == wanted; }); };
-            if (endpoint && listed(*endpoint)) return;
+            if (endpoint && (loaded_.find(*endpoint) || listed(*endpoint))) return;
             // A model started meanwhile, or started at launch beside this scan, is not replaced.
-            if (!starting_path.empty() || !model_busy.empty()) return;
-            if (server_ && endpoint && *endpoint == server_->endpoint) return;
+            if (!starting_path.empty() || adopt_task_.busy()) return;
+            if (!loaded_.empty()) {
+                use_loaded(std::string(loaded_.all().back()->model.path));
+                return;
+            }
             const Preferences preferences = Preferences::load();
             if (adopted) {
                 endpoint = adopted->endpoint;
-                endpoint_name = adopted->name.empty() ? adopted->endpoint.model : adopted->endpoint.model + " (" + adopted->name + ")";
+                endpoint_name = adopted->endpoint.model;
                 // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
                 const bool recent = preferences.last_endpoint && *preferences.last_endpoint == adopted->endpoint;
                 notice.emit(model_words::picked(endpoint_name, recent ? model_words::kPickRecent : model_words::kPickRunning));
@@ -2132,10 +2277,8 @@ void Controller::refresh_models(bool start_last_if_needed) {
             if (start_last_if_needed && !runtime.empty() && found.empty() && load_failure.empty()) {
                 for (const LocalModel& model : files) {
                     if (model.path == preferences.last_model_path) {
-                        const LocalModel last = model;
-                        const int context = preferences.last_context;
-                        const bool cpu = preferences.last_cpu;
-                        post([this, last, context, cpu, cache = preferences.last_cache] { start_model(last, context, cpu, {}, false, cache); });
+                        const model_card::Settings settings{preferences.last_context, preferences.last_cpu, preferences.last_cache};
+                        post([this, last = model, settings] { start_model(last, settings); });
                         break;
                     }
                 }
@@ -2147,7 +2290,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
     scan_thread_ = std::thread([this, work, cancel, alive] {
         std::function<void()> done;
         try {
-            done = work([](const std::string&) {}, cancel);
+            done = work(cancel);
         } catch (const std::exception&) {
         }
         if (!*alive) return;
@@ -2163,9 +2306,27 @@ void Controller::refresh_models(bool start_last_if_needed) {
     changed.emit();
 }
 
-void Controller::start_model(const LocalModel& model, int context, bool cpu_only, std::string thinking_choice, bool remember, CachePlan cache) {
-    if (!testing_path.empty()) { notice.emit("Cancel the coding test before switching models."); return; }
-    if (!model_busy.empty() || download) return;
+void Controller::start_model(const LocalModel& model, model_card::Settings settings, bool alongside, bool remember) {
+    if (!testing_path.empty()) {
+        notice.emit("Cancel the coding test before switching models.");
+        return;
+    }
+    waiting_load_.reset();
+    const std::string name = model_card::display_name(model);
+    // Another load is on its way: the latest choice wins.
+    if (load_task_.busy()) {
+        next_load_ = [this, model, settings, alongside, remember] { start_model(model, settings, alongside, remember); };
+        load_task_.cancel->store(true);
+        return;
+    }
+    if (engine_task_.busy()) {
+        notice.emit("Load " + name + " again when llama.cpp is ready.");
+        return;
+    }
+    if (!model.startable()) {
+        notice.emit(name + " can't be loaded. " + model.verdict() + ".");
+        return;
+    }
     // Transformers weights run through Python, not llama.cpp.
     if (runtime_path.empty() && !model.transformers) {
         notice.emit("Install llama.cpp first; it runs GGUF models.");
@@ -2173,99 +2334,159 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
     }
     // Every load path checks first that this llama.cpp can run the model's architecture.
     if (const PickState pick = pick_state(model.path); pick.kind != PickState::Kind::Selectable) {
-        load_failure_model = model.name;
+        load_failure_model = name;
         load_failure = pick.kind == PickState::Kind::NeedsRuntime ? runtime_too_old_text(profiles.count(model.path) ? profiles.at(model.path).architecture : "") : pick.text;
         notice.emit(pick.text);
         changed.emit();
         return;
     }
-    const std::string runtime = runtime_path;
-    // The previous model is stopped first so two models never hold memory at once.
-    if (server_) {
-        if (endpoint && *endpoint == server_->endpoint) endpoint.reset();
-        server_.reset();
+    // A request keeps the model it started with until it ends: what would stop that model waits for it.
+    const ModelServer* replaced = alongside ? nullptr : loaded_.in_use();
+    const ModelServer* same = loaded_.find(model.path);
+    if ((replaced && answering(*replaced)) || (same && answering(*same))) {
+        waiting_load_ = WaitingLoad{model, settings, alongside, remember};
+        notice.emit(name + " loads when the running request ends.");
+        changed.emit();
+        return;
+    }
+    if (settings.context <= 0 && memory.usable()) settings = settings_for(model);
+    if (adopt_task_.busy()) adopt_task_.cancel->store(true);
+    // A connected server's model is used again when this one doesn't start.
+    const bool connected = endpoint && !loaded_.find(*endpoint);
+    const std::optional<ModelEndpoint> before = connected ? endpoint : std::nullopt;
+    const std::string before_name = endpoint_name;
+    if (image_ask() && replaced) paused_model_ = WaitingLoad{replaced->model, settings_of(*replaced), false, false};
+    // The one it replaces is stopped first, so both never hold memory at once.
+    loaded_.make_room(model.path, alongside);
+    forget_memory_reading();
+    if (!alongside || (endpoint && !connected && !loaded_.find(*endpoint))) {
+        endpoint.reset();
+        endpoint_name.clear();
     }
     starting_path = model.path;
     starting_stage = kStartStages[0];
+    starting = settings;
     load_failure.clear();
     load_failure_model.clear();
     load_percent = -1;
+    const std::string runtime = runtime_path;
     const auto alive = alive_;
-    model_task("Starting " + model.name + "…", [this, model, context, cpu_only, runtime, alive, thinking_choice, remember, cache](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    // Ends a load that did not finish: what still runs is used again.
+    auto gave_up = [this, before, before_name] {
+        starting_path.clear();
+        starting_stage.clear();
+        load_percent = -1;
+        held_message.clear();
+        test_after_load_.clear();
+        testing_status.clear();
+        if (!endpoint && before) {
+            endpoint = before;
+            endpoint_name = before_name;
+        } else if (!endpoint && loaded_.in_use()) {
+            show_in_use();
+        }
+        read_memory_now();
+        // The newer choice that cancelled this one starts now.
+        if (auto next = std::exchange(next_load_, nullptr)) {
+            next();
+        } else if (image_ask()) {
+            // The request still waits: the model it was using comes back for it.
+            if (endpoint) after_switch();
+            else if (const auto back = std::exchange(paused_model_, std::nullopt)) start_model(back->model, back->settings);
+            else answer_images(false);
+        }
+    };
+    run_task(load_task_, "Loading " + name, [=, this](const auto&, const CancelToken& cancel) -> std::function<void()> {
         std::shared_ptr<ModelServer> started;
-        // When the check began: the time to the ready reply is what In use calls "answered in".
-        auto checking = std::chrono::steady_clock::now();
         try {
-            started = ModelServer::start(model, runtime, context, cpu_only, [&](const std::string& line) {
-                if (line.empty()) return;
-                progress("Starting " + model.name + "… " + utf8_suffix(line, 90));
-                if (const int percent = mason::load_percent(line); percent >= 0 && *alive) post([this, percent] { load_percent = percent; changed.emit(); });
-            }, cancel, [this, alive, &checking](int stage) {
-                if (stage == 2) checking = std::chrono::steady_clock::now();
-                if (*alive) post([this, stage] { starting_stage = kStartStages[std::clamp(stage, 0, 3)]; changed.emit(); });
-            }, cache);
+            started = ModelServer::start(model, runtime, settings.context, settings.cpu, [&](const std::string& line) {
+                if (const int percent = mason::load_percent(line); percent >= 0 && *alive) post([this, percent] { load_percent = percent; });
+            }, cancel, [this, alive](int stage) {
+                if (*alive) post([this, stage] { if (!starting_path.empty()) starting_stage = kStartStages[std::clamp(stage, 0, 3)]; });
+            }, settings.cache);
         } catch (const Cancelled&) {
-            if (*alive) post([this] { starting_path.clear(); starting_stage.clear(); held_message.clear(); test_after_load_.clear(); pages_after_load_.clear(); });
-            throw;
+            return gave_up;
         } catch (const std::exception& error) {
             // The server it started has already stopped; the chip turns red with the reason.
-            const std::string reason = error.what(), name = model.name;
-            if (*alive) post([this, reason, name] {
-                starting_path.clear();
-                starting_stage.clear();
+            const std::string reason = error.what();
+            return [this, gave_up, reason, name] {
                 load_failure = reason;
                 load_failure_model = name;
-                test_after_load_.clear();
-                pages_after_load_.clear();
-                held_message.clear();
-            });
-            throw;
+                notice.emit(reason);
+                gave_up();
+            };
         }
-        const double answered = std::chrono::duration<double>(std::chrono::steady_clock::now() - checking).count();
-        return [this, started, model, answered, thinking_choice, remember] {
+        return [=, this] {
             starting_path.clear();
             starting_stage.clear();
             load_percent = -1;
-            ready_seconds = answered;
-            last_speed.reset();
-            // Replacing the previous server stops it.
-            server_ = started;
-            endpoint = started->endpoint;
-            endpoint_name = model.name;
+            loaded_.add(started, alongside);
+            // Beside a connected server's model, the one in use stays in use.
+            if (alongside && endpoint && !loaded_.find(*endpoint)) loaded_.use_none();
+            else show_in_use();
+            const bool in_use = loaded_.in_use() == started.get();
             Preferences preferences = Preferences::load();
-            preferences.last_endpoint = started->endpoint;
-            preferences.last_model_path = model.path;
-            preferences.last_context = started->context;
-            preferences.last_cpu = started->cpu_only;
-            preferences.last_cache = started->cache;
+            if (in_use) {
+                last_speed.reset();
+                preferences.last_endpoint = started->endpoint;
+                preferences.last_model_path = model.path;
+                preferences.last_context = started->context;
+                preferences.last_cpu = started->cpu_only;
+                preferences.last_cache = started->cache;
+            }
             if (remember) preferences.setups[model.path] = {started->context, started->cpu_only, started->cache};
             preferences.save();
-            if (!thinking_choice.empty()) set_thinking(model, thinking_choice);
-            model_ready_now();
+            if (in_use) model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
             if (!started->note.empty()) notice.emit(started->note);
-            // Asked for before the load: the coding test, or naming it the model that looks at pages.
+            // Asked for before the load: the coding test.
             if (test_after_load_ == model.path) {
                 test_after_load_.clear();
                 start_test_now(model);
             }
-            if (pages_after_load_ == model.path) {
-                pages_after_load_.clear();
-                try {
-                    roles::command("visual " + started->endpoint.url + " " + started->endpoint.model, data_home());
-                    notice.emit(model.name + " now looks at pages.");
-                } catch (const std::exception& error) {
-                    notice.emit(error.what());
-                }
-            }
-            post([this] { refresh_models(); });
+            after_switch();
+            read_memory_now();
+            refresh_models();
+            if (auto next = std::exchange(next_load_, nullptr)) next();
         };
     });
 }
 
+void Controller::start_waiting() {
+    if (!waiting_load_) return;
+    const WaitingLoad wanted = *waiting_load_;
+    if (const ModelServer* now = loaded_.in_use(); now && !wanted.alongside && answering(*now)) return;
+    if (const ModelServer* same = loaded_.find(wanted.model.path); same && answering(*same)) return;
+    start_model(wanted.model, wanted.settings, wanted.alongside, wanted.remember);
+}
+
+void Controller::unload(const std::string& path) {
+    const ModelServer* server = loaded_.find(path);
+    if (!server) return;
+    const std::string name = model_card::display_name(server->model);
+    if (!testing_path.empty() && testing_path == path) {
+        notice.emit("Cancel the coding test before unloading " + name + ".");
+        return;
+    }
+    if (answering(*server) || (running && run_endpoint_ == server->endpoint)) {
+        notice.emit(name + " is answering a request. Stop it or let it finish before you unload.");
+        return;
+    }
+    const bool in_use = loaded_.in_use() == server;
+    loaded_.unload(path);
+    forget_memory_reading();
+    if (in_use) {
+        show_in_use();
+        last_speed.reset();
+        if (endpoint) notice.emit(endpoint_name + " is in use now.");
+    }
+    read_memory_now();
+    changed.emit();
+}
+
 void Controller::trash_model(const LocalModel& model) {
-    if (server_ && server_->model.path == model.path) {
-        notice.emit("Stop " + model.name + " before moving it to the Trash.");
+    if (loaded_.find(model.path) || starting_path == model.path) {
+        notice.emit("Unload " + model_card::display_name(model) + " before moving it to the Trash.");
         return;
     }
     // Every part of a split model goes, and in the Hugging Face cache the stored file behind each link too.
@@ -2290,30 +2511,13 @@ void Controller::trash_model(const LocalModel& model) {
         g_object_unref(file);
     }
     notice.emit(problem.empty() ? "Moved " + model.name + " to the Trash." : model.name + " was not fully moved to the Trash: " + problem);
-    // Its download is forgotten too, so Downloads does not offer it again.
+    // Its download is forgotten too, so it is not offered again.
     try {
-        downloads::forget_files(paths, store_ ? store_->home() : data_home());
+        downloads::forget_files(paths, home());
     } catch (const std::exception&) {
     }
-    if (finished_download && std::find(paths.begin(), paths.end(), fs::path(finished_download->path)) != paths.end()) finished_download.reset();
     refresh_downloads();
     refresh_models();
-}
-
-void Controller::stop_server() {
-    if (!testing_path.empty()) { notice.emit("Cancel the coding test before unloading."); return; }
-    if (!server_) return;
-    if (endpoint && *endpoint == server_->endpoint) {
-        endpoint.reset();
-        endpoint_name.clear();
-    }
-    server_.reset();
-    changed.emit();
-    refresh_models();
-}
-
-void Controller::cancel_model_work() {
-    if (model_cancel_) model_cancel_->store(true);
 }
 
 void Controller::install_runtime() {
@@ -2322,7 +2526,7 @@ void Controller::install_runtime() {
         update_runtime();
         return;
     }
-    model_task("Finding the current llama.cpp release…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    run_task(engine_task_, "Finding the current llama.cpp release…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = llama::latest(cancel);
         const std::string path = llama::install(release, progress, cancel);
         return [this, path] {
@@ -2334,51 +2538,107 @@ void Controller::install_runtime() {
     });
 }
 
+// ---- models on Hugging Face ----------------------------------------------------------------------------------------
+
+double Controller::room_for_download() const {
+    const MemoryReading free = room().free_for("");
+    return std::max(0.0, free.free_bytes - std::max(0.5 * kGiB, free.total_bytes * 0.06));
+}
+
 void Controller::search(const std::string& query) {
     const std::string text = trim(query);
-    if (text.empty()) return;
-    repository.reset();
-    model_task("Searching Hugging Face…", [this, text](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        std::vector<HubModel> results = hub_search(text, cancel);
-        return [this, results] { search_results = results; suggestions.clear(); };
-    });
-}
-
-void Controller::inspect(const std::string& id) {
-    model_task("Reading " + id + "…", [this, id](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        HubRepository found = hub_inspect(id, cancel);
-        return [this, found] { repository = found; };
-    });
-}
-
-void Controller::suggest() {
-    model_task("Finding coding models that fit this computer…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        std::vector<HubSuggestion> picks = hub_suggestions(4, progress, cancel);
-        return [this, picks] {
-            suggestions = picks;
-            if (picks.empty()) notice.emit("No suggested coding model fits this computer's memory. Try a search.");
+    hub_wanted_ = text;
+    if (hub_task_.busy()) {
+        // The latest words win: the search under way stops and this one follows it.
+        if (text != hub_query) hub_task_.cancel->store(true);
+        return;
+    }
+    if (text == hub_query && hub_problem.empty()) return;
+    hub_query = text;
+    hub_found.clear();
+    hub_problem.clear();
+    if (text.empty()) {
+        changed.emit();
+        return;
+    }
+    const double usable = room_for_download();
+    const bool gpu = memory.gpu;
+    const auto alive = alive_;
+    run_task(hub_task_, "Searching Hugging Face", [this, text, usable, gpu, alive](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        std::string problem;
+        try {
+            int read = 0;
+            for (const HubModel& result : hub_search(text, cancel)) {
+                // Mason downloads GGUF files, and reads at most eight repositories for one search.
+                if (!result.is_gguf() || result.gated) continue;
+                if (++read > 8) break;
+                try {
+                    HubRepository repository = hub_inspect(result.id, cancel);
+                    if (!repository.entry.is_object()) repository.entry = result.entry;
+                    if (const auto found = models_view::found_on_hub(repository, usable, gpu); found && *alive) post([this, found, text] { if (hub_query == text) hub_found.push_back(*found); });
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (const std::exception&) {
+                    // One repository that can't be read does not stop the others.
+                }
+            }
+        } catch (const Cancelled&) {
+        } catch (const std::exception&) {
+            problem = "Hugging Face didn't answer. Check your connection and try again.";
+        }
+        return [this, text, problem] {
+            if (hub_wanted_ != text) search(hub_wanted_);
+            else hub_problem = problem;
         };
     });
 }
 
-void Controller::fetch(const HubBuild& build, const HubRepository& from, bool use_after, std::optional<HubBuild> companion) {
-    run_download(downloads::prepare(from, build, companion, use_after));
+void Controller::find_suggestions() {
+    if (hub_task_.busy() || suggestions_read_) return;
+    suggestions_read_ = true;
+    const double usable = room_for_download();
+    const bool gpu = memory.gpu;
+    run_task(hub_task_, "Finding models for this computer", [this, usable, gpu](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        std::vector<models_view::Found> found;
+        try {
+            for (const models_view::Pick& pick : models_view::choose_picks(models_view::load_candidates(progress, cancel), models_view::read_machine(), {}, {}, {}, "", {})) {
+                if (const auto item = models_view::found_on_hub(pick.repository, usable, gpu)) found.push_back(*item);
+                if (found.size() == 5) break;
+            }
+        } catch (const std::exception&) {
+            // Offline, or a search took over: the box still searches.
+        }
+        return [this, found] {
+            suggestions = found;
+            if (!hub_wanted_.empty()) search(hub_wanted_);
+        };
+    });
+}
+
+// ---- downloads -----------------------------------------------------------------------------------------------------
+
+void Controller::fetch(const models_view::Found& found) {
+    if (download) {
+        notice.emit("One download at a time. " + found.name + " can start when " + download->name + " is done.");
+        return;
+    }
+    run_download(downloads::prepare(found.repository, found.build, found.companion, false));
 }
 
 void Controller::run_download(const UnfinishedDownload& job) {
-    if (download || !model_busy.empty()) return;
+    if (download) return;
     const auto alive = alive_;
-    finished_download.reset();
-    // The strip shows it at once, before the first bytes arrive.
+    // It shows at once, before the first bytes arrive.
     DownloadState first;
-    first.title = first.name = job.name;
+    first.name = job.name;
     first.key = job.key();
     first.done = job.done();
     first.total = job.total();
     first.fraction = first.total > 0 ? static_cast<double>(first.done) / static_cast<double>(first.total) : 0;
     paused_downloads.erase(std::remove_if(paused_downloads.begin(), paused_downloads.end(), [&](const UnfinishedDownload& item) { return item.key() == job.key(); }), paused_downloads.end());
-    const fs::path home = store_ ? store_->home() : data_home();
-    model_task("Downloading " + job.name + "…", [this, job, alive, home](const auto&, const CancelToken& cancel) -> std::function<void()> {
+    const fs::path folder = home();
+    download = first;
+    run_task(download_task_, "Downloading " + job.name, [this, job, alive, folder](const auto&, const CancelToken& cancel) -> std::function<void()> {
         const auto began = std::chrono::steady_clock::now();
         const int64_t had = job.done();
         auto last = began - std::chrono::seconds(1);
@@ -2387,7 +2647,6 @@ void Controller::run_download(const UnfinishedDownload& job) {
             if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
             DownloadState state;
-            state.title = job.name;
             state.name = job.name;
             state.key = job.key();
             state.done = done;
@@ -2397,54 +2656,43 @@ void Controller::run_download(const UnfinishedDownload& job) {
             const double seconds = std::chrono::duration<double>(now - began).count();
             state.bytes_per_second = seconds > 1 ? static_cast<double>(std::max<int64_t>(0, state.done - had)) / seconds : 0;
             state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
-            state.detail = byte_text(state.done) + " of " + byte_text(all);
             post([this, state] {
-                const bool pausing = download && download->pausing;
+                if (!download) return;
+                const bool pausing = download->pausing;
                 download = state;
                 download->pausing = pausing;
-                changed.emit();
             });
         };
-        fs::path file;
         try {
-            file = downloads::run(job, report, cancel, home);
-        } catch (const DownloadPaused& paused) {
-            const std::string why = paused.what();
-            return [this, why] {
-                notice.emit(why);
+            downloads::run(job, report, cancel, folder);
+        } catch (const Cancelled&) {
+            return [this] {
+                download.reset();
                 refresh_downloads();
             };
-        } catch (const Cancelled&) {
-            return [this] { refresh_downloads(); };
         } catch (const std::exception& error) {
-            // It stays in Downloads as needing attention, with Retry.
-            const std::string why = error.what();
-            return [this, why] {
+            // Paused, or stopped by a problem: it stays in the list with Resume or Retry.
+            return [this, why = std::string(error.what())] {
+                download.reset();
                 notice.emit(why);
                 refresh_downloads();
             };
         }
-        const LocalModel model{file.stem().string(), file.string(), job.files.front().bytes, "Mason downloads"};
-        const bool use_after = job.use_after;
-        const std::string shown = job.name;
-        return [this, model, use_after, shown] {
-            notice.emit("Downloaded and verified " + model.name + ".");
-            finished_download = FinishedDownload{shown, model.path, std::chrono::steady_clock::now()};
+        return [this, name = job.name] {
+            download.reset();
+            notice.emit(name + " is downloaded and checked. Find it in Models.");
             refresh_downloads();
-            if (use_after && model.startable() && !runtime_path.empty()) post([this, model] { start_model(model); });
-            else post([this] { refresh_models(); });
+            refresh_models();
         };
     });
-    download = first;
-    changed.emit();
 }
 
 void Controller::refresh_downloads() {
     std::vector<UnfinishedDownload> found;
     try {
         // One whose files are all here already is done, not paused: it leaves the list.
-        downloads::prune(store_ ? store_->home() : data_home());
-        for (UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+        downloads::prune(home());
+        for (UnfinishedDownload& item : downloads::unfinished(home())) {
             if (download && item.key() == download->key) continue;
             found.push_back(std::move(item));
         }
@@ -2457,63 +2705,28 @@ void Controller::refresh_downloads() {
 void Controller::pause_download() {
     if (!download || download->pausing) return;
     download->pausing = true;
-    // The download stops within a second and keeps its partial file; the strip shows it paused.
-    downloads::request_stop(download->key, "pause", store_ ? store_->home() : data_home());
+    // The download stops within a second and keeps its partial file.
+    downloads::request_stop(download->key, "pause", home());
     changed.emit();
 }
 
 void Controller::resume_download(const std::string& key) {
-    for (const UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+    for (const UnfinishedDownload& item : downloads::unfinished(home())) {
         if (item.key() != key) continue;
-        if (item.running()) {
-            notice.emit(item.name + " is downloading in another Mason window.");
-            return;
-        }
-        run_download(item);
+        if (item.running()) notice.emit(item.name + " is downloading in another Mason window.");
+        else if (download) notice.emit("One download at a time. " + item.name + " can go on when " + download->name + " is done.");
+        else run_download(item);
         return;
     }
     refresh_downloads();
 }
 
 void Controller::cancel_download(const std::string& key) {
-    downloads::request_stop(key, "cancel", store_ ? store_->home() : data_home());
+    downloads::request_stop(key, "cancel", home());
     if (!download || download->key != key) refresh_downloads();
 }
 
-// ---- the Models page ---------------------------------------------------------------------------------------------
-
-void Controller::find_picks(bool again) {
-    model_task("Finding models for this PC…", [this, again](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        std::vector<models_view::Candidate> found = models_view::load_candidates(progress, cancel, again);
-        return [this, found] {
-            pick_candidates = found;
-            picks_searched = true;
-            if (found.empty()) notice.emit("Hugging Face listed no GGUF release that declares tool calls just now. Try Discover.");
-        };
-    });
-}
-
-void Controller::add_model_folder(const std::string& path) {
-    if (path.empty()) return;
-    Preferences preferences = Preferences::load();
-    if (std::find(preferences.model_folders.begin(), preferences.model_folders.end(), path) == preferences.model_folders.end()) preferences.model_folders.push_back(path);
-    preferences.save();
-    refresh_models();
-}
-
-std::string Controller::thinking(const LocalModel& model) const {
-    const fs::path home = store_ ? store_->home() : data_home();
-    return models_view::thinking_choice(model.path, models_view::declares_thinking(abilities::known(model, home)), home);
-}
-
-void Controller::set_thinking(const LocalModel& model, const std::string& choice) {
-    try {
-        models_view::save_thinking(model.path, choice, store_ ? store_->home() : data_home());
-    } catch (const std::exception& error) {
-        notice.emit(error.what());
-    }
-    changed.emit();
-}
+// ---- trying a model ------------------------------------------------------------------------------------------------
 
 void Controller::test_speed() {
     if (!endpoint || speed_testing) return;
@@ -2523,7 +2736,6 @@ void Controller::test_speed() {
     const auto alive = alive_;
     speed_thread_ = std::thread([this, target, alive] {
         SpeedReading reading;
-        reading.model = target.model;
         std::string failure;
         try {
             OpenAIClient client(target);
@@ -2542,39 +2754,46 @@ void Controller::test_speed() {
             failure = error.what();
         }
         if (!*alive) return;
-        post([this, alive, reading, failure] {
-            if (!*alive) return;
+        post([this, reading, failure, target] {
             speed_testing = false;
-            if (failure.empty()) last_speed = reading;
-            else notice.emit("Test speed: " + failure);
-            changed.emit();
+            if (!failure.empty()) notice.emit("Test speed: " + failure);
+            else if (endpoint && *endpoint == target) last_speed = reading;
         });
     });
     changed.emit();
 }
 
 void Controller::run_test(const LocalModel& model) {
-    if (!testing_path.empty() || !model_busy.empty() || download || running) return;
-    // The model in use is tested as it is; another is loaded first, then tested.
-    if (server_ && server_->model.path == model.path && endpoint && *endpoint == server_->endpoint) {
+    if (!testing_path.empty() || load_task_.busy()) return;
+    if (running) {
+        notice.emit("The coding test can start when the running request ends.");
+        return;
+    }
+    // A loaded model is tested as it is; another is loaded first, then tested.
+    if (loaded_.find(model.path)) {
+        use_loaded(model.path);
         start_test_now(model);
         return;
     }
     test_after_load_ = model.path;
-    testing_status = "Loading " + model.name;
+    testing_status = "Loading " + model_card::display_name(model);
     start_model(model);
-    if (starting_path != model.path) { test_after_load_.clear(); testing_status.clear(); }
+    if (starting_path != model.path) {
+        test_after_load_.clear();
+        testing_status.clear();
+    }
     changed.emit();
 }
 
 void Controller::start_test_now(const LocalModel& model) {
-    if (!server_ || server_->model.path != model.path || !endpoint || !(*endpoint == server_->endpoint) || !testing_path.empty()) return;
+    const ModelServer* now = loaded_.in_use();
+    if (!now || now->model.path != model.path || !testing_path.empty()) return;
     if (test_thread_.joinable()) test_thread_.join();
     testing_path = model.path;
     testing_status = "Starting the test";
     test_cancel_ = make_cancel();
     const CancelToken cancel = test_cancel_;
-    const ModelEndpoint target = *endpoint;
+    const ModelEndpoint target = now->endpoint;
     const auto alive = alive_;
     const fs::path home_folder = data_home();
     test_thread_ = std::thread([this, model, target, cancel, alive, home_folder] {
@@ -2583,21 +2802,20 @@ void Controller::start_test_now(const LocalModel& model) {
         try {
             OpenAIClient client(target);
             result = model_test::run(client, abilities::key_of_file(model.path), model.name, home_folder, [this, alive](const std::string& status) {
-                if (*alive) post([this, status] { testing_status = status; changed.emit(); });
+                if (*alive) post([this, status] { testing_status = status; });
             }, cancel);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             failure = error.what();
         }
         if (!*alive) return;
-        post([this, alive, failure, result, name = model.name] {
-            if (!*alive) return;
+        post([this, failure, result, name = model.name] {
             testing_path.clear();
             testing_status.clear();
             if (!failure.empty()) notice.emit(failure);
             else if (result) notice.emit(name + " · " + models_view::test_finished(*result) + " · " + models_view::test_tests(*result) +
                 (result->failed_scenarios.empty() ? "" : " · Failed: " + join(result->failed_scenarios, ", ")));
-            changed.emit();
+            start_waiting();
         });
     });
     changed.emit();
@@ -2605,20 +2823,34 @@ void Controller::start_test_now(const LocalModel& model) {
 
 void Controller::cancel_test() {
     if (test_cancel_) test_cancel_->store(true);
-    test_after_load_.clear();
+    if (!test_after_load_.empty()) cancel_load();
 }
 
-void Controller::use_for_pages(const LocalModel& model) {
-    if (server_ && server_->model.path == model.path) {
-        try {
-            notice.emit(roles::command("visual " + server_->endpoint.url + " " + server_->endpoint.model, data_home()));
-        } catch (const std::exception& error) {
-            notice.emit(error.what());
-        }
+// ---- a model that can't read images --------------------------------------------------------------------------------
+
+std::optional<model_card::ImageModel> Controller::image_model() const { return model_card::image_model(local_models, profiles, room(), home()); }
+
+void Controller::switch_for_images() {
+    if (!image_ask()) return;
+    const std::optional<model_card::ImageModel> found = image_model();
+    if (!found) return;
+    if (found->loaded) {
+        use_loaded(found->model.path);
         return;
     }
-    pages_after_load_ = model.path;
-    start_model(model);
+    // The size the card named, unless this model has settings of its own that Mason remembers.
+    const bool has_own = Preferences::load().setups.count(found->model.path) > 0;
+    start_model(found->model, has_own ? settings_for(found->model) : model_card::Settings{found->context, false, {}});
+}
+
+void Controller::answer_images(bool switched) {
+    if (!image_ask()) return;
+    if (switched && endpoint && approval->switched) {
+        *approval->switched = *endpoint;
+        run_endpoint_ = *endpoint;
+    }
+    paused_model_.reset();
+    answer(true);
 }
 
 }  // namespace mason::app

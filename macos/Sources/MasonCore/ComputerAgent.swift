@@ -272,21 +272,14 @@ extension Agent {
         return file.path
     }
 
-    /// The picture as the model gets it: the PNG itself for a model that reads images; otherwise what the visual model
-    /// says it shows and the controls of the app with focus.
-    func deliver(_ shot: ComputerShot, desktop: ComputerDesktop, settings: ComputerUseSettings, session: Session) async -> String {
-        if await readsImages() {
+    /// The picture as the model gets it: the PNG itself for a model that reads images; otherwise the controls of the
+    /// app with focus.
+    func deliver(_ shot: ComputerShot, desktop: ComputerDesktop, settings: ComputerUseSettings, session: inout Session) async -> String {
+        if await seesImages(.window, session: &session) {
             stepImages.append((path: Agent.screenshotImage, url: "data:image/png;base64," + shot.png.base64EncodedString()))
             return "The screenshot follows as an image."
         }
-        var parts: [String] = []
-        if let seer = seer ?? Roles.load(home: home).visual.map({ VisualRoleSeer($0) }) {
-            emit(.status("Looking at the screen"))
-            do { parts.append("What the screen shows (from the visual model):\n" + (try await seer.describe(shot))) }
-            catch { parts.append("The visual model could not describe the screen: \((error as? MasonError)?.description ?? error.localizedDescription)") }
-        } else {
-            parts.append("No visual model is set (/roles visual), so the screen cannot be described. Use app_find and app_act, and keys; a coordinate can come from app_find's centres.")
-        }
+        var parts = [ComputerWords.cannotSee]
         if let front = desktop.frontApp(), ComputerAllow.permits(front.id, session: session.id, settings: settings), let controls = try? desktop.controls(front) {
             computerRun.controls = controls; computerRun.controlsApp = front
             parts.append(ComputerControls.report(front.name, Array(controls.prefix(60)), fit: computerRun.fit))
@@ -299,7 +292,7 @@ extension Agent {
     func runComputer(_ arguments: [String: Any], desktop: ComputerDesktop, settings: ComputerUseSettings, session: inout Session) async throws -> (Activity.State, String) {
         let plan = AccessLevel.of(session) == .plan
         // Every action is checked against the schema before any is done (§5).
-        let actions = try ComputerActions.parse(arguments, targets: !(await readsImages()), plan: plan)
+        let actions = try ComputerActions.parse(arguments, plan: plan)
         if !computerRun.started || !ComputerLock.holds(home: home, session: session.id) {
             guard await takeComputer(session: &session) else {
                 computerSteps = [ComputerStep(line: ComputerReport.refused(ComputerWords.busy), ok: false)]
@@ -376,7 +369,7 @@ extension Agent {
             let open = desktop.runningApps().map(\.name).sorted()
             tail.append("No app is allowed yet, so the screenshot shows none. Call request_app_access first." + (open.isEmpty ? "" : " Open apps: " + open.prefix(30).joined(separator: ", ") + "."))
         }
-        if let picture { tail.append(await deliver(picture, desktop: desktop, settings: settings, session: session)) }
+        if let picture { tail.append(await deliver(picture, desktop: desktop, settings: settings, session: &session)) }
         computerSteps = steps
         return (failed ? .failed : .completed, (lines + tail).joined(separator: "\n"))
     }
@@ -461,16 +454,9 @@ extension Agent {
             return ActionDone(app: app.name, step: line(app.name, nil))
         }
 
-        // Pointer actions: the point is in the latest screenshot; a description is found by the visual model.
+        // Pointer actions: the point is in the latest screenshot.
         guard let shot = computerRun.lastShot else { throw ComputerRefusal("Take a screenshot first, then use its coordinates.") }
         var point = action.point
-        if point == nil, let target = action.target {
-            guard let seer = seer ?? Roles.load(home: home).visual.map({ VisualRoleSeer($0) }) else {
-                throw ComputerRefusal("No visual model is set to find “\(target)”. Use app_find for the control's centre.")
-            }
-            guard let found = try await seer.locate(target, in: shot) else { throw ComputerRefusal("The visual model did not find “\(target)” on the screen.") }
-            point = [found.x, found.y]
-        }
         if point == nil, action.action == "left_mouse_down" || action.action == "left_mouse_up" {
             let at = desktop.cursor()
             guard let here = fit.fromScreen(at.x, at.y) else { throw ComputerRefusal("The pointer is on another display.") }

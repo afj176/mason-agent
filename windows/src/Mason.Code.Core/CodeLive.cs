@@ -387,7 +387,7 @@ public static class CodeLiveLabels
             "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
             "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
-            "independent_source_review" => "Having the reviewer read the changes",
+            "independent_source_review" => "Reading the changes",
             "context_compaction" => "Compacting the conversation",
             CodeCompactionLine.ClearedTool => CodeCompactionLine.Cleared,
             "commit_run" => "Committing the run",

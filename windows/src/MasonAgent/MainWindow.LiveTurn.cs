@@ -265,5 +265,12 @@ public sealed partial class MainWindow
     }
 
     /// <summary>Runs on the UI thread: directly when already there, otherwise queued.</summary>
+    /// <summary>Runs async work on the window's thread and waits for it.</summary>
+    Task OnUiAsync(Func<Task> work)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async void Run() { try { await work(); done.TrySetResult(); } catch (OperationCanceledException e) { done.TrySetCanceled(e.CancellationToken); } catch (Exception e) { done.TrySetException(e); } }
+        OnUi(Run); return done.Task;
+    }
     void OnUi(Action action) { if (DispatcherQueue.HasThreadAccess) action(); else DispatcherQueue.TryEnqueue(() => action()); }
 }

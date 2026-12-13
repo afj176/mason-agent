@@ -48,7 +48,6 @@ public enum LiveWords {
     public static let writing = "Writing"
     /// The activity line's phase while a check runs; the check's own label is on its row.
     public static let checkingPhase = "Checking"
-    public static let reviewing = "Having the reviewer read the changes"
     public static let compacting = "Compacting the conversation"
 
     /// A finished row's words when they differ from the running ones: a written frame reads `Drew home.html`.

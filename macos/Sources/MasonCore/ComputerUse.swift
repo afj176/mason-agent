@@ -194,6 +194,7 @@ public enum ComputerWords {
     public static func clickOnly(_ app: String) -> String { "\(app) is click only: Mason can click and scroll there, not type." }
     public static let password = "Didn't type into a password box. Ask the user to type it, then continue."
     public static func elevated(_ app: String) -> String { "\(app) can't be used: it runs with administrator rights." }
+    public static let cannotSee = "This model can't read images, so it can't see the screenshot. Use app_find and app_act, and keys; a coordinate can come from app_find's centres."
     public static let masonItself = "Mason can't use its own window."
     public static func changed(_ x: Int, _ y: Int) -> String { "The screen changed under (\(x), \(y)). Take a new screenshot." }
     public static func outside(_ x: Int, _ y: Int) -> String { "(\(x), \(y)) is outside the screenshot." }
@@ -278,7 +279,6 @@ public enum ComputerTools {
                 "repeat": ["type": "integer", "minimum": 1, "maximum": 100],
                 "duration": ["type": "number", "minimum": 0, "maximum": 10],
                 "display": ["type": "integer"],
-                "target": ["type": "string"],
             ] as [String: Any],
             "required": ["action"],
             "additionalProperties": false,
@@ -316,13 +316,12 @@ public struct ComputerAction: Equatable {
     public var repeatCount: Int?
     public var duration: Double?
     public var display: Int?
-    public var target: String?
 
     public init(action: String, coordinate: [Int]? = nil, startCoordinate: [Int]? = nil, region: [Int]? = nil, modifiers: String? = nil, scrollDirection: String? = nil,
-                scrollAmount: Int? = nil, text: String? = nil, repeatCount: Int? = nil, duration: Double? = nil, display: Int? = nil, target: String? = nil) {
+                scrollAmount: Int? = nil, text: String? = nil, repeatCount: Int? = nil, duration: Double? = nil, display: Int? = nil) {
         self.action = action; self.coordinate = coordinate; self.startCoordinate = startCoordinate; self.region = region; self.modifiers = modifiers
         self.scrollDirection = scrollDirection; self.scrollAmount = scrollAmount; self.text = text; self.repeatCount = repeatCount; self.duration = duration
-        self.display = display; self.target = target
+        self.display = display
     }
 
     /// Actions that only look.
@@ -349,7 +348,6 @@ public struct ComputerAction: Equatable {
         case "switch_display": return "switch_display " + (display.map(String.init) ?? "")
         default:
             if let point = coordinate { return action + " (\(point[0]), \(point[1]))" }
-            if let target { return action + " “\(target.prefix(60))”" }
             return action
         }
     }
@@ -360,20 +358,19 @@ public enum ComputerActions {
     public static let typeLimit = 4000
 
     /// Reads the `actions` of a computer call, strictly: unknown actions or fields, missing fields and values out of
-    /// range are refused before anything is done. `target` is accepted in place of a coordinate only for a model that
-    /// does not read images; at Plan only looking is allowed.
-    public static func parse(_ arguments: [String: Any], targets: Bool, plan: Bool) throws -> [ComputerAction] {
+    /// range are refused before anything is done. At Plan only looking is allowed.
+    public static func parse(_ arguments: [String: Any], plan: Bool) throws -> [ComputerAction] {
         guard let list = arguments["actions"] as? [Any] else { throw MasonError("computer needs actions: a list of 1 to \(limit) actions.") }
         guard (1...limit).contains(list.count) else { throw MasonError("computer takes 1 to \(limit) actions; \(list.count) were sent.") }
         let extra = Set(arguments.keys).subtracting(["actions"])
         if let key = extra.sorted().first { throw MasonError("computer has no field \(key); send {\"actions\": [...]}.") }
         return try list.enumerated().map { index, item in
             guard let object = item as? [String: Any] else { throw MasonError("Action \(index + 1) is not an object.") }
-            return try one(object, number: index + 1, targets: targets, plan: plan)
+            return try one(object, number: index + 1, plan: plan)
         }
     }
 
-    static let fields: Set<String> = ["action", "coordinate", "start_coordinate", "region", "modifiers", "scroll_direction", "scroll_amount", "text", "repeat", "duration", "display", "target"]
+    static let fields: Set<String> = ["action", "coordinate", "start_coordinate", "region", "modifiers", "scroll_direction", "scroll_amount", "text", "repeat", "duration", "display"]
 
     static func integer(_ value: Any?) -> Int? {
         if let number = value as? Int { return number }
@@ -389,7 +386,7 @@ public enum ComputerActions {
         return nil
     }
 
-    static func one(_ object: [String: Any], number: Int, targets: Bool, plan: Bool) throws -> ComputerAction {
+    static func one(_ object: [String: Any], number: Int, plan: Bool) throws -> ComputerAction {
         func fail(_ text: String) -> MasonError { MasonError("Action \(number): \(text)") }
         if let key = Set(object.keys).subtracting(fields).sorted().first { throw fail("there is no field \(key).") }
         guard let name = object["action"] as? String else { throw fail("action is missing.") }
@@ -440,14 +437,9 @@ public enum ComputerActions {
             guard let display = integer(raw), display >= 1 else { throw fail("display is a number from 1.") }
             action.display = display
         }
-        if let raw = object["target"] {
-            guard let text = raw as? String, !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= 300 else { throw fail("target is a short description such as \"the Save button\".") }
-            guard targets else { throw fail("target is only for models that do not read images; give a coordinate from the screenshot.") }
-            action.target = text
-        }
         // What each action needs.
         let needsPoint: Set<String> = ["left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move", "scroll"]
-        if needsPoint.contains(name), action.coordinate == nil, action.target == nil { throw fail("\(name) needs a coordinate [x, y].") }
+        if needsPoint.contains(name), action.coordinate == nil { throw fail("\(name) needs a coordinate [x, y].") }
         if name == "left_click_drag", action.coordinate == nil || action.startCoordinate == nil { throw fail("left_click_drag needs start_coordinate and coordinate.") }
         if name == "zoom", action.region == nil { throw fail("zoom needs a region [x0, y0, x1, y1].") }
         if name == "scroll", action.scrollDirection == nil { throw fail("scroll needs a scroll_direction.") }
@@ -790,7 +782,7 @@ public enum ComputerReport {
 
     /// The thread's words for an action that was done (§11.4). `control` names what a click landed on.
     public static func step(_ action: ComputerAction, app: String?, control: String?) -> String {
-        let point = action.coordinate.map { "at (\($0[0]), \($0[1]))" } ?? action.target.map { "“\(clip($0, 40))”" } ?? ""
+        let point = action.coordinate.map { "at (\($0[0]), \($0[1]))" } ?? ""
         let what = control.map { $0 } ?? point
         switch action.action {
         case "screenshot": return "Took a screenshot"
@@ -823,59 +815,6 @@ public enum ComputerReport {
 
     /// A refusal as a step line.
     public static func refused(_ why: String) -> String { "✕ " + why }
-}
-
-// MARK: who looks at the screenshot for a model that does not read images (§1, C13)
-
-/// The Visual verifier role, asked about a screenshot with a JSON-schema answer.
-public protocol ComputerSeer {
-    /// What the screen shows, for a coding model that does not read images.
-    func describe(_ shot: ComputerShot) async throws -> String
-    /// The point of a described thing ("the blue Apply button") in screenshot pixels, or nil when it is not there.
-    func locate(_ target: String, in shot: ComputerShot) async throws -> (x: Int, y: Int)?
-}
-
-/// The visual model from /roles, over the OpenAI-compatible API, answering in a JSON schema (`response_format`).
-public struct VisualRoleSeer: ComputerSeer {
-    public let endpoint: ModelEndpoint
-    public init(_ endpoint: ModelEndpoint) { self.endpoint = endpoint }
-
-    static let describeSchema: [String: Any] = ["type": "object", "properties": ["description": ["type": "string"]], "required": ["description"], "additionalProperties": false]
-    static let locateSchema: [String: Any] = ["type": "object", "properties": ["found": ["type": "boolean"], "x": ["type": "integer"], "y": ["type": "integer"]],
-                                              "required": ["found", "x", "y"], "additionalProperties": false]
-
-    func ask(_ prompt: String, shot: ComputerShot, schema: [String: Any], name: String) async throws -> [String: Any] {
-        var request = URLRequest(url: try ModelEndpoint.validated(endpoint.url).appendingPathComponent("v1/chat/completions"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = 300
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
-        let content: [[String: Any]] = [["type": "text", "text": prompt], ["type": "image_url", "image_url": ["url": "data:image/png;base64," + shot.png.base64EncodedString()]]]
-        let body: [String: Any] = ["model": endpoint.model, "stream": false, "max_tokens": 700, "messages": [["role": "user", "content": content]],
-                                   "response_format": ["type": "json_schema", "json_schema": ["name": name, "strict": true, "schema": schema]]]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let data: Data
-        do { data = try await Net.data(request) } catch { throw MasonError("The visual model could not look at the screen: \(error)") }
-        let answer = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["choices"] as? [[String: Any]]
-        guard let text = (answer?.first?["message"] as? [String: Any])?["content"] as? String,
-              let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
-            throw MasonError("The visual model did not answer in the form asked for.")
-        }
-        return object
-    }
-
-    public func describe(_ shot: ComputerShot) async throws -> String {
-        let prompt = "This is a screenshot, \(shot.width) by \(shot.height) pixels, (0, 0) at the top left. Describe what is on screen for someone who cannot see it: the apps and windows, their titles, the controls and text that matter, and where they are in pixels."
-        let object = try await ask(prompt, shot: shot, schema: Self.describeSchema, name: "screen")
-        return String((object["description"] as? String ?? "").prefix(4000))
-    }
-
-    public func locate(_ target: String, in shot: ComputerShot) async throws -> (x: Int, y: Int)? {
-        let prompt = "This is a screenshot, \(shot.width) by \(shot.height) pixels, (0, 0) at the top left. Where is this: \(target)? Answer with its centre in pixels, or found false when it is not on screen."
-        let object = try await ask(prompt, shot: shot, schema: Self.locateSchema, name: "point")
-        guard object["found"] as? Bool == true, let x = ComputerActions.integer(object["x"]), let y = ComputerActions.integer(object["y"]) else { return nil }
-        return (x, y)
-    }
 }
 
 // MARK: what the platform does (macOS: Desktop.swift)

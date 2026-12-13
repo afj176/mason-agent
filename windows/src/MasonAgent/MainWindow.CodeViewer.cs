@@ -41,7 +41,6 @@ public sealed partial class MainWindow
             if(model.Kind=="delivery"){host.Content=DeliveryView(session,scope,entry,attach);return entry;}
             if (model.Kind == "harness") { host.Content=HarnessSettings(session,entry);return entry; }
             if (model.Kind == "experiment") { host.Content = ExperimentReview(session,scope,entry); return entry; }
-            if (model.Kind == "roles") { host.Content = ModelRolesView(session,entry); return entry; }
             if (model.Kind == "tasks") { host.Content = BackgroundTasksView(session,entry); return entry; }
             if (model.Kind == "run") { BackgroundRunViewer(model, entry, host, save, open); return entry; }
             if (model.Kind == "plan") { host.Content = BuildMilestoneViewer(session, scope, entry, open); return entry; }

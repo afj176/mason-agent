@@ -35,7 +35,6 @@ public enum ToolCatalogue {
         tool("suggest_note", "core", "Suggests a note about the project for you to keep"),
         tool("open_file", "core", "Shows you a file in the app at a line"),
         tool("find_symbol", "code", "Finds where a name is defined, used or tested, or a file's diagnostics"),
-        tool("semantic_search", "code", "Finds code by meaning with the embeddings server"),
         tool("git_status", "code", "Shows the Git branch and changed files"),
         tool("delegate_readonly", "code", "Asks a separate read-only context about a few files"),
         tool("delegate_task", "code", "Hands one task to a helper that may change only the files it names", changes: true),

@@ -31,6 +31,16 @@ static class ComputerUseChecks
         public Task<bool> ReadsImages(CancellationToken ct) => Task.FromResult(true);
     }
 
+    /// <summary>A model that can't read images until the user switches.</summary>
+    sealed class SwitchingModel(Func<int, CodeAction> next) : ICodeModel, ICodeImageReader
+    {
+        readonly StepModel inner = new(next);
+        public bool Sees;
+        public List<IReadOnlyList<CodeMessage>> Seen => inner.Seen;
+        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken ct) => inner.Next(messages, onMessage, ct);
+        public Task<bool> ReadsImages(CancellationToken ct) => Task.FromResult(Sees);
+    }
+
     sealed class Hidden(FakeHost host) : ICodeComputerHidden
     {
         public void Show(Func<CodeComputerTarget, bool> which) { }
@@ -156,7 +166,7 @@ static class ComputerUseChecks
             "screenshots are PNG with the right size and CRC");
 
         // ── Tiers (§4.2) ────────────────────────────────────────────────────────────────────────────────────
-        CodeComputerAction A(string action, string? modifiers = null) => new(action, [1, 1], null, null, modifiers, null, null, null, null, null, null, null);
+        CodeComputerAction A(string action, string? modifiers = null) => new(action, [1, 1], null, null, modifiers, null, null, null, null, null, null);
         check(CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("left_click")) && CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("scroll"))
             && !CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("type")) && !CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("right_click"))
             && !CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("left_click", "ctrl")) && !CodeComputer.TierAllows(CodeComputerTier.ClickOnly, A("left_click_drag")),
@@ -294,7 +304,7 @@ static class ComputerUseChecks
         check(CodeComputer.Summary(ordered.Activities) == ("Paint", 3, 0) && CodeComputerText.Used("Paint", 3) == "Used Paint · 3 steps", "the thread says Used Paint · 3 steps");
         check(CodeComputer.Count(ordered.Activities.First(a => a.Tool == "computer")) == (3, 0), "records count each action of a computer call");
         var told = orderedModel.Seen.Last().Last().Content;
-        check(told.Contains("Screen 1280×800 (display 1 of 1).") && told.Contains("No visual model is set"), "a model that does not read images gets the screen in words instead of the picture");
+        check(told.Contains("Screen 1280×800 (display 1 of 1).") && told.Contains("can't read images, so the screenshot"), "a model that does not read images gets the screen in words instead of the picture");
         check(host.Hid == hidBefore + 1 && host.Restored == restoredBefore + 1 && CodeComputer.Current(ordered.Id) == null && !CodeComputerLock.Holds(data, ordered.Id),
             "other apps are hidden while Mason works and shown again when it finishes; the lock and the strip end with the request");
 
@@ -306,6 +316,27 @@ static class ComputerUseChecks
         check(refusedSteps[1].State == CodeComputerStep.Failed && refusedSteps[1].Words.Contains(CodeComputerText.ClickOnly("Windows Terminal")) && refusedSteps[2].State == CodeComputerStep.NotRun && host.Sent.Count == 0,
             "typing in a click-only terminal is refused, and the actions after it are not run");
         host.Focus = FakeHost.Paint;
+
+        // models-page.md: a model that can't read images asks once a session; a switch carries the same request on.
+        async Task<(int Offers, bool Waited, SwitchingModel Model, CodeSession Session)> Offered(bool switches, bool unattended = false)
+        {
+            int offers = 0; bool waited = false;
+            var offered = Fresh(CodePermission.Auto); CodeComputerAllows.Allow(offered.Id, FakeHost.Paint.App);
+            var model = new SwitchingModel(i => i % 3 < 2 ? Tool("computer", Actions(new { action = "screenshot" })) : Done("Done."));
+            var engine = new CodeEngine(store, model, (_, _) => Task.FromResult(true), () => { })
+            {
+                ComputerHost = host, ComputerShots = shots, Unattended = unattended,
+                OfferImages = (s, _) => { offers++; waited = s.Detail == "Waiting for you"; model.Sees = switches; return Task.CompletedTask; }
+            };
+            await engine.Run(offered, "Look.", default);
+            await engine.Run(offered, "Look again.", default);
+            return (offers, waited, model, offered);
+        }
+        static bool Pictured(SwitchingModel m) => m.Seen.Any(messages => messages.Any(x => x.Images is { Count: > 0 }));
+        var kept = await Offered(false); var switched = await Offered(true); var alone = await Offered(true, unattended: true);
+        check(kept.Offers == 1 && kept.Waited && !Pictured(kept.Model) && kept.Session.Detail != "Waiting for you", "keeping going without images is asked once a session, and the request carries on in words");
+        check(switched.Offers == 1 && Pictured(switched.Model) && switched.Model.Seen[1].Any(x => x.Images is { Count: > 0 }), "after a switch the same request carries on with the picture it was about to look at");
+        check(alone.Offers == 0 && !Pictured(alone.Model), "a run nobody is watching never asks to switch models");
 
         async Task<CodeComputerStep> Refusal(Action arrange, object act, CodePermission level = CodePermission.Auto)
         {

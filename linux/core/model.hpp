@@ -169,14 +169,20 @@ public:
     explicit OpenAIClient(ModelEndpoint endpoint);
     std::string name() const override { return endpoint_.model; }
     const ModelEndpoint& endpoint() const { return endpoint_; }
+    /// Goes on with another model: what was learned about the last one's server is forgotten.
+    void use(ModelEndpoint endpoint);
     /// Extra fields for the request body, set by a caller that wants an output limit or a reasoning level.
     void set_extra_body(json fields) { extra_body_ = std::move(fields); }
     /// Adds fields to the extra body, keeping the ones already there (such as the generation settings).
     void add_extra_body(const json& fields) { extra_body_.update(fields); }
     const json& extra_body() const { return extra_body_; }
-    /// Thinking "On for planning only": each request says itself whether the model thinks (chat_template_kwargs
-    /// enable_thinking): on for Mason's planning calls (PlanningCall), off for tool-call steps. Not a server setting.
-    void set_thinking_for_planning(bool on) { thinking_for_planning_ = on; }
+    /// How much the model thinks, sent with every request: the fields of a level (chat::reasoning_body), or, with
+    /// `for_planning`, on for Mason's planning calls (PlanningCall) and off for tool-call steps. Not a server setting.
+    void set_thinking(json fields, bool for_planning) {
+        thinking_ = std::move(fields);
+        thinking_for_planning_ = for_planning;
+    }
+    const json& thinking() const { return thinking_; }
     bool thinking_for_planning() const { return thinking_for_planning_; }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                         const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override;
@@ -195,7 +201,7 @@ public:
 private:
     ModelEndpoint endpoint_;
     std::string base_;
-    json extra_body_ = json::object();
+    json extra_body_ = json::object(), thinking_ = json::object();
     bool thinking_for_planning_ = false;
     std::optional<int> window_;
     /// Set once the server rejected tools[]: tools then go as text (docs/design/agent-loop.md §4).
@@ -204,7 +210,7 @@ private:
 };
 
 /// While one lives on this thread, the requests it makes are Mason's planning calls: working out the checks and the
-/// plan before the work starts. With Thinking "On for planning only" the model thinks on these and not on tool-call steps.
+/// plan before the work starts. With Thinking on Auto the model thinks on these and not on tool-call steps.
 class PlanningCall {
 public:
     PlanningCall();
@@ -216,7 +222,7 @@ private:
 };
 bool in_planning_call();
 
-/// While one lives on this thread, Thinking "On for planning only" is decided once for the agent's request instead of
+/// While one lives on this thread, Thinking on Auto is decided once for the agent's request instead of
 /// per step (docs/design/harness-speed.md §1): the request's steps all send `think`, so the prompt the server cached
 /// does not change between steps. Mason's own planning calls (PlanningCall) still think.
 class RequestThinking {

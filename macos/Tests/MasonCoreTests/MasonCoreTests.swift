@@ -841,41 +841,6 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertThrowsError(try BackgroundTasks.status("../../etc", home: home), "an id is never a path")
     }
 
-    func testARoleCountsItsCallsWritesATraceAndIsChosenByCommand() async throws {
-        let trace = home.appendingPathComponent("traces")
-        let limited = RoleModel(ScriptedModel([ModelReply(text: "one"), ModelReply(text: "two"), ModelReply(text: "three")]), role: "reviewer", limit: 2, trace: trace)
-        let first = try await limited.complete(messages: [ChatMessage(role: "user", content: "Look")], tools: []) { _ in }
-        _ = try await limited.complete(messages: [ChatMessage(role: "user", content: "Again")], tools: []) { _ in }
-        XCTAssertEqual(first.text, "one")
-        do { _ = try await limited.complete(messages: [], tools: []) { _ in }; XCTFail("the third call is past the limit") } catch {}
-        let written = try FileManager.default.contentsOfDirectory(atPath: trace.path).sorted()
-        XCTAssertEqual(written.count, 2)
-        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: trace.appendingPathComponent(written[0]))) as? [String: Any])
-        XCTAssertEqual(record["role"] as? String, "reviewer")
-        XCTAssertEqual((record["reply"] as? [String: Any])?["text"] as? String, "one")
-        XCTAssertEqual(((record["messages"] as? [[String: Any]])?.first)?["content"] as? String, "Look")
-
-        XCTAssertTrue(try Roles.command("", home: home).contains("reviewer  the model doing the work"))
-        XCTAssertTrue(try Roles.command("reviewer http://127.0.0.1:8081 judge", home: home).contains("judge at http://127.0.0.1:8081"))
-        XCTAssertThrowsError(try Roles.command("visual http://example.com seer", home: home), "a role's model is on this computer, like any other")
-        _ = try Roles.command("limit 3", home: home)
-        _ = try Roles.command("trace \(trace.path)", home: home)
-        let roles = Roles.load(home: home)
-        XCTAssertEqual(roles.reviewer?.model, "judge")
-        XCTAssertEqual(roles.limit, 3)
-        let workspace = try Workspace(path: folder.path)
-        let main = ScriptedModel([ModelReply(text: "from the main model")])
-        XCTAssertEqual(Roles.reviewer(main: main, workspace: workspace, home: home).name, "judge", "the chosen reviewer reviews")
-        XCTAssertTrue(Roles.implementer(main, workspace: workspace, home: home) is RoleModel, "with tracing on, the working model is written down")
-        _ = try Roles.command("trace \(folder.appendingPathComponent("t").path)", home: home)
-        XCTAssertFalse(Roles.implementer(main, workspace: workspace, home: home) is RoleModel, "a trace folder inside the project is not used")
-        _ = try Roles.command("reviewer off", home: home)
-        _ = try Roles.command("trace off", home: home)
-        let fallback = Roles.reviewer(main: main, workspace: workspace, home: home)
-        let answer = try await fallback.complete(messages: [], tools: []) { _ in }
-        XCTAssertEqual(answer.text, "from the main model", "without a reviewer the main model reviews")
-    }
-
     func testTheWebsiteTabsPiecesAndTheToolsThatShowThingsToTheUser() async throws {
         let workspace = try Workspace(path: folder.path)
         try "<!doctype html><title>Shop</title><h1>Shop</h1><button id=\"add\">Add</button>".write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
@@ -1232,54 +1197,6 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(prose.contains("Here are the sales.") && !prose.contains("| Jan |") && prose.contains("| a | b |"), "the table's own lines are left out of the prose, and code is kept: " + prose)
     }
 
-    func testTheReviewerTakesPartInARequestAndADecisionCanBeComparedLater() async throws {
-        _ = try Roles.command("reviewer http://127.0.0.1:9 judge", home: home)
-        XCTAssertNotNil(Roles.load(home: home).reviewer)
-        // The reviewer here is the agent's own scripted model: the chosen endpoint has nothing listening, so the role falls back to it only when the client cannot be made. The request shows the order of calls.
-        let trace = home.appendingPathComponent("traces")
-        let recorded = RoleModel(ScriptedModel([call("read_file", ["path": "calc.py"])]), role: "implementer", trace: trace)
-        _ = try await recorded.complete(messages: [ChatMessage(role: "user", content: "Look at calc.py")], tools: Agent.tools) { _ in }
-        let file = trace.appendingPathComponent(try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: trace.path).first))
-        let same = try await Roles.compare(trace: file, model: ScriptedModel([call("read_file", ["path": "calc.py"])]))
-        XCTAssertEqual(same["same"] as? Bool, true)
-        let other = ScriptedModel([call("list_files", ["path": "."])])
-        let different = try await Roles.compare(trace: file, model: other)
-        XCTAssertEqual(different["same"] as? Bool, false)
-        XCTAssertEqual(different["sameTools"] as? Bool, false)
-        XCTAssertTrue(other.seenTools.first?.contains("read_file") ?? false, "the other model is offered the tools the first one had")
-        var lines: [String] = []
-        let code = await ScriptOperations.run(["compare-decision", "--trace", file.path], model: ScriptedModel([call("read_file", ["path": "calc.py"])])) { lines.append($0) }
-        XCTAssertEqual(code, 0)
-        XCTAssertTrue(lines.joined().contains("\"same\":true"), lines.joined())
-    }
-
-    func testAChosenReviewerReadsTheChangesBeforeARequestFinishes() async throws {
-        var (store, session) = try session(.auto)
-        let worker = ScriptedModel([
-            call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a * b\n"]),
-            ModelReply(text: "Done."),
-            call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a + b\n"]),
-            ModelReply(text: "Fixed after review."),
-        ])
-        let judge = ScriptedModel([ModelReply(text: #"[{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies instead of adding."}]"#)])
-        let agent = Agent(store: store, model: worker, approve: { _ in true }, emit: { _ in })
-        agent.reviewer = judge
-        await agent.run(&session, request: "Make add return the sum")
-        XCTAssertEqual(session.state, "Completed")
-        XCTAssertEqual(session.turns.last?.answer, "Fixed after review.")
-        XCTAssertEqual(judge.seen.count, 1, "the reviewer reads the changes once, not after every repair")
-        XCTAssertTrue(session.messages.contains { $0.role == "user" && $0.content.contains("A separate reviewer read your changes") && $0.content.contains("calc.py:2") && $0.content.contains("It multiplies instead of adding.") })
-        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def add(a, b):\n    return a + b\n")
-
-        // Outside Auto, and without a reviewer, a request finishes as before.
-        var (store2, plain) = try self.session(.workspaceEdits)
-        let quiet = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "notes.txt", "content": "x"]), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in })
-        quiet.reviewer = ScriptedModel([])
-        await quiet.run(&plain, request: "Write a note")
-        XCTAssertEqual(plain.state, "Completed")
-        XCTAssertEqual(plain.turns.last?.answer, "Done.")
-    }
-
     func testAnAfterPlanHookRunsBeforeTheModelIsAsked() async throws {
         func put(_ name: String, _ text: String) throws {
             let file = folder.appendingPathComponent(name)
@@ -1341,7 +1258,8 @@ final class MasonCoreTests: XCTestCase {
         let chats = try ChatStore(home: home)
         var conversation = try chats.create()
         XCTAssertTrue(Chat.extraBody(conversation).isEmpty, "nothing is added unless the user asked for it")
-        try Chat.configure(&conversation, reasoning: "low", maxTokens: 900, reference: "Refunds are allowed within 30 days.")
+        try Chat.configure(&conversation, maxTokens: 900, reference: "Refunds are allowed within 30 days.")
+        conversation.reasoning = "low"
         let body = Chat.extraBody(conversation)
         XCTAssertEqual(body["max_tokens"] as? Int, 900)
         XCTAssertEqual(body["thinking_budget_tokens"] as? Int, 512)
@@ -1349,13 +1267,13 @@ final class MasonCoreTests: XCTestCase {
         let model = ScriptedModel([ModelReply(text: "Within 30 days."), ModelReply(text: "Still 30 days.")])
         try await Chat.send(&conversation, text: "When can I get a refund?", model: model, store: chats) { _ in }
         XCTAssertTrue(model.seen[0].first?.content.contains("Refunds are allowed within 30 days.") ?? false, "the reference goes with the message")
-        try Chat.configure(&conversation, reasoning: "off", maxTokens: 0, reference: "")
+        try Chat.configure(&conversation, maxTokens: 0, reference: "")
+        conversation.reasoning = "off"
         XCTAssertEqual(Chat.extraBody(conversation)["reasoning_effort"] as? String, "none")
         XCTAssertNil(Chat.extraBody(conversation)["max_tokens"])
         try await Chat.send(&conversation, text: "And now?", model: model, store: chats) { _ in }
         XCTAssertFalse(model.seen[1].first?.content.contains("Refunds are allowed") ?? true, "a removed reference is no longer sent")
-        XCTAssertThrowsError(try Chat.configure(&conversation, reasoning: "extreme", maxTokens: 0, reference: ""))
-        XCTAssertThrowsError(try Chat.configure(&conversation, reasoning: "default", maxTokens: 3, reference: ""))
+        XCTAssertThrowsError(try Chat.configure(&conversation, maxTokens: 3, reference: ""))
         XCTAssertEqual(try ChatStore(home: home).conversations.first?.reasoning, "off", "the choice is kept with the conversation")
     }
 
@@ -1674,19 +1592,14 @@ final class ModelTests: XCTestCase {
             try Data(count: name.contains("stub") ? 10 : 1_100_000).write(to: file)
         }
         let models = ModelLibrary.scan([(name: "Test", url: root)])
-        XCTAssertEqual(models.map(\.name), ["Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8"])
-        XCTAssertEqual(models.map(\.role), [.coding, .coding, .vision, .projector, .embeddings])
+        XCTAssertEqual(models.map(\.name), ["Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8", "stub"])
+        XCTAssertEqual(models.map(\.role), [.coding, .coding, .vision, .projector, .embeddings, .other], "a file too small to be a model is listed too")
         XCTAssertTrue(models.allSatisfy { !$0.verdict.isEmpty })
     }
 
-    func testMemoryFitAndSuggestedBuild() {
+    func testMemoryBudgetAndQuantNames() {
         let budget = MemoryFit.budgetBytes
         XCTAssertGreaterThan(budget, 0)
-        let repository = HubRepository(id: "a/b", revision: String(repeating: "a", count: 40), license: "mit", gated: false, builds: [
-            HubBuild(file: "m-Q8_0.gguf", bytes: 400 << 30, sha256: ""), HubBuild(file: "m-Q4_K_M.gguf", bytes: 1 << 20, sha256: ""), HubBuild(file: "mmproj-Q8_0.gguf", bytes: 1 << 20, sha256: ""),
-        ])
-        XCTAssertEqual(repository.suggested(budget: 8 << 30)?.file, "m-Q4_K_M.gguf", "the best quality that fits wins, and projectors are not suggested")
-        XCTAssertNil(repository.suggested(budget: 1 << 20))
         XCTAssertEqual(HubBuild(file: "x.Q5_K_M.gguf", bytes: 1, sha256: "").quant, "Q5_K_M")
     }
 
@@ -1695,7 +1608,7 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(model("Qwen/Coder-GGUF", ["gguf"], "text-generation").verdict.hasPrefix("Coding agent · GGUF"))
         XCTAssertTrue(model("a/sdxl", [], "text-to-image").verdict.hasPrefix("Not used by the agent"))
         XCTAssertTrue(model("a/coder", ["safetensors"], "text-generation").verdict.contains("look for a GGUF build"))
-        XCTAssertTrue(model("nomic/embed-GGUF", ["gguf"], "feature-extraction").verdict.hasPrefix("Code search"))
+        XCTAssertTrue(model("nomic/embed-GGUF", ["gguf"], "feature-extraction").verdict.hasPrefix("Embeddings"))
         XCTAssertThrowsError(try Hub.checked("../etc"))
     }
 }
@@ -1974,19 +1887,6 @@ final class ChatTests: XCTestCase {
     }
 }
 
-/// Embeds text as counts of a few known words, so ranking is predictable.
-struct WordModels: SemanticModels {
-    static let words = ["invoice", "total", "tax", "login", "password", "color"]
-    let identity = "words"
-    var canRerank = false
-    var calls = Counter()
-    final class Counter { var texts = 0 }
-    func embed(_ texts: [String]) async throws -> [[Float]] {
-        calls.texts += texts.count
-        return texts.map { text in WordModels.words.map { word in Float(text.lowercased().components(separatedBy: word).count - 1) } + [0.01] }
-    }
-    func rerank(_ query: String, documents: [String]) async throws -> [Double] { documents.map { $0.contains("File: auth.py") ? 9 : 0 } }
-}
 
 final class PlanningTests: XCTestCase {
     var folder: URL!
@@ -2077,7 +1977,7 @@ final class PlanningTests: XCTestCase {
         XCTAssertEqual(try SessionStore(home: home).sessions.first?.milestones?.first?.title, "Docs", "the plan is saved with the session")
     }
 
-    func testTheTypedFormsOfCommentsMilestonesAndEmbeddings() async throws {
+    func testTheTypedFormsOfCommentsAndMilestones() async throws {
         let workspace = try Workspace(path: folder.path)
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: workspace.root.path, permission: .reviewEdits)
@@ -2106,58 +2006,6 @@ final class PlanningTests: XCTestCase {
         said = try await Milestones.command("remove 1", workspace: workspace, session: &session, home: home)
         XCTAssertEqual(session.milestones?.map(\.title), ["Documented"])
         XCTAssertEqual(session.milestones?.first?.dependsOn, [])
-
-        said = try await EmbeddingSettings.command("", home: home)
-        XCTAssertTrue(said.hasPrefix("Code search by meaning is off"))
-        await XCTAssertThrowsErrorAsync(try await EmbeddingSettings.command("http://example.com/ m", home: home), "only servers on this computer")
-        said = try await EmbeddingSettings.command("http://127.0.0.1:9/ embed", home: home)
-        said = try await EmbeddingSettings.command("rerank http://127.0.0.1:9/ ranker", home: home)
-        XCTAssertEqual(EmbeddingSettings.load(home: home), EmbeddingSettings(url: "http://127.0.0.1:9/", model: "embed", rerankUrl: "http://127.0.0.1:9/", rerankModel: "ranker"))
-        await XCTAssertThrowsErrorAsync(try await EmbeddingSettings.command("test", home: home), "nothing answers on that port")
-        said = try await EmbeddingSettings.command("off", home: home)
-        XCTAssertNil(EmbeddingSettings.load(home: home))
-    }
-
-    func testCodeIsFoundByMeaningWithEachPassageEmbeddedOnce() async throws {
-        let workspace = try Workspace(path: folder.path)
-        try write("billing.py", "def invoice_total(items):\n    # the invoice total with tax\n    return sum(items) * 1.2\n")
-        try write("auth.py", "def login(user, password):\n    # check the password for a login\n    return user == 'ada'\n")
-        try FileManager.default.createDirectory(at: folder.appendingPathComponent("node_modules/x"), withIntermediateDirectories: true)
-        try write("node_modules/x/invoice.js", "function invoice() { return 'invoice invoice invoice total total'; }\n")
-        try write("logo.png", "invoice total invoice total invoice total")
-        let models = WordModels()
-        let result = try await SemanticSearch.search(workspace, models: models, query: "where is the invoice total and tax worked out")
-        XCTAssertEqual(result.hits.first?.path, "billing.py")
-        XCTAssertEqual(result.hits.first?.startLine, 1)
-        XCTAssertFalse(result.hits.contains { $0.path.contains("node_modules") || $0.path.hasSuffix(".png") })
-        XCTAssertEqual(result.files, 3)
-        XCTAssertTrue(result.report.contains("billing.py lines 1–") && result.report.contains("invoice_total"), result.report)
-        let first = models.calls.texts
-        _ = try await SemanticSearch.search(workspace, models: models, query: "login")
-        XCTAssertEqual(models.calls.texts, first + 1, "only the new question is embedded the second time")
-        var reranking = models
-        reranking.canRerank = true
-        let reordered = try await SemanticSearch.search(workspace, models: reranking, query: "invoice total")
-        XCTAssertTrue(reordered.reranked)
-        XCTAssertEqual(reordered.hits.first?.path, "auth.py", "the reranker's order wins")
-        XCTAssertEqual(SemanticSearch.chunks(path: "a.py", content: (1...100).map { "line number \($0)" }.joined(separator: "\n")).map(\.start), [1, 33, 65])
-
-        // The tool is offered only when an embeddings server is chosen, and the agent can call it.
-        let store = try SessionStore(home: home)
-        var session = try store.create(workspace: workspace.root.path, permission: .readOnly)
-        XCTAssertFalse(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "semantic_search" })
-        XCTAssertNil(EmbeddingSettings.load(home: home))
-        XCTAssertThrowsError(try EmbeddingSettings.save(EmbeddingSettings(url: "ftp://x", model: "m"), home: home))
-        try EmbeddingSettings.save(EmbeddingSettings(url: "http://127.0.0.1:9/", model: "embed"), home: home)
-        XCTAssertEqual(EmbeddingSettings.load(home: home)?.model, "embed")
-        try EmbeddingSettings.save(nil, home: home)
-        XCTAssertNil(EmbeddingSettings.load(home: home))
-        let model = ScriptedModel([call("semantic_search", ["query": "invoice total", "path": "."]), ModelReply(text: "Found.")])
-        let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.semantic = models
-        await agent.run(&session, request: "Where are totals?")
-        XCTAssertEqual(session.activities.first?.state, .completed)
-        XCTAssertTrue(session.activities.first?.result.contains("billing.py lines") ?? false)
     }
 }
 
@@ -2926,7 +2774,7 @@ final class TransformersTests: XCTestCase {
         let model = listed[0]
         XCTAssertTrue(model.transformers && model.startable)
         XCTAssertEqual(model.bytes, 4096)
-        XCTAssertEqual(model.verdict, "Coding agent · Transformers weights · runs through Python with PyTorch")
+        XCTAssertEqual(model.verdict, "Transformers weights · runs through Python with PyTorch")
         XCTAssertThrowsError(try TransformersRuntime.model(at: base.path), "a folder without weights is not a model")
         XCTAssertEqual(try TransformersRuntime.model(at: folder.path).name, "acme/tiny-coder")
 

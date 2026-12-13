@@ -349,7 +349,7 @@ public sealed partial class MainWindow
             grid.Children.Add(mark); Grid.SetColumn(words, 1); grid.Children.Add(words); Grid.SetColumn(pill, 2); grid.Children.Add(pill);
             body.Children.Add(ChatSurface(grid, new Thickness(12, 10, 12, 10)));
         }
-        body.Children.Add(Row(CodeLink("Open plan & repository map", (_, _) => open("plan", "")), CodeLink("Model roles & decisions", (_, _) => open("roles", ""))));
+        body.Children.Add(CodeLink("Open plan & repository map", (_, _) => open("plan", "")));
     }
 
     static void ReceiptLens(CodeSession session, StackPanel body, Action<string, string> open)

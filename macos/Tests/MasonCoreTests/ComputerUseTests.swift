@@ -86,14 +86,6 @@ final class FakeComputer: ComputerDesktop {
     func watchEscape(_ pressed: @escaping () -> Void) -> () -> Void { escape = pressed; watching = true; return { [weak self] in self?.watching = false } }
 }
 
-/// Answers for the visual model from a script.
-final class FakeSeer: ComputerSeer {
-    var described = 0
-    var located: [String] = []
-    func describe(_ shot: ComputerShot) async throws -> String { described += 1; return "A drawing app with a blank canvas and a Save button." }
-    func locate(_ target: String, in shot: ComputerShot) async throws -> (x: Int, y: Int)? { located.append(target); return target.contains("missing") ? nil : (115, 44) }
-}
-
 func callJSON(_ name: String, _ arguments: [String: Any]) -> ModelReply {
     let json = String(decoding: try! JSONSerialization.data(withJSONObject: arguments), as: UTF8.self)
     return ModelReply(toolCalls: [ToolCall(id: UUID().uuidString, name: name, arguments: json)])
@@ -175,11 +167,11 @@ final class ComputerUseTests: XCTestCase {
     func testActionsAreCheckedAgainstTheSchemaBeforeAnythingIsDone() throws {
         let parsed = try ComputerActions.parse(["actions": [["action": "left_click", "coordinate": [412, 300]], ["action": "type", "text": "hi"], ["action": "key", "text": "ctrl+s"],
                                                             ["action": "scroll", "coordinate": [5, 5], "scroll_direction": "down", "scroll_amount": 3], ["action": "wait"]]],
-                                               targets: false, plan: false)
+                                               plan: false)
         XCTAssertEqual(parsed.map(\.action), ["left_click", "type", "key", "scroll", "wait"])
         XCTAssertEqual(parsed[4].duration, 1, "wait waits a second by default")
-        func refused(_ list: [[String: Any]], targets: Bool = false, plan: Bool = false, _ words: String, file: StaticString = #filePath, line: UInt = #line) {
-            XCTAssertThrowsError(try ComputerActions.parse(["actions": list], targets: targets, plan: plan), file: file, line: line) { error in
+        func refused(_ list: [[String: Any]], plan: Bool = false, _ words: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try ComputerActions.parse(["actions": list], plan: plan), file: file, line: line) { error in
                 XCTAssertTrue("\(error)".contains(words), "\(error)", file: file, line: line)
             }
         }
@@ -195,10 +187,9 @@ final class ComputerUseTests: XCTestCase {
         refused([["action": "type", "text": String(repeating: "a", count: 4001)]], "4,000")
         refused([["action": "hold_key", "text": "shift", "duration": 11]], "0 to 10")
         refused([["action": "zoom", "region": [10, 10, 5, 20]]], "below and right")
-        refused([["action": "left_click", "target": "the Save button"]], "only for models that do not read images")
+        refused([["action": "left_click", "target": "the Save button"]], "no field target")
         refused([["action": "left_click", "coordinate": [1, 1]]], plan: true, "At Plan")
-        XCTAssertEqual(try ComputerActions.parse(["actions": [["action": "left_click", "target": "the Save button"]]], targets: true, plan: false)[0].target, "the Save button")
-        XCTAssertEqual(try ComputerActions.parse(["actions": [["action": "zoom", "region": [0, 0, 10, 10]]]], targets: false, plan: true).count, 1)
+        XCTAssertEqual(try ComputerActions.parse(["actions": [["action": "zoom", "region": [0, 0, 10, 10]]]], plan: true).count, 1)
     }
 
     func testKeyNamesAreTheSameEverywhere() throws {
@@ -454,23 +445,18 @@ final class ComputerUseTests: XCTestCase {
         XCTAssertTrue(session.activities[1].result.hasPrefix("1. screenshot: done"), "Stop it and continue takes the computer over")
     }
 
-    func testAModelThatDoesNotReadImagesGetsTheVisualModelsWordsAndMayNameATarget() async throws {
+    func testAModelThatDoesNotReadImagesIsToldSoAndStillGetsTheControls() async throws {
         try ComputerUseSettings.update(home: home) { $0.enabled = true; $0.alwaysAllow(FakeComputer.paint.ref) }
         var (store, session) = try makeSession(.auto)
-        let fake = FakeComputer(), asked = Box2<[ApprovalRequest]>([]), seer = FakeSeer()
-        let (agent, model) = agent(store, [actions([["action": "screenshot"]]), actions([["action": "left_click", "target": "the Save button"]]),
-                                           actions([["action": "left_click", "target": "the missing thing"]]), ModelReply(text: "Saved.")], fake: fake, images: false, asked: asked)
-        agent.seer = seer
+        let fake = FakeComputer(), asked = Box2<[ApprovalRequest]>([])
+        let (agent, model) = agent(store, [actions([["action": "screenshot"]]), callJSON("app_act", ["id": "c1", "operation": "press"]), ModelReply(text: "Saved.")],
+                                   fake: fake, images: false, asked: asked)
         await agent.run(&session, request: "Save the drawing")
-        XCTAssertTrue(session.activities[0].result.contains("What the screen shows (from the visual model):\nA drawing app with a blank canvas and a Save button."))
+        XCTAssertTrue(session.activities[0].result.contains(ComputerWords.cannotSee), session.activities[0].result)
         XCTAssertTrue(session.activities[0].result.contains("c1 · button · Save  [press]  at (115, 44)"), session.activities[0].result)
         XCTAssertFalse(session.activities[0].result.contains("hunter2"), "a password field's value is never shown")
-        XCTAssertTrue(session.activities[1].result.hasPrefix("1. left_click “the Save button” in Paint: done"), session.activities[1].result)
-        XCTAssertEqual(fake.done.first, "left×1 129,50")
-        XCTAssertEqual(session.activities[1].computer?.first?.line, "Clicked Save", "the step names the control under the point")
-        XCTAssertTrue(session.activities[2].result.contains("The visual model did not find “the missing thing” on the screen."))
+        XCTAssertEqual(fake.done, ["press c1 "])
         XCTAssertTrue(model.seen.allSatisfy { $0.allSatisfy { $0.images == nil } }, "no pictures go to a model that cannot read them")
-        XCTAssertFalse(model.seenTools[0].isEmpty)
     }
 
     func testAppFindAndAppActUseTheControlsAndRefuseAPasswordBox() async throws {
@@ -522,8 +508,7 @@ final class ComputerUseTests: XCTestCase {
         XCTAssertEqual(record?.jobs.computerUse.reached, 1)
     }
 
-    /// The shared stand-in model over HTTP: the computer tool's schema goes out, its scripted calls come back, and the
-    /// visual model answers in the JSON schemas asked for.
+    /// The shared stand-in model over HTTP: the computer tool's schema goes out, its scripted calls come back.
     func testTheStubModelDrivesComputerUseOverHTTP() async throws {
         let stub = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("stub-model.py").path
         let port = Int.random(in: 20000...40000)
@@ -539,16 +524,6 @@ final class ComputerUseTests: XCTestCase {
         let url = "http://127.0.0.1:\(port)"
         for _ in 0..<50 where await OpenAIClient.models(at: url, timeout: 0.3) == nil { try await Task.sleep(nanoseconds: 100_000_000) }
         guard await OpenAIClient.models(at: url) != nil else { throw XCTSkip("The stub model did not start.") }
-
-        // The visual model, in its JSON schemas: a PNG header is enough for the stub to read the size.
-        var png = Data([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82])
-        png.append(contentsOf: [0, 0, 5, 0, 0, 0, 3, 32])
-        let shot = ComputerShot(width: 1280, height: 800, png: png, pixels: [])
-        let seer = VisualRoleSeer(ModelEndpoint(url: url, model: "stub"))
-        let described = try await seer.describe(shot)
-        XCTAssertEqual(described, "A 1280 by 800 picture, a real PNG")
-        let found = try await seer.locate("the red circle", in: shot)
-        XCTAssertEqual(found.map { [$0.x, $0.y] }, [40, 20])
 
         // A run: request_app_access, then the scripted actions, then the answer.
         try ComputerUseSettings.update(home: home) { $0.enabled = true }

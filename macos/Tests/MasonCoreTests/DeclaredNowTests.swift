@@ -78,7 +78,7 @@ final class DeclaredNowTests: XCTestCase {
         XCTAssertEqual(declared.parameters, 7_615_616_512)
         let before = ModelAbilities.groups(server: nil, file: declared)
         XCTAssertEqual(before.first, AbilityGroup(source: "Declared by the model file", chips: ["Calls tools", "Up to 32K context", "7.6B parameters"]))
-        XCTAssertEqual(ModelJobs.states(readsImages: false, toolCalls: declared.toolCalls, record: nil)[0].state, "Declared · not tried yet")
+        XCTAssertEqual(AbilityMarks.of(declared).map(\.text), ["Calls tools", "Can't read images"])
         // Once it runs, llama.cpp's answer wins where it differs from the template.
         let server = try XCTUnwrap(ModelAbilities.parseLlamaCpp(props: Data(#"{"modalities":{"vision":false},"chat_template_caps":{"supports_tool_calls":false}}"#.utf8), models: nil))
         let after = ModelAbilities.groups(server: server, file: declared)

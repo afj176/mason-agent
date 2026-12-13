@@ -27,9 +27,6 @@
 
 namespace mason::app {
 
-/// When the coding model does not declare image input, says so and offers the models here that do, each with its
-/// record for `job` ("visual" or "computerUse") and a Use button that starts it. Nothing when the model reads images.
-void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job);
 
 /// An app's mark for computer use: its icon (an icon-theme name or a PNG path), else its first letter in a square of
 /// the accent colour.
@@ -43,8 +40,6 @@ std::string escape(const std::string& text);
 std::string inline_markup(const std::string& text);
 /// Opens a "mason-file:PATH#LINE" link of the label in the side panel's Files; other links go to the browser.
 void follow_file_links(Gtk::Label& label);
-/// Removes every child of a box.
-void clear(Gtk::Box& box);
 /// A small label styled as secondary text.
 Gtk::Label* dim_label(const std::string& text);
 /// Text that wraps and, unless told otherwise, can be selected with the pointer.
@@ -143,10 +138,9 @@ private:
     Gtk::Box attachments_{Gtk::Orientation::HORIZONTAL, 6};
     Gtk::TextView draft_;
     Gtk::Button attach_{"Attach…"}, send_{"Send"}, stop_{"Stop"};
-    /// Reasoning level, output limit and pinned reference for the selected chat.
+    /// Output limit and pinned reference for the selected chat.
     Gtk::MenuButton options_;
     Gtk::Popover options_popover_;
-    Gtk::DropDown options_reasoning_;
     Gtk::Entry options_limit_;
     Gtk::TextView options_reference_;
     Gtk::CheckButton options_auto_compact_;
@@ -163,7 +157,7 @@ private:
     Gtk::Widget* step_row(const Activity& step);
     /// The card that asks about a host or an MCP call, with Once, Always and No.
     Gtk::Widget* approval_card(const ApprovalRequest& request);
-    Gtk::Label model_label_;
+    ThinkingButton thinking_;
     /// The held-message line while a model loads, and the no-model line with Load and Open Models
     /// (docs/design/small-model-harness.md §7), above the message box as in a session.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8}, gate_row_{Gtk::Orientation::HORIZONTAL, 8};
@@ -485,7 +479,9 @@ private:
     /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
     sigc::connection background_timer_;
     Gtk::Label waiting_;
-    Gtk::Button model_button_;
+    Gtk::MenuButton model_button_;
+    ModelMenu model_menu_;
+    ThinkingButton thinking_;
     Gtk::ToggleButton changes_toggle_;
     Gtk::Box changes_{Gtk::Orientation::VERTICAL, 12};
     /// The notes waiting to go with the next request, above the request box.

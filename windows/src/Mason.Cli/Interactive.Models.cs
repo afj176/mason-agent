@@ -6,13 +6,12 @@ using Mason.Code;
 /// <summary>
 /// Models in the terminal session: find the ones on this computer, start one with the installed llama.cpp, search
 /// Hugging Face, download a build and install the runtime. It uses the desktop app's library, download queue and
-/// serving code, so files, settings and verdicts are the same in both. A model started here runs as a process owned
-/// by this session and stops when the session ends.
+/// serving code, so files, settings and verdicts are the same in both. Models started here run as processes owned by
+/// this session (one, or several with --alongside) and stop when the session ends.
 /// </summary>
 internal sealed partial class Interactive
 {
     ModelServing? serving;
-    ServedModel? served;
     LocalModel[] local = [];
     HubModel[] hubResults = [];
     sealed record LastModel(string Path, bool Gpu, int Context, CachePlan? Cache = null);
@@ -32,6 +31,53 @@ internal sealed partial class Interactive
         try { return Store.Read<DownloadSettings>("model-download-settings.json") ?? new(Path.Combine(host, "Models")); }
         catch (Exception e) when (e is JsonException or IOException) { return new(Path.Combine(host, "Models")); }
     }
+    void ModelFolders(string argument)
+    {
+        var settings = Library();
+        if (argument.Length > 0)
+        {
+            var parts = argument.Split(' ', 2, StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 || parts[1].Length == 0)
+                throw new ArgumentException("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].");
+            var value = parts[1].Trim('"');
+            switch (parts[0])
+            {
+                case "common" when value is "on" or "off":
+                    settings = settings with { IncludeCommon = value == "on" };
+                    break;
+                case "add":
+                case "remove":
+                    var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
+                    bool Matches(ModelLocation x) => string.Equals(Path.TrimEndingDirectorySeparator(x.Path), path, StringComparison.OrdinalIgnoreCase);
+                    if (parts[0] == "remove")
+                    {
+                        if (settings.Locations.RemoveAll(Matches) == 0) throw new ArgumentException("That folder isn't on your list. /models folders shows it; common on|off covers the usual places.");
+                    }
+                    else if (!settings.Locations.Any(Matches))
+                    {
+                        if (!Directory.Exists(path)) throw new ArgumentException("Choose an existing folder.");
+                        if (settings.Locations.Count >= 30) throw new ArgumentException("Keep at most 30 custom folders.");
+                        var name = Path.GetFileName(path);
+                        settings.Locations.Add(new(name.Length == 0 ? path : name, path, true));
+                    }
+                    break;
+                case "downloads":
+                    var folder = Path.GetFullPath(value);
+                    if (!Directory.Exists(folder)) throw new ArgumentException("Choose an existing folder.");
+                    HubFormat.NoLinks(folder);
+                    Store.Write("model-download-settings.json", Downloads() with { Folder = folder });
+                    break;
+                default: throw new ArgumentException("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].");
+            }
+            if (parts[0] != "downloads") Store.Write("model-library.json", settings);
+            local = [];
+        }
+        Term.Line(settings.IncludeCommon ? "Common folders on" : "Common folders off");
+        Term.Line("Mason downloads · " + Downloads().Folder);
+        foreach (var folder in settings.Locations.Concat(settings.IncludeCommon ? ModelDiscovery.CommonLocations() : []))
+            Term.Line(folder.Name + " · " + folder.Path);
+    }
+
     HubClient Hub()
     {
         var settings = Downloads();
@@ -46,7 +92,7 @@ internal sealed partial class Interactive
     /// <summary>Runs work behind a status line. Esc or Ctrl+C cancels it.</summary>
     async Task<T> Busy<T>(string label, Func<CancellationToken, Action<string>, Task<T>> work)
     {
-        using var stop = new CancellationTokenSource(); run = stop;
+        using var stop = new CancellationTokenSource(); var outer = run; run = stop;
         string detail = label; var clock = Stopwatch.StartNew(); int frame = 0;
         try
         {
@@ -60,7 +106,7 @@ internal sealed partial class Interactive
             Term.Status("");
             return await task;
         }
-        finally { run = null; Term.Status(""); }
+        finally { run = outer; Term.Status(""); }
     }
     bool Confirm(string question)
     {
@@ -79,33 +125,22 @@ internal sealed partial class Interactive
         string verb = (space < 0 ? rest : rest[..space]).ToLowerInvariant(), argument = space < 0 ? "" : rest[(space + 1)..].Trim();
         try
         {
-            int page = 1;
-            if (verb is "library" or "picks" or "tests")
-            {
-                var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                int flag = Array.IndexOf(words, "--page");
-                if (flag >= 0)
-                {
-                    if (flag != words.Length - 2 || !int.TryParse(words[^1], out page) || page < 1)
-                        throw new ArgumentException("Use --page NUMBER after the filter.");
-                    argument = string.Join(" ", words[..flag]);
-                }
-                if ((verb == "tests" && argument != "") || (verb == "picks" && argument is not ("" or "smallest")))
-                    throw new ArgumentException("Use /models tests or /models picks [smallest] followed by --page NUMBER.");
-            }
+            int page = 1; bool images = false;
+            if (verb is "library" or "picks" or "tests") (page, images) = ListOptions(verb, ref argument);
             switch (verb)
             {
-                case "": showCompanions = false; await InUseSummary(); await LibraryTable("", 1); break;
+                case "": showCompanions = false; local = []; await InUseSummary(); await LibraryTable(false, 1); break;
                 case "list": showCompanions = false; await ListLocal(); break;
                 case "picks": await PicksTable(argument == "smallest", page); break;
-                case "library": await LibraryTable(argument, page); break;
-                case "tests": TestTable((await PageRows()).Rows, page); break;
+                case "folders": ModelFolders(argument); break;
+                case "library": await LibraryTable(images, page); break;
+                case "tests": await TestTable(page); break;
                 case "test": await TestCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "setup" when argument.Length > 0: await StartNamed(argument, setup: true); break;
                 case "start": await StartNamed(argument); break;
-                case "stop": StopModel(say: true); break;
+                case "stop": StopModel(argument); break;
                 case "search": await Search(argument); break;
                 case "download": await Download(argument); break;
                 case "pause": await PauseDownload(argument); break;
@@ -113,10 +148,27 @@ internal sealed partial class Interactive
                 case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, tests, test, start, stop, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, library, folders, picks, tests, test, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
+    }
+
+    /// <summary>The words after /models library, picks and tests: --page NUMBER (from one), --images, and smallest for picks.</summary>
+    internal static (int Page, bool Images) ListOptions(string verb, ref string argument)
+    {
+        var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        int page = 1, flag = words.IndexOf("--page");
+        if (flag >= 0)
+        {
+            if (flag + 1 >= words.Count || !int.TryParse(words[flag + 1], out page) || page < 1) throw new ArgumentException("Use --page NUMBER, starting at 1.");
+            words.RemoveRange(flag, 2);
+        }
+        bool images = verb == "library" && words.Remove("--images");
+        argument = string.Join(' ', words);
+        if (argument.Length > 0 && !(verb == "picks" && argument == "smallest"))
+            throw new ArgumentException(verb switch { "library" => "Use /models library [--images] [--page N].", "picks" => "Use /models picks [smallest] [--page N].", _ => "Use /models tests [--page N]." });
+        return (page, images);
     }
 
     // ---- models on this computer -------------------------------------------------------------------------------
@@ -148,13 +200,12 @@ internal sealed partial class Interactive
         catch (Exception e) when (e is JsonException or IOException or ArgumentException) { return []; }
     }
 
-    /// <summary>"/models start NUMBER|NAME [16k] [cpu|gpu]". Without a size the picker opens; a typed size that is tight or too large asks first.</summary>
+    /// <summary>"/models start NUMBER|NAME [16k] [cpu|gpu] [--alongside]". Without a size the picker opens; a typed size that is tight or too large asks first.</summary>
     async Task StartNamed(string argument, bool setup = false)
     {
         var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
         bool? gpu = null; int? context = null;
-        ThinkingMode? thinking = null;
-        bool preview = words.Remove("--dry-run");
+        bool preview = words.Remove("--dry-run"), alongside = words.Remove("--alongside");
         string? Option(string key)
         {
             int index = words.IndexOf(key);
@@ -165,15 +216,7 @@ internal sealed partial class Interactive
             return value;
         }
         string? kv = Option("--kv"), layers = Option("--gpu-layers");
-        CachePlan cache = new();
-        int at = words.IndexOf("--thinking");
-        if (at >= 0)
-        {
-            if (at + 1 == words.Count || ModelThinking.Parse(words[at + 1]) is not { } mode)
-                throw new ArgumentException("Use --thinking off, on or planning.");
-            thinking = mode;
-            words.RemoveRange(at, 2);
-        }
+        if (words.Contains("--thinking")) throw new ArgumentException("Thinking is set for the session now: /thinking auto, off, low, medium or high.");
         if (words.Any(s => s.StartsWith("--", StringComparison.Ordinal))) throw new ArgumentException("Unknown or repeated model option.");
         foreach (var word in words.Skip(1).ToArray())
         {
@@ -187,64 +230,64 @@ internal sealed partial class Interactive
         var model = int.TryParse(wanted, out var number) && number >= 1 && number <= local.Length ? local[number - 1]
             : local.FirstOrDefault(m => Startable(m) && m.Name.Contains(wanted, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException("No model on this computer matches \"" + wanted + "\". /models lists them.");
-        if (!Startable(model)) throw new ArgumentException(model.Name + " is " + ModelVerdict.Label(model.Role).ToLowerInvariant() + " (" + model.Format + "). This session starts GGUF coding models; start others in the desktop app.");
-        var reading = await ReadMemory([model]);
-        var profile = reading.Profiles.GetValueOrDefault(model.Path);
-        var raw = profile;
-        if (setup || preview || thinking != null || layers != null || kv != null)
+        if (!Startable(model)) throw new ArgumentException(ModelsPage.Name(model) + " can't start here. " + (ModelVerdict.CantChat(model.Role) ?? (model.Launchable ? "Load it in the desktop app." : model.Support)));
+        var reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
+        reading = reading with { Sample = RoomFor(model, reading, alongside) };
+        var raw = reading.Profiles.GetValueOrDefault(model.Path);
+        bool advanced = kv != null || layers != null;
+        if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
+        if (advanced) gpu = true;
+        // The setup it would load with: what was typed, else what loaded last time, else the suggestion.
+        var start = StartSetup(model, reading, context != null);
+        var cache = CachePlan.Parse(kv, layers, gpu == false || advanced ? null : start.Cache, raw?.Blocks ?? 0);
+        start = new(Math.Min(context ?? start.Context, raw is { ContextDeclared: true } ? raw.MaxContext : int.MaxValue), gpu ?? start.Gpu, cache);
+        if (raw != null) reading.Profiles[model.Path] = cache.Apply(raw) with { History = HistoryOf(model, start with { Gpu = true }, reading) };
+        if (context is { } typed && typed > start.Context) Term.Line(Term.Paint(Term.Dim, $"  {model.Name} holds up to {start.Context:N0} tokens; using that."));
+        if (setup || preview || advanced)
         {
-            var saved = LaunchPreset.Read(host, model.Path);
-            bool advanced = kv != null || layers != null;
-            if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
-            if (advanced) gpu = true;
-            cache = CachePlan.Parse(kv, layers, gpu == false || advanced ? null : saved?.Cache, profile?.Blocks ?? 0);
-            if (profile != null)
-            {
-                profile = cache.Apply(profile) with { History = FitHistory.Open(host, model, Library().LlamaServer, FitHistory.Device(reading.Sample), cache) };
-                reading.Profiles[model.Path] = profile;
-            }
-            var suggestion = ModelMemory.Recommend(profile, reading.Sample, RecordOf(model));
-            int size = Math.Min(context ?? (saved is { Context: >= 512 } ? saved.Context : suggestion.Context), profile is { ContextDeclared:true } ? profile.MaxContext : int.MaxValue);
-            bool device = gpu ?? (context != null || (saved?.Gpu ?? suggestion.Gpu));
-            var mode = thinking ?? ModelThinking.Read(host, model.Path);
-            var fit = ModelMemory.Assess(profile, reading.Sample, size);
-            Term.Line($"  {model.Name}  {size:N0} tokens  {(device ? "GPU" : "CPU")}  Thinking {ModelThinking.Key(mode)}");
-            Term.Line(device ? "  " + fit.State + "  " + fit.Detail : "  CPU only. GPU estimates do not apply.");
-            if (device && profile != null && raw != null)
+            var profile = reading.Profiles.GetValueOrDefault(model.Path);
+            var fit = ModelMemory.Assess(profile, reading.Sample, start.Context);
+            Term.Line($"  {model.Name}  {start.Context:N0} tokens  {(start.Gpu ? "GPU" : "CPU")}");
+            Term.Line(start.Gpu ? "  " + fit.State + "  " + fit.Detail : "  CPU only. GPU estimates do not apply.");
+            if (start.Gpu && raw != null)
             {
                 Term.Line("  " + cache.Explain(raw));
-                if (profile.History?.Evidence(size) is { Length: >0 } verified) Term.Line("  " + verified);
+                if (profile?.History?.Evidence(start.Context) is { Length: > 0 } verified) Term.Line("  " + verified);
                 if (fit.State == ModelFit.Tight) Term.Line("  Possible with limited headroom.");
             }
-            Term.Line("  " + suggestion.Text);
+            Term.Line("  " + ModelMemory.Recommend(profile, reading.Sample, RecordOf(model)).Text);
             if (preview || (setup && !Term.Interactive)) return;
-            if (setup && !Confirm(served == null ? "Load this setup?" : "Stop the running model and load this setup?")) return;
-            context = size; gpu = device;
+            var stops = Stops(model, alongside);
+            if (setup && !Confirm(stops == null ? "Load this setup?" : "Stop " + ModelsPage.Name(stops.Model) + " and load this setup?")) return;
         }
-        if (context is { } typed)
+        else if (context == null && gpu == null && Term.Interactive && Term.Ansi)
         {
-            // "128k" on a model that holds 128,000 tokens means its maximum, not 131,072.
-            if (reading.Profiles.GetValueOrDefault(model.Path) is { ContextDeclared: true } capacity && typed > capacity.MaxContext)
-            {
-                Term.Line(Term.Paint(Term.Dim, $"  {model.Name} holds up to {capacity.MaxContext:N0} tokens; using that."));
-                typed = capacity.MaxContext; context = typed;
-            }
-            if (gpu != false)
-            {
-                if (ConfirmTyped(model, typed, reading) is not { } confirmed) return;
-                context = confirmed.Tokens; gpu = confirmed.Gpu && gpu != false;
-            }
-            if (await StartModel(model, gpu, context, null, reading, thinking, cache) && setup)
-                LaunchPreset.Save(host, model.Path, servedTokens, servedGpu, servedGpu ? cache : null);
+            if (Picker(model, reading, start) is { } pick) await StartModel(model, pick, reading, alongside);
             return;
         }
-        if (gpu == null && Picker(model, reading) is { } pick) { await StartModel(model, pick.Gpu, pick.Tokens, pick.Draft, reading); return; }
-        if (gpu == null && Term.Interactive && Term.Ansi) return; // the picker was closed
-        await StartModel(model, gpu, null, null, reading);
+        if (context != null && start.Gpu)
+        {
+            if (ConfirmTyped(model, start.Context, reading) is not { } confirmed) return;
+            start = start with { Context = confirmed.Tokens, Gpu = confirmed.Gpu };
+        }
+        await StartModel(model, start, reading, alongside);
     }
 
-    /// <summary>Starts a GGUF model with llama.cpp and makes it this session's model. Returns false when it did not start.</summary>
-    async Task<bool> StartModel(LocalModel model, bool? gpu = null, int? context = null, LocalModel? draft = null, Reading? reading = null, ThinkingMode? thinking = null, CachePlan? cache = null)
+    /// <summary>The setup a file starts with: the last one that loaded, else the suggestion for this computer.</summary>
+    LaunchPreset StartSetup(LocalModel model, Reading reading, bool typed)
+    {
+        var memory = reading.Profiles.GetValueOrDefault(model.Path);
+        if (LaunchPreset.Read(host, model.Path) is { } saved) return ModelsCard.Valid(typed ? saved with { Gpu = true } : saved, memory);
+        var suggested = ModelMemory.Recommend(memory, reading.Sample, RecordOf(model));
+        return new(suggested.Context, typed || suggested.Gpu, new());
+    }
+    /// <summary>The loaded model a start stops: the same file, else the one in use unless it loads alongside.</summary>
+    ServedModel? Stops(LocalModel model, bool alongside) =>
+        ModelInUse.Replaces(ModelServing.ProfileId(model), profile?.Id, Loaded.Select(s => s.Profile.Id).ToArray(), alongside) is { } id ? Loaded.First(s => s.Profile.Id == id) : null;
+
+    /// <summary>Starts a GGUF model with llama.cpp. It becomes the model in use and stops the one before it, or keeps that one
+    /// when it loads alongside. Returns false when it did not start.</summary>
+    async Task<bool> StartModel(LocalModel model, LaunchPreset? setup = null, Reading? reading = null, bool alongside = false)
     {
         var settings = Library() with { EmbedGguf = false };
         if (!ModelServing.HasRuntime(model, settings))
@@ -275,50 +318,59 @@ internal sealed partial class Interactive
                 return false;
             }
         }
-        reading ??= await ReadMemory([model]);
-        var memory = reading.Profiles.GetValueOrDefault(model.Path);
-        var suggested = ModelMemory.Recommend(memory, reading.Sample, RecordOf(model));
-        bool onGpu = gpu ?? suggested.Gpu; int tokens = context ?? suggested.Context;
-        StopModel(say: true);
+        if (reading == null)
+        {
+            reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
+            reading = reading with { Sample = RoomFor(model, reading, alongside) };
+        }
+        var start = setup ?? StartSetup(model, reading, false); var cache = start.Cache ?? new();
+        var stops = Stops(model, alongside); var name = ModelsPage.Name(model);
+        // Beside a model that still answers the new one only waits its turn; otherwise it is used from the next message.
+        bool connected = alongside && InUse == null && profile is { } server && await Serves(server, key);
+        bool takesOver = ModelInUse.TakesOver(ModelServing.ProfileId(model), profile?.Id, Loaded.Select(s => s.Profile.Id).ToArray(), alongside, connected);
         serving ??= new ModelServing();
         string scripts = Path.Combine(AppContext.BaseDirectory, "model-runtime");
-        // Thinking as chosen for this model (model-thinking.json, shared with the app's In use select; /thinking sets it).
-        var options = new ModelLaunchOptions(tokens) { Cache = cache ?? new(), DraftPath = draft?.Path }.With(thinking ?? ModelThinking.Read(host, model.Path));
         Task<ServedModel> Launch(bool device)
         {
             Term.Line();
-            Term.Line("  " + Term.Paint(Term.Bold, "Starting " + model.Name) + Term.Paint(Term.Dim, $" · {ModelLadder.Label(tokens)} · {(device ? "GPU" : "CPU")}" + (draft != null ? " · draft " + draft.Name : "")));
-            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, options, phase));
+            Term.Line("  " + Term.Paint(Term.Bold, "Starting " + model.Name) + Term.Paint(Term.Dim, $" · {ModelLadder.Label(start.Context)} · {(device ? "GPU" : "CPU")}" + (stops != null && stops.Model.Path != model.Path ? " · stops " + ModelsPage.Name(stops.Model) : "")));
+            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, new ModelLaunchOptions(start.Context) { Cache = cache }, phase, stops));
         }
+        ServedModel live;
         try
         {
-            try { served = await Launch(onGpu); }
-            catch (ModelCudaUnavailableException error) when (onGpu)
+            try { live = await Launch(start.Gpu); }
+            catch (ModelCudaUnavailableException error) when (start.Gpu)
             {
                 Term.Line(Term.Paint(Term.Yellow, "  " + error.Message));
-                if (!Confirm("Start it on the CPU instead? It will be slower.")) return false;
-                onGpu = false; served = await Launch(false);
+                if (!Confirm("Start it on the CPU instead? It will be slower.")) { UseAnother(stops); return false; }
+                live = await Launch(false);
             }
         }
+        catch (OperationCanceledException) { UseAnother(stops); throw; }
         catch (Exception error) when (error is InvalidOperationException or ArgumentException or TimeoutException or IOException)
         {
             Term.Line(Term.Paint(Term.Red, "  ✗ " + model.Name + " did not start. ") + error.Message);
+            UseAnother(stops);
             return false;
         }
-        profile = served.Profile; key = ""; session.Model = profile.Id; store.Save(session);
-        if (thinking is { } chosen) ModelThinking.Save(host, model.Path, chosen);
         // run-fixes.md §3: a start that stepped down for memory runs at the smaller size and says so.
-        if (served.StartNote is { } stepped) { Term.Line(Term.Paint(Term.Yellow, "  " + stepped)); tokens = served.Options?.ContextTokens ?? tokens; }
-        servedTokens = tokens; servedGpu = onGpu; servedGiB = onGpu ? ModelMemory.Assess(memory, reading.Sample, tokens).HighGiB : null;
-        try
+        if (live.StartNote is { } stepped) Term.Line(Term.Paint(Term.Yellow, "  " + stepped));
+        var ran = SetupOf(live);
+        LaunchPreset.Save(host, model.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null);
+        if (takesOver)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(LastModelFile)!);
-            File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, onGpu, tokens, onGpu ? cache : null)));
+            Use(live);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LastModelFile)!);
+                File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, ran.Gpu, ran.Context, ran.Gpu ? ran.Cache : null)));
+            }
+            catch (IOException) { /* Remembering the choice is a convenience; the model is already running. */ }
         }
-        catch (IOException) { /* Remembering the choice is a convenience; the model is already running. */ }
-        var check = served.Profile.Checks.LastOrDefault();
-        Term.Line("  " + Term.Paint(Term.Green, "✓ Ready") + Term.Paint(Term.Dim, " · " + served.Profile.Endpoint.Replace("http://", "").TrimEnd('/') + " · ") + "this session now codes with " + model.Name + Term.Paint(Term.Dim, " · stops when you leave mason"));
-        if (check is { State: not "Passed" }) Term.Line(Term.Paint(Term.Yellow, "  Its first reply check did not pass: " + check.Detail));
+        Term.Line("  " + Term.Paint(Term.Green, "✓ Ready") + Term.Paint(Term.Dim, " · " + live.Profile.Endpoint.Replace("http://", "").TrimEnd('/') + " · ")
+            + (takesOver ? (conversation == null ? "this session now codes with " : "this chat now uses ") + name : name + " is loaded beside " + NameOf(profile!) + ". /model " + name + " uses it") + Term.Paint(Term.Dim, " · stops when you leave mason"));
+        if (live.Profile.Checks.LastOrDefault() is { State: not "Passed" } check) Term.Line(Term.Paint(Term.Yellow, "  Its first reply check did not pass: " + check.Detail));
         return true;
     }
 
@@ -326,7 +378,7 @@ internal sealed partial class Interactive
     async Task<ServedModel> Stages(Func<CancellationToken, Action<string>, Action<ModelStartupPhase>, Task<ServedModel>> work)
     {
         string[] names = ["inspect", "load", "check", "ready"];
-        int stage = 0; using var stop = new CancellationTokenSource(); run = stop;
+        int stage = 0; using var stop = new CancellationTokenSource(); var outer = run; run = stop;
         var clock = System.Diagnostics.Stopwatch.StartNew(); int frame = 0;
         string Line(bool styled, string? failed = null)
         {
@@ -350,18 +402,36 @@ internal sealed partial class Interactive
             try { var result = await task; stage = 3; Term.Line(Line(true) + Term.Paint(Term.Dim, $"      {clock.Elapsed:m\\:ss}")); return result; }
             catch (Exception error) { Term.Line(Line(true, error.Message)); throw; }
         }
-        finally { run = null; Term.Status(""); }
+        finally { run = outer; Term.Status(""); }
     }
 
-    void StopModel(bool say)
+    /// <summary>/models stop [NAME or NUMBER]: unloads the model in use, or the named one. Another loaded model is used next, if there is one.</summary>
+    void StopModel(string wanted)
     {
-        if (served == null) { if (say && serving == null) { } return; }
-        var name = served.Model.Name; bool current = profile?.Id == served.Profile.Id;
-        try { serving!.Stop(served); } catch (InvalidOperationException) { }
-        served = null; if (current) profile = null;
-        if (say) Term.Line(Term.Paint(Term.Dim, "  Stopped " + name + "."));
+        var loaded = Loaded;
+        if (loaded.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  This session hasn't loaded a model.")); return; }
+        ServedModel? live = InUse;
+        if (wanted.Length > 0)
+        {
+            var matches = int.TryParse(wanted, out var number) && number >= 1 && number <= local.Length ? loaded.Where(s => s.Model.Path.Equals(local[number - 1].Path, StringComparison.OrdinalIgnoreCase)).ToArray()
+                : loaded.Where(s => ModelsPage.Name(s.Model).Contains(wanted, StringComparison.OrdinalIgnoreCase) || s.Model.Name.Contains(wanted, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length > 1) throw new ArgumentException("More than one loaded model matches. Use its number from /models.");
+            live = matches.FirstOrDefault() ?? throw new ArgumentException("No loaded model matches \"" + wanted + "\". Loaded: " + string.Join(", ", loaded.Select(s => ModelsPage.Name(s.Model))) + ".");
+        }
+        if (live == null) throw new ArgumentException(NameOf(profile!) + " is a server Mason didn't start. Name a loaded model: " + string.Join(", ", loaded.Select(s => ModelsPage.Name(s.Model))) + ".");
+        try { serving!.Stop(live); } catch (InvalidOperationException) { }
+        Term.Line(Term.Paint(Term.Dim, "  Stopped " + ModelsPage.Name(live.Model) + "."));
+        UseAnother(live);
     }
-    void StopAllModels() { try { serving?.Dispose(); } catch (Exception e) when (e is InvalidOperationException or IOException) { } serving = null; served = null; }
+    /// <summary>After a model stopped: when it was the one in use, another loaded one takes over, or none is in use.</summary>
+    void UseAnother(ServedModel? stopped)
+    {
+        if (stopped == null || profile?.Id != stopped.Profile.Id || InUse != null) return;
+        if (Loaded.LastOrDefault() is not { } next) { profile = null; return; }
+        Use(next);
+        Term.Line(Term.Paint(Term.Dim, "  Now using " + ModelsPage.Name(next.Model) + "."));
+    }
+    void StopAllModels() { try { serving?.Dispose(); } catch (Exception e) when (e is InvalidOperationException or IOException) { } serving = null; }
 
     // ---- runtime -----------------------------------------------------------------------------------------------
 
@@ -596,7 +666,7 @@ internal sealed partial class Interactive
                 if (again != null && Startable(again))
                 {
                     Term.Line(Term.Paint(Term.Dim, "  No model is running, so Mason is starting the one you used last."));
-                    if (await StartModel(again, last.Gpu, last.Context, cache: last.Cache)) return;
+                    if (await StartModel(again, new(last.Context, last.Gpu, last.Cache))) return;
                 }
             }
             await Scan();
@@ -604,16 +674,16 @@ internal sealed partial class Interactive
             Term.Line();
             if (choices.Length == 0)
             {
-                Term.Line("  No model is running and no coding model was found on this computer.");
+                Term.Line("  No model is running and no model Mason can run was found on this computer.");
                 if (Confirm("Find one that fits this computer and download it?")) await QuickSetupFlow();
                 else Term.Line(Term.Paint(Term.Dim, "  Later: /models setup, /models search TEXT, or start your own server and type /model."));
                 return;
             }
-            Term.Line("  No model is running. Coding models on this computer:");
+            Term.Line("  No model is running. Models on this computer:");
             for (int i = 0; i < choices.Length; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, Term.Clip(choices[i].Name, 60))}" + Term.Paint(Term.Dim, $"  {choices[i].Size}"));
             Term.Write("  Start which? Type a number, or press Enter to skip: ");
             var answer = Console.ReadLine()?.Trim();
-            if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading) is { } pick) await StartModel(chosen, pick.Gpu, pick.Tokens, pick.Draft, reading); }
+            if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading, StartSetup(chosen, reading, false)) is { } pick) await StartModel(chosen, pick, reading); }
             else Term.Line(Term.Paint(Term.Dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server."));
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.") + Term.Paint(Term.Dim, " /models continues when you are ready.")); }

@@ -69,8 +69,8 @@ struct LinkButtonStyle: ButtonStyle {
 
 // MARK: title bar
 
-/// The model chip in the title bar: a dot and `<model> · local`, or the connection name, or the load in progress. It
-/// opens the model picker; when a load failed, `Why?` opens the reason.
+/// The model button in the title bar, on every screen: a dot and `<model> · local`, or the connection name, or the load
+/// in progress. It opens the list of models; when a load failed, `Why?` opens the reason.
 struct TitleModelChip: View {
     @EnvironmentObject var model: AppModel
     @State private var showWhy = false
@@ -84,6 +84,7 @@ struct TitleModelChip: View {
                 HStack(spacing: 6) {
                     dot(chip.dot)
                     Text(chip.text).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                 }
                 .contentShape(Rectangle())
             }
@@ -91,7 +92,7 @@ struct TitleModelChip: View {
             .help(chip.reason ?? (model.modelReady ? "Running at \(model.endpoint?.url ?? ""). Choose another model." : chip.isLoading ? chip.text : "No model is running. Choose one to load."))
             .accessibilityLabel("Model: " + chip.text)
             .popover(isPresented: $picking, arrowEdge: .bottom) {
-                ModelPicker { picking = false }.environmentObject(model)
+                TitleModelList(page: model.modelsPage) { picking = false }.environmentObject(model)
             }
             if let reason = chip.reason {
                 Button(ModelChipState.why) { showWhy = true }
@@ -105,6 +106,7 @@ struct TitleModelChip: View {
         .frame(height: 26)
         .frame(maxWidth: 360)
         .background(failed ? Brand.critical.opacity(0.10) : Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
+        .overlay(RoundedRectangle(cornerRadius: Size.radius).strokeBorder(Brand.seam))
     }
 
     /// Why?: the reason in plain words and the next step. A model this llama.cpp can't run offers Update and load (the
@@ -141,90 +143,6 @@ struct TitleModelChip: View {
         case .amber: Circle().fill(Brand.caution).frame(width: 6, height: 6)
         case .green: Circle().fill(Brand.success).frame(width: 6, height: 6)
         case .red: Circle().fill(Brand.critical).frame(width: 6, height: 6)
-        }
-    }
-}
-
-/// The picker behind the model chip (updates-models.md, C): the models here that write code. The loaded one is marked;
-/// one this llama.cpp can't run is not selectable: its name is muted, the second line says why, and `Update and load`
-/// (or the release page, for your own llama-server) is the way forward.
-struct ModelPicker: View {
-    @EnvironmentObject var model: AppModel
-    let done: () -> Void
-
-    var rows: [LocalModel] {
-        model.libraryRows.filter { $0.job.writesCode && $0.model.startable }.map(\.model)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if rows.isEmpty {
-                Text("No model that writes code is on this Mac yet.")
-                    .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
-                    .padding(.horizontal, 10).frame(height: 34, alignment: .leading)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(rows, id: \.path) { item in row(item) }
-                }
-            }
-            .frame(maxHeight: 360)
-            Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1).padding(.vertical, 4)
-            Button("Open Models") { done(); model.pane = .models }
-                .buttonStyle(LinkButtonStyle(size: Size.ui))
-                .padding(.horizontal, 10).frame(height: 28)
-        }
-        .padding(6)
-        .frame(width: 420)
-    }
-
-    @ViewBuilder
-    func row(_ item: LocalModel) -> some View {
-        let pick = model.pickState(item)
-        let loaded = model.server?.model.path == item.path
-        let loading = model.startingPath == item.path
-        if let text = pick.text {
-            HStack(spacing: 10) {
-                Circle().fill(Brand.caution).frame(width: 6, height: 6)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
-                    Text(text).font(.system(size: 12)).foregroundStyle(Brand.caution).lineLimit(2)
-                }
-                Spacer(minLength: 6)
-                if case .needsRuntime = pick {
-                    Button(RuntimeGate.updateAndLoad) { done(); model.updateRuntimeAndLoad(item) }
-                        .buttonStyle(ShellButtonStyle()).disabled(model.modelBusy != nil)
-                } else {
-                    Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(LinkButtonStyle())
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 8)
-            .background(Brand.caution.opacity(0.06), in: RoundedRectangle(cornerRadius: Size.radius))
-            .overlay(RoundedRectangle(cornerRadius: Size.radius).stroke(Brand.caution.opacity(0.25), lineWidth: 1))
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(item.name + ", " + text)
-        } else {
-            Button {
-                done()
-                if !loaded {
-                    model.prepareModel(item)
-                    model.pane = .models
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Circle().fill(loaded ? Brand.success : Brand.muted.opacity(0.45)).frame(width: 6, height: 6)
-                    Text(item.name).font(.system(size: Size.ui, weight: loaded ? .medium : .regular)).foregroundStyle(Brand.ink).lineLimit(1)
-                    Spacer(minLength: 6)
-                    Text(loaded ? "loaded" : loading ? "loading" : "set up").font(.system(size: 12)).foregroundStyle(Brand.muted)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 34)
-                .background(loaded ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.modelBusy != nil && !loaded)
-            .accessibilityAddTraits(loaded ? .isSelected : [])
         }
     }
 }
@@ -538,19 +456,13 @@ struct SessionHeader: View {
             Button("Session Settings…") { openSettings() }
             Button("Delete Session…", role: .destructive) { confirmDelete = true }
             // Under More, only what Codex and Claude Code also offer for a session (follow-codex-claude): background
-            // tasks, commit and pull request, the model and its reasoning, undo, fork and export. Mason's other tools
-            // stay reachable from their panels and slash commands.
+            // tasks, commit and pull request, the model, undo, fork and export. Mason's other tools stay reachable from
+            // their panels and slash commands.
             Menu("More") {
                 Button("Background Tasks…") { model.settingsTab = "project"; openSettings() }
                 Button("Commit & Pull Request…") { model.openCommit() }
                 Divider()
                 Button("Model…") { model.pane = .models }
-                Picker("Reasoning", selection: Binding(get: { session.reasoning ?? "default" }, set: { model.setSessionReasoning($0) })) {
-                    Text("Server's Default").tag("default")
-                    ForEach(Chat.reasoningLevels, id: \.self) { level in
-                        Text(level.capitalized).tag(level)
-                    }
-                }
                 Divider()
                 Button("Undo Last Request") { model.undo() }.disabled(model.running)
                 Menu("Fork from a Request…") {
@@ -580,13 +492,6 @@ extension AppModel {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var current = sessions.first(where: { $0.id == session.id }) else { return }
         current.title = String(trimmed.prefix(120))
-        save(current)
-    }
-
-    /// ⋯ › More › Reasoning: the level sent with this session's requests ("default" leaves it to the server).
-    func setSessionReasoning(_ level: String) {
-        guard var current = session, level == "default" || Chat.reasoningLevels.contains(level) else { return }
-        current.reasoning = level == "default" ? nil : level
         save(current)
     }
 

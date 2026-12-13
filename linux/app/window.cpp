@@ -232,7 +232,7 @@ std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows) {
     return out;
 }
 
-MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : controller_(controller), models_(controller), chat_(controller), settings_(controller) {
+MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : controller_(controller), model_menu_(controller), thinking_(controller, false), models_(controller), chat_(controller), settings_(controller) {
     install_style();
     chat_.open_settings = [this] { open_settings(); };
     rich_host().open = [this](const PreviewItem& item) { show_in_preview(item); };
@@ -633,6 +633,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     row->append(plus_);
     row->append(project_chip_);
     row->append(access_button_);
+    row->append(thinking_);
     row->append(commands_pill_);
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
@@ -969,11 +970,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         more->append_section(pages);
         auto model = Gio::Menu::create();
         model->append("Model", "session.model");
-        auto levels = Gio::Menu::create();
-        for (const auto& [label, level] : std::vector<std::pair<const char*, const char*>>{{"Server's default", "default"}, {"Off", "off"}, {"Low", "low"}, {"Medium", "medium"}, {"High", "high"}}) {
-            levels->append(label, std::string("session.reasoning::") + level);
-        }
-        model->append_submenu("Reasoning", levels);
         more->append_section(model);
         auto work = Gio::Menu::create();
         work->append("Undo last request", "session.undo");
@@ -1009,14 +1005,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             settings_.show_section("pull-request");
         }));
         actions->add_action("model", later([this] { show_center("models"); }));
-        // The session's reasoning level, the same choices as /reasoning; its state follows the session (refresh_header).
-        reasoning_action_ = Gio::SimpleAction::create_radio_string("reasoning", "default");
-        reasoning_action_->signal_activate().connect([this](const Glib::VariantBase& value) {
-            const std::string level = Glib::VariantBase::cast_dynamic<Glib::Variant<Glib::ustring>>(value).get();
-            reasoning_action_->change_state(value);
-            Glib::signal_idle().connect_once([this, level] { controller_.set_session_reasoning(level); });
-        });
-        actions->add_action(reasoning_action_);
         actions->add_action("undo", later([this] { controller_.undo(); }));
         actions->add_action("fork", later([this] { choose_fork(); }));
         actions->add_action("worktree", later([this] { choose_worktree_fork(); }));
@@ -1090,8 +1078,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         refresh_header();
         refresh_changes();
     });
-    model_button_.signal_clicked().connect([this] { show_center("models"); });
-    models_.open_chat.connect([this] { show_center("chat"); });
 
     // The session bar's chips: the project's published pull request, and its background tasks while any is going.
     // Each opens its section of Settings.
@@ -1162,8 +1148,13 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         model_chip_label_.set_ellipsize(Pango::EllipsizeMode::MIDDLE);
         model_chip_label_.set_max_width_chars(36);
         model_chip_box_.append(model_chip_label_);
+        auto* arrow = Gtk::make_managed<Gtk::Image>();
+        arrow->set_from_icon_name("pan-down-symbolic");
+        arrow->set_pixel_size(12);
+        model_chip_box_.append(*arrow);
         model_button_.set_child(model_chip_box_);
         model_button_.add_css_class("model-chip-button");
+        model_button_.set_popover(model_menu_);
         model_button_.set_valign(Gtk::Align::CENTER);
         // "Why?" follows the chip's words, as drawn: a plain link with no arrow.
         auto* why_words = Gtk::make_managed<Gtk::Label>("Why?");
@@ -1210,6 +1201,12 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         window->center_ = page ? page : "code";
         window->sidebar_shown_.clear();
         window->refresh_sidebar();
+        for (Gtk::ListBox* list : {&window->nav_, &window->foot_}) {
+            for (int i = 0; Gtk::ListBoxRow* row = list->get_row_at_index(i); i++) {
+                if (std::string(row->get_name()) == window->center_) row->add_css_class("nav-current");
+                else row->remove_css_class("nav-current");
+            }
+        }
         // The page now shown catches up with what changed while it was hidden.
         if (window->center_ == "models") window->models_.refresh();
         else if (window->center_ == "chat") window->chat_.refresh();
@@ -1507,8 +1504,8 @@ void MainWindow::refresh_model_chip() {
     const Controller::ModelChip chip = controller_.model_chip();
     model_chip_label_.set_text(chip.text);
     if (model_dot_) {
-        for (const char* tone : {"dot-ready", "dot-loading", "dot-warming", "dot-failed", "dot-none"}) model_dot_->remove_css_class(tone);
-        model_dot_->add_css_class(chip.state == State::Ready ? "dot-ready" : chip.state == State::Loading ? "dot-loading" : chip.state == State::WarmingUp ? "dot-warming" : chip.state == State::Failed ? "dot-failed" : "dot-none");
+        for (const char* tone : {"dot-ready", "dot-loading", "dot-failed", "dot-none"}) model_dot_->remove_css_class(tone);
+        model_dot_->add_css_class(chip.state == State::Ready ? "dot-ready" : chip.state == State::Loading ? "dot-loading" : chip.state == State::Failed ? "dot-failed" : "dot-none");
     }
     // A model that couldn't load tints the chip, and `Why?` opens the reason.
     const bool failed = chip.state == State::Failed;
@@ -1516,10 +1513,13 @@ void MainWindow::refresh_model_chip() {
     else model_button_.remove_css_class("chip-failed");
     model_why_.set_visible(failed && !chip.reason.empty());
     model_why_text_.set_text(chip.reason);
-    model_button_.set_tooltip_text(controller_.endpoint && chip.state == State::Ready ? "Running at " + controller_.endpoint->url + ". Choose a model on Models." : chip.state == State::None ? "No model is running. Open Models to start one." : chip.text);
+    model_button_.set_tooltip_text(controller_.endpoint && chip.state == State::Ready ? "Running at " + controller_.endpoint->url + ". Chat and code both use it." : "Choose a model");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(model_button_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Model: " + chip.text).c_str(), -1);
+    if (model_menu_.get_mapped()) model_menu_.refresh();
+    thinking_.refresh();
     if (models_dot_) models_dot_->set_visible(controller_.runtime_update.has_value());
     // While a model loads, the request box says a message waits for it, with Cancel.
-    const bool loading = chip.state == State::Loading || chip.state == State::WarmingUp;
+    const bool loading = chip.state == State::Loading;
     held_row_.set_visible(loading);
     held_text_.set_text(Controller::kHeldNote);
     // With no model to answer: what to do, above the request box (docs/design/small-model-harness.md §7).
@@ -1531,7 +1531,7 @@ void MainWindow::refresh_model_chip() {
         gate_load_.set_visible(known);
         gate_load_.set_label("Load " + gate_.name);
         gate_load_.set_tooltip_text("Start " + gate_.name + " with the context and device it used last");
-        gate_load_.set_sensitive(controller_.model_busy.empty() && !controller_.download);
+        gate_load_.set_sensitive(controller_.starting_path.empty());
     }
 }
 
@@ -1552,6 +1552,7 @@ void MainWindow::set_compact_composer(bool compact) {
     composer_pills_->set_margin_top(compact ? 0 : 8);
     composer_row_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
     for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, &access_button_, &access_hint_, &context_count_, &rewind_hint_}) part->set_visible(!compact);
+    thinking_.set_folded(compact);
     if (!compact) project_chip_.set_visible(new_screen_ == 1);
     else project_chip_.set_visible(false);
     composer_placeholder_->set_text(compact ? "Ask for a change…" : "Ask for a change, or ask about the project");
@@ -1675,12 +1676,6 @@ void MainWindow::fill_project_list() {
 
 void MainWindow::refresh_header() {
     const Session* session = controller_.session();
-    if (reasoning_action_) {
-        const Glib::ustring level = session && !session->reasoning.empty() ? session->reasoning : "default";
-        Glib::ustring shown;
-        reasoning_action_->get_state(shown);
-        if (shown != level) reasoning_action_->change_state(level);
-    }
     int added = 0, files = 0;
     for (const keep::File& file : controller_.changed_files()) {
         if (file.state == "undone") continue;
@@ -2617,12 +2612,12 @@ void MainWindow::refresh_transcript() {
         }
     }
     std::string asking;
-    if (controller_.approval) asking = controller_.approval->title + controller_.running_session;
+    if (controller_.approval) asking = controller_.image_ask() ? image_card_print(controller_) : controller_.approval->title + controller_.running_session;
     for (const auto& item : controller_.background_waiting) asking += "|bg:" + item.second.approval->id;
     if (asking != approval_shown_) {
         approval_shown_ = asking;
         clear(approval_slot_);
-        if (controller_.approval) approval_slot_.append(*approval_widget(*controller_.approval));
+        if (controller_.approval) approval_slot_.append(controller_.image_ask() ? *image_card(controller_, *controller_.approval) : *approval_widget(*controller_.approval));
         // A background run that needs an OK shows here too, named for the run when another session is in view.
         size_t shown = 0;
         for (const auto& [task, status] : controller_.background_waiting) {

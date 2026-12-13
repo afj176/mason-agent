@@ -64,9 +64,9 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(model.seen.count, 2, "one model call for the three reads")
         XCTAssertEqual(model.seen[1].first?.content, system, "the system prompt is the same on every step")
 
-        // With tools offered, planning-mode thinking is off on every step; a tool-less planning call still thinks.
+        // With tools offered, Auto thinks on no step; a tool-less planning call still thinks.
         var body: [String: Any] = [:]
-        ModelThinking.apply(.planning, messages: [ChatMessage(role: "user", content: "x")], tools: true, to: &body)
+        PlanningThinking.apply(messages: [ChatMessage(role: "user", content: "x")], tools: true, to: &body)
         XCTAssertEqual((body["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool, false)
     }
 

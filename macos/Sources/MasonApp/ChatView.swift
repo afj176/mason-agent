@@ -120,7 +120,7 @@ struct ChatView: View {
 
     var nothingToSend: Bool { model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.chatAttachments.isEmpty }
 
-    /// The same composer as a session's: the message field, then +, Build/Ask (a chat only asks), a gap and Send.
+    /// The same composer as a session's: the message field, then +, Thinking, a gap and Send.
     var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine() }
@@ -171,7 +171,10 @@ struct ChatView: View {
                 }
                 .accessibilityLabel("Message")
             HStack(spacing: 6) {
-                if let chat = model.chat { ChatPlusButton(chat: chat) }
+                if let chat = model.chat {
+                    ChatPlusButton(chat: chat)
+                    ThinkingChip(level: ThinkingLevel(saved: chat.reasoning), chat: true)
+                }
                 Spacer(minLength: 6)
                 if model.chatRunning {
                     SquareButton(icon: "stop.fill", help: "Stop (⌘.)") { model.stopChat() }
@@ -337,29 +340,21 @@ struct ChatToolsMenu: View {
     }
 }
 
-/// This chat's reasoning level, answer length and pinned notes, in a popover.
+/// This chat's answer length and pinned notes, in a popover.
 struct ChatOptionsButton: View {
     @EnvironmentObject var model: AppModel
     let chat: ChatConversation
     @State private var shown = false
-    @State private var reasoning = "default"
     @State private var limit = ""
     @State private var reference = ""
 
-    var isSet: Bool { chat.reasoning != nil || chat.maxTokens != nil || chat.reference != nil }
+    var isSet: Bool { chat.maxTokens != nil || chat.reference != nil }
 
     var body: some View {
         Button { load(); shown = true } label: { Label(isSet ? "Options •" : "Options", systemImage: "slider.horizontal.3") }
-            .help("This chat's reasoning level, answer length and pinned notes")
+            .help("This chat's answer length and pinned notes")
             .popover(isPresented: $shown) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("Reasoning", selection: $reasoning) {
-                        Text("Server's default").tag("default")
-                        Text("Off").tag("off")
-                        Text("Low").tag("low")
-                        Text("Medium").tag("medium")
-                        Text("High").tag("high")
-                    }
                     TextField("Most tokens in one answer (left to the server)", text: $limit).textFieldStyle(.roundedBorder)
                     Toggle("Automatic conversation compaction", isOn: Binding(get: { chat.compactsAutomatically }, set: { model.setChatAutomaticCompaction($0) }))
                     Text("Pinned notes: text the model is given with every message").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -371,7 +366,7 @@ struct ChatOptionsButton: View {
                         Button("Apply") {
                             let typed = limit.trimmingCharacters(in: .whitespaces)
                             guard typed.isEmpty || Int(typed) != nil else { model.notice = "An answer's limit is a number of tokens, or empty."; return }
-                            model.configureChat(reasoning: reasoning, maxTokens: Int(typed) ?? 0, reference: reference)
+                            model.configureChat(maxTokens: Int(typed) ?? 0, reference: reference)
                             shown = false
                         }
                         .keyboardShortcut(.defaultAction)
@@ -383,7 +378,6 @@ struct ChatOptionsButton: View {
     }
 
     func load() {
-        reasoning = chat.reasoning ?? "default"
         limit = chat.maxTokens.map(String.init) ?? ""
         reference = chat.reference ?? ""
     }

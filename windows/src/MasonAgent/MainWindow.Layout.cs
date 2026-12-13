@@ -9,7 +9,7 @@ namespace Mason;
 public sealed partial class MainWindow
 {
     Action<int>? selectResources;
-    Action<int>? selectModelView;
+    Action? refreshAiConnectionList; Action<Guid>? selectManagedAiConnection;
     string currentRoute = "Home";
     Func<bool>? modelScanBusy;
     Action? modelScanCancel;
@@ -41,23 +41,5 @@ public sealed partial class MainWindow
     static ViewSwitcher ModeSwitcher(params (string Label,FrameworkElement Page)[] items)
     {
         var views=new ViewSwitcher {UseSegments=true};foreach(var item in items)views.Items.Add(new(){Header=item.Label,Content=item.Page});return views;
-    }
-    static (FrameworkElement View,Action<int> Set,Action<int,string> Label) StageRail(params string[] labels)
-    {
-        var rail=new Grid{ColumnSpacing=10};var entries=new List<(Border Dot,TextBlock Number,TextBlock Label)>();var links=new List<Border>();
-        foreach(var (label,index) in labels.Select((label,index)=>(label,index))){
-            if(index>0){rail.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var line=new Border{Height=1,MinWidth=18,Background=new SolidColorBrush(Windows.UI.Color.FromArgb(80,119,125,142)),VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(line,rail.ColumnDefinitions.Count-1);rail.Children.Add(line);links.Add(line);}
-            rail.ColumnDefinitions.Add(new(){Width=GridLength.Auto});var number=Text((index+1).ToString(),12);number.HorizontalAlignment=HorizontalAlignment.Center;number.VerticalAlignment=VerticalAlignment.Center;var dot=SurfaceCard(number);dot.Padding=new Thickness(0);dot.Width=dot.Height=28;dot.CornerRadius=new CornerRadius(14);var text=Text(label,12);text.VerticalAlignment=VerticalAlignment.Center;entries.Add((dot,number,text));var item=Row(dot,text);Grid.SetColumn(item,rail.ColumnDefinitions.Count-1);rail.Children.Add(item);
-        }
-        void Set(int current)
-        {
-            // In high contrast the tinted fills and fixed ink would ignore the user's palette; use system colors.
-            bool high=new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;var system=new Windows.UI.ViewManagement.UISettings();
-            bool dark=rail.ActualTheme==ElementTheme.Dark;SolidColorBrush Muted(byte alpha){var muted=ModelTones.Ink(Tone.Neutral,dark);return new(high?system.UIElementColor(Windows.UI.ViewManagement.UIElementType.GrayText):Windows.UI.Color.FromArgb(alpha,muted.R,muted.G,muted.B));}
-            foreach(var (entry,index) in entries.Select((entry,index)=>(entry,index))){entry.Number.Text=index<current?"✓":(index+1).ToString();entry.Label.FontWeight=index==current?Microsoft.UI.Text.FontWeights.SemiBold:Microsoft.UI.Text.FontWeights.Normal;entry.Dot.Opacity=index>current&&!high?.55:1;entry.Dot.BorderThickness=new Thickness(index==current?2:1);entry.Dot.Background=index<=current?AccentBrush(dark):high?new SolidColorBrush(system.UIElementColor(Windows.UI.ViewManagement.UIElementType.Window)):Muted(30);entry.Number.Foreground=new SolidColorBrush(index<=current?(high?system.UIElementColor(Windows.UI.ViewManagement.UIElementType.HighlightText):dark?Windows.UI.Color.FromArgb(255,23,26,43):Microsoft.UI.Colors.White):high?system.UIElementColor(Windows.UI.ViewManagement.UIElementType.WindowText):dark?Windows.UI.Color.FromArgb(255,248,246,242):Windows.UI.Color.FromArgb(255,32,38,60));AutomationProperties.SetName(entry.Dot,labels[index]+(index<current?" · completed stage":index==current?" · current stage":" · upcoming"));}
-            foreach(var (line,i) in links.Select((line,i)=>(line,i)))line.Background=i<current?AccentBrush(dark):Muted(80);
-        }
-        rail.SizeChanged+=(_,_)=>{foreach(var entry in entries)entry.Label.Visibility=rail.ActualWidth<labels.Length*105?Visibility.Collapsed:Visibility.Visible;};
-        var frame=SurfaceCard(rail);frame.Padding=new Thickness(12,10,12,10);Set(0);return(frame,Set,(index,label)=>entries[index].Label.Text=label);
     }
 }

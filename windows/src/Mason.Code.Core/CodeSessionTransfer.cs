@@ -30,7 +30,7 @@ public static partial class CodeSessionTransfer
         var fork = store.New(source.Workspace);
         var copy = Clone(source);
         fork.Title = (source.Title.Length > 46 ? source.Title[..46] + "…" : source.Title) + " · fork";
-        fork.Model = copy.Model; fork.ReviewerModel = copy.ReviewerModel; fork.VisualModel = copy.VisualModel;
+        fork.Model = copy.Model; fork.AskedForImages = copy.AskedForImages;
         fork.Mode = copy.Mode; fork.Permission = copy.Permission >= CodePermission.Auto ? CodePermission.ReviewEdits : copy.Permission;
         fork.Network = copy.Network; fork.Shell = copy.Shell; fork.ShellExecutable = copy.ShellExecutable; fork.Reasoning = copy.Reasoning; fork.Agent = copy.Agent;
         fork.Messages = copy.Messages.Take(turn.MessageIndex!.Value).ToList();
@@ -58,7 +58,6 @@ public static partial class CodeSessionTransfer
             copy.Workspace = "<workspace>";
             copy.Messages = copy.Messages.Select(m => m with { Content = Clean(m.Content), ReasoningContent = m.ReasoningContent is { } r ? Clean(r) : null }).ToList();
             foreach (var a in copy.Activities) { a.Arguments = Clean(a.Arguments); a.Result = Clean(a.Result); }
-            if (copy.ReviewStatus != null) copy.ReviewStatus = Clean(copy.ReviewStatus);
             foreach (var t in copy.Turns)
             {
                 t.Text = Clean(t.Text);

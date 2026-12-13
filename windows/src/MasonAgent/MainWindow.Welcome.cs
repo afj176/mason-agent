@@ -94,36 +94,6 @@ public sealed partial class MainWindow
         return Fluent.ArrowKeys(Fluent.Stagger(list));
     }
 
-    /// <summary>
-    /// Turns an existing "nothing here" panel (title, explanation, buttons) into a centred empty state
-    /// with a pose above it. The panel and its children keep their identity, so callers that update
-    /// the texts or toggle visibility keep working. Returns the pose image so it can follow the state.
-    /// </summary>
-    static Image EmptyState(StackPanel panel, string mood, string meaning)
-    {
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
-        foreach (var button in panel.Children.OfType<Button>().ToArray())
-        {
-            panel.Children.Remove(button);
-            actions.Children.Add(button);
-        }
-        foreach (var text in panel.Children.OfType<TextBlock>())
-        {
-            text.TextAlignment = TextAlignment.Center;
-            text.HorizontalAlignment = HorizontalAlignment.Center;
-            if (text.FontSize < 18) text.Opacity = .8;
-        }
-        var pose = MascotImage(mood, 96, meaning);
-        pose.HorizontalAlignment = HorizontalAlignment.Center;
-        panel.Children.Insert(0, pose);
-        panel.Children.Add(actions);
-        panel.Spacing = 10; panel.MaxWidth = 520;
-        panel.HorizontalAlignment = HorizontalAlignment.Center;
-        panel.VerticalAlignment = VerticalAlignment.Center;
-        panel.Margin = new Thickness(16, 28, 16, 28);
-        return pose;
-    }
-
     /// <summary>First run: no project yet. One primary action, and what to expect after it.</summary>
     Grid CodeOnboarding(Func<Task> addProject)
     {

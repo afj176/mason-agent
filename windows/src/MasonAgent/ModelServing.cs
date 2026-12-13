@@ -15,13 +15,12 @@ public sealed record ServedModel(Guid Id, LocalModel Model, AiEndpointProfile Pr
     /// <summary>run-fixes.md §3: "Started at 64K: 128K did not fit in the graphics card's memory." when the start stepped down; else null.</summary>
     public string? StartNote { get; init; }
     public bool OnGpu { get; init; } = true;
-    public override string ToString() => $"{Model.Name}\n{Model.Task} · {Profile.Endpoint} · {(!Owner.IsRunning ? "Stopped unexpectedly" : Owner.Embedded ? "Running inside Mason Agent" : "Running · owned by Mason Agent")}";
+    /// <summary>The graphics memory it took, measured while it loaded. Null when there was no reading.</summary>
+    public double? MemoryGiB { get; init; }
+    public override string ToString() => $"{Model.Name}\n{Profile.Endpoint} · {(!Owner.IsRunning ? "Stopped unexpectedly" : Owner.Embedded ? "Running inside Mason Agent" : "Running · owned by Mason Agent")}";
 }
 public sealed class ModelServing : IDisposable
 {
-    public sealed record LaunchRecipe(LocalModel Model,bool Gpu,ModelLaunchOptions Options);
-    public static string RecipePath(Guid id)=>Path.Combine(Store.Root,"model-launches",id.ToString("N")+".json");
-    public void ReleaseRole(ServedModel server){if(running.Remove(server))server.Owner.Dispose();}
     readonly List<ServedModel> running = [];
     public IReadOnlyList<ServedModel> Running => running;
     volatile ModelStartState? starting;
@@ -34,11 +33,27 @@ public sealed class ModelServing : IDisposable
     public void ClearFailure() { lastFailure = null; StateChanged?.Invoke(); }
     /// <summary>Raised (on any thread) when a start begins, changes stage or ends.</summary>
     public event Action? StateChanged;
-    /// <summary>Stops the start in progress at once: its server is stopped and Start throws OperationCanceledException.</summary>
     /// <summary>The saved connection id of a library model: the same file always gets the same id, so a stopped model's
     /// connection still names its file (small-model-harness.md §7: "Load Qwen4" from the composer).</summary>
-    public static Guid ProfileId(LocalModel model) => new(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(model.Task + "\n" + Path.GetFullPath(model.Path).ToUpperInvariant()+(model.AdapterPath==null?"":"\n"+Path.GetFullPath(model.AdapterPath).ToUpperInvariant())))[..16]);
+    public static Guid ProfileId(LocalModel model) => new(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(model.Task + "\n" + Path.GetFullPath(model.Path).ToUpperInvariant()))[..16]);
+    /// <summary>Stops the start in progress at once: its server is stopped and Start throws OperationCanceledException.</summary>
     public void CancelStarting() { try { startCancel?.Cancel(); } catch (ObjectDisposedException) { } }
+    /// <summary>The loaded model of this file, if Mason runs it now.</summary>
+    public ServedModel? Find(string path) => running.ToArray().FirstOrDefault(s => s.Owner.IsRunning && s.Model.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+
+    // Requests being answered, by connection: a request keeps the model it started with until it ends (models-page.md).
+    readonly Dictionary<Guid, int> requests = [];
+    sealed class Request(Action end) : IDisposable { Action? end = end; public void Dispose() => Interlocked.Exchange(ref end, null)?.Invoke(); }
+    /// <summary>Marks a request as using this connection's model until the result is disposed.</summary>
+    public IDisposable Hold(Guid connection)
+    {
+        lock (requests) requests[connection] = requests.GetValueOrDefault(connection) + 1;
+        return new Request(() => { lock (requests) if (--requests[connection] <= 0) requests.Remove(connection); });
+    }
+    public bool Busy(Guid connection) { lock (requests) return requests.ContainsKey(connection); }
+    /// <summary>Waits until no request is using this connection's model.</summary>
+    public async Task Idle(Guid connection, CancellationToken ct) { while (Busy(connection)) await Task.Delay(100, ct); }
+
     void Stage(LocalModel model, ModelStartupPhase phase, int? percent) { starting = new(model, phase, percent); StateChanged?.Invoke(); }
 
     /// <summary>Checked before every load: a GGUF whose architecture the selected llama.cpp build lacks is refused with the
@@ -68,37 +83,26 @@ public sealed class ModelServing : IDisposable
 
     public static string[] Arguments(LocalModel model, string alias, int port, bool gpu, string scriptDirectory, string manifest, ModelLaunchOptions? options=null)
     {
-        if(!model.Launchable)throw new ArgumentException("Mason serves chat, embeddings and reranking models.");
-        if(model.Task!="Chat"&&ModelAdapters.UsesPython(model))throw new ArgumentException("Embeddings and rerankers run in llama.cpp. Use a GGUF build.");
+        if(!model.Launchable)throw new ArgumentException("Mason runs chat models. "+model.Support);
         options??=new(4096);options.Validate();
-        if (!model.Launchable || !Path.IsPathFullyQualified(model.Path) || string.IsNullOrWhiteSpace(alias) || port is < 1024 or > 65535) throw new ArgumentException("Invalid model launch plan.");
+        if (!Path.IsPathFullyQualified(model.Path) || string.IsNullOrWhiteSpace(alias) || port is < 1024 or > 65535) throw new ArgumentException("Invalid model launch plan.");
         if (!ModelAdapters.UsesPython(model))
         {
             using var input = File.OpenRead(model.Path); Span<byte> header = stackalloc byte[4];
             if (input.Read(header) != 4 || !header.SequenceEqual("GGUF"u8)) throw new InvalidDataException("Model is no longer a GGUF file.");
             var companion=Projector(model.Path);
             var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", "--device", gpu?"CUDA0":"none", "--split-mode", "none", "-ngl", gpu ? (options.Cache.Layers > 0 ? options.Cache.Layers.ToString() : "99") : "0"};
-            // Embeddings and reranking batch whole inputs; the batch must cover the context.
-            if(model.Task=="Embeddings")return [..common,"--embeddings","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
-            if(model.Task=="Reranking")return [..common,"--reranking","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
             if (gpu) common.AddRange(options.Cache.Arguments);
             // Large batches read long prompts much faster; ModelMemory counts the bigger compute buffer.
-            common.AddRange(ModelMemory.ChatBatchArguments(gpu)); common.AddRange(new[] { "--reasoning", options.Thinking ? "auto" : "off" });
-            if(options.DraftPath is {} draft)
-            {
-                var head=GgufHeader.TryRead(draft)?.Architecture??"";
-                var type=head.Contains("dspark",StringComparison.OrdinalIgnoreCase)?"draft-dspark":head.Contains("eagle",StringComparison.OrdinalIgnoreCase)?"draft-eagle3":head.Contains("dflash",StringComparison.OrdinalIgnoreCase)?"draft-dflash":"draft-simple";
-                common.AddRange(new[] { "--spec-type", type, "-md", draft, "-ngld", gpu ? "99" : "0", "-devd", gpu?"CUDA0":"none" });
-            }
-            else common.AddRange(new[] { "--spec-type", "none" });
-            if(options.LoraPath is {} lora)common.AddRange(new[] { "--lora", lora });
+            common.AddRange(ModelMemory.ChatBatchArguments(gpu)); // Thinking is always available: each message says how much to use (CodeThinking), so changing it never reloads.
+            common.AddRange(new[] { "--reasoning", "auto" });
+            common.AddRange(new[] { "--spec-type", "none" });
             if(companion!=null)common.AddRange(new[] { "--mmproj", companion });
             return common.ToArray();
         }
         var script=Path.Combine(scriptDirectory,"Serve-Transformers.py");
         if(!File.Exists(script))throw new FileNotFoundException("The packaged chat serving adapter is missing.",script);
         var argv=new List<string>{script,"--model-dir",model.Path,"--model-id",alias,"--device",gpu?"cuda":"cpu","--port",port.ToString(),"--manifest",manifest,"--context",options.ContextTokens.ToString()};
-        if(model.AdapterPath!=null){if(!Directory.Exists(model.AdapterPath)||!Path.IsPathFullyQualified(model.AdapterPath))throw new ArgumentException("Invalid local adapter selection.");argv.Add("--adapter-dir");argv.Add(model.AdapterPath);}
         return argv.ToArray();
     }
     /// <summary>The vision projector beside a GGUF: an exact "mmproj-&lt;file&gt;" match, else the closest name, preferring F16, BF16, then F32.</summary>
@@ -107,9 +111,10 @@ public sealed class ModelServing : IDisposable
     /// Starts a model and returns it only once it is ready for real: listed by the server, /health 200, and one warm-up
     /// reply answered. Until then it is not in <see cref="Running"/>. If any step fails the server it started is stopped
     /// and a <see cref="ModelLoadException"/> gives the reason in plain words. <see cref="CancelStarting"/> or
-    /// <paramref name="outer"/> stops it at once.
+    /// <paramref name="outer"/> stops it at once. <paramref name="replacing"/> is the model to stop first, once this one is
+    /// known to be startable and the request it is answering has ended; null loads alongside whatever is running.
     /// </summary>
-    public async Task<ServedModel> Start(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken outer, Action<string>? progress = null, ModelLaunchOptions? options=null,Action<ModelStartupPhase>? phase=null)
+    public async Task<ServedModel> Start(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken outer, Action<string>? progress = null, ModelLaunchOptions? options=null,Action<ModelStartupPhase>? phase=null,ServedModel? replacing=null)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(outer);
         startCancel = cancel; lastFailure = null;
@@ -124,16 +129,16 @@ public sealed class ModelServing : IDisposable
             {
                 try
                 {
-                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path);
+                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path, replacing);
                     if (options != null && options.ContextTokens < asked)
                     {
                         var note = ModelLadder.StartedNote(options.ContextTokens, asked);
                         progress?.Invoke(note);
-                        return served with { StartNote = note };
+                        return Update(served with { StartNote = note });
                     }
                     return served;
                 }
-                catch (ModelLoadException e) when (gpu && model.Task == "Chat" && options != null && ModelLadder.OutOfMemory(e.Message) && ModelLadder.StepDown(options.ContextTokens) is int smaller)
+                catch (ModelLoadException e) when (gpu && options != null && ModelLadder.OutOfMemory(e.Message) && ModelLadder.StepDown(options.ContextTokens) is int smaller)
                 {
                     progress?.Invoke($"{ModelLadder.Label(options.ContextTokens)} did not fit in the graphics card's memory · starting at {ModelLadder.Label(smaller)}");
                     options = options with { ContextTokens = smaller };
@@ -149,27 +154,31 @@ public sealed class ModelServing : IDisposable
         finally { if (startCancel == cancel) startCancel = null; starting = null; StateChanged?.Invoke(); }
     }
 
-    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged)
+    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged, ServedModel? replacing)
     {
         phase(ModelStartupPhase.Inspecting);
         options ??= new(); options.Validate();
         if (!gpu) options = options with { Cache = new() };
-        if(model.Task=="Chat")
-        {
-            var metadata=await Task.Run(()=>ModelMemory.Read(model,ct),ct);
-            options.Cache.Validate(metadata.Blocks);
-            if(metadata.ContextDeclared&&options.ContextTokens>metadata.MaxContext)throw new ArgumentException($"Requested context {options.ContextTokens:N0} exceeds this model's declared {metadata.MaxContext:N0}-token capacity.");
-        }
-        if (running.Any(x => x.Owner.IsRunning && x.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase)&&x.Model.AdapterPath==model.AdapterPath)) throw new InvalidOperationException("This model/adapter is already running in Mason Agent.");
-        if (running.Count(x => x.Owner.IsRunning) >= 3) throw new InvalidOperationException("Up to three managed servers can run at once. Stop one before starting another.");
+        if(!model.Launchable)throw new ArgumentException("Mason runs chat models. "+model.Support);
+        var metadata=await Task.Run(()=>ModelMemory.Read(model,ct),ct);
+        options.Cache.Validate(metadata.Blocks);
+        if(metadata.ContextDeclared&&options.ContextTokens>metadata.MaxContext)throw new ArgumentException($"Requested context {options.ContextTokens:N0} exceeds this model's declared {metadata.MaxContext:N0}-token capacity.");
+        if (Find(model.Path) is { } same && same.Id != replacing?.Id) throw new InvalidOperationException("This model is already loaded.");
         var runtime = RuntimePath(model, settings);
         if (!HasRuntime(model, settings))
             throw new ArgumentException(ModelAdapters.UsesPython(model) ? "Choose an existing Python executable in Setup." : "Choose an existing llama-server.exe in Setup.");
         // Every load path comes through here, so the architecture check here covers them all.
         await CheckArchitecture(model, runtime, ct);
-        var id = Guid.NewGuid(); var alias = "mason-" + model.Task.ToLowerInvariant() + "-" + id.ToString("N")[..12];
+        // Only now is the model it replaces stopped, so one that can't start never costs the one in use.
+        if (replacing != null && running.Any(s => s.Id == replacing.Id))
+        {
+            if (Busy(replacing.Profile.Id)) progress?.Invoke(replacing.Model.Name + " is finishing its request first.");
+            await Idle(replacing.Profile.Id, ct);
+            if (running.Any(s => s.Id == replacing.Id)) { Stop(replacing); replacing.Owner.Dispose(); }
+        }
+        var id = Guid.NewGuid(); var alias = "mason-chat-" + id.ToString("N")[..12];
         int port = Enumerable.Range(18310,20).FirstOrDefault(Available);
-        if (port == 0) throw new InvalidOperationException("Managed server ports 18310–18329 are occupied.");
+        if (port == 0) throw new InvalidOperationException("Mason can keep up to 20 models loaded. Unload one first.");
         // Server folders are kept to the newest ten, this one included (ModelLog); running servers' folders stay.
         ModelLog.Prune(Path.Combine(Store.Root, "model-servers"), ModelLog.Kept - 1);
         var folder = Path.Combine(Store.Root, "model-servers", id.ToString("N"));
@@ -196,12 +205,11 @@ public sealed class ModelServing : IDisposable
         ct.ThrowIfCancellationRequested();
         phase(ModelStartupPhase.Loading);
         var before = await beforeReading;
-        double? usedBefore = model.Task == "Chat" ? before.Used : null;
+        double? usedBefore = before.Used;
         string recordKey = Mason.Code.ModelRecords.Key(model.Path, "", ""); int recordContext = options.ContextTokens;
         IModelHost owner = embed ? EmbeddedLlamaServer.Start(runtime, argv, log, cudaLibraries) : OwnedModelProcess.Start(runtime, argv, log,cudaLibraries);
         var profileId = ProfileId(model);
-        var capability = model.Task switch { "Embeddings" => AiCapability.Embeddings, "Reranking" => AiCapability.Reranking, _ => AiCapability.Chat };
-        var profile = new AiEndpointProfile { Id = profileId, Name = model.Name, ManagedCapability = capability, Endpoint = $"http://127.0.0.1:{port}/", Model = alias, PlanningOnlyThinking = capability == AiCapability.Chat && options?.Mode == ThinkingMode.Planning };
+        var profile = new AiEndpointProfile { Id = profileId, Name = model.Name, ManagedCapability = AiCapability.Chat, Endpoint = $"http://127.0.0.1:{port}/", Model = alias };
         var current = ModelStartupPhase.Loading;
         // Asked between tries: the reason when the server has stopped, and meanwhile its load percent when the log gives one.
         string? Stopped()
@@ -217,34 +225,28 @@ public sealed class ModelServing : IDisposable
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(5));
             using var client = new LocalAiClient();
-            var (listing, inference) = await client.WaitUntilReady(profile, capability, Stopped, p => { current = p; phase(p); }, deadline.Token);
+            var (listing, inference) = await client.WaitUntilReady(profile, AiCapability.Chat, Stopped, p => { current = p; phase(p); }, deadline.Token);
             profile = profile with { Checks = [listing, inference] };
             var served = new ServedModel(id, model, profile, owner, log,options) { OnGpu = gpu };
-            var path=RecipePath(profile.Id);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-            try{File.WriteAllText(tmp,System.Text.Json.JsonSerializer.Serialize(new LaunchRecipe(model,gpu,served.Options!)));File.Move(tmp,path,true);}
-            finally{if(File.Exists(tmp))File.Delete(tmp);}
             running.Add(served);phase(ModelStartupPhase.Ready);
-            if(model.Task=="Chat")
-            {
-                // The after reading and what llama.cpp declares (image input, tool calls, reasoning, trained context) are
-                // asked at the same time.
-                var afterReading = usedBefore != null ? GpuMiB(CancellationToken.None) : null;
-                var declaring = Declare(profile.Endpoint, alias, recordKey);
-                var afterSample = afterReading != null ? await afterReading : default;
-                double? usedAfter = afterSample.Device == before.Device ? afterSample.Used : null;
-                double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
-                if (options is { DraftPath:null, LoraPath:null } && !string.IsNullOrEmpty(before.Device))
-                    FitHistory.Open(Store.Root, model, runtime, before.Device, gpu ? options.Cache : new())?.Save(recordContext, memory);
-                Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", memory);
-                await declaring;
-            }
-            return served;
+            // The after reading and what llama.cpp declares (image input, tool calls, reasoning, trained context) are
+            // asked at the same time.
+            var afterReading = usedBefore != null ? GpuMiB(CancellationToken.None) : null;
+            var declaring = Declare(profile.Endpoint, alias, recordKey);
+            var afterSample = afterReading != null ? await afterReading : default;
+            double? usedAfter = afterSample.Device == before.Device ? afterSample.Used : null;
+            double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
+            if (!string.IsNullOrEmpty(before.Device))
+                FitHistory.Open(Store.Root, model, runtime, before.Device, gpu ? options.Cache : new())?.Save(recordContext, memory);
+            Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", memory);
+            Mason.Code.ModelRecords.SaveLaunch(Store.Root, profileId, model.Path);
+            await declaring;
+            return Update(served with { MemoryGiB = memory });
         }
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();const string slow="Loading took longer than five minutes. Try a smaller model or a shorter context.";if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();const string slow="Loading took longer than five minutes. Try a smaller model or a shorter context.";Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
         catch (OperationCanceledException) { owner.Dispose(); throw; }
-        catch (ModelLoadException e) { owner.Dispose(); if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
-        catch (Exception e) { owner.Dispose(); if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
+        catch (ModelLoadException e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
+        catch (Exception e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
     }
     static async Task Declare(string endpoint, string alias, string recordKey)
     {
@@ -359,6 +361,7 @@ public sealed class ModelServing : IDisposable
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException){return null;}
     }
     static bool Available(int port) { try { var listener = new TcpListener(IPAddress.Loopback,port); listener.Start(); listener.Stop(); return true; } catch (SocketException) { return false; } }
-    public void Stop(ServedModel server) { if (!running.Remove(server)) throw new InvalidOperationException("This server is not owned by this app session."); server.Owner.Stop(); }
+    ServedModel Update(ServedModel next) { int at = running.FindIndex(s => s.Id == next.Id); if (at >= 0) running[at] = next; return next; }
+    public void Stop(ServedModel server) { if (running.RemoveAll(s => s.Id == server.Id) == 0) throw new InvalidOperationException("This server is not owned by this app session."); server.Owner.Stop(); }
     public void Dispose() { foreach (var server in running) server.Owner.Dispose(); running.Clear(); }
 }

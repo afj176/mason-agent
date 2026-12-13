@@ -157,13 +157,7 @@ static class ModelAbilityChecks
         check(ContextAdvice.Recorded(record.At(65536)) == "didn't start: Out of memory while allocating the context cache." && ContextAdvice.Recorded(record.At(16384)) == "started · not run yet · 6.0 GiB measured",
             "server starts are recorded per size: a failure keeps its error, a start keeps the memory measured after load");
 
-        // ---- B2 jobs and B4 bars ---------------------------------------------------------------------------------------
-        var jobs = ModelRecords.Jobs(qwen, null);
-        check(jobs[0].State == ModelRecords.NotTried && jobs[1].State == "Not declared" && jobs[2].State == "Not declared" && ModelRecords.Jobs(empty, null)[0].State == "Works through Mason's action format",
-            "with no record, a declared job is \"Declared · not tried yet\", an undeclared one \"Not declared\", and coding without declared tool calls works through the action format");
-        var tried = ModelRecords.Jobs(inkling, record);
-        check(tried[0].State == "Completed 1 of 9 runs" && tried[1].State == "Declared" && tried[2].State == "1 of 2 steps worked",
-            "a job with a record shows the record; reading pictures is declared, not recorded");
+        // ---- B4 bars --------------------------------------------------------------------------------------------------
         var bars = ModelRecords.Bars(new ModelRecord { Jobs = { Coding = { Runs = 2 } }, Tools = { ["edit"] = new() { Ok = 3, Failed = 1 } }, Caught = { ["loop"] = 3 } });
         check(bars[0] == ("Edits applied", .75, "3 of 4") && bars[1] == ("Commands passed", null, "none yet") && bars[4].Text == "1.5" && ModelRecords.RecordTitle(record) == "Track record here · from your last 9 runs"
               && ModelRecords.EmptyRecord == "No runs yet. This fills in as you use the model.",
@@ -194,23 +188,7 @@ static class ModelAbilityChecks
         var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 8192, "test");
         check(ModelMemory.Recommend(tiny, sample).Text.EndsWith("too small for the agent"), "a model that holds less than 16K says it is too small for the agent: " + ModelMemory.Recommend(tiny, sample).Text);
 
-        // ---- live-test fixes: the image-model list, checks wording, names, cache cards ------------------------------------------
-        var gemmaFile = ModelDeclaration.Merge(null, ModelDeclaration.FromFiles("gemma4", 262144, null, companionVision: true));
-        var candidates = new List<(string Name, string Key, bool ReadsImages, bool Local)>
-        {
-            ("LFM3-Omni-2B-BF16", "http://127.0.0.1:8080|lfm3", true, false),
-            ("Qwen2.5 Coder 7B", "qwen2.5-coder-7b-instruct-q4_k_m.gguf", false, true),
-            ("gemma-4-26B-A4B-it · UD-Q4_K_M", "gemma-4-26b-a4b-it-ud-q4_k_m.gguf", gemmaFile?.ReadsImages == true, true),
-            ("Inkling 2 Mini", "inkling-2-mini-q8_0.gguf", true, true),
-            ("Inkling 2 Mini (running)", "inkling-2-mini-q8_0.gguf", true, false)
-        };
-        var lookedRecords = new Dictionary<string, ModelRecord> { ["inkling-2-mini-q8_0.gguf"] = new() { Jobs = { ComputerUse = { Steps = 4, Worked = 3 } } } };
-        var choices = ModelRecords.ImageChoices(candidates, lookedRecords, "visual");
-        check(choices.Select(c => c.Name).SequenceEqual(["LFM3-Omni-2B-BF16", "Inkling 2 Mini (running)", "gemma-4-26B-A4B-it · UD-Q4_K_M"])
-              && choices.Single(c => c.Name.StartsWith("gemma")) is { Local: true, Record: "not tried for this yet", Index: 2 } && choices[1].Record == "3 of 4 steps worked",
-            "the image-model list has every model that declares image input, local library files with no saved connection included; a file that already runs as a connection is listed once, as the connection");
-        check(ModelRecords.JobRecord(null) == "not tried for this yet" && ModelRecords.JobRecord(new ModelRecord { Jobs = { ComputerUse = { Steps = 14, Worked = 12 } } }) == "12 of 14 steps worked",
-            "each choice shows its record for the job, or \"not tried for this yet\"");
+        // ---- live-test fixes: checks wording, names, cache cards ------------------------------------------
         check(ModelNames.FromFile("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf") == "gemma-4-26B-A4B-it · UD-Q4_K_M" && ModelNames.FromFile("Qwen2.5-Coder-7B-Instruct-Q4_K_M-00001-of-00002.gguf") == "Qwen2.5-Coder-7B-Instruct · Q4_K_M"
               && ModelNames.FromFile("ocria-1.BF16.gguf") == "ocria-1 · BF16" && ModelNames.FromFile("tiny-model.gguf") == "tiny-model",
             "a downloaded model has one clean name from its file, the model then its quantization, not the repository and the file repeated");
@@ -245,9 +223,6 @@ static class ModelAbilityChecks
         File.AppendAllText(cachedFile, "changed");
         ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
         check(opened == 2, "a changed file (size or time) is read again");
-        check(ModelDeclaration.UseLabel("Coding agent · vision", "OCR", true) == "OCR · reads images" && ModelDeclaration.UseLabel("Coding agent · vision", null, true) == "Coding agent · vision"
-              && ModelDeclaration.UseLabel("Coding agent", "Speech recognition", false) == "Speech recognition",
-            "the Agent use column follows the card's specialty, like the readiness rail: OCRia-1 reads \"OCR · reads images\"");
         string[] gemmaTags = ["gguf", "gemma", "google", "gemma4", "unsloth", "base_model:google/gemma-4-26B-A4B-it", "base_model:quantized:google/gemma-4-26B-A4B-it", "image-text-to-text", "license:gemma"];
         check(!ModelDeclaration.MeaningfulTags("image-text-to-text", gemmaTags, "unsloth/gemma-4-26B-A4B-it-GGUF").Any()
               && ModelDeclaration.FromCard("image-text-to-text", gemmaTags, "unsloth/gemma-4-26B-A4B-it-GGUF").Chips().All(c => !c.StartsWith("Card:")),

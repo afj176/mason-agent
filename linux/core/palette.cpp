@@ -12,7 +12,6 @@ const std::vector<std::pair<std::string, std::string>>& commands() {
         {"/experiment", "Try something in a copy of the project"},
         {"/deliver", "Review changes and draft a pull request"},
         {"/task", "Requests that keep running in the background"},
-        {"/roles", "A reviewer model, a visual model, and a trace of model calls"},
         {"/remote", "Model servers on other computers of your network"},
         {"/policy", "This project's limits on tools, workflows and hooks"},
         {"/network", "Whether sandboxed commands may ask for a host"},

@@ -9,11 +9,10 @@ namespace Mason;
 public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key, string reasoning, Action<string> budget, Func<LocalAiClient>? clientFactory = null, Action<string>? progress = null) : ICodeContextModel, ICodeBrowserOperator, ICodeChangeReviewer
 {
     public event Action<AiChatResult>? InferenceCompleted;
-    /// <summary>Thinking for the coding steps, decided once per request (harness-speed §1): flipping enable_thinking from one
-    /// step to the next changes the rendered prompt and costs the server its prompt cache. A model started "On for planning only"
-    /// gets enable_thinking: false on every step; other models keep their level.</summary>
-    public static string StepReasoning(AiEndpointProfile profile, ChatServerInfo server, string reasoning, IReadOnlyList<CodeMessage> messages) =>
-        profile.PlanningOnlyThinking && server.Reasoning ? "off" : reasoning;
+    /// <summary>Thinking for the coding steps, decided once per request (harness-speed §1): changing it from one step to the
+    /// next changes the rendered prompt and costs the server its prompt cache. A server that does not report thinking is
+    /// left alone, so switching models never breaks a request.</summary>
+    internal static string StepReasoning(ChatServerInfo server, string reasoning) => server.Reasoning ? reasoning : "default";
     internal static bool AfterToolResult(IReadOnlyList<CodeMessage> messages) =>
         messages.Count > 0 && (messages[^1].Role == "tool" || messages[^1].Role == "user" && messages[^1].Content.StartsWith("{\"tool_result\"", StringComparison.Ordinal));
     internal static bool RequiresCompletionRecoveryAction(IReadOnlyList<CodeMessage> messages) =>
@@ -35,7 +34,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
+        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(server,reasoning),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
         var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages):CodeJsonProtocol.Project(messages);
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
@@ -79,7 +78,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             catch(CodeToolsRejectedException){ToolsRejected.TryAdd(RejectionKey,true);}
         }
         // Sampling is the model's and the server's own unless the user set it (agent-loop.md §4).
-        var options = new ChatGenerationOptions { Purpose = "mason:step", Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, TimeoutMinutes = 15 };
+        var options = new ChatGenerationOptions { Purpose = "mason:step", Reasoning = StepReasoning(server, reasoning), JsonOutput = server.Llama, TimeoutMinutes = 15 };
         profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
@@ -151,7 +150,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     bool Native(ChatServerInfo server)=>server.NativeTools&&!ToolsRejected.ContainsKey(RejectionKey);
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
-        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
+        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(server,reasoning),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
         // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).

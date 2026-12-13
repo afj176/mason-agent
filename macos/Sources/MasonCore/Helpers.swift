@@ -221,7 +221,7 @@ extension Agent {
         child.stepLimit = stepLimit
         // No time limit of its own, as with Claude Code's subagents: the main run's limit if the user set one, otherwise none.
         child.timeLimit = timeLimit
-        child.computer = computer; child.seer = seer; child.semantic = semantic
+        child.computer = computer
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
         var helper = Session(workspace: session.workspace)

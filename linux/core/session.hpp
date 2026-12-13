@@ -162,7 +162,7 @@ struct Turn {
     std::vector<std::string> skills = {};
     /// When the request started and ended (ISO 8601), for "Worked 1m 12s"; empty in sessions saved before they were kept.
     std::string started = "", finished = "";
-    /// Thinking, text before tool calls and Mason's own steps (compacting, the reviewer), in the order they happened.
+    /// Thinking, text before tool calls and Mason's own steps (compacting), in the order they happened.
     std::vector<TurnNote> notes = {};
 };
 
@@ -265,8 +265,10 @@ struct Session {
     std::optional<RunEnding> ending;
     /// The ask the latest request ended on, until the next user message.
     std::optional<OpenAsk> ask;
-    /// The reasoning level sent with this session's requests (off, low, medium, high); empty leaves it to the server.
+    /// How much the model thinks in this session (thinking::choices): off, low, medium or high; empty is Auto.
     std::string reasoning;
+    /// Whether the user was asked to switch to a model that reads images. Once per session.
+    bool asked_for_images = false;
     /// Whether a long conversation is summarized when the context fills up. Sessions saved before the setting existed are on.
     bool automatic_compaction = true;
     /// Everything Mason caught in this session, oldest first. Each request's own entries are also on its turn.
@@ -276,7 +278,7 @@ struct Session {
     /// When Mason changes files (docs/design/thread-first.md §5): "ask", "review" or "keep"; empty follows the setting.
     std::string changes_mode = "";
     /// Also commit after each run; empty follows the setting.
-    std::string verification, review_status;
+    std::string verification;
     std::optional<bool> commit_after_run = std::nullopt;
     /// The files the user kept or undid, one entry per file.
     std::vector<FileDecision> decisions = {};

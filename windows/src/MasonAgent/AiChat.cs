@@ -209,7 +209,6 @@ public sealed record ChatTokenBudget(int Prompt, int Context, int Output, int? D
 
 public sealed partial class LocalAiClient
 {
-    internal static readonly AsyncLocal<Action<string,string,string>?> TraceSink = new();
     public const int ChatTextLimit = 4 * 1024 * 1024;
     public static void ValidateChatMessages(IReadOnlyList<AiMessage> messages)
     {
@@ -404,13 +403,6 @@ public sealed partial class LocalAiClient
             if (options.Purpose is { Length: > 0 } purpose) request.Headers.TryAddWithoutValidation("X-Mason-Purpose", purpose);
             return request;
         }
-        var trace = TraceSink.Value;
-        var captured = trace == null ? null : new StringBuilder();
-        void Record(string receipt)
-        {
-            try { trace?.Invoke(body,captured?.ToString() ?? "",receipt); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Debug.WriteLine(e.Message); }
-        }
         var requestClock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
@@ -429,7 +421,6 @@ public sealed partial class LocalAiClient
             double headersSeconds = requestClock.Elapsed.TotalSeconds;
             var answer = options.ToolDefinitions.HasValue ? new StringBuilder() : null;
             var result = await ReadChatStream(stream, part=>{
-                if(captured!=null && captured.Length<100000)captured.Append(part.AsSpan(0,Math.Min(part.Length,100000-captured.Length)));
                 if(answer!=null && answer.Length<200_000)answer.Append(part);
                 onText(part);
             }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta).ConfigureAwait(false);
@@ -440,14 +431,12 @@ public sealed partial class LocalAiClient
                 if(recovered.Count>0)result=result with{FinishReason="tool_calls",ToolCalls=options.ParallelToolCalls?recovered:recovered.Take(1).ToArray(),RecoveredToolCall=true};
                 else if(problem!=null)result=result with{UnreadableToolCall=problem};
             }
-            if(trace!=null)Record(JsonSerializer.Serialize(new{result.ObservedModel,result.FinishReason,result.ToolCalls,result.PromptTokens,result.CompletionTokens,elapsedMs=requestClock.ElapsedMilliseconds}));
             return result with { TimeToFirstTokenSeconds = result.TimeToFirstTokenSeconds + headersSeconds, RequestSeconds = requestClock.Elapsed.TotalSeconds };
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-        { Record("Request timed out."); throw new TimeoutException($"Local chat exceeded its {options.TimeoutMinutes}-minute deadline. Partial output is incomplete."); }
+        { throw new TimeoutException($"Local chat exceeded its {options.TimeoutMinutes}-minute deadline. Partial output is incomplete."); }
         catch (IOException e) when (e is not ChatNoFinalAnswerException and not Mason.Code.CodeModelStreamCutException && !cancellation.IsCancellationRequested)
-        { Record(e.Message); throw new Mason.Code.CodeModelStreamCutException("The model server's reply stopped before it ended: " + e.Message, e); }
-        catch(Exception e) { Record(e.Message); throw; }
+        { throw new Mason.Code.CodeModelStreamCutException("The model server's reply stopped before it ended: " + e.Message, e); }
     }
 
     // Incremental UTF-8 and SSE parsing. No ReadLineAsync allocation on an unbounded peer line.

@@ -6,15 +6,13 @@ public sealed record CodeVisualVerdict(string Verdict, string Reason, string Mis
 /// <summary>A model that can look at a picture of a page and answer a question about it.</summary>
 public interface ICodeVisualJudge
 {
-    /// <summary>The model that would look: the visual role model when one is set and reads images, otherwise the coding
-    /// model when its server declares image input; null when no model reads images.</summary>
+    /// <summary>The model in use when its server declares image input, or null when it can't read images.</summary>
     Task<string?> VisualJudge(CancellationToken ct);
     Task<CodeVisualVerdict> JudgePage(string request, DesktopFrame frame, CancellationToken ct);
 }
 
 public static class CodeVisualCheck
 {
-    public const string NoJudge = "No model that reads images is set, so the page was not looked at.";
     public const string System = "You check a web page against a request. Reply with JSON only.";
     /// <summary>The text that goes with the picture.</summary>
     public static string Prompt(string request) =>

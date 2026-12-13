@@ -96,21 +96,19 @@ internal sealed partial class Interactive
         await StartBackground(tasks, rest);
     }
 
+    /// <summary>The model in use, as a background run reaches it: the same server, kept alive while the run needs it.</summary>
+    TaskModelOptions BackgroundModel()
+    {
+        string secret = InUse != null ? "" : Saved().FirstOrDefault(p => p.Id == profile!.Id)?.Secret ?? (key.Length > 0 ? Store.Protect(key) : "");
+        return new(new(LocalAiClient.ValidateEndpoint(profile!.Endpoint).AbsoluteUri, profile.Model, secret, InUse?.Owner.Lifetime), CodeThinking.ForCode(session));
+    }
+
     /// <summary>B1: /bg REQUEST. Works in its own worktree; a folder without Git asks once whether to initialise it.</summary>
     async Task StartBackground(LocalTasks tasks, string request, bool sameFolder = false)
     {
         if (request.Length is 0 or > 16000) throw new ArgumentException("Describe the request in 1–16,000 characters.");
         if (!await EnsureModel()) return;
-        var all = Connections();
-        TaskModelConnection Binding(Guid id)
-        {
-            var chosen = all.SingleOrDefault(p => p.Id == id) ?? throw new InvalidOperationException("A selected model connection was removed. Choose again with /roles.");
-            var live = served is { Owner.IsRunning: true } && served.Profile.Id == id ? served : null;
-            return new(LocalAiClient.ValidateEndpoint(chosen.Endpoint).AbsoluteUri, chosen.Model, chosen.Secret, live?.Owner.Lifetime);
-        }
-        var main = all.Any(p => p.Id == profile!.Id) ? Binding(profile!.Id) : new TaskModelConnection(LocalAiClient.ValidateEndpoint(profile!.Endpoint).AbsoluteUri, profile.Model, key.Length > 0 ? Store.Protect(key) : "", null);
-        var models = new TaskModelOptions(main, session.ReviewerModel is { } reviewer ? Binding(reviewer) : null, session.VisualModel is { } visual ? Binding(visual) : null,
-            session.Reasoning, session.RoleCallLimit, session.RecordModelDecisions);
+        var models = BackgroundModel(); var main = models.Main;
         var permission = session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission;
         sameFolder |= permission == CodePermission.ReadOnly || CodeBackground.RunsInFolder(host, projectScope.Root);
         if (!sameFolder && !await CodeBackground.IsRepository(projectScope.Root, CancellationToken.None))

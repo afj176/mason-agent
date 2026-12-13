@@ -42,11 +42,11 @@ public enum AgentEvent {
     case toolCallStarted(index: Int, name: String)
     /// The running size of a tool call's arguments.
     case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?, draft: String? = nil)
-    /// A model call is starting (`step`, `planning`, `reviewer`, `compaction`): what streams next is a new item.
+    /// A model call is starting (`step`, `planning`, `compaction`): what streams next is a new item.
     case modelCallStarted(String)
     /// Output of the running command, as it arrives.
     case activityOutput(UUID, String)
-    /// A named step Mason runs itself began: `Compacting the conversation`, `Having the reviewer read the changes`.
+    /// A named step Mason runs itself began: `Compacting the conversation`.
     case check(String)
     /// That step ended.
     case checkFinished(passed: Bool)
@@ -441,6 +441,27 @@ public final class Agent {
         return declared
     }
 
+    /// Offers a model that reads images when the one in use can't, and returns the model the request goes on with
+    /// (docs/design/models-page.md, "When the model can't read images"); nil keeps going without. Left nil, nobody is
+    /// asked.
+    public var switchForImages: ((ImageNeed) async -> ChatModel?)?
+    /// Set when the request went on with another model, so the next step asks it for its context size.
+    var modelSwitched = false
+
+    /// Whether the model gets a picture that is needed now. The first time in a session that it can't, the user is
+    /// asked once whether to switch; the same request carries on with the model they chose.
+    func seesImages(_ need: ImageNeed, session: inout Session) async -> Bool {
+        if await readsImages() { return true }
+        guard let switchForImages, !unattended, helperScope == nil, session.askedAboutImages != true else { return false }
+        session.askedAboutImages = true
+        guard let chosen = await waitingForUser({ await switchForImages(need) }) else { return false }
+        model = chosen
+        modelSwitched = true
+        await Agent.applyThinking(session.reasoning, to: model, home: home)
+        visionDeclared = visionPinned
+        return await readsImages()
+    }
+
     /// The pictures a request carries: @image.png in the request and any attached (mason exec -i), as a model that
     /// reads images gets them; a note for one that does not.
     func requestImages(_ input: String, workspace: Workspace, session: inout Session) async -> (images: [String], note: String) {
@@ -448,7 +469,7 @@ public final class Agent {
         sources += (session.pendingImages ?? []).map { (($0 as NSString).lastPathComponent, URL(fileURLWithPath: $0)) }
         session.pendingImages = nil
         guard !sources.isEmpty else { return ([], "") }
-        let vision = await readsImages()
+        let vision = await seesImages(.picture, session: &session)
         var images: [String] = [], notes: [String] = []
         for source in sources.prefix(Documents.imagesPerRequest) {
             guard let data = try? Data(contentsOf: source.url) else { notes.append("[\(source.name) could not be read.]"); continue }
@@ -470,7 +491,8 @@ public final class Agent {
     }
     static let unreadableRetries = 2
     let store: SessionStore
-    let model: ChatModel
+    /// The model the request runs on. It changes only when the user switches for images (seesImages).
+    private(set) var model: ChatModel
     let approve: (ApprovalRequest) async -> Bool
     /// Asks a question with named answers (ApprovalRequest.choices) and returns the index picked, nil for none. Left
     /// nil, the question goes through `approve`: allowing picks the first choice, declining the last.
@@ -493,8 +515,6 @@ public final class Agent {
     var languageTold: Set<String> = []
     /// What sees and uses this computer's apps (computer-use.md). Left nil, it is this computer's own, where there is one.
     public var computer: ComputerDesktop?
-    /// Who describes the screen to a model that does not read images. Left nil, it is the visual model from /roles.
-    public var seer: ComputerSeer?
     /// Shows "Mason is using {App} · Esc to stop" while computer use runs (the app's strip, the CLI's status line);
     /// called with nil when it ends.
     public var computerPresence: ((String?) -> Void)?
@@ -505,9 +525,6 @@ public final class Agent {
     /// The step lines of the computer call being performed, and its app, for its activity.
     var computerSteps: [ComputerStep]?
     var computerApp: String?
-    /// What searches code by meaning. Left nil, it is the embeddings server saved in settings, if there is one.
-    public var semantic: SemanticModels?
-    var semanticModels: SemanticModels? { semantic ?? EmbeddingSettings.load(home: home).map(EmbeddingServers.init) }
     /// The tools offered for the request in progress, for the message about an unknown tool.
     var offeredNames: [String] = []
     /// The tool groups this request has loaded with enable_tools.
@@ -528,8 +545,6 @@ public final class Agent {
     let runAnswers = RunAnswers()
     /// Whether the model already suggested a note in this request; it may suggest one per request.
     var noteSuggested = false
-    /// The reviewer that reads a request's changes before it may finish. Normally the model chosen with /roles; a test supplies its own.
-    public var reviewer: ChatModel?
     /// The project's policy, read when a request starts.
     var policy: ProjectPolicy?
     /// Hooks run only inside the sandbox. Tests on a computer without one turn this off.
@@ -800,7 +815,7 @@ public final class Agent {
     }
 
     /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
-    static let readOnly: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_text", "search_next", "semantic_search", "open_file"]
+    static let readOnly: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_text", "search_next", "open_file"]
 
     /// Adds a message while a request is running. A steering message is added to the conversation before the next
     /// model call, without cancelling what is running (agent-loop.md §7); otherwise it is queued until the request
@@ -827,13 +842,16 @@ public final class Agent {
         }
     }
 
-    /// Sends a session's reasoning level with its requests the way Chat sends it, in the client's extra body.
-    /// Each run gets its own client, so this never reaches another session's requests.
-    public static func applyReasoning(_ level: String?, to model: ChatModel) {
-        var inner: ChatModel = model
-        while let role = inner as? RoleModel { inner = role.base }
-        guard let client = inner as? OpenAIClient else { return }
-        for (name, value) in Chat.reasoningBody(level) { client.extraBody[name] = value }
+    /// Sends a session's thinking level with its requests (docs/design/models-page.md, "Thinking"). Each run gets its
+    /// own client, so this never reaches another session's requests. The choice is made once per run: Auto plans with
+    /// thinking and takes its steps without, when the model declares that it thinks; the other levels say the same
+    /// with every step, so the start of the prompt the server cached stays the same.
+    public static func applyThinking(_ saved: String?, to model: ChatModel, home: URL = DataHome.url) async {
+        guard let client = model as? OpenAIClient else { return }
+        let level = ThinkingLevel(saved: saved)
+        client.thinksToPlan = level == .auto ? await ModelAbilities.thinks(client, home: home) : false
+        for name in ["chat_template_kwargs", "reasoning_effort", "thinking_budget_tokens"] { client.extraBody[name] = nil }
+        for (name, value) in Chat.reasoningBody(saved) { client.extraBody[name] = value }
     }
 
     /// The follow-up handled next: a steering message first, else the oldest queued one.
@@ -854,7 +872,7 @@ public final class Agent {
                 emit(.status(warning))
             }
         }
-        Agent.applyReasoning(session.reasoning, to: model)
+        await Agent.applyThinking(session.reasoning, to: model, home: home)
         var input = request
         if request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/queue" {
             guard let next = Agent.nextFollowUp(session) else {
@@ -940,7 +958,6 @@ public final class Agent {
         searchFiles = nil; searchResume = nil
         // How the request ended, with the files it changed that are still changed.
         session.verification = nil
-        session.reviewStatus = nil
         let turnsBefore = session.turns.count - (resuming ? 1 : 0)
         // The most context any step of this request used, for the model's track record.
         var peakPrompt = 0
@@ -982,7 +999,7 @@ public final class Agent {
         let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
         mcpNative = [:]
         for item in native { mcpNative[Mcp.nativeName(item.server.name, item.tool.name)] = item }
-        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, semantic: semanticModels != nil, presents: present != nil, home: home, aboutPage: Agent.aboutAPage(input, session: session))
+        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: present != nil, home: home, aboutPage: Agent.aboutAPage(input, session: session))
             + (helperScope == nil ? Agent.computerTools(for: session, home: home, available: computerDesktop != nil) : []) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: home)
         // A tool the user's policy switches off is not offered at all.
         // A helper does its one task: it cannot start a helper, ask the user, suggest notes or show things in the app.
@@ -1118,7 +1135,6 @@ public final class Agent {
             runAnswers.clear()
             // An answer the model gave before Mason handed something back; it stays as a note of that turn.
             var answered: String?
-            var reviewed = false
             var heldAnswer: String?
             // The previous call of this request, how many times in a row the model has asked for it, and what each of
             // those identical calls returned.
@@ -1138,8 +1154,9 @@ public final class Agent {
             if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session).failure {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
-            let window = await model.contextWindow()
+            var window = await model.contextWindow()
             session.contextWindow = window
+            modelSwitched = false
             // The compaction whose "after" waits for the model's count of the next prompt.
             var measuring: UUID?
             // No step limit unless the user set one, or the run is unattended (§1).
@@ -1148,6 +1165,11 @@ public final class Agent {
             while limit.map({ step < $0 }) ?? true {
                 step += 1
                 try Task.checkCancellation()
+                if modelSwitched {
+                    modelSwitched = false
+                    window = await model.contextWindow()
+                    session.contextWindow = window
+                }
                 if !session.compactsAutomatically {
                     // Off: never summarized by itself; a full context stops the run, with the originals kept.
                     if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
@@ -1317,7 +1339,7 @@ public final class Agent {
                         }
                     }
                     // What Mason reports once the model answers (agent-loop.md §2): what the language servers found on
-                    // its last edits, the project's beforeVerify hook, and the reviewer when one is set up. They report
+                    // its last edits, and the project's beforeVerify hook. They report
                     // facts; together they hand the work back at most once, and never end the run in the model's place.
                     do {
                         var findings: [String] = []
@@ -1359,24 +1381,6 @@ public final class Agent {
                             session.verification = warning
                         } else if session.verification?.hasPrefix("Invalid JSON after editing:") == true {
                             session.verification = nil
-                        }
-                        // The reviewer model, only when one is set up: it reads what this session changed, once. A
-                        // finding must quote the line it names.
-                        if helperScope == nil, !session.askOnly, !reviewed, !handedBack, reviewer != nil || Roles.load(home: home).reviewer != nil,
-                           session.turns.last?.changes.isEmpty == false {
-                            reviewed = true
-                            emit(.check(LiveWords.reviewing))
-                            emit(.modelCallStarted("reviewer"))
-                            let reading = reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home), current = session
-                            let found = try? await ModelPurpose.$current.withValue("review") { try await Review.findings(current, workspace: workspace, model: reading) }
-                            let skipped = Set(current.turns.last?.changes.map(\.path) ?? []).subtracting(found?.files ?? [])
-                            session.reviewStatus = found == nil ? "Reviewer unavailable" : skipped.isEmpty
-                                ? "Reviewer reported \(found?.comments.count ?? 0) findings"
-                                : "Review skipped " + skipped.sorted().joined(separator: ", ")
-                            emit(.checkFinished(passed: found?.comments.isEmpty == true && skipped.isEmpty))
-                            if let found, !found.comments.isEmpty {
-                                findings.append("A separate reviewer read your changes and reports these defects:\n" + found.comments.map { "- \($0.path):\($0.line) “\($0.quote)”: \($0.note)" }.joined(separator: "\n"))
-                            }
                         }
                         if !findings.isEmpty, !handedBack {
                             handedBack = true
@@ -1584,7 +1588,7 @@ public final class Agent {
         let canCommit = session.state == "Completed" && !Task.isCancelled && !invalidJSON
             && (verified || (session.verification == nil && required?.isEmpty == true && gates() == required))
         if wantsCommit && !canCommit { emit(.status("Automatic commit skipped")) }
-        for status in [session.verification, session.reviewStatus].compactMap({ $0 }) {
+        if let status = session.verification {
             session.detail = [session.detail, status].filter { !$0.isEmpty }.joined(separator: " ")
             emit(.status(status))
         }
@@ -1845,7 +1849,7 @@ public final class Agent {
                 if Documents.isImage(path) {
                     guard let data = try workspace.data(path) else { throw MasonError("\(path) does not exist.") }
                     if data.count > Documents.imageLimit { return finish(.completed, Documents.tooLarge(path, bytes: data.count)) }
-                    guard await readsImages() else { return finish(.completed, Documents.imageNote(path, bytes: data.count)) }
+                    guard await seesImages(.picture, session: &session) else { return finish(.completed, Documents.imageNote(path, bytes: data.count)) }
                     stepImages.append((path, Documents.dataURL(data, path: path)))
                     return finish(.completed, Documents.imageAttached(path, bytes: data.count))
                 }

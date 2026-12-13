@@ -28,7 +28,7 @@ public enum ModelChipState: Equatable {
 
     public var text: String {
         switch self {
-        case .none: return "No model"
+        case .none: return "No model running"
         case .loading(let model, let percent): return "Loading \(model)" + (percent.map { " · \($0)%" } ?? "")
         case .warmingUp(let model): return "Warming up \(model)"
         case .ready(let model, let source): return "\(model) · \(source)"

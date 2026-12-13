@@ -38,14 +38,16 @@ final class CliParityTests: XCTestCase {
         XCTAssertThrowsError(try Customization.create("compact", command: true, workspace: workspace))
     }
 
-    func testSessionReasoningGoesInTheExtraBodyLikeChat() throws {
+    func testSessionThinkingGoesInTheExtraBodyLikeChat() async throws {
         let client = try OpenAIClient(ModelEndpoint(url: "http://127.0.0.1:9", model: "m"))
-        Agent.applyReasoning(nil, to: client)
+        await Agent.applyThinking(nil, to: client, home: folder)
         XCTAssertNil(client.extraBody["chat_template_kwargs"])
-        Agent.applyReasoning("off", to: RoleModel(client, role: "implementer"))
+        XCTAssertFalse(client.thinksToPlan, "nothing says this model thinks")
+        await Agent.applyThinking("off", to: client, home: folder)
         XCTAssertEqual(client.extraBody["reasoning_effort"] as? String, "none")
         XCTAssertEqual(client.extraBody["thinking_budget_tokens"] as? Int, 0)
-        Agent.applyReasoning("high", to: client)
+        await Agent.applyThinking("high", to: client, home: folder)
+        XCTAssertNil(client.extraBody["reasoning_effort"], "the level before it leaves nothing behind")
         XCTAssertEqual(client.extraBody["thinking_budget_tokens"] as? Int, 8192)
         XCTAssertEqual((client.extraBody["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"], true)
         // A session saved before the setting existed still loads.

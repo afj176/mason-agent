@@ -27,7 +27,7 @@ internal sealed partial class Interactive
         catch (IOException)
         {
             downloadHub?.Dispose(); downloadHub = null;
-            Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Discover), or close the app and try again."));
+            Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files and folders), or close the app and try again."));
             return null;
         }
     }

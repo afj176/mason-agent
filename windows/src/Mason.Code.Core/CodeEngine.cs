@@ -8,7 +8,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
 {
     static string S(JsonElement a, string key) => a.GetProperty(key).GetString() ?? throw new ArgumentException(key + " must be text.");
     /// <summary>The model's display name, used when Mason explains that the model repeated itself.</summary>
-    public string ModelName { get; init; } = "";
+    public string ModelName { get; set; } = "";
     /// <summary>What the model hears when it asks to create the open project folder itself.</summary>
     public const string RootDirectoryGuidance = "'.' is the open project folder, so there is nothing to create. Create the requested files now with write_file and bare names such as index.html.";
     /// <summary>The request text <see cref="Continue"/> sends, so the same request resumes.</summary>
@@ -37,8 +37,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// the user never counts (docs/design/agent-loop.md §8). Null reads the user's setting.</summary>
     public TimeSpan? TimeLimit { get; init; } = CodeLoopSettings.Read(store.SettingsRoot).TimeLimit;
     /// <summary>The one message that hands the work back (agent-loop.md §2) with what Mason already has when the model
-    /// answers: errors a language server found in the last edits, jobs left running, a failed beforeVerify hook and a
-    /// reviewer's findings when the user set one up. Facts, not orders.</summary>
+    /// answers: errors a language server found in the last edits, jobs left running and a failed
+    /// beforeVerify hook. Facts, not orders.</summary>
     public static string HandBack(IEnumerable<string> findings) =>
         "Mason checked your work and found this:\n\n" + string.Join("\n\n", findings) + "\n\nFix what is real, then answer again.";
     /// <summary>Answers given during one run for a tool and its subject (a command, a host): a refusal always, and an approval
@@ -56,6 +56,30 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             long since = Interlocked.Exchange(ref waitingSince, 0);
             if (since != 0) Interlocked.Add(ref waitedTicks, System.Diagnostics.Stopwatch.GetTimestamp() - since);
         }
+    }
+    /// <summary>Offers to switch to a model that reads images (models-page.md, "When the model can't read images"): the host
+    /// shows one card and returns when the user kept going or the other model is ready. Null where nobody can answer.</summary>
+    public Func<CodeSession, CancellationToken, Task>? OfferImages { get; init; }
+    /// <summary>Whether the model in use can look at a page or window. When it can't, the user is asked once per session
+    /// whether to switch; after a switch this same request carries on and the answer is yes.</summary>
+    async Task<bool> CanLook(CodeSession session, CancellationToken ct)
+    {
+        if (model is not ICodeImageReader reader) return false;
+        if (await reader.ReadsImages(ct)) return true;
+        if (OfferImages is not { } offer || Unattended || session.EditScope != null || session.AskedForImages) return false;
+        session.AskedForImages = true;
+        var (state, detail) = (session.State, session.Detail);
+        session.State = "Awaiting review"; session.Detail = "Waiting for you"; store.Save(session); Changed();
+        Interlocked.Exchange(ref waitingSince, System.Diagnostics.Stopwatch.GetTimestamp());
+        try { await offer(session, ct); }
+        finally
+        {
+            long since = Interlocked.Exchange(ref waitingSince, 0);
+            if (since != 0) Interlocked.Add(ref waitedTicks, System.Diagnostics.Stopwatch.GetTimestamp() - since);
+            session.State = state; session.Detail = detail; store.Save(session); Changed();
+        }
+        ct.ThrowIfCancellationRequested();
+        return await reader.ReadsImages(ct);
     }
     /// <summary>Asks once per run for a plain yes/no approval naming its subject: a refusal is remembered for the run, an
     /// approval too when nobody is watching.</summary>
@@ -307,7 +331,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (session.Title == "New session") session.Title = input.Length > 55 ? input[..55] + "…" : input;
         session.ViewerDismissed = false;
         session.Draft = ""; session.State = "Running"; session.Detail = "Preparing workspace context…"; session.RepeatStop = null; session.Ending = null;
-        session.Verification = null; session.ReviewStatus = null;
+        session.Verification = null;
         // A suggestion left undecided goes with the request it came from; each request may make one.
         if (followUp == null) session.SuggestedNote = null;
         if (followUp == null) session.Evidence.Clear();
@@ -620,7 +644,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // design-live.md §1, §2: frames written and not looked at since, then Build it's Compare, each given once.
                     if(await DesignFinish(session,scope,cancellation) is {} designStep){session.Messages.Add(new("user",designStep));session.Detail="Continuing · looking at the design";Save();continue;}
                     // agent-loop.md §2: the model is done. What Mason already has (errors a language server found in the last
-                    // edits, jobs left running, a failed beforeVerify hook, a reviewer's findings when one is set up) goes
+                    // edits, jobs left running, a failed beforeVerify hook, review findings) goes
                     // back to the model in one message, at most once a request. The model's answer is the answer (§11): a
                     // status goes next to it, never in its place.
                     var findings = new List<string>();
@@ -661,14 +685,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     else if (session.Verification?.StartsWith("Invalid JSON after editing:", StringComparison.Ordinal) == true)
                         session.Verification = null;
-                    if (!handedBack && Assists)
-                    {
-                        // A separate reviewer, only when the user set one up. It reads what this request changed, once.
-                        if (session.ReviewerModel != null && session.Mode == "build" && session.EditScope == null && session.Permission >= CodePermission.Auto &&
-                            model is ICodeChangeReviewer reviewer && await Reviewed(reviewer) is { Length: > 0 } defects)
-                            findings.Add("A separate reviewer read your changes and reports these defects:" +
-                                string.Concat(defects.Select(d => $"\n- {d.Path}:{d.Line} “{d.Evidence}”: {d.Problem}")) + "\nSay which you disagree with and why.");
-                    }
                     if (findings.Count > 0 && !handedBack && Assists && session.Permission != CodePermission.ReadOnly)
                     {
                         handedBack = true;
@@ -766,7 +782,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     {
                         verificationDirty = true;
                         if (verified) { verified = false; session.Verification = "Project verification stale"; }
-                        if (session.ReviewStatus != null) session.ReviewStatus = "Review predates later actions";
                     }
                     result = await Execute(scope, session, action, activity, services, cancellation);
                     if (commandBefore != null && await Task.Run(() => CommandSnapshot(session)) is { } commandAfter)
@@ -816,7 +831,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         : error.Message;
                     result = new(activity.Result);
                 }
-                bool successfulRead = activity.State == "Completed" && action.Tool is ("read_file" or "open_file" or "list_files" or "search_text" or "search_files" or "search_next" or "read_lines" or "semantic_search");
+                bool successfulRead = activity.State == "Completed" && action.Tool is ("read_file" or "open_file" or "list_files" or "search_text" or "search_files" or "search_next" or "read_lines");
                 bool fileRead = successfulRead && action.Tool is ("read_file" or "open_file");
                 string? readPath = fileRead ? scope.Relative(scope.Resolve(S(action.Arguments, "path"))) : null;
                 // read_file (numbered text) and open_file (the viewer's JSON) of the same unchanged bytes and range are one read.
@@ -964,55 +979,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             try { await RunHooks(phase); return null; }
             catch (Exception e) when (e is not OperationCanceledException) { return e.Message; }
         }
-        async Task<ReviewFinding[]> Reviewed(ICodeChangeReviewer reviewer)
-        {
-            var sources = new List<ReviewSource>();
-            var skipped = new List<string>();
-            var edits = user.Edits.ToLookup(c => c.Path, StringComparer.OrdinalIgnoreCase);
-            var paths = CodeChangeDecisions.RunPaths(session, user, commandFiles);
-            foreach (string path in paths)
-            {
-                try
-                {
-                    if (!CodeChangeReview.Supported(path)) { skipped.Add(path); continue; }
-                    var current = scope.Read(path);
-                    var first = edits[path].FirstOrDefault();
-                    string? before = first?.Before;
-                    if (commandFiles.TryGetValue(path, out var command))
-                    {
-                        if (current.Sha256 != (commandLast.Contains(path) ? command.To : first?.AfterHash))
-                        { skipped.Add(path); continue; }
-                        if (commandFirst.Contains(path))
-                            before = command.From == null ? null : new System.Text.UTF8Encoding(false, true)
-                                .GetString(CodeSnapshots.Content(store.SettingsRoot, session.Workspace, command.From)).TrimStart('\uFEFF');
-                    }
-                    else if (current.Sha256 != first?.AfterHash) { skipped.Add(path); continue; }
-                    if (before != current.Content) sources.Add(new(path, before, current.Content, current.Sha256));
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
-                { skipped.Add(path); }
-            }
-            string coverage = skipped.Count == 0 ? "" : " · skipped " + string.Join(", ", skipped.Take(5)) + (skipped.Count > 5 ? " …" : "");
-            if (sources.Count == 0)
-            {
-                if (skipped.Count > 0) session.ReviewStatus = "No files reviewed" + coverage;
-                return [];
-            }
-            var receipt = new CodeActivity { Tool = "independent_source_review", State = "Running", Arguments = JsonSerializer.Serialize(new { paths = sources.Select(s => s.Path) }) };
-            session.Activities.Add(receipt); session.Detail = "Having the reviewer read the changes"; Save();
-            try
-            {
-                var found = await CodeChangeReview.Review(reviewer, input!, sources, cancellation);
-                session.ReviewStatus = "Reviewed " + sources.Count + (sources.Count == 1 ? " file" : " files") +
-                    (found.Length == 0 ? "" : " · findings " + found.Length) + coverage;
-                if (sources.Any(s => scope.Read(s.Path).Sha256 != s.Hash))
-                    throw new InvalidDataException("Source changed during independent review.");
-                receipt.Result = JsonSerializer.Serialize(found); receipt.State = found.Length == 0 ? "Completed" : "Failed";
-                return found;
-            }
-            catch (Exception e) when (e is not OperationCanceledException) { session.ReviewStatus = "Independent review unavailable" + coverage; receipt.State = "Failed"; receipt.Result = e.Message; return []; }
-            finally { Save(); }
-        }
         async Task RunHooks(string phase)
         {
             var policy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root);
@@ -1080,7 +1046,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             ? given.Replace('\\', '/').TrimStart('.', '/').ToLowerInvariant() : null;
 
     /// <summary>Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.</summary>
-    internal static readonly HashSet<string> ReadOnlyTools = ["read_file", "open_file", "list_files", "search_text", "search_next", "read_lines", "semantic_search"];
+    internal static readonly HashSet<string> ReadOnlyTools = ["read_file", "open_file", "list_files", "search_text", "search_next", "read_lines"];
 
     /// <summary>The tool and its arguments with object keys sorted, so spacing or key order cannot hide a repeat.</summary>
     internal static string OperationKey(CodeAction action)
@@ -1351,7 +1317,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     CodeDesign.RaiseLive(scope.Root);
                     seen = await CodeDesignRender.View(scope.Root, framePath, frameSize, frameRegion, ct);
-                    framePicture = model is ICodeImageReader frameReader && await frameReader.ReadsImages(ct);
+                    framePicture = await CanLook(session, ct);
                     liveDesign.Viewed(checkedPath, seen, frameVerdict, framePicture);
                 }
                 finally
@@ -1361,19 +1327,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if (framePicture)
                     return new(seen.Text + (seen.Described.Length > 0 ? "\nWhat it shows:\n" + seen.Described : "")) { Image = "data:image/png;base64," + seen.Png, ImagePath = CodeDesign.Normalize(framePath) };
-                // A model that does not read images gets the visual role's description when one is set, and the frame's
-                // regions in words either way.
+                // A model that does not read images gets the frame's regions in words.
                 var said = new List<string>();
-                if (model is IDesktopVision eyes && model is not ICodeVisualVerifier { Enabled: false })
-                {
-                    try
-                    {
-                        var decision = await eyes.See("Describe this design frame for a designer who cannot see it: layout, colours, type, spacing, and anything that looks broken, clipped or misaligned.",
-                            new DesktopFrame(seen.Width, seen.Height, CodeProtocol.Hash(Convert.FromBase64String(seen.Png)), seen.Png), true, ct);
-                        if (decision.Observation.Length > 0) said.Add("What the frame shows (from the visual model): " + decision.Observation);
-                    }
-                    catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or HttpRequestException) { said.Add("The visual model could not describe the frame: " + e.Message); }
-                }
                 // run-fixes.md §5.2: with a region, only that element and what is inside it (from the same render).
                 if (seen.Described.Length > 0) said.Add("What it shows:\n" + seen.Described);
                 return new(seen.Text + (said.Count > 0 ? "\n" + string.Join("\n", said) : ""));
@@ -1404,10 +1359,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a,"query");
                 if (!services.Enabled.Contains(tool)) throw new InvalidOperationException("Enable the code tool group first.");
                 return new(JsonSerializer.Serialize(await services.Map.Query(S(a,"query"),16,ct)));
-            case "semantic_search":
-                CodeProtocol.Exact(a,"query","path");
-                var semantic=CodeSemanticIndex.Provider?.Invoke()??throw new InvalidOperationException("No code search model is connected. Use repository_map or search_text instead.");
-                return new(JsonSerializer.Serialize(await CodeSemanticIndex.Search(scope,semantic,S(a,"query"),S(a,"path"),10,ct),JsonSerializerOptions.Web));
             case "delegate_task":
                 if (session.EditScope != null || session.HelperParent != null) throw new UnauthorizedAccessException("Helpers cannot start helpers.");
                 if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need an access level that can change files: Ask before changes, Edit files or Auto.");
@@ -1532,7 +1483,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             var checkedPage = await CodePageCheck.Run(scope, page, steps, ct, saveCaptures: session.Mode == "build" && session.Permission != CodePermission.ReadOnly);
             var pageReport = CodePageCheck.Report(checkedPage, scope.Relative(scope.Resolve(page)));
             // computer-use.md §6: a screenshot step's picture goes to a model that reads images.
-            if (checkedPage.Screenshot is { } pageShot && model is ICodeImageReader pageReader && await pageReader.ReadsImages(ct))
+            if (checkedPage.Screenshot is { } pageShot && await CanLook(session, ct))
                 return new(pageReport, Failed: !checkedPage.Passed) { Image = "data:image/png;base64," + pageShot, ImagePath = "page screenshot" };
             return new(pageReport, Failed: !checkedPage.Passed);
         }

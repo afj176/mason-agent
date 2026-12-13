@@ -159,27 +159,34 @@ final class AppModel: ObservableObject {
     private var chatStore: ChatStore?
     private var chatTask: Task<Void, Never>?
 
-    @Published var endpoint: ModelEndpoint?
+    /// The one model in use, for chat and code alike. Every screen reads this.
+    @Published var endpoint: ModelEndpoint? { didSet { if endpoint != oldValue { modelChanged() } } }
     @Published var endpointName = ""
     @Published var servers: [(name: String, endpoint: ModelEndpoint)] = []
-    @Published var server: ModelServer?
+    /// The models Mason loaded: usually one, more with Load alongside. They all stop when the app quits.
+    @Published var loaded = LoadedModels<ModelServer>()
+    /// The one in use, when Mason loaded it; nil for a connected server's model.
+    var server: ModelServer? { loaded.at(endpoint) }
+    /// True when the model in use declares that it thinks, which shows the Thinking button.
+    @Published var modelThinks = false
+    /// "NAME can't read images", while the running request waits for the answer.
+    @Published var imageAsk: ImageAsk?
     @Published var localModels: [LocalModel] = []
     /// Memory metadata for each startable model, read on every scan, for the Ladder panel.
     @Published var memoryProfiles: [String: ModelMemoryProfile] = [:]
-    /// What each model file declares and the readiness rows, worked out off the main thread when the models are scanned.
+    /// What each model file declares, worked out off the main thread when the models are scanned.
     @Published var fileDeclarations: [String: DeclaredAbilities] = [:]
-    @Published var readiness: [ReadinessRow] = []
     /// The model being started and how far it has got.
     @Published var startingPath: String?
+    /// True while it loads beside the model in use, which goes on answering meanwhile.
+    @Published var startingAlongside = false
+    /// The server unloaded last, so a scan made while it goes away does not pick it up again.
+    var justStopped: ModelEndpoint?
     @Published var startStage: ModelStartStage?
     @Published var modelBusy: String?
-    @Published var searchText = ""
-    @Published var searchResults: [HubModel] = []
-    @Published var repository: HubRepository?
     @Published var download: DownloadState?
     @Published var runtimePath: String? = LlamaRuntime.find()
-    @Published var suggestions: [(repository: HubRepository, build: HubBuild)] = []
-    /// The Models page's own state (tabs, picks, the coding test, downloads); the code is in ModelsPageState.swift.
+    /// The Models page's own state (the card, its lists, the coding test, downloads); the code is in ModelsPageState.swift.
     let modelsPage = ModelsPage()
 
     // Updates, llama.cpp notices and model readiness; the code is in AppModel+Models.swift.
@@ -266,8 +273,10 @@ final class AppModel: ObservableObject {
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.reloadChats() }
         }
-        // Sandboxed language servers kept between requests stop with the app, as the command line stops them.
-        terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+        // The models Mason loaded stop with the app, loaded alongside or not, and so do the sandboxed language servers
+        // kept between requests, as the command line stops them.
+        terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.loaded.stopAll() }
             let stopped = DispatchSemaphore(value: 0)
             Task.detached { await KeptLanguageServers.stop(); stopped.signal() }
             _ = stopped.wait(timeout: .now() + 2)
@@ -481,11 +490,21 @@ final class AppModel: ObservableObject {
         if chatSelection == chat.id { chatSelection = chats.first?.id }
     }
 
-    /// Sets the selected chat's reasoning level ("default" for the server's own), output limit (0 for none) and pinned reference.
-    func configureChat(reasoning: String, maxTokens: Int, reference: String) {
+    /// Sets the selected chat's output limit (0 for none) and pinned reference.
+    func configureChat(maxTokens: Int, reference: String) {
         guard var current = chat, let chatStore, !chatRunning else { return }
         do {
-            try Chat.configure(&current, reasoning: reasoning, maxTokens: maxTokens, reference: reference)
+            try Chat.configure(&current, maxTokens: maxTokens, reference: reference)
+            try chatStore.save(current)
+            chats = chatStore.conversations
+        } catch { notice = describe(error) }
+    }
+
+    /// The Thinking button in a chat.
+    func setChatThinking(_ level: ThinkingLevel) {
+        guard var current = chat, let chatStore, !chatRunning else { return }
+        current.reasoning = level.saved
+        do {
             try chatStore.save(current)
             chats = chatStore.conversations
         } catch { notice = describe(error) }
@@ -559,6 +578,7 @@ final class AppModel: ObservableObject {
             chats = chatStore.conversations
             chatLive.end()
             chatRunning = false
+            settleModels()
         }
     }
 
@@ -726,7 +746,7 @@ final class AppModel: ObservableObject {
             designCommand(String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return
         }
-        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
+        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/thinking", "/reasoning", "/model", "/models", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return
@@ -812,6 +832,8 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
+            // The first time the request needs to look at something the model can't see, the thread asks what to do.
+            agent.switchForImages = { [weak self] need in await self?.askAboutImages(need) }
             // Computer use shows "Mason is using {App} · Esc to stop" at the top of the screen while it works.
             agent.computerPresence = { app in Task { @MainActor in ComputerStrip.shared.show(app) } }
             // The model may show the user a file at a line, or one of the project's pages.
@@ -913,6 +935,7 @@ final class AppModel: ObservableObject {
     private func finish(_ result: Session) {
         if let pending = approval { pending.answer.resume(returning: false); approval = nil }
         if let pending = choice { pending.answer.resume(returning: nil); choice = nil }
+        endImageAsk(nil)
         // A run that ends on a question shows its answers panel at once, even when an earlier panel with the same
         // words was closed.
         if result.ask != nil { closedAsk = nil }
@@ -928,12 +951,13 @@ final class AppModel: ObservableObject {
         waitingFollowUps = 0
         waitingSteers.ended()
         runTask = nil
+        settleModels()
         // The request may have changed a file a note is about.
         reloadNotes()
         designRunFinished(result)
     }
 
-    func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) }; if let pending = choice { choose(pending, nil) } }
+    func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) }; if let pending = choice { choose(pending, nil) }; endImageAsk(nil) }
 
     /// Answers a question with named answers; nil keeps things as they are.
     func choose(_ pending: PendingChoice, _ index: Int?) {
@@ -981,6 +1005,7 @@ final class AppModel: ObservableObject {
             } catch { notice = describe(error) }
             live.end()
             running = false
+            settleModels()
         }
     }
 
@@ -1031,9 +1056,12 @@ final class AppModel: ObservableObject {
 
     // MARK: models
 
+    /// Makes a running model the one in use. The models Mason loaded stay as they are.
     func use(_ endpoint: ModelEndpoint, name: String) {
+        if let own = loaded.at(endpoint) { loaded.keep(own.modelPath) }
         self.endpoint = endpoint; endpointName = name
         var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
+        goOnWithImages()
     }
 
     /// Finds running servers and local files. On launch, with nothing answering, it restarts the model used last.
@@ -1044,25 +1072,28 @@ final class AppModel: ObservableObject {
            let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) {
             found.insert((name: "Local server", endpoint: last), at: 0)
         }
+        // A model that has just been unloaded may still answer for a moment.
+        if let gone = justStopped { found.removeAll { $0.endpoint == gone }; justStopped = nil }
+        // A loaded model that went away by itself leaves the list; another loaded one takes over.
+        if !loaded.dropStopped().isEmpty, let current = endpoint, ModelServer.isOwn(current), server == nil { useNextLoaded() }
         let files = await Task.detached { ModelLibrary.scan() }.value
         let profiles = await Task.detached {
             Dictionary(files.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first })
         }.value
         servers = found; localModels = files; memoryProfiles = profiles; runtimePath = LlamaRuntime.find()
-        forgetGoneDownloads()
         noteScan()
         // Cards of models in the Hugging Face cache are fetched once, so they show what they are for.
         let home = dataHome
         // Headers (with their chat templates) and cards are read off the main thread, never while drawing the window.
         Task.detached {
-            func work() -> ([String: DeclaredAbilities], [ReadinessRow]) {
-                (Dictionary(files.map { ($0.path, ModelAbilities.fromFile($0, home: home)) }, uniquingKeysWith: { first, _ in first }), AgentReadiness.rows(files, home: home))
+            func declared() -> [String: DeclaredAbilities] {
+                Dictionary(files.map { ($0.path, ModelAbilities.fromFile($0, home: home)) }, uniquingKeysWith: { first, _ in first })
             }
-            let first = work()
-            await MainActor.run { self.fileDeclarations = first.0; self.readiness = first.1 }
+            let first = declared()
+            await MainActor.run { self.fileDeclarations = first; self.refreshRows() }
             await HubCards.refresh(files, home: home)
-            let carded = work()
-            await MainActor.run { self.fileDeclarations = carded.0; self.readiness = carded.1 }
+            let carded = declared()
+            await MainActor.run { if carded != self.fileDeclarations { self.fileDeclarations = carded; self.refreshRows() } }
         }
         // Whether the llama.cpp in use can load each model file, read off the main thread.
         let runtime = runtimePath
@@ -1071,6 +1102,7 @@ final class AppModel: ObservableObject {
             await MainActor.run { self.pickStates = states }
         }
         refreshRuntimeNotice()
+        if server?.isRunning == true { return }
         if let current = endpoint, found.contains(where: { $0.endpoint == current }) { return }
         // A model being started here is not adopted half-loaded, and one adoption runs at a time.
         guard startingPath == nil, adopting == nil else { return }
@@ -1086,26 +1118,36 @@ final class AppModel: ObservableObject {
             }
         }
         endpoint = nil; endpointName = ""
-        if startLastIfNeeded, let path = Preferences.load().lastModelPath, let model = files.first(where: { $0.path == path && $0.startable }), runtimePath != nil {
-            start(model, context: Preferences.load().lastContext, cpuOnly: Preferences.load().lastCpuOnly ?? false, cache: Preferences.load().lastCache ?? CachePlan())
+        let saved = Preferences.load()
+        if startLastIfNeeded, let path = saved.lastModelPath, let model = files.first(where: { $0.path == path && $0.startable }), runtimePath != nil {
+            start(model, setup: saved.lastContext.map { CardSetup(context: $0, cpu: saved.lastCpuOnly ?? false, cache: saved.lastCache ?? CachePlan()) })
         }
     }
 
-    /// Loads a model. It counts as loaded only after a real reply (ModelServer.start); until then the chip says
-    /// Loading or Warming up and a message sent meanwhile is held. Every load checks the model's architecture against
-    /// the llama.cpp build first, before the model in use is stopped. `runtime` overrides the llama.cpp in use;
-    /// `fallback` is the build to go back to when the load fails (a reload on a new build).
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan(), runtime chosen: String? = nil, fallback: String? = nil) {
+    /// Loads a model with these settings, or the ones remembered for it. It counts as loaded only after a real reply
+    /// (ModelServer.start); until then the chip says Loading or Warming up and a message sent meanwhile is held. Every
+    /// load checks the model's architecture against the llama.cpp build first, before the model in use is stopped.
+    /// The model in use stops unless the new one goes `alongside` it; one that a request is still running on stops
+    /// when that request ends. `runtime` overrides the llama.cpp in use; `fallback` is the build to go back to when the
+    /// load fails (a reload on a new build). `waiting` is true when the running request waits for this very load.
+    func start(_ model: LocalModel, setup chosen: CardSetup? = nil, alongside: Bool = false, waiting: Bool = false, runtime build: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
         if let test = modelsPage.testing, test.path != model.path { notice = "Cancel the coding test before switching models."; return }
-        guard model.startable else { notice = model.verdict; return }
+        guard model.startable else { notice = model.cannotRun ?? model.verdict; return }
         // Transformers weights run through Python, not llama.cpp.
-        guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
-        modelBusy = "Starting \(model.name)…"
+        guard let runtime = model.transformers ? "" : (build ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
+        let busy = waiting ? chatRunning : runWorking
+        if busy, loaded.file(model.path) != nil { notice = "Wait for the request to finish, or stop it, before loading \(model.displayName) again."; return }
+        let setup = chosen ?? rememberedSetup(model, alongside: alongside)
+        modelBusy = "Starting \(model.displayName)…"
         modelFailure = nil; loadPercent = nil
         startingPath = model.path; startStage = .inspect
+        let takesOver = loaded.takesOver(model.path, inUse: endpoint, alongside: alongside)
+        startingAlongside = !takesOver
         modelTask = Task {
-            let done = { @MainActor in self.startingPath = nil; self.startStage = nil; self.loadPercent = nil; self.modelBusy = nil }
+            let done = { @MainActor in
+                self.startingPath = nil; self.startStage = nil; self.loadPercent = nil; self.modelBusy = nil; self.startingAlongside = false
+            }
             if !model.transformers {
                 let gate = await Task.detached { RuntimeGate.check(model, runtime: runtime) }.value
                 if gate != .selectable {
@@ -1115,62 +1157,94 @@ final class AppModel: ObservableObject {
                     return
                 }
             }
-            if let running = self.server {
-                running.stop()
-                if self.endpoint == running.endpoint { self.endpoint = nil; self.endpointName = "" }
-            }
-            self.server = nil
+            let before = self.server?.modelPath
+            self.loaded.makeRoom(for: model.path, inUse: self.endpoint, alongside: alongside, busy: busy)
+            if before != nil, self.server == nil { self.endpoint = nil; self.endpointName = "" }
+            self.refreshRows()
             do {
-                let started = try await ModelServer.start(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking, cache: cache,
+                let started = try await ModelServer.start(model, runtime: runtime, context: setup.context, cpuOnly: setup.cpu, cache: setup.cache,
                                                           stage: { [weak self] stage in Task { @MainActor in self?.startStage = stage } }) { [weak self] line in
                     Task { @MainActor in
                         guard let self, !line.isEmpty else { return }
-                        self.modelBusy = "Starting \(model.name)… \(line.suffix(90))"
+                        self.modelBusy = "Starting \(model.displayName)… \(line.suffix(90))"
                         if let percent = ModelReadiness.percent(line) { self.loadPercent = percent }
                     }
                 }
-                self.server = started
-                let remember = self.modelsPage.setupPath == model.path && self.modelsPage.rememberSetup
-                self.modelsPage.setupPath = nil
-                self.use(started.endpoint, name: model.name)
-                var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly
-                preferences.lastCache = started.cache
-                if remember { preferences.remember(model.path, context: started.context, cpu: cpuOnly, cache: started.cache) }
+                self.loaded.add(started)
+                self.modelsPage.loaded(model.path, setup: started.setup)
+                // What worked is remembered for the model; the model in use is the one the next launch starts.
+                var preferences = Preferences.load()
+                if takesOver {
+                    preferences.lastModelPath = model.path; preferences.lastContext = started.context
+                    preferences.lastCpuOnly = started.cpuOnly; preferences.lastCache = started.cache
+                }
+                preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache)
                 preferences.save()
                 done()
+                if takesOver { self.use(started.endpoint, name: model.displayName) }
                 // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
                 if let said = started.startNote { self.notice = said }
                 self.sendHeld()
             } catch is CancellationError {
                 done()
+                if let before { self.loaded.keep(before) }
                 self.cancelHeldMessage()
             } catch {
                 done()
+                if let before { self.loaded.keep(before) }
                 self.loadFailed(model, error)
                 // A reload on a new llama.cpp that failed goes back to the build that was working.
                 if let fallback, fallback != runtime {
-                    self.notice = "\(model.name) did not load on the new llama.cpp, so it was started again on the build it ran on. \(self.describe(error))"
-                    self.start(model, context: context, cpuOnly: cpuOnly, thinking: thinking, cache: cache, runtime: fallback)
+                    self.notice = "\(model.displayName) did not load on the new llama.cpp, so it was started again on the build it ran on. \(self.describe(error))"
+                    self.start(model, setup: setup, alongside: alongside, runtime: fallback)
                     return
                 }
             }
-            await self.refreshModels()
+            self.refreshRows()
+            Task { await self.refreshModels() }
         }
     }
 
-    func stopServer() {
+    /// Picks a model, in the title bar or on the page: a loaded one is used at once, another is loaded in its place.
+    func pick(_ model: LocalModel) {
+        guard modelsPage.testing == nil else { notice = "Cancel the coding test before switching models."; return }
+        modelsPage.selected = nil
+        if let running = loaded.file(model.path), running.isRunning {
+            use(running.endpoint, name: model.displayName)
+            refreshRows()
+        } else { start(model) }
+    }
+
+    /// Unloads a model Mason loaded. When it was the one in use, another loaded model takes over.
+    func unload(_ path: String) {
         guard modelsPage.testing == nil else { notice = "Cancel the coding test before unloading."; return }
-        guard let running = server else { return }
-        running.stop(); server = nil
-        if endpoint == running.endpoint { endpoint = nil; endpointName = "" }
+        guard let going = loaded.file(path) else { return }
+        guard !runWorking else { notice = "Wait for the request to finish, or stop it, before unloading \(going.model.displayName)."; return }
+        let wasInUse = going.endpoint == endpoint
+        justStopped = going.endpoint
+        loaded.stop(path)
+        if wasInUse { useNextLoaded() }
+        refreshRows()
         Task { await refreshModels() }
+    }
+
+    func useNextLoaded() {
+        if let next = loaded.next { use(next.endpoint, name: next.model.displayName) } else { endpoint = nil; endpointName = "" }
+    }
+
+    /// No request is running any more: the models that were replaced meanwhile stop.
+    func settleModels() {
+        guard !runWorking else { return }
+        let before = loaded.paths
+        loaded.settle()
+        if loaded.paths != before { refreshRows() }
     }
 
     func cancelModelWork() { modelTask?.cancel() }
 
-    /// Moves a model's files to the Trash (never a permanent delete) and scans again. A running model is left alone.
+    /// Moves a model's files to the Trash (never a permanent delete) and scans again. A loaded model is left alone.
     func trash(_ item: LocalModel) {
-        guard server?.model.path != item.path, modelBusy == nil else { return }
+        guard loaded.file(item.path) == nil, modelBusy == nil else { return }
         do {
             for url in item.trashItems { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
             notice = "Moved \(item.name) to the Trash."
@@ -1201,61 +1275,13 @@ final class AppModel: ObservableObject {
                     return
                 }
                 if let running = self.server, running.isRunning, !running.model.transformers, let old, old != path, self.runtimePath == path {
-                    self.reloadAsk = ReloadAsk(model: running.model, context: running.context, tag: release.tag, newRuntime: path, oldRuntime: old)
+                    self.reloadAsk = ReloadAsk(model: running.model, setup: running.setup, tag: release.tag, newRuntime: path, oldRuntime: old)
                 }
                 await self.refreshModels()
                 return
             } catch is CancellationError {
             } catch { self.notice = "llama.cpp was not installed. \(self.describe(error))" }
             self.modelBusy = nil
-        }
-    }
-
-    func search() {
-        let query = searchText.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty, modelBusy == nil else { return }
-        modelBusy = "Searching Hugging Face…"; repository = nil
-        modelTask = Task {
-            do { self.searchResults = try await Hub.search(query) } catch is CancellationError {} catch { self.notice = self.describe(error) }
-            self.modelBusy = nil
-        }
-    }
-
-    func inspect(_ model: HubModel) {
-        guard modelBusy == nil else { return }
-        modelBusy = "Reading \(model.id)…"
-        modelTask = Task {
-            do { self.repository = try await Hub.inspect(model.id) } catch is CancellationError {} catch { self.notice = self.describe(error) }
-            self.modelBusy = nil
-        }
-    }
-
-    func suggest() {
-        guard modelBusy == nil else { return }
-        modelBusy = "Finding coding models that fit this Mac…"
-        modelTask = Task {
-            do { self.suggestions = try await Hub.suggestions { [weak self] text in Task { @MainActor in self?.modelBusy = text } } }
-            catch is CancellationError {} catch { self.notice = self.describe(error) }
-            self.modelBusy = nil
-        }
-    }
-
-    /// Downloads a build the user chose, verifies it, then starts it.
-    func fetch(_ build: HubBuild, from repository: HubRepository) {
-        guard download == nil else { return }
-        download = DownloadState(title: build.file, fraction: 0, detail: "Starting…")
-        modelTask = Task {
-            do {
-                let file = try await Hub.download(build, from: repository) { [weak self] done, total in
-                    Task { @MainActor in
-                        self?.download = DownloadState(title: build.file, fraction: total > 0 ? Double(done) / Double(total) : 0, detail: "\(ByteText.size(done)) of \(ByteText.size(total))")
-                    }
-                }
-                self.download = nil
-                await self.refreshModels()
-                if let model = self.localModels.first(where: { $0.path == file.path }), model.startable { self.start(model) }
-            } catch is CancellationError { self.download = nil }
-            catch { self.download = nil; self.notice = "The download did not finish. \(self.describe(error))" }
         }
     }
 

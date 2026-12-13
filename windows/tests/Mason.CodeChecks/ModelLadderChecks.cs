@@ -52,12 +52,8 @@ internal static class ModelLadderChecks
         var seven = new ModelMemoryProfile(4.36 * GiB, 57344, .75 * GiB, 32768, "test");
         check(ModelMemory.Assess(seven, sample, 16384).State == ModelFit.Fits && ModelMemory.Assess(seven, sample, 32768).State == ModelFit.Tight,
             "16K likely fits and 32K is a tight fit for a 7B Q4 model with 8.2 GiB free");
-        var pc = new PcMemory(12, 32) { FreeGiB = 8.2 };
         var nearLimit = new ModelMemoryProfile(8 * GiB, 0, 0, 32768, "test");
-        check(ModelMemory.Assess(nearLimit, sample, 16384).State == ModelFit.Tight &&
-              ModelsPage.Fit(nearLimit, (long)nearLimit.WeightBytes, pc) == PcFitKind.JustFits &&
-              ModelsPage.Fit(seven, (long)seven.WeightBytes, pc) == PcFitKind.OnGraphicsCard,
-              "Library and setup agree at 16K, including when only the suggested reserve exceeds free memory");
+        check(ModelMemory.Assess(nearLimit, sample, 16384).State == ModelFit.Tight, "a model that only the suggested reserve keeps from fitting is tight");
         LaunchPreset.Save(folder, qwen, 16384, false);
         check(LaunchPreset.Read(folder, qwen) == new LaunchPreset(16384, false) && LaunchPreset.Read(folder, odd) == null,
               "Remembered setup restores compute and context only for the selected model");

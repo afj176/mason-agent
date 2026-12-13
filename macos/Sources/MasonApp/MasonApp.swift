@@ -173,7 +173,6 @@ struct SettingsView: View {
             ComputerUsePane().tabItem { Label(ComputerWords.page, systemImage: "cursorarrow.rays") }.tag("computer")
             SchedulesPane().tabItem { Label("Schedules", systemImage: "clock") }.tag("schedules")
             ProjectPane().tabItem { Label("Project", systemImage: "folder.badge.gearshape") }.tag("project")
-            RolesPane().tabItem { Label("Roles", systemImage: "person.2") }.tag("roles")
             BundlesPane().tabItem { Label("Bundles", systemImage: "shippingbox") }.tag("bundles")
             LanguagesPane().tabItem { Label("Languages", systemImage: "chevron.left.forwardslash.chevron.right") }.tag("languages")
         }
@@ -240,7 +239,7 @@ struct GeneralPane: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             WebSearchSection()
-            CodeSearchSection()
+            GenerationSection()
             Section("Command line") {
                 LabeledContent("mason") {
                     Button("Install Command Line Tool…") { model.installCommandLineTool() }

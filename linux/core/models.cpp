@@ -89,13 +89,14 @@ std::string LocalModel::role() const {
 }
 
 std::string LocalModel::verdict() const {
+    if (!problem.empty()) return problem;
     if (transformers) return "Coding agent · Transformers weights · runs through Python with PyTorch";
     const std::string kind = role();
     if (kind == "coding") return "Coding agent · runs in llama.cpp as a chat model";
     if (kind == "vision") return "Coding agent · vision · runs in llama.cpp with its projector";
     if (kind == "projector") return "Vision companion file · loaded with the chat model beside it";
-    if (kind == "embeddings") return "Code search · embeddings · not started from Mason yet";
-    return "Code search · reranker · not started from Mason yet";
+    if (kind == "embeddings") return "Makes embeddings for search. It can't chat or write code";
+    return "Ranks search results. It can't chat or write code";
 }
 
 std::string LocalModel::role_label() const {
@@ -104,8 +105,8 @@ std::string LocalModel::role_label() const {
     if (kind == "coding") return "Coding agent";
     if (kind == "vision") return "Coding agent · vision";
     if (kind == "projector") return "Vision companion";
-    if (kind == "embeddings") return "Code search · embeddings";
-    return "Code search · reranker";
+    if (kind == "embeddings") return "Embeddings";
+    return "Reranker";
 }
 
 std::string LocalModel::repository() const {
@@ -136,56 +137,153 @@ std::string LocalModel::repository() const {
 
 bool LocalModel::startable() const {
     const std::string kind = role();
-    return kind == "coding" || kind == "vision";
+    return problem.empty() && (kind == "coding" || kind == "vision");
 }
 
-fs::path download_folder() { return data_home() / "Models"; }
+fs::path download_folder() {
+    const fs::path path = Preferences::load().model_destination;
+    return path.is_absolute() ? path : data_home() / "Models";
+}
 
-std::vector<std::pair<std::string, fs::path>> common_model_folders() {
+namespace {
+/// A folder as it is kept and compared: absolute, ~ opened, links and a closing slash taken out.
+std::string folder_path(const std::string& typed) {
+    std::string text = trim(typed);
+    if (text.size() > 1 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front()) text = text.substr(1, text.size() - 2);
+    if (text == "~") text = home_dir();
+    else if (starts_with(text, "~/")) text = home_dir() + text.substr(1);
+    std::error_code failure;
+    const fs::path absolute = fs::absolute(text, failure);
+    const fs::path real = fs::weakly_canonical(absolute, failure);
+    fs::path path = (failure ? absolute : real).lexically_normal();
+    if (path.filename().empty() && path.has_relative_path()) path = path.parent_path();
+    return path.string();
+}
+bool same_folder(const std::string& a, const std::string& b) { return folder_path(a) == folder_path(b); }
+}  // namespace
+
+void change_model_folder(const std::string& action, const std::string& value) {
+    Preferences prefs = Preferences::load();
+    const auto same = [](const std::string& path) { return [path](const std::string& other) { return same_folder(other, path); }; };
+    if (action == "common" && (value == "on" || value == "off")) {
+        prefs.include_common = value == "on";
+    } else if (!trim(value).empty() && (action == "add" || action == "remove" || action == "downloads")) {
+        const std::string path = folder_path(value);
+        std::error_code failure;
+        if (action == "remove") {
+            if (std::erase_if(prefs.model_folders, same(path)) + std::erase_if(prefs.previous_downloads, same(path)) == 0) throw Error("Mason is not looking in " + path + " because you added it.");
+        } else if (!fs::is_directory(path, failure)) {
+            throw Error("Choose an existing folder.");
+        } else if (action == "add") {
+            if (std::none_of(prefs.model_folders.begin(), prefs.model_folders.end(), same(path))) prefs.model_folders.push_back(path);
+        } else {
+            const std::string before = download_folder().string();
+            if (same_folder(before, path)) return;
+            if (!downloads::unfinished().empty()) throw Error("Finish or cancel pending downloads first.");
+            if (::access(path.c_str(), W_OK | X_OK) != 0) throw Error("Mason can't save files in that folder.");
+            const bool used_before = std::erase_if(prefs.previous_downloads, same(path)) > 0 || same_folder(path, (data_home() / "Models").string());
+            if (!used_before && !fs::is_empty(path, failure)) throw Error("Choose an empty folder for Mason downloads.");
+            prefs.previous_downloads.push_back(before);
+            prefs.model_destination = path;
+        }
+    } else {
+        throw Error("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].");
+    }
+    prefs.save(true);
+}
+
+namespace {
+std::vector<ModelFolder> usual_folders() {
     const fs::path home = home_dir();
-    std::vector<std::pair<std::string, fs::path>> folders = {
-        {"Mason downloads", download_folder()},
-        {"Hugging Face cache", home / ".cache/huggingface/hub"},
-        {"LM Studio", home / ".lmstudio/models"},
-        {"LM Studio", home / ".cache/lm-studio/models"},
-        {"llama.cpp cache", home / ".cache/llama.cpp"},
-        {"Models folder", home / "models"},
+    const auto usual = ModelFolder::Kind::Usual;
+    std::vector<ModelFolder> folders = {
+        {usual, "Hugging Face", home / ".cache/huggingface/hub"}, {usual, "LM Studio", home / ".lmstudio/models"},   {usual, "LM Studio", home / ".cache/lm-studio/models"},
+        {usual, "llama.cpp", home / ".cache/llama.cpp"},          {usual, "~/models", home / "models"},
     };
-    if (const char* custom = std::getenv("HF_HOME"); custom && *custom) folders.push_back({"Hugging Face cache", fs::path(custom) / "hub"});
-    // Folders and drives the user added to the library, named by their own folder name.
-    for (const std::string& added : Preferences::load().model_folders) {
-        const fs::path folder(added);
-        if (!added.empty()) folders.push_back({folder.filename().empty() ? folder.string() : folder.filename().string(), folder});
+    if (const char* custom = std::getenv("HF_HOME"); custom && *custom) folders.push_back({usual, "Hugging Face", fs::path(custom) / "hub"});
+    return folders;
+}
+}  // namespace
+
+std::vector<ModelFolder> model_folders() {
+    const Preferences prefs = Preferences::load();
+    std::vector<ModelFolder> folders = {{ModelFolder::Kind::Mason, "Mason's folder", download_folder()}};
+    const auto add = [&](ModelFolder folder) {
+        const bool known = std::any_of(folders.begin(), folders.end(), [&](const ModelFolder& other) { return same_folder(other.path.string(), folder.path.string()); });
+        if (!known) folders.push_back(std::move(folder));
+    };
+    const auto named = [](const std::string& path) { return starts_with(path, home_dir() + "/") ? "~" + path.substr(home_dir().size()) : path; };
+    for (const std::string& path : prefs.model_folders) {
+        if (!path.empty()) add({ModelFolder::Kind::Added, named(path), path});
+    }
+    for (const std::string& path : prefs.previous_downloads) {
+        if (!path.empty()) add({ModelFolder::Kind::Earlier, same_folder(path, (data_home() / "Models").string()) ? "Mason's first folder" : named(path), path});
+    }
+    if (prefs.include_common) {
+        for (ModelFolder& folder : usual_folders()) add(std::move(folder));
     }
     return folders;
 }
 
-std::vector<LocalModel> scan_models(const std::vector<std::pair<std::string, fs::path>>& folders, size_t limit) {
-    static const std::regex later_part(R"(-0000[2-9]-of-\d{5}\.gguf$)");
+std::string usual_places() {
+    std::vector<std::string> names;
+    for (const ModelFolder& folder : usual_folders()) {
+        if (std::find(names.begin(), names.end(), folder.name) == names.end()) names.push_back(folder.name);
+    }
+    return join(names, ", ");
+}
+
+std::set<std::string> companion_files(const std::vector<LocalModel>& models) {
+    std::set<std::string> used;
+    for (const LocalModel& model : models) {
+        if (model.role() == "vision") used.insert(model.projector());
+    }
+    return used;
+}
+
+bool in_folder(const LocalModel& model, const fs::path& folder) {
+    const fs::path inside = fs::path(model.path).lexically_relative(folder);
+    return !inside.empty() && *inside.begin() != ".." && inside != ".";
+}
+
+std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
+    static const std::regex part(R"(-(\d{5})-of-\d{5}\.gguf$)", std::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once
-    for (const auto& [source, root] : folders) {
+    // The first folder that holds a file names it; a folder inside another doesn't list it again.
+    for (const auto& [kind, source, root] : folders) {
         std::error_code failure;
         if (!fs::is_directory(root, failure)) continue;
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) {
             const fs::path file = it->path();
-            if (to_lower(file.extension().string()) != ".gguf") continue;
+            std::error_code ignored;
+            if (file.filename() == "config.json" && transformers::is_model_folder(file.parent_path())) {
+                // A folder of Transformers weights: a config, a tokenizer and safetensors files.
+                const fs::path real = fs::canonical(file.parent_path(), ignored);
+                if (!ignored && !found.count(real.string())) found.emplace(real.string(), transformers::describe(file.parent_path(), source));
+                continue;
+            }
+            if (to_lower(file.extension().string()) != ".gguf" || fs::is_directory(file, ignored)) continue;
+            LocalModel model{file.stem().string(), file.string(), 0, source};
             // Parts 2…n of a split model belong to part 1.
-            if (std::regex_search(file.filename().string(), later_part)) continue;
-            std::error_code ignored;
+            std::smatch numbered;
+            const std::string name = file.filename().string();
+            if (std::regex_search(name, numbered, part) && numbered[1].str() != "00001") {
+                std::string first = name;
+                first.replace(static_cast<size_t>(numbered.position(1)), 5, "00001");
+                if (fs::exists(file.parent_path() / first, ignored)) continue;
+                model.problem = "The first part of this model is missing.";
+            }
             const fs::path real = fs::canonical(file, ignored);
-            if (ignored) continue;
+            if (ignored) {
+                model.problem = "The file it points to is missing.";
+                found.emplace(file.string(), model);
+                continue;
+            }
             const auto size = fs::file_size(real, ignored);
-            if (ignored || size <= 1'000'000) continue;
             // A split model counts all its parts.
-            found[real.string()] = LocalModel{file.stem().string(), file.string(), std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file)), source};
-            if (found.size() >= limit) break;
-        }
-        // Folders of Transformers weights: a config, a tokenizer and safetensors files.
-        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end && found.size() < limit; it.increment(failure)) {
-            if (it->path().filename() != "config.json" || !transformers::is_model_folder(it->path().parent_path())) continue;
-            std::error_code ignored;
-            const fs::path real = fs::canonical(it->path().parent_path(), ignored);
-            if (!ignored) found[real.string()] = transformers::describe(it->path().parent_path(), source);
+            model.bytes = ignored ? 0 : std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file));
+            if (model.problem.empty() && model.bytes <= 1'000'000) model.problem = "The file is too small to be a model. It may be cut short.";
+            found.emplace(real.string(), model);
         }
     }
     std::vector<LocalModel> models;
@@ -870,6 +968,73 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     return server;
 }
 
+// ---- the loaded models ------------------------------------------------------------------------------------------
+
+ModelServer* LoadedModels::in_use() const { return in_use_.empty() ? nullptr : find(in_use_); }
+
+ModelServer* LoadedModels::find(const std::string& path) const {
+    const auto found = std::find_if(servers_.begin(), servers_.end(), [&](const Server& server) { return server->model.path == path; });
+    return found == servers_.end() ? nullptr : found->get();
+}
+
+ModelServer* LoadedModels::find(const ModelEndpoint& endpoint) const {
+    const auto found = std::find_if(servers_.begin(), servers_.end(), [&](const Server& server) { return server->endpoint == endpoint; });
+    return found == servers_.end() ? nullptr : found->get();
+}
+
+void LoadedModels::make_room(const std::string& path, bool alongside) {
+    if (!alongside && !in_use_.empty()) unload(std::string(in_use_));
+    if (find(path)) unload(path);
+}
+
+void LoadedModels::add(Server server, bool alongside) {
+    if (!server) return;
+    unload(server->model.path);
+    // Loaded alongside, it waits its turn: the one in use stays in use.
+    if (alongside && in_use()) {
+        servers_.insert(servers_.end() - 1, std::move(server));
+        return;
+    }
+    in_use_ = server->model.path;
+    servers_.push_back(std::move(server));
+}
+
+bool LoadedModels::use(const std::string& path) {
+    const auto found = std::find_if(servers_.begin(), servers_.end(), [&](const Server& server) { return server->model.path == path; });
+    if (found == servers_.end()) return false;
+    std::rotate(found, found + 1, servers_.end());
+    in_use_ = path;
+    return true;
+}
+
+void LoadedModels::leave(const std::string& path) {
+    if (in_use_ == path) in_use_ = servers_.empty() ? "" : servers_.back()->model.path;
+}
+
+void LoadedModels::unload(const std::string& path) {
+    const auto found = std::find_if(servers_.begin(), servers_.end(), [&](const Server& server) { return server->model.path == path; });
+    if (found == servers_.end()) return;
+    const std::string gone = (*found)->model.path;
+    (*found)->stop();
+    servers_.erase(found);
+    leave(gone);
+}
+
+bool LoadedModels::drop_ended() {
+    std::vector<std::string> ended;
+    for (const Server& server : servers_) {
+        if (!server->running()) ended.push_back(server->model.path);
+    }
+    for (const std::string& path : ended) unload(path);
+    return !ended.empty();
+}
+
+void LoadedModels::clear() {
+    for (const Server& server : servers_) server->stop();
+    servers_.clear();
+    in_use_.clear();
+}
+
 // ---- Transformers weights through Python ------------------------------------------------------------------------
 
 namespace transformers {
@@ -1070,7 +1235,7 @@ std::vector<RunningServer> detect_servers() {
             const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
             if (!port_listening(port)) return found;  // nothing there: no HTTP request at all
             if (const auto listed = OpenAIClient::models(url, "", 0.8)) {
-                for (size_t i = 0; i < listed->size() && i < 8; i++) found.push_back({name, {url, (*listed)[i], ""}});
+                for (size_t i = 0; i < listed->size(); i++) found.push_back({name, {url, (*listed)[i], ""}});
             }
             return found;
         }));
@@ -1112,7 +1277,9 @@ Preferences Preferences::load() {
         preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
         preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
         preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
-        if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
+        preferences.include_common = saved.value("includeCommonModelFolders", true);
+        preferences.model_destination = saved.value("modelDestination", "");
+        preferences.previous_downloads = saved.value("previousDownloads", std::vector<std::string>{});
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
                 if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
@@ -1124,14 +1291,13 @@ Preferences Preferences::load() {
     return preferences;
 }
 
-void Preferences::save() const {
+void Preferences::save(bool report_failure) const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
     saved["lastKv"] = last_cache.kv;
     saved["lastLayers"] = last_cache.layers;
     for (const auto& [path, setup] : setups) saved["modelSetups"][path] = {{"context", setup.context}, {"cpu", setup.cpu}, {"kv", setup.cache.kv}, {"layers", setup.cache.layers}};
     if (!python.empty()) saved["python"] = python;
     if (!runtime.empty()) saved["runtime"] = runtime;
-    if (!thinking.empty()) saved["thinking"] = thinking;
     if (full_step_details) saved["fullStepDetails"] = true;
     if (step_limit > 0) saved["stepLimit"] = step_limit;
     if (time_limit_minutes > 0) saved["timeLimitMinutes"] = time_limit_minutes;
@@ -1142,9 +1308,12 @@ void Preferences::save() const {
         saved["chatPreviewWidth"] = chat_preview_width;
         saved["chatPreviewHeight"] = chat_preview_height;
     }
+    saved["includeCommonModelFolders"] = include_common;
+    if (!model_destination.empty()) saved["modelDestination"] = model_destination;
+    if (!previous_downloads.empty()) saved["previousDownloads"] = previous_downloads;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
-    try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}
+    try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) { if (report_failure) throw; }
 }
 
 // ---- Hugging Face ----------------------------------------------------------------------------------------------
@@ -1196,8 +1365,8 @@ std::string HubModel::verdict() const {
     if (one_of({"text-to-image", "text-to-speech", "automatic-speech-recognition", "text-to-video", "image-to-image"})) {
         return "Not used by the agent · " + replace_all(task, "-", " ") + " models don't take part in coding work";
     }
-    if (one_of({"feature-extraction", "sentence-similarity"}) || lower.find("embed") != std::string::npos) return "Code search · embeddings · not started from Mason yet";
-    if (task == "text-ranking" || lower.find("rerank") != std::string::npos) return "Code search · reranker · not started from Mason yet";
+    if (one_of({"feature-extraction", "sentence-similarity"}) || lower.find("embed") != std::string::npos) return "Not used by the agent · makes embeddings for search";
+    if (task == "text-ranking" || lower.find("rerank") != std::string::npos) return "Not used by the agent · ranks search results";
     if (!is_gguf()) return "Coding agent · not a GGUF build; look for a GGUF build of this model";
     return task == "image-text-to-text" ? "Coding agent · vision · GGUF, runs in llama.cpp" : "Coding agent · GGUF, runs in llama.cpp";
 }
@@ -1370,27 +1539,6 @@ fs::path hub_download(const HubBuild& build, const HubRepository& repository, co
     } catch (const std::exception&) {
     }
     return target;
-}
-
-std::vector<HubSuggestion> hub_suggestions(size_t limit, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
-    static const std::regex unsuitable("abliterat|uncensor", std::regex::icase);
-    std::vector<HubSuggestion> picks;
-    size_t inspected = 0;
-    for (const HubModel& candidate : hub_search("coder", cancel)) {
-        const bool trusted = std::any_of(std::begin(kTrusted), std::end(kTrusted), [&](const char* owner) { return starts_with(candidate.id, owner); });
-        if (!candidate.is_gguf() || candidate.gated || !trusted || !starts_with(candidate.verdict(), "Coding agent") || std::regex_search(candidate.id, unsuitable)) continue;
-        if (++inspected > 12) break;
-        if (progress) progress("Checking " + candidate.id);
-        try {
-            HubRepository repository = hub_inspect(candidate.id, cancel);
-            if (auto build = repository.suggested()) picks.push_back({std::move(repository), *build});
-        } catch (const Error&) {
-            // One repository that cannot be read does not stop the others.
-        }
-        if (picks.size() >= limit) break;
-    }
-    std::sort(picks.begin(), picks.end(), [](const HubSuggestion& a, const HubSuggestion& b) { return a.build.bytes > b.build.bytes; });
-    return picks;
 }
 
 }  // namespace mason

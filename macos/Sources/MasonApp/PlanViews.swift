@@ -1,7 +1,7 @@
 import SwiftUI
 import MasonCore
 
-// Comments pinned to lines, the saved plan of milestones, and the choice of an embeddings server for code search.
+// Comments pinned to lines, and the saved plan of milestones.
 
 extension AppModel {
     /// Pins a note to a line of a diff. It is sent with the next request.
@@ -26,7 +26,7 @@ extension AppModel {
         reviewing = true
         Task {
             do {
-                let found = try await Review.findings(current, workspace: workspace, model: Roles.reviewer(main: client, workspace: workspace))
+                let found = try await Review.findings(current, workspace: workspace, model: client)
                 if var latest = sessions.first(where: { $0.id == current.id }) {
                     latest.comments = Array(((latest.comments ?? []) + found.comments).prefix(Review.limit))
                     if latest.comments?.isEmpty == true { latest.comments = nil }
@@ -37,6 +37,7 @@ extension AppModel {
                 notice = describe(error)
             }
             reviewing = false
+            settleModels()
         }
     }
 
@@ -256,55 +257,5 @@ struct MilestonesView: View {
         }
         .padding(12)
         .card()
-    }
-}
-
-/// Settings: the embeddings server Mason uses to search code by meaning.
-struct CodeSearchSection: View {
-    @State private var url = ""
-    @State private var name = ""
-    @State private var rerankUrl = ""
-    @State private var rerankName = ""
-    @State private var status = ""
-    @State private var testing = false
-
-    var body: some View {
-        Section("Code search by meaning") {
-            TextField("Embeddings server", text: $url, prompt: Text("http://127.0.0.1:8081/"))
-            TextField("Model", text: $name, prompt: Text("nomic-embed-text"))
-            TextField("Reranker server (optional)", text: $rerankUrl, prompt: Text("http://127.0.0.1:8082/"))
-            TextField("Reranker model", text: $rerankName)
-            HStack {
-                Button("Save") { save() }.disabled(url.trimmingCharacters(in: .whitespaces).isEmpty || name.trimmingCharacters(in: .whitespaces).isEmpty)
-                Button("Test") { test() }.disabled(testing || EmbeddingSettings.load() == nil)
-                Button("Turn Off", role: .destructive) { try? EmbeddingSettings.save(nil); url = ""; name = ""; rerankUrl = ""; rerankName = ""; status = "Code search by meaning is off." }
-                    .disabled(EmbeddingSettings.load() == nil)
-                if testing { ProgressView().controlSize(.small) }
-            }
-            Text(status.isEmpty ? "With a server chosen, Mason can find code from a description such as “where are invoice totals calculated”. Any server on this Mac that answers /v1/embeddings works, for example llama-server --embedding with an embeddings model." : status)
-                .font(.system(size: Size.ui)).foregroundStyle(.secondary)
-        }
-        .onAppear {
-            if let saved = EmbeddingSettings.load() { url = saved.url; name = saved.model; rerankUrl = saved.rerankUrl; rerankName = saved.rerankModel }
-        }
-    }
-
-    func save() {
-        do {
-            try EmbeddingSettings.save(EmbeddingSettings(url: url.trimmingCharacters(in: .whitespaces), model: name.trimmingCharacters(in: .whitespaces),
-                                                         rerankUrl: rerankUrl.trimmingCharacters(in: .whitespaces), rerankModel: rerankName.trimmingCharacters(in: .whitespaces)))
-            status = "Saved. Mason offers the model semantic_search from the next request."
-        } catch {
-            status = (error as? MasonError)?.description ?? error.localizedDescription
-        }
-    }
-
-    func test() {
-        guard let saved = EmbeddingSettings.load() else { return }
-        testing = true
-        Task {
-            do { status = try await EmbeddingServers(saved).probe() } catch { status = (error as? MasonError)?.description ?? error.localizedDescription }
-            testing = false
-        }
     }
 }

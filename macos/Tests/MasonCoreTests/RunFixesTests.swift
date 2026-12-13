@@ -293,7 +293,7 @@ final class RunFixesTests: XCTestCase {
         try touch(snapshot.appendingPathComponent("mmproj-F32.gguf"))
         try touch(snapshot.appendingPathComponent("mmproj-F16.gguf"))
         XCTAssertEqual(Projector.find(for: weights.path)?.lastPathComponent, "mmproj-F16.gguf", "F16 first")
-        let model = LocalModel(name: "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002", path: weights.path, bytes: 16, source: "Hugging Face")
+        let model = LocalModel(name: "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002", path: weights.path, bytes: 16_000_000, source: "Hugging Face")
         XCTAssertEqual(model.role, .vision, "a model with a projector reads pictures")
         XCTAssertEqual(model.projector?.lastPathComponent, "mmproj-F16.gguf")
         XCTAssertEqual(ModelAbilities.fromFile(model, home: home).vision, true, "its declared abilities show it")

@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include <glibmm/dispatcher.h>
@@ -18,6 +19,7 @@
 #include "transfer.hpp"
 #include "planning.hpp"
 #include "models.hpp"
+#include "model_card.hpp"
 #include "model_memory.hpp"
 #include "background.hpp"
 #include "updates.hpp"
@@ -32,22 +34,15 @@
 namespace mason::app {
 
 struct DownloadState {
-    std::string title, detail;
-    double fraction = 0;
-    /// For the downloads strip: the name, bytes done and in all, the speed, and the seconds left (-1 when not known).
     std::string name;
+    double fraction = 0;
+    /// Bytes done and in all, the speed, and the seconds left (-1 when not known).
     int64_t done = 0, total = 0;
     double bytes_per_second = 0, seconds_left = -1;
     /// The download's key in the unfinished list, for Pause and Cancel.
     std::string key;
     /// Pause was pressed and the download is stopping.
     bool pausing = false;
-};
-
-/// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
-struct FinishedDownload {
-    std::string name, path;
-    std::chrono::steady_clock::time_point at;
 };
 
 class Controller {
@@ -178,7 +173,7 @@ public:
     /// Tells the user which MCP servers are registered and what each may call.
     void show_mcp_servers();
     /// Mason's data folder, or an empty path when it could not be opened.
-    fs::path home() const { return store_ ? store_->home() : fs::path(); }
+    fs::path home() const { return store_ ? store_->home() : data_home(); }
     /// Asks a registered MCP server what tools it offers, for the Settings page. The answer lands in `mcp_offered`.
     void discover_mcp(const std::string& name);
     std::map<std::string, std::vector<McpTool>> mcp_offered;
@@ -251,7 +246,10 @@ public:
     std::optional<std::string> rewind(const std::string& turn_id, mason::keep::Rewind what);
     void rename_session(const std::string& id, const std::string& title);
     /// The session's reasoning level: "" for the server's default, or off, low, medium, high (as /reasoning).
-    void set_session_reasoning(const std::string& level);
+    /// The Thinking choice of the session, or of the chat: empty for Auto, else off, low, medium or high. It never
+    /// reloads the model.
+    std::string thinking(bool in_chat) const;
+    void set_thinking(const std::string& choice, bool in_chat);
     /// The project's files for the Files panel and the @ picker (at most 2,000), read again when older than a few
     /// seconds or for another project.
     const std::vector<std::string>& project_files();
@@ -369,40 +367,76 @@ public:
     std::optional<ApprovalRequest> chat_approval;
     void answer_chat(ChatAnswer answer);
 
-    // ---- models ----
+    // ---- the model in use (docs/design/models-page.md) ----
+    // One choice for the whole app: every screen shows and changes this.
     std::optional<ModelEndpoint> endpoint;
     std::string endpoint_name;
+    /// The models Mason has loaded; none of them is in use while a connected server's model is.
+    const LoadedModels& loaded() const { return loaded_; }
+    /// The one in use when Mason loaded it, else null.
+    const ModelServer* server() const { return loaded_.in_use(); }
+    static model_card::Settings settings_of(const ModelServer& server) { return {server.context, server.cpu_only, server.cache}; }
+    /// Uses a connected server's model. The models Mason loaded stay loaded.
+    void use(const ModelEndpoint& chosen, const std::string& name);
+    /// Uses a loaded model: the next request goes to it.
+    void use_loaded(const std::string& path);
+    /// The title bar's choice: a loaded model is used at once, another is loaded and the one in use stops.
+    void pick_model(const LocalModel& model);
+    /// Loads a model as the one in use and stops the one before it, or keeps it with `alongside`. Without a context the
+    /// settings Mason remembers for it are used. `remember` keeps these settings for it. What would stop a model that
+    /// is answering waits until the request ends.
+    void start_model(const LocalModel& model, model_card::Settings settings = {}, bool alongside = false, bool remember = false);
+    /// Stops a loaded model. When it was in use, another loaded one is used next.
+    void unload(const std::string& path);
+    /// The model being started, with what, and the step it is on ("inspect", "load", "check", "ready"), or empty.
+    std::string starting_path, starting_stage;
+    model_card::Settings starting;
+    /// The model that loads when the running request ends, or empty.
+    std::string waiting_path() const { return waiting_load_ ? waiting_load_->model.path : ""; }
+    /// Whether the model in use declares that it thinks: the Thinking button shows.
+    bool model_thinks() const;
+
+    // ---- the models on this computer ----
+    /// Models served by a server the user runs (and Mason's own, which are in `loaded`).
     std::vector<RunningServer> servers;
     std::vector<LocalModel> local_models;
+    /// The vision companion files among them, which load with the model beside them (companion_files).
+    std::set<std::string> companions;
     /// Each local model's memory needs from its metadata, read with the scan, by path.
     std::map<std::string, MemoryProfile> profiles;
     std::string runtime_path;
-    /// The model being started and the step it is on ("inspect", "load", "check", "ready"), or empty.
-    std::string starting_path, starting_stage;
-    std::string model_busy;  ///< What the Models page is doing, or empty.
-    std::optional<DownloadState> download;
-    std::vector<HubModel> search_results;
-    std::optional<HubRepository> repository;
-    std::vector<HubSuggestion> suggestions;
-    const ModelServer* server() const { return server_.get(); }
-
-    void use(const ModelEndpoint& chosen, const std::string& name);
     void refresh_models(bool start_last_if_needed = false);
     /// True while the model folders are scanned (on their own thread, beside a model that is starting).
     bool scanning_models() const { return scanning_; }
-    /// Starts a model. A context of 0 uses the suggestion for the memory free now; `cpu_only` keeps it off the GPU.
-    void start_model(const LocalModel& model, int context = 0, bool cpu_only = false, std::string thinking_choice = {}, bool remember = false, CachePlan cache = {});
-    /// Moves a model's files to the Trash, then scans again. Not while it runs.
+    /// When the folders were last looked through.
+    std::time_t models_checked_at = 0;
+    /// Moves a model's files to the Trash, then scans again. Not while it is loaded.
     void trash_model(const LocalModel& model);
-    void stop_server();
-    void cancel_model_work();
-    void install_runtime();
+    /// What a model's file or server declares, read again when a server has said something new.
+    const DeclaredAbilities& declared(const LocalModel& model) const;
+    /// The model's memory needs under these settings, with the starts seen at them.
+    MemoryProfile profile_under(const LocalModel& model, const model_card::Settings& settings) const;
+    /// The settings Mason remembers for a model, or suggests.
+    model_card::Settings settings_for(const LocalModel& model) const;
+    /// Where memory stands now. `read_memory_now` takes a new reading; `memory_changed` follows when it moved.
+    MemoryReading memory;
+    model_card::Room room() const;
+    void read_memory_now();
+    sigc::signal<void()> memory_changed;
+
+    // ---- Hugging Face and downloads ----
+    /// What the search found, as it arrives; `hub_problem` when it could not look.
+    std::vector<models_view::Found> hub_found;
+    std::string hub_query, hub_problem;
+    bool hub_busy() const { return hub_task_.busy(); }
     void search(const std::string& query);
-    void inspect(const std::string& id);
-    void suggest();
-    /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
-    void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
-    /// Downloads that stopped before they finished (Pause, or Mason quit), oldest first: the strip's paused rows.
+    /// Models that fit this computer, offered while it has none. Read once.
+    std::vector<models_view::Found> suggestions;
+    void find_suggestions();
+    /// Downloads a build and its picture reader. Nothing loads by itself.
+    void fetch(const models_view::Found& found);
+    std::optional<DownloadState> download;
+    /// Downloads that stopped before they finished (Pause, or Mason quit), oldest first.
     std::vector<UnfinishedDownload> paused_downloads;
     /// Reads the paused downloads again (another window or `mason` may have changed them).
     void refresh_downloads();
@@ -411,40 +445,33 @@ public:
     void resume_download(const std::string& key);
     void cancel_download(const std::string& key);
 
-    // ---- the Models page (docs/design/models-page.md) ----
-    /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
-    std::vector<models_view::Candidate> pick_candidates;
-    bool picks_searched = false;
-    /// Cached for 24 hours; `again` reads Hugging Face anew (Look again).
-    void find_picks(bool again = false);
-    /// The download that finished last, for `Ready · Use`.
-    std::optional<FinishedDownload> finished_download;
-    /// When the library was last scanned, and what changed: "nothing new", "1 new", "2 gone".
-    std::time_t models_checked_at = 0;
-    std::string models_change;
-    /// Adds a folder or drive to the library and scans again.
-    void add_model_folder(const std::string& path);
-    /// How long the loaded model took to answer its warm-up reply, in seconds, or 0 when not measured here.
-    double ready_seconds = 0;
+    // ---- trying a model ----
     /// Test speed: one short reply from the model in use, timed.
     struct SpeedReading {
         double tokens_per_second = 0, first_token = 0;
-        std::string model;
     };
     std::optional<SpeedReading> last_speed;
     bool speed_testing = false;
     void test_speed();
-    /// The model's Thinking choice ("off", "planning", "on"), kept per model with the preferences and sent with each
-    /// request (model-thinking.json, shared with `mason`).
-    std::string thinking(const LocalModel& model) const;
-    void set_thinking(const LocalModel& model, const std::string& choice);
     /// Mason's coding test: the model being tested (its path), and what it is doing.
     std::string testing_path, testing_status;
-    /// Runs the coding test on a local model: loads it first when it isn't the one running.
+    /// Runs the coding test on a local model: loads it first when it isn't loaded.
     void run_test(const LocalModel& model);
     void cancel_test();
-    /// Uses a model for Looks at pages: loads it, then names it the visual model once it answers.
-    void use_for_pages(const LocalModel& model);
+
+    // ---- a model that can't read images ----
+    /// The running request waits for an answer to "This model can't read images".
+    bool image_ask() const { return approval && approval->tool == ApprovalRequest::kReadImages; }
+    /// A model on this computer that reads images and fits.
+    std::optional<model_card::ImageModel> image_model() const;
+    /// Switch model: that one is loaded or used, and the request carries on with it.
+    void switch_for_images();
+    /// Keep going without, or go on with the model in use now.
+    void answer_images(bool switched);
+
+    /// What Mason is doing with llama.cpp ("Finding the current llama.cpp release…"), or empty.
+    const std::string& engine_busy() const { return engine_task_.label; }
+    void install_runtime();
 
     // ---- a newer llama.cpp (§B) ----
     /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
@@ -473,14 +500,12 @@ public:
 
     // ---- loaded means ready (§D) ----
     struct ModelChip {
-        enum class State { None, Loading, WarmingUp, Ready, Failed };
+        enum class State { None, Loading, Ready, Failed };
         State state = State::None;
         std::string text, reason;
     };
-    /// The title-bar chip: `Loading <model> · <n>%`, `Warming up <model>`, `<model> · local`, `Couldn't load <model>`.
+    /// The title-bar chip: `<model> · local`, `<model> · loading`, `No model running`, `Couldn't load <model>`.
     ModelChip model_chip() const;
-    /// A model is in use and has answered a real reply.
-    bool model_ready() const;
     /// Stops a load at once (Cancel in the composer, or Esc in the chip).
     void cancel_load();
     /// The message sent while a model loads, held until it is ready, and the words the composer shows meanwhile.
@@ -513,8 +538,8 @@ private:
     sigc::connection update_wait_, runtime_timer_;
     /// The model the last runtime update left running on the old build.
     std::string reload_path_;
-    /// After a load: run the coding test on it, or name it the visual model.
-    std::string test_after_load_, pages_after_load_;
+    /// After a load: run the coding test on it.
+    std::string test_after_load_;
     std::thread test_thread_, speed_thread_;
     CancelToken test_cancel_;
     void start_test_now(const LocalModel& model);
@@ -532,8 +557,44 @@ private:
     void keep(Session& session);
     /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
     void run_download(const UnfinishedDownload& job);
-    /// Starts model-page work on a thread. `work` gets a progress callback and a cancel token; `done` runs on the main thread.
-    void model_task(const std::string& label, std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)> work);
+    /// One kind of work with models, on its own thread: one at a time of each kind.
+    struct Task {
+        std::thread thread;
+        CancelToken cancel;
+        std::string label;
+        bool busy() const { return !label.empty(); }
+    };
+    Task engine_task_, load_task_, adopt_task_, hub_task_, download_task_;
+    /// Starts the work. It gets a progress callback and a cancel token; what it returns runs on the main thread.
+    using TaskWork = std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)>;
+    void run_task(Task& task, const std::string& label, TaskWork work);
+
+    LoadedModels loaded_;
+    /// Shows the loaded model in use as `endpoint`, or none.
+    void show_in_use();
+    /// The model in use changed: a request waiting for one that reads images carries on.
+    void after_switch();
+    /// A request, a chat or the coding test is using this model now.
+    bool answering(const ModelServer& server) const;
+    /// The models the running request and the chat started with.
+    ModelEndpoint run_endpoint_, chat_endpoint_;
+    struct WaitingLoad {
+        LocalModel model;
+        model_card::Settings settings;
+        bool alongside = false, remember = false;
+    };
+    /// Loads when the running request ends; and the model a request was using when it asked about images.
+    std::optional<WaitingLoad> waiting_load_, paused_model_;
+    void start_waiting();
+    /// The choice made while another model was loading.
+    std::function<void()> next_load_;
+    bool reading_memory_ = false;
+    mutable std::map<std::string, DeclaredAbilities> declared_;
+    mutable long long declared_stamp_ = -1;
+    /// What the search box says now, and the memory a downloaded model could use.
+    std::string hub_wanted_;
+    bool suggestions_read_ = false;
+    double room_for_download() const;
 
     std::unique_ptr<SessionStore> store_;
     std::unique_ptr<ChatStore> chat_store_;
@@ -571,7 +632,6 @@ private:
     std::thread review_thread_;  ///< joined before the controller (and the session writer) goes away
     std::map<std::string, std::pair<std::string, bool>> review_cache_;
     std::map<std::string, std::string> review_asked_;  ///< id → the key being worked out
-    std::shared_ptr<ModelServer> server_;  // shared only so a finished start can be handed from its thread to the main thread
 
     Glib::Dispatcher dispatcher_;
     std::mutex queue_lock_;
@@ -594,13 +654,13 @@ private:
     std::string project_files_root_;
     std::chrono::steady_clock::time_point project_files_read_{};
 
-    std::thread run_thread_, model_thread_, scan_thread_;
+    std::thread run_thread_, scan_thread_;
     CancelToken scan_cancel_;
     bool scanning_ = false, scan_again_ = false;
     /// At launch: the model used last starts at once (or the server it ran on is adopted after /health), while the
     /// model folders are scanned beside it (docs/design/harness-speed.md §9).
     void start_remembered();
-    CancelToken run_cancel_, model_cancel_;
+    CancelToken run_cancel_;
     std::mutex approval_lock_;
     std::condition_variable approval_answered_;
     std::optional<bool> approval_answer_;

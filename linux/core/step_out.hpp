@@ -68,10 +68,12 @@ inline constexpr const char* kNoModelTitle = "Choose a model first";
 inline constexpr const char* kNoModel = "This session has no model to run. Add or start one in Models, then send again.";
 inline constexpr const char* kPickRunning = "it is the model running now";
 inline constexpr const char* kPickRecent = "you used it last";
+/// What `/roles` and `/role` answer.
+inline constexpr const char* kOneModel = "Mason uses one model. Pick it with /model.";
 inline constexpr const char* kPickFirst = "it is the first saved model";
-/// "Using Qwen4 · this session had no model, so Mason picked it because it is the model running now. Change it under ⋯ › More › Model."
+/// "Using Qwen4 · this session had no model, so Mason picked it because it is the model running now. Change it in the title bar."
 inline std::string picked(const std::string& model, const std::string& why) {
-    return "Using " + model + " · this session had no model, so Mason picked it because " + why + ". Change it under ⋯ › More › Model.";
+    return "Using " + model + " · this session had no model, so Mason picked it because " + why + ". Change it in the title bar.";
 }
 }  // namespace model_words
 

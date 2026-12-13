@@ -12,7 +12,6 @@
 #include "network.hpp"
 #include "sandbox.hpp"
 #include "policy.hpp"
-#include "roles.hpp"
 #include "search_settings.hpp"
 #include "web.hpp"
 #include "updates.hpp"
@@ -554,7 +553,6 @@ void SettingsPage::refresh() {
     const std::vector<Definition> commands = workspace.empty() ? std::vector<Definition>{} : customization::commands(home, workspace);
 
     const std::optional<ProjectPolicy> policy = workspace.empty() ? std::nullopt : policies::load(home, workspace, true);
-    const ModelRoles chosen_roles = roles::load(home);
     const std::string network_mode = network_settings::mode(home);
     const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, workspace);
     const std::set<std::string> chat_hosts = network_settings::chat_hosts(home);
@@ -581,12 +579,10 @@ void SettingsPage::refresh() {
         }
     }
     // The page is rebuilt only when what it lists changes, so typing in an entry is not interrupted.
-    const std::optional<EmbeddingSettings> embeddings = semantic::load(home);
     std::string print = workspace + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
-    print += embeddings ? embeddings->url + embeddings->model + embeddings->rerank_url + embeddings->rerank_model + "|" : "none|";
     for (const auto& rule : rules.rules()) print += rule.tool + rule.prefix + "|";
     print += policy ? policy->name + (policy->hooks ? "h" : "") + join(policy->disabled_tools, ",") + (policy->workflows ? join(*policy->workflows, ",") : "any") + std::to_string(policy->expires) + "|" : "nopolicy|";
-    print += (chosen_roles.reviewer ? chosen_roles.reviewer->url + chosen_roles.reviewer->model : "") + "|" + (chosen_roles.visual ? chosen_roles.visual->url + chosen_roles.visual->model : "") + "|" + chosen_roles.trace + std::to_string(chosen_roles.limit) + "|" + network_mode + "|";
+    print += network_mode + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
     print += policy ? join(policy->disabled_skills, ",") + "|" : "|";
     for (const std::string& host : project_hosts) print += "h:" + host + "|";
@@ -907,27 +903,6 @@ void SettingsPage::refresh() {
         entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, workspace](const std::string& text) { report([&] { sandbox::pass_env(home, workspace, text); }); });
     }
 
-    // ---- code search by meaning ----
-    AdwPreferencesGroup* search_group = group(content_, "Code search by meaning", "With an embeddings server chosen, Mason can find code from a description such as “where are invoice totals calculated”. Any server on this computer that answers /v1/embeddings works, for example llama-server --embedding with an embeddings model.");
-    auto typed = [&c, home](const std::string& arguments) {
-        try {
-            c.notice.emit(split(semantic::command(arguments, home), '\n').front());
-        } catch (const std::exception& error) {
-            c.notice.emit(error.what());
-        }
-        c.changed.emit();
-    };
-    if (embeddings) {
-        AdwActionRow* line = row(search_group, embeddings->model, embeddings->url + (embeddings->rerank_url.empty() ? "" : "\nReranked by " + embeddings->rerank_model + " at " + embeddings->rerank_url));
-        button(line, "Test", [typed] { typed("test"); });
-        button(line, "Turn Off", [typed] { typed("off"); });
-        if (!embeddings->rerank_url.empty()) button(line, "No Reranker", [typed] { typed("rerank off"); });
-        entry_row(search_group, "Reranker (optional)", "http://127.0.0.1:8082/  MODEL", "Use", [typed](const std::string& text) { typed("rerank " + text); });
-    } else {
-        row(search_group, "Off", "No embeddings server is chosen, so Mason searches by exact text only.");
-    }
-    entry_row(search_group, embeddings ? "Change the server" : "Choose a server", "http://127.0.0.1:8081/  MODEL", "Use", [typed](const std::string& text) { typed(text); });
-
     // ---- schedules ----
     AdwPreferencesGroup* schedule_group = group(content_, "Schedules", "Requests Mason runs by itself while this app is open (or when mason --run-due is run). A scheduled run is unattended: nothing is approved for it, so it runs at Plan unless it is marked Auto.");
     if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
@@ -971,20 +946,6 @@ void SettingsPage::refresh() {
         }
         entry_row(remote_group, "Add a server", "http://192.168.1.20:8080  [API_KEY]", "Add", [run](const std::string& text) { run("/remote", "add " + text); });
     }
-
-    // ---- model roles ----
-    AdwPreferencesGroup* roles_group = group(content_, "Model roles", "Other local models beside the one doing the work. A reviewer reads what a request changed before it may finish, and for the Review button. A visual model looks at pictures of a window.");
-    AdwActionRow* reviewer_row = row(roles_group, "Reviewer", chosen_roles.reviewer ? chosen_roles.reviewer->model + " at " + chosen_roles.reviewer->url : "The model doing the work");
-    if (chosen_roles.reviewer) button(reviewer_row, "Turn Off", [run] { run("/roles", "reviewer off"); });
-    entry_row(roles_group, "Choose a reviewer", "http://127.0.0.1:8081/  MODEL", "Use", [run](const std::string& text) { run("/roles", "reviewer " + text); });
-    AdwActionRow* visual_row = row(roles_group, "Visual model", chosen_roles.visual ? chosen_roles.visual->model + " at " + chosen_roles.visual->url : "The model doing the work");
-    if (chosen_roles.visual) button(visual_row, "Turn Off", [run] { run("/roles", "visual off"); });
-    else button(visual_row, "Models That Read Images", [this] { advise_images(content_, controller_, "visual"); });
-    entry_row(roles_group, "Choose a visual model", "http://127.0.0.1:8082/  MODEL", "Use", [run](const std::string& text) { run("/roles", "visual " + text); });
-    AdwActionRow* trace_row = row(roles_group, "Record every model call", chosen_roles.trace.empty() ? "Off" : "Written to " + chosen_roles.trace);
-    if (!chosen_roles.trace.empty()) button(trace_row, "Turn Off", [run] { run("/roles", "trace off"); });
-    entry_row(roles_group, "Record to a folder", "~/mason-traces    (outside your projects)", "Record", [run](const std::string& text) { run("/roles", "trace " + text); });
-    entry_row(roles_group, "Reviewer calls in one review: " + std::to_string(chosen_roles.limit), "64", "Set", [run](const std::string& text) { run("/roles", "limit " + text); });
 
     // ---- generation settings ----
     AdwPreferencesGroup* generation_group = group(content_, "Generation settings", "Kept for the model in use, and sent whenever it works as the coding agent. A setting you leave alone is the server's. "

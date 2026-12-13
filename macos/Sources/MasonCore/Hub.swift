@@ -232,8 +232,8 @@ public struct HubModel: Equatable {
         let lower = id.lowercased()
         if tags.contains("mlx") && !isGGUF { return "Coding agent · MLX weights; mason runs GGUF builds, look for one of this model" }
         if ["text-to-image", "text-to-speech", "automatic-speech-recognition", "text-to-video", "image-to-image"].contains(task) { return "Not used by the agent · \(task.replacingOccurrences(of: "-", with: " ")) models don't take part in coding work" }
-        if task == "feature-extraction" || task == "sentence-similarity" || lower.contains("embed") { return "Code search · embeddings · not started from mason yet" }
-        if task == "text-ranking" || lower.contains("rerank") { return "Code search · reranker · not started from mason yet" }
+        if task == "feature-extraction" || task == "sentence-similarity" || lower.contains("embed") { return "Embeddings · not a model Mason can run" }
+        if task == "text-ranking" || lower.contains("rerank") { return "Reranker · not a model Mason can run" }
         if !isGGUF { return "Coding agent · not a GGUF build; look for a GGUF build of this model" }
         return task == "image-text-to-text" ? "Coding agent · vision · GGUF, runs in llama.cpp" : "Coding agent · GGUF, runs in llama.cpp"
     }
@@ -300,18 +300,9 @@ public struct HubRepository: Equatable {
     /// The projector a download of a build of this repository brings along, when it reads images.
     public var projectorForDownload: HubBuild? { readsImages ? ModelPicks.projector(builds) : nil }
 
-    /// Best quality first; the first single-file build that fits the memory budget.
-    public func suggested(budget: Int64 = MemoryFit.budgetBytes) -> HubBuild? {
-        let models = builds.filter { !$0.isProjector && $0.plausibleWeights(parameters: declared?.parameters) }
-        for quant in ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M"] {
-            if let build = models.first(where: { $0.quant == quant }), MemoryFit.neededBytes(weights: build.bytes) <= budget { return build }
-        }
-        return nil
-    }
 }
 
 public enum Hub {
-    static let trusted = ["Qwen", "unsloth", "bartowski", "ggml-org", "lmstudio-community", "mistralai", "google", "microsoft", "deepseek-ai", "ibm-granite", "LiquidAI", "openai"]
     static func checked(_ id: String) throws -> String {
         guard id.range(of: #"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$"#, options: .regularExpression) != nil, !id.contains("..") else { throw MasonError("Use a repository as OWNER/NAME.") }
         return id
@@ -497,17 +488,5 @@ public enum Hub {
     /// Cancel: a paused or stopped download's bytes and state are deleted.
     public static func discardDownload(_ build: HubBuild, from repository: String) {
         PartialDownloads.discard(PartialDownloads.target(build.file, repository: repository))
-    }
-
-    /// Coding models from well-known publishers whose best build fits this computer's memory, largest first.
-    public static func suggestions(limit: Int = 4, progress: @escaping (String) -> Void = { _ in }) async throws -> [(repository: HubRepository, build: HubBuild)] {
-        let candidates = try await search("coder").filter { $0.isGGUF && !$0.gated && $0.verdict.hasPrefix("Coding agent") && trusted.contains(where: $0.id.hasPrefix) && $0.id.range(of: "abliterat|uncensor", options: [.regularExpression, .caseInsensitive]) == nil }
-        var picks: [(HubRepository, HubBuild)] = []
-        for candidate in candidates.prefix(12) {
-            progress("Checking \(candidate.id)")
-            if let repository = try? await inspect(candidate.id), let build = repository.suggested() { picks.append((repository, build)) }
-            if picks.count >= limit { break }
-        }
-        return picks.sorted { $0.1.bytes > $1.1.bytes }.map { (repository: $0.0, build: $0.1) }
     }
 }

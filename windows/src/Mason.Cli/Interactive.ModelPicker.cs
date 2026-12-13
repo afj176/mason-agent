@@ -2,15 +2,13 @@ using Mason;
 using Mason.Code;
 
 /// <summary>
-/// The terminal version of the Library's context ladder: /models lists each model with how much of the ladder fits
-/// on the GPU, the picker chooses a context size and device with the memory each needs, start shows its stages, and a
-/// typed size that is tight or too large asks first. The numbers come from the same ModelMemory code as the app.
+/// The terminal version of the model card: /models list shows each model with the contexts that fit on the GPU, the
+/// picker chooses a context size and device with the memory each needs, start shows its stages, and a typed size that
+/// is tight or too large asks first. The numbers come from the same ModelMemory code as the app.
 /// </summary>
 internal sealed partial class Interactive
 {
     sealed record Reading(GpuSample? Sample, Dictionary<string, ModelMemoryProfile> Profiles);
-    sealed record Pick(int Tokens, bool Gpu, LocalModel? Draft);
-    int servedTokens; bool servedGpu; double? servedGiB;
 
     async Task<Reading> ReadMemory(IEnumerable<LocalModel> models) =>
         await Busy("Reading model sizes and GPU memory", async (ct, _) =>
@@ -33,32 +31,13 @@ internal sealed partial class Interactive
         return sample is { Adapters.Length: > 1 } ? "several GPUs · fit is not estimated" : "no GPU memory reading";
     }
 
-    static string AgentUse(LocalModel model) => model.Role switch
-    {
-        AgentRole.Implementer => "coding", AgentRole.Vision => "coding · vision", AgentRole.CodeSearch => "code search", AgentRole.Reranker => "reranker",
-        AgentRole.Draft => "draft model", AgentRole.Adapter => "adapter", AgentRole.Projector => "vision file", _ => "not for the agent"
-    };
-
     /// <summary>The GPU fit column: one symbol per ladder step up to 32K, and a short note.</summary>
     (string Symbols, int Width, string Note) FitColumn(LocalModel model, Reading reading)
     {
-        switch (model.Role)
-        {
-            case AgentRole.Draft:
-                var targets = local.Select((m, i) => (m, i)).Where(x => Startable(x.m) && x.m.Architecture.Length > 0 && x.m.Architecture == model.Architecture && model.Bytes * 4 <= x.m.Bytes).Select(x => (x.i + 1).ToString()).ToArray();
-                return ("─", 1, targets.Length > 0 ? "attach while starting " + string.Join(" or ", targets) : "attach to a larger model of the same family");
-            case AgentRole.Projector: return ("─", 1, "vision companion");
-            case AgentRole.Adapter: return ("─", 1, "attach to its base model");
-            case AgentRole.NotUsed or AgentRole.Unknown: return ("─", 1, "not for the agent");
-        }
-        if (!model.Launchable) return ("─", 1, "can't start here");
+        if (ModelVerdict.CantChat(model.Role) is { } reason) return ("─", 1, reason);
+        if (!model.Launchable) return ("─", 1, model.Support);
         var profile = reading.Profiles.GetValueOrDefault(model.Path);
-        if (model.Task != "Chat")
-        {
-            var single = ModelMemory.Assess(profile, reading.Sample, 512);
-            return (Paint(single, Symbol(single)), 1, single.State == ModelFit.Fits ? "fits" : single.State.ToLowerInvariant());
-        }
-        if (!Startable(model)) return ("─", 1, "start it in the desktop app");
+        if (!Startable(model)) return ("─", 1, "load it in the desktop app");
         var steps = ModelLadder.Steps(profile).Where(t => t <= ModelLadder.SuggestedMax).TakeLast(5).ToArray();
         var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
         if (fits.All(f => ModelLadder.Tone(f) == FitTone.Muted))
@@ -75,7 +54,7 @@ internal sealed partial class Interactive
 
     async Task ListLocal()
     {
-        await Scan();
+        await Scan(); filesListed = true;
         if (local.Length == 0)
         {
             Term.Line(Term.Paint(Term.Dim, "  No model files were found on this computer."));
@@ -86,25 +65,22 @@ internal sealed partial class Interactive
         var shown = local.Take(40).ToArray();
         var reading = await ReadMemory(shown);
         var columns = shown.Select(m => FitColumn(m, reading)).ToArray();
-        // A vision companion file is shown under its model, not as a row of its own (/models all lists it).
+        // An image reader is shown with its model, not as a row of its own (/models all lists it).
         var companions = shown.Select(m => m.Format == "GGUF" && m.Task == "Chat" && Companion(m)).ToArray();
-        // Agent use follows the card: a model whose card declares a non-coding specialty reads "OCR · reads images".
-        var uses = await Task.Run(() => shown.Select(m => m.Task == "Chat" && m.Launchable && ModelAbilities.Describe(m) is { Specialty: { } specialty } about
-            ? ModelDeclaration.UseLabel("", specialty, about.Merged?.ReadsImages == true) : AgentUse(m)).ToArray());
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, $" · llama.cpp {facts.BuildLabel} · ") + MemoryLine(reading.Sample));
         Term.Line();
         List<string> Rows(int selected)
         {
-            var rows = new List<string> { Term.Paint(Term.Dim, "   #  " + "Model".PadRight(28) + "  " + "Size".PadLeft(9) + "  " + "Agent use".PadRight(16) + "  GPU fit") };
+            var rows = new List<string> { Term.Paint(Term.Dim, "   #  " + "Model".PadRight(28) + "  " + "Size".PadLeft(9) + "  GPU fit") };
             for (int i = 0; i < shown.Length; i++)
             {
                 var model = shown[i]; var (symbols, width, note) = columns[i];
-                bool running = served is { Owner.IsRunning: true } && served.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase);
+                var live = LoadedFile(model);
                 string name = Term.Clip(model.Name, 28).PadRight(28);
                 string marker = i == selected ? Term.Paint(Term.Accent + Term.Bold, "›") : " ";
-                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {Term.Clip(uses[i], 16).PadRight(16)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
-                         (running ? Term.Paint(Term.Green, "● running here") : Term.Paint(Term.Dim, note)) + (companions[i] ? Term.Paint(Term.Dim, " · + companion file") : ""));
+                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
+                         (live != null ? Term.Paint(Term.Green, live.Profile.Id == profile?.Id ? "● in use" : "● loaded") : Term.Paint(Term.Dim, Term.Clip(note, Math.Max(24, Term.Width - 54)))) + (companions[i] ? Term.Paint(Term.Dim, " · reads images") : ""));
             }
             if (local.Length > shown.Length) rows.Add(Term.Paint(Term.Dim, $"       … and {local.Length - shown.Length} more files"));
             rows.Add("");
@@ -128,7 +104,9 @@ internal sealed partial class Interactive
             if (key.Key != ConsoleKey.Enter) return;
             var model = shown[selected];
             if (!Startable(model)) { Term.Line(Term.Paint(Term.Yellow, "  " + model.Name + ": " + columns[selected].Note + ".")); return; }
-            if (Picker(model, reading) is { } pick) await StartModel(model, pick.Gpu, pick.Tokens, pick.Draft, reading);
+            if (LoadedFile(model) is { } running) { Use(running); Term.Line("  Model: " + Term.Paint(Term.Bold, ModelsPage.Name(model))); return; }
+            var room = reading with { Sample = RoomFor(model, reading) };
+            if (Picker(model, room, StartSetup(model, room, false)) is { } pick) await StartModel(model, pick, room);
             return;
         }
     }
@@ -137,18 +115,18 @@ internal sealed partial class Interactive
 
     // ---- step 2: the picker ------------------------------------------------------------------------------------
 
-    /// <summary>Chooses a context size, device and draft model. Without a styled terminal it returns the suggestion.</summary>
-    Pick? Picker(LocalModel model, Reading reading)
+    /// <summary>Chooses a context size and device, starting from <paramref name="start"/>, whose cache settings are kept.
+    /// Without a styled terminal it returns that setup.</summary>
+    LaunchPreset? Picker(LocalModel model, Reading reading, LaunchPreset start)
     {
         var profile = reading.Profiles.GetValueOrDefault(model.Path);
         var steps = ModelLadder.Steps(profile);
         var record = RecordOf(model);
         var suggested = ModelMemory.Recommend(profile, reading.Sample, record);
         var abilities = AbilityLines(model);
-        int at = Array.IndexOf(steps, suggested.Context); if (at < 0) at = Math.Max(0, Array.FindLastIndex(steps, t => t <= suggested.Context));
-        bool gpu = suggested.Gpu, explain = false; int draft = 0;
-        var drafts = new LocalModel?[] { null }.Concat(local.Where(x => x.Format == "GGUF" && x.Path != model.Path && (x.Role == AgentRole.Draft || x.Role == AgentRole.Implementer && x.Architecture.Length > 0 && x.Architecture == model.Architecture && x.Bytes * 4 <= model.Bytes))).ToArray();
-        if (!Term.Interactive || !Term.Ansi) return new(steps[at], gpu, null);
+        int at = Array.IndexOf(steps, start.Context); if (at < 0) at = Math.Max(0, Array.FindLastIndex(steps, t => t <= start.Context));
+        bool gpu = start.Gpu, explain = false;
+        if (!Term.Interactive || !Term.Ansi) return start;
         var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
         List<string> Lines()
         {
@@ -171,7 +149,6 @@ internal sealed partial class Interactive
                 "", BarLine(fit, reading.Sample, gpu)
             });
             if (gpu && fit.LowGiB.HasValue && reading.Sample is { Error: null, Adapters.Length: 1 }) lines.Add(Term.Paint(Term.Dim, "           other apps  model + cache   margin  spare"));
-            if (drafts.Length > 1) lines.Add(Term.Paint(Term.Dim, "  Draft   ") + (drafts[draft] is { } d ? d.Name + Term.Paint(Term.Dim, " · " + d.Size) : "none"));
             if (explain)
             {
                 lines.Add("");
@@ -182,7 +159,7 @@ internal sealed partial class Interactive
             }
             lines.Add("");
             string Key(string key, string what) => Term.Paint(Term.Accent, key) + Term.Paint(Term.Dim, " " + what);
-            lines.Add("  " + string.Join("   ", new[] { Key("←→", "context"), Key("g", "GPU") + "  " + Key("c", "CPU"), drafts.Length > 1 ? Key("d", "draft model") : "", Key("?", "how this is estimated"), Key("⏎", "start"), Key("esc", "back") }.Where(x => x.Length > 0)));
+            lines.Add("  " + string.Join("   ", new[] { Key("←→", "context"), Key("g", "GPU") + "  " + Key("c", "CPU"), Key("?", "how this is estimated"), Key("⏎", "start"), Key("esc", "back") }.Where(x => x.Length > 0)));
             return lines;
         }
         int height = Term.Block(Lines(), 0);
@@ -194,14 +171,13 @@ internal sealed partial class Interactive
             {
                 case ConsoleKey.LeftArrow: at = Math.Max(0, at - 1); break;
                 case ConsoleKey.RightArrow: at = Math.Min(steps.Length - 1, at + 1); break;
-                case ConsoleKey.Enter: return new(steps[at], gpu, drafts[draft]);
+                case ConsoleKey.Enter: return start with { Context = steps[at], Gpu = gpu };
                 case ConsoleKey.Escape: Term.Line(Term.Paint(Term.Dim, "  Not started.")); return null;
                 default:
                     switch (char.ToLowerInvariant(key.KeyChar))
                     {
                         case 'g': gpu = true; break;
                         case 'c': gpu = false; break;
-                        case 'd' when drafts.Length > 1: draft = (draft + 1) % drafts.Length; break;
                         case '?': explain = !explain; break;
                         default: continue;
                     }
@@ -259,12 +235,13 @@ internal sealed partial class Interactive
 
     // ---- status ------------------------------------------------------------------------------------------------
 
-    /// <summary>"● Qwen2.5-Coder-7B  16K · GPU · ~7.0 GiB  127.0.0.1:8099  /models stop", while a model this session started runs.</summary>
+    /// <summary>"● Qwen2.5-Coder-7B  16K · GPU · ~7.0 GiB  127.0.0.1:8099  /models stop", while a model this session loaded is in use.</summary>
     string? ModelStatusLine()
     {
-        if (served is not { Owner.IsRunning: true } running) return null;
+        if (InUse is not { } running) return null;
+        var setup = SetupOf(running); int more = Loaded.Length - 1;
         string endpoint = running.Profile.Endpoint.Replace("http://", "").TrimEnd('/');
-        string device = servedGpu ? "GPU" + (servedGiB is { } gib ? $" · ~{gib:0.0} GiB" : "") : "CPU";
-        return "  " + Term.Paint(Term.Green, "●") + " " + running.Model.Name + Term.Paint(Term.Dim, $"  {ModelLadder.Label(servedTokens)} · {device}  {endpoint}  /models stop");
+        string device = setup.Gpu ? "GPU" + (running.MemoryGiB is { } gib ? $" · {gib:0.0} GiB" : "") : "CPU";
+        return "  " + Term.Paint(Term.Green, "●") + " " + running.Model.Name + Term.Paint(Term.Dim, $"  {ModelLadder.Label(setup.Context)} · {device}  {endpoint}" + (more > 0 ? $"  {more} more loaded" : "") + "  /models stop");
     }
 }

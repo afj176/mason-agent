@@ -3,8 +3,8 @@ using System.Text.Json;
 using Mason;
 using Mason.Code;
 
-/// <summary>Session, settings and workflow commands: fork, export and import, schedules, generation, roles, background
-/// tasks, experiments, milestones, delivery, comments, review, windows, embeddings and the small switches.
+/// <summary>Session, settings and workflow commands: fork, export and import, schedules, generation, background
+/// tasks, experiments, milestones, delivery, comments, review, windows and the small switches.
 /// Each one calls the same core code the desktop app uses and keeps the wording of the macOS and Linux CLIs.</summary>
 internal sealed partial class Interactive
 {
@@ -13,8 +13,6 @@ internal sealed partial class Interactive
         ("/comment PATH:LINE NOTE", "Pin a note to a line, sent with your next request (see /comment help)"),
         ("/milestone", "A saved plan: milestones, the files each covers and how each is checked"),
         ("/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"),
-        ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
-        ("/reasoning LEVEL", "How much the model thinks for this session: off, low, medium, high or default"),
         ("/bg REQUEST", "Run a request in the background in its own worktree; /bg lists runs, then allow, open, apply, discard or stop one (see /bg help)"),
         ("/task", "Background tasks by id, including terminals (see /task help)"),
         ("/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"),
@@ -24,7 +22,6 @@ internal sealed partial class Interactive
         ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
         ("/computer [on|off]", "Computer use: whether Mason may use apps on this computer, and the apps always allowed or denied"),
         ("/computer forget NAME · deny NAME", "Take an app off the lists, or never let Mason ask about it"),
-        ("/embeddings [URL MODEL]", "Choose an embeddings server so Mason can search code by meaning"),
         ("/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"),
         ("/sessions delete NUMBER", "Delete one of this folder's sessions, after you confirm"),
         ("/agent new NAME · /commands new NAME", "Create a custom agent or command in .mason from the starting template"),
@@ -36,7 +33,7 @@ internal sealed partial class Interactive
     /// <summary>Runs work off the console thread with a spinner. Esc or Ctrl+C cancels it.</summary>
     async Task<T> Busy<T>(string label, Func<CancellationToken, Task<T>> work)
     {
-        using var stop = new CancellationTokenSource(); run = stop;
+        using var stop = new CancellationTokenSource(); var outer = run; run = stop;
         try
         {
             var task = Task.Run(() => work(stop.Token));
@@ -50,28 +47,10 @@ internal sealed partial class Interactive
             Term.Status("");
             return await task;
         }
-        finally { run = null; Term.Status(""); progress = ""; }
-    }
-
-
-    /// <summary>Saved chat connections in /model's order, with a model this session started first.</summary>
-    List<AiEndpointProfile> Connections()
-    {
-        var saved = Saved();
-        if (served is { Owner.IsRunning: true }) { saved.RemoveAll(p => p.Id == served.Profile.Id); saved.Insert(0, served.Profile); }
-        return saved;
+        finally { run = outer; Term.Status(""); progress = ""; }
     }
 
     // ---- small switches ----------------------------------------------------------------------------------------
-
-    void Reasoning(string rest)
-    {
-        var level = rest.Trim().ToLowerInvariant();
-        if (level.Length == 0) { Term.Line("  Reasoning: " + Term.Paint(Term.Bold, session.Reasoning) + Term.Paint(Term.Dim, "  ·  /reasoning off | low | medium | high | default")); return; }
-        if (level is not ("off" or "low" or "medium" or "high" or "default")) throw new ArgumentException("Use /reasoning off, low, medium, high or default.");
-        session.Reasoning = level; store.Save(session);
-        Term.Line(Term.Paint(Term.Dim, "  Reasoning: " + level + (level == "default" ? " (the model's own setting)" : "") + ". It applies from the next request."));
-    }
 
     void AutoCompact(string rest)
     {
@@ -201,7 +180,7 @@ internal sealed partial class Interactive
         return started.Any(s => s.Outcome != "started") ? 2 : 0;
     }
 
-    // ---- generation and roles ----------------------------------------------------------------------------------
+    // ---- generation ----------------------------------------------------------------------------------
 
     void Generation(string rest)
     {
@@ -217,15 +196,6 @@ internal sealed partial class Interactive
             Store.Write("ai-connections.json", all);
             profile = profile with { Sampling = sampling };
         }));
-    }
-
-    async Task Roles(string rest)
-    {
-        var connections = Connections().Select(p => (p.Id, p.DisplayName)).ToList();
-        Lines(CodeRoles.Command(rest, session, connections));
-        store.Save(session);
-        var words = rest.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length >= 2 && words[0].Equals("visual", StringComparison.OrdinalIgnoreCase) && !words[1].Equals("off", StringComparison.OrdinalIgnoreCase)) await ExplainImages(LookingModel(), "visual");
     }
 
     // ---- background tasks --------------------------------------------------------------------------------------
@@ -272,16 +242,7 @@ internal sealed partial class Interactive
         {
             if (argument.Length is 0 or > 16000) throw new ArgumentException("Describe the task in 1–16,000 characters.");
             if (profile == null) throw new ArgumentException("Choose a model first; a background task uses the one this session uses.");
-            var all = Connections();
-            TaskModelConnection Binding(Guid id)
-            {
-                var chosen = all.SingleOrDefault(p => p.Id == id) ?? throw new InvalidOperationException("A selected model connection was removed. Choose again with /roles.");
-                var live = served is { Owner.IsRunning: true } && served.Profile.Id == id ? served : null;
-                return new(LocalAiClient.ValidateEndpoint(chosen.Endpoint).AbsoluteUri, chosen.Model, chosen.Secret, live?.Owner.Lifetime);
-            }
-            var main = all.Any(p => p.Id == profile.Id) ? Binding(profile.Id) : new TaskModelConnection(LocalAiClient.ValidateEndpoint(profile.Endpoint).AbsoluteUri, profile.Model, key.Length > 0 ? Store.Protect(key) : "", null);
-            var models = new TaskModelOptions(main, session.ReviewerModel is { } reviewer ? Binding(reviewer) : null, session.VisualModel is { } visual ? Binding(visual) : null,
-                session.Reasoning, session.RoleCallLimit, session.RecordModelDecisions);
+            var models = BackgroundModel(); var main = models.Main;
             var permission = session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission;
             var id = tasks.Start(OwnProgram, scope.Root, argument, main.Endpoint, main.Model, permission, main.Lifetime, models: models);
             Lines("Started task " + Short(id) + " in the background" + (permission == CodePermission.Auto ? ", in Auto." : permission == CodePermission.ReadOnly ? ", at Plan (reads and answers, changes nothing)." : "; it will wait for /task allow before each edit and command.") + " /task show " + Short(id) + " follows it.");
@@ -372,13 +333,12 @@ internal sealed partial class Interactive
             if (mine.Any(s => s.Title.Equals(slug, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An experiment named " + slug + " already exists.");
             var destination = scope.Root.TrimEnd('\\') + "-" + slug;
             var origin = await Busy("Copying the project into a worktree", token => CodeExperiment.Fork(session, destination, "mason/" + slug, token));
-            // The same fork the app makes: the conversation, roles and plan travel with it.
-            var fork = store.New(destination); fork.Experiment = origin; fork.Model = session.Model; fork.ReviewerModel = session.ReviewerModel; fork.VisualModel = session.VisualModel;
+            // The same fork the app makes: the conversation and plan travel with it.
+            var fork = store.New(destination); fork.Experiment = origin; fork.Model = session.Model; fork.AskedForImages = session.AskedForImages;
             fork.Permission = session.Permission; fork.Mode = session.Mode; fork.Milestones = session.Milestones.ToArray();
             fork.Messages.AddRange(session.Messages);
             fork.Turns.AddRange(session.Turns.Where(t => !t.Rewound).Select(t => new CodeTurn { Role = t.Role, Text = t.Text, Evidence = t.Evidence }));
             fork.Shell = session.Shell; fork.ShellExecutable = session.ShellExecutable; fork.Reasoning = session.Reasoning;
-            fork.ManageRoleMemory = session.ManageRoleMemory; fork.RoleCallLimit = session.RoleCallLimit; fork.RecordModelDecisions = session.RecordModelDecisions;
             fork.Title = slug; store.Save(fork);
             Lines("Created " + destination + " on branch mason/" + slug + ".\nWork in it with mason --workspace \"" + destination + "\"; /experiment diff " + slug + " shows what it changed.");
             return;
@@ -468,10 +428,10 @@ internal sealed partial class Interactive
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { }
         }
-        if (sources.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  This session has not changed any source files the reviewer reads.")); return; }
+        if (sources.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  This session has not changed any source files a review reads.")); return; }
         var request = session.Turns.LastOrDefault(t => t.Role == "user")?.Text ?? "Review what this session changed.";
-        var roles = Models();
-        var findings = await Busy("Reviewing what this session changed", token => CodeChangeReview.Review(roles, request, sources, token));
+        var model = Models();
+        var findings = await Busy("Reviewing what this session changed", token => CodeChangeReview.Review(model, request, sources, token));
         int pinned = 0;
         foreach (var finding in findings)
         {
@@ -482,7 +442,7 @@ internal sealed partial class Interactive
             pinned++;
         }
         store.Save(session);
-        if (findings.Length == 0) { Lines("The reviewer found nothing to flag in " + sources.Count + (sources.Count == 1 ? " file." : " files.")); return; }
+        if (findings.Length == 0) { Lines("The review found nothing to flag in " + sources.Count + (sources.Count == 1 ? " file." : " files.")); return; }
         Lines(string.Join("\n", findings.Select((f, i) => $"{i + 1}. {f.Path}:{f.Line} — {f.Problem}")) +
             $"\nPinned {pinned} as comments; they are sent with your next request (/comment lists them).");
     }
@@ -604,107 +564,5 @@ internal sealed partial class Interactive
                 Lines("Use /computer, /computer on|off, /computer forget NAME or /computer deny NAME.");
                 return;
         }
-    }
-
-    const string EmbeddingsHelp =
-        "/embeddings                       Show the embeddings server used to search code by meaning\n" +
-        "/embeddings URL MODEL [KEY]       Choose one (any server with /v1/embeddings, such as llama-server --embedding)\n" +
-        "/embeddings rerank URL MODEL      Also reorder the best matches with a /v1/rerank server   ·   rerank auto\n" +
-        "/embeddings NUMBER                Choose a saved embeddings connection   ·   /embeddings auto: the one checked connection\n" +
-        "/embeddings test                  Embed a line of code to check the server answers\n" +
-        "/embeddings off                   Stop offering search by meaning";
-
-    async Task Embeddings(string rest)
-    {
-        var all = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
-        bool Passed(AiEndpointProfile p, AiCapability capability) => p.Checks.Any(c => c.Capability == capability && c.State == "Passed");
-        var embedders = all.Where(p => p.ManagedCapability == AiCapability.Embeddings || Passed(p, AiCapability.Embeddings)).ToArray();
-        var rerankers = all.Where(p => p.ManagedCapability == AiCapability.Reranking || Passed(p, AiCapability.Reranking)).ToArray();
-        var saved = CodeSearchSettings.Read();
-        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length == 1 && words[0].Equals("help", StringComparison.OrdinalIgnoreCase)) { Lines(EmbeddingsHelp); return; }
-        if (words.Length == 1 && words[0].Equals("off", StringComparison.OrdinalIgnoreCase))
-        {
-            Store.Write(CodeSearchSettings.File, saved with { Off = true });
-            Lines("Code search by meaning is off.");
-            return;
-        }
-        if (words.Length == 1 && words[0].Equals("test", StringComparison.OrdinalIgnoreCase))
-        {
-            var current = (saved.Embeddings is { } chosen ? all.FirstOrDefault(p => p.Id == chosen) : CodeSearchModels.Pick(all, null, AiCapability.Embeddings)) ?? throw new ArgumentException("Choose a server first: /embeddings URL MODEL");
-            var result = await CheckConnection(current, AiCapability.Embeddings);
-            Lines(current.Model + " at " + current.Endpoint + ": " + result.State.ToLowerInvariant() + (result.Detail.Length > 0 ? " · " + result.Detail : ""));
-            return;
-        }
-        bool rerank = words.Length > 0 && words[0].Equals("rerank", StringComparison.OrdinalIgnoreCase);
-        var args = rerank ? words.Skip(1).ToArray() : words;
-        var capability = rerank ? AiCapability.Reranking : AiCapability.Embeddings;
-        // The macOS and Linux form: a server and model. It is saved as a connection and checked, as the app's Test & save does.
-        if (args.Length >= 2 && (args[0].Contains("://") || args[0].Contains(':')) && !int.TryParse(args[0], out _))
-        {
-            if (args.Length > 3 || rerank && args.Length > 2) throw new ArgumentException("Write it as /embeddings URL MODEL [KEY], for example /embeddings http://127.0.0.1:8081/ nomic-embed-text");
-            var endpoint = LocalAiClient.ValidateEndpoint(args[0]).AbsoluteUri;
-            var existing = all.FirstOrDefault(p => p.Endpoint == endpoint && p.Model == args[1]);
-            var made = (existing ?? new AiEndpointProfile { Name = args[1], Endpoint = endpoint, Model = args[1] }) with
-            {
-                Secret = args.Length == 3 ? Store.Protect(args[2]) : existing?.Secret ?? "",
-                Checks = existing != null && args.Length < 3 ? existing.Checks : [],
-            };
-            all = [.. all.Where(p => p.Id != made.Id), made];
-            Store.Write("ai-connections.json", all);
-            var result = await CheckConnection(made, capability);
-            Store.Write(CodeSearchSettings.File, rerank ? saved with { Reranker = made.Id } : saved with { Embeddings = made.Id, Off = false });
-            Lines(result.State == "Passed"
-                ? (rerank ? "The best matches are reranked by " + made.Model + "." : "Mason will search code by meaning with " + made.Model + " at " + endpoint + ". /embeddings test checks it answers.")
-                : "Saved " + made.Model + " at " + endpoint + " and chose it, but its " + (rerank ? "reranking" : "embeddings") + " check did not pass: " + result.Detail +
-                  "\nCode search waits until it does; /embeddings test tries again.");
-            return;
-        }
-        var choices = rerank ? rerankers : embedders;
-        var given = args.FirstOrDefault();
-        if (given == null)
-        {
-            var lines = new List<string>();
-            string Name(Guid? id, AiEndpointProfile[] options, string automatic) => id is { } value ? all.Where(p => p.Id == value).Select(p => p.Model + " at " + p.Endpoint + (options.Any(o => o.Id == value) ? "" : " (its check has not passed; /embeddings test tries again)")).FirstOrDefault() ?? "a removed connection" : automatic;
-            if (saved.Off && !rerank) lines.Add("Code search by meaning is off. /embeddings URL MODEL, a number or auto turns it back on.");
-            lines.Add("Embeddings: " + Name(saved.Embeddings, embedders, "automatic (the one checked embeddings connection)") + "\nReranker: " + Name(saved.Reranker, rerankers, "automatic (the one checked reranker, if any)"));
-            for (int i = 0; i < choices.Length; i++) lines.Add($"{i + 1}. {choices[i].DisplayName}  ·  {choices[i].Endpoint}{(Passed(choices[i], capability) ? "" : "  ·  not checked yet")}");
-            if (choices.Length == 0) lines.Add(rerank ? "No reranking connection has passed its check." : "No embeddings connection has passed its check. /embeddings URL MODEL chooses one, or start one in Mason Agent's Models (My models → Code search).");
-            lines.Add(CodeSemanticIndex.Available ? "Mason offers the model semantic_search in every session." : "Code search by meaning is off until a checked embeddings connection is answering.");
-            lines.Add("/embeddings help shows how to choose.");
-            Lines(string.Join("\n", lines));
-            return;
-        }
-        Guid? picked = given.Equals("auto", StringComparison.OrdinalIgnoreCase) ? null
-            : int.TryParse(given, out var number) && number >= 1 && number <= choices.Length ? choices[number - 1].Id
-            : throw new ArgumentException("Use /embeddings URL MODEL, a number from /embeddings" + (rerank ? " rerank" : "") + ", or auto.");
-        var next = rerank ? saved with { Reranker = picked } : saved with { Embeddings = picked, Off = false };
-        Store.Write(CodeSearchSettings.File, next);
-        Lines((rerank ? "Reranker: " : "Embeddings: ") + (picked is { } id ? choices.First(p => p.Id == id).DisplayName : "automatic") + ". This applies to every session, in the app too.");
-    }
-
-    /// <summary>Runs the app's capability check on a saved connection and records the result in ai-connections.json.</summary>
-    async Task<AiCheck> CheckConnection(AiEndpointProfile connection, AiCapability capability)
-    {
-        string secret;
-        try { secret = Store.Unprotect(connection.Secret); } catch (Exception e) when (e is System.Security.Cryptography.CryptographicException or FormatException) { secret = ""; }
-        var result = await Busy("Checking " + connection.Model, async token => { using var client = new LocalAiClient(); return await client.Check(connection, capability, secret, token); });
-        var all = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
-        Store.Write("ai-connections.json", all.Select(p => p.Id == connection.Id ? p with { Checks = p.Checks.Where(c => c.Capability != capability).Append(result).ToList() } : p).ToList());
-        return result;
-    }
-
-    /// <summary>The semantic_search tool, routed to the assigned embeddings and reranking connections, as in the app.</summary>
-    static void UseCodeSearch()
-    {
-        CodeSemanticIndex.Use(Path.GetFullPath(DataHome()), () =>
-        {
-            List<AiEndpointProfile> profiles; try { profiles = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
-            var settings = CodeSearchSettings.Read();
-            var embeddings = CodeSearchModels.Pick(profiles, settings.Embeddings, AiCapability.Embeddings); if (embeddings == null) return null;
-            var reranker = CodeSearchModels.Pick(profiles, settings.Reranker, AiCapability.Reranking);
-            static string Key(AiEndpointProfile p) { try { return Store.Unprotect(p.Secret); } catch (Exception e) when (e is System.Security.Cryptography.CryptographicException or FormatException) { return ""; } }
-            return new CodeSearchModels(embeddings, Key(embeddings), reranker, reranker == null ? "" : Key(reranker));
-        });
     }
 }

@@ -386,7 +386,7 @@ final class Jobs: @unchecked Sendable {
 
 extension Agent {
     /// Tools beyond the basic file and shell ones. Which of them a request is offered depends on the session and the project.
-    static func extraTools(session: Session, workspace: Workspace, semantic: Bool = false, presents: Bool = false, home: URL = DataHome.url, aboutPage: Bool = true) -> [ToolSpec] {
+    static func extraTools(session: Session, workspace: Workspace, presents: Bool = false, home: URL = DataHome.url, aboutPage: Bool = true) -> [ToolSpec] {
         func schema(_ properties: [String: Any], required: [String]) -> [String: Any] {
             ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
         }
@@ -443,10 +443,6 @@ extension Agent {
                 tools.append(ToolSpec(name: "run_workflow", description: "Run one of the project's named workflows: " + workflows.workflows.keys.sorted().joined(separator: ", ") + ".",
                                       parameters: schema(["name": text], required: ["name"])))
             }
-        }
-        if semantic {
-            tools.append(ToolSpec(name: "semantic_search", description: "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
-                                  parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
         // The browser is offered wherever one is installed, as on Windows and Linux (design-tools.md §9.2). `aboutPage`
         // is kept for callers that still pass it.
@@ -547,12 +543,6 @@ extension Agent {
             emit(.status("Asking the language service"))
             return (.completed, try await SymbolService.query(workspace, path: path, line: line, column: column, mode: mode))
 
-        case "semantic_search":
-            guard let models = semanticModels else { throw MasonError("No embeddings server is chosen for code search.") }
-            guard let query = text("query") else { throw MasonError("semantic_search needs a query.") }
-            emit(.status("Searching by meaning"))
-            return (.completed, try await SemanticSearch.search(workspace, models: models, query: query, directory: text("path") ?? ".").report)
-
         case "check_page":
             guard let path = text("path") else { throw MasonError("browse_page needs url: the path of an HTML file in the project.") }
             guard let steps = try? JSONSerialization.jsonObject(with: Data((text("steps_json") ?? "[]").utf8)) as? [[String: Any]] else { throw MasonError("steps_json must be a JSON array of steps.") }
@@ -582,7 +572,7 @@ extension Agent {
             }
             if let picture {
                 if let data = try? Data(contentsOf: picture), !data.isEmpty {
-                    if await readsImages() { stepImages.append((path: path + " (screenshot)", url: "data:image/png;base64," + data.base64EncodedString())); report += "\nThe screenshot follows as an image." }
+                    if await seesImages(.page, session: &session) { stepImages.append((path: path + " (screenshot)", url: "data:image/png;base64," + data.base64EncodedString())); report += "\nThe screenshot follows as an image." }
                     else { report += "\nA screenshot was taken, but this model does not read images." }
                 } else { report += "\nThe browser did not make a screenshot." }
             }
@@ -591,26 +581,16 @@ extension Agent {
         case "view_design":
             guard let path = text("path"), !path.isEmpty else { throw MasonError("view_design needs path: a frame under design/, such as design/home.html.") }
             emit(.status("Looking at \(path)"))
-            let reads = await readsImages()
-            // A model that does not read images gets the visual role's description, when one is chosen in /roles.
-            let visual = reads ? nil : Roles.load(home: home).visual.flatMap { try? OpenAIClient($0) }
-            let view = try await DesignRender.view(workspace, path: path, size: text("size"), region: text("region"), picture: reads || visual != nil)
+            let reads = await seesImages(.page, session: &session)
+            let view = try await DesignRender.view(workspace, path: path, size: text("size"), region: text("region"), picture: reads)
             var report = view.report
             if let picture = view.picture {
-                let url = "data:image/png;base64," + picture.base64EncodedString()
-                if reads {
-                    stepImages.append((path: view.path + " (drawn)", url: url))
-                    report += "\nThe picture follows as an image."
-                } else if let visual {
-                    var ask = ChatMessage(role: "user", content: "Describe this design frame, \(view.path) at \(view.width)×\(view.height), for a designer who cannot see it: its layout region by region from top to bottom, its colours and type, and anything that looks broken, cut off, overlapping or misaligned.")
-                    ask.images = [url]
-                    let described = (try? await visual.complete(messages: [ask], tools: [], onText: { _ in }))?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    report += described.isEmpty ? "\nThe visual model gave no description." : "\nWhat it shows (from the visual model):\n" + described
-                }
-            } else if !view.noBrowser, reads || visual != nil {
+                stepImages.append((path: view.path + " (drawn)", url: "data:image/png;base64," + picture.base64EncodedString()))
+                report += "\nThe picture follows as an image."
+            } else if !view.noBrowser, reads {
                 report += "\nThe browser did not make a picture."
             }
-            if !reads, visual == nil, !view.text.isEmpty {
+            if !reads, !view.text.isEmpty {
                 report += "\nThis model does not read images. The frame's text:\n" + String(view.text.prefix(2000))
             }
             // What Mason saw, and the model's own verdict, are recorded on the frame (design-live.md §1).
@@ -634,9 +614,9 @@ extension Agent {
                 }
             }
             emit(.status("Working on \(path) in a browser"))
-            // The final picture goes to the visual model when one is chosen; otherwise the reviewer reads the page's text.
-            let visual = Roles.load(home: home).visual.flatMap { try? OpenAIClient($0) }
-            let outcome = try await Browse.run(workspace, page: path, task: task, model: model, limit: 16, reviewer: visual ?? Roles.reviewer(main: model, workspace: workspace, home: home), picture: visual != nil)
+            // The answer is checked by the same model in a call of its own, from a picture of the page when it reads images.
+            let sees = await seesImages(.page, session: &session)
+            let outcome = try await Browse.run(workspace, page: path, task: task, model: model, limit: 16, reviewer: model, picture: sees)
             var lines = ["\(outcome.completed ? "DONE" : "NOT DONE"): \(path) after \(outcome.steps.count) step\(outcome.steps.count == 1 ? "" : "s")"]
             for (index, step) in outcome.steps.enumerated() { lines.append("\(index + 1). " + step.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: ", ")) }
             if !outcome.errors.isEmpty { lines.append("Script errors:"); lines += outcome.errors.map { "  " + $0 } }
@@ -665,9 +645,7 @@ extension Agent {
                 assigned.append((relative, try workspace.read(relative)))
             }
             emit(.status("Asking about \(assigned.count) file\(assigned.count == 1 ? "" : "s")"))
-            // The reviewer role reads when the user chose one; otherwise the model doing the work.
-            let reader: ChatModel = reviewer ?? (Roles.load(home: home).reviewer != nil ? Roles.reviewer(main: model, workspace: workspace, home: home) : model)
-            let findings = try await ReadonlyHelper.ask(question, files: assigned, model: reader)
+            let findings = try await ReadonlyHelper.ask(question, files: assigned, model: model)
             // The files must still say what the helper read.
             for file in assigned where (try? workspace.read(file.path)) != file.text { throw MasonError("\(file.path) changed while the helper read it. Ask again.") }
             return (.completed, ReadonlyHelper.report(findings))

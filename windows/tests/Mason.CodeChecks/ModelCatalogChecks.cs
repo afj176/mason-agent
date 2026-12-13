@@ -3,7 +3,7 @@ using System.Text.Json;
 using Mason;
 using Mason.Code;
 
-/// <summary>Model discovery, compatibility verdicts, runtime inspection and the agent's semantic search. No network or GPU.</summary>
+/// <summary>Model discovery, compatibility verdicts, and runtime inspection. No network or GPU.</summary>
 internal static class ModelCatalogChecks
 {
     public static async Task Run(string root, Action<bool, string> check)
@@ -26,8 +26,8 @@ internal static class ModelCatalogChecks
         var stale = ModelCompatibility.Assess(inklingGguf, old);
         check(stale.Readiness == ModelReadiness.NeedsRuntimeUpdate && stale.Reason.Contains("b12347") && stale.Reason.Contains("inkling2_loop") && ModelCompatibility.Assess(inklingGguf, current).Readiness == ModelReadiness.Ready,
             "a GGUF whose architecture the selected llama.cpp build lacks asks for an update instead of failing at load");
-        check(ModelCompatibility.Assess(inkling, current).Readiness == ModelReadiness.UseGgufBuild && ModelCompatibility.Assess(embedder, current).Readiness == ModelReadiness.UseGgufBuild &&
-            ModelCompatibility.Assess(mlx, current).Readiness == ModelReadiness.NotSupported && ModelCompatibility.Assess(image, current).Badge == "Not for the agent" &&
+        check(ModelCompatibility.Assess(inkling, current).Readiness == ModelReadiness.UseGgufBuild && ModelCompatibility.Assess(embedder, current) is { Readiness: ModelReadiness.NotSupported, Reason: "An embeddings model turns text into numbers. It can't chat." } &&
+            ModelCompatibility.Assess(mlx, current).Readiness == ModelReadiness.NotSupported && ModelCompatibility.Assess(image, current).Badge == "Not a chat model" &&
             ModelCompatibility.Assess(Hub("Qwen/Qwen3-4B", "text-generation", ["safetensors"], "transformers", "qwen3"), current).Readiness == ModelReadiness.Ready &&
             ModelCompatibility.Assess(inklingGguf, RuntimeFacts.None).Readiness == ModelReadiness.NeedsRuntime,
             "verdicts explain unsupported Safetensors, MLX, non-agent models and a missing runtime with a next step");
@@ -66,8 +66,8 @@ internal static class ModelCatalogChecks
         check(Named("code-model").Role == AgentRole.CodeSearch && Named("code-model").Task == "Embeddings" && Named("ranker").Role == AgentRole.Reranker && Named("tune").Role == AgentRole.Adapter &&
             Named("chat-00001").Launchable && Named("chat-00001").Architecture == "inkling2_loop" && scan.Models.Count(m => m.Path.Contains("chat-0000")) == 1 && Named("sd-v1").Role == AgentRole.NotUsed && scan.Models.Length == 5,
             "local discovery keeps every file, reads roles from GGUF headers and loads split GGUFs from their first shard");
-        check(ModelCompatibility.Assess(Named("chat-00001"), old).Readiness == ModelReadiness.NeedsRuntimeUpdate && ModelCompatibility.Assess(Named("code-model"), old with { LlamaArchitectures = new HashSet<string> { "llama", "qwen2", "bert" } }).Readiness == ModelReadiness.Ready,
-            "local verdicts use the architecture each file declares");
+        check(ModelCompatibility.Assess(Named("chat-00001"), old).Readiness == ModelReadiness.NeedsRuntimeUpdate && new[] { "code-model", "ranker", "tune", "sd-v1" }.All(n => !Named(n).Launchable && ModelCompatibility.Assess(Named(n), old) is { Readiness: ModelReadiness.NotSupported, Reason.Length: > 0 }),
+            "local verdicts use the architecture each file declares, and a file Mason can't run stays listed with the reason");
 
         // llama.cpp: architecture names from the library's string table; releases verified by digest.
         // Recent builds compile short names into code as 8-byte immediates, splitting longer names around opcodes.
@@ -81,31 +81,5 @@ internal static class ModelCatalogChecks
         var release = LlamaRuntime.ParseReleases(releases.RootElement).Single();
         check(release.Build == 12716 && release.For("cuda-13.5")?.Length == 2 && release.For("vulkan")?.Length == 1 && release.For("cpu") == null && release.Assets.All(a => a.Url.Host == "github.com"),
             "llama.cpp updates come only from ggml-org release assets with published SHA-256 digests, with CUDA runtime libraries paired");
-
-        // The agent's semantic search ranks code by meaning through the host's embeddings model.
-        var project = Directory.CreateDirectory(Path.Combine(folder, "project")).FullName;
-        File.WriteAllText(Path.Combine(project, "Billing.cs"), "class Billing {\n  // Calculates the invoice total including tax\n  decimal InvoiceTotal(decimal net, decimal taxRate) => net * (1 + taxRate);\n}\n");
-        File.WriteAllText(Path.Combine(project, "Logger.cs"), "class Logger {\n  // Writes a diagnostic message to the console output\n  void Log(string message) => System.Console.WriteLine(message);\n}\n");
-        var models = new WordModels();
-        var result = await CodeSemanticIndex.Search(new CodeWorkspace(project), models, "where is the invoice tax total calculated", ".", 5, default);
-        check(result.Results.Count == 2 && result.Results[0].Path == "Billing.cs" && result.Reranked && result.ChunksIndexed == 2,
-            "semantic_search ranks the file that matches the meaning first and reranks when a reranker is connected");
-        int calls = models.Calls; await CodeSemanticIndex.Search(new CodeWorkspace(project), models, "console logging", ".", 5, default);
-        check(models.Calls == calls + 1, "unchanged files are not re-embedded; only the new query is");
-        check(CodeSchema.NativeTools().EnumerateArray().Any(t => t.GetProperty("function").GetProperty("name").GetString() == "semantic_search"),
-            "semantic_search is part of the native tool contract");
-    }
-
-    /// <summary>Deterministic bag-of-words embeddings and an overlap reranker.</summary>
-    sealed class WordModels : ICodeSemanticModels
-    {
-        public int Calls;
-        static readonly string[] Vocabulary = ["invoice", "tax", "total", "calculat", "console", "log", "message", "diagnostic"];
-        public string EmbeddingIdentity => "words";
-        public bool CanRerank => true;
-        public Task<float[][]> Embed(IReadOnlyList<string> texts, CancellationToken ct)
-        { Calls++; return Task.FromResult(texts.Select(t => Vocabulary.Select(w => (float)System.Text.RegularExpressions.Regex.Matches(t.ToLowerInvariant(), w).Count + .01f).ToArray()).ToArray()); }
-        public Task<double[]> Rerank(string query, IReadOnlyList<string> documents, CancellationToken ct) =>
-            Task.FromResult(documents.Select(d => (double)query.Split(' ').Count(w => w.Length > 3 && d.Contains(w, StringComparison.OrdinalIgnoreCase))).ToArray());
     }
 }

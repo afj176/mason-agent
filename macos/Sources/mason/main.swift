@@ -50,6 +50,10 @@ final class RunFeed: @unchecked Sendable {
     func takeApproval() -> (ApprovalRequest, CheckedContinuation<Bool, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
     /// A question with named answers (the sandbox question, harness-speed.md §6), answered with the choice's index.
     private var choosing: (ApprovalRequest, CheckedContinuation<Int?, Never>)?
+    /// The run needs a picture its model can't read; answered with the model to go on with, or nil.
+    private var switching: (ImageNeed, CheckedContinuation<ChatModel?, Never>)?
+    func switchForImages(_ need: ImageNeed, _ continuation: CheckedContinuation<ChatModel?, Never>) { lock.lock(); switching = (need, continuation); lock.unlock() }
+    func takeSwitch() -> (ImageNeed, CheckedContinuation<ChatModel?, Never>)? { lock.lock(); defer { switching = nil; lock.unlock() }; return switching }
     func choose(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Int?, Never>) { lock.lock(); choosing = (request, continuation); lock.unlock() }
     func takeChoice() -> (ApprovalRequest, CheckedContinuation<Int?, Never>)? { lock.lock(); defer { choosing = nil; lock.unlock() }; return choosing }
 }
@@ -61,10 +65,10 @@ final class CLI: ModelSelection {
     var endpoint: ModelEndpoint?
     var home: URL { store.folder.deletingLastPathComponent() }
     var endpointName = ""
-    var server: ModelServer?
-    /// How this session's model runs, for the status line: on the CPU only, and the high memory estimate.
-    var serverCpu = false
-    var serverEstimate: Double?
+    /// The models this session loaded and must stop. Requests go to the one in use.
+    var loaded = LoadedModels<ModelServer>()
+    /// The model in use, when this session loaded it.
+    var server: ModelServer? { loaded.at(endpoint) }
     /// A key typed while the model list waited for a choice; it starts the next request.
     var typeAhead = ""
     /// --max-steps N: a step limit for this session's requests, over the saved Step limit.
@@ -163,7 +167,7 @@ final class CLI: ModelSelection {
                 cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model, pinned: true)
             }
             await cli.loop(resumed: flags.contains("resume"))
-            cli.server?.stop()
+            cli.loaded.stopAll()
             await Mcp.stopAll()
             await KeptLanguageServers.stop()
             return 0
@@ -326,7 +330,7 @@ final class CLI: ModelSelection {
         let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
         source.setEventHandler { [self] in
             if let running = current.value { running.cancel(); return }
-            if Date().timeIntervalSince(lastInterrupt.value) < 5 { Term.raw(false); server?.stop(); print(); exit(0) }
+            if Date().timeIntervalSince(lastInterrupt.value) < 5 { Term.raw(false); loaded.stopAll(); print(); exit(0) }
             lastInterrupt.value = Date()
             Term.line(); Term.line(Term.paint(Term.dim, "  Press Ctrl+C again or type /exit to leave."))
             Term.write(prompt)
@@ -337,7 +341,7 @@ final class CLI: ModelSelection {
         for number in [SIGHUP, SIGTERM] {
             signal(number, SIG_IGN)
             let ending = DispatchSource.makeSignalSource(signal: number, queue: .global())
-            ending.setEventHandler { [self] in Term.raw(false); server?.stop(); exit(0) }
+            ending.setEventHandler { [self] in Term.raw(false); loaded.stopAll(); exit(0) }
             ending.resume()
             endingSources.append(ending)
         }
@@ -449,8 +453,9 @@ final class CLI: ModelSelection {
         let resumed = Agent.isContinue(input) && Agent.continuable(session)
         let firstActivity = session.activities.count, turnsBefore = session.turns.count - (resumed ? 1 : 0)
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
-        let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
+        let agent = Agent(store: store, model: model, approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
         agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
+        if Term.interactive { agent.switchForImages = { need in await withCheckedContinuation { feed.switchForImages(need, $0) } } }
         // No step limit unless one is set: Step limit in Settings, /steps N, or --max-steps N.
         if let maxSteps { agent.stepLimit = maxSteps }
         // Computer use (board D): the status line says which app Mason is using; screenshots go to .mason/out.
@@ -479,6 +484,14 @@ final class CLI: ModelSelection {
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request)); Term.cursor(false); continue }
             if let (request, answer) = feed.takeChoice() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: choose(request)); Term.cursor(false); continue }
+            if let (need, answer) = feed.takeSwitch() {
+                Term.setStatus(""); Term.cursor(true)
+                let chosen = await modelForImages(need)
+                // Loading takes the interrupt and the keys for itself; both go back to the request.
+                current.value = task; Term.raw(true); Term.cursor(false)
+                answer.resume(returning: chosen)
+                continue
+            }
             // A tenth of a second for a key; input that is not a terminal is not read while the run goes.
             guard Term.interactive else { usleep(50_000); continue }
             if let key = Term.key() {
@@ -1026,14 +1039,7 @@ final class CLI: ModelSelection {
             guard try await Compaction.compact(&working, model: model, keep: 0) else { Term.line(Term.paint(Term.dim, "  There is nothing to compact yet.")); break }
             session = working; try store.save(session)
             Term.line(Term.paint(Term.green, "  ✓ \(before - 1) messages replaced by a summary") + Term.paint(Term.dim, "  ·  it travels with your next request"))
-        case "/thinking": try await thinkingCommand(rest.lowercased())
-        case "/reasoning":
-            let level = rest.lowercased()
-            guard !level.isEmpty else { Term.line("  Reasoning: " + (session.reasoning ?? "the server's default") + Term.paint(Term.dim, "  ·  /reasoning off|low|medium|high|default")); break }
-            guard level == "default" || Chat.reasoningLevels.contains(level) else { throw MasonError("Use /reasoning off, low, medium, high or default.") }
-            session.reasoning = level == "default" ? nil : level
-            try store.save(session)
-            Term.line(Term.paint(Term.dim, "  Reasoning: " + (level == "default" ? "the server's default" : level)))
+        case "/thinking", "/reasoning": try await thinkingCommand(rest)
         case "/agent" where makesNew, "/agents" where makesNew, "/commands" where makesNew:
             let words = rest.split(separator: " ").map(String.init)
             guard words.count == 2 else { throw MasonError("Use \(name == "/commands" ? "/commands" : "/agent") new NAME.") }
@@ -1107,7 +1113,7 @@ final class CLI: ModelSelection {
             if case .add(let command, let more) = ToolRows.parse(rest) { return try await self.command(command + " " + more) }
             for line in try ToolRows.command(rest, session: session, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             // Computer use and page checks by looking need a model that reads images.
-            if case .set(let name, true) = ToolRows.parse(rest), ["browser", "computer", "browser preview", "computer use"].contains(name.lowercased()) { try await adviseImages() }
+            if case .set(let name, true) = ToolRows.parse(rest), ["browser", "computer", "browser preview", "computer use"].contains(name.lowercased()) { await adviseImages() }
         case "/update":
             // /update install shows its download as one line that keeps changing.
             let said = await UpdateCheck.command(rest, home: home, executable: Bundle.main.executableURL) { step in
@@ -1141,15 +1147,7 @@ final class CLI: ModelSelection {
             try store.save(session)
         case "/sandbox":
             for line in try SandboxSettings.command(rest, workspace: session.listedProject, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-        case "/roles", "/role":
-            let words = rest.split(separator: " ").map(String.init)
-            // "/roles visual" alone: which of your models can look at pages and windows.
-            if words.count == 1, words[0].lowercased() == "visual" { try await adviseImages(force: true); break }
-            for line in try Roles.command(rest).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-            if words.count == 3, words[0].lowercased() == "visual", let chosen = Roles.load(home: home).visual {
-                let declared = await ModelAbilities.fromServer(chosen)
-                if declared?.vision == false { try await adviseImages(name: chosen.model, readsImages: false) }
-            }
+        case "/roles", "/role": Term.line("  " + ModelsWords.oneModel)
         case "/task", "/tasks":
             if rest.split(separator: " ").first?.lowercased() == "start" {
                 guard await resolveModel() else { break }
@@ -1191,7 +1189,7 @@ final class CLI: ModelSelection {
             guard await resolveModel() else { break }
             guard let endpoint, let model = try? OpenAIClient(endpoint) else { throw MasonError("No model is running. /models lists the ones on this computer.") }
             let current = session, folder = workspace
-            let found = try await busy("Reviewing what this session changed") { _ in try await Review.findings(current, workspace: folder, model: Roles.reviewer(main: model, workspace: folder)) }
+            let found = try await busy("Reviewing what this session changed") { _ in try await Review.findings(current, workspace: folder, model: model) }
             session.comments = Array(((session.comments ?? []) + found.comments).prefix(Review.limit))
             if session.comments?.isEmpty == true { session.comments = nil }
             try store.save(session)
@@ -1226,8 +1224,6 @@ final class CLI: ModelSelection {
             Term.line("  Use /computer.")
         case "/computer":
             for line in try ComputerCommand.run(rest, home: home, session: session.id).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-        case "/embeddings":
-            for line in try await EmbeddingSettings.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/mcp": try await mcp(rest)
         case "/model": try await chooseModel(rest)
         case "/models": try await models(rest)
@@ -1321,7 +1317,7 @@ final class CLI: ModelSelection {
             ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
             ("/steps [N|off]", "A step limit for a request (1 to 500); none by default"),
             ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
-            ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
+            ("/thinking auto|off|low|medium|high", "How much the model thinks in this session; Auto thinks to plan and skips it on small steps. /reasoning does the same"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),
             ("/agent new NAME", "Make .mason/agents/NAME.md and open it"),
             ("/commands", "List your custom slash commands"),
@@ -1348,7 +1344,6 @@ final class CLI: ModelSelection {
             ("/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the search provider; Brave and Tavily ask for the key without showing it"),
             ("/search test [query]", "Run one search with the chosen provider and say what it found"),
             ("/sandbox", "Folders outside the project this project's commands may write, hidden paths, passed variables, local servers (see /sandbox help)"),
-            ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
             ("/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree); you review and apply its changes when it's done"),
             ("/bg", "The background runs of this project; allow, deny, open, apply, discard or stop one by its number (see /bg help)"),
             ("/task", "The same background runs by id, for scripts and habits (see /task help)"),
@@ -1359,25 +1354,26 @@ final class CLI: ModelSelection {
             ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
             ("/computer [on|off]", "Let Mason use apps on this computer; lists the always-allowed and denied apps"),
             ("/computer forget|deny NAME", "Take an app off the lists, or never ask about it again"),
-            ("/embeddings [URL MODEL]", "Choose an embeddings server so Mason can search code by meaning"),
             ("/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"),
             ("/mcp", "List your MCP servers and the tools Mason may call"),
             ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
             ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
-            ("/model [number]", "List running model servers, or switch to one"),
-            ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
-            ("/models library [JOB] [--page N]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
+            ("/model [NUMBER|NAME]", "List the loaded and connected models, or use one"),
+            ("/models", "The model in use, other loaded models and the files on this computer"),
+            ("/models folders", "List folders or use add PATH, remove PATH, downloads PATH, common on|off"),
+            ("/models library [--images] [--page N]", "Every file here: whether it reads images, the context that fits, its coding test and size"),
             ("/models picks [smallest] [--page N]", "Models ranked for this Mac"),
             ("/models tests [--page N]", "Compare local coding test results"),
             ("/models test [NUMBER|NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
-            ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
-            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --thinking off|on|planning, --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
-            ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
-            ("/models stop", "Stop the model this session started"),
+            ("/models info NUMBER · all", "What a model declares and its track record here; list companion files too"),
+            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
+            ("/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; without a size such as 16k, choose one in the picker"),
+            ("/models start NUMBER|NAME --alongside", "Load a model and keep the others"),
+            ("/models stop [NAME]", "Unload the model in use, or the named one"),
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
             ("/models search TEXT", "Search Hugging Face"),
@@ -1385,7 +1381,6 @@ final class CLI: ModelSelection {
             ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
             ("/models resume [NAME]", "Continue a paused download from where it stopped"),
             ("/models cancel [NAME]", "Delete a paused download"),
-            ("/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
             ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
             ("/status", "Session, model, access level and storage"),
@@ -1677,34 +1672,41 @@ final class CLI: ModelSelection {
         // A model running on the old build is reloaded only when asked; the old build stays installed.
         guard path != oldRuntime, let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
         guard confirm(RuntimeCheck.reloadQuestion(running.model.name, tag: tag)) else { Term.line(Term.paint(Term.dim, "  \(running.model.name) keeps running on the old build until you start it again.")); return }
-        if try await start(running.model, context: running.context, cpuOnly: serverCpu) == false, let oldRuntime {
+        if try await start(running.model, context: running.context, cpuOnly: running.cpuOnly, cache: running.cache) == false, let oldRuntime {
             Term.line(Term.paint(Term.dim, "  The old build is still installed. /models runtime \(oldRuntime) uses it."))
         }
     }
 
+    /// /model: the models this session loaded, then the ones other servers on this computer serve.
     func chooseModel(_ rest: String) async throws {
-        let servers = try await busy("Looking for running model servers") { _ in await LocalServers.detect() }
-        guard !servers.isEmpty else {
-            Term.line(Term.paint(Term.dim, "  No model server is running on this Mac. /models lists the models here and starts one."))
+        loaded.dropStopped()
+        let answering = try await busy("Looking for running model servers") { _ in await LocalServers.detect() }
+        let own = loaded.servers.map { (name: $0.model.name, place: "loaded · " + ModelMemory.label($0.context), endpoint: $0.endpoint) }
+        let others = answering.filter { item in !own.contains { $0.endpoint == item.endpoint } }.map { (name: $0.endpoint.model, place: $0.name + " · " + $0.endpoint.url, endpoint: $0.endpoint) }
+        let models = own + others
+        guard !models.isEmpty else {
+            Term.line(Term.paint(Term.dim, "  No model is running on this Mac. /models lists the models here and starts one."))
             return
         }
-        if let number = Int(rest), number >= 1, number <= servers.count {
-            use(servers[number - 1].endpoint, name: servers[number - 1].endpoint.model + " (\(servers[number - 1].name))", pinned: true)
+        if !rest.isEmpty {
+            let index = try pickModel(rest, names: models.map(\.name)), chosen = models[index]
+            if index < own.count { use(chosen.endpoint, name: chosen.name) }
+            else { use(chosen.endpoint, name: chosen.name + " (\(chosen.place.components(separatedBy: " · ")[0]))", pinned: true) }
             Term.line("  Model: " + Term.paint(Term.bold, endpointName)); return
         }
         Term.line()
-        for (index, item) in servers.enumerated() {
-            let isCurrent = item.endpoint.url == endpoint?.url && item.endpoint.model == endpoint?.model
-            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.green, "●")) \(isCurrent ? Term.paint(Term.bold, item.endpoint.model) : item.endpoint.model)" + Term.paint(Term.dim, "  \(item.name) · \(item.endpoint.url)" + (isCurrent ? "  ← current" : "")))
+        for (index, item) in models.enumerated() {
+            let inUse = item.endpoint == endpoint
+            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.green, "●")) \(inUse ? Term.paint(Term.bold, item.name) : item.name)" + Term.paint(Term.dim, "  \(item.place)" + (inUse ? "  ← in use" : "")))
         }
-        Term.line(Term.paint(Term.dim, "  Choose with /model NUMBER."))
+        Term.line(Term.paint(Term.dim, "  Choose with /model NUMBER or NAME."))
     }
 
     func models(_ rest: String) async throws {
         let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
         let verb = parts.first?.lowercased() ?? ""
         var argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-        var page = 1
+        var page = 1, images = false
         if ["library", "picks", "tests"].contains(verb) {
             let words = argument.split(separator: " ")
             if let flag = words.firstIndex(of: "--page") {
@@ -1714,6 +1716,11 @@ final class CLI: ModelSelection {
                 page = number
                 argument = words[..<flag].joined(separator: " ")
             }
+            if verb == "library" {
+                let rest = argument.split(separator: " ").map(String.init)
+                images = rest.contains("--images")
+                guard rest.allSatisfy({ $0 == "--images" }) else { throw MasonError("Use /models library [--images] [--page NUMBER].") }
+            }
             if (verb == "tests" && !argument.isEmpty) || (verb == "picks" && !["", "smallest"].contains(argument)) {
                 throw MasonError("Use /models tests or /models picks [smallest] followed by --page NUMBER.")
             }
@@ -1721,10 +1728,19 @@ final class CLI: ModelSelection {
         switch verb {
         case "":
             try await modelsSummary()
-            try await modelsLibrary("", page: 1)
+            try await modelsLibrary(images: false, page: 1)
         case "list": try await listModels()
         case "all": try await listModels(companions: true)
-        case "library": try await modelsLibrary(argument, page: page)
+        case "folders":
+            let fields = argument.split(separator: " ", maxSplits: 1)
+            if let action = fields.first {
+                let value = fields.count == 2 ? String(fields[1]).trimmingCharacters(in: .whitespaces) : ""
+                try LibraryPlaces.change(String(action), value, home: home)
+                listed = []
+            }
+            Term.line(LibraryPlaces.load(home: home).includeCommon ? "Common folders on" : "Common folders off")
+            for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
+        case "library": try await modelsLibrary(images: images, page: page)
         case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
         case "tests": try printTestTable(ModelLibrary.scan(), page: page)
         case "test": try await modelsTest(argument)
@@ -1736,10 +1752,7 @@ final class CLI: ModelSelection {
         case "setup" where !argument.isEmpty: try await startNamed(argument, setup: true)
         case "start": try await startNamed(argument)
         case "stop":
-            guard let running = server else { Term.line(Term.paint(Term.dim, "  This session has not started a model.")); break }
-            running.stop(); server = nil; serverEstimate = nil
-            if endpoint?.url == running.endpoint.url { endpoint = nil }
-            Term.line(Term.paint(Term.dim, "  Stopped \(running.model.name)."))
+            try unload(argument)
         case "python":
             var preferences = Preferences.load()
             if !argument.isEmpty {
@@ -1771,8 +1784,8 @@ final class CLI: ModelSelection {
     /// The line shown above the prompt while a model this session started is running.
     func modelStatusLine() -> String? {
         guard let running = server, running.isRunning else { return nil }
-        var facts = ModelMemory.label(running.context) + " · " + (serverCpu ? "CPU" : "GPU")
-        if !serverCpu, let high = serverEstimate { facts += " · ~\(ModelMemory.one(high)) GiB" }
+        var facts = ModelMemory.label(running.context) + " · " + running.setup.runOn.name + " · " + ModelsWords.gb(running.use.bytes)
+        if loaded.servers.count > 1 { facts += " · \(loaded.servers.count) loaded, /model switches" }
         return "  " + Term.paint(Term.green, "●") + " " + Term.paint(Term.bold, running.model.name) + "  " + Term.paint(Term.dim, facts) + "  "
             + Term.paint(Term.dim, hostAndPort(running.endpoint.url)) + "  " + Term.paint(Term.dim, "/models stop")
     }
@@ -1789,23 +1802,6 @@ final class CLI: ModelSelection {
         case .tight?: return Term.yellow
         case .tooLarge?: return Term.red
         default: return Term.dim
-        }
-    }
-
-    /// What the agent does with a model, in the list's words.
-    func agentUse(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
-        // A card that declares a specialty says what the model is for: "OCR · reads images".
-        if let specialty = ModelAbilities.specialty(declared) { return specialty + (ModelAbilities.readsImages(server: nil, file: declared) ? " · reads images" : "") }
-        return agentUse(model)
-    }
-
-    func agentUse(_ model: LocalModel) -> String {
-        switch model.role {
-        case .coding: return "coding"
-        case .vision: return "coding + companion file"
-        case .projector: return "vision companion"
-        case .draft: return "draft model"
-        case .embeddings, .reranker: return "code search"
         }
     }
 
@@ -1833,14 +1829,14 @@ final class CLI: ModelSelection {
                   + Term.paint(Term.dim, " of \(ModelMemory.one(memory.totalGiB)) GiB free"))
         Term.line()
         let nameWidth = min(40, max(5, shown.map(\.name.count).max() ?? 5))
-        Term.line(Term.paint(Term.dim, "   #  " + "Model".padding(toLength: nameWidth, withPad: " ", startingAt: 0) + "Size".leftPad(9) + "  " + "Agent use".padding(toLength: 18, withPad: " ", startingAt: 0) + "GPU fit"))
+        Term.line(Term.paint(Term.dim, "   #  " + "Model".padding(toLength: nameWidth, withPad: " ", startingAt: 0) + "Size".leftPad(9) + "  " + "Reads images".padding(toLength: 14, withPad: " ", startingAt: 0) + "Fit"))
         // Each row in plain text and in colour, the same width, so a chosen row can be drawn highlighted in place.
         var plain: [String] = [], styled: [String] = []
         for (index, model) in shown.enumerated() {
-            let running = server?.model.path == model.path && server?.isRunning == true
+            let running = loaded.file(model.path)?.isRunning == true
             let summary = running ? FitSummary(marks: [("●", .likelyFits)], note: "running here") : ModelMemory.summary(found.profiles[index], memory: memory, role: model.role)
             let number = String(index + 1).leftPad(4), name = Term.clip(model.name, nameWidth).padding(toLength: nameWidth, withPad: " ", startingAt: 0)
-            let size = model.size.leftPad(9), use = Term.clip(agentUse(model, declared: found.declared[model.path]), 18).padding(toLength: 18, withPad: " ", startingAt: 0)
+            let size = model.size.leftPad(9), use = Term.clip(AbilityMarks.images(model, declared: found.declared[model.path]), 13).padding(toLength: 14, withPad: " ", startingAt: 0)
             let gap = String(repeating: " ", count: max(2, 7 - summary.marks.count))
             let lead = number + "  " + name + size + "  " + use
             let note = Term.clip(summary.note, max(8, Term.width - 1 - lead.count - summary.marks.count - gap.count))
@@ -1863,13 +1859,6 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.dim, "  Start one with ") + "/models start NUMBER" + Term.paint(Term.dim, ", adding a size such as 16k or cpu to skip the picker."))
         }
         Term.line(Term.paint(Term.dim, "  /models info NUMBER shows what a model declares and its track record here" + (companions ? "." : " · /models all shows companion files.")))
-        below += 1
-        // Agent readiness: per job, the best model here by its record, then by what it declares.
-        for row in AgentReadiness.rows(listed, home: home) {
-            let what = row.best.map { $0 + Term.paint(Term.dim, " · " + row.detail) } ?? Term.paint(Term.yellow, row.missing ?? "") + (row.missing == AgentReadiness.noImages ? Term.paint(Term.dim, " · /models search vision finds one") : "")
-            Term.line("  " + Term.paint(Term.dim, row.job.padding(toLength: 15, withPad: " ", startingAt: 0)) + what)
-            below += 1
-        }
         below += 1
         guard choosing else { return }
         Term.raw(true)
@@ -1899,7 +1888,6 @@ final class CLI: ModelSelection {
 
     func startNamed(_ argument: String, setup: Bool = false) async throws {
         var words = argument.split(separator: " ").map(String.init), cpu: Bool?, context: Int?
-        var thinking: ModelThinking?
         func option(_ key: String) throws -> String? {
             guard let index = words.firstIndex(of: key) else { return nil }
             guard index + 1 < words.count, !words[index+1].hasPrefix("--") else { throw MasonError("Missing value for \(key).") }
@@ -1911,11 +1899,8 @@ final class CLI: ModelSelection {
         let advanced = kv != nil || layers != nil
         let preview = words.contains("--dry-run")
         if let index = words.firstIndex(of: "--dry-run") { words.remove(at: index) }
-        if let index = words.firstIndex(of: "--thinking") {
-            guard index + 1 < words.count, let mode = ModelThinking(words: words[index+1]) else { throw MasonError("Use --thinking off, on or planning.") }
-            thinking = mode
-            words.removeSubrange(index...index+1)
-        }
+        let alongside = words.contains("--alongside")
+        if let index = words.firstIndex(of: "--alongside") { words.remove(at: index) }
         guard !words.contains(where: { $0.hasPrefix("--") }) else { throw MasonError("Unknown or repeated model option.") }
         for word in words.dropFirst() {
             if word.lowercased() == "cpu" { cpu = true; words.removeAll { $0 == word } }
@@ -1930,9 +1915,9 @@ final class CLI: ModelSelection {
         else if wanted.hasPrefix("/") || wanted.hasPrefix("~") { model = try TransformersRuntime.model(at: wanted) }
         else if let match = listed.first(where: { $0.startable && $0.name.localizedCaseInsensitiveContains(wanted) }) { model = match }
         else { throw MasonError("No model on this computer matches \"\(wanted)\". /models lists them.") }
-        if setup || preview || thinking != nil || advanced {
+        if setup || preview || advanced {
             guard model.startable else { throw MasonError(model.verdict) }
-            let raw = ModelMemory.read(model), memory = MemoryReading.unified()
+            let raw = ModelMemory.read(model), memory = room(for: model, alongside: alongside)
             let saved = Preferences.load().modelSetups?[model.path].flatMap { $0.context >= 64 && $0.context <= raw.capacity ? $0 : nil }
             if advanced && (model.transformers || cpu == true) { throw MasonError("Cache and layer settings require GPU compute and GGUF.") }
             if advanced { cpu = false }
@@ -1943,8 +1928,7 @@ final class CLI: ModelSelection {
             let suggested = ContextAdvice.recommend(profile, memory: memory, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home))
             let size = min(context ?? saved?.context ?? suggested.context, profile.capacity)
             let processor = cpu ?? (context == nil && (saved?.cpu ?? !suggested.gpu))
-            let mode = thinking ?? ModelThinking.saved(file: model.path, home: home)
-            Term.line("  \(model.name)  \(size) tokens  \(processor ? "CPU" : "Metal")  Thinking \(mode.rawValue)")
+            Term.line("  \(model.name)  \(size) tokens  \(processor ? "CPU" : "Metal")")
             let fit = ModelMemory.assess(profile, memory: memory, context: size)
             let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: processor, running: false)
             if !processor && !model.transformers {
@@ -1955,30 +1939,38 @@ final class CLI: ModelSelection {
             Term.line("  " + card.title + "  " + card.detail + "  " + memory.deviceLabel)
             Term.line("  " + suggested.text)
             if preview || (setup && !Term.interactive) { return }
-            if setup && !confirm(server == nil ? "Load this setup?" : "Stop the running model and load this setup?") { return }
+            if setup && !confirm(server == nil || alongside ? "Load this setup?" : "Stop the running model and load this setup?") { return }
             guard let answer = processor ? (size, true) : askAboutFit(profile, memory: memory, context: size) else { return }
-            if try await start(model, context: answer.0, cpuOnly: answer.1, profile: profile, thinking: thinking, cache: plan), setup, let server {
-                var preferences = Preferences.load()
-                preferences.remember(model.path, context: server.context, cpu: answer.1, cache: server.cache)
-                preferences.save()
-            }
+            _ = try await start(model, context: answer.0, cpuOnly: answer.1, cache: plan, alongside: alongside)
             return
         }
-        try await choose(model, context: context, cpu: cpu)
+        // Loaded already, and nothing about it is to change: it is only picked.
+        if context == nil, cpu == nil, let running = loaded.file(model.path), running.isRunning {
+            use(running.endpoint, name: model.name)
+            Term.line("  Model: " + Term.paint(Term.bold, endpointName)); return
+        }
+        try await choose(model, context: context, cpu: cpu, alongside: alongside)
     }
 
     /// Step 2 or 4 of the flow: the picker when no size was typed, or a question when the typed size is tight or too large.
-    func choose(_ model: LocalModel, context: Int?, cpu: Bool?) async throws {
+    func choose(_ model: LocalModel, context: Int?, cpu: Bool?, alongside: Bool = false) async throws {
         guard model.startable else { throw MasonError("\(model.name) cannot be started here: \(model.verdict)") }
-        let profile = try await busy("Reading \(model.name)") { _ in ModelMemory.read(model) }
-        let memory = MemoryReading.unified()
+        let raw = try await busy("Reading \(model.name)") { _ in ModelMemory.read(model) }
+        let memory = room(for: model, alongside: alongside), preferences = Preferences.load()
+        let last = preferences.modelSetups?[model.path] == nil ? nil : CardSetup.chosen(for: model, profile: raw, memory: memory, preferences: preferences, home: home)
+        let cache = cpu == true ? CachePlan() : last?.cache ?? CachePlan(), profile = cache.configured(raw)
         if let context {
             guard let answer = cpu == true ? (context, true) : askAboutFit(profile, memory: memory, context: context) else { return }
-            _ = try await start(model, context: answer.0, cpuOnly: answer.1, profile: profile)
+            _ = try await start(model, context: answer.0, cpuOnly: answer.1, cache: cache, alongside: alongside)
             return
         }
-        guard let picked = pick(model, profile: profile, memory: memory, cpu: cpu) else { Term.line(Term.paint(Term.dim, "  Not started.")); return }
-        _ = try await start(model, context: picked.context, cpuOnly: picked.cpu, profile: profile)
+        guard let picked = pick(model, profile: profile, memory: memory, cpu: cpu ?? last?.cpu, last: last?.context) else { Term.line(Term.paint(Term.dim, "  Not started.")); return }
+        _ = try await start(model, context: picked.context, cpuOnly: picked.cpu, cache: cache, alongside: alongside)
+    }
+
+    /// The memory a model would have once the one in use has stopped, or beside it.
+    func room(for model: LocalModel, alongside: Bool) -> MemoryReading {
+        CardMemory.now(loaded: loaded.servers.map(\.use)).reading(stopping: [model.path] + (alongside ? [] : [server?.modelPath].compactMap { $0 }))
     }
 
     /// For a typed size: nothing to ask when it likely fits (or the fit cannot be judged). Tight or too large asks
@@ -2010,13 +2002,13 @@ final class CLI: ModelSelection {
     }
 
     /// The context picker. Not a terminal: it prints once and takes the suggestion without asking.
-    func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?) -> (context: Int, cpu: Bool)? {
+    func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?, last: Int? = nil) -> (context: Int, cpu: Bool)? {
         let steps = ModelMemory.ladder(profile)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
         let suggestion = ContextAdvice.recommend(profile, memory: memory, record: record)
         // The agent's own rule: the largest size of 16K or more that fits, up to 128K (harness-speed.md §4).
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
-        var index = steps.lastIndex(where: { $0 <= (agentSize ?? suggestion.context) }) ?? 0
+        var index = steps.lastIndex(where: { $0 <= (last ?? agentSize ?? suggestion.context) }) ?? 0
         let about = modelLines(model)
         var cpu = startOnCpu ?? !suggestion.gpu, explained = false
         func lines() -> [String] {
@@ -2097,7 +2089,7 @@ final class CLI: ModelSelection {
         }
     }
 
-    /// What a model declares, the jobs it can take, and its track record here, as lines.
+    /// What a model declares and its track record here, as lines.
     func modelLines(_ model: LocalModel) -> [String] {
         let key = ModelRecords.key(file: model.path)
         let server = ModelAbilities.cached(key, home: home).flatMap { $0.source == "file" ? nil : $0 }, file = ModelAbilities.fromFile(model, home: home)
@@ -2106,9 +2098,7 @@ final class CLI: ModelSelection {
         for group in ModelAbilities.groups(server: server, file: file) {
             lines.append("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
         }
-        if model.role == .embeddings || model.role == .reranker { lines.append("  " + Term.paint(Term.dim, "Use: \(model.roleLabel) · " + ModelAbilities.guessedFromName)) }
-        let jobs = ModelJobs.states(readsImages: ModelAbilities.readsImages(server: server, file: file), toolCalls: server?.toolCalls ?? file.toolCalls, record: record)
-        lines.append("  " + Term.paint(Term.dim, "Jobs: ") + jobs.map { "\($0.name): " + ($0.possible ? $0.state : Term.paint(Term.dim, $0.state)) }.joined(separator: " · "))
+        if let why = model.cannotRun { lines.append("  " + Term.paint(Term.yellow, why)) }
         lines.append("  " + Term.paint(Term.dim, TrackRecord.title(record)))
         for row in TrackRecord.rows(record) {
             let bar = row.fraction.map { String(repeating: "█", count: Int(($0 * 12).rounded())) + String(repeating: "░", count: 12 - Int(($0 * 12).rounded())) } ?? String(repeating: " ", count: 12)
@@ -2117,7 +2107,7 @@ final class CLI: ModelSelection {
         return lines
     }
 
-    /// /models info NUMBER: what the model declares, its jobs, its record and each context size.
+    /// /models info NUMBER: what the model declares, its record and each context size.
     func describe(_ model: LocalModel) {
         Term.line()
         Term.line("  " + Term.paint(Term.bold, model.name) + Term.paint(Term.dim, " · \(model.size)"))
@@ -2131,38 +2121,37 @@ final class CLI: ModelSelection {
         }
     }
 
-    /// The model this session codes with and whether it declares image input.
-    func codingModelReadsImages() async -> (name: String, reads: Bool)? {
-        if let running = server, running.isRunning { return (running.model.name, ModelAbilities.readsImages(running.model, home: home)) }
-        guard let endpoint, let client = try? OpenAIClient(endpoint) else { return nil }
-        let declared = await ModelAbilities.declared(for: client, home: home)
-        return (endpointName.isEmpty ? endpoint.model : endpointName, declared?.vision == true)
+    /// Switching on a tool that looks at pages or windows says so when the model can't read images.
+    func adviseImages() async {
+        guard let endpoint, let client = try? OpenAIClient(endpoint) else { return }
+        let reads: Bool
+        if let running = server { reads = ModelAbilities.readsImages(running.model, home: home) } else { reads = await ModelAbilities.declared(for: client, home: home)?.vision == true }
+        guard let problem = ImageWords.problem(model: server?.model.displayName ?? endpointName, readsImages: reads) else { return }
+        Term.line("  " + Term.paint(Term.yellow, problem))
+        Term.line(Term.paint(Term.dim, "  /models library --images lists the ones here that can."))
     }
 
-    /// When the model does not read images: why computer use and visual checks need one, and the user's models that
-    /// do, each with its record, as numbered choices.
-    func adviseImages(name given: String? = nil, readsImages known: Bool? = nil, force: Bool = false) async throws {
-        var name = given ?? "", reads = known ?? false
-        if given == nil {
-            guard let found = await codingModelReadsImages() else {
-                if force { Term.line(Term.paint(Term.dim, "  No model is running. Computer use and visual checks need a model that reads images.")) }
-                return
+    /// The "can't read images" question (docs/design/models-page.md): the model to go on with, or nil to keep going without.
+    func modelForImages(_ need: ImageNeed) async -> ChatModel? {
+        let files = ModelLibrary.scan(), memory = CardMemory.now(loaded: loaded.servers.map(\.use))
+        let best = ImageCandidate.best(ImageCandidate.find(files, inUse: server?.modelPath, memory: memory, home: home))
+        let card = ImageCard(model: server?.model.displayName ?? endpointName, need: need, suggestion: best)
+        guard let best, let model = files.first(where: { $0.path == best.path }) else {
+            Term.line("  " + Term.paint(Term.yellow, card.title))
+            Term.line(Term.paint(Term.dim, "  " + card.text + " /models library --images lists them all."))
+            return nil
+        }
+        guard choose(card.question) == 0 else { return nil }
+        if let running = loaded.file(best.path), running.isRunning { use(running.endpoint, name: model.name) }
+        else {
+            let setup = CardSetup.chosen(for: model, profile: ModelMemory.read(model), memory: room(for: model, alongside: false), preferences: Preferences.load(), home: home)
+            let before = server.map { ($0.model, $0.setup) }
+            if (try? await start(model, context: setup.context, cpuOnly: setup.cpu, cache: setup.cache)) != true, let (old, was) = before {
+                // It did not start. When the model the request was using made room for it, that one comes back.
+                guard server?.isRunning != true, (try? await start(old, context: was.context, cpuOnly: was.cpu, cache: was.cache)) == true else { return nil }
             }
-            (name, reads) = found
         }
-        let choices = ModelAbilities.imageModels(ModelLibrary.scan(), home: home)
-        if let problem = ModelJobs.needsImages(model: name, readsImages: reads) { Term.line(); Term.line("  " + Term.paint(Term.yellow, problem)) }
-        else if force { Term.line("  " + Term.paint(Term.green, "✓ ") + "\(name) reads images, so it can look at pages and windows.") }
-        else { return }
-        guard !choices.isEmpty else { Term.line(Term.paint(Term.dim, "  None of your models declares image input. /models search vision looks on Hugging Face.")); return }
-        Term.line(Term.paint(Term.dim, "  Your models that declare image input:"))
-        for (offset, choice) in choices.prefix(9).enumerated() {
-            Term.line("  " + Term.paint(Term.accent, "\(offset + 1)") + "  " + choice.model.name + Term.paint(Term.dim, "  · " + choice.record))
-        }
-        guard Term.interactive else { return }
-        Term.write("  Use one? Type its number, or press Enter to keep \(name) › ")
-        let answer = readLine()?.trimmingCharacters(in: .whitespaces) ?? ""
-        if let number = Int(answer), number >= 1, number <= min(9, choices.count) { try await choose(choices[number - 1].model, context: nil, cpu: nil) }
+        return endpoint.flatMap { try? OpenAIClient($0) }
     }
 
     /// The stage line of step 3: done stages ticked, the current one spinning (or crossed out when it failed).
@@ -2186,7 +2175,7 @@ final class CLI: ModelSelection {
     func endStage(_ line: String) { if Term.tty { Term.finishLine(line) } else { Term.line(line) } }
 
     /// Step 3: starts a model with llama.cpp (or Python for Transformers folders) behind a stage line, and makes it this session's model.
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, profile known: ModelMemoryProfile? = nil, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan()) async throws -> Bool {
+    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, cache: CachePlan = CachePlan(), alongside: Bool = false) async throws -> Bool {
         // Transformers weights run through Python, not llama.cpp.
         var runtime = model.transformers ? "" : LlamaRuntime.find()
         if runtime == nil {
@@ -2213,13 +2202,13 @@ final class CLI: ModelSelection {
             }
         }
         guard let runtime else { return false }
-        server?.stop(); server = nil; serverEstimate = nil
-        let profile = known ?? ModelMemory.read(model), memory = MemoryReading.unified()
+        let takesOver = loaded.takesOver(model.path, inUse: endpoint, alongside: alongside)
+        loaded.makeRoom(for: model.path, inUse: endpoint, alongside: alongside)
         let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly ? "CPU" : "GPU")"))
         let stage = Box(ModelStartStage.inspect), result = Box<Result<ModelServer, Error>?>(nil), began = Date()
         let task = Task {
-            do { result.value = .success(try await ModelServer.start(model, runtime: runtime, context: tokens, cpuOnly: cpuOnly, thinking: thinking, cache: cache, stage: { stage.value = $0 }, progress: { _ in })) }
+            do { result.value = .success(try await ModelServer.start(model, runtime: runtime, context: tokens, cpuOnly: cpuOnly, cache: cache, stage: { stage.value = $0 }, progress: { _ in })) }
             catch { result.value = .failure(error) }
         }
         current.value = task
@@ -2236,11 +2225,12 @@ final class CLI: ModelSelection {
         case .success(let started):
             endStage(stageLine(.ready, frame: frame, seconds: seconds, failed: false, finished: true))
             Term.raw(false)
-            server = started; serverCpu = cpuOnly
-            serverEstimate = ModelMemory.assess(profile, memory: memory, context: started.context).highGiB
-            use(started.endpoint, name: model.name)
-            var preferences = Preferences.load(); preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.lastCache = started.cache; preferences.save()
-            Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + "this session now codes with \(model.name)")
+            loaded.add(started)
+            if takesOver { use(started.endpoint, name: model.name) }
+            var preferences = Preferences.load()
+            if takesOver { preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.lastCache = started.cache }
+            preferences.remember(model.path, context: started.context, cpu: cpuOnly, cache: started.cache); preferences.save()
+            Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + (takesOver ? "this session now uses \(model.name)" : "loaded beside \(endpointName) · /model switches to it"))
             // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
             if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }
             return true
@@ -2385,12 +2375,12 @@ final class CLI: ModelSelection {
             let choices = Array(listed.filter(\.startable).prefix(12))
             Term.line()
             guard !choices.isEmpty else {
-                Term.line("  Nothing is answering and no coding model was found on this Mac.")
+                Term.line("  Nothing is answering and no model was found on this Mac.")
                 if confirm("Find one that fits this Mac and download it?") { try await setup() }
                 else { Term.line(Term.paint(Term.dim, "  Later: /models setup, /models search TEXT, or start your own server and type /model.")) }
                 return
             }
-            Term.line("  Nothing is answering yet. Coding models on this Mac:")
+            Term.line("  Nothing is answering yet. Models on this Mac:")
             for (index, model) in choices.enumerated() { Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, Term.clip(model.name, 60)))" + Term.paint(Term.dim, "  \(model.size)")) }
             Term.write("  Start which? Type a number, or press Enter to skip: ")
             if let number = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? ""), number >= 1, number <= choices.count { _ = try await start(choices[number - 1]) }

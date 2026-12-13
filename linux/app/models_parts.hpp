@@ -1,4 +1,4 @@
-// Small pieces the Models page tabs share: labels in the page's type sizes, cards, buttons and links.
+// Small pieces the Models pages share: labels in the page's type sizes, cards, buttons and links.
 #pragma once
 #include <adwaita.h>
 #include <gtkmm.h>
@@ -50,8 +50,8 @@ inline Gtk::Box* box(Gtk::Orientation orientation, int spacing, std::initializer
 inline Gtk::Box* row(int spacing = 8, std::initializer_list<const char*> classes = {}) { return box(Gtk::Orientation::HORIZONTAL, spacing, classes); }
 inline Gtk::Box* column(int spacing = 8, std::initializer_list<const char*> classes = {}) { return box(Gtk::Orientation::VERTICAL, spacing, classes); }
 
-/// A white card with a hairline and a 12 px radius.
-inline Gtk::Box* card(int spacing = 0, Gtk::Orientation orientation = Gtk::Orientation::VERTICAL) { return box(orientation, spacing, {"mp-card"}); }
+/// A card with a hairline and a 12 px radius.
+inline Gtk::Box* card(int spacing = 0) { return column(spacing, {"mp-card"}); }
 
 /// A table row's cells share its full height and sit in the middle of it (the row's min-height is in its CSS).
 inline void center_cells(Gtk::Grid& grid) {
@@ -63,21 +63,13 @@ inline void center_cells(Gtk::Grid& grid) {
     grid.set_vexpand(false);
 }
 
-/// A Change link that opens a picker: no arrow, like the other links.
-inline void link_menu(Gtk::MenuButton& button, const std::string& text) {
-    button.set_always_show_arrow(false);
-    auto* words = Gtk::make_managed<Gtk::Label>(text);
-    button.set_child(*words);
-    button.add_css_class("mp-link");
-}
-
 inline Gtk::Widget* spacer() {
     auto* widget = Gtk::make_managed<Gtk::Box>();
     widget->set_hexpand(true);
     return widget;
 }
 
-/// A 28 px button; `accent` makes it the one accent button.
+/// A 30 px button; `accent` makes it the one accent button.
 inline Gtk::Button* button(const std::string& text, std::function<void()> action, bool accent = false, bool enabled = true) {
     auto* widget = Gtk::make_managed<Gtk::Button>(text);
     widget->add_css_class("mp-button");
@@ -104,7 +96,7 @@ inline Gtk::Box* section_head(const std::string& title, const std::string& line)
     head->append(*label(title, {"mp-h2"}));
     if (!line.empty()) {
         Gtk::Label* words = clipped(line, {"mp-note"});
-        words->set_valign(Gtk::Align::END);
+        words->set_valign(Gtk::Align::CENTER);
         head->append(*words);
     }
     return head;
@@ -124,24 +116,6 @@ inline void open_uri(Gtk::Widget& from, const std::string& address) {
 
 inline void accessible(Gtk::Widget& widget, const std::string& text) {
     gtk_accessible_update_property(GTK_ACCESSIBLE(widget.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, text.c_str(), -1);
-}
-
-/// A segmented control (the job filters): one toggle per choice, the chosen one raised.
-inline Gtk::Box* segmented(const std::vector<std::pair<std::string, std::string>>& choices, const std::string& chosen, std::function<void(const std::string&)> pick) {
-    Gtk::Box* bar = row(0, {"mp-segmented"});
-    Gtk::ToggleButton* first = nullptr;
-    for (const auto& [key, text] : choices) {
-        auto* toggle = Gtk::make_managed<Gtk::ToggleButton>(text);
-        toggle->add_css_class("mp-segment");
-        if (first) toggle->set_group(*first);
-        else first = toggle;
-        toggle->set_active(key == chosen);
-        toggle->signal_toggled().connect([toggle, key, pick] {
-            if (toggle->get_active()) pick(key);
-        });
-        bar->append(*toggle);
-    }
-    return bar;
 }
 
 }  // namespace mason::app::parts

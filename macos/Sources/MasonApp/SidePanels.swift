@@ -572,7 +572,9 @@ extension AppModel {
                     }
                     notice = try await BackgroundTasks.command(rest, workspace: project, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home)
                     refreshBackground()
-                case "/roles", "/role": notice = try Roles.command(rest, home: home)
+                case "/roles", "/role": notice = ModelsWords.oneModel
+                case "/thinking", "/reasoning": thinkingCommand(rest)
+                case "/model", "/models": modelCommand(rest)
                 case "/policy": notice = try Policies.command(rest, workspace: workspace, home: home)
                 case "/sandbox": notice = try SandboxSettings.command(rest, workspace: session.listedProject, home: home)
                 case "/bundle", "/bundles": notice = try Bundles.command(rest, home: home)

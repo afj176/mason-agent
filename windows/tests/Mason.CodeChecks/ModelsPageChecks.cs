@@ -36,33 +36,6 @@ internal static class ModelsPageChecks
         // ---- sizing -----------------------------------------------------------------------------------------------
         var pc = new PcMemory(23.9, 63.4, "NVIDIA GeForce RTX 5090 Laptop GPU", "cuda");
         check(Math.Abs(pc.UsableGiB!.Value - 22.466) < .01, "graphics memory models can use is the total less a 6% reserve (about 22.5 GB of 23.9)");
-        check(ModelsPage.NeededGiB(15L << 30, 16384) > 15 && ModelsPage.NeededGiB(15L << 30, 32768) > ModelsPage.NeededGiB(15L << 30, 16384), "a file's estimate includes its context and grows with it");
-        check(ModelsPage.Fit((long)(9.1 * ModelsPage.GiB), pc) == PcFitKind.OnGraphicsCard, "a 9.1 GB file is all on a 24 GB graphics card");
-        check(ModelsPage.Fit((long)(19.4 * ModelsPage.GiB), pc) == PcFitKind.JustFits, "a 19.4 GB file just fits at 16k on a 24 GB card");
-        check(ModelsPage.Fit((long)(28.9 * ModelsPage.GiB), pc) == PcFitKind.GraphicsAndMemory, "a 28.9 GB file needs graphics + memory");
-        check(ModelsPage.Fit((long)(70.1 * ModelsPage.GiB), pc) == PcFitKind.TooLarge, "a 70 GB file is too large for 24 GB + 63 GB");
-        check(ModelsPage.Fit(35L << 20, pc) == PcFitKind.Tiny, "a 35 MB code-search file is tiny");
-        check(ModelsPage.Fit((long)(9.1 * ModelsPage.GiB), new PcMemory(null, 32)) == PcFitKind.GraphicsAndMemory && ModelsPage.FitCell(PcFitKind.GraphicsAndMemory, gpu: false) == "◐ System memory", "with no graphics card reading nothing is said to be on the graphics card");
-        var room = ModelsPage.Room(t => ModelsPage.NeededGiB((long)(9.1 * ModelsPage.GiB), t), pc.UsableGiB);
-        check(room >= 65536, "a 9.1 GB file has room for 64k tokens or more on a 24 GB card (" + room + ")");
-        check(ModelsPage.Room(t => ModelsPage.NeededGiB((long)(9.1 * ModelsPage.GiB), t), pc.UsableGiB, max: 32768) == 32768, "room never passes the model's own maximum");
-        check(ModelsPage.Room(t => 5, null) == null, "no graphics card, no room line");
-        // A local file's profile is used when Mason read it.
-        var profile = new ModelMemoryProfile(19.8 * ModelsPage.GiB, 20_000, 300 << 20, 262144, "test");
-        check(ModelsPage.NeededGiB(profile, 16384) is { } local && local > 19.8 * 1.12 && ModelsPage.NeededGiB(null, 16384) == null, "a local estimate uses the model's own cache size, and none without metadata");
-
-        // ---- fit sentences ----------------------------------------------------------------------------------------
-        check(ModelsPage.FitSentence(PcFitKind.OnGraphicsCard, 65536) == "All on the graphics card, room for 64k tokens", "fit sentence: all on the graphics card with room");
-        check(ModelsPage.FitSentence(PcFitKind.JustFits, 16384) == "Just fits · keep the context near 16k", "fit sentence: just fits");
-        check(ModelsPage.FitSentence(PcFitKind.TooLarge, null) == "Too large for this PC", "fit sentence: too large");
-        check(ModelsPage.FileFit(PcFitKind.OnGraphicsCard, 16384, 131.4) == "● All on the graphics card · 16k context · about 131 tok/s", "Discover file fit with a measured speed says about");
-        check(ModelsPage.FileFit(PcFitKind.GraphicsAndMemory, null, null) == "◐ Graphics + memory", "no measured speed, no speed");
-        check(ModelsPage.SimilarSpeed(15L << 30, [(19L << 30, 130), (16L << 30, 90)]) == 90 && ModelsPage.SimilarSpeed(4L << 30, [(19L << 30, 130)]) == null, "a speed is borrowed only from a measured file of about the same size");
-        check(ModelsPage.FitCell(PcFitKind.JustFits) == "◐ Just fits" && ModelsPage.FitCell(PcFitKind.TooLarge) == "● Too large for this PC", "Library Fits column words");
-        // One set of fit words: the Library column, the In use / Picks sentence and Discover rows start the same for every fit.
-        foreach (var kind in new[] { PcFitKind.OnGraphicsCard, PcFitKind.JustFits, PcFitKind.GraphicsAndMemory, PcFitKind.TooLarge })
-            check(ModelsPage.FitCell(kind)[2..] == ModelsPage.FitWords(kind) && ModelsPage.FitSentence(kind, 32768).StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal)
-                && ModelsPage.FileFit(kind, 32768, null)[2..].StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal), "the same fit words everywhere: " + kind);
 
         // ---- picks ------------------------------------------------------------------------------------------------
         var repo = new[] { Gguf("Q2_K", 12), Gguf("Q3_K_XL", 15.3), Gguf("Q4_K_XL", 21.6), Gguf("Q6_K", 28.9), Gguf("BF16", 70.1) };
@@ -93,22 +66,14 @@ internal static class ModelsPageChecks
         check(plainRows.Single(r => r.Label == "BF16").Variant.Files.Length == 2 && plainRows.Single(r => r.Label == "BF16").Variant.Bytes == 49986159616 + 4671576000, "the BF16 split is one row of both parts");
         var readerRows = ModelsPage.DiscoverRows(qwen, reader: true);
         check(readerRows.Length == 26 && readerRows.All(r => r.Variant.Files.Count(f => f.Path == "mmproj-F16.gguf") == 1), "with the picture reader every row (the BF16 folder too) carries the F16 projector");
-        check(ModelsPage.ReaderSize(qwen) == 927607488, "the picture-reader box shows the projector's size");
         check(ModelsPage.BestFit(plainRows.Select(r => r.Variant), pc) is { } bestQwen && bestQwen.Bytes > 15L << 30 && !bestQwen.Files[0].Path.Contains("mtp-"), "BEST FIT is a real quant, never the 1.3 GB prediction head");
         var twin = ModelsPage.DiscoverRows(HubClient.Variants([new HubFile("M-Q4_K_M.gguf", 10, new string('c', 64), true), new HubFile("M-UD-Q4_K_M.gguf", 11, new string('c', 64), true)]), false);
         check(twin.Select(r => r.Label).OrderBy(l => l).SequenceEqual(["Q4_K_M", "UD-Q4_K_M"]), "two files with the same quant keep the UD- prefix to tell them apart");
 
-        // ---- the Downloads button and the file table's queue cell ---------------------------------------------------
-        var shownAt = DateTimeOffset.UtcNow;
+        // ---- a queued file's state ---------------------------------------------------
         ModelDownload Job(string state, DateTimeOffset? completed = null) => new() { Repository = "unsloth/Qwen3.8-27B-GGUF", Variant = "Qwen3.8-27B-UD-Q4_K_XL.gguf", State = state, Completed = completed, Files = [new("Qwen3.8-27B-UD-Q4_K_XL.gguf", 100, new string('c', 64), true)], Received = 42 };
-        check(ModelsPage.DownloadsShown([Job("Cancelled"), Job("Ready in library", shownAt.AddMinutes(-5))], shownAt).Length == 0, "the Downloads button hides with nothing waiting (cancelled, or finished over a minute ago)");
-        check(ModelsPage.DownloadsLabel(ModelsPage.DownloadsShown([Job("Ready in library", shownAt.AddSeconds(-20))], shownAt)) == "Ready · Qwen3.8-27B-GGUF", "a download that just finished says Ready for a minute");
-        check(ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Needs attention")]) == "Downloads · 1 needs attention" && ModelsPage.DownloadsLabel([Job("Needs attention"), Job("Needs attention"), Job("Paused")]) == "Downloads · 2 need attention"
-            && ModelsPage.DownloadsLabel([Job("Paused")]) == "Downloads · 1 paused" && ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Ready in library", shownAt)]) == "Downloads · 2 paused",
-            "the Downloads button's words when nothing runs: needs attention before paused before Ready, singular and plural");
-        check(ModelsPage.DownloadsLabel([Job("Downloading"), Job("Paused")]) == null, "while one runs the button is the progress chip");
-        check(ModelsPage.QueueCell(Job("Downloading")) == "Downloading · 42%" && ModelsPage.QueueCell(Job("Paused")) == "Paused" && ModelsPage.QueueCell(Job("Needs attention")) == "Needs attention"
-            && ModelsPage.QueueCell(Job("Ready in library")) == null && ModelsPage.QueueCell(null) == null, "Discover's On this PC cell shows a queued file's state");
+        check(ModelsPage.QueueCell(Job("Downloading")) == "Downloading" && ModelsPage.QueueCell(Job("Paused")) == "Paused" && ModelsPage.QueueCell(Job("Needs attention")) == "Needs attention"
+            && ModelsPage.QueueCell(Job("Ready in library")) == null && ModelsPage.QueueCell(null) == null, "a file row shows its place in the download queue");
         var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
         check(ModelsPage.BestFit([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
         check(ModelsPage.BestFit([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
@@ -154,37 +119,18 @@ internal static class ModelsPageChecks
         var vision = Gguf("Q4_K_M", 9, projector: true);
         check(ModelsPage.Option("x/y-GGUF", vision, pc, declared).PictureReader, "a bundled projector is a picture reader");
 
-        // ---- library jobs and counts ------------------------------------------------------------------------------
-        var images = new ModelDeclaration { ToolCalls = true, Vision = true };
-        var jobs = new[]
-        {
-            ModelsPage.Job(Local("Qwen4-35B-A3B-UD-IQ1_S.gguf"), new ModelDeclaration { ToolCalls = true }, null),
-            ModelsPage.Job(Local("Inkling-2-Mini-IQ4_NL.gguf"), images, null),
-            ModelsPage.Job(Local("Qwen4-Next-80B-A3B-Q2_K.gguf"), null, null),
-            ModelsPage.Job(Local("LFM3-Omni-2B-BF16.gguf"), new ModelDeclaration { Vision = true, ToolCalls = false }, null),
-            ModelsPage.Job(Local("bge-small-en-v1.5-Q8_0.gguf", "Embeddings"), null, null),
-            ModelsPage.Job(Local("OCRia-1-Q8_0.gguf"), new ModelDeclaration { Vision = true }, "OCR"),
-            ModelsPage.Job(Local("mmproj-F16.gguf", "Projector", AgentRole.Projector), null, null),
-        };
-        check(jobs.SequenceEqual([ModelJob.WritesCode, ModelJob.CodeAndPages, ModelJob.WritesCode, ModelJob.LooksAtPages, ModelJob.SearchesCode, ModelJob.NotForMason, ModelJob.Companion]), "each model's job: " + string.Join(", ", jobs));
-        var counts = ModelsPage.Counts(jobs);
-        check(counts.SequenceEqual([6, 3, 2, 1, 1]), "filter counts All 6, Writes code 3, Looks at pages 2, Searches code 1, Not for Mason 1 (" + string.Join(",", counts) + ")");
-        check(ModelsPage.FilterLabel(1, 3) == "Writes code 3" && !ModelsPage.InFilter(ModelJob.Companion, 0), "companion files are never rows; labels carry counts");
-        check(ModelsPage.JobLabel(ModelJob.CodeAndPages) == "Code and pages", "a coding model that reads pictures does code and pages");
+        // ---- names, sizes and counts ------------------------------------------------------------------------------
         check(ModelsPage.Name(Local("Qwen4-35B-A3B-UD-IQ1_S.gguf")) == "Qwen4-35B-A3B" && ModelsPage.Name(Local("bge-small-en-v1.5-Q8_0.gguf")) == "bge-small-en-v1.5", "a model's name drops its quantization");
         check(ModelsPage.Size(35L << 20) == "35 MB" && ModelsPage.Size((long)(19.8 * ModelsPage.GiB)) == "19.8 GB", "sizes read as the boards show them");
 
         // ---- records and words ------------------------------------------------------------------------------------
         var record = new ModelRecord(); record.Jobs.Coding.Runs = 3; record.Jobs.Coding.Completed = 1;
         check(ModelsPage.Runs(record) == ("1 of 3 finished", true) && ModelsPage.Runs(null) == ("not used yet", false), "your runs: red when under half finished");
-        record.Tools["edit"] = new() { Ok = 6, Failed = 4 }; record.Contexts["32768"] = new() { Runs = 2, PeakPromptTokens = 31000 };
-        var can = ModelsPage.CanDo(new ModelDeclaration { ToolCalls = true, Thinks = true }, record, 1048576, pictureReader: false);
-        check(can[0] == ("Calls tools", "declared", "proven · 3 runs", true) && can[1].Proven == "1 of 3" && !can[1].Good && can[2].Declared == "1M declared" && can[2].Proven == "proven to 32k" && can[4].Proven == "Pick a helper",
-            "what it can do: " + string.Join(" | ", can.Select(c => c.Ability + "=" + c.Declared + "/" + c.Proven)));
-        check(ModelsPage.StateLine(ModelJob.WritesCode, .42) == "WRITES CODE · READY · ANSWERED IN 0.4 S", "the loaded model's state line");
-        check(ModelsPage.MemoryLine(21.1, 23.9) == ("21.1 of 23.9 GB", "2.8 GB to spare", false) && ModelsPage.MemoryLine(25, 23.9).Spills, "memory line spare or spill");
         var now = DateTimeOffset.UtcNow;
-        check(ModelsPage.LibraryLine(6, (long)(45.1 * ModelsPage.GiB), 2, now.AddMinutes(-1), 0, now) == ("6 models on this PC", "45.1 GB · found in 2 places · checked 1 min ago, nothing new"), "the Library line");
+        check(ModelsPage.VisionFiles(0, 0) == "" && ModelsPage.VisionFiles(1, 100L << 20) == "1 vision file loads with its model, 100 MB." && ModelsPage.VisionFiles(2, 3L << 30) == "2 vision files load with their models, 3.0 GB together.", "vision files are counted in one line, not as models");
+        check(ModelsPage.LibraryLine(7, (long)(96.2 * ModelsPage.GiB), 2) == "7 models · 96.2 GB in 2 folders" && ModelsPage.LibraryLine(1, 1L << 30, 1) == "1 model · 1.0 GB in 1 folder" && ModelsPage.LibraryLine(0, 0, 1) == "No models yet", "the Files and folders line");
+        check(ModelsPage.Checked(null, now) == "Not checked yet" && ModelsPage.Checked(now.AddMinutes(-2), now) == "Checked 2 minutes ago", "when the folders were last looked at: " + ModelsPage.Checked(now.AddMinutes(-2), now));
+        ModelsCardChecks.Run(area, check);
 
         // ---- the coding test: fixture, record, score --------------------------------------------------------------
         var copy = ModelCodingTest.Prepare(area);
@@ -261,7 +207,7 @@ internal static class ModelsPageChecks
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(20), 4, stoppedByLimit: true, DateTimeOffset.UtcNow).Finished, "a run stopped by the time limit is not finished");
         check(!ModelCodingTest.Score(new CodeSession { Workspace = copy }, 0, TimeSpan.Zero, 4, false, DateTimeOffset.UtcNow).Finished, "a run that never started is not finished");
 
-        // ---- M4 downloads strip: pause and resume against a local stub; M1 Thinking: on for planning only ------------
+        // ---- downloads: pause and resume against a local stub; Thinking on the message box ------------
         ModelDownloadChecks.Run(area, check).GetAwaiter().GetResult();
     }
 }

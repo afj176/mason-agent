@@ -125,9 +125,7 @@ final class ModelMemoryTests: XCTestCase {
         let draft = try XCTUnwrap(files.first { $0.name == "renamed" })
         XCTAssertEqual(draft.role, .draft)
         XCTAssertFalse(draft.startable)
-        XCTAssertEqual(LibraryJobs.job(draft, declared: nil), .notForMason)
-        XCTAssertEqual(LibraryJobs.why(nil, role: draft.role), LocalModel.draftExplanation)
-        XCTAssertEqual(AgentReadiness.rows([draft], home: folder).first?.missing, AgentReadiness.noCoding)
+        XCTAssertEqual(draft.cannotRun, LocalModel.draftExplanation)
         XCTAssertEqual(files.first { $0.name == "main-MTP" }?.role, .vision)
     }
 
@@ -387,7 +385,7 @@ final class ModelMemoryTests: XCTestCase {
         let none = ModelMemory.summary(huge, memory: memory, role: .coding)
         XCTAssertEqual(none.symbols, "✕")
         XCTAssertEqual(none.note, "needs \(ModelMemory.one(ModelMemory.assess(huge, memory: memory, context: 2048).lowGiB!))+ GiB · try CPU")
-        XCTAssertEqual(ModelMemory.summary(profile, memory: memory, role: .embeddings).note, "fits")
+        XCTAssertEqual(ModelMemory.summary(profile, memory: memory, role: .embeddings).note, "Mason can't run it")
         XCTAssertEqual(ModelMemory.summary(profile, memory: memory, role: .projector).note, "vision companion")
         // A model that declares 8K gets three dots.
         var short = profile; short.maxContext = 8192
@@ -416,7 +414,6 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(downloaded.repository, "bartowski/Some-GGUF")
         XCTAssertNil(LocalModel(name: "m", path: "/tmp/models/m.gguf", bytes: 1, source: "Folder").repository)
         XCTAssertEqual(cached.quantization, "Q4_K_M")
-        XCTAssertEqual(cached.roleLabel, "Coding agent")
     }
 
     func testExplanationMentionsCapacityAndBasis() {

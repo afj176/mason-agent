@@ -72,29 +72,12 @@ public sealed partial class MainWindow : Window
         pages["Code"] = BuildCodeWorkspace();
         pages["Chat"] = BuildChatWorkspace();
         var endpoints = BuildAiConnections();
-        // Models, Discover, Connections, Downloads and Runtimes share one page with a section rail.
-        var resources = BuildModelLibrary(endpoints);
-        selectResources = index => selectModelView?.Invoke(index == 2 ? 5 : 0);
-        pages["Models and connections"] = resources;
+        pages["Models and connections"] = BuildModels(endpoints);
         pages["Settings"] = BuildSettingsPage();
         // The session page runs edge to edge under its own 48 px header; the other pages keep their margins.
-        foreach (var (name, view) in pages) if (name is "Chat" or "Models and connections") view.Margin = new Thickness(24, 16, 24, 12);
+        foreach (var (name, view) in pages) if (name is "Chat") view.Margin = new Thickness(24, 16, 24, 12);
         body.Children.Add(BuildSidebar());
         Grid.SetRowSpan(BuildSearchPalette(), 2); root.Children.Add(paletteLayer);
-        // "Use for coding" in the model library opens Code with that model selected;
-        // "Open in chat" goes through openNativeChat, which the Chat page owns.
-        openCodeWithModel = id => { Navigate("Code"); selectCodingModel?.Invoke(id); };
-        // The agent's semantic_search tool is offered only while an embeddings connection is assigned and checked.
-        Mason.Code.CodeSemanticIndex.Use(Store.Root, () =>
-        {
-            List<AiEndpointProfile> profiles; try { profiles = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { return null; }
-            var settings = CodeSearchSettings.Read();
-            var embeddings = CodeSearchModels.Pick(profiles, settings.Embeddings, AiCapability.Embeddings); if (embeddings == null) return null;
-            var reranker = CodeSearchModels.Pick(profiles, settings.Reranker, AiCapability.Reranking);
-            string Key(AiEndpointProfile p) { try { return aiSessionKeys.GetValueOrDefault(p.Id) ?? Store.Unprotect(p.Secret); } catch { return ""; } }
-            return new CodeSearchModels(embeddings, Key(embeddings), reranker, reranker == null ? "" : Key(reranker));
-        });
-
         var content = new Grid();
         // Lifted cards and the floating composers cast their shadow onto this empty layer behind the pages
         // (a ThemeShadow receiver may not contain the element that casts it).
@@ -126,8 +109,6 @@ public sealed partial class MainWindow : Window
             modelServing.Dispose();
         };
     }
-
-    Action<Guid>? openCodeWithModel;
 
     /// <summary>Content area above a slim status strip: window status on the left, page context on the right. The session
     /// page has no strip (thread-first.md removes it); its header and result cards carry the state.</summary>
@@ -188,10 +169,9 @@ public sealed partial class MainWindow : Window
         bool changed = currentRoute != name;
         string from = currentRoute;
         currentRoute = name;
-        if(name == "Code") refreshCodeProfiles?.Invoke();
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
         if(name == "Settings" && changed) refreshWebSearch?.Invoke();
-        if(name == "Models and connections") refreshModelLibrary?.Invoke();
+        if(name == "Models and connections") ModelsChanged?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;
         ShowStrip();

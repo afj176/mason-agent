@@ -140,15 +140,6 @@ public enum LiveStrip {
 }
 
 extension ModelAbilities {
-    /// The local models that declare image input, by their server's word when it was cached or by their files and card.
-    public static func imageModels(_ models: [LocalModel], home: URL = DataHome.url) -> [(model: LocalModel, record: String)] {
-        models.filter(\.startable).compactMap { model in
-            let key = ModelRecords.key(file: model.path)
-            guard readsImages(server: cached(key, home: home).flatMap { $0.source == "file" ? nil : $0 }, file: fromFile(model, home: home)) else { return nil }
-            return (model, ModelJobs.imageRecord(ModelRecords.record(key, home: home)))
-        }
-    }
-
     /// Whether a local model reads images, by its cached server declaration, else its files and card.
     public static func readsImages(_ model: LocalModel, home: URL = DataHome.url) -> Bool {
         readsImages(server: cached(ModelRecords.key(file: model.path), home: home).flatMap { $0.source == "file" ? nil : $0 }, file: fromFile(model, home: home))

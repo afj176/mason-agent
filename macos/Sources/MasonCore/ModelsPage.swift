@@ -1,45 +1,32 @@
 import Foundation
 
-// The Models page (docs/design/models-page.md): its words, and the decisions behind each tab that do not need a
-// window: which job a model file has, how a download would fit this computer, ranked picks, the coding test's
-// record, and the abilities table. The app and the mason command line both read these, so they say the same thing.
+// The Models page (docs/design/models-page.md): its words, and the decisions that do not need a window: the folders
+// models are in, how a download would fit this computer, ranked picks, connections and downloads. The card itself is
+// in ModelCard.swift. The app and the mason command line both read these, so they say the same thing.
 
 // MARK: words
 
 /// Words that appear on the page and in the command line exactly as the boards draw them.
 public enum ModelsWords {
     public static let title = "Models"
-    public static let tabs = ["In use", "Picks for this Mac", "Library", "Discover", "Engines"]
-    public static let abilitiesFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC."
     public static let picksFootnote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps."
     public static let noModel = "No model is loaded"
-    public static let bestForThisPC = "Best for this PC"
-    public static let reloadWithChanges = "Reload with changes", testSpeed = "Test speed", unload = "Unload"
-    public static let whatItCanDo = "WHAT IT CAN DO"
-    public static let pickAHelper = "Pick a helper"
-    public static let lookAgain = "Look again", addFolder = "Add a folder or drive…"
-    public static let usedWhereTheyAre = "used where they are, never copied", onlyOnesMasonCanDelete = "the only ones Mason can delete"
-    public static let notTested = "not tested", notForCoding = "not for coding", runAgain = "Run again"
+    /// What /roles answers, for anyone who types it by habit.
+    public static let oneModel = "Mason uses one model. Pick it with /model."
+    public static let notTested = "not tested"
     public static let testTitle = "How your models do on Mason's coding test"
     public static let testNote = "The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it."
-    public static let openOnHub = "Open on Hugging Face ↗"
-    public static let bestFit = "BEST FIT"
-    public static let onThisPC = "✓ On this PC"
     public static let tooLargeForThisPC = "Above estimated capacity"
     public static let chooseMyOwn = "Choose my own…"
     public static let addServer = "Add a server…"
     public static let openLog = "Open log"
     public static let managedByMason = "managed by Mason"
     public static let notRunning = "○ Not running"
-    public static let useForCode = "Use for code", showModels = "Show models"
-    public static let seeCodeSearchModels = "See code-search models"
-    public static var thinkingChoices: [String] { ModelThinking.allCases.map { $0.words } }
+    public static let use = "Use", showModels = "Show models"
 
-    /// "Downloading <name> · <n>%", the header chip while a download runs.
+    /// "Downloading <name> · <n>%", while a download runs.
     public static func downloadingChip(_ name: String, fraction: Double) -> String { "Downloading \(name) · \(Int((fraction * 100).rounded()))%" }
 
-    /// "Paused <name> · <n>%", the header chip while a download waits to resume and none runs.
-    public static func pausedChip(_ name: String, fraction: Double) -> String { "Paused \(name) · \(Int((fraction * 100).rounded()))%" }
     public static let pause = "Pause", resume = "Resume", cancel = "Cancel"
 
     /// "19.8 GB", "908 MB": sizes as the boards write them (binary units).
@@ -69,27 +56,6 @@ public enum ModelsWords {
         tokensPerSecond >= 10 ? "\(Int(tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
     }
 
-    /// "WRITES CODE · READY · ANSWERED IN 0.4 S"; the answer time only when Mason measured one.
-    public static func stateLine(answered: Double?) -> String {
-        "WRITES CODE · READY" + (answered.map { " · ANSWERED IN \(seconds($0)) S" } ?? "")
-    }
-
-    /// "Last run 131 tok/s · first token 0.48 s", from what was measured; nil when nothing was.
-    public static func lastRun(tokensPerSecond: Double?, firstToken: Double?) -> String? {
-        var parts: [String] = []
-        if let tokensPerSecond, tokensPerSecond > 0 { parts.append(speed(tokensPerSecond)) }
-        if let firstToken { parts.append("first token " + String(format: "%.2f", firstToken) + " s") }
-        return parts.isEmpty ? nil : "Last run " + parts.joined(separator: " · ")
-    }
-
-    /// The graphics-memory line: "21.1 of 23.9 GB graphics memory · weights · context · other apps".
-    public static func memoryLine(usedBytes: Int64, totalBytes: Int64) -> String {
-        "\(number(usedBytes)) of \(gb(totalBytes)) graphics memory · weights · context · other apps"
-    }
-    /// "2.1 GB to spare", or "Spills 1.3 GB to memory" (amber) when the model needs more than the graphics memory.
-    public static func spare(usedBytes: Int64, totalBytes: Int64) -> (text: String, spills: Bool) {
-        usedBytes <= totalBytes ? ("\(gb(totalBytes - usedBytes)) to spare", false) : ("Spills \(gb(usedBytes - totalBytes)) to memory", true)
-    }
     static func number(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
 
     /// "<a> of <b> GB · <speed> · <time> left" for a download in progress.
@@ -103,148 +69,15 @@ public enum ModelsWords {
         return line
     }
 
-    /// "<n> models on this PC".
-    public static func libraryCount(_ count: Int) -> String { "\(count) model\(count == 1 ? "" : "s") on this PC" }
-
-    /// "checked 1 min ago, nothing new".
+    /// "Checked 2 minutes ago", with what the look found: "Checked just now · 1 new".
     public static func checked(secondsAgo: Int, added: Int, removed: Int) -> String {
-        let when: String
-        switch secondsAgo {
-        case ..<45: when = "just now"
-        case ..<3600: when = "\(max(1, (secondsAgo + 30) / 60)) min ago"
-        default: when = "\(secondsAgo / 3600) h ago"
-        }
-        var change: [String] = []
-        if added > 0 { change.append("\(added) new") }
-        if removed > 0 { change.append("\(removed) gone") }
-        return "checked \(when), " + (change.isEmpty ? "nothing new" : change.joined(separator: " · "))
+        func ago(_ count: Int, _ unit: String) -> String { "\(count) \(unit)\(count == 1 ? "" : "s") ago" }
+        var said = ["Checked " + (secondsAgo < 45 ? "just now" : secondsAgo < 3600 ? ago(max(1, (secondsAgo + 30) / 60), "minute") : ago(secondsAgo / 3600, "hour"))]
+        if added > 0 { said.append("\(added) new") }
+        if removed > 0 { said.append("\(removed) gone") }
+        return said.joined(separator: " · ")
     }
 
-    public static func discoverNote(budget: Int64) -> String { "All GGUF sizes · About \(gb(budget)) available for a model" }
-
-    /// "↓ 11.2M", "↓ 870K".
-    public static func downloads(_ count: Int) -> String {
-        if count >= 1_000_000 { var text = String(format: "%.1f", Double(count) / 1e6); if text.hasSuffix(".0") { text.removeLast(2) }; return "↓ \(text)M" }
-        if count >= 1000 { return "↓ \(count / 1000)K" }
-        return "↓ \(count)"
-    }
-
-    /// "3 days ago", "26 Aug", "26 Aug 2024" from an ISO date.
-    public static func date(_ iso: String, now: Date = Date()) -> String? {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return nil }
-        let days = Int(now.timeIntervalSince(date) / 86_400)
-        if days < 1 { return "today" }
-        if days == 1 { return "yesterday" }
-        if days < 7 { return "\(days) days ago" }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_GB")
-        let calendar = Calendar(identifier: .gregorian)
-        format.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "d MMM" : "d MMM yyyy"
-        return format.string(from: date)
-    }
-}
-
-// MARK: jobs in the library
-
-/// The job a model file has on the Library tab.
-public enum LibraryJob: String, CaseIterable, Equatable {
-    public var workspaceLabel: String {
-        switch self {
-        case .code: return "Code"
-        case .codeAndPages: return "Code + vision"
-        case .search: return "Code search"
-        case .pages: return "Vision"
-        case .notForMason: return "Unknown"
-        }
-    }
-    case code = "Writes code", pages = "Looks at pages", codeAndPages = "Code and pages", search = "Searches code", notForMason = "Not for Mason"
-
-    /// True when the model counts under a filter.
-    public func counts(under filter: LibraryFilter) -> Bool {
-        switch filter {
-        case .all: return true
-        case .code: return self == .code || self == .codeAndPages
-        case .pages: return self == .pages || self == .codeAndPages
-        case .search: return self == .search
-        case .notForMason: return self == .notForMason
-        }
-    }
-    public var writesCode: Bool { self == .code || self == .codeAndPages }
-}
-
-/// The segmented filter above the Library table.
-public enum LibraryFilter: String, CaseIterable, Equatable {
-    case all = "All", code = "Writes code", pages = "Looks at pages", search = "Searches code", notForMason = "Not for Mason"
-
-    /// The filter a CLI word names: code, pages, search, other; nil for anything else.
-    public init?(word: String) {
-        switch word.lowercased() {
-        case "", "all": self = .all
-        case "code", "writes", "coding": self = .code
-        case "pages", "looks", "vision": self = .pages
-        case "search", "searches", "embeddings": self = .search
-        case "other", "not", "none": self = .notForMason
-        default: return nil
-        }
-    }
-}
-
-public enum LibraryJobs {
-    /// What a file is for. Embedding and reranking files search code; a card that declares another specialty (OCR,
-    /// speech) is not for Mason; a model that reads pictures writes code too when it declares tool calls; anything
-    /// else that chats writes code. Companion files (projectors) are not rows; they belong to their model.
-    public static func job(_ model: LocalModel, declared: DeclaredAbilities?) -> LibraryJob? {
-        switch model.role {
-        case .projector: return nil
-        case .draft: return .notForMason
-        case .embeddings, .reranker: return .search
-        case .coding, .vision:
-            if ModelAbilities.specialty(declared) != nil { return .notForMason }
-            if ModelAbilities.readsImages(server: nil, file: declared) { return declared?.toolCalls == true ? .codeAndPages : .pages }
-            return .code
-        }
-    }
-
-    /// The counts beside each filter.
-    public static func counts(_ jobs: [LibraryJob]) -> [LibraryFilter: Int] {
-        Dictionary(uniqueKeysWithValues: LibraryFilter.allCases.map { filter in (filter, jobs.filter { $0.counts(under: filter) }.count) })
-    }
-
-    /// "11 of 14 finished" (red when under half), or "not used yet".
-    public static func runs(_ record: ModelRecord?) -> (text: String, poor: Bool) {
-        guard let coding = record?.jobs.coding, coding.runs > 0 else { return ("not used yet", false) }
-        return ("\(coding.completed) of \(coding.runs) finished", coding.completed * 2 < coding.runs)
-    }
-
-    /// The Fits column: "● Likely fits", "◐ Tight fit" or "● Over budget".
-    public static func fits(_ state: FitState?) -> String? {
-        switch state {
-        case .likelyFits?: return "● Likely fits"
-        case .tight?: return "◐ Tight fit"
-        case .tooLarge?: return "● Over budget"
-        default: return nil
-        }
-    }
-
-    /// The row's action for a file that is not running: Load, Use for pages, Update and load, or Why?.
-    public static func action(job: LibraryJob, pick: ModelPickState, loaded: Bool, inUse: Bool) -> String {
-        if loaded { return "Loaded" }
-        if inUse { return "In use" }
-        if job == .notForMason { return "Why?" }
-        if case .needsRuntime = pick { return RuntimeGate.updateAndLoad }
-        if job == .pages { return "Use for pages" }
-        if job == .search { return "Use for search" }
-        return "Load"
-    }
-
-    /// Why a file is not for Mason, in a plain sentence.
-    public static func why(_ declared: DeclaredAbilities?, role: LocalModel.Role? = nil) -> String {
-        if role == .draft { return LocalModel.draftExplanation }
-        let specialty = ModelAbilities.specialty(declared) ?? "another task"
-        return "Its card says it is for \(specialty.lowercased()), and it doesn't declare tool calls, so it can't do Mason's jobs."
-    }
 }
 
 // MARK: places
@@ -252,11 +85,16 @@ public enum LibraryJobs {
 /// Folders the user added to the library and files they removed from it, kept in model-places.json.
 public struct LibraryPlaces: Codable, Equatable {
     public var folders: [String] = []
-    public var hidden: [String] = []
+    public var includeCommon = true
+    public var destination: String?
+    public var previousDownloads: [String] = []
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        folders = c.value(.folders, []); hidden = c.value(.hidden, [])
+        folders = c.value(.folders, [])
+        includeCommon = c.value(.includeCommon, true)
+        destination = try c.decodeIfPresent(String.self, forKey: .destination)
+        previousDownloads = c.value(.previousDownloads, [])
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("model-places.json") }
@@ -269,47 +107,85 @@ public struct LibraryPlaces: Codable, Equatable {
         if let data = try? encoder.encode(self) { try? data.write(to: LibraryPlaces.file(home), options: .atomic) }
     }
 
-    /// Add a folder or drive…: its files are listed where they are.
-    public static func add(_ folder: String, home: URL = DataHome.url) {
-        var places = load(home: home)
-        guard !places.folders.contains(folder) else { return }
-        places.folders.append(folder); places.save(home: home)
+    public static func change(_ action: String, _ value: String, home: URL = DataHome.url) throws {
+        let file = file(home)
+        var places = try FileManager.default.fileExists(atPath: file.path) ? JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) : Self()
+        let folder = URL(fileURLWithPath: value).standardizedFileURL
+        let path = folder.path
+        switch action {
+        case "common" where ["on","off"].contains(value):
+            places.includeCommon = value == "on"
+        case "remove" where !value.isEmpty:
+            places.folders.removeAll { $0 == path }
+        case "add", "downloads":
+            var directory: ObjCBool = false
+            guard !value.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else { throw MasonError("Choose an existing folder.") }
+            if action == "add" {
+                if !places.folders.contains(path) { places.folders.append(path) }
+            } else {
+                let old = places.destination ?? home.appendingPathComponent("Models").path
+                guard old != path else { return }
+                guard PartialDownloads.list(folder: URL(fileURLWithPath: old)).isEmpty else { throw MasonError("Finish or cancel pending downloads first.") }
+                if !places.previousDownloads.contains(path), try !FileManager.default.contentsOfDirectory(atPath: path).isEmpty {
+                    throw MasonError("Choose an empty folder for Mason downloads.")
+                }
+                places.previousDownloads.removeAll { $0 == path }
+                places.previousDownloads.append(old)
+                places.destination = path
+            }
+        default: throw MasonError("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].")
+        }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try JSONEncoder().encode(places).write(to: file, options: .atomic)
     }
-    /// Remove from library: the file stays on disk; Mason stops listing it.
-    public static func hide(_ path: String, home: URL = DataHome.url) {
-        var places = load(home: home)
-        guard !places.hidden.contains(path) else { return }
-        places.hidden.append(path); places.save(home: home)
-    }
+
 }
 
-/// One place models were found, as a chip on the Library tab.
-public struct LibraryPlace: Equatable {
+/// One row in the left column of Files and folders.
+public struct LibraryFolder: Equatable, Identifiable {
+    public enum Kind: Equatable { case all, mason, earlier, usual, added }
+    public var kind: Kind
     public var name: String
-    public var count: Int
-    public var bytes: Int64
-    public var path: String
-    public var masonDownloads: Bool
-    /// "4 models · 44.3 GB · ~/.cache/huggingface/hub · used where they are, never copied".
-    public var line: String {
-        "\(count) model\(count == 1 ? "" : "s") · \(ModelsWords.gb(bytes))" + (masonDownloads ? "" : " · " + path)
-            + " · " + (masonDownloads ? ModelsWords.onlyOnesMasonCanDelete : ModelsWords.usedWhereTheyAre)
+    /// nil for All models.
+    public var path: String?
+    public var count = 0
+    public var bytes: Int64 = 0
+    public var id: String { path ?? "" }
+    public static let masons = "Mason's folder"
+
+    /// "7 models · 96.2 GB".
+    public var line: String { count == 0 ? "No models yet" : "\(count) model\(count == 1 ? "" : "s") · \(ModelsWords.gb(bytes))" }
+    public func holds(_ file: String) -> Bool { path.map { file.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") } ?? true }
+
+    /// All models, Mason's folder, an earlier download folder that still holds models, the usual places where
+    /// something was found, then every folder the user added, found anything or not.
+    public static func list(_ models: [LocalModel], places: LibraryPlaces = .load(), folders: [(name: String, url: URL)] = ModelLibrary.commonFolders()) -> [LibraryFolder] {
+        let models = models.filter { $0.role != .projector }
+        var rows = [LibraryFolder(kind: .all, name: "All models")]
+        for (index, folder) in folders.enumerated() where !rows.contains(where: { $0.path == folder.url.path }) {
+            let kind: Kind = index == 0 ? .mason : places.folders.contains(folder.url.path) ? .added : places.previousDownloads.contains(folder.url.path) ? .earlier : .usual
+            rows.append(LibraryFolder(kind: kind, name: kind == .mason ? masons : folder.name, path: folder.url.path))
+        }
+        for index in rows.indices {
+            let held = models.filter { rows[index].holds($0.path) }
+            rows[index].count = held.count; rows[index].bytes = held.reduce(0) { $0 + $1.bytes }
+        }
+        return rows.filter { $0.count > 0 || [.all, .mason, .added].contains($0.kind) }
     }
 
-    /// The places the models came from, in the order the scan reads them.
-    public static func group(_ models: [LocalModel], folders: [(name: String, url: URL)] = ModelLibrary.commonFolders()) -> [LibraryPlace] {
-        var places: [LibraryPlace] = []
-        let home = NSHomeDirectory()
-        for model in models where model.role != .projector {
-            let root = folders.first { model.path.hasPrefix($0.url.path + "/") }
-            let path = root.map { $0.url.path.hasPrefix(home) ? "~" + $0.url.path.dropFirst(home.count) : $0.url.path } ?? URL(fileURLWithPath: model.path).deletingLastPathComponent().path
-            if let index = places.firstIndex(where: { $0.name == model.source && $0.path == path }) {
-                places[index].count += 1; places[index].bytes += model.bytes
-            } else {
-                places.append(LibraryPlace(name: model.source, count: 1, bytes: model.bytes, path: path, masonDownloads: model.source == "Mason downloads"))
-            }
-        }
-        return places
+    /// "2 vision files load with their models, 1.8 GB together.", under the table. They are not models of their own.
+    public static func visionFiles(_ models: [LocalModel], in folder: LibraryFolder?) -> String? {
+        let files = models.filter { $0.role == .projector && (folder?.holds($0.path) ?? true) }
+        guard !files.isEmpty else { return nil }
+        let size = ModelsWords.gb(files.reduce(0) { $0 + $1.bytes })
+        return files.count == 1 ? "1 vision file loads with its model, \(size)." : "\(files.count) vision files load with their models, \(size) together."
+    }
+
+    /// "7 models · 96.2 GB in 2 folders", on the Models page.
+    public static func summary(_ rows: [LibraryFolder]) -> String {
+        guard let all = rows.first, all.count > 0 else { return "No models yet" }
+        let holding = rows.dropFirst().filter { $0.count > 0 }.count
+        return all.line + " in \(holding) folder\(holding == 1 ? "" : "s")"
     }
 }
 
@@ -381,12 +257,6 @@ public enum PickSizing {
         return nil
     }
 
-    /// "about 40 tok/s" only from a measured rate here for a file of a similar size (within a quarter), scaled by size.
-    public static func aboutSpeed(bytes: Int64, measured: [(bytes: Int64, tokensPerSecond: Double)]) -> Double? {
-        let similar = measured.filter { $0.bytes > 0 && $0.tokensPerSecond > 0 && abs(Double($0.bytes - bytes)) <= Double($0.bytes) * 0.25 }
-        guard let nearest = similar.min(by: { abs($0.bytes - bytes) < abs($1.bytes - bytes) }) else { return nil }
-        return nearest.tokensPerSecond * Double(nearest.bytes) / Double(bytes)
-    }
 }
 
 // MARK: picks
@@ -636,38 +506,8 @@ public enum ModelPicks {
 
 // MARK: what it can do
 
-/// One row of the WHAT IT CAN DO table: the ability, what is declared, and what Mason has seen.
-public struct AbilityRow: Equatable {
-    public var ability: String
-    public var declared: String
-    public var proven: String
-    /// True for the Looks at pages row of a model without a picture reader: it offers Pick a helper.
-    public var offersHelper = false
-}
-
 public enum AbilityTable {
-    public static func rows(declared: DeclaredAbilities?, readsImages: Bool, record: ModelRecord?) -> [AbilityRow] {
-        let coding = record?.jobs.coding ?? ModelRecord.Coding()
-        let toolsUsed = record?.tools.values.reduce(0) { $0 + $1.ok } ?? 0
-        let failed = record?.tools.values.contains { $0.failed > 0 } ?? false
-        let peak = record?.contexts.values.map(\.peakPromptTokens).max() ?? 0
-        let looks = record?.jobs.visual ?? ModelRecord.Visual()
-        func said(_ value: Bool?) -> String { value == true ? "declared" : value == false ? "not declared" : "—" }
-        var rows = [
-            AbilityRow(ability: "Calls tools", declared: said(declared?.toolCalls), proven: toolsUsed > 0 ? "proven · \(coding.runs) runs" : failed ? "no successes" : "not yet used"),
-            AbilityRow(ability: "Finishes coding requests", declared: "—", proven: coding.runs > 0 ? "\(coding.completed) of \(coding.runs)" : "not yet used"),
-            AbilityRow(ability: "Long context", declared: declared?.contextTrain.map { ModelsWords.k($0) + " declared" } ?? "—", proven: peak > 0 ? "proven to \(max(1, peak / 1000))k" : "not yet used"),
-            AbilityRow(ability: "Thinking", declared: said(declared?.reasoning), proven: coding.runs > 0 ? "—" : "not yet used"),
-        ]
-        if readsImages {
-            rows.append(AbilityRow(ability: "Looks at pages", declared: "declared", proven: looks.looks > 0 ? "\(looks.yes) of \(looks.looks)" : "not yet used"))
-        } else {
-            rows.append(AbilityRow(ability: "Looks at pages", declared: "no picture reader", proven: ModelsWords.pickAHelper, offersHelper: true))
-        }
-        return rows
-    }
-
-    /// The plain sentence at the top of the Library detail panel, from the record.
+    /// The plain sentence at the top of a model's details, from the record.
     public static func sentence(_ record: ModelRecord?) -> String {
         guard let record, record.jobs.coding.runs > 0 else { return "Not used yet. This fills in as you use the model." }
         let coding = record.jobs.coding
@@ -725,7 +565,7 @@ public struct ConnectionRow: Equatable {
     /// On another computer of the local network (harness-parity §15).
     public var remote: Bool { !ModelEndpoint.isLoopback(address.split(separator: ":").dropLast().joined(separator: ":")) }
     public var state: String { answered.map { "● Answered in \(ModelsWords.seconds($0)) s" } ?? ModelsWords.notRunning }
-    public var action: String? { answered == nil ? nil : models.count > 1 ? ModelsWords.showModels : ModelsWords.useForCode }
+    public var action: String? { answered == nil ? nil : models.count > 1 ? ModelsWords.showModels : ModelsWords.use }
 
     /// A server the user may add: on this computer, or on the local network (marked remote).
     public static func addable(_ text: String) -> URL? {
@@ -816,7 +656,7 @@ public enum ModelSpeed {
     }
 }
 
-/// Where a model download stands, for the Models header's Downloads button, its list and Discover's file table.
+/// Where a model download stands, on Files and folders and in the dropdown's Hugging Face rows.
 public enum DownloadJobState: Equatable, Sendable {
     case running(fraction: Double)
     case queued
@@ -827,14 +667,14 @@ public enum DownloadJobState: Equatable, Sendable {
     case finished
 }
 
-/// The words of the Downloads button and list (docs/design/models-page.md), the same on every platform.
+/// The words of the downloads (docs/design/models-page.md), the same on every platform.
 public enum DownloadsWords {
     public static let title = "Downloads"
     public static let retry = "Retry", use = "Use", ready = "Ready"
 
-    /// The header button: the running download's chip ("Downloading <name> · <n>%", "· +<k> more" with others
+    /// One line for all of them: the running download's chip ("Downloading <name> · <n>%", "· +<k> more" with others
     /// running or waiting), else "Downloads · 1 needs attention" (or "<n> need attention"), "Downloads · <n> paused" or "Ready · <name>";
-    /// nil when there is no download, and the button is hidden.
+    /// nil when there is no download.
     public static func button(running: (name: String, fraction: Double)?, more: Int = 0, paused: Int, attention: Int, ready: String?) -> String? {
         if let running { return ModelsWords.downloadingChip(running.name, fraction: running.fraction) + (more > 0 ? " · +\(more) more" : "") }
         if attention > 0 { return "Downloads · \(attention) \(attention == 1 ? "needs" : "need") attention" }
@@ -843,7 +683,7 @@ public enum DownloadsWords {
         return nil
     }
 
-    /// Discover's "On this PC" cell for a file in the downloads: "Downloading · 42%", "Queued", "Paused", "Needs attention".
+    /// One file in the downloads: "Downloading · 42%", "Queued", "Paused", "Needs attention".
     public static func cell(_ state: DownloadJobState) -> String {
         switch state {
         case .running(let fraction): return "Downloading · \(Int((fraction * 100).rounded()))%"

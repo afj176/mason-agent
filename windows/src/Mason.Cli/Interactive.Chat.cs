@@ -14,14 +14,14 @@ internal sealed partial class Interactive
     ChatLibrary? chats;
     ChatConversation? conversation;
     readonly Queue<(ChatApprovalRequest Request, TaskCompletionSource<ChatApprovalAnswer> Answer)> chatApprovals = new();
-    static readonly string[] ReasoningLevels = ["off", "low", "medium", "high", "default"];
 
     static readonly (string, string)[] ChatHelp =
     [
         ("/new", "Start a new conversation"),
         ("/resume [number]", "List recent chats, or continue one"),
         ("/attach FILE", "Attach a file to your next message (text, Markdown, CSV, JSON, HTML, code, DOCX)"),
-        ("/reasoning off|low|medium|high|default", "How much the model thinks before answering"),
+        ("/thinking auto|off|low|medium|high", "How much the model thinks before answering (/reasoning does the same)"),
+
         ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
         ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
         ("/model [number|name]", "List running and saved connections, or switch model"),
@@ -159,12 +159,7 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  Attached " + attachment.Label + ". It goes with your next message."));
                 return true;
             }
-            case "/reasoning":
-                if (rest.Length == 0) { Term.Line("  Reasoning: " + chat.Generation.Reasoning + Term.Paint(Term.Dim, "  ·  /reasoning off|low|medium|high|default")); return true; }
-                if (!ReasoningLevels.Contains(rest.ToLowerInvariant())) throw new ArgumentException("Use /reasoning off, low, medium, high or default.");
-                chat.Generation.Reasoning = rest.ToLowerInvariant(); SaveChats();
-                Term.Line(Term.Paint(Term.Dim, "  Reasoning: " + chat.Generation.Reasoning + "."));
-                return true;
+            case "/thinking" or "/reasoning": Thinking(rest); return true;
             case "/update": return await UpdateCommand(rest);
             case "/search": await WebSearchCommand(rest); return true;
             case "/tools":
@@ -223,7 +218,8 @@ internal sealed partial class Interactive
             var preparing = Task.Run(async () =>
             {
                 var found = await client.ChatServer(profile!, key, cancellation.Token);
-                if (options.Reasoning != "default" && !found.Reasoning) throw new ArgumentException("This model has not reported reasoning controls. Use /reasoning default.");
+                options.Reasoning = found.Reasoning ? CodeThinking.ForChat(options.Reasoning) : "default";
+
                 return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, value => note = value, cancellation.Token));
             });
             while (!preparing.IsCompleted)

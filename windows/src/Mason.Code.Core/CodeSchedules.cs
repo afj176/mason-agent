@@ -85,7 +85,7 @@ public static class CodeSchedules
             // A read-only run changes nothing, so it reads the project folder itself.
             var place = CodeBackground.Prepare(schedule.Workspace, root, schedule.Prompt, sameFolder: permission == CodePermission.ReadOnly, CancellationToken.None).GetAwaiter().GetResult();
             task = new LocalTasks(root).Start(program, place.Workspace, schedule.Prompt, main.Endpoint, main.Model, permission, main.Lifetime,
-                models: new TaskModelOptions(main, null, null, "default", 64, false), place: place, schedule: schedule.Name, connection: schedule.Connection);
+                models: new TaskModelOptions(main, CodeThinking.Auto), place: place, schedule: schedule.Name, connection: schedule.Connection);
             outcome = "started";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { outcome = "skipped: " + e.Message; }

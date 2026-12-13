@@ -84,20 +84,14 @@ public static class ModelAbilities
         catch (Exception e) when (e is InvalidOperationException or ArgumentException) { return []; }   // the engine appended while this thread copied
     }
 
-    /// <summary>Called by every host after a run. <paramref name="coding"/> is the connection that did the work.</summary>
-    public static void RecordRun(CodeSession session, AiEndpointProfile coding, int firstActivity, DateTimeOffset started, int? peakPromptTokens = null, string? failure = null, IReadOnlyList<AiEndpointProfile>? connections = null, string? dataRoot = null, AiEndpointProfile? visualProfile = null)
+    /// <summary>Called by every host after a run. <paramref name="model"/> is the one that did the work.</summary>
+    public static void RecordRun(CodeSession session, AiEndpointProfile model, int firstActivity, DateTimeOffset started, int? peakPromptTokens = null, string? failure = null, string? dataRoot = null)
     {
         dataRoot ??= Store.Root;
         try
         {
             var run = ModelRecords.FromRun(session, firstActivity, peakPromptTokens, CaughtSince(session, started), failure);
-            string? visualKey = null, visualName = "";
-            var visual = visualProfile;
-            if (visual == null && session.VisualModel is { } visualId && visualId != coding.Id)
-                visual = (connections ?? (IReadOnlyList<AiEndpointProfile>?)Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).FirstOrDefault(p => p.Id == visualId);
-            if (visual != null) { visualKey = KeyFor(visual, dataRoot); visualName = visual.DisplayName; }
-            var key = KeyFor(coding, dataRoot);
-            ModelRecords.Update(dataRoot, key, coding.Name == "Local AI connection" ? coding.Model : coding.DisplayName, run, visualKey, visualName);
+            ModelRecords.Update(dataRoot, KeyFor(model, dataRoot), model.Name == "Local AI connection" ? model.Model : model.DisplayName, run);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException) { }
     }
@@ -113,31 +107,11 @@ public static class ModelAbilities
         catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or UriFormatException) { }
     }
 
-    /// <summary>B6: why a model can't do computer use or visual checks, and which of the user's models declare image input.</summary>
-    public static string NoImagesLine(string model, bool? declared = false) => (declared == false
-        ? $"{model} doesn't read images (its model file says text only)."
-        : $"{model} doesn't declare image input.") + " Computer use and visual checks need a model that does.";
-
     /// <summary>Whether the connection declares image input. Null when nothing is declared.</summary>
     public static bool? ReadsImages(AiEndpointProfile profile)
     {
         var merged = Describe(profile).Merged;
         return merged == null || !merged.ImagesDeclared ? null : merged.ReadsImages;
-    }
-
-    /// <summary>Every model the user has that declares image input: saved chat connections and local library models
-    /// (declared by the GGUF header, a companion file, the card or the server cache), each with its record for
-    /// <paramref name="job"/> ("visual" or "computerUse") or "not tried for this yet". A local row has Model set and no
-    /// Profile: choosing it starts it first.</summary>
-    public static (ImageChoice Choice, AiEndpointProfile? Profile, LocalModel? Model)[] ImageModels(IEnumerable<AiEndpointProfile> connections, IEnumerable<LocalModel> locals, string job)
-    {
-        var records = ModelRecords.Load(Store.Root).Models;
-        var profiles = connections.Where(p => p.ForChat).ToArray();
-        var files = locals.Where(m => m.Task == "Chat" && m.Launchable && m.Role != AgentRole.Projector).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-        var candidates = profiles.Select(p => (p.DisplayName, KeyFor(p), ReadsImages(p) == true, false))
-            .Concat(files.Select(m => (ModelNames.FromFile(Path.GetFileName(m.Path)), KeyFor(m), Describe(m).Merged?.ReadsImages == true, true))).ToList();
-        return ModelRecords.ImageChoices(candidates, records, job)
-            .Select(c => (c, c.Index < profiles.Length ? profiles[c.Index] : null, c.Index >= profiles.Length ? files[c.Index - profiles.Length] : null)).ToArray();
     }
 
     /// <summary>The Hugging Face repositories of local models whose card Mason has not saved yet.</summary>
