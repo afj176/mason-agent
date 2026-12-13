@@ -2079,7 +2079,7 @@ MemoryProfile Controller::profile_under(const LocalModel& model, const model_car
 
 model_card::Settings Controller::settings_for(const LocalModel& model) const {
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), home());
-    return model_card::remembered(model, profile_under(model, {}), room().free_for(model.path), Preferences::load(), record ? &*record : nullptr);
+    return model_card::remembered(model, [&](const CachePlan& plan) { return profile_under(model, {0, false, plan}); }, room().free_for(model.path), Preferences::load(), record ? &*record : nullptr);
 }
 
 model_card::Room Controller::room() const {
@@ -2434,7 +2434,13 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
                 preferences.last_cpu = started->cpu_only;
                 preferences.last_cache = started->cache;
             }
-            if (remember) preferences.setups[model.path] = {started->context, started->cpu_only, started->cache};
+            if (remember) {
+                // A placement made by hand in the terminal stays one while it is loaded unchanged.
+                const auto before = preferences.setups.find(model.path);
+                const bool by_hand = before != preferences.setups.end() && before->second.by_hand && before->second.cpu == started->cpu_only && before->second.cache.kv == started->cache.kv &&
+                                     before->second.cache.layers == started->cache.layers;
+                preferences.setups[model.path] = {started->context, started->cpu_only, started->cache, by_hand};
+            }
             preferences.save();
             if (in_use) model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).

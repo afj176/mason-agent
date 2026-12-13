@@ -195,7 +195,12 @@ public sealed partial class MainWindow
         if (m.Launchable)
         {
             var fits = Down(0, Txt("Context that fits", 13, strong: true));
-            foreach (var t in Tiles(m, SetupFor(m))) fits.Children.Add(Rule(Columns("60 70 *", 8, Txt(t.Label, 13), Txt(t.Need, 12, Ink.Muted), Txt(t.Verdict, 12, t.Good ? Ink.Good : t.OverGiB > 0 || t.Verdict == "Tight" ? Ink.Warn : Ink.Muted)), new Thickness(0, 6, 0, 6)));
+            var tiles = Tiles(m); var sizes = tiles.Select(t => t.Tokens).ToArray(); int best = ModelsCard.Best(tiles, record).Tokens;
+            foreach (var t in tiles)
+            {
+                var (line, tone) = ModelsCard.Line(t, best, sizes, record);
+                fits.Children.Add(Rule(Columns("60 70 *", 8, Txt(t.Label, 13), Txt(t.Need, 12, Ink.Muted), Txt(line, 12, ToneInk(tone))), new Thickness(0, 6, 0, 6)));
+            }
             body.Children.Add(fits);
             body.Children.Add(AbilitiesView(about?.Groups ?? [], about?.Specialty, record));
             if (record?.Jobs.Test is { } test) { var row = ModelsPage.TestRow(test); body.Children.Add(Down(2, Txt("Coding test", 13, strong: true), Wrapped(test.NeedsRetest ? "The test has changed since. Run it again." : string.Join(" · ", new[] { row.Tests, row.Tools, row.Finished, row.Speed }.Where(s => s.Length > 0)), 12))); }

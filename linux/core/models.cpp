@@ -1,6 +1,7 @@
 #include "models.hpp"
 #include "downloads.hpp"
 #include "abilities.hpp"
+#include "model_sizes.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -349,15 +350,6 @@ int64_t memory_budget_bytes() {
 std::string memory_budget_source() { return nvidia_free_bytes() > 0 ? "free video memory" : "system memory"; }
 int64_t memory_needed_bytes(int64_t weights) { return static_cast<int64_t>(weights * 1.15) + 1'610'612'736LL; }
 bool memory_fits(int64_t weights) { return memory_needed_bytes(weights) <= memory_budget_bytes(); }
-
-int context_for(int64_t weights) {
-    const int64_t spare = memory_budget_bytes() - memory_needed_bytes(weights);
-    // Each further 8K of context is counted as roughly 0.5 GiB.
-    for (int context : {32768, 16384, 8192}) {
-        if (spare >= static_cast<int64_t>(context / 8192 - 1) * 536'870'912LL) return context;
-    }
-    return 4096;
-}
 
 // ---- llama.cpp runtime -----------------------------------------------------------------------------------------
 
@@ -834,9 +826,16 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         // Nothing chosen: the panel's suggestion (docs/design/run-fixes.md §3), from the record, the estimate and the
         // free memory now.
         const std::optional<ModelRecord> record = records::find(key);
-        const Recommendation suggestion = records::suggest(read_profile(model), recent_memory(std::chrono::seconds(30)), record ? &*record : nullptr);
-        context = suggestion.context;
-        cpu_only = cpu_only || !suggestion.gpu;
+        // The best fit, placed as the Models card places it: wholly on the card when it fits, else as many layers as fit.
+        const MemoryProfile profile = read_profile(model);
+        const MemoryReading free = recent_memory(std::chrono::seconds(30));
+        const sizes::BestFit best = sizes::best_fit(profile, free, record ? &*record : nullptr);
+        context = best.context;
+        if (!cpu_only) {
+            const sizes::Placement placed = sizes::place(context, sizes::Answer::SystemMemory, [&](const CachePlan& plan) { return configured(profile, plan); }, free, record ? &*record : nullptr, !model.transformers);
+            cpu_only = placed.cpu;
+            if (cache.kv == "f16" && cache.layers == -1) cache = placed.cache;
+        }
     }
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
     const MemoryReading before = recent_memory(std::chrono::seconds(2));
@@ -852,10 +851,11 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
             records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
         } catch (const std::exception&) {
         }
-        // Out of memory at a large context: the failure is recorded, and it starts again at half the size, down to 32K.
-        if (records::memory_failure(error.what()) && !cpu_only && context > records::kStepDownFloor) {
+        // Out of memory at a large context: the failure is recorded, and it starts again at half the size, down to the
+        // coding floor.
+        if (records::memory_failure(error.what()) && !cpu_only && context > sizes::coding_floor()) {
             failed_at = context;
-            context = std::max(records::kStepDownFloor, context / 2);
+            context = std::max(sizes::coding_floor(), context / 2);
             if (progress) progress(context_label(failed_at) + " did not fit; trying " + context_label(context));
             continue;
         }
@@ -1264,7 +1264,7 @@ Preferences Preferences::load() {
                 if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
                     !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
                 const auto context = value["context"].get<int64_t>();
-                if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}};
+                if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}, value.value("byHand", false)};
             }
         }
         preferences.python = saved.value("python", "");
@@ -1295,7 +1295,7 @@ void Preferences::save(bool report_failure) const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
     saved["lastKv"] = last_cache.kv;
     saved["lastLayers"] = last_cache.layers;
-    for (const auto& [path, setup] : setups) saved["modelSetups"][path] = {{"context", setup.context}, {"cpu", setup.cpu}, {"kv", setup.cache.kv}, {"layers", setup.cache.layers}};
+    for (const auto& [path, setup] : setups) saved["modelSetups"][path] = {{"context", setup.context}, {"cpu", setup.cpu}, {"kv", setup.cache.kv}, {"layers", setup.cache.layers}, {"byHand", setup.by_hand}};
     if (!python.empty()) saved["python"] = python;
     if (!runtime.empty()) saved["runtime"] = runtime;
     if (full_step_details) saved["fullStepDetails"] = true;

@@ -110,24 +110,23 @@ static class RunFixesChecks
         check(profile.Unknown == null && profile.KvBytesPerToken == 11 * 2 * (256 + 256) * 2 && profile.MaxContext == 1048576 && profile.Basis.Contains("11 layers with a per-token cache, 30 recurrent layers without one"),
             "§3 an architecture with no formula is estimated from its header: 11 cached layers × 2 KV heads × (256+256) × 2 bytes per token: " + (profile.Unknown ?? profile.Basis));
         var roomy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 5090", 5, 32768, 1024, 31 * 1024)], [], null, null);
-        var recommended = ModelMemory.Recommend(profile, roomy);
-        check(recommended is (true, 131072, _), "§3 that model on a large card is suggested 128K, not 32K: " + recommended.Text);
+        (int Tokens, BestFitKind Kind) BestOf(ModelMemoryProfile p, GpuSample s, ModelRecord? r = null) { var whole = new LaunchPreset(0, true, new()); return ModelsCard.Best(ModelsCard.Tiles(p, p, s, t => ModelsCard.Past(r, null, whole, t)), r); }
+        var recommended = BestOf(profile, roomy);
+        check(recommended.Tokens > 131072 && recommended.Kind == BestFitKind.Coding, "§3 that model on a large card is offered more than 128K, not 32K: " + recommended);
         var noEstimate = new ModelMemoryProfile(3 * GiB, 0, 0, 262144, "", "The GGUF header does not give the attention sizes, so context memory is measured when it starts.");
         var sample = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 4070", 10, 12288, 12288 - 8.2 * 1024, 8.2 * 1024)], [], null, null);
-        var guess = ModelMemory.Recommend(noEstimate, sample);
-        check(guess is (true, 131072, "Suggested starting point: GPU · 128K · memory measured when started"), "§3 with no estimate the largest size not recorded as failing is offered, more than 32K: " + guess.Text);
-        var record = new ModelRecord(); record.Contexts["32768"] = new() { Starts = 1 };
-        check(ModelMemory.Recommend(noEstimate, sample, record).Context == 131072, "§3 a model recorded only at 32K is still offered more");
-        record.Contexts["131072"] = new() { Starts = 1, StartFailures = 1, LastStartError = "Not enough GPU memory" };
-        check(ModelMemory.Recommend(noEstimate, sample, record).Context == 65536, "§3 after a recorded failure to start at 128K the suggestion steps down to 64K");
-        record.Contexts["65536"] = new() { Runs = 2, RanOutOfRoom = 2, Starts = 2 };
-        check(ModelMemory.Recommend(noEstimate, sample, record).Context == 32768, "§3 a size whose runs all ran out of room is passed over");
-        check(ModelLadder.StepDown(131072) == 65536 && ModelLadder.StepDown(65536) == 32768 && ModelLadder.StepDown(32768) == null &&
+        int floor = ContextSizes.CodingFloor();
+        var guess = BestOf(noEstimate, sample);
+        check(guess == (65536, BestFitKind.Coding) && ModelsCard.Place(noEstimate, sample, guess.Tokens) is { Asks: false, Setup.Gpu: true } && BestOf(noEstimate, null) == (floor, BestFitKind.Overflows),
+            "§3 with no estimate of its own a file is judged by the rough estimate from its size; with no memory reading the best fit is the coding floor: " + guess);
+        var record = new ModelRecord(); record.Contexts["131072"] = new() { Starts = 1, MemoryGiB = 6.5 };
+        check(BestOf(noEstimate, sample, record).Tokens == 131072, "§3 a size that started here counts as fitting, so a model with no estimate is offered more than 32K");
+        record.Contexts["131072"] = new() { Runs = 2, RanOutOfRoom = 2, Starts = 2, MemoryGiB = 6.5 };
+        check(BestOf(noEstimate, sample, record) == (65536, BestFitKind.Coding) && !ContextSizes.Enough(131072, record), "§3 a size whose runs all ran out of room is not enough for coding");
+        check(ModelLadder.StepDown(floor * 4) == floor * 2 && ModelLadder.StepDown(floor * 2) == floor && ModelLadder.StepDown(floor) == null && ModelLadder.StepDown(floor + floor / 2) == floor &&
               ModelLadder.StartedNote(65536, 131072) == "Started at 64K: 128K did not fit in the graphics card's memory." &&
               ModelLadder.OutOfMemory("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 2048.00 MiB on device 0: cudaMalloc failed: out of memory") && !ModelLadder.OutOfMemory("unknown model architecture"),
-            "§3 a start that fails for memory restarts at half the size, down to 32K, and says so");
-        check(ContextAdvice.Suggest([16384, 32768, 65536, 131072], _ => null, null, measured: true) == (131072, false) && ContextAdvice.Suggest([16384, 32768, 131072], _ => null) == (16384, false),
-            "§3 the core rule matches the Library's: measured offers the largest, an unmeasured estimate keeps the floor");
+            "§3 a start that fails for memory restarts at half the size, down to the coding floor, and says so");
 
         // ── §3 clearing old tool results ─────────────────────────────────────────────────────
         string Big(int lines) => string.Join("\n", Enumerable.Range(1, lines).Select(i => $"line {i:000} of the frame markup"));

@@ -16,14 +16,18 @@ extension CLI {
         if let running = server {
             let file = running.model
             let card = ModelCard(name: file.displayName, path: file.path, setup: running.setup, running: running.setup, inUse: (file.displayName, file.path),
-                                 memory: CardMemory.now(loaded: loaded.servers.map(\.use)), profile: running.cache.configured(ModelMemory.read(file)))
+                                 memory: CardMemory.now(loaded: loaded.servers.map(\.use)), profile: ModelMemory.read(file),
+                                 record: ModelRecords.record(ModelRecords.key(file: file.path), home: home),
+                                 graphics: Gpu.read().adapters.first?.name ?? "", packs: !file.transformers)
             let facts = [ModelPrecision.label(file), ModelsWords.gb(file.bytes), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, card.name) + Term.paint(Term.dim, "  " + facts))
             if let warning = ModelPrecision.of(file)?.warning { Term.line("  " + Term.paint(Term.yellow, warning)) }
             let marks = AbilityMarks.of(ModelAbilities.fromFile(file, home: home))
             Term.line("  " + marks.map { Term.paint($0.has ? Term.green : Term.dim, $0.has ? "✓ " : "✕ ") + $0.text }.joined(separator: "   "))
-            Term.line(Term.paint(Term.dim, "  Context window \(ModelMemory.label(running.context)) · Run on \(card.setup.runOn.name) · Context memory \(card.setup.contextMemory.name)"))
-            Term.line(Term.paint(Term.dim, "  " + card.sentence))
+            // The size in view as the Models page says it: the size, then coding, placement and memory.
+            let view = card.sizeView
+            Term.line(Term.paint(Term.dim, "  " + ([view.headline] + view.lines.map(\.text)).joined(separator: " · ")))
+            if let note = card.barNote { Term.line(Term.paint(Term.dim, "  " + note)) }
         } else {
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, endpointName) + Term.paint(Term.dim, "  Connected · " + hostAndPort(endpoint.url)))
         }

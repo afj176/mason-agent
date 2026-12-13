@@ -1,4 +1,5 @@
 #include "abilities.hpp"
+#include "model_sizes.hpp"
 #include "computer.hpp"
 #include "model_memory.hpp"
 #include "gpu_lock.hpp"
@@ -905,60 +906,6 @@ std::vector<TrackRow> track(const ModelRecord& record) {
     return rows;
 }
 
-int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits) {
-    // The largest that fits, up to the 128K cap: the same suggestion as recommend() in the Library, picker and CLI.
-    int best = 0;
-    for (int size : sizes) {
-        if (size >= kAgentMinimum && size <= kSuggestedContextCap && size > best && fits(size)) best = size;
-    }
-    return best;
-}
-
-Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
-    const Recommendation fallback = recommend(profile, memory);
-    const bool system_only = memory.usable() && !memory.gpu;
-    auto choice = [&](int size, const std::string& reason) -> Recommendation {
-        return {!system_only, size, "Suggested: " + context_label(size) + (system_only ? " on CPU" : " on GPU") + " · " + reason};
-    };
-    const int cap = std::min(profile.context_cap(), kSuggestedContextCap);
-    std::vector<int> sizes = ladder_steps(profile);
-    if (record) {
-        for (const auto& [tokens, at] : record->contexts) {
-            if (tokens > 0 && std::find(sizes.begin(), sizes.end(), tokens) == sizes.end()) sizes.push_back(tokens);
-        }
-    }
-    std::sort(sizes.rbegin(), sizes.rend());
-    const bool estimate = profile.estimated() && memory.usable();
-    for (int size : sizes) {
-        if (size > cap) continue;
-        const ContextRecord* at = nullptr;
-        if (record) {
-            const auto found = record->contexts.find(size);
-            if (found != record->contexts.end()) at = &found->second;
-        }
-        if (size < kAgentMinimum && (!at || at->runs <= at->ran_out_of_room)) continue;
-        const Fit fit = assess(profile, memory, size).fit;
-        if (fit == Fit::TooLarge || (profile.scoped && fit == Fit::Tight) || (at && at->runs > 0 && at->ran_out_of_room >= at->runs)) continue;
-        if (at && (at->starts > 0 || at->runs > 0)) return choice(size, "started here before");
-        if (at && at->start_failures > 0) continue;
-        if (estimate) {
-            if (fit == Fit::Likely) return choice(size, "largest likely fit");
-            continue;
-        }
-        // No estimate: the weights alone not fitting still means the CPU.
-        if (!fallback.gpu) break;
-        return choice(size, "memory measured when it starts");
-    }
-    if (system_only) {
-        if (cap < kAgentMinimum && fallback.gpu) return choice(fallback.context, "too small for the agent");
-        return {false, std::min(kAgentMinimum, cap), "No reliable fit in available system memory. Try a smaller model."};
-    }
-    if (fallback.gpu && cap >= kAgentMinimum) {
-        return {false, kAgentMinimum, "No reliable GPU context for the agent. Review the model or try CPU."};
-    }
-    return fallback;
-}
-
 bool memory_failure(const std::string& error) {
     const std::string lower = to_lower(error);
     return lower.find("not enough gpu memory") != std::string::npos || lower.find("out of memory") != std::string::npos || lower.find("failed to allocate") != std::string::npos;
@@ -968,20 +915,11 @@ std::string stepped_down(int started, int failed) {
     return "Started at " + context_label(started) + ": " + context_label(failed) + " did not fit in the graphics card's memory.";
 }
 
-bool too_small(int tokens, const ModelRecord* record) {
-    if (tokens >= kAgentMinimum) return false;
-    if (record) {
-        const auto found = record->contexts.find(tokens);
-        if (found != record->contexts.end() && found->second.runs > found->second.ran_out_of_room) return false;
-    }
-    return true;
-}
-
 std::string thousands(int tokens) { return one_decimal(tokens / 1000.0) + "K"; }
 
 std::string context_note(int tokens, const ModelRecord* record, const std::string& estimate) {
     std::vector<std::string> parts;
-    if (too_small(tokens, record)) parts.push_back("too small for the agent");
+    if (!sizes::enough_for_coding(tokens, record)) parts.push_back("too small for the agent");
     std::string said;
     if (record) {
         const auto found = record->contexts.find(tokens);

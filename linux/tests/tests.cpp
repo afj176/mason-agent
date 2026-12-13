@@ -669,36 +669,53 @@ static void test_model_memory() {
     CHECK(fit_detail(unverified, bert, false) == "The weights are 2.0 GiB. Context memory for nomic-bert is not estimated, so fit is checked when it starts.");
     CHECK(fit_detail(unverified, bert, true) == "Runs from system RAM. Available RAM is not checked here, and CPU turns are much slower.");
 
-    // Ladder steps and labels.
+    // Sizes and labels: they double from 2K up to what the model declares, the declared size is always last, and
+    // there is no upper limit (docs/design/models-page.md, "Sizes, best fit and the coding floor").
     CHECK(context_label(2048) == "2K" && context_label(40960) == "40K" && context_label(131072) == "128K" && context_label(128000) == "128K" && context_label(16384) == "16K" &&
           context_label(32000) == "32K" && context_label(512) == "512");
+    CHECK(context_label(1048576) == "1M" && context_label(1000000) == "1M" && context_label(2097152) == "2M" && context_label(4194304) == "4M" && context_label(1572864) == "1.5M" &&
+          context_label(1500000) == "1.5M" && context_label(200000) == "200K" && context_label(262144) == "256K" && context_label(524288) == "512K");
     CHECK(ladder_steps(qwen) == (std::vector<int>{2048, 4096, 8192, 16384, 32768}));
     MemoryProfile odd = qwen;
     odd.max_context = 40960;
     CHECK(ladder_steps(odd) == (std::vector<int>{2048, 4096, 8192, 16384, 32768, 40960}));
     odd.max_context = 131072;
-    CHECK(ladder_steps(odd) == (std::vector<int>{4096, 8192, 16384, 32768, 65536, 131072}));
-    odd.max_context = 262144;
-    CHECK(ladder_steps(odd) == (std::vector<int>{8192, 16384, 32768, 65536, 131072, 262144}));
+    CHECK(ladder_steps(odd) == (std::vector<int>{2048, 4096, 8192, 16384, 32768, 65536, 131072}));
     odd.max_context = 128000;
-    CHECK(ladder_steps(odd) == (std::vector<int>{4096, 8192, 16384, 32768, 65536, 128000}) && context_label(ladder_steps(odd).back()) == "128K");
-    CHECK(ladder_steps(llama) == (std::vector<int>{2048, 4096, 8192, 16384, 32768}));  // undeclared: up to 32K
+    CHECK(ladder_steps(odd) == (std::vector<int>{2048, 4096, 8192, 16384, 32768, 65536, 128000}) && context_label(ladder_steps(odd).back()) == "128K");
+    odd.max_context = 200000;
+    CHECK(ladder_steps(odd) == (std::vector<int>{2048, 4096, 8192, 16384, 32768, 65536, 131072, 200000}));
+    // A model that holds a million, and one that holds four: every doubling is there and the declared size is last.
+    for (int declared : {1048576, 4194304, 1000000}) {
+        odd.max_context = declared;
+        const std::vector<int> steps = ladder_steps(odd);
+        bool doubling = steps.front() == 2048 && steps.back() == declared;
+        for (size_t i = 1; i + 1 < steps.size(); i++) doubling = doubling && steps[i] == steps[i - 1] * 2;
+        CHECK(doubling && steps[steps.size() - 2] < declared && steps[steps.size() - 2] * 2 >= declared);
+        CHECK(steps.size() == (declared == 4194304 ? 12u : 10u) && ladder_steps(static_cast<int64_t>(declared)) == steps);
+    }
+    CHECK(ladder_steps(llama) == (std::vector<int>{2048, 4096, 8192, 16384, 32768}) && ladder_steps(0) == ladder_steps(llama));  // undeclared: up to 32K
     CHECK(parse_context_size("16384") == 16384 && parse_context_size("16k") == 16384 && parse_context_size("16K") == 16384 && parse_context_size(" 32k ") == 32768);
-    CHECK(!parse_context_size("cpu") && !parse_context_size("100") && !parse_context_size("k") && !parse_context_size("-16k"));
+    CHECK(parse_context_size("48k") == 49152 && parse_context_size("200000") == 200000 && parse_context_size("1m") == 1048576 && parse_context_size("1M") == 1048576 &&
+          parse_context_size("1.5m") == 1572864 && parse_context_size("4m") == 4194304);
+    CHECK(!parse_context_size("cpu") && !parse_context_size("100") && !parse_context_size("k") && !parse_context_size("-16k") && !parse_context_size("m") && !parse_context_size("1.5") &&
+          !parse_context_size("1.m") && !parse_context_size("99999999999"));
     CHECK(group_digits(32768) == "32,768" && group_digits(262144) == "262,144" && group_digits(512) == "512");
+    // A model that declares nothing is taken at the size asked for; one that declares is never taken at more.
+    CHECK(assess(llama, gpu, 65536).tokens == 65536 && assess(qwen, gpu, 65536).tokens == 32768);
 
-    // Recommendations.
-    const Recommendation fits = recommend(qwen, gpu);
-    CHECK(fits.gpu && fits.context == 16384 && fits.text == "Suggested: 16K on GPU · largest likely fit");
-    const Recommendation cpu = recommend(unknown_big, gpu);
-    CHECK(!cpu.gpu && cpu.context == 2048 && cpu.text == "Suggested: CPU · weights exceed free memory");
+    // The best fit: the largest size that sits wholly in the memory, else the coding floor with the overflow elsewhere.
+    const int floor = sizes::coding_floor();
+    const sizes::BestFit fits = sizes::best_fit(qwen, gpu, nullptr);
+    CHECK(fits.whole && !fits.processor && fits.context == 16384 && fits.why == "largest that fits the graphics card");
+    const sizes::BestFit cpu = sizes::best_fit(unknown_big, gpu, nullptr);
+    CHECK(!cpu.whole && cpu.context == std::min(floor, unknown_big.context_cap()));
     MemoryProfile tight = qwen;
     tight.weight_bytes = 7.5 * kGiB;
-    const Recommendation headroom = recommend(tight, gpu);
-    CHECK(!headroom.gpu && headroom.text == "Suggested: CPU · GPU headroom is limited");
-    const Recommendation start = recommend(bert, gpu);
-    CHECK(start.gpu && start.context == 2048 && start.text == "Suggested starting point: GPU · 2K · fit unverified");
-    CHECK(recommend(qwen, MemoryReading{}).text == "Suggested starting point: GPU · 2K · fit unverified");
+    const sizes::BestFit headroom = sizes::best_fit(tight, gpu, nullptr);
+    CHECK(!headroom.whole && headroom.context == std::min(floor, 32768) && headroom.why == "too big for the graphics card, so part goes to system memory");
+    const sizes::BestFit unread = sizes::best_fit(qwen, MemoryReading{}, nullptr);
+    CHECK(!unread.whole && unread.context == std::min(floor, 32768) && unread.why == "memory is measured when it loads");
 
     // Readings.
     const auto nvidia = parse_nvidia_memory("NVIDIA GeForce RTX 4070, 8396, 12282\nNVIDIA RTX A2000, 9000, 12000\nnot a card\n");
@@ -711,16 +728,16 @@ static void test_model_memory() {
 
     // List summaries.
     LocalModel coder{"Coder-7B-Q4_K_M", (root / "coder/Coder-7B-Q4_K_M.gguf").string(), 4 * GiB, "Test"};
-    const FitSummary summary = summarize_fit(coder, qwen, gpu);
+    const FitSummary summary = sizes::summarize_fit(coder, qwen, gpu);
     std::string marks;
     for (const FitMark& mark : summary.marks) marks += mark.symbol;
-    CHECK(marks == "●●●●◐" && summary.note == "up to 16K" && summary.marks.back().tone == Tone::Tight);
-    const FitSummary none = summarize_fit(coder, big, gpu);
+    CHECK(marks == "●●●◐" && summary.note == "up to 16K" && summary.marks.back().tone == Tone::Tight);
+    const FitSummary none = sizes::summarize_fit(coder, big, gpu);
     CHECK(none.marks.size() == 1 && none.marks[0].symbol == "✕" && starts_with(none.note, "needs ") && ends_with(none.note, "+ GiB · try CPU"));
-    CHECK(summarize_fit(coder, unknown_big, gpu).note == "weights alone exceed free memory");
-    CHECK(summarize_fit(coder, bert, gpu).note == "fit unverified");
+    CHECK(sizes::summarize_fit(coder, unknown_big, gpu).note == "weights alone exceed free memory");
+    CHECK(starts_with(sizes::summarize_fit(coder, bert, gpu).note, "up to "));
     LocalModel embed{"nomic-embed-text", (root / "embed/nomic-embed-text.gguf").string(), 2 * GiB, "Test"};
-    CHECK(summarize_fit(embed, bert, gpu).note == "fits");
+    CHECK(sizes::summarize_fit(embed, bert, gpu).note == "fits");
     CHECK(quant_in_name("Qwen2.5-Coder-7B-Instruct-Q4_K_M") == "Q4_K_M" && quant_in_name("model-IQ4_XS") == "IQ4_XS" && quant_in_name("plain").empty());
     CHECK(LocalModel{"m", "/x/hub/models--Qwen--Qwen2.5-Coder-7B-Instruct-GGUF/snapshots/abc/m.gguf", 1, "Test"}.repository() == "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF");
     CHECK(coder.repository().empty() && coder.role_label() == "Coding agent");
@@ -5616,20 +5633,15 @@ static void test_model_abilities_and_records() {
     fresh.coding.runs = 1;
     CHECK(records::track(fresh)[1].value == "none yet" && !records::track(fresh)[1].share);
 
-    // B5: 32K when it fits, else the largest size of at least 16K; below 16K is too small unless a run there went well.
-    const std::vector<int> sizes = {4096, 8192, 16384, 32768, 65536};
-    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 65536; }) == 65536);  // the largest that fits, as recommend() suggests
-    CHECK(records::suggest_context({16384, 32768, 65536, 131072, 262144}, [](int) { return true; }) == 131072);  // capped at 128K
-    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 16384; }) == 16384);
-    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 8192; }) == 0);
-    CHECK(records::suggest_context({4096, 8192, 16384, 24576}, [](int) { return true; }) == 24576);
-    CHECK(records::context_note(8192, nullptr) == "too small for the agent · memory measured when started");
-    CHECK(records::context_note(16384, nullptr, "about 6.1–6.8 GiB estimated") == "about 6.1–6.8 GiB estimated");
+    // B5: what is said beside a size. One that is not enough for coding says so, unless a run there went well.
+    const int floor = sizes::coding_floor(), below = floor / 2;
+    CHECK(records::context_note(below, nullptr) == "too small for the agent · memory measured when started");
+    CHECK(records::context_note(floor, nullptr, "about 6.1–6.8 GiB estimated") == "about 6.1–6.8 GiB estimated");
     CHECK(records::context_note(32768, &*coder, "about 9 GiB estimated") == "worked in 1 run · peak 30K · ran out of room in 1 run · 18.0 GiB measured");
-    CHECK(records::context_note(65536, &*coder) == "didn't start: out of memory");
+    CHECK(ends_with(records::context_note(65536, &*coder), "didn't start: out of memory"));
     ModelRecord small = *coder;
-    small.contexts[8192].runs = 1;
-    CHECK(!records::too_small(8192, &small) && records::too_small(8192, &*coder) && !records::too_small(16384, nullptr));
+    small.contexts[below].runs = 1;
+    CHECK(sizes::enough_for_coding(below, &small) && !sizes::enough_for_coding(below, &*coder) && sizes::enough_for_coding(floor, nullptr));
     CHECK(records::thousands(21400) == "21.4K");
 
     // The card saved with a download is read back before the model is ever started.
@@ -6115,7 +6127,7 @@ static void test_models_page_picks() {
     busy.gpu_used = 23 * kGiB;
     CHECK(usable_bytes(busy) == 0);
     CHECK(gb_text(usable_bytes(machine)) == "22.6 GB" && gb_text(0.5 * kGiB) == "512 MB" && k_text(65536) == "64k" && tokens_text(16384) == "16,384 tokens");
-    // Sizing: the largest build that fits all on the card with a 16k context; picture readers are never picked.
+    // Sizing: the largest build that fits all on the card with room for coding; picture readers are never picked.
     HubRepository mid{"Qwen/Mid-GGUF", "main", "apache-2.0", false, {{"Mid-Q4_K_M.gguf", static_cast<int64_t>(9 * kGiB), ""}, {"Mid-Q8_0.gguf", static_cast<int64_t>(16 * kGiB), ""}, {"mmproj-Mid-F16.gguf", static_cast<int64_t>(2 * kGiB), ""}}};
     HubRepository big{"bartowski/Big-GGUF", "main", "", false, {{"Big-Q4_K_M.gguf", static_cast<int64_t>(19 * kGiB), ""}, {"Big-Q8_0.gguf", static_cast<int64_t>(30 * kGiB), ""}}};
     HubRepository small{"unsloth/Small-GGUF", "main", "", false, {{"Small-Q4_K_M.gguf", static_cast<int64_t>(4 * kGiB), ""}}};
@@ -6160,18 +6172,14 @@ static void test_models_page_picks() {
         const UnfinishedDownload job = downloads::prepare(repository, *bf16);
         CHECK(job.files.size() == 2 && job.total() == bf16->bytes && job.key() == "unsloth/Qwen3.8-27B-GGUF/BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf" && job.name == "Qwen3.8-27B BF16");
     }
-    // Fit sentences.
-    // Without a context-memory profile the room stays within 32K.
-    CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 32k tokens");
-    CHECK(fit_sentence(19 * kGiB, machine) == "Just fits · keep the context near 16k");
-    CHECK(fit_sentence(30 * kGiB, machine) == "Graphics + memory · slower");
-    CHECK(fit_sentence(90 * kGiB, machine) == "Too large for this PC");
-    Machine no_card;
-    no_card.ram_total = 32 * kGiB;
-    CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 32k tokens");
-    CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 32k context");
-    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 32k context · about 41 tok/s");
+    // What a file would fit before it is downloaded: its sizes are the model's own, with no upper limit.
+    const bool roomy = sizes::coding_floor() < 32768;
+    const std::string all32 = roomy ? "● All on graphics card · 32k context" : "◐ Just fits · keep context near 32k";
+    CHECK(file_fit(mid.builds[1], machine, {}).text == all32);
+    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == all32 + (roomy ? " · about 41 tok/s" : ""));
+    CHECK(file_fit(small.builds[0], machine, {}, 1048576).text == "● All on graphics card · 256k context");
     CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
+    CHECK(picks_note().find("room for " + k_text(sizes::coding_floor()) + " context") != std::string::npos && k_text(1048576) == "1M" && k_text(131072) == "128k");
     // One ranked list with a single top pick.
     Candidate a{small, false, "", 10, true}, b{mid, true, "qwen3", 5, true}, c{big, false, "", 1, true};
     Sandbox box;
@@ -6187,7 +6195,8 @@ static void test_models_page_picks() {
         CHECK(picks[0].recommended && picks[0].name == "Mid" && picks[0].publisher == "Qwen" && picks[0].quant == "Q8_0");
         CHECK(!picks[0].tight && picks[0].checklist.front().second == "Declares tool calls · thinking");
         CHECK(picks[0].checklist.back().second == "Same family you use now: 3 of 4 runs finished");
-        CHECK(picks[2].name == "Big" && picks[2].tight && picks[2].fit.find("16k context") != std::string::npos);
+        // Its bar is amber when the room it has is no more than the coding floor.
+        CHECK(picks[2].name == "Big" && picks[2].tight == (16384 <= sizes::coding_floor()) && picks[2].fit.find("16k context") != std::string::npos);
         CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
     }
     CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
@@ -8503,20 +8512,6 @@ static void test_review_fixes() {
         network_settings::set_computer(box.home, "ask");
     }
 
-    // (h) Without a context-memory profile the room stays within 32K; 128K only when the profile is known.
-    {
-        CHECK(mason::models_view::room_for(4 * kGiB, 64 * kGiB) == 32768);
-        MemoryProfile known;
-        known.weight_bytes = 4 * kGiB;
-        known.kv_bytes_per_token = 1024;
-        known.context_declared = true;
-        known.max_context = 131072;
-        CHECK(known.estimated() && mason::models_view::room_for(4 * kGiB, 64 * kGiB, 131072, &known) == 131072);
-        MemoryProfile unknown = known;
-        unknown.unknown = "qwen9";
-        CHECK(mason::models_view::room_for(4 * kGiB, 64 * kGiB, 131072, &unknown) == 32768);
-    }
-
     // (i) A command that does not exist is not the sandbox's doing: no question.
     {
         CHECK(!step_out::cause("nosuchtool --build", "bwrap: execvp nosuchtool: No such file or directory\n", root));
@@ -10315,7 +10310,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"one model: the card", test_model_card}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
+        {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
         {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},

@@ -63,22 +63,33 @@ private:
     Gtk::MenuButton name_button_;
     Gtk::Box can_{Gtk::Orientation::HORIZONTAL, 16};
     PoseView bear_;
-    std::string can_shown_, buttons_shown_, tiles_shown_, bear_shown_;
-    struct TileView {
+    std::string can_shown_, buttons_shown_, lines_shown_, chips_shown_, sizes_shown_, question_shown_, bear_shown_;
+    /// The size in view (label, headline and three lines) with the buttons beside it.
+    Gtk::Box size_block_{Gtk::Orientation::VERTICAL, 12}, lines_{Gtk::Orientation::VERTICAL, 6};
+    Gtk::Label size_label_, headline_;
+    Gtk::Box buttons_{Gtk::Orientation::VERTICAL, 8};
+    /// One slim bar, and a sentence under it only when there is something to say.
+    SegmentBar memory_bar_{10};
+    Gtk::Label sentence_, problem_, remembers_;
+    /// Other sizes: the chips, then "All N sizes" and "Custom size".
+    struct ChipView {
         Gtk::ToggleButton* button;
-        Gtk::Label *need, *verdict;
-        SegmentBar* bar;
+        Gtk::Label* line;
     };
-    std::vector<TileView> tiles_;
-    Gtk::Box tile_row_{Gtk::Orientation::HORIZONTAL, 8};
+    std::vector<ChipView> chips_;
+    Gtk::Box chip_row_{Gtk::Orientation::HORIZONTAL, 10}, size_links_{Gtk::Orientation::HORIZONTAL, 20}, all_list_{Gtk::Orientation::VERTICAL, 2};
     bool filling_ = false;
-    Gtk::Label context_note_, memory_title_, memory_note_, sentence_, problem_, remembers_;
-    SegmentBar memory_bar_{36, 3, 8};
-    Gtk::Box buttons_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label floor_note_, custom_problem_, all_label_;
+    Gtk::MenuButton all_sizes_, custom_size_;
+    Gtk::Popover all_popover_, custom_popover_;
+    Gtk::Entry custom_entry_;
+    /// "How should it fit?", only for a size that is too big for graphics memory.
+    Gtk::Box question_{Gtk::Orientation::VERTICAL, 8}, options_{Gtk::Orientation::VERTICAL, 8};
+    Gtk::Label question_title_;
     Gtk::Label files_line_, engine_line_;
-    ChoiceButton run_on_, context_memory_;
-    Gtk::Widget* run_on_box_ = nullptr;
-    Gtk::Widget* context_memory_box_ = nullptr;
+    /// Another size, placed by Mason; `answer` when "How should it fit?" was answered.
+    void choose_size(int tokens, std::optional<sizes::Answer> answer = std::nullopt);
+    void use_custom_size();
     void build_card(Gtk::Box& body);
     void refresh_card();
     void act(model_card::Action action);

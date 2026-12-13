@@ -9,68 +9,35 @@ namespace mason::model_card {
 namespace {
 std::string gb(double gib) { return gib_text(std::max(0.0, gib)) + " GB"; }
 
-/// What a size needs where the model runs, in GiB: the lower estimate, or the weights alone when nothing more is known.
-double need_of(const FitAssessment& fit) { return fit.estimated ? fit.low_gib : fit.weight_gib; }
-
-bool started_before(const MemoryProfile& profile, int tokens) {
-    const auto found = profile.observations.find(tokens);
-    return found != profile.observations.end() && !found->second.empty();
-}
 }  // namespace
 
 // ---- settings ---------------------------------------------------------------------------------------------------
 
-std::vector<Choice> run_on(bool gpu, bool can_split) {
-    std::vector<Choice> list;
-    if (gpu) list.push_back({"gpu", "Graphics card", "Fastest"});
-    if (gpu && can_split) list.push_back({"split", "Split", "Half on each. Slower, frees room."});
-    list.push_back({"cpu", "Processor only", gpu ? "Slowest. Leaves the graphics card free." : "This computer has no graphics card Mason can use."});
-    return list;
+Settings settings_of(const sizes::Placement& placed) { return {placed.context, placed.cpu, placed.cache}; }
+
+sizes::Answer answer_of(const Settings& settings) {
+    return !settings.cpu && settings.cache.kv != "f16" && settings.cache.layers < 0 ? sizes::Answer::Pack : sizes::Answer::SystemMemory;
 }
 
-const std::vector<Choice>& context_memory() {
-    static const std::vector<Choice> list = {
-        {"f16", "Full quality", "Most accurate"},
-        {"q8_0", "Smaller", "About half the size. Fits more context."},
-        {"q4_0", "Smallest", "About a third. Can hurt long sessions."},
-    };
-    return list;
+Settings placed(int context, sizes::Answer answer, const sizes::Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf) {
+    return settings_of(sizes::place(context, answer, under, memory, record, gguf));
 }
 
-std::string run_on_key(const Settings& settings) { return settings.cpu ? "cpu" : settings.cache.layers > 0 ? "split" : "gpu"; }
-
-Settings with_run_on(Settings settings, const std::string& key, int blocks) {
-    if (key == run_on_key(settings)) return settings;
-    settings.cpu = key == "cpu";
-    settings.cache.layers = key == "split" && blocks > 1 ? blocks / 2 : -1;
-    // The processor always keeps its context at full quality.
-    if (settings.cpu) settings.cache = {};
-    return settings;
-}
-
-Settings remembered(const LocalModel& model, const MemoryProfile& profile, const MemoryReading& memory, const Preferences& preferences, const ModelRecord* record) {
-    Settings settings;
+Settings remembered(const LocalModel& model, const sizes::Under& under, const MemoryReading& memory, const Preferences& preferences, const ModelRecord* record) {
+    const MemoryProfile profile = under({});
+    const bool gguf = !model.transformers;
     if (const auto saved = preferences.setups.find(model.path); saved != preferences.setups.end() && saved->second.context > 0) {
-        settings = {std::min(saved->second.context, std::max(profile.context_cap(), 512)), saved->second.cpu, saved->second.cache};
-        if (settings.cache.layers > profile.blocks) settings.cache.layers = -1;
-        if (settings.cpu || model.transformers) settings.cache = {};
-        return settings;
-    }
-    const Recommendation suggestion = records::suggest(profile, memory, record);
-    // Never below the sizes the card offers: less leaves the agent no room to work.
-    settings.context = std::max(suggestion.context, contexts(profile).front());
-    settings.cpu = !suggestion.gpu;
-    // Too large for the graphics card: half of it there when that fits, else the processor.
-    if (settings.cpu && memory.gpu && !model.transformers && profile.blocks > 1) {
-        Settings split = with_run_on({settings.context, false, {}}, "split", profile.blocks);
-        const MemoryProfile halved = configured(profile, split.cache);
-        for (int size : contexts(profile)) {
-            if (assess(halved, memory, size).fit == Fit::Likely) split.context = size;
+        const int context = profile.context_declared ? std::min(saved->second.context, profile.max_context) : saved->second.context;
+        if (saved->second.by_hand) {
+            // Placed by hand in the terminal: kept as chosen.
+            Settings settings{context, saved->second.cpu, saved->second.cache};
+            if (settings.cache.layers > profile.blocks) settings.cache.layers = -1;
+            if (settings.cpu || model.transformers) settings.cache = {};
+            return settings;
         }
-        const Fit fit = assess(halved, memory, split.context).fit;
-        if (fit == Fit::Likely || fit == Fit::Tight) return split;
+        return placed(context, answer_of({context, saved->second.cpu, saved->second.cache}), under, memory, record, gguf);
     }
-    return settings;
+    return placed(sizes::best_fit(profile, memory, record).context, sizes::Answer::SystemMemory, under, memory, record, gguf);
 }
 
 MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const Settings& settings, const std::string& runtime, const MemoryReading& memory) {
@@ -82,7 +49,7 @@ MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const
 
 double loaded_bytes(const MemoryProfile& under, const Settings& settings, const MemoryReading& memory) {
     if (settings.cpu && memory.gpu) return 0;
-    return need_of(assess(under, memory, settings.context)) * kGiB;
+    return sizes::need_gib(under, memory, settings.context) * kGiB;
 }
 
 // ---- room -------------------------------------------------------------------------------------------------------
@@ -122,22 +89,10 @@ MemoryReading Room::free_for(const std::string& path) const {
 
 // ---- the card ---------------------------------------------------------------------------------------------------
 
-std::vector<int> contexts(const MemoryProfile& profile, int chosen) {
-    const int cap = profile.context_cap();
-    std::vector<int> sizes;
-    for (int size : {16384, 32768, 65536, 131072}) {
-        if (size <= cap) sizes.push_back(size);
-    }
-    if (sizes.empty() || (cap < 131072 && sizes.back() < cap)) sizes.push_back(cap);
-    if (chosen > 0 && std::find(sizes.begin(), sizes.end(), chosen) == sizes.end()) {
-        sizes.push_back(chosen);
-        std::sort(sizes.begin(), sizes.end());
-    }
-    return sizes;
-}
+static const char* const kTooBig = "Too big for this computer's memory";
 
 Card card(const std::string& name, const std::string& path, const Settings& chosen, const std::function<MemoryProfile(const Settings&)>& at,
-          const std::optional<Settings>& running, bool loading, const Room& room) {
+          const std::optional<Settings>& running, bool loading, const Room& room, const ModelRecord* record, bool gguf) {
     Card card;
     const Loaded* in_use = room.in_use();
     const Loaded* mine = room.find(path);
@@ -152,106 +107,148 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         case State::NotLoaded: card.state_line = "Not loaded"; break;
     }
 
-    const MemoryProfile profile = at(chosen);
-    const bool has_gpu = room.memory.gpu;
-    // Beside a graphics card, a model on the processor takes none of the memory on show.
-    const bool aside = chosen.cpu && has_gpu;
+    const bool has_gpu = room.memory.gpu, readable = room.memory.usable();
     const MemoryReading free = room.free_for(path);
     const double total = room.memory.total_gib(), others = room.other_apps() / kGiB;
     const std::vector<const Loaded*> beside = room.beside(path);
     double extra = 0;
     for (const Loaded* model : beside) extra += model->bytes / kGiB;
+    const std::string device = replace_all(short_device_name(room.memory.device), " GPU", "");
+    const std::string size = context_label(chosen.context);
 
-    for (int tokens : contexts(profile, chosen.context)) {
-        Tile tile;
-        tile.tokens = tokens;
-        tile.label = context_label(tokens);
-        tile.chosen = tokens == chosen.context;
-        const FitAssessment fit = assess(profile, aside ? MemoryReading{} : free, tokens);
-        const double need = need_of(fit);
-        if (fit.estimated) tile.need = gb(need);
-        if (aside) {
-            tile.verdict = started_before(profile, tokens) ? "Ran here before" : "Uses system memory";
-            tile.tone = started_before(profile, tokens) ? Tone::Good : Tone::Muted;
-            tile.share = 0;
-        } else if (!free.usable()) {
-            tile.verdict = "Checked when it loads";
-        } else {
-            tile.share = total > 0 ? std::clamp((need + others + extra) / total, 0.0, 1.0) : 0;
-            tile.spills = fit.fit == Fit::TooLarge;
-            if (tile.spills) {
-                const double over = need - free.free_gib();
-                tile.verdict = has_gpu ? "Spills " + gb(over) : "Needs " + gb(over) + " more";
-                tile.tone = Tone::Tight;
-            } else if (started_before(profile, tokens)) {
-                tile.verdict = "Ran here before";
-                tile.tone = Tone::Good;
-            } else if (fit.fit == Fit::Likely) {
-                tile.verdict = "Fits";
-                tile.tone = Tone::Good;
-            } else if (fit.fit == Fit::Tight) {
-                tile.verdict = "Tight";
-                tile.tone = Tone::Tight;
-            } else {
-                tile.verdict = "Checked when it loads";
-            }
+    // The rules, each from its one function: the best fit, where Mason would place the size chosen, and what was chosen.
+    const sizes::Under plan = [&](const CachePlan& cache) { return at({chosen.context, false, cache}); };
+    const MemoryProfile full = plan({});
+    const MemoryProfile profile = at(chosen);
+    const sizes::BestFit best = sizes::best_fit(full, free, record);
+    const sizes::Answer answer = answer_of(chosen);
+    const sizes::Placement automatic = sizes::place(chosen.context, answer, plan, free, record, gguf);
+    const bool split = !chosen.cpu && chosen.cache.layers > 0, packed = !chosen.cpu && chosen.cache.kv != "f16";
+    // Placed by hand in the terminal: something Mason's own placement would not do for this size.
+    const bool by_hand = chosen.cpu ? !automatic.cpu
+                         : split ? automatic.whole || automatic.unread || packed
+                         : packed ? automatic.pack_kv.empty()
+                         : !automatic.whole && !automatic.unread;
+    // Beside a graphics card, a model on the processor takes none of the memory on show.
+    const bool aside = chosen.cpu && has_gpu;
+    const double all = sizes::need_gib(full, free, chosen.context), need = sizes::need_gib(profile, free, chosen.context);
+    const double taken = aside ? 0 : need;
+    const double moved = split ? std::max(0.0, all - need) : 0;
+    const std::string about = full.estimated() ? "" : "About ";
+
+    // The size in view.
+    card.best = chosen.context == best.context && !by_hand;
+    card.label = card.best ? "Best fit for this computer" : "Your choice";
+    card.headline = size + " context";
+    card.lines.push_back(sizes::enough_for_coding(chosen.context, record) ? Line{"Enough for coding sessions", Tone::Good} : Line{"Small for coding. Short chats only.", Tone::Tight});
+    const std::string hand = ", placed by hand in the terminal";
+    if (!readable) card.lines.push_back({"Checked when it loads", Tone::Muted});
+    else if (automatic.too_big && !by_hand) card.lines.push_back({kTooBig, Tone::Over});
+    else if (!has_gpu) card.lines.push_back({"Runs on the processor", Tone::Good});
+    else if (chosen.cpu) card.lines.push_back({by_hand ? "Runs on the processor" + hand : "Runs on the processor, slowest", by_hand ? Tone::Muted : Tone::Tight});
+    else if (split && by_hand) card.lines.push_back({std::to_string(chosen.cache.layers) + " of " + std::to_string(profile.blocks) + " layers on your " + device + hand, Tone::Muted});
+    else if (split) card.lines.push_back({gb(std::max(0.1, moved)) + " in system memory, slower replies", Tone::Tight});
+    else if (packed) card.lines.push_back({by_hand ? "Conversation packed tighter" + hand : "All on your " + device + ", conversation packed tighter", by_hand ? Tone::Muted : Tone::Good});
+    else card.lines.push_back(by_hand ? Line{"All on your " + device + hand, Tone::Muted} : Line{"All on your " + device + ", full speed", Tone::Good});
+    if (readable) {
+        if (aside) card.lines.push_back({"About " + gb(all) + " of system memory", Tone::Muted});
+        else {
+            const double used = others + extra + taken;
+            card.lines.push_back({about + gib_text(used) + " of " + gb(total) + (has_gpu ? " graphics memory" : " system memory"), used <= total ? Tone::Good : Tone::Tight});
         }
-        card.tiles.push_back(tile);
     }
 
-    const bool changed = running && !(*running == chosen);
-    card.memory_title = has_gpu ? "Graphics memory" : "System memory";
-    if (room.memory.usable()) card.memory_note = (has_gpu ? replace_all(short_device_name(room.memory.device), " GPU", "") + " · " : std::string()) + gb(total);
-
-    const FitAssessment fit = assess(profile, free, chosen.context);
-    const double need = need_of(fit);
-    const double taken = aside ? 0 : need;
+    // The memory bar: other apps, the model, its context, then any other loaded model. Nothing of zero size.
     const double whole = std::max(total, others + taken + extra);
     const auto share = [&](double gib) { return whole > 0 ? std::max(0.0, gib) / whole : 0; };
-    if (room.memory.usable()) {
-        card.segments.push_back({Segment::Kind::OtherApps, "", share(others)});
+    const auto worth = [](double gib) { return gib >= 0.05; };
+    if (readable) {
+        if (worth(others)) card.segments.push_back({Segment::Kind::OtherApps, "", share(others)});
         if (!aside) {
-            const double weights = std::min(fit.weight_gib, need);
-            card.segments.push_back({Segment::Kind::Model, name, share(weights)});
-            if (need > weights) card.segments.push_back({Segment::Kind::Context, context_label(chosen.context) + " context", share(need - weights)});
+            const double weights = std::min(profile.weight_bytes / kGiB, need);
+            if (worth(weights)) card.segments.push_back({Segment::Kind::Model, name, share(weights)});
+            if (worth(need - weights)) card.segments.push_back({Segment::Kind::Context, size + " context", share(need - weights)});
         }
         for (const Loaded* model : beside) {
-            if (model->bytes > 0) card.segments.push_back({Segment::Kind::Loaded, model->name, share(model->bytes / kGiB)});
+            if (worth(model->bytes / kGiB)) card.segments.push_back({Segment::Kind::Loaded, model->name, share(model->bytes / kGiB)});
         }
     }
 
-    // The one sentence: what is used and what is free.
-    std::string lead = card.state == State::InUse ? (changed ? "If you reload: " : "In use: ")
-                       : card.state == State::Loading ? "Loading: "
-                       : card.state == State::Loaded ? (changed ? "If you reload: " : "Loaded: ")
-                       : in_use ? "If you switch, " + in_use->name + " stops first: " : "If you load it: ";
-    if (!room.memory.usable()) {
-        card.sentence = "Mason can't read how much memory is free here.";
+    // The sentence under the bar: only what there is to say, and never zero of anything.
+    std::vector<std::string> said;
+    if (!readable) {
+        said.push_back("Mason can't read how much memory is free here.");
     } else {
-        std::string said = lead;
-        if (aside) said += (fit.estimated ? "about " + gb(need) + " of system memory" : "system memory") + " for the model and its context, none on the graphics card. ";
-        else if (fit.estimated) said += gb(need) + " for the model and its context, ";
-        else said += "at least " + gb(need) + " for the model, ";
-        std::vector<std::string> rest;
-        for (const Loaded* model : beside) {
-            if (model->bytes > 0) rest.push_back(gb(model->bytes / kGiB) + " for " + model->name);
+        if (has_gpu && worth(others)) said.push_back("Other apps are using " + gb(others) + " of graphics memory.");
+        // The models that would be loaded with it: the ones that stay, and the one in use when this loads alongside.
+        double with = extra;
+        size_t count = beside.size();
+        if (card.state == State::OtherInUse && in_use && worth(in_use->bytes / kGiB)) {
+            with += in_use->bytes / kGiB;
+            count++;
         }
-        rest.push_back(gb(others) + " for other apps");
-        const double left = total - others - extra - taken;
-        if (left >= 0) rest.push_back(gb(left) + " free.");
-        else rest.push_back(gb(-left) + (has_gpu ? " spills into system memory." : " more than this computer has free."));
-        said += join(rest, ", ");
-        if (card.state == State::OtherInUse && in_use && !aside && in_use->bytes > 0) {
-            const double together = need + in_use->bytes / kGiB + extra;
-            said += std::string(beside.empty() ? " Both" : " All") + " together: " + gb(together) + (together <= total - others ? ", which fits." : has_gpu ? ", which spills." : ", which is too much.");
+        if (!aside && count > 0 && worth(with)) {
+            const double together = need + with;
+            said.push_back(std::string(count == 1 ? "Both" : "All") + " together: " + gb(together) + (together <= total - others ? ", which fits." : ", which doesn't fit."));
         }
-        card.sentence = said;
+        if (worth(moved)) said.push_back(gb(moved) + " of " + name + " goes to system memory.");
     }
+    card.sentence = join(said, " ");
 
-    const std::string size = context_label(chosen.context);
+    // Other sizes: every size has the same one line wherever it shows.
+    card.floor_note = "Coding sessions need " + context_label(sizes::coding_floor()) + " or more";
+    const std::vector<int> ladder = ladder_steps(full);
+    std::vector<int> every = ladder;
+    if (std::find(every.begin(), every.end(), chosen.context) == every.end()) {
+        every.push_back(chosen.context);
+        std::sort(every.begin(), every.end());
+    }
+    const auto after_best = std::upper_bound(ladder.begin(), ladder.end(), best.context);
+    const auto chip = [&](int tokens) {
+        Chip one;
+        one.tokens = tokens;
+        one.label = context_label(tokens);
+        one.chosen = tokens == chosen.context;
+        if (readable) one.need = about + gb(sizes::need_gib(full, free, tokens));
+        const sizes::Verdict verdict = sizes::judge(full, free, tokens, record);
+        const bool fits = verdict != sizes::Verdict::TooBig;
+        const sizes::Placement where = fits ? sizes::Placement{} : sizes::place(tokens, sizes::Answer::SystemMemory, [&](const CachePlan& cache) { return at({tokens, false, cache}); }, free, record, gguf);
+        // The most the model holds says so when it is on show only for that: not the best fit, nor the size above it.
+        const bool most = !ladder.empty() && tokens == ladder.back() && tokens != best.context && (after_best == ladder.end() || *after_best != tokens);
+        if (tokens == best.context) one.line = "Best fit", one.tone = best.whole ? Tone::Good : readable ? Tone::Tight : Tone::Muted;
+        else if (!readable) one.line = "Checked when it loads";
+        else if (where.too_big) one.line = "Too big for this computer", one.tone = Tone::Over;
+        else if (most) one.line = "Most this model holds", one.tone = fits ? Tone::Muted : Tone::Tight;
+        else if (!fits) one.line = (has_gpu ? "Slower: " : "") + gb(where.over_gib) + " too big", one.tone = Tone::Tight;
+        else if (verdict == sizes::Verdict::JustFits) one.line = "Just fits", one.tone = Tone::Tight;
+        else if (!sizes::enough_for_coding(tokens, record)) one.line = "Short chats only";
+        else if (sizes::started_here(full, tokens, record)) one.line = "Ran here before";
+        else one.line = full.estimated() ? "Fits" : "Checked when it loads";
+        return one;
+    };
+    for (int tokens : sizes::chips(ladder, best.context, chosen.context)) card.chips.push_back(chip(tokens));
+    for (int tokens : every) card.sizes.push_back(chip(tokens));
+    if (ladder.size() > card.chips.size()) card.all_sizes = "All " + std::to_string(ladder.size()) + " sizes";
+
+    // How should it fit? Only when the chosen size is too big for graphics memory.
+    if (readable && has_gpu && !automatic.whole && !automatic.too_big) {
+        Question question;
+        question.title = size + " is " + gb(automatic.over_gib) + " too big for this card. How should it fit?";
+        const bool layers = automatic.split_layers > 0;
+        if (!automatic.no_room) question.options.push_back({sizes::Answer::SystemMemory, layers ? "Put " + gb(automatic.split_gib) + " in system memory" : "Run it on the processor",
+                                    layers ? "Full accuracy. Replies are slower." : "Full accuracy. The slowest way to run it.", !by_hand && answer == sizes::Answer::SystemMemory});
+        if (!automatic.pack_kv.empty()) {
+            question.options.push_back({sizes::Answer::Pack, "Pack the conversation tighter", "Stays on the graphics card at full speed. Very long sessions can lose a little accuracy.",
+                                        !by_hand && answer == sizes::Answer::Pack});
+        }
+        card.question = question;
+    }
+    card.remembers = "Mason places the model for you and remembers your choice for " + name + ".";
+
+    const bool changed = running && !(*running == chosen);
     switch (card.state) {
         case State::Loading: break;
-        case State::NotLoaded: card.buttons = {{Action::Load, "Load at " + size, true}}; break;
+        case State::NotLoaded: card.buttons = {{Action::Load, "Load model", true}}; break;
         case State::InUse:
             if (changed) card.buttons.push_back({Action::Reload, "Reload at " + size, true});
             card.buttons.push_back({Action::TestSpeed, "Test speed"});
@@ -270,19 +267,12 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     return card;
 }
 
-Fits fits(const MemoryProfile& profile, const MemoryReading& memory) {
-    const std::vector<int> sizes = contexts(profile);
+Fits fits(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
     if (!memory.usable()) return {"Checked when it loads", Tone::Muted, 0};
-    int best = 0;
-    for (int size : sizes) {
-        const Fit fit = assess(profile, memory, size).fit;
-        if (fit == Fit::Likely || (fit != Fit::TooLarge && started_before(profile, size))) best = size;
-    }
-    if (best > 0) return {"Up to " + context_label(best), Tone::Good, best};
-    const Fit smallest = assess(profile, memory, sizes.front()).fit;
-    if (smallest == Fit::Tight) return {"Tight at " + context_label(sizes.front()), Tone::Tight, 0};
-    if (smallest == Fit::TooLarge) return {(memory.gpu ? "Spills at " : "Too large at ") + context_label(sizes.front()), Tone::Tight, 0};
-    return {"Checked when it loads", Tone::Muted, 0};
+    const sizes::BestFit best = sizes::best_fit(profile, memory, record);
+    if (best.whole) return {"Up to " + context_label(best.context), sizes::enough_for_coding(best.context, record) ? Tone::Good : Tone::Tight, best.context};
+    if (sizes::judge(profile, memory, best.context, record) == sizes::Verdict::JustFits) return {"Just fits at " + context_label(best.context), Tone::Tight, best.context};
+    return {(memory.gpu ? "Spills at " : "Too large at ") + context_label(best.context), Tone::Tight, 0};
 }
 
 // ---- what it can do ---------------------------------------------------------------------------------------------
@@ -318,7 +308,7 @@ std::optional<ImageModel> image_model(const std::vector<LocalModel>& models, con
         const auto profile = profiles.find(model.path);
         if (profile == profiles.end()) continue;
         const ImageModel found{model, fits(profile->second, room.free_for(model.path)).context, loaded != nullptr};
-        if (!found.loaded && found.context < records::kAgentMinimum) continue;
+        if (!found.loaded && (found.context <= 0 || !sizes::enough_for_coding(found.context, nullptr))) continue;
         const auto rank = [](const ImageModel& item) { return std::tuple(item.loaded, item.context, item.model.bytes); };
         if (!best || rank(found) > rank(*best)) best = found;
     }

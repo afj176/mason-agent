@@ -92,25 +92,24 @@ final class OneModelTests: XCTestCase {
 
     // MARK: settings
 
-    func testRunOnAndContextMemory() {
-        var setup = CardSetup(context: 32768)
-        XCTAssertEqual(setup.runOn, .graphics); XCTAssertEqual(setup.contextMemory, .full)
-        setup.run(on: .split, blocks: 33)
-        XCTAssertEqual(setup.cache.layers, 16, "half the blocks")
-        setup.keep(.smaller)
-        XCTAssertEqual(setup.cache, CachePlan(kv: "q8_0", layers: 16))
-        setup.run(on: .processor, blocks: 33)
-        XCTAssertTrue(setup.cpu); XCTAssertEqual(setup.contextMemory, .full, "the processor keeps the context at full quality")
-        setup.keep(.smallest)
-        XCTAssertEqual(setup.contextMemory, .full)
-        setup.run(on: .graphics, blocks: 33)
-        XCTAssertEqual(setup, CardSetup(context: 32768))
-        var custom = CardSetup(context: 8192, cache: CachePlan(kv: "q4_0", layers: 12))
-        XCTAssertEqual(custom.runOn, .split, "a number of layers from the command line shows as Split")
-        custom.run(on: .split, blocks: 40)
-        XCTAssertEqual(custom.cache.layers, 12, "and is kept")
-        XCTAssertEqual(RunOn.allCases.map(\.name), ["Graphics", "Split", "Processor only"])
-        XCTAssertEqual(ContextMemory.allCases.map(\.name), ["Full quality", "Smaller", "Smallest"])
+    func testMasonPlacesTheModelAndAHandPlacedOneSaysSo() {
+        let setup = CardSetup(context: 32768)
+        XCTAssertFalse(setup.byHand); XCTAssertFalse(setup.packed); XCTAssertEqual(setup.device, "GPU")
+        let layers = CardSetup(context: 8192, cache: CachePlan(kv: "q4_0", layers: 12))
+        XCTAssertTrue(layers.byHand); XCTAssertTrue(layers.packed); XCTAssertEqual(layers.device, "12 GPU layers")
+        let processor = CardSetup(context: 8192, cpu: true, cache: CachePlan(kv: "q8_0", layers: 12))
+        XCTAssertEqual(processor.cache, CachePlan(), "the processor keeps the conversation at full accuracy")
+        XCTAssertEqual(processor.device, "CPU")
+        func placement(_ setup: CardSetup) -> String { var shown = card(); shown.setup = setup; return shown.sizeView.lines[1].text }
+        XCTAssertEqual(placement(setup), "All on the graphics, full speed")
+        XCTAssertEqual(placement(layers), "12 of 32 layers on the graphics, placed by hand", "a number of layers from the command line is shown")
+        XCTAssertEqual(placement(processor), "Runs on the processor, slowest")
+        var named = card(); named.graphics = "Apple M3 Max"
+        XCTAssertEqual(named.sizeView.lines[1], CardLine(.good, "All on your Apple M3 Max, full speed"))
+        // Picking a size on the card places the model again.
+        var hand = card(); hand.setup = layers
+        XCTAssertEqual(hand.choosing(16384), CardSetup(context: 16384))
+        XCTAssertNil(hand.sizeView.question, "a model placed by hand is not asked how to fit")
     }
 
     func testTheCardOpensOnTheRememberedSettings() {
@@ -132,16 +131,16 @@ final class OneModelTests: XCTestCase {
         profile.blocks = 32
         return profile
     }
-    func card(context: Int = 32768, running: CardSetup? = nil, inUse: (String, String?)? = nil, others: Int64 = 3, loaded: [LoadedUse] = [], loading: Bool = false) -> ModelCard {
+    func card(context: Int = 32768, running: CardSetup? = nil, inUse: (String, String?)? = nil, others: Int64 = 3, loaded: [LoadedUse] = [], loading: Bool = false, max: Int = 131072) -> ModelCard {
         ModelCard(name: "Qwen", path: "/m/q.gguf", setup: CardSetup(context: context), running: running, inUse: inUse.map { (name: $0.0, path: $0.1) }, loading: loading,
-                  memory: CardMemory(ceiling: 24 * gb, physical: 40 * gb, others: others * gb, loaded: loaded), profile: profile())
+                  memory: CardMemory(ceiling: 24 * gb, physical: 40 * gb, others: others * gb, loaded: loaded), profile: profile(max: max))
     }
     var gemma: LoadedUse { LoadedUse(path: "/m/g.gguf", name: "Gemma", bytes: 6 * gb) }
 
     func testTheStateLineAndButtonsOfEveryState() {
         func say(_ card: ModelCard) -> [String] { [card.stateLine] + card.buttons.map { ($0.primary ? "*" : "") + $0.title } }
-        XCTAssertEqual(say(card()), ["Not loaded", "*Load at 32K"])
-        XCTAssertEqual(say(card(inUse: ("LM Studio model", nil))), ["Not loaded", "*Load at 32K"], "a connected model is not one Mason stops")
+        XCTAssertEqual(say(card()), ["Not loaded", "*Load model"])
+        XCTAssertEqual(say(card(inUse: ("LM Studio model", nil))), ["Not loaded", "*Load model"], "a connected model is not one Mason stops")
         XCTAssertEqual(say(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma])), ["Not loaded · Gemma is running", "Load alongside", "*Switch to this model"])
         XCTAssertEqual(say(card(loading: true)), ["Loading"])
         let running = CardSetup(context: 32768), own = LoadedUse(path: "/m/q.gguf", name: "Qwen", bytes: 12 * gb)
@@ -149,19 +148,24 @@ final class OneModelTests: XCTestCase {
         XCTAssertEqual(say(card(context: 65536, running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own])), ["Ready", "*Reload at 64K", "Test speed", "Unload"])
         XCTAssertEqual(say(card(running: running, inUse: ("Gemma", "/m/g.gguf"), loaded: [own, gemma])), ["Loaded · Gemma is in use", "Unload", "*Use this model"])
         XCTAssertEqual(say(card(context: 16384, running: running, inUse: ("Gemma", "/m/g.gguf"), loaded: [own, gemma])), ["Loaded · Gemma is in use", "Unload", "*Reload at 16K"])
-        XCTAssertEqual(card().remembers, "Mason remembers these for Qwen.")
+        XCTAssertEqual(card().remembers, "Mason places the model for you and remembers your choice for Qwen.")
     }
 
-    func testTheMemorySentenceAddsUp() {
-        XCTAssertEqual(card().sentence, "If you load it: 12.5 GB for the model and its context, 3.0 GB for other apps, 8.5 GB free.")
-        XCTAssertEqual(card(context: 131072).sentence, "If you load it: 24.5 GB for the model and its context, 3.0 GB for other apps, 3.5 GB more than the graphics can use.")
-        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma]).sentence,
-                       "If you switch, Gemma stops first: 12.5 GB for the model and its context, 3.0 GB for other apps, 8.5 GB free. Both together: 18.5 GB, which fits.")
-        XCTAssertTrue(card(inUse: ("Gemma", "/m/g.gguf"), others: 8, loaded: [gemma]).sentence.hasSuffix("Both together: 18.5 GB, which spills."))
+    func testTheMemoryLineAndASentenceOnlyWhenThereIsSomethingToSay() {
+        XCTAssertEqual(card().sizeView.lines[2], CardLine(.good, "12.5 of 24.0 GB memory"))
+        XCTAssertEqual(card(context: 131072).sizeView.lines[2], CardLine(.caution, "24.5 of 24.0 GB memory"))
+        XCTAssertEqual(card().barNote, "Other apps are using 3.0 GB.")
+        XCTAssertNil(card(others: 0).barNote, "nothing to say, and never zero of anything")
+        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), others: 0, loaded: [gemma]).barNote, "Both together: 18.5 GB, which fits.")
+        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), others: 8, loaded: [gemma]).barNote, "Other apps are using 8.0 GB. Both together: 18.5 GB, which doesn't fit.")
         let running = CardSetup(context: 32768), own = LoadedUse(path: "/m/q.gguf", name: "Qwen", bytes: 12 * gb)
-        XCTAssertEqual(card(running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own, gemma]).sentence,
-                       "In use: 12.0 GB for the model and its context, 6.0 GB for Gemma, 3.0 GB for other apps, 3.0 GB free.", "what it measured while it runs")
-        XCTAssertTrue(card(context: 16384, running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own]).sentence.hasPrefix("If you reload: 10.5 GB"))
+        let live = card(running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own, gemma])
+        XCTAssertEqual(live.sizeView.lines[2].text, "12.0 of 24.0 GB memory", "what it measured while it runs")
+        XCTAssertEqual(live.barNote, "Other apps are using 3.0 GB. Both together: 18.0 GB, which fits.")
+        var unknown = card(others: 0)
+        unknown.profile = ModelMemory.unknown("no estimate", weights: Double(8 * gb), maxContext: 32768, declared: true)
+        XCTAssertEqual(unknown.sizeView.lines[2], CardLine(.plain, "8.0 GB for the model. Its context is measured when it loads."))
+        XCTAssertNil(unknown.barNote)
     }
 
     func testTheBarHoldsEveryPartAndNeverLessThanTheGraphics() {
@@ -175,28 +179,108 @@ final class OneModelTests: XCTestCase {
         let both = card(running: CardSetup(context: 32768), inUse: ("Qwen", "/m/q.gguf"), loaded: [own, gemma])
         XCTAssertEqual(both.bar.map(\.label), ["Other apps", "Qwen", "32K context", "Gemma"])
         XCTAssertEqual(both.bar.map(\.live), [false, true, true, true])
-        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma]).bar.map(\.label), ["Other apps", "Qwen", "32K context"], "the one that stops first is not drawn")
+        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma]).bar.map(\.label), ["Other apps", "Qwen", "32K context", "Gemma"], "any other loaded model is drawn")
     }
 
-    func testTheContextTiles() {
-        let tiles = card().tiles
-        XCTAssertEqual(tiles.map(\.label), ["16K", "32K", "64K", "128K"])
-        XCTAssertEqual(tiles.map(\.need), ["10.5 GB", "12.5 GB", "16.5 GB", "24.5 GB"])
-        XCTAssertEqual(tiles[3].words, "Spills 3.5 GB")
-        XCTAssertEqual(tiles[0].verdict, .fits)
-        XCTAssertEqual(tiles.map(\.selected), [false, true, false, false])
-        XCTAssertEqual(ModelCard.sizes(profile(max: 8192)), [8192], "a smaller model offers its own limit")
-        XCTAssertEqual(card(context: 24576).tiles.map(\.label).count, 5, "a size chosen in the command line has its own tile")
+    func testTheSizeInViewTheChipsAndEverySize() {
+        let floor = ContextSizes.codingFloor()
+        let view = card().sizeView
+        XCTAssertEqual(view.headline, "32K context")
+        XCTAssertEqual(view.label, "Your choice"); XCTAssertFalse(view.isBest)
+        XCTAssertEqual(view.lines[0], floor <= 32768 ? CardLine(.good, "Enough for coding sessions") : CardLine(.caution, "Small for coding. Short chats only."))
+        XCTAssertEqual(view.floorNote, "Coding sessions need \(ModelMemory.label(floor)) or more")
+        XCTAssertEqual(view.chips.map(\.label), ["16K", "32K", "64K", "128K"], "the best fit, the sizes around it and the most the model holds")
+        XCTAssertEqual(view.chips.map(\.selected), [false, true, false, false])
+        XCTAssertEqual(view.chips[2], SizeChoice(tokens: 65536, memory: "16.5 GB", line: "Best fit", tone: .good, selected: false))
+        XCTAssertEqual(view.chips[3], SizeChoice(tokens: 131072, memory: "24.5 GB", line: "Most this model holds", tone: .caution, selected: false))
+        XCTAssertEqual(view.all.map(\.label), ["2K", "4K", "8K", "16K", "32K", "64K", "128K"], "every size, doubling from 2K")
+        XCTAssertEqual(view.all.suffix(4).map(\.memory), ["10.5 GB", "12.5 GB", "16.5 GB", "24.5 GB"])
+        XCTAssertEqual(view.all[0].line, floor > 2048 ? "Short chats only" : "Fits")
+        XCTAssertEqual(view.allTitle, "All 7 sizes"); XCTAssertTrue(view.hasMore)
+        XCTAssertNil(view.question, "nothing is asked about a size that fits")
+
+        let best = card(context: 65536).sizeView
+        XCTAssertEqual(best.label, "Best fit for this Mac"); XCTAssertTrue(best.isBest)
+        XCTAssertEqual(best.headline, "64K context")
+        XCTAssertEqual(best.lines.map(\.tone), [floor <= 65536 ? .good : .caution, .good, .good])
+
+        // Less room: 16K is the best fit, 32K is tight and 64K says by how much it is too big.
+        let less = card(others: 8).sizeView
+        XCTAssertEqual(less.chips.map(\.label), ["8K", "16K", "32K", "128K"])
+        XCTAssertEqual(less.chips[1].line, "Best fit")
+        XCTAssertEqual(less.chips[2].line, "Just fits")
+        XCTAssertEqual(less.all.first { $0.tokens == 65536 }?.line, "512 MB too big")
+        XCTAssertEqual(less.all.first { $0.tokens == 65536 }?.tone, .caution)
+
+        // A model with few sizes has no links, and a custom size takes the place of the neighbour nearest to it.
+        let small = card(context: 4096, max: 8192).sizeView
+        XCTAssertEqual(small.chips.map(\.label), ["2K", "4K", "8K"]); XCTAssertFalse(small.hasMore)
+        let custom = card(context: 24576).sizeView
+        XCTAssertEqual(custom.chips.map(\.label), ["16K", "24K", "64K", "128K"])
+        XCTAssertEqual(custom.chips.map(\.selected), [false, true, false, false])
+        XCTAssertEqual(custom.allTitle, "All 8 sizes")
+
         var ran = card()
-        ran.profile.observations = [FitObservation(tokens: 65536, gib: 15, time: 1)]
-        XCTAssertEqual(ran.tiles.first { $0.tokens == 65536 }?.words, "Ran here before")
+        ran.profile.observations = [FitObservation(tokens: 16384, gib: 10, time: 1)]
+        XCTAssertEqual(ran.sizeView.chips[0].line, "Ran here before")
+        var recorded = card()
+        var started = ModelRecord.Context(); started.starts = 1
+        recorded.record = ModelRecord(name: "Qwen"); recorded.record?.contexts["16384"] = started
+        XCTAssertEqual(recorded.sizeView.chips[0].line, "Ran here before")
+    }
+
+    func testACustomSizeOnTheCard() {
+        XCTAssertEqual(card().custom("48k").setup, CardSetup(context: 49152))
+        XCTAssertEqual(card().custom("100000").setup?.context, 100_000)
+        XCTAssertEqual(card().custom("1m").problem, "Qwen holds up to 128K.")
+        XCTAssertNil(card().custom("1m").setup)
+        XCTAssertEqual(card().custom("lots").problem, ContextSizes.howToType)
+        XCTAssertEqual(card(max: 1_048_576).custom("1m").setup?.context, 1_048_576)
+    }
+
+    func testTheFitQuestionOnAMacOffersOnlyPacking() {
+        // 128K needs 24.5 GB and 21 GB is free. Packed (q8_0) it needs 17 GB.
+        let big = card(context: 131072)
+        let question = big.sizeView.question
+        XCTAssertEqual(question?.title, "128K is 3.5 GB too big for this Mac's memory. How should it fit?")
+        XCTAssertEqual(question?.options.map(\.title), ["Pack the conversation tighter"], "memory is shared, so there is no system memory to put it in")
+        XCTAssertEqual(question?.options.first?.detail, "Fits in this Mac's memory at full speed. Very long sessions can lose a little accuracy.")
+        XCTAssertEqual(question?.options.first?.kv, "q8_0"); XCTAssertEqual(question?.options.first?.selected, false)
+        XCTAssertEqual(big.sizeView.lines[1], CardLine(.caution, "Too big for this Mac's memory"))
+
+        var packed = big
+        packed.setup = big.answering("q8_0")
+        XCTAssertEqual(packed.setup, CardSetup(context: 131072, cache: CachePlan(kv: "q8_0")))
+        XCTAssertEqual(packed.sizeView.question?.options.first?.selected, true, "the answer shows, and can be taken back")
+        XCTAssertEqual(packed.sizeView.lines[2], CardLine(.good, "17.0 of 24.0 GB memory"), "the headline lines follow the answer at once")
+        XCTAssertNotEqual(packed.sizeView.lines[1].text, "Too big for this Mac's memory")
+        XCTAssertEqual(packed.bar.map(\.bytes), [3 * gb, 8 * gb + gb / 2, 8 * gb + gb / 2], "and so does the bar")
+        XCTAssertEqual(packed.answering(nil), big.setup)
+        XCTAssertEqual(packed.choosing(65536), CardSetup(context: 65536), "a size that fits is not packed")
+        XCTAssertEqual(packed.buttons.first?.title, "Load model")
+
+        // Still too big however it is packed: no question, and the card says so.
+        let none = card(context: 131072, others: 12)
+        XCTAssertNil(none.sizeView.question)
+        XCTAssertEqual(none.sizeView.lines[1], CardLine(.caution, "Too big for this Mac's memory"))
+        // An engine that can't pack is not offered it.
+        var folder = big; folder.packs = false
+        XCTAssertNil(folder.sizeView.question)
+
+        // The command line prints the same choice.
+        let free = big.memory.reading(stopping: [big.path])
+        XCTAssertEqual(ModelCard.fitChoice(131072, profile: profile(), memory: free, cache: CachePlan(), packs: true),
+                       "128K is 3.5 GB too big for this Mac's memory. Add --kv q8_0 to pack the conversation tighter, which fits.")
+        XCTAssertEqual(ModelCard.fitChoice(131072, profile: profile(), memory: none.memory.reading(stopping: [none.path]), cache: CachePlan(), packs: true),
+                       "Too big for this Mac's memory: 128K needs 12.5 GB more.")
+        XCTAssertNil(ModelCard.fitChoice(65536, profile: profile(), memory: free, cache: CachePlan(), packs: true))
     }
 
     func testFitWordsInLists() {
         let memory = CardMemory(ceiling: 24 * gb, physical: 40 * gb, others: 3 * gb, loaded: [gemma])
         XCTAssertEqual(ContextFit.of(profile(), memory: memory.reading(stopping: [gemma.path])).text, "Up to 64K")
         let none = ContextFit.of(profile(), memory: MemoryReading(freeBytes: Double(4 * gb), totalBytes: Double(40 * gb), label: ""))
-        XCTAssertEqual(none, ContextFit(text: "Spills at 16K", tone: .spills))
+        XCTAssertEqual(none, ContextFit(text: "Spills at \(ModelMemory.label(ContextSizes.codingFloor()))", tone: .spills), "the coding floor is the least worth loading")
         let now = CardMemory.now(loaded: [gemma], ceiling: 24 * gb, available: 12 * gb, physical: 40 * gb)
         XCTAssertEqual(now.others, 6 * gb, "what is neither available nor Mason's")
         XCTAssertEqual(now.free(stopping: [gemma.path]), 18 * gb)

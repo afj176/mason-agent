@@ -100,6 +100,8 @@ public sealed class FitHistory
 public sealed record ModelLaunchOptions(int ContextTokens=2048)
 {
     public CachePlan Cache { get; init; } = new();
+    /// <summary>Placed by hand in the terminal (--kv, --gpu-layers or cpu) instead of by Mason.</summary>
+    public bool ByHand { get; init; }
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");
@@ -107,17 +109,19 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
 }
 public sealed record LaunchPreset(int Context, bool Gpu, CachePlan? Cache = null)
 {
+    /// <summary>Placed by hand in the terminal (--kv, --gpu-layers or cpu). Mason places every other setup itself.</summary>
+    public bool ByHand { get; init; }
     static string FilePath(string home, string model) => Path.Combine(home,"model-setups",Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(model).ToUpperInvariant())))+".json");
     public static LaunchPreset? Read(string home, string model)
     {
         try { var path=FilePath(home,model);return File.Exists(path)?JsonSerializer.Deserialize<LaunchPreset>(File.ReadAllText(path)):null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
-    public static void Save(string home, string model, int context, bool gpu, CachePlan? cache = null)
+    public static void Save(string home, string model, int context, bool gpu, CachePlan? cache = null, bool byHand = false)
     {
         var path=FilePath(home,model);
         var temp=path+"."+Guid.NewGuid().ToString("N");
-        try { Directory.CreateDirectory(Path.GetDirectoryName(path)!);File.WriteAllText(temp,JsonSerializer.Serialize(new LaunchPreset(context,gpu,cache)));File.Move(temp,path,true); }
+        try { Directory.CreateDirectory(Path.GetDirectoryName(path)!);File.WriteAllText(temp,JsonSerializer.Serialize(new LaunchPreset(context,gpu,cache){ByHand=byHand}));File.Move(temp,path,true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Debug.WriteLine(e); }
     }
 }
@@ -205,15 +209,15 @@ public static class ModelMemory
             if(weights<=0 || weights>1e15)throw new InvalidDataException();
             var layers=Number(c,"num_hidden_layers",Number(c,"n_layer"));var heads=Number(c,"num_attention_heads",Number(c,"n_head"));var hidden=Number(c,"hidden_size",Number(c,"n_embd"));
             var kvHeads=Number(c,"num_key_value_heads",heads);var headDim=Number(c,"head_dim",heads>0?hidden/heads:0);
-            int capacity=(int)Math.Clamp(Number(c,"max_position_embeddings",Number(c,"n_positions",4096)),64,int.MaxValue);
+            var positions=Number(c,"max_position_embeddings",Number(c,"n_positions"));bool positionsDeclared=positions>=64;int capacity=positionsDeclared?(int)Math.Min(positions,int.MaxValue):0;
             if(layers<=0 || layers>1000 || heads<=0 || heads>1024 || kvHeads<=0 || kvHeads>heads || headDim<=0 || headDim>8192 || hidden<=0 || hidden>1_000_000 || Number(c,"vocab_size")>1_000_000 || Number(c,"intermediate_size")>10_000_000 || new[]{layers,heads,kvHeads,headDim,hidden}.Any(x=>x!=Math.Floor(x)))return Unknown("Attention geometry is missing or outside the supported estimate.");
             var workspace=GiB*.75;
             if(ModelAdapters.IsQuantized(model))workspace+=Math.Max(hidden*Number(c,"intermediate_size",hidden*4)*4,GiB*.25);
-            return new(weights,2*layers*kvHeads*headDim*2,workspace,capacity,"Tensor headers, FP16/BF16 activations and full-context KV cache"+(ModelAdapters.IsQuantized(model)?"; packed weights plus temporary dequantization":""),WorkspacePerToken:hidden*12+Number(c,"vocab_size")*4);
+            return new(weights,2*layers*kvHeads*headDim*2,workspace,capacity,"Tensor headers, FP16/BF16 activations and full-context KV cache"+(ModelAdapters.IsQuantized(model)?"; packed weights plus temporary dequantization":""),WorkspacePerToken:hidden*12+Number(c,"vocab_size")*4,ContextDeclared:positionsDeclared);
         }
         catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException or OverflowException){return Unknown("Model metadata could not be read safely. Check files and compatibility; no fit claim is made.");}
     }
-    static ModelMemoryProfile Unknown(string why)=>new(0,0,0,4096,"",why,ContextDeclared:false);
+    static ModelMemoryProfile Unknown(string why)=>new(0,0,0,0,"",why,ContextDeclared:false);
     static JsonDocument ReadJson(string file,long max){using var stream=File.OpenRead(file);if(stream.Length>max)throw new InvalidDataException();return JsonDocument.Parse(stream);}
     static double Number(JsonElement value,string key,double fallback=0)=>value.TryGetProperty(key,out var n)&&n.ValueKind==JsonValueKind.Number&&n.TryGetDouble(out var d)&&double.IsFinite(d)&&d>=0?d:fallback;
     static string String(JsonElement value,string key)=>value.TryGetProperty(key,out var s)&&s.ValueKind==JsonValueKind.String?s.GetString()!:"";
@@ -245,7 +249,7 @@ public static class ModelMemory
             var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
         var architecture=values.GetValueOrDefault("general.architecture") as string??"";
         bool contextDeclared=values.TryGetValue(architecture+".context_length",out var declared)&&declared is not string and not bool&&double.IsFinite(Convert.ToDouble(declared))&&Convert.ToDouble(declared)>=64;
-        int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):4096;
+        int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):0;
         // The weights are still known when the context cost is not, so a lower bound can be compared with free memory.
         ModelMemoryProfile Unavailable(string why)=>Unknown(why) with {MaxContext=capacity,ContextDeclared=contextDeclared,WeightBytes=SplitBytes(file,input.Length)};
         double N(string key,double fallback=0){var v=values.GetValueOrDefault(architecture+"."+key);if(v==null || v is string or bool or double[])return fallback;var n=Convert.ToDouble(v);return double.IsFinite(n)&&n>0?n:fallback;}
@@ -306,7 +310,7 @@ public static class ModelMemory
             double window = N("attention.sliding_window");
             double localKey = N("attention.key_length_swa", keyLength), localValue = N("attention.value_length_swa", valueLength);
             if (mask?.Length != count || kvList?.Length != count || begin < 0 || end <= begin || end > count ||
-                repeats < 1 || repeats > 64 || window < 1 || window > 1048576 ||
+                repeats < 1 || repeats > 64 || window < 1 || window > int.MaxValue ||
                 new[] { begin, end, repeats, window, keyLength, valueLength, localKey, localValue }.Any(n => n != Math.Floor(n)) ||
                 new[] { keyLength, valueLength, localKey, localValue }.Any(n => n <= 0 || n > 8192)) return null;
             double globalBytes = 0, windowBytes = 0;
@@ -381,7 +385,7 @@ public static class ModelMemory
         if(profile==null)return new("Estimate unavailable","Scan the library to read model metadata.");
         bool estimated=profile.Unknown==null;
         if(!estimated && profile.WeightBytes<=0)return new("Estimate unavailable",profile.Unknown!);
-        var tokens=Math.Min(context,profile.MaxContext);var cache=profile.KvBytesPerToken*tokens;
+        var tokens=profile is {ContextDeclared:true,MaxContext:>0}?Math.Min(context,profile.MaxContext):context;var cache=profile.KvBytesPerToken*tokens;
         var workspace=profile.WorkspaceBytes+profile.WorkspacePerToken*tokens;
         double low=estimated?(profile.WeightBytes+cache+workspace)/GiB:profile.WeightBytes/GiB;
         double high=estimated?(profile.WeightBytes*1.12+cache*1.15+workspace*1.5)/GiB:low;
@@ -400,28 +404,6 @@ public static class ModelMemory
         string state=high+reserve<=free?ModelFit.Fits:low<=free?ModelFit.Tight:ModelFit.TooLarge;
         return new(state,$"{range} {free:0.0} GiB free. Suggested reserve {reserve:0.0} GiB.",low,high,free,reserve);
     }
-    /// <summary>The suggested start (B5, harness-speed §4): the largest ladder step that likely fits, up to the model's
-    /// declared maximum and at most <see cref="ModelLadder.SuggestedMax"/>; the agent needs at least 16K. A size the model
-    /// already ran at counts by what happened there (<paramref name="record"/>). Smaller sizes are "too small for the
-    /// agent" unless the record shows a run there that did not run out of room. The user's own choice always wins.</summary>
-    public static (bool Gpu,int Context,string Text) Recommend(ModelMemoryProfile? profile,GpuSample? sample,Mason.Code.ModelRecord? record=null)
-    {
-        var steps=ModelLadder.Steps(profile);
-        var assessments = steps.ToDictionary(t => t, t => Assess(profile, sample, t).State);
-        bool? Fits(int tokens)=>assessments[tokens] switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
-        var (pick,known)=ModelLadder.Suggest(steps,Fits,record,measured:profile is {Unknown:not null,WeightBytes:>0}, exceedsMemory:t=>assessments[t]==ModelFit.TooLarge || profile?.History != null && assessments[t]==ModelFit.Tight);
-        if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
-        // No size of at least 16K is known to fit on the GPU.
-        int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();
-        string small=floor<Mason.Code.ModelRecords.AgentMinimumContext&&!Mason.Code.ContextAdvice.Usable(floor,record)?" · "+Mason.Code.ContextAdvice.TooSmall:"";
-        var fit=Assess(profile,sample,floor);
-        if(fit.State==ModelFit.TooLarge)return (false,floor,(fit.Estimated?"Suggested: CPU · GPU headroom is limited":"Suggested: CPU · weights exceed free memory")+small);
-        if(fit.State==ModelFit.Tight)return (false,floor,"Suggested: CPU · GPU headroom is limited"+small);
-        if(pick==null && floor>=Mason.Code.ModelRecords.AgentMinimumContext)
-            return (false,floor,"No reliable GPU context in the run history. Review the model or try CPU.");
-        if(fit.State==ModelFit.Fits)return (true,floor,$"Suggested: {ModelLadder.Label(floor)} on GPU · likely fits"+small);
-        return (true,floor,$"Suggested starting point: GPU · {ModelLadder.Label(floor)} · {Mason.Code.ContextAdvice.MeasuredWhenStarted}"+small);
-    }
 }
 
 public enum FitTone{Fits,Tight,TooLarge,Muted}
@@ -429,41 +411,21 @@ public enum FitTone{Fits,Tight,TooLarge,Muted}
 /// <summary>The context sizes offered for a model and the words shown for each fit, shared by the Library panel and the CLI.</summary>
 public static class ModelLadder
 {
-    static readonly int[] Candidates=[2048,4096,8192,16384,32768,65536,131072,262144];
-    /// <summary>The largest context Mason suggests by itself (harness-speed §4). A larger one is the user's choice.</summary>
-    public const int SuggestedMax=131072;
-    /// <summary>The size to suggest: the largest usable size up to <see cref="SuggestedMax"/> that fits (<paramref name="fits"/>
-    /// null: unknown). A recorded start at a size counts as fitting, a recorded failure to start as not fitting. When nothing
-    /// is known to fit, the smallest size the agent can use, to be measured when started.</summary>
-    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null,bool measured=false,Func<int,bool>? exceedsMemory=null)
-        => Mason.Code.ContextAdvice.Suggest(sizes,fits,record,measured,exceedsMemory);
-    /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to this.</summary>
-    public const int StepDownFloor=32768;
-    /// <summary>The size to try after a start at <paramref name="tokens"/> ran out of memory: half, at least 32K; null at 32K or below.</summary>
-    public static int? StepDown(int tokens)=>tokens>StepDownFloor?Math.Max(StepDownFloor,tokens/2):null;
+    /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to the coding floor:
+    /// null at the floor or below.</summary>
+    public static int? StepDown(int tokens){int floor=Mason.Code.ContextSizes.CodingFloor();return tokens>floor?Math.Max(floor,tokens/2):null;}
     /// <summary>Whether a start failed for memory (out-of-memory or failed to allocate in the runtime log, in Mason's words or llama.cpp's).</summary>
     public static bool OutOfMemory(string message)=>message.StartsWith("Not enough GPU memory",StringComparison.Ordinal) || System.Text.RegularExpressions.Regex.IsMatch(message,@"(?i)out of memory|failed to allocate|cudaMalloc failed|ErrorOutOfDeviceMemory");
     /// <summary>What a start that stepped down says: "Started at 64K: 128K did not fit in the graphics card's memory."</summary>
     public static string StartedNote(int started,int asked)=>$"Started at {Label(started)}: {Label(asked)} did not fit in the graphics card's memory.";
-    /// <summary>Up to six context sizes: powers of two up to the declared capacity (32K when none is declared), plus the capacity itself when it is not one of them.</summary>
-    public static int[] Steps(ModelMemoryProfile? profile)
-    {
-        bool declared=profile is {ContextDeclared:true};
-        int max=declared?profile!.MaxContext:32768;
-        var steps=Candidates.Where(c=>c<=max).ToList();
-        if(steps.Count==0)steps.Add(Math.Max(64,max));
-        else if(declared&&max>steps[^1])steps.Add(max);
-        return steps.Skip(Math.Max(0,steps.Count-6)).ToArray();
-    }
-    /// <summary>"16K" for 16,384; a capacity in whole thousands reads in thousands, so 128,000 is "128K" (not 125K).</summary>
-    public static string Label(int tokens)=>tokens<1000?tokens.ToString():tokens%1000==0?$"{tokens/1000}K":$"{Math.Round(tokens/1024.0):0}K";
-    /// <summary>Reads 16384, 16k or 16K. Returns null for anything else.</summary>
-    public static int? Parse(string text)
-    {
-        text=text.Trim();
-        if(text.EndsWith("k",StringComparison.OrdinalIgnoreCase)&&int.TryParse(text[..^1],out var k)&&k>0&&k<=1024)return k*1024;
-        return int.TryParse(text,out var n)&&n>=512?n:null;
-    }
+    /// <summary>The model's declared context, or null when its file declares none.</summary>
+    public static int? Declared(ModelMemoryProfile? profile)=>profile is {ContextDeclared:true,MaxContext:>0}?profile.MaxContext:null;
+    /// <summary>Every size the model offers (<see cref="Mason.Code.ContextSizes.Ladder"/>).</summary>
+    public static int[] Steps(ModelMemoryProfile? profile)=>Mason.Code.ContextSizes.Ladder(Declared(profile));
+    /// <summary>"16K", "128K", "1M" (<see cref="Mason.Code.ContextSizes.Label"/>).</summary>
+    public static string Label(int tokens)=>Mason.Code.ContextSizes.Label(tokens);
+    /// <summary>Reads 16384, 16k or 1m (<see cref="Mason.Code.ContextSizes.Parse"/>).</summary>
+    public static int? Parse(string text)=>Mason.Code.ContextSizes.Parse(text);
     public static FitTone Tone(ModelFit fit)=>fit.State switch{ModelFit.Fits=>FitTone.Fits,ModelFit.Tight=>FitTone.Tight,ModelFit.TooLarge=>FitTone.TooLarge,_=>FitTone.Muted};
     /// <summary>The memory shown under a step: the low estimate, the weights as a lower bound, or a dash.</summary>
     public static string Memory(ModelFit fit)=>fit.LowGiB is not {} low?"— GiB":fit.Estimated?$"{low:0.0} GiB":$"{low:0.0}+ GiB";

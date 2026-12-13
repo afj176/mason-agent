@@ -167,7 +167,7 @@ final class RunFixesTests: XCTestCase {
         let unknown = ModelMemory.unknown(ModelMemory.unsupportedArchitecture, weights: 9 * ModelMemory.gib, maxContext: 1_048_576, declared: true, architecture: "qwen4exp")
         let memory = MemoryReading(freeBytes: 24 * ModelMemory.gib, totalBytes: 32 * ModelMemory.gib, label: "Graphics card")
         let steps = ModelMemory.allSteps(unknown)
-        XCTAssertEqual(ContextAdvice.suggest(steps, profile: unknown, memory: memory, record: nil), 131072, "the largest size up to 128K not recorded as failing")
+        XCTAssertEqual(ContextAdvice.suggest(steps, profile: unknown, memory: memory, record: nil), 131072, "the largest size its weights leave room for, not recorded as failing")
 
         var record = ModelRecord(name: "Qwen4")
         var started = ModelRecord.Context(); started.starts = 1; started.memoryGiB = 9.9
@@ -185,12 +185,13 @@ final class RunFixesTests: XCTestCase {
         var known = ModelMemoryProfile(weightBytes: 9 * ModelMemory.gib, kvBytesPerToken: 10 * 2 * 512 * 2, workspaceBytes: 1.25 * ModelMemory.gib, maxContext: 1_048_576, architecture: "qwen4exp")
         known.basis = "Estimated from the GGUF header"
         var onlySmall = ModelRecord(name: "Qwen4"); onlySmall.contexts["32768"] = started
-        XCTAssertEqual(ContextAdvice.suggest(ModelMemory.allSteps(known), profile: known, memory: memory, record: onlySmall), 131072)
+        XCTAssertEqual(ContextAdvice.suggest(ModelMemory.allSteps(known), profile: known, memory: memory, record: onlySmall), 262144, "past 128K when it fits")
 
         // Starting again smaller, and what is said.
-        XCTAssertEqual(ContextStart.smaller(than: 131072), 65536)
-        XCTAssertEqual(ContextStart.smaller(than: 65536), 32768)
-        XCTAssertNil(ContextStart.smaller(than: 32768), "down to 32K and no further")
+        let floor = ContextSizes.codingFloor()
+        XCTAssertEqual(ContextStart.smaller(than: 1_048_576), 524288)
+        XCTAssertEqual(ContextStart.smaller(than: floor * 2), floor)
+        XCTAssertNil(ContextStart.smaller(than: floor), "down to the coding floor and no further")
         XCTAssertEqual(ContextStart.steppedDown(started: 65536, failed: 131072), "Started at 64K: 128K did not fit in the graphics card's memory.")
         XCTAssertTrue(ContextStart.outOfMemory(ModelReadiness.failure(log: "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 12 GiB: cudaMalloc failed: out of memory", managed: true, neededBytes: nil, freeBytes: nil)))
         XCTAssertFalse(ContextStart.outOfMemory(MasonError("llama.cpp stopped while loading: bad file")))

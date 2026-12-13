@@ -38,7 +38,7 @@ static class ModelAbilityChecks
             "Inkling's chips: Reads images · Reads video · Calls tools · Reasoning without none · Up to 1M context · 27.3B parameters: " + string.Join(" · ", inkling.Chips()));
         check(ModelDeclaration.Tokens(262144) == "262K" && ModelDeclaration.SourceLabel("server") == "Declared by the model file and llama.cpp" && ModelDeclaration.SourceLabel("card") == "Declared by its model card"
               && ModelDeclaration.SourceLabel("name") == "Guessed from the file name" && ModelDeclaration.SourceLabel("") == "Not declared",
-            "262,144 tokens read Up to 262K; each group is labelled with its source, and a name guess says so");
+            "262,144 tokens count as 262K and a context of that size reads Up to 256K (one label for sizes); each group is labelled with its source, and a name guess says so");
         var empty = ModelDeclaration.FromLlamaCpp("{}", null);
         check(empty.Vision == null && empty.ToolCalls == null && empty.Chips().Length == 0 && !empty.ImagesDeclared, "a server that declares nothing is not declared, never \"no\"");
         var ollama = ModelDeclaration.FromOllama("""{"capabilities":["completion","vision","tools"],"model_info":{"general.architecture":"gemma3","general.parameter_count":4300000000,"gemma3.context_length":131072}}""");
@@ -82,8 +82,8 @@ static class ModelAbilityChecks
             """;
         var hub = ModelDeclaration.FromHub(hubEntry);
         check(hub.Source == "hub" && hub.Parameters == 27320697856 && hub.TrainContext == 262144 && hub.Architecture == "qwen35" && hub.ToolCalls == true && hub.Thinks == true && hub.ReadsImages
-              && hub.Chips().SequenceEqual(["Reads images", "Calls tools", "Reasoning", "Up to 262K context", "27.3B parameters", "Card: vision"]) && ModelDeclaration.SourceLabel("hub") == "Declared by its Hugging Face entry",
-            "a Hugging Face entry declares before download: 27.3B parameters, Up to 262K context, tools and reasoning from its template, image input from its pipeline tag: " + string.Join(" · ", hub.Chips()));
+              && hub.Chips().SequenceEqual(["Reads images", "Calls tools", "Reasoning", "Up to 256K context", "27.3B parameters", "Card: vision"]) && ModelDeclaration.SourceLabel("hub") == "Declared by its Hugging Face entry",
+            "a Hugging Face entry declares before download: 27.3B parameters, Up to 256K context, tools and reasoning from its template, image input from its pipeline tag: " + string.Join(" · ", hub.Chips()));
         var plain = ModelDeclaration.FromHub("""{"id":"a/b","pipeline_tag":"any-to-any","tags":["audio","speech"]}""");
         check(plain.Audio == true && plain.ReadsImages && plain.ToolCalls == null && plain.Parameters == null, "any-to-any with audio tags reads audio too; with no gguf block nothing else is declared");
 
@@ -165,14 +165,16 @@ static class ModelAbilityChecks
 
         // ---- B5 context suggestion ---------------------------------------------------------------------------------------
         int[] sizes = [4096, 8192, 16384, 32768, 65536];
-        check(ContextAdvice.Suggest(sizes, t => t <= 32768) == (32768, true), "32K is suggested when it fits");
-        check(ContextAdvice.Suggest(sizes, t => t <= 16384) == (16384, true), "else the largest size of at least 16K that fits");
-        check(ContextAdvice.Suggest(sizes, t => t <= 8192) == (null, false), "nothing is suggested from sizes below 16K that merely fit");
-        check(ContextAdvice.Suggest(sizes, _ => null) == (16384, false), "with no memory reading the agent minimum is suggested, to be measured when started");
+        int floor = ContextSizes.CodingFloor(); string estimate = "8.0–9.1 GiB estimated";
+        (int, BestFitKind) Fit(Func<int, bool> fits, ModelRecord? r = null) => ContextSizes.BestFit(sizes, fits, t => ContextSizes.Enough(t, r, 16384), 16384);
+        check(Fit(t => t <= 32768) == (32768, BestFitKind.Coding), "32K is the best fit when it fits");
+        check(Fit(t => t <= 16384) == (16384, BestFitKind.Coding), "else the largest size that is enough for coding and fits");
+        check(Fit(t => t <= 8192) == (8192, BestFitKind.Fits), "with no size that is enough for coding, the largest that fits");
+        check(Fit(_ => false) == (16384, BestFitKind.Overflows), "with nothing known to fit, the coding floor");
         var small = new ModelRecord { Contexts = { ["8192"] = new() { Runs = 2, RanOutOfRoom = 0 } } };
-        check(ContextAdvice.Suggest(sizes, t => t <= 8192, small) == (8192, true) && ContextAdvice.Note(8192, small, null).StartsWith("worked in 2 runs") && ContextAdvice.Note(4096, small, "3.1–3.6 GiB estimated") == "too small for the agent",
-            "below 16K is too small for the agent unless the record shows a run there that did not run out of room");
-        check(ContextAdvice.Note(65536, null, null) == "memory measured when started" && ContextAdvice.Note(32768, null, "8.0–9.1 GiB estimated") == "8.0–9.1 GiB estimated"
+        check(Fit(t => t <= 8192, small) == (8192, BestFitKind.Coding) && ContextAdvice.Note(8192, small, null).StartsWith("worked in 2 runs") && ContextAdvice.Note(floor / 2, null, "3.1–3.6 GiB estimated") == "short chats only" && ContextAdvice.Usable(floor, null),
+            "below the coding floor is for short chats only unless the record shows runs finishing there");
+        check(ContextAdvice.Note(floor, null, null) == "memory measured when started" && ContextAdvice.Note(floor, null, estimate) == estimate
               && ContextAdvice.Note(32768, record, "8.0–9.1 GiB estimated") == "worked in 1 run · peak 31.0K · ran out of room in 8 runs",
             "each size shows its record first, then a real estimate, then \"memory measured when started\"");
         var worked = new ModelRecord { Contexts = { ["32768"] = new() { Runs = 3, PeakPromptTokens = 21400, MemoryGiB = 18.0 } } };
@@ -181,12 +183,13 @@ static class ModelAbilityChecks
         var sample = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 4070", 10, 12288, 12288 - 8.2 * 1024, 8.2 * 1024)], [], null, null);
         var seven = new ModelMemoryProfile(4.36 * 1073741824, 57344, .75 * 1073741824, 32768, "test");
         var busy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "Busy", 10, 12288, 12288, 0)], [], null, null);
-        check(!ModelMemory.Recommend(seven, busy, worked).Gpu && PcMemory.From(busy, 32).UsableGiB == 0,
+        (int Tokens, BestFitKind Kind) BestOf(ModelMemoryProfile p, GpuSample s, ModelRecord? r = null) { var whole = new LaunchPreset(0, true, new()); return ModelsCard.Best(ModelsCard.Tiles(p, p, s, t => ModelsCard.Past(r, null, whole, t)), r); }
+        check(BestOf(seven, busy, worked).Kind == BestFitKind.Overflows && ModelsCard.Place(seven, busy, 32768) is { Asks: true } && PcMemory.From(busy, 32).UsableGiB == 0,
             "A past run cannot override zero available GPU memory for either picks or context");
-        check(ModelMemory.Recommend(seven, sample).Context == 16384 && ModelMemory.Recommend(seven, sample, worked) is (true, 32768, _),
-            "the record beats the estimate: 32K is suggested after it worked here, though the estimate calls it tight");
-        var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 8192, "test");
-        check(ModelMemory.Recommend(tiny, sample).Text.EndsWith("too small for the agent"), "a model that holds less than 16K says it is too small for the agent: " + ModelMemory.Recommend(tiny, sample).Text);
+        check(BestOf(seven, sample).Tokens == 16384 && BestOf(seven, sample, worked).Tokens == 32768,
+            "the record beats the estimate: 32K is the best fit after it worked here, though the estimate calls it tight");
+        var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 2048, "test");
+        check(BestOf(tiny, sample) == (2048, floor > 2048 ? BestFitKind.Fits : BestFitKind.Coding) && (floor <= 2048 || ModelsCard.CodingLine(2048, null).Text == "Small for coding. Short chats only."), "a model that holds less than the coding floor says it is small for coding: " + BestOf(tiny, sample));
 
         // ---- live-test fixes: checks wording, names, cache cards ------------------------------------------
         check(ModelNames.FromFile("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf") == "gemma-4-26B-A4B-it · UD-Q4_K_M" && ModelNames.FromFile("Qwen2.5-Coder-7B-Instruct-Q4_K_M-00001-of-00002.gguf") == "Qwen2.5-Coder-7B-Instruct · Q4_K_M"

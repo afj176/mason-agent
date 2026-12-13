@@ -200,7 +200,7 @@ internal sealed partial class Interactive
     {
         var helper = owner.Helpers.LastOrDefault(h => h.ActivityId == activity.Id);
         if (helper == null) return;
-        Term.Line(Term.Paint(Term.Dim, "    ↳ helper · " + Term.Clip(helper.Headline, 60) + " · " + string.Join(", ", helper.Files) + " only · " + (helper.Model.Length > 0 ? helper.Model + " · " : "") + "fresh context " + ModelDeclaration.Tokens(helper.ContextTokens)));
+        Term.Line(Term.Paint(Term.Dim, "    ↳ helper · " + Term.Clip(helper.Headline, 60) + " · " + string.Join(", ", helper.Files) + " only · " + (helper.Model.Length > 0 ? helper.Model + " · " : "") + "fresh context " + ContextSizes.Label(helper.ContextTokens)));
         foreach (var step in helper.Activities)
         {
             var exit = LivePrinter.NonzeroExit(step);

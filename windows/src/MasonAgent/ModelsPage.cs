@@ -4,8 +4,8 @@ using Mason.Code;
 
 namespace Mason;
 
-/// <summary>How a model fits this PC at a 16k context: all on the graphics card with room for 32k or more, just fits at
-/// 16k, split between graphics and system memory, too large, or a tiny file (code-search models).</summary>
+/// <summary>How a model fits this PC: all on the graphics card with room for more than the coding floor, just fits,
+/// split between graphics and system memory, too large, or a tiny file (code-search models).</summary>
 public enum PcFitKind { OnGraphicsCard, JustFits, GraphicsAndMemory, TooLarge, Tiny, Unknown }
 
 /// <summary>This PC as the Models page sizes models: the graphics card's total memory (one adapter), system memory, names.</summary>
@@ -28,7 +28,7 @@ public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName =
 /// <summary>One row of Picks for this PC: a fitting build and the context used to size it.</summary>
 public sealed record PickOption(string Repository, HubVariant Variant, double NeededGiB, PcFitKind Fit, int? Room, bool ToolCalls, bool Thinking)
 {
-    public string Estimate => $"About {NeededGiB:0.0} GB at {ModelsPage.K(Room ?? ModelsPage.PickContext)} context";
+    public string Estimate => $"About {NeededGiB:0.0} GB at {ModelsPage.K(Room ?? ContextSizes.CodingFloor())} context";
     public string Publisher => Repository.Contains('/') ? Repository.Split('/')[0] : "";
     public string Name => Regex.Replace(Repository.Split('/').Last(), "(?i)-GGUF$", "");
     public bool PictureReader => Variant.Files.Any(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase));
@@ -46,8 +46,6 @@ public sealed record PickOption(string Repository, HubVariant Variant, double Ne
 public static class ModelsPage
 {
     public const double GiB = 1073741824d;
-    /// <summary>Picks and fit sentences are sized with this context.</summary>
-    public const int PickContext = 16384;
     // ---- names and sizes -------------------------------------------------------------------------------------------
 
     /// <summary>The model's name from its file, without the quantization and shard suffix: "Qwen4-35B-A3B".</summary>
@@ -130,8 +128,8 @@ public static class ModelsPage
     public static bool DownloadNamed(string repository, string variant, string query) =>
         query.Length == 0 || repository.Contains(query, StringComparison.OrdinalIgnoreCase) || variant.Contains(query, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>"8k", "32k", "128k", "1M".</summary>
-    public static string K(int tokens) => tokens >= 1_000_000 ? (tokens / 1_048_576d).ToString("0.#", CultureInfo.InvariantCulture) + "M" : (tokens / 1024).ToString(CultureInfo.InvariantCulture) + "k";
+    /// <summary>"8K", "32K", "128K", "1M" (<see cref="ContextSizes.Label"/>).</summary>
+    public static string K(int tokens) => ContextSizes.Label(tokens);
     // ---- picks -----------------------------------------------------------------------------------------------------
 
     static readonly System.Text.RegularExpressions.Regex TooSmallQuant = new(@"(?<![A-Z0-9])(IQ[12]_|TQ[12]_|Q[12]_|Q3_K_S(?![A-Z0-9])|IQ3_(XXS|XS|S)(?![A-Z0-9]))",
@@ -143,30 +141,39 @@ public static class ModelsPage
         && !Companion(name) && !Regex.IsMatch(v.Files[0].Path, @"(?i)(^|/)mtp/|(^|/)(draft|eagle)|-draft");
     // Catalog estimates have no file header yet. A small chat file still needs a
     // working buffer and context, even if the Library would classify it as Tiny.
-    static double CatalogNeed(long bytes, int tokens) =>
-        bytes * 1.05 / GiB + .5 + Math.Max(1, bytes * .1 / GiB) * tokens / PickContext;
+    // The context share is a rate, not a size on offer: a gigabyte (or a tenth of the weights) for every CatalogTokens.
+    const double CatalogTokens = 16384;
+    /// <summary>The rough estimate from a file's size alone: the downloads list uses it before there is a file, and the
+    /// card for a file whose header gives no estimate.</summary>
+    public static double CatalogNeed(long bytes, int tokens) =>
+        bytes * 1.05 / GiB + .5 + Math.Max(1, bytes * .1 / GiB) * tokens / CatalogTokens;
 
+    /// <summary>The largest of the model's sizes (<see cref="ContextSizes.Ladder"/>, from the context its card declares)
+    /// whose catalog estimate fits this PC; null when none does.</summary>
     static int? CatalogRoom(long bytes, PcMemory pc, long? cap)
     {
-        foreach (int context in new[] { 32768, PickContext, 8192, 4096 })
-            if ((cap is not > 0 || context <= cap) && CatalogNeed(bytes, context) <= pc.PickBudgetGiB) return context;
+        foreach (int context in ContextSizes.Ladder(cap).Reverse())
+            if (CatalogNeed(bytes, context) <= pc.PickBudgetGiB) return context;
         return null;
     }
+    /// <summary>A pick is ranked by whether it reaches the coding floor, not by how far past it it goes.</summary>
+    static int Reach(int? room) => Math.Min(ContextSizes.CodingFloor(), room ?? 0);
 
     public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc, long? cap = null) =>
         variants.Where(Weights).Where(v => !BelowPickFloor(v))
             .Select(v => (Variant: v, Room: CatalogRoom(v.Bytes, pc, cap), Quality: Array.IndexOf(QuickSetup.QualityOrder, QuickSetup.Quant(v.Name))))
-            .Where(v => v.Room != null).OrderByDescending(v => Math.Min(PickContext, v.Room!.Value))
+            .Where(v => v.Room != null).OrderByDescending(v => Reach(v.Room))
             .ThenBy(v => v.Quality < 0 ? int.MaxValue : v.Quality).ThenByDescending(v => v.Variant.Bytes)
             .Select(v => v.Variant).FirstOrDefault();
 
     public static PickOption Option(string repository, HubVariant variant, PcMemory pc, ModelDeclaration? declared)
     {
         var room = CatalogRoom(variant.Bytes, pc, declared?.TrainContext);
-        var needed = CatalogNeed(variant.Bytes, room ?? 4096);
+        int floor = ContextSizes.CodingFloor();
+        var needed = CatalogNeed(variant.Bytes, room ?? ContextSizes.Ladder(declared?.TrainContext).First());
         var fit = room switch
         {
-            >= 32768 => PcFitKind.OnGraphicsCard,
+            { } more when more > floor => PcFitKind.OnGraphicsCard,
             > 0 => PcFitKind.JustFits,
             _ => pc.UsableGiB is double gpu && needed <= gpu + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge
         };
@@ -186,7 +193,7 @@ public static class ModelsPage
     {
         var eligible = found.Where(m => !m.Gated && m.Format == "GGUF" && m.Role is AgentRole.Implementer or AgentRole.Vision
                 && (m.Declared?.ToolCalls != null || m.HasChatTemplate || m.Tags.Contains("conversational"))
-                && m.Declared?.TrainContext is not (> 0 and < 4096) && ModelDeclaration.Specialty(m.Task, m.Tags) == null
+                && !(m.Declared?.TrainContext is > 0 and var holds && holds < ContextSizes.InstructionTokens()) && ModelDeclaration.Specialty(m.Task, m.Tags) == null
                 && !Regex.IsMatch(m.Name, @"(?i)embed|rerank|ocr|^bge-|^mtp-|^eagle|draft"))
             .OrderByDescending(m => m.Downloads).ThenBy(m => m.Id, StringComparer.Ordinal)
             .DistinctBy(m => Regex.Replace(m.Name.ToLowerInvariant(), @"^([^_]+)_(?=\1)|[-_]gguf$", "")).ToArray();
@@ -198,7 +205,7 @@ public static class ModelsPage
 
     public static PickOption[] Choose(IEnumerable<PickOption> options) => options
         .Where(o => o.Room != null && o.Fit is PcFitKind.OnGraphicsCard or PcFitKind.JustFits)
-        .OrderByDescending(o => o.ToolCalls).ThenByDescending(o => Math.Min(PickContext, o.Room!.Value))
+        .OrderByDescending(o => o.ToolCalls).ThenByDescending(o => Reach(o.Room))
         .ThenByDescending(o => o.OwnRecord).ThenByDescending(o => o.Downloads).ThenBy(o => o.Repository, StringComparer.Ordinal)
         .DistinctBy(o => o.Repository, StringComparer.OrdinalIgnoreCase).ToArray();
 
@@ -276,7 +283,7 @@ public static class ModelsPage
     /// <summary>The largest context size the model has run at here, or null.</summary>
     public static int? ProvenContext(ModelRecord? record) => record?.Contexts.Where(c => c.Value.Runs > c.Value.RanOutOfRoom).Select(c => int.TryParse(c.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var t) ? (int?)Math.Max(t, c.Value.PeakPromptTokens) : null).Max();
 
-    public const string PicksFootnote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
+    public static string PicksFootnote => $"Mason favors declared tool calls, room for {K(ContextSizes.CodingFloor())} context and models that worked well here. Below {K(ContextSizes.CodingFloor())}, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
     public const string TestCaption = "The same small task each time: fix a small chores page until Mason's 4 browser scenarios pass. Runs on this PC; nothing leaves it.";
 
     // ---- the coding test row ---------------------------------------------------------------------------------------

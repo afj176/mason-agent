@@ -1,0 +1,117 @@
+// Sizes, best fit and the coding floor (docs/design/models-page.md): one function for each rule, called by the Models
+// card, the title bar's list, the Files table, downloads and picks, and `/models`. Nothing here is a fixed list of
+// sizes: the sizes come from the model (ladder_steps and context_label in model_memory), the coding floor is measured,
+// and the best fit has no ceiling of its own.
+#pragma once
+#include "abilities.hpp"
+#include "model_memory.hpp"
+
+namespace mason::sizes {
+
+// ---- the coding floor -------------------------------------------------------------------------------------------
+
+/// About how many tokens Mason's own instructions and tool descriptions for a code session take: the system prompt
+/// and the tool definitions a new session is sent, counted the way the context meter counts (four characters a token).
+int instructions_tokens();
+/// The floor for an instructions size: four times it, rounded up to the next size (they double from 2K).
+int coding_floor(int instructions);
+/// The coding floor here: coding_floor(instructions_tokens()), measured once.
+int coding_floor();
+/// The one rule for "enough for coding". Mason's record at this size decides when it has coding runs there: enough
+/// when most of them finished without running out of room, too small when they mostly ran out. Without runs, a size
+/// of at least the coding floor is enough.
+bool enough_for_coding(int tokens, const ModelRecord* record);
+
+// ---- what fits --------------------------------------------------------------------------------------------------
+
+/// What a size takes where the model runs, in GiB: the lower estimate, or rough_need when the file says too little.
+double need_gib(const MemoryProfile& profile, const MemoryReading& memory, int tokens);
+/// Mason started the model at this size here: a start kept for these settings, or (for a profile not yet narrowed to
+/// settings) the model's record.
+bool started_here(const MemoryProfile& profile, int tokens, const ModelRecord* record);
+/// The one rule for "sits wholly in this memory": known (it started here and is not too large for what is free now)
+/// or estimated (the upper estimate and the reserve fit). A size whose only record is a failed start does not.
+/// The one judge of fit. Fits: known (it started here) or estimated to fit with the reserve. JustFits: the lower
+/// estimate fits but leaves no reserve. Never tighter for a size than for a larger one.
+enum class Verdict { Fits, JustFits, TooBig, Unread };
+Verdict judge(const MemoryProfile& profile, const MemoryReading& memory, int tokens, const ModelRecord* record);
+bool sits_wholly(const MemoryProfile& profile, const MemoryReading& memory, int tokens, const ModelRecord* record);
+/// How much too big a size is for the memory, in GiB: the upper estimate and the reserve, less what is free. Never
+/// less than 0.1, so nothing is ever "0.0 GB too big".
+
+struct BestFit {
+    int context = 0;
+    /// It sits wholly in the memory read (graphics memory, or system memory on a computer without a card).
+    bool whole = false;
+    /// Without a graphics card Mason can read: it runs on the processor.
+    bool processor = false;
+    /// "largest that fits the graphics card", "ran here before", "memory is measured when it loads", …
+    std::string why;
+};
+/// The one rule for the best fit: the largest size that is enough for coding and sits wholly in the memory; with
+/// none, the largest that sits wholly; with none of those either, the coding floor (or all the model holds when that
+/// is less), with the overflow in system memory. It has no ceiling of its own.
+BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
+
+// ---- the chips --------------------------------------------------------------------------------------------------
+
+/// How many sizes the card shows at once.
+constexpr size_t kChips = 4;
+/// The one rule for the chips: the best fit, the size below it, the size above it and the most the model holds.
+/// Duplicates drop out and the nearest remaining sizes fill in. A size chosen elsewhere (All sizes, Custom size)
+/// takes the place of the neighbour nearest to it. `sizes` is ladder_steps, ascending.
+std::vector<int> chips(const std::vector<int>& sizes, int best, int chosen = 0);
+
+// ---- a custom size ----------------------------------------------------------------------------------------------
+
+struct CustomSize {
+    std::optional<int> tokens;
+    /// "NAME holds up to 1M.", or how to type a size.
+    std::string problem;
+};
+/// The one rule for a typed size: `48k`, `200000` or `1m`, refused above what the model declares. A size that reads
+/// the same as the declared one ("1m" for 1,000,000) is the declared one.
+CustomSize custom_size(const std::string& text, const MemoryProfile& profile, const std::string& name);
+
+// ---- placement --------------------------------------------------------------------------------------------------
+
+/// How a size that is too big for graphics memory fits: part in system memory (the default), or the conversation
+/// packed tighter.
+enum class Answer { SystemMemory, Pack };
+struct Placement {
+    int context = 0;
+    bool cpu = false;
+    CachePlan cache{};
+    /// All of it in graphics memory at full accuracy (or in system memory on a computer without a card).
+    bool whole = true;
+    /// Free memory could not be read: it is placed on the card and checked when it loads.
+    bool unread = false;
+    /// It runs on the processor: no card, or not even one layer fits beside what the card already holds.
+    bool processor = false;
+    /// The conversation is packed (cache.kv says how).
+    bool packed = false;
+    bool just = false;     ///< whole, with no reserve left: "Just fits"
+    bool no_room = false;  ///< the part for system memory is more than is free there
+    bool too_big = false;  ///< "Too big for this computer's memory"
+    /// How much too big for the memory, 0 when it fits.
+    double over_gib = 0;
+    /// What "Put N GB in system memory" moves, and what the answer in force moves.
+    double split_gib = 0, moved_gib = 0;
+    /// The layers that stay on the card under "Put N GB in system memory"; 0 when none fits.
+    int split_layers = 0;
+    /// "q8_0" or "q4_0" when packing makes the size fit, else empty: the second answer is offered only then.
+    std::string pack_kv;
+};
+/// The model's profile under a cache and layer choice, with the starts Mason saw at it.
+using Under = std::function<MemoryProfile(const CachePlan&)>;
+/// The one rule for placement. A size that sits wholly goes wholly on the graphics card. One that doesn't keeps the
+/// most layers on the card that fit (by the partial-offload estimate) and puts the rest in system memory, or packs
+/// the conversation (q8_0, then q4_0) when that is the answer and makes it fit. `gguf`: the file can be split and packed.
+Placement place(int context, Answer answer, const Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf);
+
+// ---- the lists' marks -------------------------------------------------------------------------------------------
+
+/// The fit of a model at a glance, for the terminal's list: one mark for each of the chips' sizes and a short note.
+FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, const MemoryReading& memory);
+
+}  // namespace mason::sizes

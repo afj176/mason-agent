@@ -1,7 +1,9 @@
 // What the Models card, the title bar list and `/models` say about a model on this computer (docs/design/models-page.md):
-// its state, the context sizes and the memory each needs, how graphics memory is shared, and the buttons. The rules
-// only; the app and the command line draw them. Sizes come from model_memory's estimates and Mason's own starts.
+// its state, the size in view, the memory bar, the other sizes, how a size that is too big fits, and the buttons. The
+// words only; the app and the command line draw them. The rules behind them (sizes, best fit, the coding floor, the
+// chips and placement) are each one function in model_sizes.
 #pragma once
+#include "model_sizes.hpp"
 #include "models_view.hpp"
 
 namespace mason::model_card {
@@ -14,22 +16,17 @@ struct Settings {
     bool operator==(const Settings& other) const { return context == other.context && cpu == other.cpu && cache.kv == other.cache.kv && cache.layers == other.cache.layers; }
 };
 
-/// One entry of the Run on and Context memory menus.
-struct Choice {
-    std::string key, label, hint;
-};
-/// "gpu", "split", "cpu". Without a graphics card only the processor; Transformers folders don't split.
-std::vector<Choice> run_on(bool gpu, bool can_split);
-/// "f16", "q8_0", "q4_0".
-const std::vector<Choice>& context_memory();
-/// Which Run on choice the settings are. Any layer count chosen in the terminal is a split.
-std::string run_on_key(const Settings& settings);
-/// The settings with another Run on choice: a split puts half of the model's blocks on the graphics card, and keeps a
-/// layer count the user chose in the terminal.
-Settings with_run_on(Settings settings, const std::string& key, int blocks);
+/// What a placement loads the model with.
+Settings settings_of(const sizes::Placement& placed);
+/// Which answer to "How should it fit?" the settings are: packed when the conversation is kept smaller with every
+/// layer on the card, else part in system memory.
+sizes::Answer answer_of(const Settings& settings);
+/// The settings for a size, placed by Mason (sizes::place).
+Settings placed(int context, sizes::Answer answer, const sizes::Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf);
 
-/// The settings a model opens with: the last ones that loaded it, else the suggestion for the memory free now.
-Settings remembered(const LocalModel& model, const MemoryProfile& profile, const MemoryReading& memory, const Preferences& preferences, const ModelRecord* record);
+/// The settings a model opens with: the size and the answer of the last load, placed again for the memory free now
+/// (a model placed by hand in the terminal keeps what was chosen), else the best fit.
+Settings remembered(const LocalModel& model, const sizes::Under& under, const MemoryReading& memory, const Preferences& preferences, const ModelRecord* record);
 /// The profile under these settings, with the starts Mason saw at them.
 MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const Settings& settings, const std::string& runtime, const MemoryReading& memory);
 
@@ -58,18 +55,31 @@ struct Room {
     MemoryReading free_for(const std::string& path) const;
 };
 
-/// The context sizes offered: 16K, 32K, 64K and 128K up to the model's own limit (the limit itself when it lies
-/// between or below them), and the one chosen when it is none of those.
-std::vector<int> contexts(const MemoryProfile& profile, int chosen = 0);
+/// One of the lines under the headline: a tick when it is good news, amber when it costs something.
+struct Line {
+    std::string text;
+    Tone tone = Tone::Good;
+};
 
-struct Tile {
+/// A size and its one line: a chip under "Other sizes", and a row of "All N sizes" (where `need` is shown too).
+struct Chip {
     int tokens = 0;
-    std::string label;    ///< "64K"
-    std::string need;     ///< "19.7 GB", or empty when it can't be estimated
-    std::string verdict;  ///< "Fits", "Tight", "Spills 1.2 GB", "Ran here before", "Checked when it loads"
+    std::string label;  ///< "64K"
+    std::string line;   ///< "Best fit", "Ran here before", "Short chats only", "Fits", "Slower: 1.3 GB too big", "Most this model holds"
+    std::string need;   ///< "23.8 GB"
     Tone tone = Tone::Muted;
-    double share = 0;     ///< of the memory on show, with other apps and the models beside it
-    bool spills = false, chosen = false;
+    bool chosen = false;
+};
+
+/// "How should it fit?": shown only when the chosen size is too big for graphics memory.
+struct Option {
+    sizes::Answer answer;
+    std::string title, hint;
+    bool chosen = false;
+};
+struct Question {
+    std::string title;  ///< "128K is 1.3 GB too big for this card. How should it fit?"
+    std::vector<Option> options;
 };
 
 struct Segment {
@@ -90,27 +100,40 @@ struct Button {
 struct Card {
     State state = State::NotLoaded;
     std::string state_line;
-    std::vector<Tile> tiles;
-    std::string memory_title;  ///< "Graphics memory", or "System memory" without a graphics card
-    std::string memory_note;   ///< "RTX 5090 Laptop · 23.9 GB"
+    /// The size in view: "Best fit for this computer" or "Your choice", "64K context", and the coding, placement and
+    /// memory lines.
+    std::string label, headline;
+    bool best = false;
+    std::vector<Line> lines;
+    /// The memory bar, and the sentence under it: empty when there is nothing to say.
     std::vector<Segment> segments;
     std::string sentence;
+    /// "Coding sessions need 64K or more".
+    std::string floor_note;
+    std::vector<Chip> chips;
+    /// Every size, for "All N sizes"; `all_sizes` is the link's words, empty when the chips already show them all.
+    std::vector<Chip> sizes;
+    std::string all_sizes;
+    std::optional<Question> question;
+    /// "Mason places the model for you and remembers your choice for NAME."
+    std::string remembers;
     std::vector<Button> buttons;
 };
 
-/// The card for one model. `raw` is the model's profile as read; `at` gives it under other settings (`under`).
-/// `running` is set when the model is loaded, with what it was started with. `loading` while it starts.
+/// The card for one model. `at` gives the model's profile under settings (`under`). `running` is set when the model is
+/// loaded, with what it was started with. `loading` while it starts. `record` is Mason's record of its runs, and
+/// `gguf` whether the file can be split between the card and system memory, and its conversation packed.
 Card card(const std::string& name, const std::string& path, const Settings& chosen, const std::function<MemoryProfile(const Settings&)>& at,
-          const std::optional<Settings>& running, bool loading, const Room& room);
+          const std::optional<Settings>& running, bool loading, const Room& room, const ModelRecord* record = nullptr, bool gguf = true);
 
-/// "Up to 64K", "Tight at 16K", "Spills at 16K", "Checked when it loads": the lists' fit for a model with these memory
-/// needs, in `memory` (Room::free_for).
+/// "Up to 64K", "Spills at 32K", "Checked when it loads": the lists' fit for a model with these memory needs, in
+/// `memory` (Room::free_for): its best fit (sizes::best_fit) when that sits wholly in the memory.
 struct Fits {
     std::string text;
     Tone tone = Tone::Muted;
     int context = 0;  ///< the largest size that fits, or 0
 };
-Fits fits(const MemoryProfile& profile, const MemoryReading& memory);
+Fits fits(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record = nullptr);
 
 /// Something a model can or can't do, under its name: "Calls tools", "Thinks", "Reads images", "Can't read images".
 struct Can {
@@ -127,7 +150,7 @@ std::string reads_images(const DeclaredAbilities& declared);
 std::string coding_test(const LocalModel& model, const DeclaredAbilities& declared, const std::optional<models_view::TestRecord>& test);
 
 /// The model Mason offers when the one in use can't read images: one on this computer that declares it and fits at
-/// 16K or more, a loaded one first, then the one with the most room.
+/// a size that is enough for coding, a loaded one first, then the one with the most room.
 struct ImageModel {
     LocalModel model;
     int context = 0;

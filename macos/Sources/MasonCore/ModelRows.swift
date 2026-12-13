@@ -95,8 +95,8 @@ public struct HubRow: Equatable, Identifiable {
     /// The context a file that is not here yet would fit with, from its size alone.
     public static func fit(_ build: HubBuild, extra: Int64, limit: Int?, graphics: Int64, memory: Int64) -> ContextFit {
         switch PickSizing.fit(weights: build.bytes + extra, graphics: graphics, memory: memory, maxContext: limit) {
-        case .fits(let room), .justFits(let room): return ContextFit(text: "Up to \(ModelMemory.label(min(room, 131_072)))", tone: .fits)
-        case .spills: return ContextFit(text: "Spills at 16K", tone: .spills)
+        case .fits(let room), .justFits(let room): return ContextFit(text: "Up to \(ModelMemory.label(room))", tone: .fits)
+        case .spills: return ContextFit(text: "Spills at \(ModelMemory.label(min(ContextSizes.codingFloor(), limit ?? ContextSizes.undeclaredTop)))", tone: .spills)
         case .tooLarge: return ContextFit(text: "Too big for this Mac", tone: .spills)
         }
     }

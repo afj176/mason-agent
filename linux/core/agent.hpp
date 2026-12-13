@@ -217,6 +217,10 @@ public:
     Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit);
 
     static const std::vector<ToolSpec>& tools();
+    /// About how many tokens a new code session's instructions and tool definitions take: the system prompt and the
+    /// tools every step is sent, counted like the context meter (compaction::estimate_tokens). The coding floor is
+    /// four times this (docs/design/models-page.md, sizes::coding_floor).
+    static int instructions_tokens();
     /// Offered only when the user has registered an MCP server, so sessions without one keep a short tool list.
     static const std::vector<ToolSpec>& mcp_tools();
     /// Tools beyond the basic file and shell ones. Which of them a request is offered depends on the session and the project.

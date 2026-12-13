@@ -188,7 +188,6 @@ final class HarnessSpeedTests: XCTestCase {
     func testTheServerReadsPromptsInLargeBatchesAndReusesItsCache() {
         XCTAssertEqual(ModelServer.batchArguments(cpuOnly: false), ["-b", "2048", "-ub", "1024", "--cache-reuse", "256"])
         XCTAssertEqual(ModelServer.batchArguments(cpuOnly: true), ["-b", "2048", "-ub", "512", "--cache-reuse", "256"])
-        XCTAssertEqual(ModelMemory.suggestionCap, 131072)
     }
 
     // MARK: §5 the digest

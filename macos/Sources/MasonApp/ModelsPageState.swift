@@ -60,6 +60,8 @@ final class ModelsPage: ObservableObject {
     @Published var memory = CardMemory.now(loaded: [])
     /// Earlier starts with the settings on the card, for "Ran here before".
     @Published var history: [String: [FitObservation]] = [:]
+    /// Mason's record of each file's starts and runs here, for the coding floor and "Ran here before".
+    @Published var records: [String: ModelRecord] = [:]
     /// The name of the graphics.
     @Published var graphics = ""
     @Published var speed: SpeedReading?
@@ -147,7 +149,15 @@ extension AppModel {
     /// The settings on the card.
     func cardSetup(_ item: LocalModel) -> CardSetup {
         modelsPage.drafts[item.path] ?? loaded.file(item.path)?.setup ?? modelsPage.remembered[item.path]
-            ?? CardSetup(context: min(16384, profile(of: item).capacity))
+            ?? CardSetup(context: min(ContextSizes.codingFloor(), profile(of: item).capacity))
+    }
+
+    /// Custom size: the typed size goes on the card, or the reason it can't ("NAME holds up to 1M.").
+    func useCustomSize(_ item: LocalModel, card: ModelCard, _ text: String) -> String? {
+        let asked = card.custom(text)
+        guard let setup = asked.setup else { return asked.problem ?? ContextSizes.howToType }
+        modelsPage.change(item.path, to: setup)
+        return nil
     }
 
     func changeSetup(_ item: LocalModel, _ change: (inout CardSetup) -> Void) {
@@ -160,11 +170,13 @@ extension AppModel {
 
     func card(_ item: LocalModel) -> ModelCard {
         let setup = cardSetup(item)
-        var profile = setup.cache.configured(profile(of: item))
-        profile.observations = modelsPage.history[historyKey(item, setup)] ?? []
+        // The model's own profile: the card works out what packing the conversation changes.
+        var own = self.profile(of: item)
+        own.observations = modelsPage.history[historyKey(item, setup)] ?? []
         let inUse: (name: String, path: String?)? = endpoint == nil ? nil : (name: modelName, path: server?.modelPath)
         return ModelCard(name: item.displayName, path: item.path, setup: setup, running: loaded.file(item.path)?.setup, inUse: inUse,
-                         loading: startingPath == item.path, memory: modelsPage.memory, profile: profile)
+                         loading: startingPath == item.path, memory: modelsPage.memory, profile: own,
+                         record: modelsPage.records[item.path], graphics: modelsPage.graphics, packs: !item.transformers)
     }
 
     /// What the card needs from files: the settings remembered for the model, and earlier starts with these settings.
@@ -175,6 +187,8 @@ extension AppModel {
             FitObservation.read(FitObservation.file(item, runtime: runtime, cpu: setup.cpu, cache: setup.cache, home: home))
         }.value
         if modelsPage.history[key] != rows { modelsPage.history[key] = rows }
+        let record = await Task.detached { ModelRecords.record(ModelRecords.key(file: item.path), home: home) }.value
+        if modelsPage.records[item.path] != record { modelsPage.records[item.path] = record }
     }
 
     /// A button under the card.

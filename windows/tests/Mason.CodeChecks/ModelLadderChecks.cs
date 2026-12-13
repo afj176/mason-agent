@@ -1,3 +1,4 @@
+using Mason.Code;
 using System.Text;
 using Mason;
 
@@ -57,25 +58,26 @@ internal static class ModelLadderChecks
         LaunchPreset.Save(folder, qwen, 16384, false);
         check(LaunchPreset.Read(folder, qwen) == new LaunchPreset(16384, false) && LaunchPreset.Read(folder, odd) == null,
               "Remembered setup restores compute and context only for the selected model");
-        var suggested = ModelMemory.Recommend(seven, sample);
-        check(suggested is (true, 16384, "Suggested: 16K on GPU · largest likely fit"), "the suggestion is the largest ladder step that likely fits: " + suggested.Text);
+        (int Tokens, BestFitKind Kind) BestOf(ModelMemoryProfile p, GpuSample s, ModelRecord? r = null) { var whole = new LaunchPreset(0, true, new()); return ModelsCard.Best(ModelsCard.Tiles(p, p, s, t => ModelsCard.Past(r, null, whole, t)), r); }
+        var suggested = BestOf(seven, sample);
+        check(suggested.Tokens == 16384, "the best fit is the largest size that likely fits: " + suggested);
         var fit = ModelMemory.Assess(seven, sample, 16384);
         check(ModelLadder.Memory(fit) == "6.0 GiB" && ModelLadder.Detail(fit, 16384, "qwen2", false) == "6.0–7.0 GiB at 16K · 0.6 GiB kept spare. An estimate, not a guarantee." && ModelLadder.Device(sample) == "RTX 4070 · 8.2 GiB free",
             "the ladder cell, fit card and device label read the same numbers");
 
         var big = new ModelMemoryProfile(16.4 * GiB, 0, 0, 32768, "", "This GGUF architecture needs a runtime-specific memory estimate.");
         var bound = ModelMemory.Assess(big, sample, 2048);
-        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && ModelMemory.Recommend(big, sample) is (false, 16384, "Suggested: CPU · weights exceed free memory"),
-            "weights larger than free memory are too large even without a context estimate, and the suggestion is the CPU");
+        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && BestOf(big, sample).Kind == BestFitKind.Overflows && ModelsCard.Place(big, sample, 16384) is { Asks: true },
+            "weights larger than free memory are too large even without a context estimate, and the best fit overflows into system memory");
         var small = big with { WeightBytes = 3 * GiB };
-        check(ModelMemory.Assess(small, sample, 2048).State == ModelFit.Unverified && ModelMemory.Recommend(small, sample) is (true, 32768, "Suggested starting point: GPU · 32K · memory measured when started"),
-            "weights that fit without a context estimate are unverified, not a promise; the largest offered size is suggested and measured when started (run-fixes §3)");
+        check(ModelMemory.Assess(small, sample, 2048).State == ModelFit.Unverified && BestOf(small, sample) == (32768, BestFitKind.Coding) && ModelsCard.Place(small, sample, 32768) is { Asks: false, Setup.Gpu: true } && BestOf(small, null) == (Math.Min(ContextSizes.CodingFloor(), 32768), BestFitKind.Overflows),
+            "weights that fit without a context estimate are judged by the rough estimate from the file's size; with no memory reading nothing is said to fit and the best fit is the coding floor");
         check(ModelLadder.Detail(ModelMemory.Assess(small, sample, 2048), 2048, "lfm3", true).StartsWith("Runs from system RAM."), "the CPU choice explains that system RAM is not checked");
 
         int[] Steps(int max, bool declared = true) => ModelLadder.Steps(new ModelMemoryProfile(1, 1, 1, max, "", ContextDeclared: declared));
         check(Steps(4096, false).SequenceEqual([2048, 4096, 8192, 16384, 32768]) && Steps(40960).SequenceEqual([2048, 4096, 8192, 16384, 32768, 40960]) &&
-              Steps(128000).SequenceEqual([4096, 8192, 16384, 32768, 65536, 128000]) && Steps(262144).SequenceEqual([8192, 16384, 32768, 65536, 131072, 262144]) && Steps(1000).SequenceEqual([1000]),
-            "the ladder offers up to six sizes: powers of two up to the capacity, the capacity itself, 32K when none is declared");
+              Steps(128000).SequenceEqual([2048, 4096, 8192, 16384, 32768, 65536, 128000]) && Steps(262144).SequenceEqual([2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144]) && Steps(1000).SequenceEqual([1000]) && Steps(1048576).Length == 10,
+            "the ladder offers every size: doubling from 2K up to the capacity, the capacity itself, 32K when none is declared");
         check(ModelLadder.Label(16384) == "16K" && ModelLadder.Label(40960) == "40K" && ModelLadder.Label(128000) == "128K" && ModelLadder.Label(131072) == "128K",
             "ladder labels read 16K, 40K and 128K");
         check(ModelLadder.Parse("16k") == 16384 && ModelLadder.Parse("16K") == 16384 && ModelLadder.Parse("16384") == 16384 && ModelLadder.Parse("cpu") == null,
@@ -88,17 +90,17 @@ internal static class ModelLadderChecks
         check(ModelMemory.Read(Gguf(listed)).WorkspaceBytes == .75 * GiB + ModelMemory.ComputeBufferBytes(32000, 3584) && ModelMemory.ComputeBufferBytes(32000, 3584) > .1 * GiB,
             "the token list's length is the vocabulary in the compute buffer, and a 1024-token micro-batch adds real memory");
 
-        // harness-speed §4: the default is the largest step that fits, up to the declared maximum, at most 128K.
+        // The default is the largest size that fits, up to the declared maximum. There is no ceiling of its own.
         var roomy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 5090", 5, 32768, 1024, 31 * 1024)], [], null, null);
         var long7 = new ModelMemoryProfile(4.36 * GiB, 57344 / 4, .75 * GiB, 262144, "test");
-        check(ModelLadder.SuggestedMax == 131072 && ModelMemory.Recommend(long7, roomy) is (true, 131072, "Suggested: 128K on GPU · largest likely fit"),
-            "a model that fits at 256K is suggested 128K, the cap: " + ModelMemory.Recommend(long7, roomy).Text);
-        check(ModelMemory.Recommend(long7 with { MaxContext = 65536 }, roomy).Context == 65536 && ModelMemory.Recommend(long7 with { MaxContext = 40960 }, roomy).Context == 40960,
-            "the declared maximum bounds the suggestion (64K, or an odd 40K capacity)");
-        check(ModelMemory.Recommend(long7, sample).Context == 65536 && ModelLadder.Suggest([16384, 32768, 65536, 131072], t => t <= 65536) == (65536, true),
-            "with less free memory the largest step that still fits is suggested: " + ModelMemory.Recommend(long7, sample).Text);
-        check(ModelLadder.Suggest([16384, 32768, 131072, 262144], _ => null) == (16384, false) && ModelLadder.Suggest([4096, 8192], t => true) == (null, false),
-            "with no memory reading the agent minimum is suggested; sizes below 16K are never suggested by fit alone");
+        check(BestOf(long7, roomy) == (262144, BestFitKind.Coding) && BestOf(long7 with { MaxContext = 1048576 }, roomy).Tokens == 1048576,
+            "a model that fits at 256K, or at 1M, is offered that: " + BestOf(long7, roomy));
+        check(BestOf(long7 with { MaxContext = 65536 }, roomy).Tokens == 65536 && BestOf(long7 with { MaxContext = 40960 }, roomy).Tokens == 40960,
+            "the declared maximum bounds the best fit (64K, or an odd 40K capacity)");
+        check(BestOf(long7, sample).Tokens == 65536 && ContextSizes.BestFit([16384, 32768, 65536, 131072], t => t <= 65536, t => t >= 16384, 16384) == (65536, BestFitKind.Coding),
+            "with less free memory the largest size that still fits is the best fit: " + BestOf(long7, sample));
+        check(ContextSizes.BestFit([16384, 32768, 131072, 262144], _ => false, t => t >= 16384, 16384) == (16384, BestFitKind.Overflows) && ContextSizes.BestFit([4096, 8192], _ => true, t => t >= 16384, 16384) == (8192, BestFitKind.Fits),
+            "with nothing known to fit the best fit is the coding floor; with no size that is enough for coding, the largest that fits");
 
         // harness-speed §4: llama-server batch flags and --cache-reuse.
         var gpuArgs = ModelMemory.ChatBatchArguments(true);

@@ -83,10 +83,10 @@ public sealed partial class MainWindow
                 Row("bartowski/Qwen2.5-Coder-7B-Instruct", "Q5_K_M", 5.7, "Up to 32K", "Leaves room for other apps"), Row("Qwen/Qwen3.5-4B", "Q8_0", 4.8, "Up to 128K", "Small and quick")];
             Press("Choose a model", b => OpenPicker(b, false, "qwen"));
         }));
-        extraCaptures.Add(("models-run-on", () => { Show([], null); Press("Run on"); }));
+        extraCaptures.Add(("models-too-big", () => { Show([], null); cardPath = qwen.Path; setupDrafts[qwen.Path] = PlaceFor(qwen, ModelLadder.Steps(ProfileOf(qwen))[^1], FitChoice.SystemMemory).Setup; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-loading", () => { Show([], null); loadingModel = ink.Path; modelLoad = new(); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-running", () => { var s = Served(coder, 16384); Show([s], s); }));
-        extraCaptures.Add(("models-changed", () => { var s = Served(coder, 16384); Show([s], s); setupDrafts[coder.Path] = ModelsCard.WithMemory(new(32768, true, new()), 1); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-changed", () => { var s = Served(coder, 16384); Show([s], s); setupDrafts[coder.Path] = new(32768, true, new()); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-alongside", () => { var s = Served(lfm, 32768); Show([s], s); cardPath = ocr.Path; setupDrafts[ocr.Path] = new(16384, true, new()); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-both", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); }));
         extraCaptures.Add(("models-both-other", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); cardPath = ocr.Path; ModelsChanged?.Invoke(); }));

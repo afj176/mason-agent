@@ -1371,7 +1371,7 @@ final class CLI: ModelSelection {
             ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares and its track record here; list companion files too"),
             ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
-            ("/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; without a size such as 16k, choose one in the picker"),
+            ("/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; without a size such as 16k or 1m, choose one in the picker"),
             ("/models start NUMBER|NAME --alongside", "Load a model and keep the others"),
             ("/models stop [NAME]", "Unload the model in use, or the named one"),
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
@@ -1784,7 +1784,7 @@ final class CLI: ModelSelection {
     /// The line shown above the prompt while a model this session started is running.
     func modelStatusLine() -> String? {
         guard let running = server, running.isRunning else { return nil }
-        var facts = ModelMemory.label(running.context) + " · " + running.setup.runOn.name + " · " + ModelsWords.gb(running.use.bytes)
+        var facts = ModelMemory.label(running.context) + " · " + running.setup.device + " · " + ModelsWords.gb(running.use.bytes)
         if loaded.servers.count > 1 { facts += " · \(loaded.servers.count) loaded, /model switches" }
         return "  " + Term.paint(Term.green, "●") + " " + Term.paint(Term.bold, running.model.name) + "  " + Term.paint(Term.dim, facts) + "  "
             + Term.paint(Term.dim, hostAndPort(running.endpoint.url)) + "  " + Term.paint(Term.dim, "/models stop")
@@ -1887,7 +1887,7 @@ final class CLI: ModelSelection {
     }
 
     func startNamed(_ argument: String, setup: Bool = false) async throws {
-        var words = argument.split(separator: " ").map(String.init), cpu: Bool?, context: Int?
+        var words = argument.split(separator: " ").map(String.init), cpu: Bool?, context: Int?, typedSize: String?
         func option(_ key: String) throws -> String? {
             guard let index = words.firstIndex(of: key) else { return nil }
             guard index + 1 < words.count, !words[index+1].hasPrefix("--") else { throw MasonError("Missing value for \(key).") }
@@ -1905,7 +1905,7 @@ final class CLI: ModelSelection {
         for word in words.dropFirst() {
             if word.lowercased() == "cpu" { cpu = true; words.removeAll { $0 == word } }
             else if word.lowercased() == "gpu" { cpu = false; words.removeAll { $0 == word } }
-            else if let tokens = ModelMemory.parseContext(word), tokens >= 512 { context = tokens; words.removeAll { $0 == word } }
+            else if let tokens = ModelMemory.parseContext(word), tokens >= ContextSizes.smallest { context = tokens; typedSize = word; words.removeAll { $0 == word } }
         }
         let wanted = words.joined(separator: " ")
         guard !wanted.isEmpty else { throw MasonError("Use /models start NUMBER or NAME. /models lists them.") }
@@ -1915,21 +1915,29 @@ final class CLI: ModelSelection {
         else if wanted.hasPrefix("/") || wanted.hasPrefix("~") { model = try TransformersRuntime.model(at: wanted) }
         else if let match = listed.first(where: { $0.startable && $0.name.localizedCaseInsensitiveContains(wanted) }) { model = match }
         else { throw MasonError("No model on this computer matches \"\(wanted)\". /models lists them.") }
+        // Any size up to what the model declares; more than that is refused ("NAME holds up to 1M.").
+        if let typedSize, model.startable {
+            switch ContextSizes.custom(typedSize, name: model.name, profile: ModelMemory.read(model)) {
+            case .size(let tokens): context = tokens
+            case .unreadable(let why), .tooBig(let why): throw MasonError(why)
+            }
+        }
         if setup || preview || advanced {
             guard model.startable else { throw MasonError(model.verdict) }
             let raw = ModelMemory.read(model), memory = room(for: model, alongside: alongside)
-            let saved = Preferences.load().modelSetups?[model.path].flatMap { $0.context >= 64 && $0.context <= raw.capacity ? $0 : nil }
+            let saved = Preferences.load().modelSetups?[model.path].flatMap { $0.context >= 64 && (!raw.contextDeclared || $0.context <= raw.maxContext) ? $0 : nil }
             if advanced && (model.transformers || cpu == true) { throw MasonError("Cache and layer settings require GPU compute and GGUF.") }
             if advanced { cpu = false }
             let plan = advanced ? CachePlan(kv: kv ?? "f16", layers: layers.map { Int($0) ?? 0 } ?? -1) : cpu == true ? CachePlan() : saved?.cache ?? CachePlan()
             guard plan.valid(raw.blocks), layers == nil || plan.layers > 0 else { throw MasonError("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.") }
             var profile = plan.configured(raw)
             profile.observations = FitObservation.read(FitObservation.file(model, runtime: LlamaRuntime.find(), cpu: false, cache: plan, home: home))
-            let suggested = ContextAdvice.recommend(profile, memory: memory, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home))
-            let size = min(context ?? saved?.context ?? suggested.context, profile.capacity)
+            let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
+            let suggested = ContextAdvice.recommend(profile, memory: memory, record: record)
+            let size = context ?? saved?.context ?? suggested.context
             let processor = cpu ?? (context == nil && (saved?.cpu ?? !suggested.gpu))
             Term.line("  \(model.name)  \(size) tokens  \(processor ? "CPU" : "Metal")")
-            let fit = ModelMemory.assess(profile, memory: memory, context: size)
+            let fit = ContextAdvice.assess(size, profile: profile, memory: memory, record: record)
             let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: processor, running: false)
             if !processor && !model.transformers {
                 Term.line("  " + plan.detail(profile))
@@ -1938,9 +1946,10 @@ final class CLI: ModelSelection {
             }
             Term.line("  " + card.title + "  " + card.detail + "  " + memory.deviceLabel)
             Term.line("  " + suggested.text)
+            if !processor, fit.state == .tooLarge, let choice = ModelCard.fitChoice(size, profile: raw, memory: memory, cache: plan, packs: !model.transformers) { Term.line("  " + choice) }
             if preview || (setup && !Term.interactive) { return }
             if setup && !confirm(server == nil || alongside ? "Load this setup?" : "Stop the running model and load this setup?") { return }
-            guard let answer = processor ? (size, true) : askAboutFit(profile, memory: memory, context: size) else { return }
+            guard let answer = processor ? (size, true) : askAboutFit(profile, memory: memory, context: size, record: record) else { return }
             _ = try await start(model, context: answer.0, cpuOnly: answer.1, cache: plan, alongside: alongside)
             return
         }
@@ -1960,7 +1969,7 @@ final class CLI: ModelSelection {
         let last = preferences.modelSetups?[model.path] == nil ? nil : CardSetup.chosen(for: model, profile: raw, memory: memory, preferences: preferences, home: home)
         let cache = cpu == true ? CachePlan() : last?.cache ?? CachePlan(), profile = cache.configured(raw)
         if let context {
-            guard let answer = cpu == true ? (context, true) : askAboutFit(profile, memory: memory, context: context) else { return }
+            guard let answer = cpu == true ? (context, true) : askAboutFit(profile, memory: memory, context: context, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home)) else { return }
             _ = try await start(model, context: answer.0, cpuOnly: answer.1, cache: cache, alongside: alongside)
             return
         }
@@ -1973,15 +1982,15 @@ final class CLI: ModelSelection {
         CardMemory.now(loaded: loaded.servers.map(\.use)).reading(stopping: [model.path] + (alongside ? [] : [server?.modelPath].compactMap { $0 }))
     }
 
-    /// For a typed size: nothing to ask when it likely fits (or the fit cannot be judged). Tight or too large asks
-    /// whether to start anyway, use the suggested size or the CPU, or cancel. nil means do not start.
-    func askAboutFit(_ profile: ModelMemoryProfile, memory: MemoryReading, context: Int) -> (Int, Bool)? {
-        let fit = ModelMemory.assess(profile, memory: memory, context: context)
-        guard fit.state == .tight || fit.state == .tooLarge else { return (context, false) }
-        let suggestion = ModelMemory.recommend(profile, memory: memory)
-        let gpuStep = suggestion.gpu && ModelMemory.assess(profile, memory: memory, context: suggestion.context).state == .likelyFits ? suggestion.context : nil
+    /// For a typed size: nothing to ask when it fits, just fits or cannot be judged (ContextAdvice.assess). Too large
+    /// asks whether to start anyway, use the best fit or the CPU, or cancel. nil means do not start.
+    func askAboutFit(_ profile: ModelMemoryProfile, memory: MemoryReading, context: Int, record: ModelRecord?) -> (Int, Bool)? {
+        let fit = ContextAdvice.assess(context, profile: profile, memory: memory, record: record)
+        guard fit.state == .tooLarge else { return (context, false) }
+        let suggestion = ContextAdvice.recommend(profile, memory: memory, record: record)
+        let gpuStep = suggestion.gpu && suggestion.context < context ? suggestion.context : nil
         let name = ModelMemory.label(context), free = ModelMemory.one(fit.freeGiB ?? 0), spare = ModelMemory.one(fit.spareGiB ?? 0)
-        let title = fit.state == .tight ? "◐ Tight fit at \(name)" : "✕ Too large at \(name)"
+        let title = "✕ Too large at \(name)"
         let needed = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) GiB needed" } } ?? "\(ModelMemory.one(fit.weightsGiB))+ GiB for the weights alone"
         Term.line("  " + Term.paint(tone(fit.state), title) + Term.paint(Term.dim, " · \(needed), \(free) GiB free, \(spare) kept spare"))
         guard Term.interactive else { Term.line(Term.paint(Term.dim, "  Not started: there is no terminal to ask.")); return nil }
@@ -2006,13 +2015,13 @@ final class CLI: ModelSelection {
         let steps = ModelMemory.ladder(profile)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
         let suggestion = ContextAdvice.recommend(profile, memory: memory, record: record)
-        // The agent's own rule: the largest size of 16K or more that fits, up to 128K (harness-speed.md §4).
+        // The best fit when it is enough for coding (ContextSizes.bestFit).
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
         var index = steps.lastIndex(where: { $0 <= (last ?? agentSize ?? suggestion.context) }) ?? 0
         let about = modelLines(model)
         var cpu = startOnCpu ?? !suggestion.gpu, explained = false
         func lines() -> [String] {
-            let fits = steps.map { ModelMemory.assess(profile, memory: memory, context: $0) }
+            let fits = steps.map { ContextAdvice.assess($0, profile: profile, memory: memory, record: record) }
             var facts = [profile.sizeLabel, ModelPrecision.label(model), model.format, profile.architecture].filter { !$0.isEmpty }
             if profile.contextDeclared { facts.append("max " + ModelMemory.label(profile.maxContext)) }
             facts.append("\(model.size) on disk")
@@ -2021,20 +2030,22 @@ final class CLI: ModelSelection {
                 let pad = String(repeating: " ", count: max(0, width - text.count - 1))
                 return pad + (Term.styled ? Term.paint(Term.selected, " " + text + " ") : "[" + text + "]") + String(repeating: " ", count: max(0, 7 - width))
             }
-            let context = steps.enumerated().map { cell(ModelMemory.label($1), "", selected: $0 == index) }.joined()
-            let gib = fits.enumerated().map { item -> String in
-                let text = ModelMemory.stepMemory(item.element).replacingOccurrences(of: " GiB", with: "")
-                return cell(text, cpu ? Term.dim : tone(item.element.state), selected: item.offset == index)
+            // Six sizes fit on the row: the ones around the chosen size. The arrows reach every size the model has.
+            let from = max(0, min(index - 3, steps.count - 6)), shown = Array(from..<min(steps.count, from + 6))
+            let context = shown.map { cell(ModelMemory.label(steps[$0]), "", selected: $0 == index) }.joined()
+            let gib = shown.map { at -> String in
+                let text = ModelMemory.stepMemory(fits[at]).replacingOccurrences(of: " GiB", with: "")
+                return cell(text, cpu ? Term.dim : tone(fits[at].state), selected: at == index)
             }.joined()
-            let marks = fits.enumerated().map { item -> String in
+            let marks = shown.map { at -> String in
                 let symbol: String
-                switch item.element.state {
+                switch fits[at].state {
                 case .likelyFits: symbol = "●"
                 case .tight: symbol = "◐"
                 case .tooLarge: symbol = "○"
                 default: symbol = "?"
                 }
-                return cell(symbol, cpu ? Term.dim : tone(item.element.state), selected: item.offset == index && Term.styled, width: 6)
+                return cell(symbol, cpu ? Term.dim : tone(fits[at].state), selected: at == index && Term.styled, width: 6)
             }.joined()
             var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + (ModelPrecision.of(model)?.warning.map { ["  " + Term.paint(Term.yellow, $0)] } ?? []) + about + ["",
                        "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks,
@@ -2053,7 +2064,7 @@ final class CLI: ModelSelection {
                     + Term.paint(Term.yellow, String(repeating: "▒", count: margin)) + Term.paint(Term.dim, String(repeating: "░", count: rest) + "│")
                 let amount = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) of \(ModelMemory.one(free)) GiB" } }
                     ?? "weights \(ModelMemory.one(fit.weightsGiB)) of \(ModelMemory.one(free)) GiB"
-                out += ["  " + Term.paint(Term.dim, "GPU      ") + bar + "  " + Term.paint(tone(fit.state) + Term.bold, fit.state.rawValue.lowercased()) + Term.paint(Term.dim, " · " + amount),
+                out += ["  " + Term.paint(Term.dim, "GPU      ") + bar + "  " + Term.paint(tone(fit.state) + Term.bold, fit.state.inline) + Term.paint(Term.dim, " · " + amount),
                         Term.paint(Term.dim, "           other apps  model + cache   margin  spare")]
             }
             out += ["", "  " + Term.paint(Term.accent, "←→") + Term.paint(Term.dim, " context   ") + Term.paint(Term.accent, "g") + Term.paint(Term.dim, " GPU  ")

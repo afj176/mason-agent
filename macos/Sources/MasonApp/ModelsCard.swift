@@ -1,8 +1,9 @@
 import SwiftUI
 import MasonCore
 
-// The card on the Models page, top to bottom: the model, its context window, how the graphics memory is shared, where
-// it runs, and the buttons. Every word and number comes from MasonCore's ModelCard.
+// The card on the Models page, top to bottom: the model, the size in view with the buttons beside it, one slim memory
+// bar, the other sizes, the fit question when the size is too big, and what Mason remembers. Every word, size and
+// number comes from MasonCore's ModelCard (docs/design/models-page.md).
 
 struct ModelCardView: View {
     @EnvironmentObject var model: AppModel
@@ -13,18 +14,27 @@ struct ModelCardView: View {
     func key(_ card: ModelCard) -> String {
         let cache = card.setup.cache
         let parts: [String] = [item.path, String(card.setup.cpu), cache.kv, String(cache.layers), String(card.running == nil),
-                               model.runtimePath ?? "", String(model.memoryProfiles.count)]
+                               model.runtimePath ?? "", String(model.memoryProfiles.count), String(model.runWorking)]
         return parts.joined(separator: "|")
     }
 
     var body: some View {
         let card = model.card(item)
+        let sizes = card.sizeView
         VStack(alignment: .leading, spacing: 20) {
             CardHead(page: page, item: item, card: card)
-            CardContext(card: card) { tokens in model.changeSetup(item) { $0.context = tokens } }
-            CardMemoryBar(card: card, graphics: page.graphics)
-            CardChoices(item: item, card: card)
-            CardFoot(page: page, item: item, card: card)
+            HStack(alignment: .bottom, spacing: 28) {
+                CardSizeInView(sizes: sizes)
+                CardButtons(page: page, item: item, card: card)
+            }
+            CardMemoryBar(card: card)
+            CardOtherSizes(card: card, sizes: sizes, pick: { tokens in model.changeSetup(item) { $0 = card.choosing(tokens) } },
+                           custom: { text in model.useCustomSize(item, card: card, text) })
+            if let question = sizes.question {
+                CardFitQuestion(question: question) { kv in model.changeSetup(item) { $0 = card.answering(kv) } }
+                    .disabled(card.loading)
+            }
+            CardFoot(page: page, card: card)
         }
         .padding(.horizontal, 24).padding(.vertical, 20)
         .modelsCard(radius: 12)
@@ -131,98 +141,75 @@ struct CardHead: View {
     }
 }
 
-// MARK: the context window
+// MARK: the size in view
 
-struct CardContext: View {
-    let card: ModelCard
-    let pick: (Int) -> Void
+/// The size the model loads with: a small label, the size as a headline, and three lines (coding, placement, memory).
+struct CardSizeInView: View {
+    let sizes: CardSizes
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("Context window").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                Spacer()
-                Text("More context uses more graphics memory").font(.system(size: 12)).foregroundStyle(Brand.muted)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(sizes.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.accent)
+            Text(sizes.headline).font(Brand.display(40, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(sizes.lines, id: \.text) { line in CardLineView(line: line) }
             }
-            HStack(spacing: 8) {
-                ForEach(card.tiles) { tile in ContextTileView(tile: tile) { pick(tile.tokens) } }
-            }
-            .disabled(card.loading)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// One line under the headline: a tick when it is good, a caution mark when it is not.
+struct CardLineView: View {
+    let line: CardLine
+
+    var symbol: String {
+        switch line.tone {
+        case .good: return "checkmark"
+        case .caution: return "exclamationmark.triangle"
+        case .plain: return "minus"
+        }
+    }
+    var color: Color {
+        switch line.tone {
+        case .good: return Brand.fitGood
+        case .caution: return Brand.fitTight
+        case .plain: return Brand.muted
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(color).frame(width: 14)
+            Text(line.text).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
-struct ContextTileView: View {
-    let tile: ContextTile
-    let pick: () -> Void
+// MARK: memory
 
-    var verdict: Color {
-        switch tile.verdict {
-        case .fits: return Brand.fitGood
-        case .tight, .spills: return Brand.fitTight
-        case .unknown: return Brand.muted
-        }
-    }
-    var bar: Color {
-        if tile.verdict == .spills { return Brand.fitTight }
-        return tile.selected ? Brand.accent : Brand.muted.opacity(0.7)
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7)
-        Button(action: pick) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(tile.label).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                    Spacer(minLength: 4)
-                    Text(tile.need).font(.system(size: 12)).foregroundStyle(Brand.muted)
-                }
-                SegmentBar(fraction: tile.fill, color: bar)
-                Text(tile.words).font(.system(size: 12)).foregroundStyle(verdict).lineLimit(1)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(tile.selected ? Brand.accent.opacity(0.12) : Color.clear, in: shape)
-            .overlay(shape.strokeBorder(tile.selected ? Brand.accent : Brand.seam))
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(tile.label) context. \(tile.need). \(tile.words)")
-        .accessibilityAddTraits(tile.selected ? .isSelected : [])
-    }
-}
-
-// MARK: graphics memory
-
+/// One slim bar, with a sentence under it only when there is something to say.
 struct CardMemoryBar: View {
     let card: ModelCard
-    let graphics: String
-
-    /// A Mac's graphics use the computer's own memory, up to a share of it.
-    var total: String {
-        let share = "\(ModelsWords.gb(card.memory.ceiling)) of this Mac's \(ModelsWords.gb(card.memory.physical))"
-        return graphics.isEmpty ? share : graphics + " · " + share
-    }
 
     var spoken: String { card.bar.map { $0.label + ", " + ModelsWords.gb($0.bytes) }.joined(separator: "; ") }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Graphics memory").font(Brand.display(15, weight: .bold)).foregroundStyle(Brand.ink)
-                Spacer()
-                Text(total).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            }
+        VStack(alignment: .leading, spacing: 8) {
             MemoryParts(parts: card.bar, total: card.barTotal)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("How the graphics memory is shared")
+                .accessibilityLabel("How this Mac's memory is shared")
                 .accessibilityValue(spoken)
-            Text(card.sentence).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            if let note = card.barNote {
+                Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
 
-/// The bar: other apps, the model, its context, then any other loaded model. A part too narrow for its name has none.
+/// The bar: other apps, the model, its context, then any other loaded model. Each part says what it is on hover.
 struct MemoryParts: View {
     let parts: [BarPart]
     let total: Int64
@@ -231,133 +218,216 @@ struct MemoryParts: View {
 
     var body: some View {
         GeometryReader { space in
-            let width: CGFloat = space.size.width - 3 * CGFloat(max(0, parts.count - 1))
-            HStack(spacing: 3) {
+            let width: CGFloat = space.size.width - 2 * CGFloat(max(0, parts.count - 1))
+            HStack(spacing: 2) {
                 ForEach(parts) { part in
-                    MemoryPart(part: part, named: share(part) >= 0.1).frame(width: max(0, width * share(part)))
+                    MemoryPart(part: part).frame(width: max(0, width * share(part)))
                 }
                 Spacer(minLength: 0)
             }
         }
-        .frame(height: 36)
+        .frame(height: 10)
         .background(Brand.track)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: 5))
     }
 }
 
 struct MemoryPart: View {
     let part: BarPart
-    let named: Bool
 
     var fill: Color {
         switch part.kind {
-        case .others: return Brand.muted.opacity(0.55)
-        case .model: return Brand.accent.opacity(part.live ? 1 : 0.32)
-        case .context: return Brand.accent.opacity(part.live ? 0.55 : 0.2)
-        case .loaded: return Brand.muted.opacity(0.35)
+        // The model in the accent, its context in a clearly dimmer accent, other apps grey: easy to tell apart in
+        // dark and light.
+        case .others: return Brand.muted.opacity(0.6)
+        case .model: return Brand.accent
+        case .context: return Brand.accent.opacity(0.4)
+        case .loaded: return Brand.muted.opacity(0.3)
         }
     }
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(fill)
-            if named {
-                Text(part.label).font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(part.kind == .model && part.live ? Brand.onAccent : Brand.ink)
-                    .lineLimit(1).truncationMode(.middle).padding(.horizontal, 8)
-            }
-        }
-        .help(part.label + " · " + ModelsWords.gb(part.bytes))
+        Rectangle().fill(fill).help(part.label + " · " + ModelsWords.gb(part.bytes))
     }
 }
 
-// MARK: where it runs
+// MARK: other sizes
 
-struct CardChoices: View {
-    @EnvironmentObject var model: AppModel
-    let item: LocalModel
+/// Four chips, and under them the list of every size and the box for a custom one.
+struct CardOtherSizes: View {
     let card: ModelCard
-
-    var blocks: Int { card.profile.blocks }
-
-    var places: [CardOption<RunOn>] {
-        let splits = blocks > 1 && !item.transformers
-        return RunOn.allCases.map { CardOption(value: $0, name: $0.name, hint: $0.hint, enabled: $0 != .split || splits) }
-    }
-    var memories: [CardOption<ContextMemory>] {
-        ContextMemory.allCases.map { CardOption(value: $0, name: $0.name, hint: $0.hint, enabled: true) }
-    }
-    var fixed: String? { card.setup.cpu || item.transformers ? "Always at full quality here" : nil }
+    let sizes: CardSizes
+    /// A size was picked.
+    let pick: (Int) -> Void
+    /// A custom size was typed: nil when it was taken, else why not.
+    let custom: (String) -> String?
+    @State private var showsAll = false
+    @State private var showsCustom = false
+    @State private var typed = ""
+    @State private var problem: String? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 20) {
-            CardChoice(title: "Run on", options: places, chosen: card.setup.runOn) { place in
-                model.changeSetup(item) { $0.run(on: place, blocks: blocks) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(ModelCard.otherSizes).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                Spacer()
+                Text(sizes.floorNote).font(.system(size: 12)).foregroundStyle(Brand.muted)
             }
-            CardChoice(title: "Context memory", options: memories, chosen: card.setup.contextMemory, fixed: fixed) { memory in
-                model.changeSetup(item) { $0.keep(memory) }
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(sizes.chips) { chip in SizeChipView(chip: chip) { pick(chip.tokens) } }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if sizes.hasMore {
+                HStack(spacing: 20) {
+                    Button(sizes.allTitle) { showsAll = true }
+                        .buttonStyle(LinkButtonStyle())
+                        .popover(isPresented: $showsAll, arrowEdge: .bottom) { allSizes }
+                    Button(ModelCard.customSize) { typed = ""; problem = nil; showsCustom = true }
+                        .buttonStyle(LinkButtonStyle())
+                        .popover(isPresented: $showsCustom, arrowEdge: .bottom) { customSize }
+                }
+                .padding(.top, 2)
             }
         }
         .disabled(card.loading)
     }
-}
 
-struct CardOption<Value: Hashable>: Identifiable {
-    let value: Value
-    let name: String
-    let hint: String
-    let enabled: Bool
-    var id: Value { value }
-}
-
-/// A 32 point select with its hint below. `fixed` says why there is nothing to choose.
-struct CardChoice<Value: Hashable>: View {
-    let title: String
-    let options: [CardOption<Value>]
-    let chosen: Value
-    var fixed: String? = nil
-    let pick: (Value) -> Void
-    @State private var open = false
-
-    var now: CardOption<Value>? { options.first { $0.value == chosen } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-            Button { open = true } label: { select(now?.name ?? "") }
-                .buttonStyle(.plain)
-                .disabled(fixed != nil)
-                .opacity(fixed == nil ? 1 : 0.55)
-                .accessibilityLabel(title + ": " + (now?.name ?? ""))
-                .popover(isPresented: $open, arrowEdge: .bottom) { menu }
-            Text(fixed ?? now?.hint ?? "").font(.system(size: 12)).foregroundStyle(Brand.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    func select(_ name: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Size.radius)
-        return HStack {
-            Text(name).font(.system(size: Size.ui)).foregroundStyle(Brand.ink)
-            Spacer()
-            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Brand.muted)
-        }
-        .padding(.horizontal, 11).frame(height: 32)
-        .background(Brand.selected, in: shape)
-        .overlay(shape.strokeBorder(Brand.seam))
-        .contentShape(shape)
-    }
-
-    var menu: some View {
+    /// Every size with its memory and the same line the chips have.
+    var allSizes: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(options) { option in
-                ChoiceRow(name: option.name, hint: option.hint, selected: option.value == chosen) { open = false; pick(option.value) }
-                    .disabled(!option.enabled)
-                    .opacity(option.enabled ? 1 : 0.45)
+            ForEach(sizes.all) { size in
+                SizeRowView(size: size) { showsAll = false; pick(size.tokens) }
             }
         }
         .padding(5)
-        .frame(width: 300, alignment: .leading)
+        .frame(width: 340, alignment: .leading)
+    }
+
+    var customSize: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ModelCard.customSize).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+            HStack(spacing: 8) {
+                TextField("48k, 200000 or 1m", text: $typed)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 170)
+                    .onSubmit { useCustom() }
+                    .accessibilityLabel(ModelCard.customSize)
+                Button("Use size") { useCustom() }
+                    .buttonStyle(ShellButtonStyle(primary: true))
+                    .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if let problem {
+                Text(problem).font(.system(size: 12)).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(width: 290, alignment: .leading)
+    }
+
+    func useCustom() {
+        problem = custom(typed)
+        if problem == nil { showsCustom = false }
+    }
+}
+
+func sizeTone(_ tone: CardTone) -> Color {
+    switch tone {
+    case .good: return Brand.fitGood
+    case .caution: return Brand.fitTight
+    case .plain: return Brand.muted
+    }
+}
+
+/// One chip: a size and one line about it.
+struct SizeChipView: View {
+    let chip: SizeChoice
+    let pick: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        Button(action: pick) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(chip.label).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                Text(chip.line).font(.system(size: 12)).foregroundStyle(sizeTone(chip.tone)).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(chip.selected ? Brand.accent.opacity(0.12) : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(chip.selected ? Brand.accent : Brand.seam))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(chip.label) context. \(chip.line)")
+        .accessibilityAddTraits(chip.selected ? .isSelected : [])
+    }
+}
+
+/// One row of "All sizes": the size, what it needs, its line, and a tick on the one in view.
+struct SizeRowView: View {
+    let size: SizeChoice
+    let pick: () -> Void
+
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: 10) {
+                Text(size.label).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).frame(width: 52, alignment: .leading)
+                Text(size.memory).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 64, alignment: .trailing)
+                Text(size.line).font(.system(size: 12)).foregroundStyle(sizeTone(size.tone)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if size.selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.accent) }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(size.selected ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(size.label) context. \(size.memory). \(size.line)")
+        .accessibilityAddTraits(size.selected ? .isSelected : [])
+    }
+}
+
+// MARK: how should it fit?
+
+/// Shown only when the chosen size is too big. On a Mac the one answer is to pack the conversation; pressing it again
+/// takes the answer back.
+struct CardFitQuestion: View {
+    let question: FitQuestion
+    let answer: (String?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(question.title).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).fixedSize(horizontal: false, vertical: true)
+            ForEach(question.options) { option in
+                FitOptionRow(option: option) { answer(option.selected ? nil : option.kv) }
+            }
+        }
+    }
+}
+
+struct FitOptionRow: View {
+    let option: FitQuestion.Option
+    let pick: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10)
+        Button(action: pick) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: option.selected ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
+                    .foregroundStyle(option.selected ? Brand.accent : Brand.muted).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.title).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                    Text(option.detail).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(option.selected ? Brand.accent.opacity(0.12) : Color.clear, in: shape)
+            .overlay(shape.strokeBorder(option.selected ? Brand.accent : Brand.seam))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(option.title + ". " + option.detail)
+        .accessibilityAddTraits(option.selected ? .isSelected : [])
     }
 }
 
@@ -390,7 +460,8 @@ struct ChoiceRow: View {
 
 // MARK: the buttons
 
-struct CardFoot: View {
+/// The buttons beside the size in view, the main one first. While the model loads or is tested, what is happening and Cancel.
+struct CardButtons: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     let item: LocalModel
@@ -399,21 +470,22 @@ struct CardFoot: View {
     static let style = ShellButtonStyle(height: 30, size: 13, padding: 14)
 
     var testing: RunningTest? { page.testing?.path == item.path ? page.testing : nil }
+    var ordered: [CardButton] { card.buttons.filter(\.primary) + card.buttons.filter { !$0.primary } }
+    var loading: String { model.loadPercent.map { "Loading… \($0)%" } ?? "Loading…" }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 8)
+        VStack(alignment: .trailing, spacing: 8) {
             if let testing {
-                Text(testing.step).font(.system(size: 12)).foregroundStyle(Brand.accent).lineLimit(1)
-                Button("Cancel") { model.cancelCodingTest() }.buttonStyle(CardFoot.style)
+                Text(testing.step).font(.system(size: 12)).foregroundStyle(Brand.accent).lineLimit(2).multilineTextAlignment(.trailing)
+                Button("Cancel") { model.cancelCodingTest() }.buttonStyle(CardButtons.style)
             } else if card.loading {
                 Text(loading).font(.system(size: Size.ui)).foregroundStyle(Brand.accent)
-                Button("Cancel") { model.cancelModelWork() }.buttonStyle(CardFoot.style)
+                Button("Cancel") { model.cancelModelWork() }.buttonStyle(CardButtons.style)
             } else {
-                ForEach(card.buttons, id: \.title) { button in action(button) }
+                ForEach(ordered, id: \.title) { button in action(button) }
             }
         }
+        .frame(maxWidth: 220, alignment: .trailing)
     }
 
     func action(_ button: CardButton) -> some View {
@@ -422,7 +494,21 @@ struct CardFoot: View {
             .disabled(blocked(button.action))
     }
 
-    /// What Mason remembers, or the speed just measured.
+    func blocked(_ action: CardAction) -> Bool {
+        if model.modelBusy != nil || page.testing != nil { return true }
+        switch action {
+        case .testSpeed: return page.measuring || model.runWorking
+        case .load, .loadAlongside, .switchTo: return !model.pickState(item).isSelectable
+        case .use, .reload, .unload: return false
+        }
+    }
+}
+
+/// The last line of the card: what Mason remembers, or the speed just measured.
+struct CardFoot: View {
+    @ObservedObject var page: ModelsPage
+    let card: ModelCard
+
     var note: String {
         guard case .inUse = card.state, let speed = page.speed else { return card.remembers }
         var words: [String] = []
@@ -431,14 +517,8 @@ struct CardFoot: View {
         return words.isEmpty ? "Answered in \(ModelsWords.seconds(speed.answered)) s" : words.joined(separator: " · ")
     }
 
-    var loading: String { model.loadPercent.map { "Loading… \($0)%" } ?? "Loading…" }
-
-    func blocked(_ action: CardAction) -> Bool {
-        if model.modelBusy != nil || page.testing != nil { return true }
-        switch action {
-        case .testSpeed: return page.measuring || model.runWorking
-        case .load, .loadAlongside, .switchTo: return !model.pickState(item).isSelectable
-        case .use, .reload, .unload: return false
-        }
+    var body: some View {
+        Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
