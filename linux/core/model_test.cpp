@@ -21,7 +21,7 @@ constexpr const char* kScenarios = "mason.acceptance.json";
 const int kWidths[] = {390, 1280};
 
 struct Scenario {
-    std::string page;
+    std::string page, id;
     json steps = json::array();
 };
 
@@ -46,7 +46,7 @@ std::vector<Scenario> scenarios(const fs::path& fixture) {
     for (const json& item : *listed) {
         const json* steps = item.is_object() ? field(item, "steps") : nullptr;
         if (!steps || !steps->is_array() || steps->empty() || text_field(item, "page").empty()) throw Error("A scenario of Mason's coding test has no page or no steps.");
-        Scenario scenario{text_field(item, "page")};
+        Scenario scenario{text_field(item, "page"), text_field(item, "id")};
         for (const json& step : *steps) scenario.steps.push_back({{"action", "accept"}, {"op", text_field(step, "op")}, {"target", text_field(step, "target")}, {"value", text_field(step, "value")}});
         found.push_back(std::move(scenario));
     }
@@ -90,10 +90,15 @@ Score score(const fs::path& fixture, const fs::path& folder, const CancelToken& 
             json steps = json::array({{{"action", "viewport"}, {"width", width}}});
             steps.insert(steps.end(), scenario.steps.begin(), scenario.steps.end());
             // A missing page is a model miss. Browser failures must leave the previous score intact.
-            holds = workspace.exists(scenario.page) && browser::run(workspace, scenario.page, steps, cancel).passed();
+            if (!workspace.exists(scenario.page)) { holds = false; break; }
+            const auto report = browser::run(workspace, scenario.page, steps, cancel);
+            holds = report.passed();
+            if (holds && report.steps.size() != scenario.steps.size())
+                throw Error("The browser did not report all coding test steps. No score was saved.");
             if (!holds) break;
         }
-        score.passing += holds ? 1 : 0;
+        if (holds) score.passing++;
+        else score.failed.push_back(scenario.id);
     }
     return score;
 }
@@ -159,6 +164,7 @@ models_view::TestRecord run(ChatModel& model, const std::string& key, const std:
     const Score scored = score(fixture, folder, cancel);
     check_cancel(cancel);
     models_view::TestRecord result = models_view::score(session, scored.passing, scored.total, seconds);
+    result.failed_scenarios = scored.failed;
     if (seconds >= minutes * 60.0 || is_cancelled(stop)) result.finished = false;
     models_view::save_test(key, name, result, home);
     return models_view::load_test(key, home).value_or(result);

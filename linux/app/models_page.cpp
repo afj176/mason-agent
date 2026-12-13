@@ -24,15 +24,14 @@ const char* const kTabs[][2] = {{"in-use", "In use"}, {"picks", "Picks for this 
 
 // The page's own styles, over the theme family's colours: they follow light, dark and every family.
 const char* const kCss = R"css(
-.mp-header { padding: 18px 32px 0 32px; border-bottom: 1px solid @mason_seam; }
+.mp-header { padding: 9px 24px; border-bottom: 1px solid @mason_seam; }
+.mp-shade { background: rgba(0,0,0,.46); }
+.mp-sheet { background: @window_bg_color; border-radius: 14px; border: 1px solid @mason_seam; padding: 16px; }
+.mp-body.mp-inner { padding: 14px 4px 4px 4px; }
 .mp-title { font-size: 20px; font-weight: 600; margin: 0 24px 10px 0; }
-.mp-tab { min-height: 36px; padding: 0 12px; border-radius: 0; background: none; box-shadow: none; color: @mason_muted; font-weight: 400; }
-.mp-tab:hover { color: @window_fg_color; background: none; }
-.mp-tab:checked { color: @window_fg_color; font-weight: 500; background: none; box-shadow: inset 0 -2px 0 @accent_bg_color; }
 .mp-count { font-size: 11px; color: @mason_muted; }
 .mp-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @accent_bg_color; }
 .mp-dot-good { background: @mason_fit_good; }
-menubutton.mp-chip { margin-bottom: 8px; }
 menubutton.mp-chip > button { min-height: 28px; padding: 0 10px; border: 1px solid @mason_seam; border-radius: 6px; background: @card_bg_color; box-shadow: none; font-size: 12px; font-weight: 400; }
 menubutton.mp-chip > button:hover { background: alpha(@view_fg_color, 0.05); }
 .mp-body { padding: 24px 32px; }
@@ -167,27 +166,59 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
     append(header_);
     stack_.set_vexpand(true);
     stack_.set_transition_type(Gtk::StackTransitionType::NONE);
+    workspace_.set_vexpand(true);
+    append(workspace_);
+    workspace_.add_overlay(shade_);
+    shade_.add_css_class("mp-shade");
+    shade_.set_visible(false);
+    shade_.append(sheet_);
+    sheet_.add_css_class("mp-sheet");
+    sheet_.set_margin(20);
+    sheet_.set_vexpand(true);
+    auto* heading = row(10);
+    sheet_title_.add_css_class("mp-h2");
+    heading->append(sheet_title_);
+    heading->append(*spacer());
+    heading->append(*button("Close", [this] { dismiss(); }));
+    sheet_.append(*heading);
+    sheet_.append(stack_);
+    auto keys = Gtk::EventControllerKey::create();
+    keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType) {
+        if (key != GDK_KEY_Escape || !shade_.get_visible()) return false;
+        dismiss();
+        return true;
+    }, false);
+    add_controller(keys);
+    stack_.set_vhomogeneous(false);
+    stack_.set_hhomogeneous(false);
     for (const auto& tab : kTabs) {
         auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
         // A page wider than the room scrolls across instead of growing the window.
         scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::AUTOMATIC);
         auto* body = column(20, {"mp-body"});
         scroll->set_child(*body);
-        if (std::string(tab[0]) == "library") {
-            // The table and the 360 px detail panel need about 1,160 px of page; below that the table drops two columns
-            // rather than the window growing.
+        if (std::string(tab[0]) == "in-use") {
             auto across = scroll->get_hadjustment();
             across->signal_changed().connect([this, across] {
-                const bool narrow = across->get_page_size() > 0 && across->get_page_size() < 1154;
+                const bool narrow = across->get_page_size() > 0 && across->get_page_size() < 860;
                 if (narrow == library_narrow_) return;
                 library_narrow_ = narrow;
                 Glib::signal_idle().connect_once([this] { refresh(); });
             });
         }
         bodies_[tab[0]] = body;
-        stack_.add(*scroll, tab[0]);
+        if (std::string(tab[0]) == "in-use") workspace_.set_child(*scroll);
+        else {
+            body->add_css_class("mp-inner");
+            scroll->set_propagate_natural_height(true);
+            scroll->set_max_content_height(550);
+            if (std::string(tab[0]) == "library") {
+                scroll->set_propagate_natural_width(true);
+                scroll->set_max_content_width(720);
+            }
+            stack_.add(*scroll,tab[0]);
+        }
     }
-    append(stack_);
     search_.set_placeholder_text("Search Hugging Face");
     search_.add_css_class("mp-search");
     search_.set_hexpand(true);
@@ -216,40 +247,8 @@ void ModelsPage::build_header() {
     auto* title = label("Models", {"mp-title"});
     title->set_valign(Gtk::Align::END);
     header_.append(*title);
-    Gtk::ToggleButton* first = nullptr;
-    for (const auto& tab : kTabs) {
-        auto* toggle = Gtk::make_managed<Gtk::ToggleButton>();
-        toggle->add_css_class("mp-tab");
-        toggle->set_valign(Gtk::Align::END);
-        auto* inside = row(6);
-        inside->append(*label(tab[1]));
-        if (std::string(tab[0]) == "library") {
-            library_count_.add_css_class("mp-count");
-            inside->append(library_count_);
-        }
-        if (std::string(tab[0]) == "engines") {
-            engines_dot_.add_css_class("mp-dot");
-            engines_dot_.set_valign(Gtk::Align::CENTER);
-            engines_dot_.set_size_request(6, 6);
-            engines_dot_.set_visible(false);
-            accessible(engines_dot_, "A newer llama.cpp is out");
-            inside->append(engines_dot_);
-        }
-        toggle->set_child(*inside);
-        if (first) toggle->set_group(*first);
-        else first = toggle;
-        const std::string name = tab[0];
-        toggle->signal_toggled().connect([this, toggle, name] {
-            if (!toggle->get_active() || switching_) return;
-            show_tab(name);
-        });
-        tabs_[name] = toggle;
-        header_.append(*toggle);
-    }
-    tabs_["in-use"]->set_active(true);
     header_.append(*spacer());
-    // Downloads: while one runs, a 44 × 4 bar and `Downloading <name> · <n>%`; otherwise how many are paused or need
-    // attention, or `Ready · <name>` for a minute. It opens the Downloads popover, the same on every tab.
+    header_.append(*button("Engines", [this] { show_tab("engines"); }));
     auto* chip = row(8);
     chip_bar_.set_size_request(44, 4);
     chip_bar_.set_hexpand(false);
@@ -269,15 +268,45 @@ void ModelsPage::build_header() {
     downloads_popover_.set_position(Gtk::PositionType::BOTTOM);
     download_chip_.set_popover(downloads_popover_);
     header_.append(download_chip_);
+    header_.append(*button("Find models", [this] { show_tab("picks"); }, true));
+}
+
+void ModelsPage::dismiss() {
+    if (tab_ == "in-use" || tab_ == "library") {
+        setup_path_.clear();
+        selected_path_.clear();
+        use_for_.clear();
+    }
+    show_tab("in-use");
+}
+
+Gtk::Widget* ModelsPage::pager(size_t& current, size_t total, size_t size) {
+    const size_t last = total ? (total - 1) / size : 0;
+    current = std::min(last, current);
+    auto* bar = row(6);
+    bar->append(*label(std::to_string(total ? current * size + 1 : 0) + "–" +
+        std::to_string(std::min(total, (current + 1) * size)) + " of " + std::to_string(total), {"mp-note"}));
+    bar->append(*spacer());
+    auto go = [this, &current](size_t index) {
+        current = index;
+        if (&current == &library_page_) selected_path_.clear();
+        if (&current == &picks_page_) focused_pick_.clear();
+        Glib::signal_idle().connect_once([this, life = alive_] { if (*life) refresh(); });
+    };
+    if (last > 0) {
+        bar->append(*button("‹", [go, current] { go(current - 1); }, false, current > 0));
+        size_t first = std::min(current > 2 ? current - 2 : 0, last > 4 ? last - 4 : 0);
+        for (size_t n = first; n <= std::min(last, first + 4); ++n)
+            bar->append(*button(std::to_string(n + 1), [go, n] { go(n); }, false, n != current));
+        bar->append(*button("›", [go, current] { go(current + 1); }, false, current < last));
+    }
+    return bar;
 }
 
 void ModelsPage::show_tab(const std::string& name) {
     if (!bodies_.count(name)) return;
-    tab_ = name;
-    switching_ = true;
-    tabs_[name]->set_active(true);
-    switching_ = false;
-    stack_.set_visible_child(name);
+    tab_ = name == "library" ? "in-use" : name;
+    if (name == "library") setup_path_.clear();
     // Picks are read from Hugging Face the first time the tab is opened.
     if (name == "picks" && !controller_.picks_searched && controller_.model_busy.empty() && !controller_.download) controller_.find_picks();
     if (name == "engines") {
@@ -307,7 +336,27 @@ void ModelsPage::refresh() {
             shown_.clear();
         }
     }
-    const std::string print = fingerprint(tab_);
+    if (!setup_path_.empty() && std::none_of(c.local_models.begin(), c.local_models.end(),
+        [&](const auto& item) { return item.path == setup_path_; })) setup_path_.clear();
+    if (!selected_path_.empty() && std::none_of(c.local_models.begin(), c.local_models.end(), [&](const auto& item) { return item.path == selected_path_; })) selected_path_.clear();
+    const bool setup = !setup_path_.empty() && c.starting_path.empty();
+    const bool detail = !selected_path_.empty() && !setup;
+    const bool floating = tab_ != "in-use" || setup || detail;
+    const bool tray = tab_ == "picks" || tab_ == "discover";
+    if (floating) {
+        sheet_title_.set_text(tray ? "Find models" : tab_ == "engines" ? "Engines & connections" :
+            setup ? (c.server() && setup_path_ == c.server()->model.path ? "Model settings" :
+            c.endpoint ? "Switch model" : "Load model") : "Model details");
+        sheet_.set_valign(tray ? Gtk::Align::END : Gtk::Align::CENTER);
+        sheet_.set_halign(tray || tab_ == "engines" ? Gtk::Align::FILL : Gtk::Align::CENTER);
+        stack_.set_visible_child(tab_ == "in-use" ? "library" : tab_);
+    }
+    header_.set_sensitive(!floating);
+    workspace_.get_child()->set_sensitive(!floating);
+    shade_.set_visible(floating);
+    const std::string print = fingerprint(tab_) + fingerprint("library") + "|" + setup_path_ + "|" +
+        std::to_string(library_page_) + ":" + std::to_string(picks_page_) + ":" + std::to_string(result_page_) +
+        ":" + std::to_string(file_page_) + focused_pick_ + c.testing_status;
     if (shown_[tab_] == print) return;
     shown_[tab_] = print;
     build(tab_);
@@ -319,7 +368,7 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
     std::string print = tab + "|" + (busy ? "busy" : "") + "|" + (c.endpoint ? c.endpoint->url + c.endpoint->model : "") + "|" + (c.server() ? c.server()->model.path + std::to_string(c.server()->context) + (c.server()->cpu_only ? "c" : "g") : "") +
                         "|" + c.starting_path + c.starting_stage + "|" + c.runtime_path + "|" + (c.runtime_update ? c.runtime_update->tag : "") + "|" + std::to_string(c.local_models.size()) + "|" +
                         c.testing_path + "|" + std::to_string(machine_.has_gpu()) + gb_number(machine_.gpu_total) + gb_number(machine_.ram_total);
-    for (const LocalModel& model : c.local_models) print += std::to_string(static_cast<int>(c.pick_state(model.path).kind));
+    for (const LocalModel& model : c.local_models) print += "|" + model.path + ":" + std::to_string(static_cast<int>(c.pick_state(model.path).kind));
     if (tab == "in-use") {
         print += "|" + c.load_failure + "|" + std::to_string(c.ready_seconds) + "|" + (c.last_speed ? std::to_string(c.last_speed->tokens_per_second) : "") + (c.speed_testing ? "s" : "") + "|" + [] {
                      try {
@@ -328,7 +377,7 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
                          return std::string();
                      }
                  }() + "|" +
-                 std::to_string(use_context_) + (use_cpu_ ? "c" : "g") + use_for_ + setup_path_ + draft_cache_.kv + std::to_string(draft_cache_.layers) + draft_thinking_ + "|" + gib_text(memory_.free_gib()) + "|" + (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) : "") + "|" + std::to_string(c.profiles.size());
+                 std::to_string(use_context_) + (use_cpu_ ? "c" : "g") + use_for_ + setup_path_ + draft_cache_.kv + std::to_string(draft_cache_.layers) + draft_thinking_ + "|" + (setup_path_.empty() ? "" : gib_text(memory_.free_gib())) + "|" + (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) : "") + "|" + std::to_string(c.profiles.size());
     } else if (tab == "picks") {
         print += "|" + std::to_string(smallest_first_) + std::to_string(c.picks_searched) + std::to_string(c.pick_candidates.size()) + "|" + c.testing_status + "|" + std::to_string(c.models_checked_at);
         try {
@@ -354,12 +403,25 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
 void ModelsPage::build(const std::string& tab) {
     Gtk::Box* body = bodies_[tab];
     if (!body) return;
-    if (search_.get_parent()) search_.unparent();
+    if (tab == "discover" && search_.get_parent()) search_.unparent();
     if (tab == "in-use") live_ = Live{};
     clear(*body);
-    if (tab == "in-use") build_in_use(*body);
-    else if (tab == "picks") build_picks(*body);
-    else if (tab == "library") build_library(*body);
+    if (tab == "in-use") {
+        auto& dialog = *bodies_.at("library");
+        clear(dialog);
+        if (!setup_path_.empty() && controller_.starting_path.empty()) {
+            dialog.set_size_request(680, -1);
+            dialog.append(*loaded_card());
+        } else {
+            build_in_use(*body);
+            if (!selected_path_.empty()) {
+                dialog.set_size_request(460, -1);
+                for (const auto& model : controller_.local_models)
+                    if (model.path == selected_path_) dialog.append(*detail_panel(model));
+            }
+        }
+        build_library(*body);
+    } else if (tab == "picks") build_picks(*body);
     else if (tab == "discover") build_discover(*body);
     else build_engines(*body);
     if (tab == "in-use") update_live();
@@ -493,18 +555,14 @@ void ModelsPage::build_in_use(Gtk::Box& body) {
         card->append(*button("Update llama.cpp", [this] { controller_.update_runtime(); }, true, c.model_busy.empty() && !c.download));
         body.append(*card);
     }
-    if (!setup_path_.empty() && ((c.server() && c.server()->model.path == setup_path_) ||
-        std::none_of(c.local_models.begin(), c.local_models.end(), [&](const auto& item) { return item.path == setup_path_; }))) {
-        setup_path_.clear();
-        use_for_.clear();
-    }
-    if (setup_path_.empty() && !c.endpoint && c.starting_path.empty() && c.load_failure.empty()) {
-        for (const auto& item : c.local_models)
-            if (item.startable() && in_job(jobs_of(item, declared_of(item)), "code")) { setup_path_ = item.path; break; }
-    }
-    body.append(*(!setup_path_.empty() || c.endpoint || !c.starting_path.empty() || !c.load_failure.empty() ? loaded_card() : empty_card()));
-    body.append(*jobs_list());
-    body.append(*pc_strip());
+    capabilities_ = nullptr;
+    body.append(*(c.endpoint || !c.starting_path.empty() || !c.load_failure.empty() ? loaded_card() : empty_card()));
+    auto* pair = library_narrow_ ? column(12) : row(24);
+    auto* jobs = jobs_list();
+    jobs->set_hexpand(true);
+    pair->append(*jobs);
+    if (capabilities_) pair->append(*capabilities_);
+    body.append(*pair);
 }
 
 Gtk::Widget* ModelsPage::loaded_card() {
@@ -614,27 +672,6 @@ Gtk::Widget* ModelsPage::loaded_card() {
         if (c.endpoint) left->append(*wrapped("Running now: " + c.endpoint->model + ". Switching will release the current local model.", {"mp-note"}));
         left->append(*link("Choose model", [this] { show_tab("library"); }));
         if (c.endpoint) left->append(*link("Cancel switch", [this] { setup_path_.clear(); refresh(); }));
-    } else if (c.server()) {
-        auto* memory = column(6);
-        live_.memory = Gtk::make_managed<SegmentBar>(8, false);
-        memory->append(*live_.memory);
-        auto* line = row(14);
-        auto* used = row(4);
-        live_.used = label("", {"mp-small-text", "mp-strong"});
-        used->append(*live_.used);
-        used->append(*label(machine_.has_gpu() ? "graphics memory" : "memory", {"mp-note"}));
-        line->append(*used);
-        live_.weights = label("", {"mp-note"});
-        live_.context = label("", {"mp-note"});
-        live_.other = label("", {"mp-note"});
-        live_.spare = label("", {"mp-small-text", "mp-medium"});
-        line->append(*live_.weights);
-        line->append(*live_.context);
-        line->append(*live_.other);
-        line->append(*spacer());
-        line->append(*live_.spare);
-        memory->append(*line);
-        left->append(*memory);
     }
     // Three selects with a hint under each.
     if (model && model->startable()) {
@@ -724,6 +761,9 @@ Gtk::Widget* ModelsPage::loaded_card() {
                    else controller_.set_thinking(chosen_model, options[index].first);
                }, true);
         left->append(*selects);
+        const bool running_here = c.server() && c.server()->model.path == model->path;
+        const bool changed = running_here && (use_context_ != c.server()->context || use_cpu_ != c.server()->cpu_only);
+        auto* settings = preparing || changed ? column(8) : nullptr;
         if (preparing && !model->transformers) {
             auto* advanced = row(10);
             auto option = [&](const std::string& name, std::vector<Glib::ustring> labels, guint index, std::function<void(guint)> change) {
@@ -749,23 +789,26 @@ Gtk::Widget* ModelsPage::loaded_card() {
             }
             option("GPU layers", names, std::find(counts.begin(), counts.end(), draft_cache_.layers) - counts.begin(),
                    [this, counts](guint i) { if (i < counts.size()) draft_cache_.layers = counts[i]; });
-            left->append(*advanced);
-            if (!use_cpu_) left->append(*wrapped(plan_detail(draft_cache_, base), {"mp-note"}));
+            settings->append(*advanced);
+            if (!use_cpu_) settings->append(*wrapped(plan_detail(draft_cache_, base), {"mp-note"}));
         }
 
         // Reload with changes, Test speed, Unload, and the last run.
         auto* actions = row(8);
-        const bool running_here = c.server() && c.server()->model.path == model->path;
-        const bool changed = running_here && (use_context_ != c.server()->context || use_cpu_ != c.server()->cpu_only);
         const auto fit = assess(profile, memory_, use_context_);
         if (preparing || changed) {
-            if (!use_cpu_ && !profile.evidence(use_context_).empty()) left->append(*label(profile.evidence(use_context_), {"mp-good"}));
-            left->append(*wrapped((use_cpu_ ? "" : fit.fit == Fit::Tight ? std::string("Possible / tight fit  ") : fit.label() + "  ") + fit_detail(fit, profile, use_cpu_), {"mp-note"}));
+            if (!use_cpu_ && !profile.evidence(use_context_).empty()) settings->append(*label(profile.evidence(use_context_), {"mp-good"}));
+            settings->append(*wrapped((use_cpu_ ? "" : fit.fit == Fit::Tight ? std::string("Possible / tight fit  ") : fit.label() + "  ") + fit_detail(fit, profile, use_cpu_), {"mp-note"}));
             if (!use_cpu_ && fit.estimated && fit.free_gib > 0) {
                 auto* meter = Gtk::make_managed<SegmentBar>(8, false);
                 meter->set_parts({{std::min(1.0, fit.low_gib / fit.free_gib), fit.fit == Fit::Likely ? "mason_fit_good" : "mason_fit_tight"}});
-                left->append(*meter);
+                settings->append(*meter);
             }
+            auto* expander = Gtk::make_managed<Gtk::Expander>("Advanced");
+            expander->set_child(*settings);
+            expander->set_expanded(advanced_open_);
+            expander->property_expanded().signal_changed().connect([this, expander] { advanced_open_ = expander->get_expanded(); });
+            left->append(*expander);
             left->append(*link("Use recommended: " + context_label(best_context) + (machine_.has_gpu() && suggestion.gpu ? " GPU" : " CPU"), [this, suggestion] {
                 use_context_ = suggestion.context;
                 use_cpu_ = !machine_.has_gpu() || !suggestion.gpu;
@@ -782,6 +825,8 @@ Gtk::Widget* ModelsPage::loaded_card() {
             [this, chosen_model = *model, preparing, fit] {
                 auto launch = [this, chosen_model, remember = preparing && remember_setup_, cache = draft_cache_, context = use_context_, cpu = use_cpu_, thinking = preparing ? draft_thinking_ : std::string{}] {
                     if (controller_.running) { controller_.notice.emit("Wait for the active request to finish before switching models."); return; }
+                    setup_path_.clear();
+                    use_for_.clear();
                     controller_.start_model(chosen_model, context, cpu, thinking, remember, cache);
                 };
                 if (controller_.endpoint || (!use_cpu_ && (fit.fit == Fit::Tight || fit.fit == Fit::TooLarge)))
@@ -794,6 +839,13 @@ Gtk::Widget* ModelsPage::loaded_card() {
         speed->add_css_class("mp-tall");
         auto* unload = button("Unload", [this] { controller_.stop_server(); }, false, running_here && !busy);
         unload->add_css_class("mp-tall");
+        if (!preparing && running_here && !changed) {
+            actions->append(*button("Advanced", [this, path = model->path] {
+                advanced_open_ = true;
+                setup_path_ = path;
+                refresh();
+            }, false, !busy));
+        }
         actions->append(*reload);
         if (preparing && c.runtime_path.empty() && !model->transformers) {
             reload->set_visible(false);
@@ -834,7 +886,8 @@ Gtk::Widget* ModelsPage::loaded_card() {
     }
 
     // WHAT IT CAN DO.
-    right->append(*label("WHAT IT CAN DO", {"mp-caps"}));
+    right->append(*label("Capabilities", {"mp-h2"}));
+    right->append(*label("CAPABILITY                 DECLARED             OBSERVED", {"mp-caps"}));
     {
         const std::optional<ModelRecord> record = model ? records::find(abilities::key_of_file(model->path)) : std::nullopt;
         const MemoryProfile* profile = model ? profile_of(model->path) : nullptr;
@@ -866,19 +919,28 @@ Gtk::Widget* ModelsPage::loaded_card() {
         }
         right->append(*table);
     }
-    auto* footnote = wrapped(kAbilityNote, {"mp-note"});
-    footnote->set_vexpand(true);
-    footnote->set_valign(Gtk::Align::END);
-    right->append(*footnote);
-
-    left->add_css_class("mp-divider");
-    card->attach(*left, 0, 0);
-    card->attach(*right, 1, 0);
+    auto* art = pose_picture(preparing ? pose::loading_model : "running", preparing ? 132 : 110, preparing ? "Loading model" : "Running locally");
+    art->set_margin(14);
+    if (preparing) {
+        card->attach(*art, 0, 0);
+        card->attach(*left, 0, 1);
+        auto* more = Gtk::make_managed<Gtk::Expander>("Capabilities");
+        more->set_child(*right);
+        card->attach(*more, 0, 2);
+    } else {
+        card->attach(*art, 0, 0);
+        card->attach(*left, 1, 0);
+        right->set_hexpand(true);
+        right->set_margin(0);
+        capabilities_ = right;
+    }
     return card;
 }
 
 void ModelsPage::prepare(const LocalModel& model) {
+    selected_path_.clear();
     setup_path_ = model.path;
+    advanced_open_ = false;
     use_for_.clear();
     show_tab("in-use");
 }
@@ -894,7 +956,7 @@ void ModelsPage::take_pick(const Pick& pick) {
 }
 
 Gtk::Widget* ModelsPage::empty_card() {
-    // No model loaded: the choose-model pose, the words, and the best pick with its button.
+    // No model loaded: the choose-model pose, and a local option without contacting the catalog.
     Controller& c = controller_;
     auto* card = row(22, {"mp-card"});
     card->set_margin_bottom(0);
@@ -907,21 +969,18 @@ Gtk::Widget* ModelsPage::empty_card() {
     words->set_valign(Gtk::Align::CENTER);
     words->set_hexpand(true);
     words->append(*label("No model is loaded", {"mp-pick-name"}));
-    const std::vector<Pick> found = picks();
-    const auto best = std::find_if(found.begin(), found.end(), [](const Pick& pick) { return pick.recommended; });
-    if (best != found.end()) {
-        words->append(*label("TOP PICK", {"mp-caps"}));
-        words->append(*label(best->name, {"mp-strong"}));
-        words->append(*label(best->publisher + " · " + (best->quant.empty() ? "" : best->quant + " · ") + gb_text(best->download), {"mp-mono", "mp-muted"}));
-        words->append(*label(best->fit + " · " + best->checklist.front().second, {"mp-note"}));
+    const auto local = std::find_if(c.local_models.begin(), c.local_models.end(), [&](const auto& file) {
+        return file.startable() && in_job(jobs_of(file, declared_of(file)), "code") &&
+               c.pick_state(file.path).kind == Controller::PickState::Kind::Selectable;
+    });
+    if (local != c.local_models.end()) {
+        words->append(*clipped(local->name, {"mp-strong"}));
         card->append(*words);
-        auto* act = button(best->local_path.empty() ? "Review download" : "Set up model", [this, pick = *best] { take_pick(pick); }, true, c.model_busy.empty() && !c.download);
-        act->add_css_class("mp-tall");
-        act->set_margin_end(22);
-        card->append(*act);
+        auto* load = button("Load", [this, file = *local] { prepare(file); }, false, c.model_busy.empty() && !c.download);
+        load->set_margin_end(22);
+        card->append(*load);
     } else {
-        words->append(*link("Picks for this PC", [this] { show_tab("picks"); }));
-        words->get_last_child()->set_halign(Gtk::Align::START);
+        words->append(*label("Choose Find models or add a folder to your library.", {"mp-note"}));
         card->append(*words);
     }
     return card;
@@ -969,7 +1028,7 @@ void ModelsPage::job_picker(Gtk::Widget& anchor, const std::string& job) {
 Gtk::Widget* ModelsPage::jobs_list() {
     Controller& c = controller_;
     auto* section = column(8);
-    section->append(*section_head("Jobs", "Which model does what while Mason works"));
+    section->append(*label("Assignments", {"mp-h2"}));
     auto* card = parts::card();
     struct Line {
         std::string job, key, name, note, state;
@@ -1045,21 +1104,17 @@ Gtk::Widget* ModelsPage::jobs_list() {
         grid->add_css_class("mp-row");
         if (i + 1 == lines.size()) grid->add_css_class("mp-row-last");
         auto* job = label(line.job, {"mp-medium"});
-        job->set_size_request(180, -1);
+        job->set_size_request(110, -1);
         job->set_valign(Gtk::Align::CENTER);
         grid->attach(*job, 0, 0);
         auto* name = row(4);
         name->set_hexpand(true);
         name->set_valign(Gtk::Align::CENTER);
         name->append(*clipped(line.name, {line.name == "None" ? "mp-muted" : "mp-plain"}));
-        if (!line.note.empty()) name->append(*label(line.note, {"mp-note"}));
+        name->set_tooltip_text(line.note + " " + line.state);
         grid->attach(*name, 1, 0);
-        auto* state = label(line.state, {"mp-small-text", tone_class(line.tone)});
-        state->set_size_request(220, -1);
-        state->set_valign(Gtk::Align::CENTER);
-        grid->attach(*state, 2, 0);
         auto* action = row(0);
-        action->set_size_request(150, -1);
+        action->set_size_request(80, -1);
         action->set_halign(Gtk::Align::END);
         action->set_valign(Gtk::Align::CENTER);
         if (line.change && line.key == "search") {
@@ -1161,68 +1216,21 @@ std::vector<Pick> ModelsPage::picks() const {
 void ModelsPage::build_picks(Gtk::Box& body) {
     Controller& c = controller_;
     const bool busy = !c.model_busy.empty() || c.download.has_value();
-    const Machine& m = machine_;
     auto found = picks();
-    const double usable = usable_bytes(m);
-    const double total = m.has_gpu() ? m.gpu_total : m.ram_total;
-
-    // This PC: the device, memory and backend, and the memory models can use.
-    {
-        auto* card = Gtk::make_managed<Gtk::Grid>();
-        card->add_css_class("mp-card");
-        card->add_css_class("mp-pad");
-        card->set_column_spacing(24);
-        auto* about = column(4);
-        about->set_hexpand(true);
-        about->set_valign(Gtk::Align::CENTER);
-        about->append(*label("THIS PC", {"mp-caps"}));
-        about->append(*clipped(m.has_gpu() ? m.gpu : m.cpu.empty() ? "This computer" : m.cpu, {"mp-panel-name"}));
-        std::vector<std::string> facts;
-        if (m.has_gpu()) facts.push_back(gb_number(m.gpu_total) + " GB graphics memory");
-        if (m.ram_total > 0) facts.push_back(gb_number(m.ram_total) + " GB system memory");
-        if (llama::managed(c.runtime_path)) facts.push_back(llama::backend_of(c.runtime_path));
-        about->append(*label(join(facts, " · "), {"mp-muted"}));
-        card->attach(*about, 0, 0);
-        auto* bar_side = column(6);
-        bar_side->set_size_request(460, -1);
-        bar_side->set_valign(Gtk::Align::CENTER);
-        auto* head = row(0);
-        head->append(*label(m.has_gpu() ? "Graphics memory models can use" : "Memory models can use", {"mp-note"}));
-        head->append(*spacer());
-        head->append(*label("about " + gb_text(usable), {"mp-note"}));
-        bar_side->append(*head);
-        auto* bar = Gtk::make_managed<SegmentBar>(8, true);
-        std::vector<SegmentBar::Part> layers;
-        auto* legend = row(16);
-        auto key = [&](const std::string& colour, double alpha, const std::string& text) {
-            auto* item = row(5);
-            auto* swatch = Gtk::make_managed<SegmentBar>(7, false);
-            swatch->set_size_request(7, 7);
-            swatch->set_hexpand(false);
-            swatch->set_parts({{1, colour, alpha}});
-            item->append(*swatch);
-            item->append(*label(text, {"mp-note"}));
-            legend->append(*item);
-        };
-        if (total > 0) layers.push_back({usable / total, "mason_muted", 0.25});
-        if (c.server() && total > 0) {
-            const double weights = static_cast<double>(c.server()->model.bytes);
-            layers.push_back({weights / total, "mason_muted", 0.6});
-            key("mason_muted", 0.6, "In use now: " + c.server()->model.name + " · " + gb_text(weights));
-        }
-        const auto balanced = std::find_if(found.begin(), found.end(), [](const Pick& pick) { return pick.recommended; });
-        if (balanced != found.end() && total > 0) {
-            const double need = balanced->needed;
-            layers.push_back({need / total, "accent_bg_color", 0.85});
-            key("accent_bg_color", 0.85, "Top pick · about " + gb_text(need));
-        }
-        bar->set_parts(layers);
-        bar_side->append(*bar);
-        bar_side->append(*legend);
-        card->attach(*bar_side, 1, 0);
-        body.append(*card);
-    }
-
+    auto* query = row(10);
+    auto* entry = Gtk::make_managed<Gtk::Entry>();
+    entry->set_placeholder_text("Search Hugging Face");
+    entry->set_hexpand(true);
+    auto submit = [this, entry] {
+        std::string request = entry->get_text();
+        search_.set_text(request);
+        show_tab("discover");
+        controller_.search(request);
+    };
+    entry->signal_activate().connect(submit);
+    query->append(*entry);
+    query->append(*button("Search",submit));
+    body.append(*query);
     // All fitting models in one list.
     if (found.empty()) {
         auto* card = column(10, {"mp-card", "mp-pad"});
@@ -1251,152 +1259,61 @@ void ModelsPage::build_picks(Gtk::Box& body) {
         header->append(*spacer());
         header->append(*button(smallest_first_ ? "Sort by recommendation" : "Smallest download first", [this] {
             smallest_first_ = !smallest_first_;
+            focused_pick_.clear();
+            picks_page_ = 0;
             Glib::signal_idle().connect_once([this] { refresh(); });
         }));
         header->append(*button("Look again", [this] { controller_.find_picks(true); }, false, !busy));
         body.append(*header);
         if (smallest_first_) std::stable_sort(found.begin(), found.end(), [](const Pick& a, const Pick& b) { return a.download < b.download; });
-        auto* list = column(8);
-        for (const Pick& pick : found) {
-            auto* line = row(16, {"mp-card", "mp-pad"});
-            if (pick.recommended) line->add_css_class("mp-accent-card");
-            auto* name = column(4);
-            name->set_hexpand(true);
-            if (pick.recommended) name->append(*label("TOP PICK", {"mp-caps", "mp-accent"}));
-            name->append(*clipped(pick.name, {"mp-strong"}));
-            name->append(*clipped(pick.publisher + " · " + pick.quant + " · " + gb_text(pick.download), {"mp-mono", "mp-muted"}));
-            line->append(*name);
-            auto* facts = column(4);
-            facts->set_size_request(200, -1);
-            for (const auto& check : pick.checklist) facts->append(*wrapped(check.second, {"mp-small-text"}));
-            line->append(*facts);
-            auto* memory = column(6);
-            memory->append(*label(pick.fit, {"mp-note"}));
-            auto* bar = Gtk::make_managed<SegmentBar>(6, false);
-            bar->set_parts({{pick.share, pick.tight ? "mason_fit_tight" : "mason_fit_good", 0.85}});
-            memory->append(*bar);
-            line->append(*memory);
-            auto* act = button(pick.local_path.empty() ? "Review download" : "Set up model", [this, pick] { take_pick(pick); }, pick.recommended, !busy);
-            act->set_valign(Gtk::Align::CENTER);
-            line->append(*act);
-            list->append(*line);
+        auto* list = column(6);
+        auto* pages = pager(picks_page_,found.size(),5);
+        const auto start = picks_page_ * 5;
+        auto* focus = &found[start];
+        for (size_t i = start; i < std::min(start + 5,found.size()); ++i) {
+            const auto& pick = found[i];
+            if (pick.repository.id == focused_pick_) focus = &found[i];
+            auto* choice = button("",[this,id = pick.repository.id] {
+                focused_pick_ = id;
+                Glib::signal_idle().connect_once([this,life = alive_] { if (*life) refresh(); });
+            });
+            auto* text = column(3);
+            text->set_margin(6);
+            text->append(*clipped(pick.name,{"mp-strong"}));
+            text->append(*label(pick.publisher + " · " + gb_text(pick.download),{"mp-note"}));
+            choice->set_child(*text);
+            if (pick.repository.id == (focused_pick_.empty() ? found[start].repository.id : focused_pick_))
+                choice->add_css_class("mp-accent-card");
+            list->append(*choice);
         }
-        auto* note = wrapped(kPicksNote, {"mp-note"});
-        note->set_margin_top(-6);
-        body.append(*note);
-        body.append(*list);
-    }
-
-    // How your models do on Mason's coding test, and the code-search model.
-    auto* bottom = Gtk::make_managed<Gtk::Grid>();
-    bottom->set_column_spacing(14);
-    {
-        auto* card = column(10, {"mp-card", "mp-pad"});
-        card->set_hexpand(true);
-        auto* head = column(2);
-        head->append(*label("How your models do on Mason's coding test", {"mp-h2"}));
-        head->append(*wrapped("The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it.", {"mp-note"}));
-        card->append(*head);
-        auto* table = Gtk::make_managed<Gtk::Grid>();
-        table->set_column_spacing(10);
-        const char* const headings[] = {"MODEL", "FINISHED", "TOOL CALLS", "TESTS", "SPEED", ""};
-        const int widths[] = {-1, 90, 120, 90, 80, 100};
-        for (int i = 0; i < 6; i++) {
-            auto* heading = label(headings[i], {"mp-caps", "mp-cell-line"});
-            heading->set_size_request(widths[i], -1);
-            heading->set_margin_bottom(0);
-            heading->set_hexpand(i == 0);
-            table->attach(*heading, i, 0);
-        }
-        int line = 1;
-        const std::map<std::string, ModelRecord> all = records::load();
-        std::vector<const LocalModel*> rows;
-        for (const LocalModel& model : c.local_models) {
-            if (model.role() != "projector") rows.push_back(&model);
-        }
-        for (const LocalModel* model : rows) {
-            const std::vector<std::string> jobs = jobs_of(*model, declared_of(*model));
-            const bool codes = in_job(jobs, "code");
-            const bool last = line == static_cast<int>(rows.size());
-            auto cell = [&](Gtk::Widget* widget, int at) {
-                widget->set_size_request(widths[at], 40);
-                widget->set_valign(Gtk::Align::FILL);
-                if (!last) widget->add_css_class("mp-cell-line");
-                table->attach(*widget, at, line);
-            };
-            auto* name = row(4);
-            name->set_hexpand(true);
-            name->append(*clipped(model->name + (quant_in_name(fs::path(model->path).filename().string()).empty() || contains_ci(model->name, quant_in_name(fs::path(model->path).filename().string())) ? "" : " " + quant_in_name(fs::path(model->path).filename().string()))));
-            const bool in_use = c.server() && c.server()->model.path == model->path;
-            if (in_use) name->append(*label("· in use", {"mp-note"}));
-            if (!codes) name->append(*label(in_job(jobs, "pages") ? "· reads pictures, can't write code" : "· can't write code", {"mp-note"}));
-            cell(name, 0);
-            const auto record = all.find(abilities::key_of_file(model->path));
-            const std::optional<TestRecord> test = record == all.end() ? std::nullopt : test_from_json(record->second.test);
-            if (!codes) {
-                cell(label("not for coding", {"mp-small-text", "mp-muted"}), 1);
-                for (int i = 2; i < 6; i++) cell(label(""), i);
-            } else if (c.testing_path == model->path) {
-                auto* status = clipped(c.testing_status.empty() ? "testing…" : c.testing_status, {"mp-small-text", "mp-muted"});
-                table->attach(*status, 1, line, 4, 1);
-                if (!last) status->add_css_class("mp-cell-line");
-                auto* stop = link("Stop", [this] { controller_.cancel_test(); });
-                auto* holder = row(0);
-                holder->append(*stop);
-                cell(holder, 5);
-            } else if (test) {
-                cell(label(test_finished(*test), {"mp-small-text", test->finished ? "mp-good" : "mp-over"}), 1);
-                cell(label(test_tools(*test), {"mp-small-text"}), 2);
-                cell(label(test_tests(*test), {"mp-small-text", test->passing == test->of ? "mp-good" : "mp-over"}), 3);
-                cell(label(test_speed(*test), {"mp-mono"}), 4);
-                auto* holder = row(0);
-                holder->append(*link("Run again", [this, chosen = *model] { controller_.run_test(chosen); }, !busy && c.testing_path.empty()));
-                cell(holder, 5);
-            } else {
-                cell(label("not tested", {"mp-small-text", "mp-muted"}), 1);
-                for (int i = 2; i < 5; i++) cell(label(""), i);
-                auto* holder = row(0);
-                auto* test_button = button(models_view::test_button(static_cast<double>(model->bytes)), [this, chosen = *model] { controller_.run_test(chosen); }, false, !busy && c.testing_path.empty() && model->startable());
-                test_button->set_valign(Gtk::Align::CENTER);
-                holder->append(*test_button);
-                cell(holder, 5);
-            }
-            for (Gtk::Widget* child = table->get_first_child(); child; child = child->get_next_sibling()) {
-                if (auto* text = dynamic_cast<Gtk::Label*>(child)) text->set_valign(Gtk::Align::CENTER);
-            }
-            line++;
-        }
-        if (rows.empty()) table->attach(*label("No models on this PC yet.", {"mp-note"}), 0, 1, 6, 1);
-        card->append(*table);
-        bottom->attach(*card, 0, 0);
-    }
-    {
-        auto* card = column(8, {"mp-card", "mp-pad"});
-        card->set_size_request(320, -1);
-        card->append(*label("SEARCHES CODE", {"mp-caps", "mp-blue"}));
-        const auto settings = semantic::load();
-        if (settings) {
-            std::string line = settings->model;
-            for (const LocalModel& model : c.local_models) {
-                if (contains_ci(model.name, settings->model) || contains_ci(settings->model, model.name)) line += " · " + gb_text(static_cast<double>(model.bytes)) + " · installed";
-            }
-            card->append(*wrapped(line, {"mp-strong"}));
-            card->append(*wrapped("Small and quick; a larger code-search model finds looser matches and handles more languages. Choosing one re-indexes in the background.", {"mp-muted"}));
-        } else {
-            card->append(*wrapped("No code-search model yet", {"mp-strong"}));
-            card->append(*wrapped("A code-search model finds code by meaning, not exact words.", {"mp-muted"}));
-        }
-        auto* see = button("See code-search models", [this] {
-            discover_job_ = "search";
-            search_.set_text("embedding");
-            controller_.search("embedding");
+        list->append(*pages);
+        list->set_size_request(350,-1);
+        auto* detail = column(12,{"mp-card","mp-pad"});
+        detail->set_hexpand(true);
+        const auto choice = *focus;
+        auto* title = row(10);
+        auto* name = column(6);
+        name->set_hexpand(true);
+        if (choice.recommended) name->append(*label("TOP PICK",{"mp-accent","mp-caps"}));
+        name->append(*wrapped(choice.name,{"mp-h2"}));
+        name->append(*label(choice.publisher + " · " + choice.quant,{"mp-note"}));
+        title->append(*name);
+        title->append(*pose_picture(pose::reading, 95, "Comparing models"));
+        detail->append(*title);
+        for (const auto& check : choice.checklist) detail->append(*wrapped(check.second, {"mp-small-text"}));
+        detail->append(*link("All builds and picture readers",[this,choice] {
+            search_.set_text(choice.repository.id);
             show_tab("discover");
-        }, false, !busy);
-        see->set_halign(Gtk::Align::START);
-        card->append(*see);
-        bottom->attach(*card, 1, 0);
+            controller_.search(choice.repository.id);
+        }));
+        detail->append(*label("Your running model stays active during a download.", {"mp-note"}));
+        detail->append(*button(choice.local_path.empty() ? "Review download · " + gb_text(choice.download) : "Set up model",
+            [this, choice] { take_pick(choice); },true,!busy));
+        auto* split = row(20);
+        split->append(*list);
+        split->append(*detail);
+        body.append(*split);
     }
-    body.append(*bottom);
 }
 
 // ---- llama.cpp choices ---------------------------------------------------------------------------------------------

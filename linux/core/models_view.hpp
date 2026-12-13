@@ -119,6 +119,9 @@ struct TestRecord {
     int passing = 0, of = 4;
     double tokens_per_second = 0;
     std::string at;
+    int revision = 2;
+    std::vector<std::string> failed_scenarios;
+    bool needs_retest() const { return revision != 2 || of != 4; }
 };
 json test_to_json(const TestRecord& record);
 std::optional<TestRecord> test_from_json(const json& value);

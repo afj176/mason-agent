@@ -194,14 +194,45 @@ internal static class ModelsPageChecks
         var scenarios = ModelTestScorer.Parse(ModelCodingTest.Read("mason.acceptance.json"));
         check(scenarios.Select(s => s.Id).SequenceEqual(["count", "clear", "add", "empty"]), "the four scenarios are the score");
 
+        if (OperatingSystem.IsWindows() && (Environment.GetEnvironmentVariable("MASON_TEST_BROWSER") == "1" ||
+            File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"))))
+        {
+            var script = Path.Combine(copy, "app.js");
+            var source = File.ReadAllText(script);
+            void Expect(string js, params string[] failures)
+            {
+                File.WriteAllText(script, js);
+                var failed = new List<string>();
+                int pass = ModelTestScorer.Passing(copy, scenarios, default, failed).GetAwaiter().GetResult();
+                check(pass == 4 - failures.Length && failed.SequenceEqual(failures), $"browser score {pass}/4 · failed {string.Join(", ", failed)}");
+            }
+            var solution = source + "\n" + ModelCodingTest.Read("repair.js");
+            try
+            {
+                Expect(source, "count", "clear", "add", "empty");
+                Expect(solution);
+                Expect(solution.Replace("if (chores[i].done)", "if (i > 0)"), "clear", "empty");
+                Expect(solution.Replace("chores.push({ text, done: false })", "void 0"), "add", "empty");
+                Expect("""
+                    document.querySelector("#list").innerHTML = "<li>Feed the cat</li>";
+                    document.querySelector("#left").textContent = "1 left";
+                    document.querySelector("footer").insertAdjacentHTML("beforeend", "<button id=clear>Clear done</button>");
+                    document.querySelector("#add").onclick = e => { e.preventDefault(); document.querySelector("#left").textContent = "2 left"; };
+                    document.querySelector("#empty").outerHTML = "<p id=empty>Nothing to do</p>";
+                    """, "count", "clear", "add", "empty");
+            }
+            finally { File.WriteAllText(script, source); }
+        }
+
         var data = Path.Combine(area, "data"); Directory.CreateDirectory(data);
         var first = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = true, Seconds = 190.04, ToolsRight = 21, ToolsFixed = 1, Passing = 4, TokensPerSecond = 131.26, At = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) });
-        var second = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = false, Seconds = 300, ToolsRight = 6, ToolsWrong = 4, Passing = 1, At = DateTimeOffset.UtcNow });
+        var second = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Revision = 2, FailedScenarios = ["clear", "add", "empty"], Finished = false, Seconds = 300, ToolsRight = 6, ToolsWrong = 4, Passing = 1, At = DateTimeOffset.UtcNow });
         check(first.Jobs.Test!.Runs == 1 && second.Jobs.Test!.Runs == 2 && !second.Jobs.Test.Finished && second.Jobs.Test.Passing == 1, "each test run counts and the latest result is kept");
         using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, ModelRecords.FileName))))
         {
             var test = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("jobs").GetProperty("test");
-            string[] keys = ["runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"];
+            check(ModelRecords.Find(data, "qwen4.gguf")?.Jobs.Test is { NeedsRetest: false, FailedScenarios: ["clear", "add", "empty"] }, "test revision and failed scenarios survive storage");
+            string[] keys = ["revision", "failedScenarios", "runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"];
             check(keys.All(k => test.TryGetProperty(k, out _)) && test.GetProperty("of").GetInt32() == 4 && test.GetProperty("runs").GetInt32() == 2, "model-records.json keeps the test at models[key].jobs.test with the shared keys");
         }
         ModelRecords.Change(data, "other.gguf", "Other", r => r.Jobs.Coding.Runs = 1);
@@ -209,15 +240,15 @@ internal static class ModelsPageChecks
         File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"jobs\":{\"test\":{\"runs\":3,\"finished\":true,\"seconds\":95.5,\"toolsRight\":12,\"toolsWrong\":0,\"toolsFixed\":2,\"passing\":4,\"of\":4,\"tokensPerSecond\":88,\"at\":\"2026-12-06T09:00:00Z\"}}}}}");
         var read = ModelRecords.Find(data, "mac.gguf")?.Jobs.Test;
         check(read is { Runs: 3, Finished: true, ToolsFixed: 2, Passing: 4, TokensPerSecond: 88 }, "a test record written by another platform reads back");
-        check(ModelsPage.TestRow(read!) == ("yes · 1m 35s", "12 right · 2 fixed", "4 of 4 pass", "88 tok/s", true), "the test row words");
-        check(ModelsPage.TestRow(second.Jobs.Test!) is { Finished: "no · stuck", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
+        check(ModelsPage.TestRow(read!) == ("Retest needed", "", "", "", false), "a legacy score is not comparable");
+        check(ModelsPage.TestRow(second.Jobs.Test!) is { Finished: "no · 5m 0s", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
         check(ModelsPage.TestButton(2L << 30, null) == "Test · ~2 min" && ModelsPage.TestButton(20L << 30, 100) == "Test · ~2 min", "the test button says about how long");
 
         // Scoring from a recorded run: the model's tool calls, Mason's repairs, the server's speed and the four checks.
         var session = new CodeSession { Workspace = copy, Mode = "build", Permission = CodePermission.Auto };
         session.Turns.Add(new CodeTurn { Role = "user", Text = ModelCodingTest.Request });
         void Step(string tool, string state) => session.Activities.Add(new CodeActivity { Tool = tool, State = state });
-        Step("read_file", "Completed"); Step("edit_file", "Failed"); Step("edit_file", "Completed"); Step("edit_file", "Completed"); Step("run_command", "Completed"); Step("model_response", "Completed");
+        Step("read_file", "Completed"); Step("edit_file", "Failed"); Step("edit_file", "Completed"); Step("edit_file", "Completed"); Step("run_command", "Completed"); Step("model_response", "Completed"); Step("edit_file", "Denied"); Step("read_file", "Skipped");
         session.Caught.Add(new(CodeCaught.RecoveredCall, null, DateTimeOffset.UtcNow, "")); session.Caught.Add(new(CodeCaught.Loop, null, DateTimeOffset.UtcNow, ""));
         session.Turns.Add(new CodeTurn { Role = "assistant", Text = "Done.", PerformanceSummary = "131.2 tok/s generation · first token 0.48s" });
         session.State = "Stopped";
@@ -225,7 +256,7 @@ internal static class ModelsPageChecks
         session.State = "Completed";
         check(!ModelCodingTest.Score(session, 0, ModelCodingTest.Limit, 4, false, DateTimeOffset.UtcNow).Finished, "A consumed deadline still limits the score");
         var scored = ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 4, stoppedByLimit: false, DateTimeOffset.UtcNow);
-        check(scored is { Finished: true, ToolsRight: 4, ToolsWrong: 1, ToolsFixed: 1, Passing: 4, Of: 4, TokensPerSecond: 131.2 }, $"score from a recorded run: {scored.ToolsRight} right, {scored.ToolsWrong} wrong, {scored.ToolsFixed} fixed, {scored.TokensPerSecond} tok/s");
+        check(scored is { Finished: true, ToolsRight: 4, ToolsWrong: 3, ToolsFixed: 1, Passing: 4, Of: 4, TokensPerSecond: 131.2 }, $"score from a recorded run: {scored.ToolsRight} right, {scored.ToolsWrong} wrong, {scored.ToolsFixed} fixed, {scored.TokensPerSecond} tok/s");
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 3, false, DateTimeOffset.UtcNow).Finished, "three of four passing is not finished");
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(20), 4, stoppedByLimit: true, DateTimeOffset.UtcNow).Finished, "a run stopped by the time limit is not finished");
         check(!ModelCodingTest.Score(new CodeSession { Workspace = copy }, 0, TimeSpan.Zero, 4, false, DateTimeOffset.UtcNow).Finished, "a run that never started is not finished");

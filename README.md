@@ -19,7 +19,7 @@ Add a project folder, ask for a change, and review every edit before you keep it
 ## Quick start
 
 1. [Install](#install) the app for your system.
-2. Open **Models**. **Picks for this PC** suggests three coding models that fit your computer; choose **Download and use**. If llama.cpp isn't installed yet, set it up under **Engines**.
+2. Open **Models**. Load a model from **Your library** or choose **Find models** to review a download that fits your computer. Open **Downloads** when it finishes to set it up. If llama.cpp isn't installed yet, set it up under **Engines**.
 3. Add a project folder and describe a change.
 
 Or in a terminal:
@@ -42,7 +42,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
 - **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
 - **Your own models.** Mason runs GGUF models through llama.cpp and starts it for you. Transformers weights and any OpenAI-compatible server on localhost work too.
-- **Models that fit your computer.** Picks for this PC come from Hugging Face and are matched to your memory. Mason's coding test shows how well each of your models does.
+- **Models that fit your computer.** **Find models** ranks Hugging Face downloads for your hardware. Run the same local coding test from your library to compare models.
 - **Uses your apps.** Turn on computer use in Settings and Mason can see the screen and click, type and scroll in apps on your computer. It asks before using each app: **Allow for this session**, **Always allow** or **Deny**. Browsers are view only and terminals click only, other apps are hidden while it works, and Esc stops it.
 - **Design.** Ask Mason to design a page, a screen or a design system and it draws them as HTML and SVG frames in `design/`, so Git, review and Undo cover them like any other file. The Design tab beside Changes, Preview and Files shows the frames redrawing as Mason writes them. Click an element to comment on it, change text in place, try values with knobs, or ask for variants side by side. Export a frame as PNG, PDF, SVG or a standalone HTML page, or choose **Build it** to have Mason build it into your app. Drawings in Mason's replies show inline.
 - **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
@@ -121,13 +121,17 @@ Install bubblewrap to use Auto. Without it, Auto refuses to run commands instead
 
 ### Getting a model
 
-Mason Agent doesn't include a model. **Models → Picks for this PC** suggests three that fit your computer and downloads the one you choose. In a terminal, `mason` offers the same. You can also use:
+Mason Agent doesn't include a model. Open **Models → Find models** for recommendations and search. Review the files and download size before you start. Downloading leaves the running model in place.
+
+In the terminal, use `/models` for the running model and library, `/models picks` for recommendations and `/models tests` for local scores. Use `--page 2` on `/models library`, `/models picks` or `/models tests` to see the next page. [Model setup and CLI examples](docs/design/models-page.md)
+
+**Other ways to connect a model**
 
 - **GGUF files you already have.** Mason finds them and runs them with llama.cpp.
 - **A server you already run**, such as llama.cpp, LM Studio or Ollama, on this computer.
 - **Transformers weights**, through your own Python with PyTorch and Transformers installed.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="The Models page: the best model on this PC with a Load button, the jobs each model does, and this PC's memory, processor and llama.cpp"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="Mason Agent showing the running coding model, launch settings, assignments, declared and observed capabilities, and a paged library with coding tests."></picture>
 
 ### Where your data is kept
 

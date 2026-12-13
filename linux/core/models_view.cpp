@@ -310,7 +310,7 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
 // ---- the coding test ----------------------------------------------------------------------------------------------
 
 json test_to_json(const TestRecord& record) {
-    return {{"runs", record.runs}, {"finished", record.finished}, {"seconds", std::llround(record.seconds)}, {"toolsRight", record.tools_right}, {"toolsWrong", record.tools_wrong},
+    return {{"revision", record.revision}, {"failedScenarios", record.failed_scenarios}, {"runs", record.runs}, {"finished", record.finished}, {"seconds", std::llround(record.seconds)}, {"toolsRight", record.tools_right}, {"toolsWrong", record.tools_wrong},
             {"toolsFixed", record.tools_fixed}, {"passing", record.passing}, {"of", record.of}, {"tokensPerSecond", std::round(record.tokens_per_second * 10) / 10}, {"at", record.at}};
 }
 
@@ -318,6 +318,9 @@ std::optional<TestRecord> test_from_json(const json& value) {
     if (!value.is_object() || !value.contains("runs")) return std::nullopt;
     TestRecord record;
     auto number = [&](const char* key) { return value.contains(key) && value[key].is_number() ? value[key].get<double>() : 0.0; };
+    record.revision = static_cast<int>(number("revision"));
+    if (value.contains("failedScenarios") && value["failedScenarios"].is_array())
+        for (const auto& id : value["failedScenarios"]) if (id.is_string()) record.failed_scenarios.push_back(id.get<std::string>());
     record.runs = static_cast<int>(number("runs"));
     record.finished = value.value("finished", false);
     record.seconds = number("seconds");
@@ -359,15 +362,15 @@ TestRecord score(const Session& session, int passing, int of, double seconds) {
                       of == 4 && passing == of;
     result.seconds = seconds;
     result.tokens_per_second = session.tokens_per_second;
-    const std::vector<Activity>& steps = session.activities;
-    for (size_t i = 0; i < steps.size(); i++) {
-        const Activity& step = steps[i];
+    for (const auto& event : session.caught) {
+        if (event.kind == "format" || event.kind == "recovered_call" || event.kind == "path" || event.kind == "stale_edit")
+            result.tools_fixed++;
+    }
+    for (const auto& step : session.activities) {
         if (step.state == "completed") {
             result.tools_right++;
         } else if (step.state == "failed" || step.state == "skipped" || step.state == "denied") {
-            // A failed call the model put right: a later call of the same tool completed.
-            const bool fixed = std::any_of(steps.begin() + static_cast<std::ptrdiff_t>(i) + 1, steps.end(), [&](const Activity& later) { return later.tool == step.tool && later.state == "completed"; });
-            (fixed ? result.tools_fixed : result.tools_wrong)++;
+            result.tools_wrong++;
         }
     }
     result.at = now_iso();
@@ -381,20 +384,23 @@ std::string duration_text(double seconds) {
 }
 
 std::string test_finished(const TestRecord& record) {
+    if (record.needs_retest()) return "Retest needed";
     if (record.finished) return "yes · " + duration_text(record.seconds);
-    return "no · stuck";
+    return "no · " + duration_text(record.seconds);
 }
 
 std::string test_tools(const TestRecord& record) {
+    if (record.needs_retest()) return "—";
     std::string text = std::to_string(record.tools_right) + " right";
     if (record.tools_wrong > 0) text += " · " + std::to_string(record.tools_wrong) + " wrong";
     if (record.tools_fixed > 0) text += " · " + std::to_string(record.tools_fixed) + " fixed";
     return text;
 }
 
-std::string test_tests(const TestRecord& record) { return std::to_string(record.passing) + " of " + std::to_string(record.of) + " pass"; }
+std::string test_tests(const TestRecord& record) { return record.needs_retest() ? "—" : std::to_string(record.passing) + " of " + std::to_string(record.of) + " pass"; }
 
 std::string test_speed(const TestRecord& record) {
+    if (record.needs_retest()) return "—";
     if (record.tokens_per_second <= 0) return "";
     return std::to_string(static_cast<int>(std::lround(record.tokens_per_second))) + " tok/s";
 }

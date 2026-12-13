@@ -103,8 +103,16 @@ internal sealed partial class Interactive
         else if (running == null) Term.Line(Term.Paint(Term.Dim, "  It applies the next time " + name + " loads."));
     }
 
+    static IEnumerable<T> ModelPage<T>(T[] items, int page, int size)
+    {
+        int pages = Math.Max(1, (items.Length + size - 1) / size);
+        if (page > pages) throw new ArgumentException($"Choose a page from 1 to {pages}.");
+        if (pages > 1) Term.Line(Term.Paint(Term.Dim, $"  Page {page} of {pages} · --page NUMBER"));
+        return items.Skip((page - 1) * size).Take(size);
+    }
+
     /// <summary>/models library [job]: the Library table, filtered by job (code, pages, search, other).</summary>
-    async Task LibraryTable(string job)
+    async Task LibraryTable(string job, int page)
     {
         int filter = job.ToLowerInvariant() switch { "" or "all" => 0, "code" or "writes" or "coding" => 1, "pages" or "vision" or "looks" => 2, "search" or "searches" => 3, "other" or "not" => 4, _ => throw new ArgumentException("Use /models library, or with code, pages, search or other.") };
         var (rows, pc) = await PageRows();
@@ -114,18 +122,18 @@ internal sealed partial class Interactive
         Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.LibraryLine(shown.Length, shown.Sum(r => r.Model.Bytes), shown.Select(r => r.Model.Source).Distinct().Count(), null, 0, DateTimeOffset.Now).Count)
             + Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsPage.JobFilters.Select((_, i) => ModelsPage.FilterLabel(i, counts[i])))));
         Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 52) + Cell("JOB", 16) + Cell("FITS", 28) + Cell("YOUR RUNS", 20) + "SIZE"));
-        foreach (var r in shown.Where(r => ModelsPage.InFilter(r.Job, filter)))
+        foreach (var r in ModelPage(shown.Where(r => ModelsPage.InFilter(r.Job, filter)).ToArray(), page, 6))
         {
             var (runs, bad) = ModelsPage.Runs(r.Record);
             string fits = r.Job == ModelJob.NotForMason ? "—" : ModelsPage.FitCell(r.Fit, pc.GpuGiB != null);
-            Term.Line($"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.QuantLabel(r.Model) ?? ""), 52) + Cell(r.Job == ModelJob.NotForMason ? "Not for Mason" : ModelsPage.JobLabel(r.Job), 16)
+            Term.Line($"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.QuantLabel(r.Model) ?? ""), 52) + Cell(ModelsPage.WorkspaceJob(r.Job), 16)
                 + Term.Paint(r.Fit is PcFitKind.OnGraphicsCard or PcFitKind.Tiny ? Term.Green : r.Fit == PcFitKind.TooLarge ? Term.Red : Term.Yellow, Cell(fits, 28)) + Term.Paint(bad ? Term.Red : Term.Dim, Cell(r.Job == ModelJob.NotForMason ? "—" : runs, 20)) + ModelsPage.Size(r.Model.Bytes));
         }
-        Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one."));
+        Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER · /models test NUMBER · /models tests"));
     }
 
-    /// <summary>/models picks: ranked picks sized to this PC, then the coding test table.</summary>
-    async Task PicksTable(bool smallest)
+    /// <summary>/models picks: ranked picks sized to this PC.</summary>
+    async Task PicksTable(bool smallest, int page)
     {
         var (rows, pc) = await PageRows();
         using var hub = Hub();
@@ -135,7 +143,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line(Term.Paint(Term.Dim, "  THIS PC  ") + (pc.GpuName.Length > 0 ? pc.GpuName : "System memory") + Term.Paint(Term.Dim, $" · about {pc.PickBudgetGiB:0.0} GB available for a model"));
         if (ranked.Length == 0) Term.Line(Term.Paint(Term.Yellow, "  No fitting model found. Try /models search TEXT."));
-        foreach (var pick in smallest ? ranked.OrderBy(p => p.Variant.Bytes).ToArray() : ranked)
+        foreach (var pick in ModelPage(smallest ? ranked.OrderBy(p => p.Variant.Bytes).ToArray() : ranked, page, 5))
         {
             Term.Line();
             if (pick == ranked[0]) Term.Line("  " + Term.Paint(Term.Accent, "TOP PICK"));
@@ -145,22 +153,21 @@ internal sealed partial class Interactive
         }
         Term.Line();
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.PicksFootnote));
-        TestTable(rows);
     }
 
-    void TestTable(PageRow[] rows)
+    void TestTable(PageRow[] rows, int page)
     {
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "How your models do on Mason's coding test"));
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
         Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("SCENARIOS", 14) + "SPEED"));
-        foreach (var r in rows.Where(r => r.Model.Task == "Chat" && r.Job is not ModelJob.Companion and not ModelJob.SearchesCode))
+        foreach (var r in ModelPage(rows.Where(r => Startable(r.Model) && ModelsPage.Codes(r.Job)).ToArray(), page, 6))
         {
             string name = $"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);
-            if (!ModelsPage.Codes(r.Job)) { Term.Line(name + Term.Paint(Term.Dim, "not for coding")); continue; }
             if (r.Record?.Jobs.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + (Array.IndexOf(local, r.Model) + 1) + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
             var (finished, tools, tests, speed, good) = ModelsPage.TestRow(t);
             Term.Line(name + Term.Paint(good ? Term.Green : Term.Red, Cell(finished, 16)) + Cell(tools, 24) + Cell(tests, 14) + Term.Paint(Term.Dim, speed));
+            if (t.FailedScenarios is { Length: > 0 }) Term.Line("       Failed · " + string.Join(", ", t.FailedScenarios));
         }
     }
 
@@ -168,16 +175,26 @@ internal sealed partial class Interactive
     async Task TestCommand(string argument)
     {
         if (local.Length == 0) await Scan();
-        LocalModel? model = argument.Length == 0 ? served?.Model
-            : int.TryParse(argument, out var n) && n >= 1 && n <= local.Length ? local[n - 1]
-            : local.FirstOrDefault(m => Startable(m) && m.Name.Contains(argument, StringComparison.OrdinalIgnoreCase));
+        LocalModel? model = served?.Model;
+        if (int.TryParse(argument, out int n)) model = n >= 1 && n <= local.Length ? local[n - 1] : null;
+        else if (argument.Length > 0)
+        {
+            var matches = local.Where(m => Startable(m) && m.Name.Contains(argument, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var exact = matches.Where(m => m.Name.Equals(argument, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (exact.Length > 0) matches = exact;
+            if (matches.Length > 1) throw new ArgumentException("Multiple matches. Use /models test NUMBER from /models library.");
+            model = matches.FirstOrDefault();
+        }
         if (model == null) throw new ArgumentException(argument.Length == 0 ? "Load a model first, or name one: /models test NUMBER or NAME." : "No model on this computer matches \"" + argument + "\".");
+        if (!Startable(model) || !(await PageRows()).Rows.Any(r => r.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase) && ModelsPage.Codes(r.Job)))
+            throw new ArgumentException("Choose a local coding model from /models library code.");
         if (served?.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase) != true && !await StartModel(model)) return;
         var chosen = served!.Profile;
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
         var result = await Busy("Copying the sample project", (ct, say) => ModelCodingTest.Run(new CodeLocalModel(chosen, key, "default", _ => { }), host, ModelAbilities.KeyFor(model), ModelsPage.Name(model), say, ct));
         var (finished, tools, tests, speed, good) = ModelsPage.TestRow(result);
         Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(model)) + "  " + Term.Paint(good ? Term.Green : Term.Red, finished) + " · " + tools + " · " + tests + (speed.Length > 0 ? " · " + speed : ""));
+        if (result.FailedScenarios.Length > 0) Term.Line("  Failed · " + string.Join(", ", result.FailedScenarios));
         Term.Line(Term.Paint(Term.Dim, $"  Recorded in model-records.json · run {result.Runs}."));
     }
 

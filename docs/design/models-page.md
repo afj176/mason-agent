@@ -1,19 +1,33 @@
-# Models page
+# Models workspace
 
-## Setup and fit update, 11 December 2026
+<picture><source media="(prefers-color-scheme: dark)" srcset="../images/models-dark.png"><img src="../images/models-light.png" alt="A running local model, its assignments and capabilities, and a paged library"></picture>
 
-This section supersedes the original boards below where the behavior differs.
+The running model and library share a page on Windows, macOS and Linux. Use the controls beside the running model to change context and compute, test speed or unload. Assignments show which jobs a model handles. Capabilities separate what a model declares from what Mason has observed.
 
-- **In use** offers setup before the first coding load. Choose the context window, compute device and supported
-  thinking mode. Use recommended restores the suggested size and device. Review a switch before stopping the
-  running model. A remembered setup uses the successful context, including a smaller size negotiated at startup.
-- **Library** opens setup for a local coding model. Fit at 16K is a comparison point. Check the individual context
-  sizes in the details, then use setup for the estimate at the size you intend to run.
-- **Picks and Discover** offer a download review. Downloading a recommendation leaves the running model alone.
-  The Downloads button remains visible when idle. Open a completed download to configure the model.
-- **Engines** links back to a pending setup.
+- **Your library** groups model files by job. Search or filter before paging. Select a name for details, **Load** to review settings, or **Run test** to compare coding behavior. A test can switch the running model.
+- **Find models** opens a tray with five recommendations per page. Select a candidate for its build and download size. Search Hugging Face for other repositories and inspect a build before downloading.
+- **Downloads** tracks transfers. A download leaves the current model running. Open a finished download to review setup.
+- **Engines** manages the runtime and local connections. Return to setup after installing a missing runtime.
 
-### CLI
+## Terminal
+
+| Command | Result |
+| --- | --- |
+| `/models` | Running model, jobs and first library page |
+| `/models library [code\|pages\|search\|other] [--page N]` | Six matching files at a time |
+| `/models picks [smallest] [--page N]` | Five recommended downloads at a time |
+| `/models tests [--page N]` | Six eligible models with local results and failed scenario names |
+| `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) with a local coding model. Omit the argument for the running model. |
+| `/models search TEXT` | Find other builds |
+| `/models connections` | Show local servers |
+
+Use the number printed in the most recent listing. Page numbers start at one. Add `--page N` after the job or sort option.
+
+## Setup and fit
+
+Review the current model and its replacement side by side. **Advanced** shows memory estimates and cache settings. The running model stays active until you confirm the switch.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="../images/models-switch-dark.png"><img src="../images/models-switch-light.png" alt="Model switch dialog comparing the running and selected models above launch settings"></picture>
 
 Use the model number from `/models list` or a matching name. Bare `/models setup` still offers discovery.
 These examples assume model 2 is a local coding model.
@@ -79,149 +93,3 @@ With eight KV heads and 128-wide FP16 keys and values this yields 4,096 MiB of g
 window cache. A single-slot llama.cpp b13034 CUDA launch confirmed those allocations. The measured startup
 delta of 21.67 GiB includes memory outside the KV cache. Filling the context, concurrent workloads, different
 runtimes and other cache formats can change the result.
-
-## Original boards
-
-Approved 2026-12-06 ("Build as drawn"): boards M1–M5 on the Models page of
-https://claude.ai/artifact/3argEqcpbKcoWPu4ytKCHS. Windows, macOS, Linux and every `mason` CLI in the same pass. Sizes
-follow `thread-first.md`; update/llama.cpp/readiness behaviour follows
-`updates-models.md` (this page only draws it). Words on the boards are exact unless they are data (model names, sizes,
-speeds, counts), which come from the PC, Hugging Face and Mason's records. Nothing is invented: a value Mason doesn't
-know is left out, never estimated without saying "about".
-
-## Frame
-
-Opened from the sidebar `Models` row, in the centre. Header: `Models` (20 px semibold), then tabs (36 px, 2 px accent
-underline on the selected one): **In use · Picks for this PC · Library `<n>` · Discover · Engines** (6 px accent dot
-when a llama.cpp update is available). Content padding 24×32.
-
-**Downloads button** at the right of the header, the same on every tab. It shows whenever a download exists — running,
-queued, paused, needing attention, or finished within the last minute — and is hidden when there is none (cancelled
-downloads and ones finished more than a minute ago don't count). It is a 28 px pill:
-- while one runs or waits to start: a 44×4 accent bar and `Downloading <name> · <n>%` (that download's repository name
-  and percent), followed by ` · +<k> more` when the button lists <k> other downloads;
-- otherwise, the first that applies (running always wins, as the chip above): `Downloads · 1 needs attention` /
-  `Downloads · <n> need attention`, then `Downloads · <n> paused` (`1 paused`, `2 paused`), then `Ready · <name>` (the
-  latest that finished within the minute).
-
-Clicking it opens the **Downloads flyout** (400 px wide, anchored under the button, right edges aligned), titled
-`Downloads` (14 px semibold), one row per download the button counts, 14 px apart: `<name> <quant>` (12 px semibold) with
-its actions at the right as links — `Pause` and `Cancel` while running or queued, `Resume` and `Cancel` when paused,
-`Retry` and `Cancel` when it needs attention, `Ready · Use` (accent button, starts the model) in the minute after it
-finished; under it a full-width bar (accent while downloading, green when ready, grey otherwise) and one muted 12 px
-line: `<a> of <b> GB · <speed> · <n> min left` while bytes arrive, `<a> of <b> GB · <state>` otherwise (`Paused`, `Needs
-attention`, …), `In the library · <size>` when ready. The flyout updates in place while open. Cancel deletes the
-partial file.
-
-A finished download whose model files were deleted (from the Library, or on disk while the drive is present) leaves the
-queue: it is never shown as `Needs attention` or offered for retry. `Needs attention` is only for transfers that failed or
-stopped partway.
-
-Mapping from today: My models → In use + Library; Discover → Discover; Downloads → the header's Downloads button and flyout;
-Runtimes + Connections → Engines; Picks for this PC is new. Every function of today's page stays reachable (locations
-overlay → Library's `Add a folder or drive…`/places, role filters → Library job filter, adapters/drafts/projectors →
-Library rows and the detail panel, context ladder → In use's context select and the detail panel's fit rows).
-
-## M1 · In use
-
-1. **Loaded model card** (white, 12 px radius), two columns:
-   - Left: state line (11 px caps, green dot) `WRITES CODE · READY · ANSWERED IN <t> S`, or the loading/failed state from
-     `updates-models.md` D; name 24 px; `<quant> · <publisher>` mono; tags (architecture, `<total>, <active> active` for
-     MoE, size, `<n> max context`); graphics-memory bar in segments (weights, context, other apps, free) and the line
-     `<used> of <total> GB graphics memory · weights · context · other apps` with `<n> GB to spare` (or `Spills <n> GB to
-     memory` in amber); three selects with a hint under each: Context window, On the graphics card (layers), Thinking
-     (`Off` / `On for planning only` / `On`) — hint `Best for this PC` in green when the value is Mason's recommendation;
-     buttons `Reload with changes` (accent, disabled until a select changed), `Test speed`, `Unload`; at the right
-     `Last run <n> tok/s · first token <t> s` from the latest run.
-   - Right: `WHAT IT CAN DO` table, three columns: ability · declared (from the GGUF/server) · proven (from
-     `model-records.json`). Rows: Calls tools, Finishes coding requests, Long context, Thinking, Looks at pages. Proven
-     values: `proven · <n> runs`, `<a> of <b>`, `proven to <n>k`, `not yet used`; Looks at pages without a projector
-     shows `no picture reader` and `Pick a helper` (opens the Looks at pages job). Footnote exactly:
-     `Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.`
-   - No model loaded: the card shows the 88 px choose-model pose, `No model is loaded`, and the best pick from M2 with
-     its button.
-2. **Jobs** list (46 px rows): Writes code, Looks at pages, Searches code, Drafts ahead — model, its state (`● Ready`,
-   `◐ Downloading · <n>%`, `○ Optional`, `loads when a check needs it`), `Change` (opens a picker of fitting library
-   models for that job). Drafts ahead suggests a small same-family draft model only when one is known to match
-   (same tokenizer), with its size; otherwise `None`.
-3. **This PC** strip, four cards: Graphics card (`RUNS MODELS` when it's the one used), Memory, Processor, llama.cpp
-   (build · backend; the update line and `Update` when B applies).
-
-## M2 · Picks for this PC
-
-- **Device** shows the hardware and the estimated budget for a model. The Mac tab says “Picks for this Mac”.
-- **One ranked list** shows all fitting chat models from the inspected sample, with the top pick highlighted.
-  Each row shows publisher, quantization, download size, tool declaration, estimated memory at the shown context,
-  and a download review or setup action. Users can sort by smallest download without losing the top pick marker.
-- Query the 100 most downloaded GGUF repositories per publisher from ggml-org, unsloth, bartowski, Qwen and
-  lmstudio-community. Exclude gated releases, non-chat tasks and duplicate conversions. Reserve up to eight
-  of 30 file checks for models up to 1B parameters and eight for models over 1B through 3B. Fill the remaining
-  slots by downloads. Cache file listings for 24 hours. Older releases stay eligible.
-- Prefer a quality build that fits at 16k, then 8k or 4k if necessary, respecting the declared context limit.
-  Keep the quantization floor and exclude companion files. Estimate working memory in GiB as
-  `1.05 × weights + 0.5 + max(1, 0.1 × weights) × context / 16384`, including bundled picture readers.
-  Rank by declared tool calls, fitting context up to 16k, successful local history and downloads.
-  Show shorter contexts as options for short tasks. Models without declared tool calls can use Mason’s action
-  format. Fit estimates do not establish coding ability or guarantee a successful load.
-- **How your models do on Mason's coding test**: every coding-capable model on the PC, columns Finished, Tool calls,
-  Tests, Speed, action. Untested rows: `not tested` + `Test · ~<n> min`. Models that can't code: `not for coding`, no
-  button. The test is new: a small fixed project in `shared/model-test/` (the chores page and its 4 browser scenarios; see
-  its README) that Mason copies to a temp folder and runs with the normal agent loop in Auto, then records finished
-  (yes/no and time), tool calls right/wrong/fixed, scenarios passing, tok/s into `model-records.json` at
-  `models[<key>].jobs.test` (beside `jobs.coding`). Same fixture and scoring on every platform; CLI `/models test [name]`.
-- **Searches code** card: the code-search model, size, `<a> of <b> passages indexed in <project>`, `See code-search
-  models` (Discover filtered to Searches code).
-
-## M3 · Library
-
-- Line: `<n> models on this PC` · `<size> · found in <n> places · checked <when>, <what changed>`; `Look again`,
-  `Add a folder or drive…`.
-- Places as 30 px chips: name, count · size · path, and `used where they are, never copied` / `the only ones Mason can
-  delete`.
-- Job filter (segmented, with counts): All, Writes code, Looks at pages, Searches code, Not for Mason; a filter field.
-- Table, 54 px rows: model (name + quant mono, second line publisher · architecture · shape, or the needs-newer-llama.cpp
-  line in amber), Job, Fits (`● On graphics card` / `◐ Graphics + memory` / `● Too large`), Your runs (`<a> of <b>
-  finished`, red when under half, or `not used yet`), Size, action (`Loaded` / `In use` / `Load` / `Use for pages` /
-  `Update and load` / `Why?`). Companion files (projectors, drafts, adapters) are shown under their model in the detail
-  panel, not as rows.
-- **Detail panel** (360 px) for the selected row: name, a plain sentence from the record, `FIT ON THIS PC` rows at 8k,
-  32k, 128k (or the model's max), `WHAT IT CAN DO` (declared + your runs), `FILES` (mono, with sizes), actions (one
-  accent), `⋯` (Show in folder, Copy path, Delete — Mason downloads only, Remove from library).
-
-## M4 · Discover
-
-- Search field (36 px) + job filter (Writes code, Looks at pages, Searches code, Any) + `Try` chips; right note
-  `All GGUF sizes · About <budget> available for a model`.
-- Results list (440 px): name, publisher, downloads, date, and job facts (`tool calls`, `reads pictures`, `thinking`,
-  `tool calls not declared` muted, `needs llama.cpp b<n>` amber, `<n> on this PC` green).
-- Repository panel: name, publisher, `Open on Hugging Face ↗`; a plain summary (shape, what it's good for, Mason's
-  record for files of this repo already on the PC); picture-reader checkbox with size (shown when the repository has a
-  projector); files table (File, Size, On this PC, action): fit sentence with context and expected speed (`about <n>
-  tok/s` only when Mason has a measured rate for a similar size on this PC), `BEST FIT` pill on one row (same sizing as Picks), `✓ On this PC`, `Download · <size incl. projector>` (accent on the best fit
-  only), `Too large for this PC`.
-- **File rows**: one row per quant in the repository, whether at the top level or in a folder (unsloth keeps `BF16/` in
-  one); a split file (`-00001-of-0000n`) is one row with the size of all its parts. Never rows: projectors (`mmproj-*`,
-  added to every row by the picture-reader checkbox, which takes the F16 one beside the weights or else at the top of
-  the repository), prediction heads (`mtp-*`) and importance matrices (`imatrix*`). The File cell is the quant (`Q4_K_M`,
-  `Q4_K_XL`, `IQ2_XXS`, `BF16`), keeping the file's `UD-` only when two rows would otherwise read the same; rows are
-  ordered by size. A download in the queue never hides its row.
-- **Queue state in the table**: a file that is in the download queue shows its state in On this PC instead of the fit
-  sentence — `Downloading · <n>%` (accent), `Waiting to download`, `Paused`, `Needs attention` (amber) — and `—` in the
-  action column; its actions are in the Downloads flyout. `✓ On this PC` is decided by the weights file, not the
-  projector. The repository panel has no downloads list of its own: downloads live in the header's Downloads button.
-
-## M5 · Engines
-
-- **Engines** card: llama.cpp row (build, backend, `managed by Mason` / `your own at <folder>`, what it can't load in
-  the user's library), update column (B), `Choose my own…`, `Update llama.cpp`; a sub-row `Build for this PC: <backend>
-  (<gpu>)` · other choices · `Keeps b<old> until b<new> has answered a test reply`. Transformers and Quantized rows with
-  state and their existing actions (`Check again`, `Set up · <size>`).
-- **Connections** card: discovered and added servers (loopback only, as today): name, address · model(s), `● Answered
-  in <t> s` / `○ Not running`, action (`Use for code`, `Show models`). `Add a server…`.
-- **Runtime output**: one dashed row with `Open log` (today's bounded model log).
-
-## CLI
-
-`/models` shows the same In use summary (model, state, memory line, what it can do, jobs); `/models picks`,
-`/models library [job]`, `/models search <text>`, `/models test [name]`, `/models runtime` (as today) and
-`/models connections` print the matching tables with the same words. Use `/models picks smallest` to sort by download size.

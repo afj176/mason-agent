@@ -1,10 +1,16 @@
-# Mason's model coding test
+# Mason’s coding test
 
-One small, fixed task that every platform runs the same way (Models › Picks for this PC, `/models test`). Mason copies
-this folder (without this README) to a temp folder, sends `request.txt` as a normal Build request in Auto, and lets the
-agent work. When the agent stops, Mason runs the four browser scenarios in `mason.acceptance.json` itself, so the score is
-Mason's own measurement, not the model's opinion. The file belongs to this test only; projects have no such file.
+Run this from **Models → Your library** or with `/models test [NUMBER or NAME]`. Mason makes a disposable copy of the chores page and sends the same Build request in Auto mode. The scoring file stays outside the working copy.
 
-Recorded per model in `model-records.json` at `models[<key>].jobs.test`: finished (all 4 pass before the run ends) and time, tool calls
-right / wrong / fixed, scenarios passing, tokens per second. The starting page has three bugs on purpose: the count
-includes finished chores, there is no Clear done button, and there is no empty message.
+Mason checks each scenario in a fresh browser page at both widths. Each scenario earns one point only if it passes at both widths.
+
+| Check | Expected behavior |
+| --- | --- |
+| count | Start with one unfinished chore. Check it, then uncheck another and verify both count changes. |
+| clear | Remove the two completed chores and keep Feed the cat. |
+| add | Submit a new chore, verify its text and check that two chores are left. |
+| empty | Finish and clear all chores, show Nothing to do, then add another chore and hide the message. |
+
+A finished run requires a completed agent session within 20 minutes and all four points. A partial score shows what worked. Tool counts include failed, denied and skipped calls. Repairs count explicit recovery events. Another successful call of the same tool does not erase a failure.
+
+The latest result lives in `model-records.json` under `models[key].jobs.test`. Revision 2 records failed scenario IDs and retains the run count. Earlier scores need a retest. Use `/models tests` to compare results without accessing the model catalog. This measures one small browser task, not general coding ability.

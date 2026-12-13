@@ -2191,9 +2191,10 @@ private:
             {"/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"},
             {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
             {"/models all", "The list with vision companion files as rows of their own"},
-            {"/models picks [smallest|NUMBER]", "Ranked models sized to this PC and how your models did on Mason's coding test; a number downloads one"},
-            {"/models library [code|pages|search|other]", "The models on this PC by job"},
-            {"/models test [NAME]", "Mason's coding test with the model in use, or the named one"},
+            {"/models picks [smallest|NUMBER]", "Ranked models sized to this PC. Use --page N to browse or a number to download"},
+            {"/models library [code|pages|search|other]", "The models on this PC by job. Use --page N to browse"},
+            {"/models tests [--page N]", "Compare local coding test results"},
+            {"/models test [NUMBER|NAME]", "Mason's coding test with the model in use, or the named one"},
             {"/models connections [add URL]", "The model servers running on this computer; add one to use for code"},
             {"/models stop", "Stop the model this session started"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
@@ -2671,17 +2672,42 @@ private:
         term::line(paint(term::dim, "  Choose with /model NUMBER."));
     }
 
+    static size_t model_offset(size_t count, size_t page, size_t size) {
+        const size_t pages = std::max<size_t>(1, (count + size - 1) / size);
+        if (page < 1 || page > pages) throw Error("Choose a page from 1 to " + std::to_string(pages) + ".");
+        if (pages > 1) term::line(paint(term::dim, "  Page " + std::to_string(page) + " of " + std::to_string(pages) + " · --page NUMBER"));
+        return (page - 1) * size;
+    }
+
     void models(const std::string& rest) {
         const size_t space = rest.find(' ');
-        const std::string verb = to_lower(rest.substr(0, space)), argument = space == std::string::npos ? "" : trim(rest.substr(space + 1));
-        if (verb.empty()) in_use();
+        const std::string verb = to_lower(rest.substr(0, space));
+        std::string argument = space == std::string::npos ? "" : trim(rest.substr(space + 1));
+        size_t page = 1;
+        if (verb == "library" || verb == "picks" || verb == "tests") {
+            const auto flag = argument.find("--page");
+            if (flag != std::string::npos) {
+                const auto number = trim(argument.substr(flag + 6));
+                if ((flag && argument[flag - 1] != ' ') || argument.substr(flag, 7) != "--page " || number.empty() ||
+                    number.size() > 9 || number.find_first_not_of("0123456789") != std::string::npos || !(page = std::stoul(number)))
+                    throw Error("Use --page NUMBER after the filter.");
+                argument = trim(argument.substr(0, flag));
+                if (verb == "picks" && !argument.empty() && argument != "smallest") throw Error("Use /models picks [smallest] --page NUMBER.");
+            }
+        }
+        if (verb.empty()) { in_use(); library("", 1); }
         else if (verb == "list") list_models();
         else if (verb == "all") list_models(true);
         else if (verb == "picks") {
-            if (argument.empty() || argument == "smallest") picks(argument == "smallest");
-            else take_pick(static_cast<size_t>(std::max(0, std::atoi(argument.c_str()))));
+            if (argument.empty() || argument == "smallest") picks(argument == "smallest", page);
+            else if (argument.size() <= 9 && argument.find_first_not_of("0123456789") == std::string::npos) take_pick(std::stoul(argument));
+            else throw Error("Use /models picks [smallest] --page NUMBER.");
         }
-        else if (verb == "library") library(argument);
+        else if (verb == "library") library(argument, page);
+        else if (verb == "tests") {
+            if (!argument.empty()) throw Error("Use /models tests [--page NUMBER].");
+            test_table(page);
+        }
         else if (verb == "connections") connections(argument);
         else if (verb == "test") coding_test(argument);
         else if (verb == "info") model_info(argument);
@@ -2879,8 +2905,8 @@ private:
         return speeds;
     }
 
-    /// `/models picks`: ranked models sized to this PC, then how the models here did on the coding test.
-    void picks(bool smallest) {
+    /// `/models picks`: ranked models sized to this PC.
+    void picks(bool smallest, size_t page) {
         using namespace models_view;
         const Machine machine = read_machine();
         if (listed_.empty()) listed_ = scan_models();
@@ -2904,7 +2930,8 @@ private:
         if (chosen.empty()) term::line(paint(term::yellow, candidates.empty() ? "  Couldn’t load model details from Hugging Face." : "  None of the models checked fit the current budget, even at 4k context. Try /models search TEXT."));
         if (smallest) std::stable_sort(chosen.begin(), chosen.end(), [](const Pick& a, const Pick& b) { return a.download < b.download; });
         picks_ = chosen;
-        for (size_t i = 0; i < chosen.size(); i++) {
+        const auto offset = model_offset(chosen.size(), page, 5);
+        for (size_t i = offset; i < std::min(offset + 5, chosen.size()); i++) {
             const Pick& pick = chosen[i];
             term::line();
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, pick.name) +
@@ -2914,22 +2941,28 @@ private:
             term::line("      " + paint(term::dim, "→ ") + pick.button);
         }
         if (!chosen.empty()) term::line(paint(term::dim, std::string("  ") + kPicksNote));
-        // How your models do on Mason's coding test.
+        if (!chosen.empty()) term::line(paint(term::dim, "  Download a pick with /models picks NUMBER"));
+    }
+
+    void test_table(size_t page) {
+        using namespace models_view;
+        const auto all = records::load(store_.home());
+        listed_ = scan_models();
+        std::vector<size_t> candidates;
+        for (size_t i = 0; i < listed_.size(); ++i) {
+            const auto& model = listed_[i];
+            if (model.startable() && in_job(jobs_of(model, declared_of(model)), "code")) candidates.push_back(i);
+        }
+        const auto offset = model_offset(candidates.size(), page, 6);
         term::line();
         term::line("  " + paint(term::bold, "How your models do on Mason's coding test"));
-        term::line(paint(term::dim, "  The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it."));
+        term::line(paint(term::dim, "  Repair a local chores app. Mason checks count, clear, add and empty at two widths."));
         term::line("  " + paint(term::dim, table_cell("MODEL", 40) + table_cell("FINISHED", 16) + table_cell("TOOL CALLS", 22) + table_cell("TESTS", 14) + "SPEED"));
-        size_t shown = 0;
-        for (const LocalModel& model : listed_) {
-            if (model.role() == "projector") continue;
-            shown++;
-            const std::vector<std::string> jobs = jobs_of(model, declared_of(model));
+        for (size_t j = offset; j < std::min(offset + 6, candidates.size()); ++j) {
+            const auto i = candidates[j];
+            const auto& model = listed_[i];
             const bool in_use = model_in_use() && model_in_use()->path == model.path;
-            const std::string name = table_cell(model.name + (in_use ? " · in use" : ""), 40);
-            if (!in_job(jobs, "code")) {
-                term::line("  " + paint(term::dim, name + "not for coding"));
-                continue;
-            }
+            const std::string name = table_cell(std::to_string(i + 1) + "  " + model.name + (in_use ? " · in use" : ""), 40);
             const auto record = all.find(abilities::key_of_file(model.path));
             const std::optional<TestRecord> test = record == all.end() ? std::nullopt : test_from_json(record->second.test);
             if (!test) {
@@ -2938,9 +2971,9 @@ private:
             }
             term::line("  " + name + paint(test->finished ? term::green : term::red, table_cell(test_finished(*test), 16)) + table_cell(test_tools(*test), 22) +
                        paint(test->passing == test->of ? term::green : term::red, table_cell(test_tests(*test), 14)) + test_speed(*test));
+            if (!test->failed_scenarios.empty()) term::line("    Failed · " + join(test->failed_scenarios, ", "));
         }
-        if (shown == 0) term::line(paint(term::dim, "  No models on this PC yet."));
-        term::line(paint(term::dim, "  Test one with /models test NAME") + (chosen.empty() ? "" : paint(term::dim, " · download a pick with /models picks NUMBER")));
+        term::line(paint(term::dim, candidates.empty() ? "  No local coding models." : "  Test one with /models test NUMBER"));
     }
 
     /// `/models picks NUMBER`: download a pick (or use it when it is on this PC already).
@@ -2957,7 +2990,7 @@ private:
     }
 
     /// `/models library [job]`: every model on this PC with its job, fit, record and size.
-    void library(const std::string& argument) {
+    void library(const std::string& argument, size_t page) {
         using namespace models_view;
         const std::string job = argument.empty() ? "all" : parse_job(argument);
         if (job.empty()) throw Error("Use /models library, or /models library code, pages, search or other.");
@@ -2979,11 +3012,13 @@ private:
         }
         term::line("  " + join(filters, paint(term::dim, " · ")));
         term::line("  " + paint(term::dim, "   " + table_cell("MODEL", 44) + table_cell("JOB", 18) + table_cell("FITS", 22) + table_cell("YOUR RUNS", 20) + "SIZE"));
+        const auto offset = model_offset(counts[job], page, 6);
         size_t shown = 0;
         for (size_t i = 0; i < listed_.size(); i++) {
             const LocalModel& model = listed_[i];
             if (jobs[i].empty() || !in_job(jobs[i], job)) continue;
-            shown++;
+            if (shown++ < offset) continue;
+            if (shown > offset + 6) break;
             const bool not_for_mason = in_job(jobs[i], "none");
             const bool searching = in_job(jobs[i], "search");
             const MemoryProfile& profile = profile_of(model);
@@ -3006,7 +3041,7 @@ private:
                        term::right_align(gb_text(weights), 8) + (loaded ? paint(term::green, "  Loaded") : ""));
         }
         if (shown == 0) term::line(paint(term::dim, "  No model in your library fits this job."));
-        term::line(paint(term::dim, "  /models info NUMBER · /models start NUMBER · /models test NAME"));
+        term::line(paint(term::dim, "  /models info NUMBER · /models start NUMBER · /models test NUMBER · /models tests"));
     }
 
     /// `/models connections`: the model servers running on this computer, by address. `add URL [MODEL]` adds one and
@@ -3059,10 +3094,18 @@ private:
         if (!argument.empty()) {
             if (listed_.empty()) listed_ = scan_models();
             const LocalModel* found = nullptr;
-            const int number = std::atoi(argument.c_str());
-            if (number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size()) found = &listed_[static_cast<size_t>(number) - 1];
-            for (const LocalModel& candidate : listed_) {
-                if (!found && candidate.startable() && contains_ci(candidate.name, argument)) found = &candidate;
+            if (argument.find_first_not_of("0123456789") == std::string::npos) {
+                const size_t number = argument.size() <= 9 ? std::stoul(argument) : 0;
+                if (number >= 1 && number <= listed_.size()) found = &listed_[number - 1];
+            } else {
+                for (bool exact : {true, false}) {
+                    for (const auto& candidate : listed_) {
+                        if (!candidate.startable() || !(exact ? to_lower(candidate.name) == to_lower(argument) : contains_ci(candidate.name, argument))) continue;
+                        if (found) throw Error("Multiple matches. Use /models test NUMBER from /models library.");
+                        found = &candidate;
+                    }
+                    if (found) break;
+                }
             }
             if (!found) throw Error("No model on this computer matches \"" + argument + "\". /models library lists them.");
             model = *found;
@@ -3082,6 +3125,7 @@ private:
         term::line("  " + paint(term::bold, tested.name) + paint(term::dim, "  finished ") + paint(result.finished ? term::green : term::red, models_view::test_finished(result)) + paint(term::dim, " · tool calls ") +
                    models_view::test_tools(result) + paint(term::dim, " · tests ") + paint(result.passing == result.of ? term::green : term::red, models_view::test_tests(result)) +
                    paint(term::dim, " · ") + models_view::test_speed(result));
+        if (!result.failed_scenarios.empty()) term::line("  Failed · " + join(result.failed_scenarios, ", "));
     }
 
     // ---- step 1: the list ----

@@ -1097,6 +1097,7 @@ final class AppModel: ObservableObject {
     /// `fallback` is the build to go back to when the load fails (a reload on a new build).
     func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan(), runtime chosen: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
+        if let test = modelsPage.testing, test.path != model.path { notice = "Cancel the coding test before switching models."; return }
         guard model.startable else { notice = model.verdict; return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
@@ -1158,6 +1159,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopServer() {
+        guard modelsPage.testing == nil else { notice = "Cancel the coding test before unloading."; return }
         guard let running = server else { return }
         running.stop(); server = nil
         if endpoint == running.endpoint { endpoint = nil; endpointName = "" }

@@ -530,6 +530,11 @@ public sealed partial class MainWindow
         {
             ServedModel? startedServed=null;
             if((list.SelectedItem as LibraryEntry)?.File is not ModelLibraryCard card || aiOperation!=null)return startedServed;var m=card.Model;
+            if (testRunning != null && !string.Equals(testRunning, m.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                await Notice("Coding test", "Cancel the coding test before switching models.");
+                return null;
+            }
             // Gated before anything starts: a build Mason manages offers "Update and load"; the user's own build points at the release page.
             if(ModelPickState(m) is {CanPick:false} pick)
             {

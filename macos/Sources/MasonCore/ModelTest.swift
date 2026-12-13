@@ -7,6 +7,9 @@ import Foundation
 
 /// The latest coding test of one model, and how many times it ran. The same field names on every platform.
 public struct ModelTestRecord: Codable, Equatable {
+    public var revision = 2
+    public var failedScenarios: [String] = []
+    public var needsRetest: Bool { revision != 2 || of != ModelTest.scenarios }
     public var runs = 0
     /// All four scenarios passed before the run ended.
     public var finished = false
@@ -18,10 +21,12 @@ public struct ModelTestRecord: Codable, Equatable {
     /// When the latest run ended, ISO 8601.
     public var at = ""
     public init() {}
-    enum CodingKeys: String, CodingKey { case runs, finished, seconds, toolsRight, toolsWrong, toolsFixed, passing, of, tokensPerSecond, at }
+    enum CodingKeys: String, CodingKey { case revision, failedScenarios, runs, finished, seconds, toolsRight, toolsWrong, toolsFixed, passing, of, tokensPerSecond, at }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        runs = c.value(.runs, 0); finished = c.value(.finished, false); seconds = c.value(.seconds, 0)
+        revision = c.value(.revision, 0)
+        failedScenarios = c.value(.failedScenarios, [])
+        runs = c.value(.runs, 0); finished = c.value(.finished, false); seconds = Int(c.value(.seconds, 0.0).rounded())
         toolsRight = c.value(.toolsRight, 0); toolsWrong = c.value(.toolsWrong, 0); toolsFixed = c.value(.toolsFixed, 0)
         passing = c.value(.passing, 0); of = c.value(.of, ModelTest.scenarios); tokensPerSecond = c.value(.tokensPerSecond, 0.0); at = c.value(.at, "")
     }
@@ -47,17 +52,18 @@ public enum ModelTest {
     // MARK: the cells, as the table shows them
 
     /// "yes · 3m 10s", "no · 6m 2s".
-    public static func finished(_ test: ModelTestRecord) -> String { (test.finished ? "yes" : "no") + " · " + ModelsWords.duration(test.seconds) }
+    public static func finished(_ test: ModelTestRecord) -> String { test.needsRetest ? "Retest needed" : (test.finished ? "yes" : "no") + " · " + ModelsWords.duration(test.seconds) }
     /// "21 right · 1 fixed", "6 right · 4 wrong".
     public static func tools(_ test: ModelTestRecord) -> String {
+        if test.needsRetest { return "—" }
         var parts = ["\(test.toolsRight) right"]
         if test.toolsWrong > 0 { parts.append("\(test.toolsWrong) wrong") }
         if test.toolsFixed > 0 { parts.append("\(test.toolsFixed) fixed") }
         return parts.joined(separator: " · ")
     }
     /// "4 of 4 pass".
-    public static func tests(_ test: ModelTestRecord) -> String { "\(test.passing) of \(test.of) pass" }
-    public static func speed(_ test: ModelTestRecord) -> String { test.tokensPerSecond > 0 ? ModelsWords.speed(test.tokensPerSecond) : "—" }
+    public static func tests(_ test: ModelTestRecord) -> String { test.needsRetest ? "—" : "\(test.passing) of \(test.of) pass" }
+    public static func speed(_ test: ModelTestRecord) -> String { !test.needsRetest && test.tokensPerSecond > 0 ? ModelsWords.speed(test.tokensPerSecond) : "—" }
 
     /// "Test · ~2 min": an estimate only from tests already run here, scaled by file size; "Test" when there are none.
     public static func testButton(bytes: Int64, measured: [(bytes: Int64, seconds: Int)]) -> String {
@@ -73,24 +79,23 @@ public enum ModelTest {
 
     // MARK: scoring
 
-    /// Tool calls right, wrong and fixed: a failed call is fixed when a later call of the same tool worked; the
-    /// failures that never were are wrong.
-    public static func toolCounts(_ calls: [Activity]) -> (right: Int, wrong: Int, fixed: Int) {
-        var right = 0, wrong = 0, fixed = 0
-        for (index, call) in calls.enumerated() {
+    /// Only explicit recovery entries count as repairs. A later call may concern an unrelated file.
+    public static func toolCounts(_ calls: [Activity], caught: [Caught] = []) -> (right: Int, wrong: Int, fixed: Int) {
+        var right = 0, wrong = 0
+        for call in calls {
             switch call.state {
             case .completed: right += 1
-            case .failed:
-                if calls[(index + 1)...].contains(where: { $0.tool == call.tool && $0.state == .completed }) { fixed += 1 } else { wrong += 1 }
-            default: break
+            case .failed, .skipped, .denied: wrong += 1
+            case .running: break
             }
         }
-        return (right, wrong, fixed)
+        let fixes = caught.filter { ["format", "recovered_call", "path", "stale_edit"].contains($0.kind) }
+        return (right, wrong, fixes.count)
     }
 
     /// The record of one finished run: its tool calls, the scenarios passing afterwards, the time and the speed.
     public static func score(_ session: Session, passing: Int, of total: Int = scenarios, seconds: Int, previous: ModelTestRecord?, at: Date = Date()) -> ModelTestRecord {
-        let counts = toolCounts(session.activities)
+        let counts = toolCounts(session.activities, caught: session.caught ?? [])
         var test = ModelTestRecord()
         test.runs = (previous?.runs ?? 0) + 1
         test.passing = passing
@@ -148,8 +153,9 @@ public enum ModelTest {
         try Task.checkCancellation()
         // The scenarios come from the fixture, not from the copy in the project the model worked in.
         let results = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, ModelTestFixture.scenarios)) { text in progress(.checking(text)) }
-        let test = score(session, passing: results.filter(\.passed).count, of: results.count, seconds: seconds, previous: ModelRecords.record(key, home: home)?.jobs.test)
+        var test = score(session, passing: results.filter(\.passed).count, of: results.count, seconds: seconds, previous: ModelRecords.record(key, home: home)?.jobs.test)
         try Task.checkCancellation()
+        test.failedScenarios = results.filter { !$0.passed }.map { $0.scenario.id }
         record(test, key: key, name: name, home: home)
         return test
     }
@@ -240,6 +246,11 @@ footer { display: flex; gap: 1rem; align-items: center; color: #555; }
       "Requirement": "The count shows only chores that are not done",
       "Page": "index.html",
       "Steps": [
+        { "Op": "count_distinct", "Target": "#list li", "Value": "3" },
+        { "Op": "text", "Target": "#left", "Value": "1 left" },
+        { "Op": "click", "Target": "#list li input[type=checkbox]:not(:checked)", "Value": "" },
+        { "Op": "text", "Target": "#left", "Value": "0 left" },
+        { "Op": "click", "Target": "#list li:first-child input:checked", "Value": "" },
         { "Op": "text", "Target": "#left", "Value": "1 left" }
       ]
     },
@@ -248,8 +259,11 @@ footer { display: flex; gap: 1rem; align-items: center; color: #555; }
       "Requirement": "Clear done removes every finished chore",
       "Page": "index.html",
       "Steps": [
+        { "Op": "count_distinct", "Target": "#list li", "Value": "3" },
+        { "Op": "text", "Target": "#clear", "Value": "Clear done" },
         { "Op": "click", "Target": "#clear", "Value": "" },
-        { "Op": "count_distinct", "Target": "#list li", "Value": "1" }
+        { "Op": "count_distinct", "Target": "#list li", "Value": "1" },
+        { "Op": "text", "Target": "#list li", "Value": "Feed the cat" }
       ]
     },
     {
@@ -257,8 +271,11 @@ footer { display: flex; gap: 1rem; align-items: center; color: #555; }
       "Requirement": "Adding a chore raises the count",
       "Page": "index.html",
       "Steps": [
+        { "Op": "count_distinct", "Target": "#list li", "Value": "3" },
         { "Op": "fill", "Target": "#new", "Value": "Water the plants" },
         { "Op": "click", "Target": "#add", "Value": "" },
+        { "Op": "count_distinct", "Target": "#list li", "Value": "4" },
+        { "Op": "text", "Target": "#list li:last-child", "Value": "Water the plants" },
         { "Op": "text", "Target": "#left", "Value": "2 left" }
       ]
     },
@@ -267,9 +284,16 @@ footer { display: flex; gap: 1rem; align-items: center; color: #555; }
       "Requirement": "With every chore cleared the page says Nothing to do",
       "Page": "index.html",
       "Steps": [
-        { "Op": "click", "Target": "#list li input", "Value": "" },
+        { "Op": "count_distinct", "Target": "#list li", "Value": "3" },
+        { "Op": "empty", "Target": "#empty", "Value": "" },
+        { "Op": "click", "Target": "#list li input[type=checkbox]:not(:checked)", "Value": "" },
         { "Op": "click", "Target": "#clear", "Value": "" },
-        { "Op": "text", "Target": "#empty", "Value": "Nothing to do" }
+        { "Op": "empty", "Target": "#list li", "Value": "" },
+        { "Op": "text", "Target": "#empty", "Value": "Nothing to do" },
+        { "Op": "fill", "Target": "#new", "Value": "Wash towels" },
+        { "Op": "click", "Target": "#add", "Value": "" },
+        { "Op": "text", "Target": "#list li", "Value": "Wash towels" },
+        { "Op": "empty", "Target": "#empty", "Value": "" }
       ]
     }
   ]

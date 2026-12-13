@@ -5,7 +5,7 @@ name: Windows
 
 on:
   pull_request:
-    paths: ['windows/**', 'shared/tests/cli_model_recovery.py', '.github/workflows/windows.yml']
+    paths: ['windows/**', 'shared/model-test/**', 'shared/model-test-controls/**', 'shared/tests/cli_model_recovery.py', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:

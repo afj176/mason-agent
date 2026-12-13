@@ -335,7 +335,7 @@ final class ModelsPageTests: XCTestCase {
         let data = try Data(contentsOf: home.appendingPathComponent("model-records.json"))
         let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let saved = ((((object["models"] as! [String: Any])["qwen4.gguf"] as! [String: Any])["jobs"] as! [String: Any])["test"] as! [String: Any])
-        XCTAssertEqual(Set(saved.keys), ["runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"])
+        XCTAssertEqual(Set(saved.keys), ["revision", "failedScenarios", "runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"])
         XCTAssertEqual(saved["of"] as? Int, 4)
         // Another platform's file, with fields missing, still reads; a record without a test has none.
         let partial = #"{"version":1,"models":{"m.gguf":{"name":"m","jobs":{"coding":{"runs":1},"test":{"runs":1,"passing":3}}},"n.gguf":{"name":"n"}}}"#
@@ -352,6 +352,8 @@ final class ModelsPageTests: XCTestCase {
             call("read_file", .completed), call("edit_file", .failed), call("edit_file", .completed),
             call("run_command", .failed), call("check_page", .completed),
         ]
+        XCTAssertEqual(ModelTest.toolCounts(session.activities).fixed, 0)
+        session.caught = [Caught(kind: "recovered_call", detail: ""), Caught(kind: "loop", detail: "")]
         session.tokensPerSecond = 131.26
         var previous = ModelTestRecord(); previous.runs = 2
         session.turns = [Turn(request: "Fix chores")]
@@ -364,11 +366,11 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertTrue(test.finished)
         XCTAssertEqual(test.toolsRight, 3)
         XCTAssertEqual(test.toolsFixed, 1)
-        XCTAssertEqual(test.toolsWrong, 1)
+        XCTAssertEqual(test.toolsWrong, 2)
         XCTAssertEqual(test.tokensPerSecond, 131.3, accuracy: 0.001)
         XCTAssertEqual(test.at, "1970-01-01T00:00:00Z")
         XCTAssertEqual(ModelTest.finished(test), "yes · 3m 10s")
-        XCTAssertEqual(ModelTest.tools(test), "3 right · 1 wrong · 1 fixed")
+        XCTAssertEqual(ModelTest.tools(test), "3 right · 2 wrong · 1 fixed")
         XCTAssertEqual(ModelTest.tests(test), "4 of 4 pass")
         XCTAssertEqual(ModelTest.speed(test), "131 tok/s")
         let stuck = ModelTest.score(session, passing: 1, seconds: 40, previous: nil)
@@ -380,6 +382,28 @@ final class ModelsPageTests: XCTestCase {
     func testTheTestButtonEstimatesOnlyFromRunsHere() {
         XCTAssertEqual(ModelTest.testButton(bytes: 3 * gb, measured: []), "Test")
         XCTAssertEqual(ModelTest.testButton(bytes: 3 * gb, measured: [(bytes: 6 * gb, seconds: 240)]), "Test · ~2 min")
+    }
+
+    func testBrowserScoresOnlyWorkingRepairs() async throws {
+        guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let repair = try String(contentsOf: root.appendingPathComponent("shared/model-test-controls/repair.js"), encoding: .utf8)
+        let folder = try ModelTest.prepare(in: home)
+        let workspace = try Workspace(path: folder.path)
+        let scenarios = try ModelTestScenarios.parse(workspace, ModelTestFixture.scenarios)
+        let script = folder.appendingPathComponent("app.js")
+        let source = try String(contentsOf: script, encoding: .utf8)
+        let working = source + "\n" + repair
+        let cases: [(String, [String])] = [
+            (source, ["count", "clear", "add", "empty"]),
+            (working, []),
+            (working.replacingOccurrences(of: "if (chores[i].done)", with: "if (i > 0)"), ["clear", "empty"])
+        ]
+        for (code, failures) in cases {
+            try code.write(to: script, atomically: true, encoding: .utf8)
+            let results = try await ModelTestScenarios.run(workspace, scenarios)
+            XCTAssertEqual(results.filter { !$0.passed }.map { $0.scenario.id }, failures, "\(results.map(\.detail))")
+        }
     }
 
     func testTheFixtureMatchesTheSharedFolder() throws {

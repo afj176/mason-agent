@@ -6,6 +6,7 @@ import MasonCore
 struct ModelsDiscover: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
+    @State private var resultPage = 0
     @State private var names: LibraryNames?
 
     static let jobs = ["Writes code", "Looks at pages", "Searches code", "Any"]
@@ -85,13 +86,16 @@ struct ModelsDiscover: View {
                         Text(model.searchResults.isEmpty ? "Search Hugging Face, or try a publisher above." : "No GGUF releases here have that job.")
                             .font(.system(size: 12)).foregroundStyle(Brand.muted).padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    ForEach(results, id: \.id) { result in
+                    ForEach(Array(results.dropFirst(min(resultPage, max(0, results.count - 1) / 5) * 5).prefix(5)), id: \.id) { result in
                         resultRow(result)
                         Rectangle().fill(Brand.seam).frame(height: 1)
                     }
                 }
             }
+            ModelsPager(page: $resultPage, count: results.count, size: 5).padding(10)
         }
+        .onChange(of: model.searchText) { _,_ in resultPage = 0 }
+        .onChange(of: page.discoverJob) { _,_ in resultPage = 0 }
         .frame(maxHeight: .infinity, alignment: .top)
         .modelsCard(radius: 12)
     }
@@ -154,6 +158,7 @@ struct ModelsDiscover: View {
 
 /// One repository: what it is, its files against this Mac, and the picture reader.
 struct RepositoryPanel: View {
+    @State private var filePage = 0
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     let repository: HubRepository
@@ -220,10 +225,11 @@ struct RepositoryPanel: View {
                 CapsLabel(text: "ON THIS MAC").frame(width: 170, alignment: .trailing)
             }
             .frame(height: 30)
-            ForEach(builds, id: \.file) { build in
+            ForEach(Array(builds.dropFirst(min(filePage, max(0, builds.count - 1) / 6) * 6).prefix(6)), id: \.file) { build in
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 fileRow(build, budget: budget, isBest: build == best)
             }
+            if builds.count > 6 { ModelsPager(page: $filePage, count: builds.count, size: 6) }
         }
     }
 

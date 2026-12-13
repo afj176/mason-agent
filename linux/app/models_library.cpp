@@ -44,6 +44,13 @@ void ModelsPage::build_library(Gtk::Box& body) {
     Controller& c = controller_;
     const bool busy = !c.model_busy.empty() || c.download.has_value();
     body.set_spacing(14);
+    if (!c.testing_path.empty()) {
+        auto* progress = row(10);
+        progress->append(*label(c.testing_status, {"mp-strong"}));
+        progress->append(*spacer());
+        progress->append(*button("Cancel test", [this] { controller_.cancel_test(); }));
+        body.append(*progress);
+    }
     std::vector<LocalModel> models;
     for (const LocalModel& model : c.local_models) {
         if (model.role() != "projector") models.push_back(model);
@@ -59,13 +66,13 @@ void ModelsPage::build_library(Gtk::Box& body) {
     }
     {
         auto* line = row(10);
-        line->append(*label(std::to_string(models.size()) + (models.size() == 1 ? " model on this PC" : " models on this PC"), {"mp-h2"}));
+        line->append(*label("Your library   " + std::to_string(models.size()), {"mp-h2"}));
         std::string facts = gb_text(all_bytes) + " · found in " + std::to_string(places.size()) + (places.size() == 1 ? " place" : " places");
         if (c.models_checked_at != 0) facts += " · checked " + ago(c.models_checked_at) + ", " + c.models_change;
         line->append(*clipped(facts, {"mp-muted"}));
         line->append(*spacer());
         line->append(*button("Look again", [this] { controller_.refresh_models(); }, false, !busy));
-        line->append(*button("Add a folder or drive…", [this] { choose_folder(); }, false, !busy));
+        line->append(*button("Add folder", [this] { choose_folder(); }, false, !busy));
         body.append(*line);
     }
     // Places: name, count · size · path, and what Mason does with them.
@@ -112,7 +119,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         }
         line->append(*segmented(choices, library_job_, [this](const std::string& key) {
             if (key == library_job_) return;
-            library_job_ = key;
+            library_job_ = key; library_page_ = 0;
             Glib::signal_idle().connect_once([this] { refresh(); });
         }));
         line->append(*spacer());
@@ -123,7 +130,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         library_entry_->set_text(library_text_);
         accessible(*library_entry_, "Filter models");
         library_entry_->signal_changed().connect([this] {
-            library_text_ = library_entry_->get_text();
+            library_text_ = library_entry_->get_text(); library_page_ = 0;
             // Rebuilt when typing pauses, keeping the field focused.
             Glib::signal_timeout().connect_once([this, text = library_text_] {
                 if (text != library_text_) return;
@@ -147,7 +154,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
     // Fixed columns, so every row lines up and the table shrinks (the model column gives way, names end in "…") instead
     // of widening the window when the detail panel opens. In a narrow window Job and Your runs step aside; the detail
     // panel says both.
-    const int widths[] = {-1, 104, 124, 108, 60, 128};
+    const int widths[] = {-1, 114, 138, 108, 68, 128};
     const bool narrow = library_narrow_;
     auto make_row = [&](std::initializer_list<const char*> classes) {
         auto* grid = Gtk::make_managed<Gtk::Grid>();
@@ -157,7 +164,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
     };
     {
         auto* head = make_row({"mp-head-row"});
-        const char* const titles[] = {"MODEL", "JOB", "FITS", "YOUR RUNS", "SIZE", ""};
+        const char* const titles[] = {"MODEL", "JOB", "CODING TEST", "YOUR RUNS", "ON DISK", "ACTION"};
         for (int i = 0; i < 6; i++) {
             auto* heading = label(titles[i], {"mp-caps"});
             heading->set_size_request(widths[i], 32);
@@ -181,11 +188,8 @@ void ModelsPage::build_library(Gtk::Box& body) {
         }
         shown.push_back(&models[i]);
     }
-    // The selected model: the one chosen, else the one loaded, else the first.
-    if (std::none_of(shown.begin(), shown.end(), [&](const LocalModel* m) { return m->path == selected_path_; })) {
-        selected_path_ = c.server() && std::any_of(shown.begin(), shown.end(), [&](const LocalModel* m) { return m->path == c.server()->model.path; }) ? c.server()->model.path : shown.empty() ? "" : shown.front()->path;
-    }
-    for (size_t index = 0; index < shown.size(); index++) {
+    auto* pages = pager(library_page_,shown.size(),6);
+    for (size_t index = library_page_ * 6; index < std::min(shown.size(),library_page_ * 6 + 6); index++) {
         const LocalModel& model = *shown[index];
         const std::vector<std::string> model_jobs = jobs_of(model, declared_of(model));
         const DeclaredAbilities declared = declared_of(model);
@@ -245,14 +249,22 @@ void ModelsPage::build_library(Gtk::Box& body) {
         };
         cell(label(job_column(model_jobs), {not_for_mason ? "mp-muted" : "mp-plain"}), 1);
         const double weights = static_cast<double>(model.bytes);
-        if (not_for_mason) {
-            cell(label("—", {"mp-small-text", "mp-muted"}), 2);
-        } else {
-            const Placement where = place(need_at(profile ? *profile : MemoryProfile{}, weights, in_job(model_jobs, "search") ? 2048 : 16384), machine_);
-            const bool tight = profile && profile->estimated() && assess(*profile, memory_, in_job(model_jobs, "search") ? 2048 : 16384).fit == Fit::Tight;
-            cell(label(tight ? "Tight fit" : placement_text(where, machine_), {"mp-small-text", tone_class(tight ? Tone::Tight : placement_tone(where))}), 2);
-        }
         const auto record = all.find(abilities::key_of_file(model.path));
+        const auto score = record == all.end() ? std::nullopt : test_from_json(record->second.test);
+        if (!in_job(model_jobs,"code")) cell(label("—",{"mp-note"}),2);
+        else if (c.testing_path == model.path) cell(label("Testing…",{"mp-note"}),2);
+        else {
+            std::string result = !score ? "Run test" : score->needs_retest() ? "Retest needed" : test_tests(*score);
+            auto* test = button(result,[this,model,score] {
+                std::string message = "Run the local coding test with " + model.name + "? This loads the model and checks count, clear, add and empty at two widths.";
+                if (score && !score->needs_retest()) {
+                    message += "\nLast test: " + test_tests(*score) + " · " + test_tools(*score) + " · " + test_speed(*score);
+                    if (!score->failed_scenarios.empty()) message += "\nFailed: " + join(score->failed_scenarios,", ");
+                }
+                confirm(message,"Run test",[this,model] { controller_.run_test(model); });
+            },false,!busy && !c.running && c.testing_path.empty() && model.startable() && pick.kind == Controller::PickState::Kind::Selectable);
+            cell(test,2);
+        }
         const ModelRecord* runs = record == all.end() ? nullptr : &record->second;
         if (not_for_mason || in_job(model_jobs, "search")) cell(label("—", {"mp-small-text", "mp-muted"}), 3);
         else cell(label(runs_text(runs), {"mp-small-text", !runs || runs->coding.runs == 0 ? "mp-muted" : runs_poor(runs) ? "mp-over" : "mp-plain"}), 3);
@@ -264,7 +276,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         action->set_halign(Gtk::Align::END);
         const bool loaded = c.server() && c.server()->model.path == model.path;
         const bool searching = search && (contains_ci(model.name, search->model) || contains_ci(search->model, model.name));
-        if (loaded) action->append(*label(c.starting_path == model.path ? "Loading" : "Loaded", {"mp-small-text", "mp-good", "mp-medium"}));
+        if (loaded) action->append(*button("Details", [this,path = model.path] { selected_path_ = path; refresh(); }));
         else if (c.starting_path == model.path) action->append(*label("Loading", {"mp-small-text", "mp-tight", "mp-medium"}));
         else if (searching) action->append(*label("In use", {"mp-small-text", "mp-good", "mp-medium"}));
         else if (pick.kind == Controller::PickState::Kind::NeedsRuntime) action->append(*button("Update and load", [this, path = model.path] { controller_.update_runtime_and_load(path); }, false, !busy));
@@ -280,7 +292,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
             popover->set_child(*words);
             why->set_popover(*popover);
             action->append(*why);
-        } else if (in_job(model_jobs, "code")) action->append(*button("Set up", [this, model] { prepare(model); }, false, !busy && model.startable()));
+        } else if (in_job(model_jobs, "code")) action->append(*button("Load", [this, model] { prepare(model); }, false, !busy && model.startable()));
         else if (in_job(model_jobs, "pages")) action->append(*button("Use for pages", [this, model] { controller_.use_for_pages(model); }, false, !busy && model.startable()));
         cell(action, 5);
         // Choosing a row shows it in the panel.
@@ -301,10 +313,8 @@ void ModelsPage::build_library(Gtk::Box& body) {
         table->append(*empty);
     }
     split->append(*table);
-    for (const LocalModel* model : shown) {
-        if (model->path == selected_path_) split->append(*detail_panel(*model));
-    }
     body.append(*split);
+    body.append(*pages);
 }
 
 Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {

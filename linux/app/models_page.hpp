@@ -1,5 +1,4 @@
-// The Models page (docs/design/models-page.md, boards M1–M5): a header with five tabs, In use · Picks for this PC ·
-// Library · Discover · Engines, and a chip while a download runs. The sidebar row that opens it is the shell's.
+// One workspace for the running model and library. Discovery and settings open transient surfaces.
 #pragma once
 #include <adwaita.h>
 #include <gtkmm.h>
@@ -47,9 +46,16 @@ private:
 
     // ---- the frame ----
     Gtk::Box header_{Gtk::Orientation::HORIZONTAL, 4};
+    Gtk::Overlay workspace_;
+    Gtk::Box shade_{Gtk::Orientation::VERTICAL};
+    Gtk::Box sheet_{Gtk::Orientation::VERTICAL};
+    Gtk::Label sheet_title_;
     Gtk::Stack stack_;
-    std::string tab_ = "in-use";
-    std::map<std::string, Gtk::ToggleButton*> tabs_;
+    Gtk::Box* capabilities_ = nullptr;
+    std::string tab_ = "in-use", focused_pick_;
+    size_t library_page_ = 0, picks_page_ = 0, result_page_ = 0, file_page_ = 0;
+    Gtk::Widget* pager(size_t& current, size_t total, size_t size);
+    void dismiss();
     std::map<std::string, Gtk::Box*> bodies_;
     std::map<std::string, std::string> shown_;  ///< what each tab shows, so unchanged state doesn't rebuild it
     Gtk::Label library_count_;
@@ -68,10 +74,9 @@ private:
     void take_pick(const models_view::Pick& pick);
     void confirm(const std::string& heading, const char* action, std::function<void()> accepted);
     std::string setup_path_, draft_thinking_;
-    bool remember_setup_ = true;
+    bool remember_setup_ = true, advanced_open_ = false;
     CachePlan draft_cache_;
     void refresh_downloads();
-    bool switching_ = false;
     void build_header();
     std::string fingerprint(const std::string& tab) const;
     void build(const std::string& tab);

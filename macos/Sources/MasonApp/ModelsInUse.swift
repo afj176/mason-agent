@@ -2,7 +2,7 @@ import SwiftUI
 import Darwin
 import MasonCore
 
-private struct ModelSetup: View {
+struct ModelSetup: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     let item: LocalModel
@@ -12,22 +12,25 @@ private struct ModelSetup: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                PoseImage(pose: .chooseModel, height: 72)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("SET UP FOR CODING").font(.caption).foregroundStyle(Brand.accent)
-                    Text(item.name).font(.title3.bold()).lineLimit(2)
+            PoseImage(pose: .loadingModel, height: 124).frame(maxWidth: .infinity)
+            HStack(spacing: 16) {
+                if let endpoint = model.endpoint, model.loadedFile?.path != item.path {
+                    VStack(alignment: .leading) {
+                        Text("Running now").foregroundStyle(Brand.fitGood)
+                        Text(endpoint.model).font(.headline).lineLimit(2)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.right").foregroundStyle(Brand.accent)
+                    Spacer()
+                }
+                VStack(alignment: .leading) {
+                    Text(model.loadedFile?.path == item.path ? "Running now" : "Load next").foregroundStyle(Brand.muted)
+                    Text(item.name).font(.headline).lineLimit(2)
                     Text(ModelsWords.gb(item.bytes)).foregroundStyle(Brand.muted)
                 }
-                Spacer()
-                QuietButton(title: "Choose model") { page.tab = .library }
             }
-            if let endpoint = model.endpoint {
-                HStack {
-                    Text("Running now: \(endpoint.model)").foregroundStyle(Brand.fitGood)
-                    Button("Cancel switch") { page.setupPath = nil }.buttonStyle(.link)
-                }
-            }
+            Divider()
+            Text("Launch settings").font(.headline)
             if let problem = model.modelFailure, problem.model?.path == item.path { Text(problem.reason).foregroundStyle(Brand.caution) }
             if let profile = model.memoryProfiles[item.path] ?? fallback { controls(profile) }
             else { ProgressView("Reading model metadata") }
@@ -98,6 +101,7 @@ private struct ModelSetup: View {
                     }
                 }
             }
+            DisclosureGroup("Advanced") {
             if !item.transformers && gpu {
                 cacheControls(plan, blocks: raw.blocks)
                 Text(plan.detail(profile)).font(.caption).foregroundStyle(Brand.muted)
@@ -109,12 +113,13 @@ private struct ModelSetup: View {
             }
             Text(card.detail).foregroundStyle(Brand.muted)
             Text("\(ModelMemory.one(memory.freeGiB)) GiB suggested budget out of \(ModelMemory.one(memory.totalGiB)) GiB unified memory. CPU and GPU share this pool.").font(.caption)
+            }
             Toggle("Remember context and compute after a successful load", isOn: $page.rememberSetup)
             HStack {
                 if model.runtimePath == nil && !item.transformers {
                     AccentButton(title: "Set up engine") { page.tab = .engines }
                 } else {
-                    AccentButton(title: model.endpoint == nil ? "Load model" : "Switch model") {
+                    AccentButton(title: model.loadedFile?.path == item.path ? "Reload" : model.endpoint == nil ? "Load model" : "Switch model") {
                         if model.endpoint != nil || fit.state == .tight || fit.state == .tooLarge { reviewing = true }
                         else { launch() }
                     }.disabled(model.modelBusy != nil)
@@ -142,18 +147,17 @@ struct ModelsInUse: View {
     @State private var confirmingReload = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if let release = model.runtimeUpdate { RuntimeUpdateCard(release: release) }
-                if let candidate, model.startingPath == nil {
-                    ModelSetup(page: page, item: candidate).id(candidate.path)
-                } else {
-                    loadedCard
+        VStack(alignment: .leading, spacing: 18) {
+            if let release = model.runtimeUpdate { RuntimeUpdateCard(release: release) }
+            loadedCard
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 28) {
+                    jobs.frame(minWidth: 405, maxWidth: .infinity)
+                    abilities.frame(minWidth: 365, maxWidth: .infinity)
                 }
-                jobs
-                thisMac
+                VStack(alignment: .leading, spacing: 16) { jobs; abilities }
             }
-            .padding(.horizontal, 32).padding(.vertical, 24)
+            DisclosureGroup("This Mac") { thisMac.padding(.top, 8) }
         }
         .task {
             // A reading every two seconds while the tab is open.
@@ -175,11 +179,6 @@ struct ModelsInUse: View {
         }
     }
 
-    private var candidate: LocalModel? {
-        if let path = page.setupPath, let file = model.localModels.first(where: { $0.path == path }) { return file }
-        guard model.endpoint == nil && model.modelFailure == nil else { return nil }
-        return model.libraryRows.first { $0.job.writesCode && $0.model.startable }?.model
-    }
 
     // MARK: the loaded model
 
@@ -201,11 +200,23 @@ struct ModelsInUse: View {
         if model.endpoint == nil && model.startingPath == nil && model.modelFailure == nil {
             emptyCard
         } else {
-            HStack(alignment: .top, spacing: 0) {
-                left.frame(maxWidth: .infinity, alignment: .leading).padding(20)
-                Rectangle().fill(Brand.seam).frame(width: 1)
-                abilities.frame(width: 340, alignment: .leading).padding(20)
-            }
+            VStack(spacing: 12) {
+                HStack(spacing: 20) {
+                    PoseImage(pose: model.startingPath == nil ? .running : .loadingModel, height: 112)
+                    left
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let line = ModelsWords.lastRun(tokensPerSecond: page.speed?.tokensPerSecond, firstToken: page.speed?.firstToken) {
+                            Text(line).font(.headline)
+                        }
+                        Text(graphics.first?.name ?? "This Mac").font(.system(size: 13))
+                        Text(LlamaRuntime.backend).font(.caption).foregroundStyle(Brand.muted)
+                    }
+                }
+                Divider()
+                if let running, file != nil { selects(running) }
+                buttons
+            }.padding(14)
             .modelsCard(radius: 12)
         }
     }
@@ -215,26 +226,17 @@ struct ModelsInUse: View {
             PoseImage(pose: .chooseModel, height: 88)
             VStack(alignment: .leading, spacing: 8) {
                 Text(ModelsWords.noModel).font(.system(size: 20, weight: .semibold))
-                if let best = bestPick {
-                    Text("\(best.name) · \(best.detail)").font(.system(size: 13)).foregroundStyle(Brand.muted)
-                    Text(best.declares + " · " + ModelsWords.k(best.context) + " context" + (best.context < 16384 ? " · Short tasks only" : "")).font(.system(size: 12)).foregroundStyle(best.fit.green ? Brand.fitGood : Brand.fitTight)
-                    AccentButton(title: model.localFile(for: best.build) == nil ? "Review download" : "Set up model") { model.takePick(best) }
-                        .disabled(model.download != nil || model.modelBusy != nil)
-                } else if let busy = page.picksBusy {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.system(size: 12)).foregroundStyle(Brand.muted) }
+                if let local = model.libraryRows.first(where: { $0.job.writesCode && $0.model.startable && model.pickState($0.model).isSelectable }) {
+                    Text(local.model.name).font(.system(size: 13)).foregroundStyle(Brand.muted)
+                    QuietButton(title: "Load") { model.prepareModel(local.model) }.disabled(model.modelBusy != nil)
                 } else {
-                    QuietButton(title: ModelsTab.picks.rawValue) { page.tab = .picks }
+                    Text("Choose Find models or add a folder to your library.").foregroundStyle(Brand.muted)
                 }
             }
             Spacer()
         }
         .padding(20)
         .modelsCard(radius: 12)
-        .onAppear { model.loadPicks() }
-    }
-
-    var bestPick: ModelPick? {
-        model.picks(budget: model.graphicsBytes).first
     }
 
     var stateLine: (text: String, color: Color) {
@@ -269,42 +271,6 @@ struct ModelsInUse: View {
                 } else if let endpoint = model.endpoint {
                     Text(endpoint.url).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                 }
-            }
-            if !tags.isEmpty { FlowChips(chips: tags) }
-            if let running, file != nil { memory(running) }
-            if let running, file != nil { selects(running) }
-            buttons
-        }
-    }
-
-    var tags: [String] {
-        guard let file, let profile else { return [] }
-        var chips: [String] = []
-        if !profile.architecture.isEmpty { chips.append(profile.architecture) }
-        if let count = profile.parameterCount, count > 0 { chips.append(ModelAbilities.parameterWords(Int64(count)).replacingOccurrences(of: " parameters", with: "")) }
-        chips.append(ModelsWords.gb(file.bytes))
-        if profile.contextDeclared { chips.append(ModelsWords.k(profile.maxContext) + " max context") }
-        return chips
-    }
-
-    /// The graphics-memory bar in segments (weights, context, other apps, free) and its line.
-    func memory(_ running: ModelServer) -> some View {
-        let total = model.graphicsBytes
-        let weights = running.model.bytes
-        let measured = record?.contexts[String(running.context)]?.memoryGiB.map { Int64($0 * 1_073_741_824) }
-        let estimated = profile.flatMap { ModelMemory.assess($0, memory: MemoryReading.unified(), context: running.context).highGiB }.map { Int64($0 * 1_073_741_824) }
-        let mason = max(weights, measured ?? estimated ?? weights)
-        let context = mason - weights
-        let gpuUsed = graphics.first.map(\.usedBytes) ?? 0
-        let others = max(0, gpuUsed - mason)
-        let used = mason + others
-        let spare = ModelsWords.spare(usedBytes: used, totalBytes: total)
-        let scale = Double(max(total, used))
-        return VStack(alignment: .leading, spacing: 6) {
-            SegmentBar(parts: [(Double(weights) / scale, Brand.accent), (Double(context) / scale, Brand.accent.opacity(0.55)), (Double(others) / scale, Brand.muted.opacity(0.5))])
-            HStack(spacing: 6) {
-                Text(ModelsWords.memoryLine(usedBytes: used, totalBytes: total)).font(.system(size: 12)).foregroundStyle(Brand.muted)
-                Text(spare.text).font(.system(size: 12, weight: .medium)).foregroundStyle(spare.spills ? Brand.caution : Brand.fitGood)
             }
         }
     }
@@ -353,8 +319,16 @@ struct ModelsInUse: View {
 
     var buttons: some View {
         HStack(spacing: 8) {
-            if running != nil {
-                AccentButton(title: ModelsWords.reloadWithChanges) { confirmingReload = true }
+            if let running, let file {
+                QuietButton(title: "Advanced") {
+                    page.draftContext = page.context ?? running.context
+                    page.draftGPU = page.allLayers
+                    page.draftThinking = page.thinking
+                    page.draftCache = nil
+                    page.setupPath = file.path
+                    page.tab = .inUse
+                }.disabled(model.modelBusy != nil || model.runWorking || page.testing != nil)
+                QuietButton(title: "Reload") { confirmingReload = true }
                     .alert("Stop the current model and apply these settings?", isPresented: $confirmingReload) {
                         Button("Reload") { changed = false; model.reloadWithChanges() }
                         Button("Cancel", role: .cancel) {}
@@ -367,16 +341,18 @@ struct ModelsInUse: View {
                 QuietButton(title: ModelsWords.unload) { model.stopServer() }.disabled(model.modelBusy != nil)
             }
             Spacer()
-            if let line = ModelsWords.lastRun(tokensPerSecond: page.speed?.tokensPerSecond ?? model.session?.tokensPerSecond, firstToken: page.speed?.firstToken) {
-                Text(line).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            }
         }
     }
 
     var abilities: some View {
         let rows = AbilityTable.rows(declared: declared, readsImages: readsImages, record: record)
         return VStack(alignment: .leading, spacing: 10) {
-            CapsLabel(text: ModelsWords.whatItCanDo)
+            ModelsSectionTitle(title: "Capabilities")
+            HStack(spacing: 8) {
+                CapsLabel(text: "CAPABILITY").frame(width: 140, alignment: .leading)
+                CapsLabel(text: "DECLARED").frame(width: 90, alignment: .leading)
+                CapsLabel(text: "OBSERVED")
+            }
             ForEach(rows, id: \.ability) { row in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(row.ability).font(.system(size: 12)).frame(width: 140, alignment: .leading)
@@ -384,7 +360,7 @@ struct ModelsInUse: View {
                     if row.offersHelper {
                         Button(row.proven) { page.tab = .library; page.filter = .pages }.buttonStyle(.link).font(.system(size: 12))
                     } else {
-                        Text(row.proven).font(.system(size: 12)).foregroundStyle(row.proven == "not yet used" ? Brand.muted : Brand.fitGood)
+                        Text(row.proven).font(.system(size: 12)).foregroundStyle(row.proven == "not yet used" || row.proven == "no successes" ? Brand.muted : Brand.fitGood)
                     }
                 }
             }
@@ -408,11 +384,11 @@ struct ModelsInUse: View {
         }()
         let pagesName: String = roles.visual.map { "\($0.model) · \($0.url)" } ?? (readsImages && model.endpoint != nil ? displayName + " · loaded" : "None")
         return VStack(alignment: .leading, spacing: 10) {
-            ModelsSectionTitle(title: "Jobs", note: "Which model does what while Mason works")
+            ModelsSectionTitle(title: "Assignments")
             VStack(spacing: 0) {
                 jobRow("Writes code", model.endpoint == nil && model.startingPath == nil ? "None" : displayName + (running != nil ? " · loaded" : ""), codeState, menu: AnyView(codeMenu))
                 Rectangle().fill(Brand.seam).frame(height: 1)
-                jobRow("Looks at pages", pagesName, pagesName == "None" ? "○ Optional" : "● Ready", menu: AnyView(pagesMenu))
+                jobRow("Reads images", pagesName, pagesName == "None" ? "○ Optional" : "● Ready", menu: AnyView(pagesMenu))
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 jobRow("Searches code", embeddings.map { "\($0.model) · \($0.url)" } ?? "None", embeddings == nil ? "○ Optional" : "● Ready",
                        menu: AnyView(Button("Change") { page.discoverJob = "Searches code"; page.tab = .discover }.buttonStyle(LinkButtonStyle())))
@@ -428,10 +404,10 @@ struct ModelsInUse: View {
             Text(job).font(.system(size: 13, weight: .medium)).frame(width: 130, alignment: .leading)
             Text(who).font(.system(size: 13)).foregroundStyle(who == "None" ? Brand.muted : Brand.ink).lineLimit(1).truncationMode(.middle)
             Spacer()
-            Text(state).font(.system(size: 12)).foregroundStyle(state.hasPrefix("●") ? (state.contains("Couldn't") ? Brand.critical : Brand.fitGood) : Brand.muted)
+            Image(systemName: state.hasPrefix("● Ready") ? "checkmark.circle" : "minus").foregroundStyle(Brand.muted).help(state)
             if let menu { menu } else { Color.clear.frame(width: 70, height: 1) }
         }
-        .padding(.horizontal, 16).frame(height: 46)
+        .padding(.horizontal, 10).frame(height: 39)
     }
 
     /// Change: the library models that write code and fit, to load one. A model this llama.cpp can't run says so,

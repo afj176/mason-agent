@@ -2164,6 +2164,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
 }
 
 void Controller::start_model(const LocalModel& model, int context, bool cpu_only, std::string thinking_choice, bool remember, CachePlan cache) {
+    if (!testing_path.empty()) { notice.emit("Cancel the coding test before switching models."); return; }
     if (!model_busy.empty() || download) return;
     // Transformers weights run through Python, not llama.cpp.
     if (runtime_path.empty() && !model.transformers) {
@@ -2300,6 +2301,7 @@ void Controller::trash_model(const LocalModel& model) {
 }
 
 void Controller::stop_server() {
+    if (!testing_path.empty()) { notice.emit("Cancel the coding test before unloading."); return; }
     if (!server_) return;
     if (endpoint && *endpoint == server_->endpoint) {
         endpoint.reset();
@@ -2552,7 +2554,7 @@ void Controller::test_speed() {
 }
 
 void Controller::run_test(const LocalModel& model) {
-    if (!testing_path.empty()) return;
+    if (!testing_path.empty() || !model_busy.empty() || download || running) return;
     // The model in use is tested as it is; another is loaded first, then tested.
     if (server_ && server_->model.path == model.path && endpoint && *endpoint == server_->endpoint) {
         start_test_now(model);
@@ -2561,11 +2563,12 @@ void Controller::run_test(const LocalModel& model) {
     test_after_load_ = model.path;
     testing_status = "Loading " + model.name;
     start_model(model);
+    if (starting_path != model.path) { test_after_load_.clear(); testing_status.clear(); }
     changed.emit();
 }
 
 void Controller::start_test_now(const LocalModel& model) {
-    if (!endpoint || !testing_path.empty()) return;
+    if (!server_ || server_->model.path != model.path || !endpoint || !(*endpoint == server_->endpoint) || !testing_path.empty()) return;
     if (test_thread_.joinable()) test_thread_.join();
     testing_path = model.path;
     testing_status = "Starting the test";
@@ -2592,7 +2595,8 @@ void Controller::start_test_now(const LocalModel& model) {
             testing_path.clear();
             testing_status.clear();
             if (!failure.empty()) notice.emit(failure);
-            else if (result) notice.emit(name + " finished Mason's coding test: " + models_view::test_tests(*result) + ".");
+            else if (result) notice.emit(name + " · " + models_view::test_finished(*result) + " · " + models_view::test_tests(*result) +
+                (result->failed_scenarios.empty() ? "" : " · Failed: " + join(result->failed_scenarios, ", ")));
             changed.emit();
         });
     });

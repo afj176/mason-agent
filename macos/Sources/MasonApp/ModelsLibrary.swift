@@ -8,8 +8,11 @@ struct ModelsLibrary: View {
     @ObservedObject var page: ModelsPage
     @State private var why: String?
     @State private var confirmingTrash: LocalModel?
-    @State private var now = Date()
-
+    @State private var index = 0
+    @State private var perPage = 6
+    @State private var folders = false
+    @State private var testing: LocalModel?
+    var current: Int { min(index, max(0, shown.count - 1) / perPage) }
     var rows: [(model: LocalModel, job: LibraryJob)] { model.libraryRows }
     var shown: [(model: LocalModel, job: LibraryJob)] {
         let text = page.filterText.trimmingCharacters(in: .whitespaces)
@@ -18,21 +21,54 @@ struct ModelsLibrary: View {
     var selected: (model: LocalModel, job: LibraryJob)? { shown.first { $0.model.path == page.selected } }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    summary
-                    places
-                    filters
-                    table
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text("Your library").font(.system(size: 17, weight: .semibold))
+                Text(String(rows.count)).foregroundStyle(Brand.accent)
+                Button("\(LibraryPlace.group(rows.map(\.model)).count) folders") { folders.toggle() }
+                    .buttonStyle(.link).popover(isPresented: $folders) {
+                        ScrollView(.horizontal) { places.padding() }.frame(maxWidth: 560)
+                    }
+                Spacer()
+                TextField("Filter your library", text: $page.filterText).textFieldStyle(.roundedBorder).frame(maxWidth: 310)
+                Picker("Job", selection: $page.filter) {
+                    ForEach(LibraryFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().frame(width: 126)
+                QuietButton(title: "Rescan") { model.lookAgain() }
+                QuietButton(title: "Add folder") { model.addLibraryFolder() }
+            }
+            if let run = page.testing {
+                HStack {
+                    PoseImage(pose: .runningChecks, height: 38)
+                    Text(run.step).lineLimit(1)
+                    Spacer()
+                    QuietButton(title: "Cancel test") { model.cancelCodingTest() }
                 }
-                .padding(.horizontal, 32).padding(.vertical, 24)
             }
+            table.disabled(page.testing != nil)
+            HStack {
+                Picker("Page size", selection: $perPage) {
+                    ForEach([6,12,24], id: \.self) { Text("\($0) per page").tag($0) }
+                }.labelsHidden().frame(width: 122)
+                ModelsPager(page: $index, count: shown.count, size: perPage)
+            }
+        }
+        .onChange(of: page.filterText) { _, _ in index = 0 }
+        .onChange(of: page.filter) { _, _ in index = 0 }
+        .onChange(of: perPage) { _, _ in index = 0 }
+        .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { page.selected = nil } })) {
             if let selected {
-                Rectangle().fill(Brand.seam).frame(width: 1)
-                LibraryDetail(page: page, item: selected.model, job: selected.job, confirmTrash: { confirmingTrash = $0 }, why: { why = $0 })
-                    .frame(width: 360)
+                VStack {
+                    HStack { Text("Model details").font(.headline); Spacer(); QuietButton(title: "Close") { page.selected = nil }.keyboardShortcut(.cancelAction) }.padding(14)
+                    LibraryDetail(page: page, item: selected.model, job: selected.job, confirmTrash: { page.selected = nil; confirmingTrash = $0 }, why: { page.selected = nil; why = $0 })
+                }.frame(width: 510, height: 610)
             }
+        }
+        .alert("Coding test", isPresented: Binding(get: { testing != nil }, set: { if !$0 { testing = nil } }), presenting: testing) { file in
+            Button("Run test") { model.runCodingTest(file) }
+            Button("Cancel", role: .cancel) {}
+        } message: { file in
+            Text(testDescription(file))
         }
         .alert("Not for Mason", isPresented: Binding(get: { why != nil }, set: { if !$0 { why = nil } })) {
             Button("OK", role: .cancel) { why = nil }
@@ -43,27 +79,19 @@ struct ModelsLibrary: View {
         } message: {
             Text("\(confirmingTrash?.size ?? "") will be freed. You can put it back from the Trash.")
         }
-        .task {
-            while !Task.isCancelled { now = Date(); try? await Task.sleep(nanoseconds: 30_000_000_000) }
-        }
     }
 
     // MARK: the top line and places
 
-    var summary: some View {
-        let total = rows.reduce(Int64(0)) { $0 + $1.model.bytes }
-        let placeCount = LibraryPlace.group(rows.map(\.model)).count
-        let checked = page.lastScan.map { ModelsWords.checked(secondsAgo: Int(now.timeIntervalSince($0)), added: page.added, removed: page.removed) }
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(ModelsWords.libraryCount(rows.count)).font(.system(size: 17, weight: .semibold))
-            Text(([ModelsWords.gb(total), "found in \(placeCount) place\(placeCount == 1 ? "" : "s")"] + (checked.map { [$0] } ?? [])).joined(separator: " · "))
-                .font(.system(size: 12)).foregroundStyle(Brand.muted)
-            Spacer()
-            QuietButton(title: ModelsWords.lookAgain) { model.lookAgain() }
-            QuietButton(title: ModelsWords.addFolder) { model.addLibraryFolder() }
+    func testDescription(_ item: LocalModel) -> String {
+        var text = "\(item.name) · \(item.precisionLabel)\nThis loads the model and checks count, clear, add and empty in a temporary project at two widths."
+        if let test = ModelRecords.record(ModelRecords.key(file: item.path), home: model.dataHome)?.jobs.test {
+            if test.needsRetest { return text + "\nRetest needed. The checks have changed." }
+            text += "\nFinished: \(ModelTest.finished(test)) · \(ModelTest.tests(test))\n\(ModelTest.tools(test)) · \(ModelTest.speed(test))"
+            if !test.failedScenarios.isEmpty { text += "\nFailed: " + test.failedScenarios.joined(separator: ", ") }
         }
+        return text
     }
-
     var places: some View {
         HStack(spacing: 8) {
             ForEach(LibraryPlace.group(rows.map(\.model)), id: \.path) { place in
@@ -82,32 +110,6 @@ struct ModelsLibrary: View {
 
     // MARK: the job filter
 
-    var filters: some View {
-        let counts = LibraryJobs.counts(rows.map(\.job))
-        return HStack(spacing: 12) {
-            HStack(spacing: 2) {
-                ForEach(LibraryFilter.allCases, id: \.self) { filter in
-                    let on = page.filter == filter
-                    Button { page.filter = filter } label: {
-                        HStack(spacing: 5) {
-                            Text(filter.rawValue).font(.system(size: 12, weight: on ? .semibold : .regular))
-                            Text("\(counts[filter] ?? 0)").font(.system(size: 11)).foregroundStyle(Brand.muted)
-                        }
-                        .padding(.horizontal, 10).frame(height: 26)
-                        .background(on ? Brand.surface : .clear, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? Brand.seam : .clear))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                }
-            }
-            .padding(2)
-            .background(Brand.track, in: RoundedRectangle(cornerRadius: 8))
-            Spacer()
-            TextField("Filter models", text: $page.filterText).textFieldStyle(.roundedBorder).frame(width: 200)
-        }
-    }
 
     // MARK: the table
 
@@ -115,10 +117,10 @@ struct ModelsLibrary: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 CapsLabel(text: "MODEL").frame(maxWidth: .infinity, alignment: .leading)
-                CapsLabel(text: "JOB").frame(width: 120, alignment: .leading)
-                CapsLabel(text: "FITS").frame(width: 150, alignment: .leading)
-                CapsLabel(text: "YOUR RUNS").frame(width: 130, alignment: .leading)
-                CapsLabel(text: "SIZE").frame(width: 70, alignment: .trailing)
+                CapsLabel(text: "QUANT").frame(width: 80, alignment: .leading)
+                CapsLabel(text: "JOB").frame(width: 102, alignment: .leading)
+                CapsLabel(text: "ON DISK").frame(width: 72, alignment: .trailing)
+                CapsLabel(text: "CODING TEST").frame(width: 112, alignment: .leading)
                 Color.clear.frame(width: 120, height: 1)
             }
             .padding(.horizontal, 16).frame(height: 34)
@@ -126,12 +128,12 @@ struct ModelsLibrary: View {
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 HStack(spacing: 14) {
                     PoseImage(pose: .chooseModel, height: 56)
-                    Text(rows.isEmpty ? "No model files were found. Picks for this Mac suggests one that fits." : "No models here have that job.")
+                    Text(rows.isEmpty ? "No model files were found. Open Find models to see recommendations." : "No models here have that job.")
                         .font(.system(size: 13)).foregroundStyle(Brand.muted)
                 }
                 .padding(16)
             }
-            ForEach(shown, id: \.model.path) { row in
+            ForEach(Array(shown.dropFirst(current * perPage).prefix(perPage)), id: \.model.path) { row in
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 tableRow(row.model, job: row.job)
             }
@@ -141,43 +143,31 @@ struct ModelsLibrary: View {
 
     func tableRow(_ item: LocalModel, job: LibraryJob) -> some View {
         let pick = model.pickState(item)
-        let declared = model.fileDeclarations[item.path]
-        let record = ModelRecords.record(ModelRecords.key(file: item.path), home: model.dataHome)
-        let runs = LibraryJobs.runs(record)
-        let fit = job == .notForMason ? nil : model.libraryFit(item)
+        let test = ModelRecords.record(ModelRecords.key(file: item.path), home: model.dataHome)?.jobs.test
         let loaded = model.loadedFile?.path == item.path
         let inUse = !loaded && job == .search && EmbeddingSettings.load(home: model.dataHome)?.model.localizedCaseInsensitiveContains(item.name) == true
         let action = LibraryJobs.action(job: job, pick: pick, loaded: loaded, inUse: inUse)
-        let precision = item.precisionLabel
-        let isSelected = page.selected == item.path
+        let label = test.map { $0.needsRetest ? "Retest needed" : ModelTest.tests($0) } ?? "Run test"
+        let symbol = job.writesCode ? "chevron.left.forwardslash.chevron.right" : job == .pages ? "photo" : job == .search ? "magnifyingglass" : "doc"
         return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(displayName(item)).font(.system(size: 13, weight: .medium)).foregroundStyle(pick.isSelectable ? Brand.ink : Brand.muted).lineLimit(1)
-                    if !precision.isEmpty { Text(precision).font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted) }
+            Button { page.selected = item.path } label: {
+                HStack {
+                    if loaded || inUse { Circle().fill(Brand.fitGood).frame(width: 6,height: 6) }
+                    Text(displayName(item)).lineLimit(1).truncationMode(.middle)
                 }
-                if let warning = item.precision?.warning {
-                    Text(warning).font(.system(size: 11)).foregroundStyle(Brand.caution).lineLimit(1)
-                }
-                if let why = pick.text {
-                    Text(why).font(.system(size: 11)).foregroundStyle(Brand.caution).lineLimit(1)
-                } else {
-                    Text(secondLine(item, declared: declared)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(job.rawValue).font(.system(size: 12)).frame(width: 120, alignment: .leading)
-            Text(LibraryJobs.fits(fit) ?? "—").font(.system(size: 12)).foregroundStyle(fitColor(fit)).frame(width: 150, alignment: .leading)
-            Text(job == .notForMason ? "—" : runs.text).font(.system(size: 12)).foregroundStyle(runs.poor ? Brand.critical : Brand.muted).frame(width: 130, alignment: .leading)
-            Text(ModelsWords.gb(item.bytes)).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 70, alignment: .trailing)
-            actionButton(action, item: item, job: job).frame(width: 120, alignment: .trailing)
-        }
-        .padding(.horizontal, 16).frame(height: 54)
-        .background(isSelected ? Brand.track : .clear)
-        .contentShape(Rectangle())
-        .onTapGesture { page.selected = isSelected ? nil : item.path }
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }.buttonStyle(.plain).frame(maxWidth: .infinity,alignment: .leading)
+            Text(item.precisionLabel).font(.system(size: 12, design: .monospaced)).lineLimit(1).frame(width: 80,alignment: .leading)
+            Label(job.workspaceLabel,systemImage: symbol).frame(width: 102,alignment: .leading)
+            Text(ModelsWords.gb(item.bytes)).frame(width: 72,alignment: .trailing)
+            Group {
+                if job.writesCode {
+                    Button(label) { testing = item }.buttonStyle(.link)
+                        .disabled(page.testing != nil || model.modelBusy != nil || model.runWorking || !item.startable || !pick.isSelectable)
+                } else { Text("—") }
+            }.frame(width: 112,alignment: .leading)
+            actionButton(action,item: item,job: job).frame(width: 120,alignment: .trailing)
+        }.font(.system(size: 12)).padding(.horizontal,16).frame(height: 44)
+            .contentShape(Rectangle()).contextMenu { Button("Model details") { page.selected = item.path } }
     }
 
     func displayName(_ item: LocalModel) -> String {
@@ -204,7 +194,7 @@ struct ModelsLibrary: View {
     @ViewBuilder func actionButton(_ action: String, item: LocalModel, job: LibraryJob) -> some View {
         switch action {
         case "Loaded", "In use":
-            Text(action).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.fitGood)
+            QuietButton(title: "Details") { page.selected = item.path }
         case RuntimeGate.updateAndLoad:
             QuietButton(title: action) { model.updateRuntimeAndLoad(item) }.disabled(model.modelBusy != nil)
         case "Why?":
@@ -217,7 +207,7 @@ struct ModelsLibrary: View {
             if case .ownRuntimeTooOld = model.pickState(item) {
                 Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(.link).font(.system(size: 12))
             } else {
-                QuietButton(title: "Set up") { model.prepareModel(item) }.disabled(model.modelBusy != nil)
+                QuietButton(title: "Load") { model.prepareModel(item) }.disabled(model.modelBusy != nil)
             }
         }
     }

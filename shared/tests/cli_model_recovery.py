@@ -89,6 +89,33 @@ def exercise(binary, server, mode, models, expected, *, after_first=None, resume
         print("PASS", mode, "resume" if resume else "pinned" if pinned else "auto", models, after_first, server.requests)
 
 
+def exercise_models(binary, server):
+    """Paging and selection must work offline without loading a model or sending a prompt."""
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = Path(tmp) / "profile"
+        models = profile / "Models"
+        models.mkdir(parents=True)
+        project = Path(tmp) / "project"
+        project.mkdir()
+        for i in range(8):
+            with (models / f"Qwen2.5-Coder-Workspace-{i}-Q4_K_M.gguf").open("wb") as file:
+                file.write(b"GGUF\x03" + bytes(19))
+                file.truncate(2 * 1024 * 1024)
+        server.models, server.requests, server.after_first = ["inkling"], [], None
+        commands = ["/models", "/models library code --page 2", "/models tests --page 2",
+                    "/models tests --page 0", "/models test Qwen2.5-Coder-Workspace", "/exit"]
+        result = subprocess.run([binary, "--workspace", str(project), "--plan", "--endpoint",
+                                 f"http://127.0.0.1:{server.server_port}/", "--model", "inkling"],
+                                input="\n".join(commands) + "\n", cwd=project,
+                                env=dict(os.environ, MASON_DATA_HOME=str(profile)), timeout=40,
+                                capture_output=True, encoding="utf-8", errors="replace")
+        output = result.stdout + result.stderr
+        if (result.returncode or server.requests or output.count("Page 2 of") < 2
+                or "Page 1 of" not in output or "Use --page NUMBER" not in output or "Multiple matches" not in output):
+            raise AssertionError(f"Unexpected model selection or paging result\n{output[-2800:]}")
+        print("PASS Models workspace, paged library and scores, invalid page and ambiguous selection")
+
+
 def main(binary):
     # Discovery on macOS and Linux uses these well-known ports. Avoid involving any real server.
     if os.name != "nt":
@@ -99,6 +126,7 @@ def main(binary):
     with ThreadingHTTPServer(("127.0.0.1", 0 if os.name == "nt" else 18319), Server) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            exercise_models(binary, server)
             for mode in ("chat", "code"):
                 exercise(binary, server, mode, ["inkling"], ["inkling", "qwen"], after_first=["qwen", "embed"])
                 exercise(binary, server, mode, ["inkling"], ["inkling"], after_first=["qwen", "other"])
