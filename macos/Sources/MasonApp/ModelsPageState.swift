@@ -226,7 +226,7 @@ extension AppModel {
     /// The local file of a pick, when it is already here.
     func localFile(for build: HubBuild) -> LocalModel? {
         let name = URL(fileURLWithPath: build.file).lastPathComponent
-        return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name }
+        return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name && $0.role != .draft }
     }
 
     /// Review either a local setup or a download, including the picture reader.

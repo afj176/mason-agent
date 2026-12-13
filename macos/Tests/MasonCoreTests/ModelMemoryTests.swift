@@ -113,6 +113,24 @@ final class ModelMemoryTests: XCTestCase {
 
     // MARK: GGUF
 
+    func testDraftDependsOnTargetLayersRegardlessOfFileOrArchitectureName() throws {
+        let common: [(String, GgufHeader.Value)] = [
+            ("general.architecture", .text("example")), ("general.type", .text("model")),
+            ("tokenizer.chat_template", .text("tools tool_calls"))
+        ]
+        try write("renamed.gguf", GgufHeader(entries: common + [("example.target_layers", .ints([1, 5, 9]))]), padding: 1_100_000)
+        try write("main-MTP.gguf", GgufHeader(entries: common + [("example.nextn_predict_layers", .u32(1))]), padding: 1_100_000)
+        try write("mmproj-F16.gguf", GgufHeader(entries: []), padding: 1_100_000)
+        let files = ModelLibrary.scan([("Test", folder)])
+        let draft = try XCTUnwrap(files.first { $0.name == "renamed" })
+        XCTAssertEqual(draft.role, .draft)
+        XCTAssertFalse(draft.startable)
+        XCTAssertEqual(LibraryJobs.job(draft, declared: nil), .notForMason)
+        XCTAssertEqual(LibraryJobs.why(nil, role: draft.role), LocalModel.draftExplanation)
+        XCTAssertEqual(AgentReadiness.rows([draft], home: folder).first?.missing, AgentReadiness.noCoding)
+        XCTAssertEqual(files.first { $0.name == "main-MTP" }?.role, .vision)
+    }
+
     func testGgufKvPerTokenFromHeads() throws {
         let file = try write("model-Q4_K_M.gguf", llama(), padding: 2 * 1024 * 1024)
         let profile = ModelMemory.readGguf(file)

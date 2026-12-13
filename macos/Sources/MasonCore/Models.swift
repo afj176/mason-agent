@@ -9,7 +9,9 @@ import FoundationNetworking
 // Models on this computer: the files, the llama.cpp runtime that runs them, and a server process for one of them.
 
 public struct LocalModel: Equatable, Identifiable {
-    public enum Role: String { case coding, vision, projector, embeddings, reranker }
+    public enum Role: String { case coding, vision, projector, draft, embeddings, reranker }
+    public static let draftExplanation = "This draft model needs a matching main model for speculative decoding. Mason can't run it on its own."
+    private let requiresTargetModel: Bool
     public let name: String
     public let path: String
     public let bytes: Int64
@@ -24,10 +26,12 @@ public struct LocalModel: Equatable, Identifiable {
     public var precisionLabel: String { precision?.label ?? quantization }
     public init(name: String, path: String, bytes: Int64, source: String, transformers: Bool = false) {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
+        requiresTargetModel = !transformers && ModelMemory.ggufProfile(at: path).requiresTargetModel
     }
 
     public var role: Role {
         if transformers { return .coding }
+        if requiresTargetModel { return .draft }
         if let role = Self.nonChatRole(name) { return role }
         return projector != nil ? .vision : .coding
     }
@@ -35,6 +39,7 @@ public struct LocalModel: Equatable, Identifiable {
     public static func nonChatRole(_ name: String) -> Role? {
         let lower = name.lowercased()
         if lower.hasPrefix("mmproj") || lower.contains("-mmproj") { return .projector }
+        if ModelPicks.isPredictionHead(name) { return .draft }
         if lower.contains("rerank") { return .reranker }
         if lower.contains("embed") || lower.hasPrefix("bge-") || lower.contains("nomic-embed") { return .embeddings }
         return nil
@@ -48,6 +53,7 @@ public struct LocalModel: Equatable, Identifiable {
         case .coding: return "Coding agent · runs in llama.cpp as a chat model"
         case .vision: return "Coding agent · vision · runs in llama.cpp with its projector"
         case .projector: return "Vision companion file · loaded with the chat model beside it"
+        case .draft: return Self.draftExplanation
         case .embeddings: return "Code search · embeddings · not started from mason yet"
         case .reranker: return "Code search · reranker · not started from mason yet"
         }
@@ -61,6 +67,7 @@ public struct LocalModel: Equatable, Identifiable {
         case .coding: return "Coding agent"
         case .vision: return "Coding agent · vision"
         case .projector: return "Vision companion"
+        case .draft: return "Draft model"
         case .embeddings: return "Code search · embeddings"
         case .reranker: return "Code search · reranker"
         }

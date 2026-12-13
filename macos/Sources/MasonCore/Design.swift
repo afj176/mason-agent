@@ -519,8 +519,11 @@ public final class DesignWatcher: @unchecked Sendable {
 
     /// Collects changed paths and raises the event once they stop coming for 80 ms.
     func heard(_ given: [String]) {
-        // Hidden files are an editor's or an atomic write's temporary copies, not designs.
-        let paths = given.filter { !($0 as NSString).lastPathComponent.hasPrefix(".") }
+        // macOS atomic writes can also report a visible <filename>.sb-<hex>-<random> temporary copy.
+        let paths = given.filter {
+            let name = ($0 as NSString).lastPathComponent
+            return !name.hasPrefix(".") && name.range(of: #"\.sb-[0-9a-fA-F]{8}-[a-zA-Z0-9]{6}$"#, options: .regularExpression) == nil
+        }
         guard !paths.isEmpty, !stopped else { return }
         pending.formUnion(paths)
         generation += 1

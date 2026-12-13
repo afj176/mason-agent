@@ -174,7 +174,7 @@ public enum ModelAbilities {
         declared.repository = model.repository
         declared.modelName = model.name
         // A projector beside the weights, or one folder up in a Hugging Face snapshot (run-fixes.md §4).
-        if !model.transformers, model.role != .projector, model.projector != nil {
+        if !model.transformers, model.role == .vision {
             declared.vision = true; declared.companion = true
         }
         // The card saved at download, else the card fetched once for a Hugging Face cache folder (models--org--name).

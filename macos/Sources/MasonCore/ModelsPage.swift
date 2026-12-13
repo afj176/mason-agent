@@ -190,6 +190,7 @@ public enum LibraryJobs {
     public static func job(_ model: LocalModel, declared: DeclaredAbilities?) -> LibraryJob? {
         switch model.role {
         case .projector: return nil
+        case .draft: return .notForMason
         case .embeddings, .reranker: return .search
         case .coding, .vision:
             if ModelAbilities.specialty(declared) != nil { return .notForMason }
@@ -231,7 +232,8 @@ public enum LibraryJobs {
     }
 
     /// Why a file is not for Mason, in a plain sentence.
-    public static func why(_ declared: DeclaredAbilities?) -> String {
+    public static func why(_ declared: DeclaredAbilities?, role: LocalModel.Role? = nil) -> String {
+        if role == .draft { return LocalModel.draftExplanation }
         let specialty = ModelAbilities.specialty(declared) ?? "another task"
         return "Its card says it is for \(specialty.lowercased()), and it doesn't declare tool calls, so it can't do Mason's jobs."
     }
@@ -396,7 +398,11 @@ public struct PickCandidate: Codable, Equatable {
         builds = repository.builds.map { Build(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) }
     }
 
-    public var hubBuilds: [HubBuild] { builds.map { HubBuild(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) } }
+    /// Recheck cached listings too, including entries saved before companion filtering.
+    public var hubBuilds: [HubBuild] {
+        builds.map { HubBuild(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) }
+            .filter { $0.plausibleWeights(parameters: declared?.parameters) }
+    }
     /// The repository as Hub.download takes it, pinned to the commit that was read.
     public var repository: HubRepository {
         HubRepository(id: id, revision: revision, license: license, gated: gated, builds: hubBuilds, declared: declared)
@@ -437,6 +443,11 @@ public struct ModelPick: Equatable {
 }
 
 public enum ModelPicks {
+    public static func emptyMessage(_ candidates: [PickCandidate]) -> String {
+        candidates.isEmpty ? "Mason couldn't find any candidates on Hugging Face."
+            : "No standalone coding model on this list fits the available memory at 16k context."
+    }
+
     /// Publishers whose GGUF conversions are widely used. Picks are read live from their repositories on Hugging
     /// Face; there is no hand-kept list of models.
     public static let publishers = ["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]
@@ -454,8 +465,12 @@ public enum ModelPicks {
             .range(of: #"(TQ1_|TQ2_|IQ1_|IQ2_|Q2_K|Q2_0|IQ3_XXS|IQ3_XS|IQ3_S\b|Q3_K_S\b)"#, options: .regularExpression) != nil
     }
 
-    /// A prediction head (`mtp-*`) rides along with a model; it is not one.
-    public static func isPredictionHead(_ file: String) -> Bool { URL(fileURLWithPath: file).lastPathComponent.lowercased().hasPrefix("mtp-") }
+    /// Publishers also put separate prediction heads in an MTP directory. A full model
+    /// with integrated prediction layers can still have MTP elsewhere in its name.
+    public static func isPredictionHead(_ file: String) -> Bool {
+        let parts = file.lowercased().split(separator: "/")
+        return parts.last?.hasPrefix("mtp-") == true || parts.dropLast().contains("mtp")
+    }
 
     /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
     /// or F16 releases) that sits on the graphics card at 16k context; nil when none does. Never below Q3_K_M / IQ3_M,

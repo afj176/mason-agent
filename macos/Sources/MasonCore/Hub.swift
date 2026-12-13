@@ -266,6 +266,22 @@ public struct HubBuild: Equatable {
     /// The quantisation without the `UD-` mark, for comparing with the quality order: "Q4_K_XL", "Q8_0", "BF16".
     public var quant: String { variant.hasPrefix("UD-") ? String(variant.dropFirst(3)) : variant }
     public var isProjector: Bool { file.lowercased().contains("mmproj") }
+
+    /// A repository's chat template and parameter count describe the main weights. Reject files
+    /// far too small for that many weights at their advertised precision. Allow a factor of two
+    /// for mixed precision and approximate counts. Split builds already include all parts.
+    func plausibleWeights(parameters: Int64?) -> Bool {
+        if isProjector { return true }
+        guard !ModelPicks.isPredictionHead(file) else { return false }
+        guard let parameters, parameters > 0, bytes > 0 else { return true }
+        let bits: Int
+        switch quant {
+        case "F32": bits = 32
+        case "F16", "FP16", "BF16": bits = 16
+        default: bits = quant.first(where: \.isNumber)?.wholeNumberValue ?? 1
+        }
+        return Double(bytes) * 8 / Double(parameters) >= Double(bits) / 2
+    }
 }
 
 public struct HubRepository: Equatable {
@@ -286,8 +302,9 @@ public struct HubRepository: Equatable {
 
     /// Best quality first; the first single-file build that fits the memory budget.
     public func suggested(budget: Int64 = MemoryFit.budgetBytes) -> HubBuild? {
+        let models = builds.filter { !$0.isProjector && $0.plausibleWeights(parameters: declared?.parameters) }
         for quant in ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M"] {
-            if let build = builds.first(where: { !$0.isProjector && $0.quant == quant }), MemoryFit.neededBytes(weights: build.bytes) <= budget { return build }
+            if let build = models.first(where: { $0.quant == quant }), MemoryFit.neededBytes(weights: build.bytes) <= budget { return build }
         }
         return nil
     }
@@ -376,10 +393,13 @@ public enum Hub {
         // The gguf summary (parameters, context, chat template) comes from the same entry, expanded; without it the rest still stands.
         let expanded = (try? await get("models/\(try checked(id))?expand%5B%5D=gguf&expand%5B%5D=pipeline_tag&expand%5B%5D=tags")) as? [String: Any]
         var merged = expanded ?? [:]
+        if merged["gguf"] == nil { merged["gguf"] = info["gguf"] }
         if merged["pipeline_tag"] == nil { merged["pipeline_tag"] = info["pipeline_tag"] }
         if merged["tags"] == nil { merged["tags"] = info["tags"] }
-        return HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: builds,
-                             task: info["pipeline_tag"] as? String ?? "", tags: info["tags"] as? [String] ?? [], declared: ModelAbilities.parseHub(merged))
+        let declared = ModelAbilities.parseHub(merged)
+        let usable = builds.filter { $0.plausibleWeights(parameters: declared.parameters) }
+        return HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: usable,
+                             task: info["pipeline_tag"] as? String ?? "", tags: info["tags"] as? [String] ?? [], declared: declared)
     }
 
     /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.

@@ -1674,7 +1674,7 @@ final class CLI: ModelSelection {
         Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path))
         if Preferences.load().llamaServer != nil { Term.line(Term.paint(Term.dim, "  Your chosen llama-server stays in use. /models runtime mason switches to this build.")); return }
         // A model running on the old build is reloaded only when asked; the old build stays installed.
-        guard let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
+        guard path != oldRuntime, let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
         guard confirm(RuntimeCheck.reloadQuestion(running.model.name, tag: tag)) else { Term.line(Term.paint(Term.dim, "  \(running.model.name) keeps running on the old build until you start it again.")); return }
         if try await start(running.model, context: running.context, cpuOnly: serverCpu) == false, let oldRuntime {
             Term.line(Term.paint(Term.dim, "  The old build is still installed. /models runtime \(oldRuntime) uses it."))
@@ -1785,6 +1785,7 @@ final class CLI: ModelSelection {
         case .coding: return "coding"
         case .vision: return "coding + companion file"
         case .projector: return "vision companion"
+        case .draft: return "draft model"
         case .embeddings, .reranker: return "code search"
         }
     }
@@ -1949,7 +1950,7 @@ final class CLI: ModelSelection {
 
     /// Step 2 or 4 of the flow: the picker when no size was typed, or a question when the typed size is tight or too large.
     func choose(_ model: LocalModel, context: Int?, cpu: Bool?) async throws {
-        guard model.startable else { throw MasonError("\(model.name) cannot be started here: \(model.verdict).") }
+        guard model.startable else { throw MasonError("\(model.name) cannot be started here: \(model.verdict)") }
         let profile = try await busy("Reading \(model.name)") { _ in ModelMemory.read(model) }
         let memory = MemoryReading.unified()
         if let context {
@@ -2238,7 +2239,11 @@ final class CLI: ModelSelection {
 
     func installRuntime(force: Bool) async throws -> String? {
         if !force, let existing = LlamaRuntime.find() { return existing }
-        let release = try await busy("Finding the current llama.cpp release") { _ in try await LlamaRuntime.latest() }
+        let release = try await busy("Finding the current llama.cpp release") { _ in try await RuntimeCheck.checkNow() }
+        if let path = LlamaRuntime.installed(for: release) {
+            Term.line("  llama.cpp is up to date.")
+            return path
+        }
         Term.line("  llama.cpp \(release.tag) · \(release.asset) · \(ByteText.size(release.size))")
         Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", checked against the release"), installed under \(LlamaRuntime.managedFolder.path)"))
         guard confirm("Download and install it?") else { return nil }
@@ -2341,9 +2346,11 @@ final class CLI: ModelSelection {
             if let path = preferences.lastModelPath, FileManager.default.fileExists(atPath: path), LlamaRuntime.find() != nil {
                 let size = ((try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.int64Value ?? 0
                 let model = LocalModel(name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, path: path, bytes: size, source: "Last used")
-                Term.line(Term.paint(Term.dim, "  Nothing is answering yet, so Mason is starting the model you used last."))
-                Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(model.name, why: ModelWords.pickRecent)))
-                if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false, cache: preferences.lastCache ?? CachePlan()) { return }
+                if model.startable {
+                    Term.line(Term.paint(Term.dim, "  Nothing is answering yet, so Mason is starting the model you used last."))
+                    Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(model.name, why: ModelWords.pickRecent)))
+                    if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false, cache: preferences.lastCache ?? CachePlan()) { return }
+                }
             }
             listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }
             let choices = Array(listed.filter(\.startable).prefix(12))

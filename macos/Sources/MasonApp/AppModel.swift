@@ -186,7 +186,8 @@ final class AppModel: ObservableObject {
     /// The update card at the foot of the sidebar.
     @Published var updateCard: UpdateCardState = .hidden
     /// A newer llama.cpp for the build Mason manages; the shell draws a dot on its Models row while this is set.
-    @Published var runtimeUpdate: LlamaRuntime.Release?
+    @Published var runtimeStatus: RuntimeCheck.Status = .unknown
+    var runtimeUpdate: LlamaRuntime.Release? { runtimeStatus.available }
     /// Whether each model file can be loaded with the llama.cpp in use, worked out when the models are scanned.
     @Published var pickStates: [String: ModelPickState] = [:]
     /// The last load that failed, for the chip's Why? and the Models page.
@@ -1085,7 +1086,7 @@ final class AppModel: ObservableObject {
             }
         }
         endpoint = nil; endpointName = ""
-        if startLastIfNeeded, let path = Preferences.load().lastModelPath, let model = files.first(where: { $0.path == path }), runtimePath != nil {
+        if startLastIfNeeded, let path = Preferences.load().lastModelPath, let model = files.first(where: { $0.path == path && $0.startable }), runtimePath != nil {
             start(model, context: Preferences.load().lastContext, cpuOnly: Preferences.load().lastCpuOnly ?? false, cache: Preferences.load().lastCache ?? CachePlan())
         }
     }
@@ -1096,6 +1097,7 @@ final class AppModel: ObservableObject {
     /// `fallback` is the build to go back to when the load fails (a reload on a new build).
     func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, cache: CachePlan = CachePlan(), runtime chosen: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
+        guard model.startable else { notice = model.verdict; return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
         modelBusy = "Starting \(model.name)…"
@@ -1174,7 +1176,7 @@ final class AppModel: ObservableObject {
         Task { await refreshModels() }
     }
 
-    /// Installs the newest llama.cpp into a fresh folder (older builds stay), then loads `model` on it when given. With a
+    /// Installs the newest llama.cpp if needed (older builds stay), then loads `model` on it when given. With a
     /// model running on the old build, it asks `Reload <model> on b<new>?` instead of reloading by itself.
     func installRuntime(then model: LocalModel? = nil) {
         guard modelBusy == nil else { return }
@@ -1182,12 +1184,16 @@ final class AppModel: ObservableObject {
         let old = runtimePath
         modelTask = Task {
             do {
-                let release = try await LlamaRuntime.latest()
+                let release = try await RuntimeCheck.checkNow(home: dataHome)
                 let path = try await LlamaRuntime.install(release) { [weak self] text in Task { @MainActor in self?.modelBusy = text } }
-                self.runtimeUpdate = nil
                 // A llama-server the user chose stays in use; otherwise the new build is the one Mason uses now.
                 self.runtimePath = LlamaRuntime.find()
+                self.refreshRuntimeNotice()
                 self.modelBusy = nil
+                if old == path {
+                    self.notice = "llama.cpp is up to date." + (model == nil ? "" : " This build still cannot load that model.")
+                    return
+                }
                 if let model {
                     self.start(model, runtime: path)
                     return

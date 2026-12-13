@@ -189,6 +189,7 @@ struct ModelsLibrary: View {
 
     /// "unsloth · qwen3moe · 30.5B" or "Mason download · embedding".
     func secondLine(_ item: LocalModel, declared: DeclaredAbilities?) -> String {
+        if item.role == .draft { return "Draft model · needs a matching main model" }
         var parts: [String] = []
         if let publisher = item.repository?.split(separator: "/").first { parts.append(String(publisher)) } else if item.source == "Mason downloads" { parts.append("Mason download") }
         if let architecture = declared?.architecture ?? model.memoryProfiles[item.path]?.architecture, !architecture.isEmpty { parts.append(architecture) }
@@ -207,7 +208,7 @@ struct ModelsLibrary: View {
         case RuntimeGate.updateAndLoad:
             QuietButton(title: action) { model.updateRuntimeAndLoad(item) }.disabled(model.modelBusy != nil)
         case "Why?":
-            Button(action) { why = LibraryJobs.why(model.fileDeclarations[item.path]) }.buttonStyle(.link).font(.system(size: 12))
+            Button(action) { why = LibraryJobs.why(model.fileDeclarations[item.path], role: item.role) }.buttonStyle(.link).font(.system(size: 12))
         case "Use for pages":
             QuietButton(title: action) { model.useForPages(item) }.disabled(model.modelBusy != nil)
         case "Use for search":
@@ -245,7 +246,7 @@ struct LibraryDetail: View {
                     Spacer()
                     Button { page.selected = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).accessibilityLabel("Close")
                 }
-                Text(job == .notForMason ? LibraryJobs.why(declared) : AbilityTable.sentence(record)).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                Text(job == .notForMason ? LibraryJobs.why(declared, role: item.role) : AbilityTable.sentence(record)).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 if item.startable, !profile.isUnknown { fitRows }
                 VStack(alignment: .leading, spacing: 6) {
                     CapsLabel(text: ModelsWords.whatItCanDo)
@@ -301,7 +302,7 @@ struct LibraryDetail: View {
         let masonDownload = item.source == "Mason downloads"
         return HStack(spacing: 8) {
             if job == .notForMason {
-                QuietButton(title: "Why?") { why(LibraryJobs.why(declared)) }
+                QuietButton(title: "Why?") { why(LibraryJobs.why(declared, role: item.role)) }
             } else if loaded {
                 QuietButton(title: ModelsWords.unload) { model.stopServer() }.disabled(model.modelBusy != nil)
             } else if case .needsRuntime = model.pickState(item) {

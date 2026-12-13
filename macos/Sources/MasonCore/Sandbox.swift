@@ -261,6 +261,9 @@ public enum SandboxEnvironment {
 
     public static func secret(_ name: String) -> Bool {
         let upper = name.uppercased()
+        // Git reads COUNT pairs of KEY_n and VALUE_n. Filtering just the keys breaks every
+        // Git command and leaves potentially sensitive values in the child environment.
+        if upper == "GIT_CONFIG_COUNT" || upper.hasPrefix("GIT_CONFIG_VALUE_") { return true }
         return sockets.contains(upper) || proxies.contains(upper) || upper.split(separator: "_").contains { secretWords.contains(String($0)) }
     }
 

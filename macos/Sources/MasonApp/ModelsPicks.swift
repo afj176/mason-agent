@@ -16,7 +16,7 @@ struct ModelsPicks: View {
                 thisMac
                 pickRow
                 Text(ModelsWords.picksFootnote).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-                testTable
+                if model.libraryRows.contains(where: { $0.job.writesCode || $0.job == .pages }) { testTable }
                 searchCard
             }
             .padding(.horizontal, 32).padding(.vertical, 24)
@@ -72,8 +72,9 @@ struct ModelsPicks: View {
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text(busy).font(.system(size: 12)).foregroundStyle(Brand.muted) }
         } else if picks.isEmpty {
             HStack(spacing: 10) {
-                Text(page.picksRead ? "None of Mason's picks could be read from Hugging Face, or none fits this Mac." : "Mason's picks are read from Hugging Face.")
+                Text(page.picksRead ? ModelPicks.emptyMessage(page.candidates) : "Mason's picks are read from Hugging Face.")
                     .font(.system(size: 13)).foregroundStyle(Brand.muted)
+                QuietButton(title: "Discover models") { page.tab = .discover }
                 QuietButton(title: ModelsWords.lookAgain) { model.loadPicks(force: true) }
             }
         } else {
@@ -121,7 +122,7 @@ struct ModelsPicks: View {
 
     var testTable: some View {
         let records = ModelRecords.load(home: model.dataHome).models
-        let rows = model.libraryRows.filter { $0.job != .search }
+        let rows = model.libraryRows.filter { $0.job != .search && $0.job != .notForMason }
         let measured = rows.compactMap { row in records[ModelRecords.key(file: row.model.path)]?.jobs.test.map { (bytes: row.model.bytes, seconds: $0.seconds) } }
         return VStack(alignment: .leading, spacing: 10) {
             ModelsSectionTitle(title: ModelsWords.testTitle, note: ModelsWords.testNote)

@@ -104,7 +104,7 @@ struct ModelsDiscover: View {
         if declared?.vision == true { list.append(("reads pictures", Brand.ink)) }
         if declared?.reasoning == true { list.append(("thinking", Brand.ink)) }
         if let architecture = declared?.architecture, let names, !names.contains(architecture) { list.append(("needs a newer llama.cpp", Brand.caution)) }
-        let here = model.localModels.filter { $0.repository?.lowercased() == result.id.lowercased() && $0.role != .projector }.count
+        let here = model.localModels.filter { $0.repository?.lowercased() == result.id.lowercased() && $0.role != .projector && $0.role != .draft }.count
         if here > 0 { list.append(("\(here) on this PC", Brand.fitGood)) }
         return list
     }
@@ -199,7 +199,7 @@ struct RepositoryPanel: View {
         if !good.isEmpty { parts.append("Good for writing code — declares " + good.joined(separator: " and ") + ".") }
         else if declared?.toolCalls == false { parts.append("Doesn't declare tool calls, so Mason works with it through its action format.") }
         if declared?.contextTrain != nil { parts.append(ModelAbilities.contextWords(declared!.contextTrain!) + ".") }
-        let here = model.localModels.filter { $0.repository?.lowercased() == repository.id.lowercased() && $0.role != .projector }
+        let here = model.localModels.filter { $0.repository?.lowercased() == repository.id.lowercased() && $0.role != .projector && $0.role != .draft }
         for item in here {
             if let coding = ModelRecords.record(ModelRecords.key(file: item.path), home: model.dataHome)?.jobs.coding, coding.runs > 0 {
                 parts.append("Mason's record on this PC: the \(item.quantization.isEmpty ? item.name : item.quantization) file finished \(coding.completed) of \(coding.runs) runs.")
