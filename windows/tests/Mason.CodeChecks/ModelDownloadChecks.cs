@@ -247,7 +247,7 @@ internal static class ModelDownloadChecks
         await Thinking(area, check);
     }
 
-    // ---- Thinking: On for planning only ----------------------------------------------------------------------------
+    // ---- Thinking on the message box ----------------------------------------------------------------------------
 
     /// <summary>A llama.cpp stand-in whose chat template declares thinking and native tools. Each chat request's
     /// enable_thinking (null when none is sent) is recorded with whether it carried tools (a tool-call step).</summary>
@@ -288,35 +288,30 @@ internal static class ModelDownloadChecks
 
     static async Task Thinking(string area, Action<bool, string> check)
     {
-        // The select's words and order, and which are offered.
-        check(ModelsPage.ThinkingChoices(true).Select(ModelsPage.ThinkingWord).SequenceEqual(["Off", "On for planning only", "On"]), "Thinking select: Off · On for planning only · On when the model declares thinking");
-        check(ModelsPage.ThinkingChoices(false).Select(ModelsPage.ThinkingWord).SequenceEqual(["Off", "On"]), "Thinking select: planning only is not offered when the model doesn't declare thinking");
-        check(ModelsPage.ThinkingHint(ThinkingMode.Planning) == "Faster edits, careful plans", "the planning-only hint is the board's words");
-        check(ModelThinking.Parse("planning") == ThinkingMode.Planning && ModelThinking.Parse("off") == ThinkingMode.Off && ModelThinking.Parse("on") == ThinkingMode.On && ModelThinking.Parse("maybe") == null, "/thinking off | on | planning");
+        // The choices, what saved values mean, and what each request sends.
+        check(CodeThinking.Choices.Select(CodeThinking.Label).SequenceEqual(["Auto", "Off", "Low", "Medium", "High"]), "Thinking: Auto, Off, Low, Medium, High");
+        check(CodeThinking.Normalize("default") == "auto" && CodeThinking.Normalize("max") == "high" && CodeThinking.Normalize("on") == "auto" && CodeThinking.Normalize(null) == "auto" && CodeThinking.Normalize(" Medium ") == "medium",
+            "older values still mean something: default is auto and max is high");
+        check(CodeThinking.Valid("auto") && CodeThinking.Valid("HIGH") && CodeThinking.Valid("default") && !CodeThinking.Valid("maybe") && !CodeThinking.Valid(""), "/thinking takes auto, off, low, medium or high");
+        check(CodeThinking.ForCode("auto", planning: true) == "default" && CodeThinking.ForCode("auto", planning: false) == "off" && CodeThinking.ForCode("high", false) == "high" && CodeThinking.ForCode("off", true) == "off",
+            "Auto lets the model think at Plan and answers straight away while building; a chosen level is always sent");
+        check(CodeThinking.ForChat("auto") == "default" && CodeThinking.ForChat("low") == "low" && CodeThinking.ForChat("max") == "high", "in chat Auto leaves it to the model");
+        check(CodeThinking.Hint("auto", true) == "Thinks to plan, skips it on small steps" && CodeThinking.Hint("auto", false) == "Lets the model decide", "Auto's hint says what it does in code and in chat");
+        var asked = new CodeSession { Mode = "build", Permission = CodePermission.ReviewEdits };
+        check(asked.Reasoning == "auto" && CodeThinking.ForCode(asked) == "off", "a new session starts at Auto");
+        asked.Permission = CodePermission.ReadOnly; check(CodeThinking.ForCode(asked) == "default", "Auto thinks in a session at Plan");
+        check(JsonSerializer.Deserialize<CodeSession>("{\"Reasoning\":\"max\"}")!.Reasoning == "high" && JsonSerializer.Deserialize<CodeSession>("{\"Reasoning\":\"default\"}")!.Reasoning == "auto", "a saved session's older level is read as the new one");
 
-        // Per request, not per server start: the server keeps reasoning available (--reasoning auto) for planning only.
-        var options = new ModelLaunchOptions(16384).With(ThinkingMode.Planning);
-        check(options.Thinking && options.PlanningOnly && options.Mode == ThinkingMode.Planning && new ModelLaunchOptions(16384).With(ThinkingMode.Off).Mode == ThinkingMode.Off, "planning only starts the server with thinking available");
-        var restored = JsonSerializer.Deserialize<ModelLaunchOptions>(JsonSerializer.Serialize(options))!;
-        check(restored.Mode == ThinkingMode.Planning && JsonSerializer.Deserialize<ModelLaunchOptions>("{\"ContextTokens\":4096}")!.Mode == ThinkingMode.On, "a saved launch keeps planning only; an older one without it still thinks (On)");
-
-        // Saved per model and shared by the app and the CLI.
-        var data = Path.Combine(area, "thinking-data");
-        check(ModelThinking.Read(data, @"C:\models\a.gguf") == ThinkingMode.On, "a model with no saved choice thinks, as before");
-        ModelThinking.Save(data, @"C:\models\a.gguf", ThinkingMode.Planning); ModelThinking.Save(data, @"C:\models\b.gguf", ThinkingMode.Off);
-        check(ModelThinking.Read(data, @"c:\MODELS\a.gguf") == ThinkingMode.Planning && ModelThinking.Read(data, @"C:\models\b.gguf") == ThinkingMode.Off, "the choice is kept per model in model-thinking.json");
-
-        // The request field: chat_template_kwargs.enable_thinking, true for planning ("on" has no budget of its own).
-        var profile = new AiEndpointProfile { Model = "planning-test", Endpoint = "http://127.0.0.1:18140", ManagedCapability = AiCapability.Chat, PlanningOnlyThinking = true };
-        var on = new ChatGenerationOptions { Reasoning = "on" }.Body(profile, [new AiMessage("user", "plan")], 100, true);
-        check(JsonSerializer.Serialize(on["chat_template_kwargs"]) == "{\"enable_thinking\":true}" && !on.ContainsKey("thinking_budget_tokens") && !on.ContainsKey("reasoning_effort"), "a planning request sends enable_thinking: true with no budget");
-        check(JsonSerializer.Deserialize<AiEndpointProfile>(JsonSerializer.Serialize(profile))!.PlanningOnlyThinking && !JsonSerializer.Serialize(profile with { PlanningOnlyThinking = false }).Contains("PlanningOnlyThinking"), "the connection keeps planning only; other connections are saved as before");
+        // Thinking is no longer part of a launch; files that say it still load.
+        check(JsonSerializer.Deserialize<ModelLaunchOptions>("{\"ContextTokens\":4096,\"Thinking\":false,\"PlanningOnly\":true,\"DraftModel\":\"x.gguf\"}") is { ContextTokens: 4096 }, "an older saved launch still opens");
+        var profile = JsonSerializer.Deserialize<AiEndpointProfile>("{\"Model\":\"planning-test\",\"Endpoint\":\"http://127.0.0.1:18140\",\"ManagedCapability\":0,\"PlanningOnlyThinking\":true}")!;
+        check(profile.Model == "planning-test" && !JsonSerializer.Serialize(profile).Contains("PlanningOnlyThinking"), "an older saved connection still opens and drops the retired choice");
 
         var workspace = Path.Combine(area, "thinking-workspace"); Directory.CreateDirectory(workspace);
-        async Task<ChatStub> Exercise(AiEndpointProfile p)
+        async Task<ChatStub> Exercise(string reasoning)
         {
             var stub = new ChatStub();
-            var model = new CodeLocalModel(p, "", "default", _ => { }, () => new LocalAiClient(stub));
+            var model = new CodeLocalModel(profile, "", reasoning, _ => { }, () => new LocalAiClient(stub));
             var messages = new CodeMessage[] { new("system", CodeProtocol.Instructions + "\nAccess level: Ask before changes."), new("user", "Build the requested change.") };
             await model.Next(messages, _ => { }, default);
             // A step that follows a tool result.
@@ -324,11 +319,11 @@ internal static class ModelDownloadChecks
                 new("user", CodeProtocol.ToolReceipt("list_files", Guid.NewGuid(), "Completed", "[]"))], _ => { }, default);
             return stub;
         }
-        var planning = await Exercise(profile);
-        var steps = planning.Requests.Where(r => r.Tools).ToArray();
-        check(steps.Length == 2 && steps[0].Thinking == false && steps[0].Effort == "none", "planning only: every coding step, the first one too, runs without thinking so the prompt cache holds (harness-speed §1, as on macOS)");
-        check(steps[1].Thinking == false && steps[1].Effort == "none", "planning only: a step after a tool result asks for no thinking (enable_thinking: false)");
-        var usual = await Exercise(profile with { PlanningOnlyThinking = false });
-        check(usual.Requests.Where(r => r.Tools).All(r => r.Thinking == null), "On: steps use the session's reasoning");
+        var steps = (await Exercise(CodeThinking.ForCode("auto", planning: false))).Requests.Where(r => r.Tools).ToArray();
+        check(steps.Length == 2 && steps.All(r => r.Thinking == false && r.Effort == "none"), "Auto while building: every step of the request, the first one too, runs without thinking so the prompt cache holds (harness-speed §1)");
+        var plan = (await Exercise(CodeThinking.ForCode("auto", planning: true))).Requests.Where(r => r.Tools).ToArray();
+        check(plan.Length == 2 && plan.All(r => r.Thinking == null && r.Effort == null), "Auto at Plan: every step leaves thinking to the model");
+        var high = (await Exercise(CodeThinking.ForCode("high", planning: false))).Requests.Where(r => r.Tools).ToArray();
+        check(high.Length == 2 && high.All(r => r == high[0] && r.Thinking == true), "High: every step asks for the same thinking: " + string.Join(", ", high));
     }
 }

@@ -56,7 +56,6 @@ internal sealed partial class Interactive
     {
         if (args is ["--run-due"]) return RunDue();
         Term.Start();
-        UseCodeSearch();
         var values = new Dictionary<string, string>(StringComparer.Ordinal); var flags = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < args.Length; i++)
         {
@@ -267,8 +266,8 @@ internal sealed partial class Interactive
     async Task<List<Candidate>> Candidates()
     {
         var saved = Saved();
-        // A model started by this session is a connection too, and the one for its file wins over a stale saved entry.
-        if (served is { Owner.IsRunning: true }) { saved.RemoveAll(p => p.Id == served.Profile.Id); saved.Insert(0, served.Profile); }
+        // Models this session loaded are connections too, and the one for a file wins over a stale saved entry.
+        foreach (var live in Loaded.Reverse()) { saved.RemoveAll(p => p.Id == live.Profile.Id); saved.Insert(0, live.Profile); }
         var alive = await Task.WhenAll(saved.Select(async p => { try { return await Serves(p, Secret(p)); } catch (System.Security.Cryptography.CryptographicException) { return false; } }));
         return saved.Select((p, i) => new Candidate(p, alive[i])).ToList();
     }
@@ -348,25 +347,11 @@ internal sealed partial class Interactive
             string history = record is { Jobs.Coding.Runs: > 0 } r ? $"completed {r.Jobs.Coding.Completed} of {r.Jobs.Coding.Runs} runs" : "no runs yet";
             Term.Line(Term.Paint(Term.Dim, "        " + (chips.Length > 0 ? string.Join(" · ", chips) : ModelDeclaration.NotDeclared) + " · " + history));
         }
-        Term.Line(Term.Paint(Term.Dim, "  Choose with /model NUMBER or /model NAME."));
+        Term.Line(Term.Paint(Term.Dim, "  Choose with /model NUMBER or /model NAME. /models lists the files on this computer."));
     }
-    RoleModels Models()
-    {
-        var model = new CodeLocalModel(profile!, key, session.Reasoning, value => context = value, progress: value => progress = value);
-        // The session's roles, as the app's Model roles page sets them: another connection may review or look at pages.
-        var saved = Connections();
-        CodeLocalModel Role(Guid? id)
-        {
-            if (id == null || id == profile!.Id) return model;
-            var chosen = saved.FirstOrDefault(p => p.Id == id) ?? throw new InvalidOperationException("A model role references a removed connection. Choose another with /roles.");
-            string secret;
-            try { secret = Secret(chosen); } catch (System.Security.Cryptography.CryptographicException) { secret = ""; }
-            return new CodeLocalModel(chosen, secret, session.Reasoning, _ => { }, progress: value => progress = value);
-        }
-        return new RoleModels(model, Role(session.ReviewerModel), Role(session.VisualModel), host, progress: value => progress = value,
-            traceDirectory: session.RecordModelDecisions ? Path.Combine(host, "model-decisions", session.Id.ToString("N")) : null,
-            inspectBrowserFrames: session.VisualModel.HasValue, roleLimit: session.RoleCallLimit);
-    }
+
+    /// <summary>The model one request works with, from its first step to its review.</summary>
+    SessionModel Models() => new(new CodeLocalModel(profile!, key, CodeThinking.ForCode(session), value => context = value, progress: value => progress = value), host, value => progress = value);
 
     // ---- running a request -------------------------------------------------------------------------------------
 
@@ -393,13 +378,14 @@ internal sealed partial class Interactive
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
         int shown = session.Activities.Count, first = shown, turns = session.Turns.Count;
         Exception? failure = null;
-        var engine = new CodeEngine(store, Models(), (request, token) =>
+        var model = Models();
+        var engine = new CodeEngine(store, model, (request, token) =>
         {
             var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             token.Register(() => answer.TrySetCanceled(token));
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
-        }, () => { }, error => failure = error) { ModelName = profile!.DisplayName, ComputerShots = Path.Combine(scope.Root, ".mason", "out") };
+        }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = Path.Combine(scope.Root, ".mason", "out"), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
         var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var typed = new StringBuilder(); var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
@@ -417,6 +403,16 @@ internal sealed partial class Interactive
                 {
                     Pump(printer, ref shown); Term.Status(""); Term.Cursor(true);
                     ask.Answer.TrySetResult(Approve(ask.Request, cancellation.Token));
+                    Term.Cursor(false);
+                    continue;
+                }
+                TaskCompletionSource? looking = null;
+                lock (imageAsks) if (imageAsks.Count > 0) looking = imageAsks.Dequeue();
+                if (looking != null)
+                {
+                    Pump(printer, ref shown); Term.Status(""); Term.Cursor(true);
+                    await AskForImages(model, engine, cancellation.Token);
+                    runProfile = profile!; looking.TrySetResult();
                     Term.Cursor(false);
                     continue;
                 }
@@ -449,7 +445,7 @@ internal sealed partial class Interactive
                 await Task.Delay(33);
             }
         }
-        finally { run = null; Term.Status(""); Term.Cursor(true); lock (approvals) approvals.Clear(); }
+        finally { run = null; Term.Status(""); Term.Cursor(true); lock (approvals) approvals.Clear(); lock (imageAsks) imageAsks.Clear(); }
         try { await work; } catch (OperationCanceledException) { } catch (Exception error) { failure ??= error; }
         Pump(printer, ref shown, final: true);
         ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
@@ -758,7 +754,7 @@ internal sealed partial class Interactive
     {
         int space = input.IndexOf(' ');
         string name = (space < 0 ? input : input[..space]).ToLowerInvariant(), rest = space < 0 ? "" : input[(space + 1)..].Trim();
-        // "/review changes" asks the reviewer; a bare /review stays the permission shortcut it has always been.
+        // "/review changes" reads the changes again; a bare /review stays the permission shortcut it has always been.
         if (name == "/review" && rest.Length > 0 && rest.ToLowerInvariant() is "changes" or "session") { await ReviewChanges(); return true; }
         if (name is "/read" or "/review" or "/edits" or "/auto") { rest = name[1..]; name = "/permission"; }
         string verb = rest.Split(' ', 2)[0].ToLowerInvariant(), argument = rest.Contains(' ') ? rest[(rest.IndexOf(' ') + 1)..].Trim() : "";
@@ -781,7 +777,13 @@ internal sealed partial class Interactive
                 if (verb == "delete") DeleteSession(argument); else Resume(rest);
                 return true;
             case "/model":
-                if (rest.Length == 0) await ListModels();
+                if (rest.Length == 0) { filesListed = false; await ListModels(); }
+                // After a /models listing a number means that file; a file that isn't loaded is never loaded from here.
+                else if (filesListed && int.TryParse(rest, out var file) && file >= 1 && file <= local.Length)
+                {
+                    if (LoadedFile(local[file - 1]) is { } loaded) { Use(loaded); Term.Line("  Model: " + Term.Paint(Term.Bold, ModelsPage.Name(loaded.Model))); }
+                    else Term.Line(Term.Paint(Term.Yellow, "  " + ModelsPage.Name(local[file - 1]) + " isn't loaded.") + Term.Paint(Term.Dim, $" /models start {file} loads it."));
+                }
                 else if (await SelectModel(rest)) Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName));
                 return true;
             case "/models": await ModelsCommand(rest); return true;
@@ -888,14 +890,13 @@ internal sealed partial class Interactive
             case "/remote": Lines(RemoteModelServers.Command(rest, host)); return true; // docs/design/harness-parity.md §15
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
-            case "/reasoning": Reasoning(rest); return true;
-            case "/thinking": await ThinkingCommand(rest); return true;
+            case "/thinking" or "/reasoning": Thinking(rest); return true;
             case "/fork": Fork(rest); return true;
             case "/export": Export(rest); return true;
             case "/import": Import(rest); return true;
             case "/schedule" or "/schedules": await Schedule(rest); return true;
             case "/generation": Generation(rest); return true;
-            case "/roles" or "/role": await Roles(rest); return true;
+            case "/roles" or "/role": Term.Line("  Mason uses one model. Pick it with /model."); return true;
             // /task start is the same background start as /bg: its own worktree by default.
             case "/task" or "/tasks" when rest.TrimStart().StartsWith("start ", StringComparison.OrdinalIgnoreCase): await StartBackground(new LocalTasks(host), rest.TrimStart()[6..].Trim()); return true;
             case "/task" or "/tasks": TaskCommand(rest); return true;
@@ -907,7 +908,6 @@ internal sealed partial class Interactive
             case "/design" or "/designs": await Design(rest); return true;
             case "/window" or "/windows": Window(rest); return true;
             case "/computer": Computer(rest); return true;
-            case "/embeddings": await Embeddings(rest); return true;
         }
         if (CodeCustomization.Expand(CodeCustomization.Commands(host, scope.Root), input) != null) return null;
         Term.Line(Term.Paint(Term.Yellow, "  Unknown command " + name + ".") + Term.Paint(Term.Dim, " /help lists them."));
@@ -947,21 +947,28 @@ internal sealed partial class Interactive
         [
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
-            ("/model [number|name]", "List running and saved connections, or switch model"),
+            ("/model [number|name]", "List running and saved connections, or use a loaded or connected model"),
             ("/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"),
-            ("/models", "Running model, jobs and local library · list, all, connections"),
-            ("/models library [JOB] [--page N]", "Filter by code, pages, search or other"),
-            ("/models picks [smallest] [--page N]", "Browse recommendations for this computer"),
-            ("/models tests [--page N]", "Compare local coding test results"),
-            ("/models test [NUMBER|NAME]", "Run the coding test on a local model"),
-            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --thinking off|on|planning, --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
-            ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
-            ("/models stop", "Stop the model this session started"),
+            ("/models", "The model in use, other loaded models and the files on this computer"),
+            ("/models start NUMBER|NAME [16k] [cpu]", "Load a model and stop the one in use; a size skips the picker"),
+            ("/models start NUMBER --alongside", "Load a model and keep the others; /model switches at once"),
+            ("/models stop [NAME]", "Unload the model in use, or the named one"),
+            ("/models library [--images] [--page N]", "Six files at a time, or only those that read images"),
+            ("/models folders", "List folders and whether the usual places are scanned"),
+            ("/models folders add|remove PATH", "Start or stop looking in a folder"),
+            ("/models folders common on|off", "Look in the usual places or not"),
+            ("/models folders downloads PATH", "Where new downloads go"),
+            ("/models picks [smallest] [--page N]", "Suggested downloads for this computer"),
+            ("/models tests [--page N]", "Coding test results"),
+            ("/models test [NUMBER|NAME]", "Run the coding test on a model"),
+            ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
             ("/models search TEXT", "Search Hugging Face"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
             ("/models pause|resume|cancel [NAME]", "Pause a download, resume it from its partial file, or cancel it"),
-            ("/thinking off|on|planning", "How the model thinks: Off, On for planning only, or On"),
-            ("/models setup", "Suggest coding models that fit this computer and download one"),
+            ("/thinking auto|off|low|medium|high", "How much the model thinks in this session (/reasoning does the same)"),
+
+            ("/models setup", "Suggest models that fit this computer and download one"),
+            ("/models connections [add URL]", "Show local model servers, or save one"),
             ("/models runtime", "Install or update llama.cpp for this computer's GPU"),
             ("/files [text]", "The project's files as a tree, or the ones matching text; @path in a request attaches one"),
             ("/files show PATH|N [line]", "Print a file with line numbers"),

@@ -9,7 +9,6 @@ public sealed record ModelLocation(string Name, string Path, bool Custom = false
 }
 public sealed record LocalModel(string Name, string Path, string Source, string Format, string Task, long Bytes, string Support)
 {
-    public string? AdapterPath {get;init;}
     /// <summary>GGUF general.architecture or Transformers model_type.</summary>
     public string Architecture {get;init;}="";
     /// <summary>GGUF general.file_type as llama.cpp names it ("IQ1_S", "Q4_K_M"); null when not declared.</summary>
@@ -17,10 +16,10 @@ public sealed record LocalModel(string Name, string Path, string Source, string 
     /// <summary>GGUF general.parameter_count; null when the converter did not write it (never estimated).</summary>
     public long? Parameters {get;init;}
     AgentRole? role;
-    /// <summary>The job this file can do for the agent. Older saved launch recipes predate roles.</summary>
+    /// <summary>What kind of file it is.</summary>
     public AgentRole Role {get=>role??Task switch{"Chat"=>AgentRole.Implementer,"Embeddings"=>AgentRole.CodeSearch,"Reranking"=>AgentRole.Reranker,"Draft"=>AgentRole.Draft,"Adapter"=>AgentRole.Adapter,"Projector"=>AgentRole.Projector,_=>AgentRole.NotUsed};init=>role=value;}
-    /// <summary>Tasks Mason can serve on its own: chat for agent roles, plus embeddings and reranking for code search.</summary>
-    public bool Launchable => Task is "Chat" or "Embeddings" or "Reranking";
+    /// <summary>Mason runs chat models. Every other file stays listed, and <see cref="Support"/> says why it doesn't run.</summary>
+    public bool Launchable => Task == "Chat";
     public static string TaskFor(AgentRole role) => role switch { AgentRole.Implementer or AgentRole.Vision => "Chat", AgentRole.CodeSearch => "Embeddings", AgentRole.Reranker => "Reranking", AgentRole.Draft => "Draft", AgentRole.Adapter => "Adapter", AgentRole.Projector => "Projector", _ => "Inventory only" };
     public string Size => Bytes >= 1L << 30 ? $"{Bytes / (double)(1L << 30):0.0} GiB" : Bytes>=1L<<20?$"{Bytes / 1048576d:0.0} MiB":$"{Bytes:N0} B";
     public override string ToString() => $"{Name}\n{Task} · {Format} · {Size} · {Source}\n{Support}";
@@ -141,12 +140,12 @@ public static partial class ModelDiscovery
 
         void AddGguf(string path, string source, string name)
         {
-            using var stream = File.OpenRead(path); Span<byte> magic = stackalloc byte[4];
-            if (stream.Read(magic) != 4 || !magic.SequenceEqual("GGUF"u8)) return;
-            var resolved = new FileInfo(path).ResolveLinkTarget(true)?.FullName ?? path;
             var split = SplitPattern().Match(name);
             // llama.cpp loads every shard from the first one; later shards are part of that entry.
-            if (split.Success && split.Groups[1].Value != "00001") return;
+            if (split.Success && split.Groups[1].Value != "00001" && File.Exists(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path)!, name[..split.Index] + "-00001-of-" + split.Groups[2].Value + ".gguf"))) return;
+            using var stream = File.OpenRead(path); Span<byte> magic = stackalloc byte[4];
+            if (stream.Read(magic) != 4 || !magic.SequenceEqual("GGUF"u8)) { models.TryAdd(path, new(name, path, source, "GGUF", "Inventory only", stream.Length, "Not a readable model file · the download may be incomplete.")); return; }
+            var resolved = new FileInfo(path).ResolveLinkTarget(true)?.FullName ?? path;
             long bytes = stream.Length;
             if (split.Success)
             {
@@ -160,12 +159,12 @@ public static partial class ModelDiscovery
             if (role == AgentRole.Implementer && System.IO.Path.GetDirectoryName(path) is { } dir && Directory.EnumerateFiles(dir, "*mmproj*.gguf").Any()) role = AgentRole.Vision;
             string support = role switch
             {
-                AgentRole.CodeSearch => "Embeddings model · serve it to power the agent's semantic code search.",
-                AgentRole.Reranker => "Reranker · serve it to reorder the agent's code search results.",
-                AgentRole.Draft => "Draft model · choose it when starting a larger model of the same family for faster turns.",
-                AgentRole.Adapter => "LoRA adapter · choose it when starting its base model.",
-                AgentRole.Projector => "Vision projector · loaded automatically with a chat model in this folder.",
-                AgentRole.Vision => "Chat with image input · llama.cpp loads the projector in this folder.",
+                AgentRole.CodeSearch => "Embeddings model · it turns text into numbers and can't chat.",
+                AgentRole.Reranker => "Reranker · it scores search results and can't chat.",
+                AgentRole.Draft => "Draft model · a helper file for a larger model. It can't run on its own.",
+                AgentRole.Adapter => "LoRA adapter · an add-on for another model. It can't run on its own.",
+                AgentRole.Projector => "Image reader · loaded with the chat model in this folder.",
+                AgentRole.Vision => "Chat model · reads images with the image reader in this folder.",
                 _ => split.Success ? "Split GGUF · llama.cpp loads all shards from the first file." : "Chat model · runs in llama.cpp."
             };
             models.TryAdd(resolved, new(name, path, source, "GGUF", LocalModel.TaskFor(role), bytes, support) { Role = role, Architecture = header?.Architecture ?? "", FileType = header?.FileType, Parameters = header?.Parameters });
@@ -192,9 +191,9 @@ public static partial class ModelDiscovery
             { support=textSupport; if(textSupport.StartsWith("Python ·"))task="Chat"; }
             else support = role switch
             {
-                AgentRole.CodeSearch or AgentRole.Reranker => "Mason serves embeddings and rerankers through llama.cpp. Download a GGUF build of this model.",
+                AgentRole.CodeSearch or AgentRole.Reranker => "Embeddings or reranking model · it can't chat.",
                 AgentRole.Implementer => $"No local Transformers adapter for “{type}”. Download a GGUF build of this model to run it in llama.cpp.",
-                AgentRole.NotUsed => $"{type} ({architectureNames}) isn't a chat, embedding or reranking model, so the agent doesn't use it.",
+                AgentRole.NotUsed => $"{type} ({architectureNames}) isn't a chat model.",
                 _ => "The configuration doesn't declare an architecture."
             };
             var quantization=ModelAdapters.Quantization(root);
@@ -209,7 +208,7 @@ public static partial class ModelDiscovery
             var baseModel = config.RootElement.TryGetProperty("base_model_name_or_path", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() ?? "" : "";
             var weights = Directory.EnumerateFiles(folder, "adapter_model.*").ToArray(); if (weights.Length == 0) return;
             models.TryAdd(folder, new(new DirectoryInfo(folder).Name, folder, source, "LoRA · safetensors", "Adapter", weights.Sum(FileLength),
-                "LoRA adapter" + (baseModel.Length > 0 ? " for " + baseModel : "") + " · choose it when starting the base model with the Transformers runtime.") { Role = AgentRole.Adapter });
+                "LoRA adapter" + (baseModel.Length > 0 ? " for " + baseModel : "") + " · an add-on that can't run on its own.") { Role = AgentRole.Adapter });
         }
         void AddOllama(string manifestPath, string root)
         {

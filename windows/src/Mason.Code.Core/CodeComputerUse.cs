@@ -76,7 +76,7 @@ public static class CodeComputerUse
                                 answerCheck=new{verdict=verdict.Verdict,reason=verdict.Reason,judge=judgeName};
                             }catch(Exception e) when(e is not OperationCanceledException){answerCheck=new{verdict="unsure",reason="The answer could not be checked: "+e.Message,judge=judgeName};}
                         }
-                        else answerCheck=new{verdict="unsure",reason="No model that reads images is set, so the answer was not checked against the page.",judge=""};
+                        else answerCheck=new{verdict="unsure",reason="The model in use can't read images, so the answer was not checked against the page.",judge=""};
                         return JsonSerializer.Serialize(new{trace,observed=observation,summary=next.Value,answer_check=answerCheck,screenshot});
                     }
                     if(next.Op=="reload")await page.ReloadAsync();

@@ -84,7 +84,7 @@ as `create_file`, `replace_file`, `search_text` are already accepted but not off
 - An accepted-but-not-offered call runs exactly as the offered tool would, and its step line uses the offered name.
   `apply_patch` stays fully supported for models that write patches (Codex-trained); it is just not in the list.
 - Approval rules saved under an old name keep working (they already map to the current name).
-- `semantic_search`, `ask_user`, `update_plan`, `request_access`, `suggest_note`, `finish`, `enable_tools` and the
+- `ask_user`, `update_plan`, `request_access`, `suggest_note`, `finish`, `enable_tools` and the
   optional groups (jobs, terminals, MCP, web, documentation, workflows, computer use) are unchanged.
 - Computer use keeps `computer` + `app_find` + `app_act` + `request_app_access` as specced: `app_find` is how a
   small model finds a control by name.

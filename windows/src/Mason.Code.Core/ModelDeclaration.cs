@@ -268,11 +268,6 @@ public sealed record ModelDeclaration
         return shown.Length == 0 ? null : "Card: " + string.Join(", ", shown);
     }
 
-    /// <summary>A job the card says the model is for that is not coding (OCR, speech), or null.</summary>
-    /// <summary>The "Agent use" label: a declared non-coding specialty wins over the role ("OCR · reads images").</summary>
-    public static string UseLabel(string roleLabel, string? specialty, bool readsImages) =>
-        specialty == null ? roleLabel : specialty + (readsImages ? " · reads images" : "");
-
     public static string? Specialty(string pipelineTag, IEnumerable<string> tags)
     {
         foreach (var tag in tags)

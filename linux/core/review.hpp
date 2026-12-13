@@ -1,11 +1,11 @@
-// A reviewing model's read of what a session changed (/review changes and the optional reviewer role).
+// An independent read of what a session changed, by the model in use in a context of its own (/review changes).
 #pragma once
 #include "model.hpp"
 #include "planning.hpp"
 
 namespace mason {
 
-/// What a reviewing model found in a change, kept only when it points at a real line.
+/// What a review found in a change, kept only when it points at a real line.
 struct ReviewFindings {
     std::vector<ReviewComment> comments;
     int dropped = 0;  ///< Findings whose quoted evidence was not on the line they named; they are not shown as fact.

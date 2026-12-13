@@ -168,17 +168,26 @@ public enum DesignRender {
         return view
     }
 
-    /// A picture of an address at a window size and scale, or nil when the browser made none.
+    /// A picture of an address at a window size and scale, or nil when the browser made none. A headless browser on
+    /// macOS sometimes hangs before it takes the picture, so a stuck one is stopped early and tried again with a clean
+    /// profile. The last try gets longer, for a page that is only slow.
     static func screenshot(browser: String, address: String, width: Int, height: Int, scale: Int) async -> Data? {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mason-design-" + UUID().uuidString)
         defer { BrowserCheck.removeIfPresent(folder) }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let picture = folder.appendingPathComponent("frame.png")
-        for attempt in 0..<2 {
-            await run(browser: browser, arguments: frameArguments(profile: folder.appendingPathComponent("profile"), width: width, height: height, scale: scale, realTime: attempt > 0) + ["--screenshot=" + picture.path, address])
+        for (attempt, seconds) in [15.0, 15, 15, 40].enumerated() where !Task.isCancelled {
+            let profile = folder.appendingPathComponent("profile-\(attempt)")
+            await run(browser: browser, arguments: frameArguments(profile: profile, width: width, height: height, scale: scale, realTime: attempt % 2 > 0) + ["--screenshot=" + picture.path, address], seconds: seconds) { wholePNG(picture) }
             if let data = try? Data(contentsOf: picture), !data.isEmpty { return data }
         }
         return nil
+    }
+
+    /// Whether a PNG has been written to its end.
+    static func wholePNG(_ file: URL) -> Bool {
+        guard let data = try? Data(contentsOf: file), data.count > 24 else { return false }
+        return data.suffix(8) == Data([0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82])
     }
 
     static func frameArguments(profile: URL, width: Int, height: Int, scale: Int, realTime: Bool = false) -> [String] {
@@ -187,15 +196,15 @@ public enum DesignRender {
         return arguments + ["--window-size=\(max(1, width)),\(max(1, height))", "--force-device-scale-factor=\(scale)", "--hide-scrollbars"]
     }
 
-    /// One browser run that writes a file, stopped after 40 seconds.
-    static func run(browser: String, arguments: [String]) async {
+    /// One browser run that writes a file, stopped when the file is `done` or after `seconds`.
+    static func run(browser: String, arguments: [String], seconds: Double = 40, done: () -> Bool = { false }) async {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: browser)
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return }
-        let deadline = Date().addingTimeInterval(40)
-        while process.isRunning, Date() < deadline, !Task.isCancelled { try? await Task.sleep(nanoseconds: 100_000_000) }
+        let deadline = Date().addingTimeInterval(seconds)
+        while process.isRunning, Date() < deadline, !Task.isCancelled, !done() { try? await Task.sleep(nanoseconds: 100_000_000) }
         if process.isRunning {
             process.terminate()
             try? await Task.sleep(nanoseconds: 500_000_000)

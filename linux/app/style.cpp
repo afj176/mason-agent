@@ -202,13 +202,12 @@ window.background { font-size: 13px; }
 headerbar.title-bar { min-height: 40px; box-shadow: none; border-bottom: 1px solid @mason_seam; }
 headerbar.title-bar .brand-title { font-weight: 600; font-size: 13px; }
 button.header-icon { min-width: 28px; min-height: 28px; padding: 0; border-radius: 6px; }
-button.model-chip-button { min-height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: normal; box-shadow: none;
+menubutton.model-chip-button > button { min-height: 24px; border: 1px solid @mason_seam; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: normal; box-shadow: none;
   background: alpha(@view_fg_color, 0.05); color: @mason_muted; }
 .model-dot, .nav-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @mason_muted; }
 .model-dot.dot-ready { background: @success_color; }
 .model-dot.dot-loading { background: transparent; border: 1.5px solid @accent_bg_color; min-width: 3px; min-height: 3px; }
-.model-dot.dot-warming { background: @warning_color; }
-button.model-chip-button.chip-failed { background: alpha(@error_color, 0.12); color: @error_color; }
+menubutton.model-chip-button.chip-failed > button { background: alpha(@error_color, 0.12); color: @error_color; }
 menubutton.why-button > button { min-height: 26px; padding: 0 6px; font-size: 12px; font-weight: normal; color: @error_color; }
 .held-row { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 10px 12px; }
 .held-note { font-size: 13px; color: @mason_muted; }
@@ -220,7 +219,7 @@ menubutton.why-button > button { min-height: 26px; padding: 0 6px; font-size: 12
 .sidebar-pane list.navigation-sidebar { padding: 0; margin: 0; }
 .sidebar-pane list.navigation-sidebar > row { min-height: 30px; padding: 0 10px; margin: 1px 0; border-radius: 6px; }
 .sidebar-pane list.navigation-sidebar > row:hover { background: alpha(@view_fg_color, 0.05); }
-.sidebar-pane list.navigation-sidebar > row:selected { background: alpha(@view_fg_color, 0.09); color: @window_fg_color; font-weight: 500; }
+.sidebar-pane list.navigation-sidebar > row:selected, .sidebar-pane list.navigation-sidebar > row.nav-current { background: alpha(@view_fg_color, 0.09); color: @window_fg_color; font-weight: 500; }
 .sidebar-pane .session-list > row:not(:selected) .item-row label { color: @mason_muted; }
 .sidebar-pane row.new-session-row { min-height: 32px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; font-weight: 500; margin-bottom: 4px; }
 .nav-accel { font-size: 11px; color: @mason_muted; }
@@ -311,6 +310,7 @@ menubutton.composer-icon > button, button.composer-icon { min-width: 28px; min-h
 .segmented > button.segment { min-height: 24px; padding: 0 10px; border-radius: 5px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 .segmented > button.segment:checked { background: @card_bg_color; color: @window_fg_color; font-weight: 500; box-shadow: 0 1px 1px alpha(black, 0.06); }
 menubutton.composer-chip > button, button.composer-chip { min-height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
+menubutton.thinking-chip > button { min-height: 26px; border: 1px solid @mason_seam; }
 menubutton.composer-chip > button:hover, button.composer-chip:hover { background: alpha(@view_fg_color, 0.05); }
 .context-count { font-size: 11px; color: @mason_muted; }
 button.send-square { min-width: 28px; min-height: 28px; padding: 0; border-radius: 7px; }

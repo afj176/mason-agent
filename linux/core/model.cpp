@@ -844,6 +844,8 @@ OpenAIClient::OpenAIClient(ModelEndpoint endpoint) : endpoint_(std::move(endpoin
     extra_body_ = generation::body(endpoint_);
 }
 
+void OpenAIClient::use(ModelEndpoint endpoint) { *this = OpenAIClient(std::move(endpoint)); }
+
 ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                                   const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) {
     StreamSink sink;
@@ -892,7 +894,8 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     json body = {{"model", endpoint_.model}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"messages", wire}};
     // What a caller asked for beyond the usual: an output limit, a reasoning level.
     for (auto field = extra_body_.begin(); field != extra_body_.end(); ++field) body[field.key()] = field.value();
-    // On for planning only: this request alone says whether the model thinks. llama.cpp hands chat_template_kwargs to
+    for (auto field = thinking_.begin(); field != thinking_.end(); ++field) body[field.key()] = field.value();
+    // Auto: this request alone says whether the model thinks. llama.cpp hands chat_template_kwargs to
     // the chat template for this request (enable_thinking), so the server is never restarted for it.
     // A planning call is Mason's own planning (PlanningCall) and every request that does not answer a tool result (the
     // first call of a request, a call after Mason handed back a failed check); one whose last message is a tool result

@@ -9,9 +9,10 @@ import FoundationNetworking
 // Models on this computer: the files, the llama.cpp runtime that runs them, and a server process for one of them.
 
 public struct LocalModel: Equatable, Identifiable {
-    public enum Role: String { case coding, vision, projector, draft, embeddings, reranker }
+    public enum Role: String { case coding, vision, projector, draft, embeddings, reranker, other }
     public static let draftExplanation = "This draft model needs a matching main model for speculative decoding. Mason can't run it on its own."
     private let requiresTargetModel: Bool
+    private let notChat: Bool
     public let name: String
     public let path: String
     public let bytes: Int64
@@ -22,17 +23,19 @@ public struct LocalModel: Equatable, Identifiable {
     /// How finely the weights are stored, read from the file's header during the library scan (off the main thread),
     /// so the Library, picker and model page do not read the file while drawing.
     public var precision: ModelPrecision?
-    /// "Q4_K_M · 4.8 bits/weight", or the name's quantisation when the header said nothing.
-    public var precisionLabel: String { precision?.label ?? quantization }
     public init(name: String, path: String, bytes: Int64, source: String, transformers: Bool = false) {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
-        requiresTargetModel = !transformers && ModelMemory.ggufProfile(at: path).requiresTargetModel
+        let header = transformers ? nil : ModelMemory.ggufProfile(at: path)
+        requiresTargetModel = header?.requiresTargetModel == true
+        // A header that names another kind of network, or a file too small to hold any weights.
+        notChat = header?.notChat == true || (!transformers && bytes > 0 && bytes <= 1_000_000)
     }
 
     public var role: Role {
         if transformers { return .coding }
         if requiresTargetModel { return .draft }
         if let role = Self.nonChatRole(name) { return role }
+        if notChat { return .other }
         return projector != nil ? .vision : .coding
     }
     /// Exclude known non-chat IDs during server discovery without looking for files beside them.
@@ -48,30 +51,31 @@ public struct LocalModel: Equatable, Identifiable {
     public var projector: URL? { transformers ? nil : Projector.find(for: path) }
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     public var verdict: String {
-        if transformers { return "Coding agent · Transformers weights · runs through Python with PyTorch" }
+        if transformers { return "Transformers weights · runs through Python with PyTorch" }
         switch role {
-        case .coding: return "Coding agent · runs in llama.cpp as a chat model"
-        case .vision: return "Coding agent · vision · runs in llama.cpp with its projector"
+        case .coding: return "Runs in llama.cpp as a chat model"
+        case .vision: return "Runs in llama.cpp and reads images with its companion file"
         case .projector: return "Vision companion file · loaded with the chat model beside it"
         case .draft: return Self.draftExplanation
-        case .embeddings: return "Code search · embeddings · not started from mason yet"
-        case .reranker: return "Code search · reranker · not started from mason yet"
+        case .embeddings: return "Turns text into numbers for search. It can't chat or write code, so Mason doesn't run it."
+        case .reranker: return "Sorts search results. It can't chat or write code, so Mason doesn't run it."
+        case .other: return "This file isn't a chat model, so Mason can't run it."
         }
+    }
+    /// Why Mason can't run this file by itself; nil for a model it can.
+    public var cannotRun: String? {
+        if startable { return nil }
+        return role == .projector ? "Lets the model beside it read images. Mason loads it with that model." : verdict
+    }
+    /// The name without its quantisation, which is shown beside it.
+    public var displayName: String {
+        guard !quantization.isEmpty, let range = name.range(of: quantization, options: [.caseInsensitive, .backwards]) else { return name }
+        let trimmed = (name[..<range.lowerBound] + name[range.upperBound...].drop { "-_. ".contains($0) }).trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
+        return trimmed.isEmpty ? name : trimmed
     }
     public var startable: Bool { role == .coding || role == .vision }
     public var size: String { ByteText.size(bytes) }
 
-    /// What the model is for, in a few words: the start of `verdict`.
-    public var roleLabel: String {
-        switch role {
-        case .coding: return "Coding agent"
-        case .vision: return "Coding agent · vision"
-        case .projector: return "Vision companion"
-        case .draft: return "Draft model"
-        case .embeddings: return "Code search · embeddings"
-        case .reranker: return "Code search · reranker"
-        }
-    }
     /// The Hugging Face repository the files came from, when that is known: a Mason download (Models/org--name) or
     /// the Hugging Face cache (models--org--name).
     public var repository: String? {
@@ -131,9 +135,22 @@ public enum ByteText {
 }
 
 public enum ModelLibrary {
-    public static var downloadFolder: URL { DataHome.url.appendingPathComponent("Models") }
+    /// The room left on the disk a folder is on, or nil when it can't be read.
+    public static func freeSpace(_ folder: URL) -> Int64? {
+        var place = folder
+        while !FileManager.default.fileExists(atPath: place.path), place.path != "/" { place.deleteLastPathComponent() }
+        return ((try? FileManager.default.attributesOfFileSystem(forPath: place.path))?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
 
-    /// Folders where GGUF files usually are: Mason's own downloads, the Hugging Face cache, LM Studio and llama.cpp's cache.
+    public static var downloadFolder: URL {
+        if let path = LibraryPlaces.load().destination, path.hasPrefix("/") { return URL(fileURLWithPath: path) }
+        return DataHome.url.appendingPathComponent("Models")
+    }
+
+    /// Where models usually are, for the switch on Files and folders.
+    public static let usualPlaces = "Hugging Face, LM Studio, Ollama, llama.cpp, Unsloth, ComfyUI"
+
+    /// Mason's own downloads, the usual places when they are switched on, then the folders the user added.
     public static func commonFolders() -> [(name: String, url: URL)] {
         let home = URL(fileURLWithPath: NSHomeDirectory())
         var folders: [(String, URL)] = [
@@ -143,11 +160,19 @@ public enum ModelLibrary {
             ("LM Studio", home.appendingPathComponent(".cache/lm-studio/models")),
             ("llama.cpp cache", home.appendingPathComponent("Library/Caches/llama.cpp")),
             ("llama.cpp cache", home.appendingPathComponent(".cache/llama.cpp")),
+            ("Ollama", ProcessInfo.processInfo.environment["OLLAMA_MODELS"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".ollama/models")),
+            ("Unsloth", home.appendingPathComponent(".unsloth/models")),
+            ("Unsloth", home.appendingPathComponent(".unsloth/studio/models")),
+            ("ComfyUI", home.appendingPathComponent("ComfyUI/models")),
+            ("ComfyUI", home.appendingPathComponent("Documents/ComfyUI/models")),
             ("Models folder", home.appendingPathComponent("models")),
         ]
         if let cache = ProcessInfo.processInfo.environment["HF_HOME"] { folders.append(("Hugging Face cache", URL(fileURLWithPath: cache).appendingPathComponent("hub"))) }
-        // Folders and drives the user added on the Library tab, named by their folder.
-        for added in LibraryPlaces.load().folders { folders.append((URL(fileURLWithPath: added).lastPathComponent, URL(fileURLWithPath: added))) }
+        // Folders and drives the user added, named by their folder.
+        let places = LibraryPlaces.load()
+        if !places.includeCommon { folders.removeSubrange(1...) }
+        for old in places.previousDownloads { folders.append(("Previous downloads", URL(fileURLWithPath: old))) }
+        for added in places.folders { folders.append((URL(fileURLWithPath: added).lastPathComponent, URL(fileURLWithPath: added))) }
         return folders
     }
 
@@ -168,9 +193,10 @@ public enum ModelLibrary {
 
     /// The models in the folders: one walk of each folder finds GGUF files and Transformers folders, and a file seen
     /// before with the same size and modified time is not looked at again (harness-speed.md §9).
-    public static func scan(_ folders: [(name: String, url: URL)] = commonFolders(), limit: Int = 400) -> [LocalModel] {
+    public static func scan(_ folders: [(name: String, url: URL)] = commonFolders(), limit: Int = 20_000) -> [LocalModel] {
         var found: [String: LocalModel] = [:]
         for (name, root) in folders where FileManager.default.fileExists(atPath: root.path) {
+            for model in ollama(root, source: name) { found[URL(fileURLWithPath: model.path).resolvingSymlinksInPath().path] = model }
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsPackageDescendants]) else { continue }
             for case let file as URL in walker where found.count < limit {
                 if file.pathExtension.lowercased() == "gguf" {
@@ -179,7 +205,7 @@ public enum ModelLibrary {
                     // The Hugging Face cache stores files as links to blobs; follow them to the real size and identity.
                     let real = file.resolvingSymlinksInPath()
                     let attributes = try? FileManager.default.attributesOfItem(atPath: real.path)
-                    guard let size = attributes?[.size] as? NSNumber, size.int64Value > 1_000_000 else { continue }
+                    guard let size = attributes?[.size] as? NSNumber, size.int64Value > 0 else { continue }
                     let model = remembered(fileKey(file.path, attributes) + "|" + name) {
                         let parts = ModelMemory.parts(of: file)
                         let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
@@ -201,9 +227,33 @@ public enum ModelLibrary {
                 }
             }
         }
-        // Files the user removed from the library stay on disk and are not listed.
-        let hidden = Set(LibraryPlaces.load().hidden)
-        return found.values.filter { !hidden.contains($0.path) }.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
+        return found.values.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
+    }
+}
+
+extension ModelLibrary {
+    /// Ollama keeps weights as blobs without an extension and names them in manifests/HOST/OWNER/NAME/TAG.
+    static func ollama(_ root: URL, source: String) -> [LocalModel] {
+        let manifests = root.appendingPathComponent("manifests")
+        guard FileManager.default.fileExists(atPath: manifests.path), let walker = FileManager.default.enumerator(at: manifests, includingPropertiesForKeys: [.fileSizeKey]) else { return [] }
+        var models: [LocalModel] = []
+        for case let file as URL in walker {
+            guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0, size <= 1_048_576, let data = try? Data(contentsOf: file),
+                  let layers = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["layers"] as? [[String: Any]] else { continue }
+            for layer in layers where layer["mediaType"] as? String == "application/vnd.ollama.image.model" {
+                guard let digest = layer["digest"] as? String, digest.range(of: #"^sha256:[0-9a-f]{64}$"#, options: .regularExpression) != nil else { continue }
+                let blob = root.appendingPathComponent("blobs").appendingPathComponent(digest.replacingOccurrences(of: ":", with: "-"))
+                let attributes = try? FileManager.default.attributesOfItem(atPath: blob.resolvingSymlinksInPath().path)
+                guard let bytes = (attributes?[.size] as? NSNumber)?.int64Value, bytes > 0 else { continue }
+                let name = file.deletingLastPathComponent().lastPathComponent + ":" + file.lastPathComponent
+                if let model = remembered(fileKey(blob.path, attributes) + "|" + name, {
+                    var made = LocalModel(name: name, path: blob.path, bytes: bytes, source: source)
+                    made.precision = ModelPrecision.of(made)
+                    return made
+                }) { models.append(model) }
+            }
+        }
+        return models
     }
 }
 
@@ -236,6 +286,8 @@ public enum MemoryFit {
     public static var budgetBytes: Int64 {
         budget(physical: ProcessInfo.processInfo.physicalMemory, available: availableMemory())
     }
+    /// What models may use on this Mac with nothing else open.
+    public static var ceilingBytes: Int64 { budget(physical: ProcessInfo.processInfo.physicalMemory, available: nil) }
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
@@ -363,6 +415,9 @@ public enum Projector {
 /// One llama-server process owned by this app or command line session. It stops when `stop` is called or the owner exits.
 public final class ModelServer {
     public private(set) var cache = CachePlan()
+    public private(set) var cpuOnly = false
+    /// The memory it took once it had loaded, when that could be read.
+    public private(set) var measuredBytes: Int64?
     public let model: LocalModel
     public let endpoint: ModelEndpoint
     public let context: Int
@@ -449,12 +504,11 @@ public final class ModelServer {
     /// Progress carries the last log line while it loads. `stage` reports inspect (the file, its architecture against
     /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
     /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
-    /// `thinking` nil starts the model the way it was last set (model-thinking.json); a mode given is saved for it.
-    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, cache requested: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void = { _ in },
+    /// Thinking is always available: each session says with its requests how much it wants (ThinkingLevel).
+    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, cache requested: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path)
         var size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
-        let thinking = chosen ?? ModelThinking.saved(file: model.path)
         let cache = cpuOnly || model.transformers ? CachePlan() : requested
         if cache != CachePlan() && !cache.valid(ModelMemory.read(model).blocks) { throw MasonError("Invalid KV cache or GPU layer count.") }
         let history = FitObservation.file(model, runtime: runtime, cpu: cpuOnly, cache: cache)
@@ -462,13 +516,13 @@ public final class ModelServer {
         var didNotFit: Int?
         while true {
             do {
-                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, thinking: thinking, cache: cache, stage: stage, progress: progress)
-                server.cache = cache
+                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, stage: stage, progress: progress)
+                server.cache = cache; server.cpuOnly = cpuOnly
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
-                if let chosen { try? ModelThinking.save(chosen, file: model.path) }
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
                 let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
+                server.measuredBytes = measured.map { Int64($0 * ModelMemory.gib) }
                 FitObservation.save(history, tokens: server.context, gib: measured)
                 ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measured)
                 if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
@@ -487,7 +541,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: ModelThinking = .on, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
@@ -516,7 +570,6 @@ public final class ModelServer {
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : cache.layers > 0 ? String(cache.layers) : "999"]
         arguments += cache.arguments
-        arguments += serverThinkingArguments(thinking)
         arguments += batchArguments(cpuOnly: cpuOnly)
         // A started model with a projector reads pictures (run-fixes.md §4).
         if model.role == .vision, let projector = model.projector { arguments += ["--mmproj", projector.path] }
@@ -559,12 +612,6 @@ public final class ModelServer {
         ["-b", "2048", "-ub", String(microBatch(cpuOnly: cpuOnly)), "--cache-reuse", "256"]
     }
     public static func microBatch(cpuOnly: Bool) -> Int { cpuOnly ? 512 : 1024 }
-
-    /// The llama-server arguments for a thinking mode. Off gives the model no thinking budget. On and On for planning
-    /// only leave thinking available; planning only turns it off per request on tool-call steps (ModelThinking.apply).
-    static func serverThinkingArguments(_ thinking: ModelThinking) -> [String] {
-        thinking == .off ? ["--reasoning-budget", "0"] : []
-    }
 
     /// Serves a folder of Transformers weights with the Python program that ships with Mason. Loading large weights can
     /// take minutes, so this waits up to fifteen.
@@ -623,7 +670,7 @@ public final class ModelServer {
 
 /// Local OpenAI-compatible servers that are already running: llama.cpp, LM Studio, Ollama and Mason's own.
 public enum LocalServers {
-    public static let ports: [(name: String, port: Int)] = [("llama.cpp", 8080), ("LM Studio", 1234), ("Ollama", 11434)] + (18310..<18320).map { ("Mason", $0) }
+    public static let ports: [(name: String, port: Int)] = [("llama.cpp", 8080), ("LM Studio", 1234), ("Ollama", 11434)] + ModelServer.ports.map { ("Mason", $0) }
 
     public static func detect() async -> [(name: String, endpoint: ModelEndpoint)] {
         await withTaskGroup(of: [(Int, String, ModelEndpoint)].self) { group in
@@ -632,7 +679,7 @@ public enum LocalServers {
                     let url = "http://127.0.0.1:\(server.port)/"
                     // A closed port is skipped before any HTTP request.
                     guard PortCheck.listening(server.port) else { return [] }
-                    return (await OpenAIClient.models(at: url, timeout: 0.8) ?? []).prefix(8).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
+                    return (await OpenAIClient.models(at: url, timeout: 0.8) ?? []).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
                 }
             }
             var all: [(Int, String, ModelEndpoint)] = []

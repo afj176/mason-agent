@@ -92,6 +92,8 @@ def exercise(binary, server, mode, models, expected, *, after_first=None, resume
 def exercise_models(binary, server):
     """Paging and selection must work offline without loading a model or sending a prompt."""
     with tempfile.TemporaryDirectory() as tmp:
+        if os.name == "nt":
+            tmp = Path(tmp).resolve()  # GitHub's runner has a short name (RUNNER~1) here; mason prints the long one
         profile = Path(tmp) / "profile"
         models = profile / "Models"
         models.mkdir(parents=True)
@@ -102,8 +104,17 @@ def exercise_models(binary, server):
                 file.write(b"GGUF\x03" + bytes(19))
                 file.truncate(2 * 1024 * 1024)
         server.models, server.requests, server.after_first = ["inkling"], [], None
-        commands = ["/models", "/models library code --page 2", "/models tests --page 2",
-                    "/models tests --page 0", "/models test Qwen2.5-Coder-Workspace", "/exit"]
+        extra = Path(tmp) / "External models"
+        destination = Path(tmp) / "New downloads"
+        extra.mkdir()
+        destination.mkdir()
+        sentinel = extra / "keep.txt"
+        sentinel.write_text("keep")
+        commands = ["/models", "/models library --page 2", "/roles", "/models tests --page 2",
+                    "/models tests --page 0", "/models test Qwen2.5-Coder-Workspace",
+                    f"/models folders add {extra}", "/models folders common off",
+                    f"/models folders remove {extra}", f"/models folders downloads {destination}",
+                    "/models folders common on", "/models folders", "/exit"]
         result = subprocess.run([binary, "--workspace", str(project), "--plan", "--endpoint",
                                  f"http://127.0.0.1:{server.server_port}/", "--model", "inkling"],
                                 input="\n".join(commands) + "\n", cwd=project,
@@ -113,6 +124,14 @@ def exercise_models(binary, server):
         if (result.returncode or server.requests or output.count("Page 2 of") < 2
                 or "Page 1 of" not in output or "Use --page NUMBER" not in output or "Multiple matches" not in output):
             raise AssertionError(f"Unexpected model selection or paging result\n{output[-2800:]}")
+        final = output.rsplit("Common folders on", 1)[-1]
+        if ("Common folders off" not in output or "Common folders on" not in output
+                or str(extra) not in output or str(extra) in final or str(destination) not in final
+                or sentinel.read_text() != "keep"):
+            raise AssertionError(f"Folder settings did not round trip\n{output[-2000:]}")
+        if "Mason uses one model" not in output:
+            raise AssertionError(f"/roles must point to /model\n{output[-2000:]}")
+        print("PASS Library folder changes, common folders and download destination")
         print("PASS Models workspace, paged library and scores, invalid page and ambiguous selection")
 
 

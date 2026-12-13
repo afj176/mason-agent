@@ -1,67 +1,55 @@
 import Foundation
 import MasonCore
 
-// /models as the Models page draws it (docs/design/models-page.md): the In use summary, picks for this Mac, the
-// library by job, the coding test and the connections, in the page's own words.
+// /models as the Models page says it (docs/design/models-page.md): the model in use, the files on this computer,
+// suggested downloads, the coding test and the connections, in the page's own words.
 extension CLI {
-    /// /models: the model in use, its state, the memory line, what it can do, and the jobs.
+    /// /models: the model in use with its memory and settings, then the other loaded ones.
     func modelsSummary() async throws {
-        let models = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }
-        listed = models.filter { $0.role != .projector }
+        loaded.dropStopped()
         Term.line()
         guard let endpoint else {
             Term.line("  " + Term.paint(Term.bold, ModelsWords.noModel))
-            Term.line(Term.paint(Term.dim, "  /models picks suggests one for this Mac · /models library lists the ones here · /models start NUMBER loads one"))
+            Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · /models picks suggests downloads for this Mac"))
             return
         }
-        let file = server?.model
-        let name = file?.name ?? endpointName
-        let key = file.map { ModelRecords.key(file: $0.path) } ?? ModelRecords.key(endpoint: endpoint)
-        let record = ModelRecords.record(key, home: home)
-        Term.line(Term.paint(Term.green, "  ● ") + Term.paint(Term.dim, ModelsWords.stateLine(answered: nil)))
-        Term.line("  " + Term.paint(Term.bold, name) + Term.paint(Term.dim, file.map { "  " + [ModelPrecision.label($0), $0.repository.map { String($0.split(separator: "/").first ?? "") } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "  " + hostAndPort(endpoint.url)))
-        if let warning = file.flatMap({ ModelPrecision.of($0)?.warning }) { Term.line("  " + Term.paint(Term.yellow, warning)) }
-        if let file, let running = server {
-            let profile = ModelMemory.read(file)
-            let total = MemoryFit.budgetBytes
-            let measured = record?.contexts[String(running.context)]?.memoryGiB.map { Int64($0 * 1_073_741_824) }
-            let estimated = ModelMemory.assess(profile, memory: MemoryReading.unified(), context: running.context).highGiB.map { Int64($0 * 1_073_741_824) }
-            if let used = measured ?? estimated {
-                let spare = ModelsWords.spare(usedBytes: used, totalBytes: total)
-                Term.line(Term.paint(Term.dim, "  " + ModelsWords.memoryLine(usedBytes: used, totalBytes: total) + " · ") + Term.paint(spare.spills ? Term.yellow : Term.green, spare.text))
-            }
-            // Thinking only for a model that declares it, as on the In use card.
-            let thinks = ModelAbilities.cached(key, home: home)?.reasoning == true || ModelAbilities.fromFile(file, home: home).reasoning == true
-            Term.line(Term.paint(Term.dim, "  Context window " + ModelsWords.tokens(running.context) + " · On the graphics card " + (serverCpu ? "None" : "All layers")
-                                 + (thinks ? " · Thinking " + ModelThinking.saved(file: file.path, home: home).words : "")))
+        if let running = server {
+            let file = running.model
+            let card = ModelCard(name: file.displayName, path: file.path, setup: running.setup, running: running.setup, inUse: (file.displayName, file.path),
+                                 memory: CardMemory.now(loaded: loaded.servers.map(\.use)), profile: running.cache.configured(ModelMemory.read(file)))
+            let facts = [ModelPrecision.label(file), ModelsWords.gb(file.bytes), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
+            Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, card.name) + Term.paint(Term.dim, "  " + facts))
+            if let warning = ModelPrecision.of(file)?.warning { Term.line("  " + Term.paint(Term.yellow, warning)) }
+            let marks = AbilityMarks.of(ModelAbilities.fromFile(file, home: home))
+            Term.line("  " + marks.map { Term.paint($0.has ? Term.green : Term.dim, $0.has ? "✓ " : "✕ ") + $0.text }.joined(separator: "   "))
+            Term.line(Term.paint(Term.dim, "  Context window \(ModelMemory.label(running.context)) · Run on \(card.setup.runOn.name) · Context memory \(card.setup.contextMemory.name)"))
+            Term.line(Term.paint(Term.dim, "  " + card.sentence))
+        } else {
+            Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, endpointName) + Term.paint(Term.dim, "  Connected · " + hostAndPort(endpoint.url)))
         }
-        if let speed = ModelsWords.lastRun(tokensPerSecond: session.tokensPerSecond, firstToken: nil) { Term.line(Term.paint(Term.dim, "  " + speed)) }
-        Term.line()
-        let declared = file.map { ModelAbilities.fromFile($0, home: home) }
-        let server = ModelAbilities.cached(key, home: home)
-        let rows = AbilityTable.rows(declared: server ?? declared, readsImages: ModelAbilities.readsImages(server: server, file: declared), record: record)
-        Term.line(Term.paint(Term.dim, "  " + ModelsWords.whatItCanDo))
-        for row in rows {
-            Term.line("  " + row.ability.padding(toLength: 26, withPad: " ", startingAt: 0) + Term.paint(Term.dim, row.declared.padding(toLength: 20, withPad: " ", startingAt: 0)) + (row.offersHelper ? Term.paint(Term.dim, "/roles visual URL MODEL") : row.proven))
+        if let speed = session.tokensPerSecond, speed > 0 { Term.line(Term.paint(Term.dim, "  Last run \(ModelsWords.speed(speed))")) }
+        for other in loaded.servers where other.endpoint != endpoint {
+            Term.line("  " + Term.paint(Term.dim, "● ") + other.model.displayName + Term.paint(Term.dim, "  Loaded · \(ModelMemory.label(other.context)) · \(ModelsWords.gb(other.use.bytes)) · /model switches to it"))
         }
-        Term.line(Term.paint(Term.dim, "  " + ModelsWords.abilitiesFootnote))
-        Term.line()
-        Term.line(Term.paint(Term.bold, "  Jobs"))
-        let roles = Roles.load(home: home)
-        let embeddings = EmbeddingSettings.load(home: home)
-        let jobs: [(String, String, String)] = [
-            ("Writes code", name, "● Ready"),
-            ("Looks at pages", roles.visual.map { $0.model } ?? (rows[4].offersHelper ? "None" : name), roles.visual == nil && rows[4].offersHelper ? "○ Optional" : "● Ready"),
-            ("Searches code", embeddings?.model ?? "None", embeddings == nil ? "○ Optional" : "● Ready"),
-            ("Drafts ahead", "None", "○ Optional"),
-        ]
-        for job in jobs {
-            Term.line("  " + job.0.padding(toLength: 16, withPad: " ", startingAt: 0) + Term.clip(job.1, 44).padding(toLength: 46, withPad: " ", startingAt: 0) + Term.paint(job.2.hasPrefix("●") ? Term.green : Term.dim, job.2))
-        }
-        Term.line(Term.paint(Term.dim, "  /models library · /models picks · /models test · /models connections · /models runtime"))
     }
 
-    /// /models library [job]: every model here with its job, fit, your runs and size.
+    /// /models stop [NAME]: the model in use, or the named one. Another loaded model takes over when there is one.
+    func unload(_ name: String) throws {
+        loaded.dropStopped()
+        guard !loaded.servers.isEmpty else { Term.line(Term.paint(Term.dim, "  This session has not loaded a model.")); return }
+        let chosen: ModelServer
+        if name.isEmpty {
+            guard let server else { throw MasonError("\(endpointName) was not loaded here. Use /models stop NAME: " + loaded.servers.map(\.model.name).joined(separator: ", ") + ".") }
+            chosen = server
+        } else { chosen = loaded.servers[try pickModel(name, names: loaded.servers.map(\.model.name))] }
+        let inUse = chosen.endpoint == endpoint
+        loaded.stop(chosen.modelPath)
+        Term.line(Term.paint(Term.dim, "  Unloaded \(chosen.model.name)."))
+        guard inUse else { return }
+        if let next = loaded.next { use(next.endpoint, name: next.model.name); Term.line("  Model: " + Term.paint(Term.bold, endpointName)) }
+        else { endpoint = nil; endpointName = "" }
+    }
+
     private func modelPage<T>(_ items: [T], _ page: Int, _ size: Int) throws -> ArraySlice<T> {
         let pages = max(1, (items.count + size - 1) / size)
         guard (1...pages).contains(page) else { throw MasonError("Choose a page from 1 to \(pages).") }
@@ -69,45 +57,42 @@ extension CLI {
         return items.dropFirst((page - 1) * size).prefix(size)
     }
 
-    func modelsLibrary(_ word: String, page: Int) async throws {
-        guard let filter = LibraryFilter(word: word) else { throw MasonError("Use /models library, or with a job: code, pages, search or other.") }
-        let found = try await busy("Looking for models on this computer") { progress -> [(LocalModel, LibraryJob, DeclaredAbilities, FitState?)] in
+    /// /models library [--images]: every file here, what it can do and how much context fits.
+    func modelsLibrary(images: Bool, page: Int) async throws {
+        let memory = CardMemory.now(loaded: loaded.servers.map(\.use)), inUse = server?.modelPath
+        let found = try await busy("Looking for models on this computer") { _ -> [(model: LocalModel, images: String, fit: ContextFit)] in
             let home = self.home
-            let memory = MemoryReading.unified()
-            return ModelLibrary.scan().compactMap { model in
-                let declared = ModelAbilities.fromFile(model, home: home)
-                guard let job = LibraryJobs.job(model, declared: declared) else { return nil }
-                let fit = job == .notForMason ? nil : (model.startable ? ModelMemory.assess(ModelMemory.read(model), memory: memory, context: 16384).state : FitState.likelyFits)
-                return (model, job, declared, fit)
+            return ModelLibrary.scan().map { model in
+                let fit = model.cannotRun == nil ? ContextFit.of(ModelMemory.read(model), memory: memory.reading(stopping: [model.path, inUse].compactMap { $0 })) : ContextFit.none
+                return (model, AbilityMarks.images(model, declared: ModelAbilities.fromFile(model, home: home)), fit)
             }
         }
-        let jobs = found.map(\.1)
-        let counts = LibraryJobs.counts(jobs)
-        let total = found.reduce(Int64(0)) { $0 + $1.0.bytes }
         Term.line()
-        let places = LibraryPlace.group(found.map(\.0))
-        Term.line("  " + Term.paint(Term.bold, ModelsWords.libraryCount(found.count)) + Term.paint(Term.dim, " · " + ModelsWords.gb(total) + " · found in \(places.count) place\(places.count == 1 ? "" : "s")"))
-        for place in places { Term.line(Term.paint(Term.dim, "  \(place.name) · \(place.line)")) }
-        Term.line(Term.paint(Term.dim, "  " + LibraryFilter.allCases.map { "\($0.rawValue) \(counts[$0] ?? 0)" }.joined(separator: " · ")))
+        let folders = LibraryFolder.list(found.map(\.model), places: .load(home: home))
+        Term.line("  " + Term.paint(Term.bold, "Files and folders") + Term.paint(Term.dim, " · " + LibraryFolder.summary(folders)))
+        for folder in folders.dropFirst() where folder.count > 0 { Term.line(Term.paint(Term.dim, "  \(folder.name) · \(folder.line)")) }
         Term.line()
-        let shown = found.filter { $0.1.counts(under: filter) }
-        listed = shown.map(\.0)
-        Term.line(Term.paint(Term.dim, "   #  " + "MODEL".padding(toLength: 40, withPad: " ", startingAt: 0) + "JOB".padding(toLength: 16, withPad: " ", startingAt: 0) + "FITS".padding(toLength: 22, withPad: " ", startingAt: 0) + "YOUR RUNS".padding(toLength: 20, withPad: " ", startingAt: 0) + "SIZE"))
+        let shown = images ? found.filter { $0.images == "Yes" && $0.model.startable } : found
+        listed = shown.map(\.model)
+        if shown.isEmpty {
+            Term.line(Term.paint(Term.dim, images ? "  None of the models here reads images. /models search vision looks on Hugging Face." : "  No model files were found on this Mac. /models picks suggests downloads."))
+            return
+        }
+        func column(_ text: String, _ width: Int) -> String { Term.clip(text, width - 1).padding(toLength: width, withPad: " ", startingAt: 0) }
+        Term.line(Term.paint(Term.dim, "   #  " + column("Model", 40) + column("Reads images", 14) + column("Context that fits", 19) + column("Coding test", 14) + "Size"))
+        let records = ModelRecords.load(home: home).models, runtime = LlamaRuntime.find()
         let visible = try modelPage(shown, page, 6)
         for index in visible.indices {
-            let row = visible[index]
-            let (model, job, _, fit) = row
-            let runs = LibraryJobs.runs(ModelRecords.record(ModelRecords.key(file: model.path), home: home))
-            let pick = model.startable && !model.transformers ? RuntimeGate.check(model, runtime: LlamaRuntime.find()) : .selectable
-            Term.line(Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, Term.clip(model.name, 38).padding(toLength: 40, withPad: " ", startingAt: 0))
-                + job.workspaceLabel.padding(toLength: 16, withPad: " ", startingAt: 0)
-                      + Term.paint(fit == .likelyFits ? Term.green : fit == .tight ? Term.yellow : fit == .tooLarge ? Term.red : Term.dim, (LibraryJobs.fits(fit) ?? "—").padding(toLength: 22, withPad: " ", startingAt: 0))
-                      + Term.paint(runs.poor ? Term.red : Term.dim, runs.text.padding(toLength: 20, withPad: " ", startingAt: 0)) + ModelsWords.gb(model.bytes))
-            if let why = pick.text { Term.line(Term.paint(Term.yellow, "        " + why)) }
-            if model.role == .draft { Term.line(Term.paint(Term.dim, "        " + model.verdict)) }
+            let row = visible[index], model = row.model
+            let tone = row.fit.tone == .fits ? Term.green : row.fit.tone == .spills ? Term.yellow : Term.dim
+            let state = model.path == inUse ? "  In use" : loaded.file(model.path) == nil ? "" : "  Loaded"
+            let test = CodingTestWords.cell(model, record: records[ModelRecords.key(file: model.path)])
+            let name = Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, column(model.name, 40))
+            Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(test, 14)) + ModelsWords.gb(model.bytes) + Term.paint(Term.green, state))
+            if let why = model.cannotRun { Term.line(Term.paint(Term.dim, "        " + why)) }
+            else if !model.transformers, let why = RuntimeGate.check(model, runtime: runtime).text { Term.line(Term.paint(Term.yellow, "        " + why)) }
         }
-        if shown.isEmpty { Term.line(Term.paint(Term.dim, "  No models here have that job. /models picks suggests one.")) }
-        Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · /models info NUMBER shows what it declares and its record"))
+        Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · add --alongside to keep the one in use · /models info NUMBER says more"))
     }
 
     /// /models picks: models ranked to this Mac, then how your models do on the coding test.
@@ -140,7 +125,7 @@ extension CLI {
         Term.line(Term.paint(Term.dim, "  " + "MODEL".padding(toLength: 40, withPad: " ", startingAt: 0) + "FINISHED".padding(toLength: 16, withPad: " ", startingAt: 0) + "TOOL CALLS".padding(toLength: 24, withPad: " ", startingAt: 0) + "TESTS".padding(toLength: 14, withPad: " ", startingAt: 0) + "SPEED"))
         let records = ModelRecords.load(home: home).models
         let measured = local.compactMap { model in records[ModelRecords.key(file: model.path)]?.jobs.test.map { (bytes: model.bytes, seconds: $0.seconds) } }
-        listed = local.filter { $0.startable && LibraryJobs.job($0, declared: ModelAbilities.fromFile($0, home: home))?.writesCode == true }
+        listed = local.filter(\.startable)
         let visible = try modelPage(listed, page, 6)
         for i in visible.indices {
             let model = visible[i]
@@ -170,11 +155,12 @@ extension CLI {
                 wanted = choices.first
             }
         }
-        guard let file = wanted, file.startable, LibraryJobs.job(file, declared: ModelAbilities.fromFile(file, home: home))?.writesCode == true else {
-            throw MasonError("Choose a local coding model from /models library code.")
+        guard let file = wanted, file.startable else {
+            throw MasonError("Choose a model Mason can run from /models library.")
         }
-        if !name.isEmpty && (server?.model.path != file.path || server?.isRunning != true || server?.endpoint.url != endpoint?.url) {
-            guard try await start(file) else { return }
+        if server?.modelPath != file.path || server?.isRunning != true {
+            if let running = loaded.file(file.path), running.isRunning { use(running.endpoint, name: file.name) }
+            else { guard try await start(file) else { return } }
         }
         guard let server, server.isRunning, server.model.path == file.path, let endpoint, endpoint.url == server.endpoint.url,
               !endpoint.isRemote, let client = try? OpenAIClient(server.endpoint) else { throw MasonError("Load a local model with /models start NUMBER first.") }

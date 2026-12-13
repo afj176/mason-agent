@@ -58,7 +58,7 @@ std::string shown(const std::string& content) {
 
 }  // namespace
 
-ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONTAL, 0), controller_(controller) {
+ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONTAL, 0), controller_(controller), thinking_(controller, true) {
     // ---- the list of chats ----
     auto* side = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     side->set_size_request(250, -1);
@@ -163,27 +163,20 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
         controller_.send_chat(text);
     });
     stop_.signal_clicked().connect([this] { controller_.stop_chat(); });
-    model_label_.add_css_class("context-count");
-    model_label_.set_valign(Gtk::Align::CENTER);
-    model_label_.set_ellipsize(Pango::EllipsizeMode::MIDDLE);
     // The + menu: Attach files…, Options and Tools, one row each.
     auto* menu = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
     menu->set_margin(6);
     menu->add_css_class("plus-menu");
     menu->append(attach_);
     attach_.signal_clicked().connect([this] { plus_popover_.popdown(); });
-    // Options for this chat: how much the model thinks, how long an answer may be, and a reference it always has.
+    // Options for this chat: how long an answer may be, and a reference it always has.
     options_.set_label("Options");
     options_.add_css_class("plus-row");
     options_.set_direction(Gtk::ArrowType::RIGHT);
-    options_.set_tooltip_text("This chat's reasoning level, answer length and pinned reference");
+    options_.set_tooltip_text("This chat's answer length and pinned reference");
     auto* panel = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     panel->set_margin(12);
     panel->set_size_request(380, -1);
-    auto* reasoning_label = Gtk::make_managed<Gtk::Label>("Reasoning");
-    reasoning_label->set_xalign(0);
-    options_reasoning_.set_model(Gtk::StringList::create({"Server's default", "Off", "Low", "Medium", "High"}));
-    gtk_accessible_update_property(GTK_ACCESSIBLE(options_reasoning_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reasoning", -1);
     auto* limit_label = Gtk::make_managed<Gtk::Label>("Most tokens in one answer");
     limit_label->set_xalign(0);
     options_limit_.set_placeholder_text("Left to the server");
@@ -200,7 +193,6 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     apply->add_css_class("suggested-action");
     apply->set_halign(Gtk::Align::END);
     apply->signal_clicked().connect([this] {
-        static const char* levels[] = {"default", "off", "low", "medium", "high"};
         const std::string digits = trim(options_limit_.get_text());
         if (!digits.empty() && (digits.size() > 7 || digits.find_first_not_of("0123456789") != std::string::npos)) {
             controller_.notice.emit("An answer's limit is a number of tokens, or empty.");
@@ -208,7 +200,8 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
         }
         options_popover_.popdown();
         options_shown_.clear();
-        controller_.configure_chat(levels[std::min<guint>(4, options_reasoning_.get_selected())], digits.empty() ? 0 : std::stoi(digits), options_reference_.get_buffer()->get_text());
+        const ChatConversation* current = controller_.chat();
+        controller_.configure_chat(current ? current->reasoning : "", digits.empty() ? 0 : std::stoi(digits), options_reference_.get_buffer()->get_text());
     });
     // Applies at once, like the Tools switches.
     options_auto_compact_.set_label("Automatic conversation compaction");
@@ -216,7 +209,7 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     options_auto_compact_.signal_toggled().connect([this] {
         if (!options_updating_) controller_.set_chat_automatic_compaction(options_auto_compact_.get_active());
     });
-    for (Gtk::Widget* widget : std::vector<Gtk::Widget*>{reasoning_label, &options_reasoning_, limit_label, &options_limit_, &options_auto_compact_, reference_label, reference_scroll, apply}) panel->append(*widget);
+    for (Gtk::Widget* widget : std::vector<Gtk::Widget*>{limit_label, &options_limit_, &options_auto_compact_, reference_label, reference_scroll, apply}) panel->append(*widget);
     options_popover_.set_child(*panel);
     options_.set_popover(options_popover_);
     menu->append(options_);
@@ -290,14 +283,14 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     plus_.set_tooltip_text("Attach files, or this chat's options and tools");
     gtk_accessible_update_property(GTK_ACCESSIBLE(plus_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "More for this message", -1);
 
-    // + · gap · the running model · Stop / Send, all 28 px.
+    // + · Thinking · gap · Stop / Send, all 28 px.
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
     buttons->add_css_class("composer-row");
     buttons->append(plus_);
+    buttons->append(thinking_);
     auto* gap = Gtk::make_managed<Gtk::Box>();
     gap->set_hexpand(true);
     buttons->append(*gap);
-    buttons->append(model_label_);
     buttons->append(stop_);
     buttons->append(send_);
 
@@ -438,17 +431,15 @@ void ChatPage::refresh_buttons() {
     options_.set_sensitive(has_chat && !running);
     if (const ChatConversation* current = controller_.chat()) {
         // The popover shows the selected chat's own settings; it is filled when the chat or its settings change, not while typing.
-        const std::string print = current->id + "|" + current->reasoning + "|" + std::to_string(current->max_tokens) + "|" + std::to_string(current->reference.size()) + (current->automatic_compaction ? "|a" : "|-");
+        const std::string print = current->id + "|" + std::to_string(current->max_tokens) + "|" + std::to_string(current->reference.size()) + (current->automatic_compaction ? "|a" : "|-");
         if (print != options_shown_) {
             options_shown_ = print;
-            const std::string& level = current->reasoning;
-            options_reasoning_.set_selected(level == "off" ? 1 : level == "low" ? 2 : level == "medium" ? 3 : level == "high" ? 4 : 0);
             options_limit_.set_text(current->max_tokens > 0 ? std::to_string(current->max_tokens) : "");
             options_reference_.get_buffer()->set_text(current->reference);
             options_updating_ = true;
             options_auto_compact_.set_active(current->automatic_compaction);
             options_updating_ = false;
-            const bool set = !level.empty() || current->max_tokens > 0 || !current->reference.empty();
+            const bool set = current->max_tokens > 0 || !current->reference.empty();
             options_.set_label(set ? "Options •" : "Options");
         }
     }
@@ -459,7 +450,7 @@ void ChatPage::refresh_buttons() {
         header_title_.set_text(current ? current->title : "Chat");
     }
     plus_.set_sensitive(has_chat);
-    model_label_.set_text(controller_.endpoint ? controller_.endpoint_name : "No model is running");
+    thinking_.refresh();
 
     // The Tools control shows the selected chat's switches; a model that cannot call tools gets none.
     const bool can_call = controller_.chat_calls_tools();
@@ -696,7 +687,7 @@ void ChatPage::refresh_gate() {
     gate_load_.set_visible(known);
     gate_load_.set_label("Load " + gate_.name);
     gate_load_.set_tooltip_text("Start " + gate_.name + " with the context and device it used last");
-    gate_load_.set_sensitive(controller_.model_busy.empty() && !controller_.download);
+    gate_load_.set_sensitive(controller_.starting_path.empty());
 }
 
 Gtk::Widget* ChatPage::message_widget(const ChatConversation& chat, size_t index) {

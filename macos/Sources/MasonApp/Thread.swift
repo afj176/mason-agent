@@ -43,7 +43,8 @@ struct SessionView: View {
                     VStack(spacing: 0) {
                         SessionHeader(session: session, compact: showChanges)
                         ThreadView(session: session, narrow: showChanges)
-                        if let pending = model.approval { ApprovalCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
+                        if let ask = model.imageAsk { ImageAskCard(ask: ask) }
+                        else if let pending = model.approval { ApprovalCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
                         else if let pending = model.choice, pending.request.tool == "request_app_access" { AppAccessCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
                         else if let pending = model.choice { ChoiceCard(pending: pending).frame(maxWidth: Size.thread).frame(maxWidth: .infinity) }
                         else if let run = model.backgroundRun(of: session), let asked = run.status.approval {
@@ -584,7 +585,7 @@ struct ResultCardFileRow: View {
 
 // MARK: composer
 
-/// The request box: the message field, then one row: + (Notes, Tools…), the access chip (docs/design/access.md), a gap,
+/// The request box: the message field, then one row: + (Notes, Tools…), the access chip (docs/design/access.md), Thinking, a gap,
 /// `Shift+Tab to switch`, the context as `16k / 32k`, and Send. On the new-session screen the project picker leads the row.
 struct ThreadComposer: View {
     @EnvironmentObject var model: AppModel
@@ -669,8 +670,9 @@ struct ThreadComposer: View {
     /// The answers panel sits on top of the box while the session waits on an ask with answers (docs/design/asks.md).
     var asking: Bool { !newSession && model.showsAskPanel(session) }
 
-    /// While the model loads, a message sent waits and goes when it is ready.
-    var holding: Bool { model.modelChip.isLoading || (model.heldMessage.map { !$0.chat } ?? false) }
+    /// While the model loads, a message sent waits and goes when it is ready. A model the running request waits for is
+    /// said on its card instead.
+    var holding: Bool { model.modelChip.isLoading && model.imageAsk == nil || (model.heldMessage.map { !$0.chat } ?? false) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -751,7 +753,7 @@ struct ThreadComposer: View {
     /// `Shift+Tab to switch` is hidden when Esc Esc to rewind shows and when the row is already crowded.
     var switchHintShown: Bool { !rewindHint && (session.comments ?? []).isEmpty && model.waitingFollowUps == 0 && !model.running }
 
-    /// The full composer: the message field, then +, the access chip, `Shift+Tab to switch`, the context and Send.
+    /// The full composer: the message field, then +, the access chip, Thinking, `Shift+Tab to switch`, the context and Send.
     var full: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !newSession, let references = session.references, !references.isEmpty {
@@ -797,6 +799,7 @@ struct ThreadComposer: View {
                 if newSession { ProjectChip(session: session) } else { PlusButton(session: session) }
                 AccessChip(session: session)
                 if model.commandsAllowed(session) { CommandsAllowedPill(session: session) }
+                ThinkingChip(level: ThinkingLevel(saved: session.reasoning), chat: false)
                 Spacer(minLength: 6)
                 if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
                 if !session.designState.marks.isEmpty { DesignMarksChip(marks: session.designState.marks) }

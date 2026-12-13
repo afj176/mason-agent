@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "chat.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -249,6 +250,7 @@ json to_json(const Session& session) {
     if (!session.suggested_note.empty()) result["suggestedNote"] = session.suggested_note;
     if (!session.agent.empty()) result["agent"] = session.agent;
     if (!session.reasoning.empty()) result["reasoning"] = session.reasoning;
+    if (session.asked_for_images) result["askedForImages"] = true;
     if (!session.network.empty()) result["network"] = session.network;
     if (session.compactions > 0) result["compactions"] = session.compactions;
     if (!session.caught.empty()) result["caught"] = caught_json(session.caught);
@@ -299,7 +301,6 @@ json to_json(const Session& session) {
     if (!session.project.empty()) result["project"] = session.project;
     if (!session.changes_mode.empty()) result["changesMode"] = session.changes_mode;
     if (!session.verification.empty()) result["verification"] = session.verification;
-    if (!session.review_status.empty()) result["reviewStatus"] = session.review_status;
     if (session.commit_after_run) result["commitAfterRun"] = *session.commit_after_run;
     if (!session.decisions.empty()) {
         result["decisions"] = json::array();
@@ -325,12 +326,12 @@ Session session_from_json(const json& value) {
     session.pending_note = value.value("pendingNote", "");
     session.suggested_note = value.value("suggestedNote", "");
     session.agent = value.value("agent", "");
-    session.reasoning = value.value("reasoning", "");
+    session.reasoning = thinking::level_of(value.value("reasoning", ""));
+    session.asked_for_images = value.value("askedForImages", false);
     session.compactions = value.value("compactions", 0);
     session.automatic_compaction = value.value("automaticCompaction", true);
     session.changes_mode = value.value("changesMode", "");
     session.verification = value.value("verification", "");
-    session.review_status = value.value("reviewStatus", "");
     if (value.contains("commitAfterRun") && value["commitAfterRun"].is_boolean()) session.commit_after_run = value["commitAfterRun"].get<bool>();
     for (const json& item : value.value("decisions", json::array())) {
         if (item.is_object()) session.decisions.push_back({item.value("path", ""), item.value("state", ""), item.value("version", "")});

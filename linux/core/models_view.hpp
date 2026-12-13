@@ -30,15 +30,12 @@ struct Machine {
     double ram_total = 0, ram_used = 0;
     std::string cpu;
     int cores = 0;
-    int cpu_percent = -1;
     bool has_gpu() const { return !gpu.empty() && gpu_total > 0; }
 };
 /// The memory models can use: free graphics memory less a reserve, or available RAM without a GPU.
 double usable_bytes(const Machine& machine);
 /// /proc/cpuinfo: the processor's model name ("Intel(R) Core(TM) Ultra 9 275HX" becomes "Core Ultra 9 275HX") and its count.
 std::pair<std::string, int> parse_cpuinfo(const std::string& text);
-/// Two readings of /proc/stat's first line: the share of time busy in between, or -1.
-int cpu_busy_percent(const std::string& before, const std::string& after);
 /// Reads the graphics card, memory and processor now.
 Machine read_machine();
 
@@ -53,60 +50,22 @@ double need_at(const MemoryProfile& profile, double weight_bytes, int tokens);
 enum class Placement { Graphics, Split, TooLarge };
 /// All on the graphics card, part on it and part in memory, or too large for both.
 Placement place(double need, const Machine& machine);
-/// "● On graphics card", "◐ Graphics + memory", "● Too large".
-std::string placement_text(Placement placement);
-/// The same for this PC: without a graphics card, a model that fits is "● All in memory".
-std::string placement_text(Placement placement, const Machine& machine);
-/// good, tight or over, for the colour.
-Tone placement_tone(Placement placement);
-
 /// The largest context of 16k, 32k, 64k and 128k (up to `cap`) that fits all on the card, or 0 when 16k doesn't.
 int room_for(double weight_bytes, double usable, int cap = 131072, const MemoryProfile* profile = nullptr);
 /// The sentence under a pick's bar: "All on the graphics card, room for 64k tokens", "Just fits · keep the context
 /// near 16k", "Graphics + memory · slower", "Too large for this PC". Without a graphics card: "All in memory, …".
 std::string fit_sentence(double weight_bytes, const Machine& machine);
 
-/// The fit rows of the detail panel: 8k, 32k and 128k, or the model's maximum when it is smaller.
-struct FitRow {
-    int tokens = 0;
-    std::string label;   ///< "8k"
-    double share = 0;    ///< of the usable memory, up to 1
-    std::string words;   ///< "fits", "spills to RAM", "too large"
-    Tone tone = Tone::Muted;
-};
-std::vector<FitRow> fit_rows(const MemoryProfile& profile, double weight_bytes, const Machine& machine);
-
-// ---- jobs ---------------------------------------------------------------------------------------------------------
-
-/// The Library's job filter, in order: "all", "code", "pages", "search", "none".
-const std::vector<std::string>& job_keys();
-/// "All", "Writes code", "Looks at pages", "Searches code", "Not for Mason".
-std::string job_title(const std::string& key);
-/// "code", "pages" …, from what a person types: "code", "writes code", "pages", "search", "none" (empty when unknown).
-std::string parse_job(const std::string& text);
-/// The jobs a library model can take ("code", "pages", "search"), or "none" alone. Companion files have none.
-std::vector<std::string> jobs_of(const LocalModel& model, const DeclaredAbilities& declared);
-/// The Job column: "Writes code", "Code and pages", "Looks at pages", "Searches code", "Not for Mason".
-std::string job_column(const std::vector<std::string>& jobs);
-bool in_job(const std::vector<std::string>& jobs, const std::string& key);
-
 // ---- the record ---------------------------------------------------------------------------------------------------
 
-/// "11 of 14 finished", or "not used yet".
-std::string runs_text(const ModelRecord* record);
-/// Under half finished: shown in red.
-bool runs_poor(const ModelRecord* record);
-
-/// One row of WHAT IT CAN DO: ability · declared · proven.
+/// One row of a model's details: ability · declared · proven.
 struct AbilityRow {
     std::string ability, declared, proven;
     bool proven_good = false;
-    /// Looks at pages without a projector: the proven column offers `Pick a helper`.
-    bool pick_helper = false;
 };
-/// Calls tools, Finishes coding requests, Long context, Thinking, Looks at pages.
+/// Calls tools, Finishes coding requests, Long context, Thinking, Reads images.
 std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const ModelRecord* record, int64_t max_context);
-constexpr const char* kAbilityNote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.";
+
 
 // ---- the coding test ----------------------------------------------------------------------------------------------
 
@@ -193,6 +152,19 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
                                const std::map<std::string, std::string>& architectures, const std::map<std::string, ModelRecord>& records,
                                const std::string& loaded_architecture, const std::vector<std::pair<double, double>>& speeds);
+/// One repository under "On Hugging Face" in the model list: the build Mason would get, whether it fits and what it can do.
+struct Found {
+    std::string name, id;
+    std::string fit;  ///< "Up to 32K", "Tight at 4K", "Spills at 4K"
+    std::string why;  ///< "Calls tools · Reads images", or that it doesn't say
+    Tone tone = Tone::Muted;
+    HubRepository repository;
+    HubBuild build;
+    std::optional<HubBuild> companion;  ///< the picture reader that comes with it
+    double bytes = 0;                   ///< all of the download
+};
+/// The build that fits best in `usable` bytes, else the smallest one. Nothing when the repository has no model file.
+std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu);
 constexpr const char* kPicksNote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
 /// "about 35 tok/s" when a coding test measured a model within a quarter of this size here, else empty.
 std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds);
@@ -220,31 +192,6 @@ struct FileFit {
     Tone tone = Tone::Good;
 };
 FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds, int64_t cap = 0, double extra = 0);
-/// The working budget, not a filter on the results.
-std::string discover_note(const Machine& machine);
-
-// ---- thinking -----------------------------------------------------------------------------------------------------
-
-/// "off", "planning", "on": the Thinking select. "Off", "On for planning only", "On".
-const std::vector<std::pair<std::string, std::string>>& thinking_choices();
-/// The model says it can think: its chat template or server declares it. Only then is "On for planning only" offered.
-bool declares_thinking(const DeclaredAbilities& declared);
-/// The choices the select offers: Off and On always, "On for planning only" between them when the model declares thinking.
-std::vector<std::pair<std::string, std::string>> thinking_options(bool declares);
-/// Thinking is kept per model file in model-thinking.json ({"<full path of the model file>": "off" | "planning" |
-/// "on"}, as on Windows and macOS), shared by the app and `mason`. The saved choice for a file, else the older single
-/// choice in preferences.json, else "on".
-std::string saved_thinking(const std::string& path, const fs::path& home = data_home());
-void save_thinking(const std::string& path, const std::string& choice, const fs::path& home = data_home());
-/// The choice in force for a model file: the saved one, with "planning" read as "on" when the model doesn't declare thinking.
-std::string thinking_choice(const std::string& path, bool declares, const fs::path& home = data_home());
-/// The choice for the model behind an endpoint: the file Mason started there; else the saved file whose record key
-/// the server is known by; else empty (a server Mason didn't start: nothing is sent).
-std::string thinking_choice_for(const ModelEndpoint& endpoint, const std::optional<LocalModel>& file, const fs::path& home = data_home());
-/// How a session sends the choice: "off" for every request; "on" sends nothing (the server's own, thinking available);
-/// "planning" per request (thinks on Mason's planning calls, not on tool-call steps), except in Read only and Ask,
-/// where every request is planning, so "on". Empty sends nothing.
-std::string thinking_for(const std::string& choice, Permission permission, bool ask_only);
 
 // ---- no model, no send (docs/design/small-model-harness.md §7) ----------------------------------------------------
 

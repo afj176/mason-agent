@@ -50,12 +50,6 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertEqual(PickSizing.fileCell(.spills, aboutTokensPerSecond: 40.2), "◐ Above suggested budget · about 40 tok/s")
     }
 
-    func testAboutSpeedOnlyFromASimilarMeasuredSize() {
-        XCTAssertNil(PickSizing.aboutSpeed(bytes: 20 * gb, measured: []))
-        XCTAssertNil(PickSizing.aboutSpeed(bytes: 20 * gb, measured: [(bytes: 5 * gb, tokensPerSecond: 100)]))
-        XCTAssertEqual(PickSizing.aboutSpeed(bytes: 20 * gb, measured: [(bytes: 20 * gb, tokensPerSecond: 50)]) ?? 0, 50, accuracy: 0.01)
-    }
-
     // MARK: picks
 
     func testTheLargestQuantThatFitsWith16kIsChosen() {
@@ -138,8 +132,7 @@ final class ModelsPageTests: XCTestCase {
                      build("extra/another-BF16.gguf", 3.6), main, projector]
         var repo = repository("example/Model-GGUF", files)
         repo.declared?.parameters = 27_000_000_000
-        XCTAssertNil(repo.suggested(budget: 8 * gb))
-        XCTAssertEqual(repo.suggested(budget: 24 * gb), main)
+        XCTAssertEqual(HubRow(repo, graphics: 8 * gb, memory: 64 * gb).build, main, "a companion file is never offered as the model")
         ModelPicks.store([PickCandidate(repo, downloads: 10, lastModified: nil)], home: home)
         let cached = try XCTUnwrap(ModelPicks.cached(home: home))
         XCTAssertEqual(cached.first?.repository.builds, [main, projector])
@@ -209,51 +202,6 @@ final class ModelsPageTests: XCTestCase {
 
     // MARK: library
 
-    func testLibraryJobsAndFilterCounts() {
-        func model(_ name: String) -> LocalModel { LocalModel(name: name, path: "/nowhere/\(name).gguf", bytes: 1_000_000_000, source: "Models folder") }
-        var tools = DeclaredAbilities(source: "file"); tools.toolCalls = true
-        var visionTools = tools; visionTools.vision = true
-        var visionOnly = DeclaredAbilities(source: "file"); visionOnly.vision = true
-        var ocr = DeclaredAbilities(source: "file"); ocr.vision = true; ocr.cardTags = ["ocr"]
-        let jobs = [
-            LibraryJobs.job(model("Qwen4-35B-A3B-UD-IQ1_S"), declared: tools),
-            LibraryJobs.job(model("Inkling-2-Mini-IQ4_NL"), declared: visionTools),
-            LibraryJobs.job(model("Qwen4-Next-80B-A3B-Q2_K"), declared: tools),
-            LibraryJobs.job(model("LFM3-Omni-2B-BF16"), declared: visionOnly),
-            LibraryJobs.job(model("bge-small-en-v1.5-q8_0"), declared: nil),
-            LibraryJobs.job(model("OCRia-1-Q8_0"), declared: ocr),
-            LibraryJobs.job(model("mmproj-F16"), declared: nil),
-        ]
-        XCTAssertEqual(jobs, [.code, .codeAndPages, .code, .pages, .search, .notForMason, nil])
-        let counts = LibraryJobs.counts(jobs.compactMap { $0 })
-        XCTAssertEqual(counts[.all], 6)
-        XCTAssertEqual(counts[.code], 3)
-        XCTAssertEqual(counts[.pages], 2)
-        XCTAssertEqual(counts[.search], 1)
-        XCTAssertEqual(counts[.notForMason], 1)
-        XCTAssertEqual(LibraryFilter(word: "pages"), .pages)
-        XCTAssertEqual(LibraryFilter(word: ""), .all)
-        XCTAssertNil(LibraryFilter(word: "nonsense"))
-    }
-
-    func testLibraryCellsAndActions() {
-        XCTAssertEqual(LibraryJobs.runs(nil).text, "not used yet")
-        var record = ModelRecord(name: "m")
-        record.jobs.coding.runs = 3; record.jobs.coding.completed = 1
-        XCTAssertEqual(LibraryJobs.runs(record).text, "1 of 3 finished")
-        XCTAssertTrue(LibraryJobs.runs(record).poor)
-        record.jobs.coding.completed = 2
-        XCTAssertFalse(LibraryJobs.runs(record).poor)
-        XCTAssertEqual(LibraryJobs.fits(.likelyFits), "● Likely fits")
-        XCTAssertEqual(LibraryJobs.fits(.tight), "◐ Tight fit")
-        XCTAssertEqual(LibraryJobs.fits(.tooLarge), "● Over budget")
-        XCTAssertEqual(LibraryJobs.action(job: .code, pick: .selectable, loaded: true, inUse: false), "Loaded")
-        XCTAssertEqual(LibraryJobs.action(job: .code, pick: .needsRuntime("x"), loaded: false, inUse: false), "Update and load")
-        XCTAssertEqual(LibraryJobs.action(job: .pages, pick: .selectable, loaded: false, inUse: false), "Use for pages")
-        XCTAssertEqual(LibraryJobs.action(job: .notForMason, pick: .selectable, loaded: false, inUse: false), "Why?")
-        XCTAssertEqual(LibraryJobs.action(job: .code, pick: .selectable, loaded: false, inUse: false), "Load")
-    }
-
     func testPlacesAndCheckedWords() {
         let models = [
             LocalModel(name: "a", path: "/hf/hub/a.gguf", bytes: 2 * gb, source: "Hugging Face cache"),
@@ -261,58 +209,40 @@ final class ModelsPageTests: XCTestCase {
             LocalModel(name: "c", path: "/mason/Models/c.gguf", bytes: 512 * 1_048_576, source: "Mason downloads"),
             LocalModel(name: "mmproj-c", path: "/mason/Models/mmproj-c.gguf", bytes: 100 * 1_048_576, source: "Mason downloads"),
         ]
-        let places = LibraryPlace.group(models, folders: [("Mason downloads", URL(fileURLWithPath: "/mason/Models")), ("Hugging Face cache", URL(fileURLWithPath: "/hf/hub"))])
-        XCTAssertEqual(places.count, 2)
-        XCTAssertEqual(places[0].line, "2 models · 5.0 GB · /hf/hub · used where they are, never copied")
-        XCTAssertEqual(places[1].line, "1 model · 512 MB · the only ones Mason can delete")
-        XCTAssertEqual(ModelsWords.checked(secondsAgo: 70, added: 0, removed: 0), "checked 1 min ago, nothing new")
-        XCTAssertEqual(ModelsWords.checked(secondsAgo: 5, added: 2, removed: 1), "checked just now, 2 new · 1 gone")
-        XCTAssertEqual(ModelsWords.libraryCount(6), "6 models on this PC")
+        var places = LibraryPlaces()
+        places.folders = ["/mnt/extra"]
+        let folders = [("Mason downloads", "/mason/Models"), ("Hugging Face cache", "/hf/hub"), ("Ollama", "/ollama"), ("extra", "/mnt/extra")].map { (name: $0.0, url: URL(fileURLWithPath: $0.1)) }
+        let rows = LibraryFolder.list(models, places: places, folders: folders)
+        XCTAssertEqual(rows.map(\.name), ["All models", "Mason's folder", "Hugging Face cache", "extra"], "a usual place with nothing in it has no row; an added folder keeps its own")
+        XCTAssertEqual(rows.map(\.line), ["3 models · 5.5 GB", "1 model · 512 MB", "2 models · 5.0 GB", "No models yet"], "a vision file is not a model of its own")
+        XCTAssertEqual(LibraryFolder.visionFiles(models, in: rows[0]), "1 vision file loads with its model, 100 MB.")
+        XCTAssertNil(LibraryFolder.visionFiles(models, in: rows[2]))
+        XCTAssertEqual(LibraryFolder.summary(rows), "3 models · 5.5 GB in 2 folders")
+        XCTAssertEqual(LibraryFolder.summary(LibraryFolder.list([], places: places, folders: folders)), "No models yet")
+        XCTAssertTrue(models.allSatisfy { rows[0].holds($0.path) })
+        XCTAssertEqual(ModelsWords.checked(secondsAgo: 70, added: 0, removed: 0), "Checked 1 minute ago")
+        XCTAssertEqual(ModelsWords.checked(secondsAgo: 5, added: 2, removed: 1), "Checked just now · 2 new · 1 gone")
     }
 
-    func testAddedFoldersAndHiddenFilesAreKept() {
-        LibraryPlaces.add("/Volumes/Models", home: home)
-        LibraryPlaces.add("/Volumes/Models", home: home)
-        LibraryPlaces.hide("/Volumes/Models/old.gguf", home: home)
-        let places = LibraryPlaces.load(home: home)
-        XCTAssertEqual(places.folders, ["/Volumes/Models"])
-        XCTAssertEqual(places.hidden, ["/Volumes/Models/old.gguf"])
-    }
-
-    // MARK: in use
-
-    func testAbilityTableDeclaredAndProven() {
-        var declared = DeclaredAbilities(source: "file")
-        declared.toolCalls = true; declared.reasoning = true; declared.contextTrain = 1_048_576
-        var record = ModelRecord(name: "m")
-        record.jobs.coding.runs = 14; record.jobs.coding.completed = 11
-        record.tools["edit"] = ModelRecord.Tool(); record.tools["edit"]?.ok = 30
-        var context = ModelRecord.Context(); context.peakPromptTokens = 31_200; context.runs = 3
-        record.contexts["32768"] = context
-        let rows = AbilityTable.rows(declared: declared, readsImages: false, record: record)
-        XCTAssertEqual(rows.map(\.ability), ["Calls tools", "Finishes coding requests", "Long context", "Thinking", "Looks at pages"])
-        XCTAssertEqual(rows[0].proven, "proven · 14 runs")
-        XCTAssertEqual(rows[1].proven, "11 of 14")
-        XCTAssertEqual(rows[2].declared, "1M declared")
-        XCTAssertEqual(rows[2].proven, "proven to 31k")
-        XCTAssertEqual(rows[4].declared, "no picture reader")
-        XCTAssertTrue(rows[4].offersHelper)
-        let fresh = AbilityTable.rows(declared: nil, readsImages: true, record: nil)
-        XCTAssertEqual(fresh[0].proven, "not yet used")
-        XCTAssertEqual(fresh[4].proven, "not yet used")
-        XCTAssertEqual(ModelsWords.stateLine(answered: 0.42), "WRITES CODE · READY · ANSWERED IN 0.4 S")
-        XCTAssertEqual(ModelsWords.stateLine(answered: nil), "WRITES CODE · READY")
-        XCTAssertEqual(ModelsWords.lastRun(tokensPerSecond: 131.2, firstToken: 0.481), "Last run 131 tok/s · first token 0.48 s")
-        XCTAssertNil(ModelsWords.lastRun(tokensPerSecond: nil, firstToken: nil))
-        XCTAssertEqual(ModelsWords.spare(usedBytes: 21 * gb, totalBytes: 24 * gb).text, "3.0 GB to spare")
-        XCTAssertEqual(ModelsWords.spare(usedBytes: 26 * gb, totalBytes: 24 * gb).text, "Spills 2.0 GB to memory")
+    func testFoldersAreAddedOnceAndOldHiddenFilesAreIgnored() throws {
+        let folder = home.appendingPathComponent("extra")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try LibraryPlaces.change("add", folder.path, home: home)
+        try LibraryPlaces.change("add", folder.path, home: home)
+        XCTAssertEqual(LibraryPlaces.load(home: home).folders, [folder.path])
+        try LibraryPlaces.change("common", "off", home: home)
+        XCTAssertFalse(LibraryPlaces.load(home: home).includeCommon)
+        try LibraryPlaces.change("remove", folder.path, home: home)
+        XCTAssertTrue(LibraryPlaces.load(home: home).folders.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), "the folder itself is left alone")
+        // A list of removed files saved by an earlier version hides nothing any more.
+        try #"{"folders": ["/x"], "hidden": ["/x/old.gguf"]}"#.write(to: home.appendingPathComponent("model-places.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(LibraryPlaces.load(home: home).folders, ["/x"])
     }
 
     func testDownloadAndConnectionWords() {
         XCTAssertEqual(ModelsWords.downloadingChip("Gemma 4 12B", fraction: 0.416), "Downloading Gemma 4 12B · 42%")
         XCTAssertEqual(ModelsWords.downloadLine(done: Int64(3.1 * 1_073_741_824), total: Int64(7.4 * 1_073_741_824), bytesPerSecond: 38 * 1_048_576), "3.1 of 7.4 GB · 38 MB/s · 2 min left")
-        XCTAssertEqual(ModelsWords.downloads(11_200_000), "↓ 11.2M")
-        XCTAssertEqual(ModelsWords.downloads(9_000_000), "↓ 9M")
         XCTAssertNotNil(ConnectionRow.loopback("http://127.0.0.1:8099"))
         XCTAssertNil(ConnectionRow.loopback("http://192.168.1.4:8080"))
         let row = ConnectionRow(name: "Ollama", address: "127.0.0.1:11434", models: ["a", "b", "c"], answered: 0.21)

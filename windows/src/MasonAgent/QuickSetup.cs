@@ -20,13 +20,6 @@ public static partial class QuickSetup
         sample?.Adapters is not { Length: > 0 } adapters ? "cpu"
         : adapters.Any(a => a.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) ? "cuda-13.5" : "vulkan";
 
-    /// <summary>Memory the model may use: 85% of free VRAM on a GPU, else a conservative 8 GiB of system memory.</summary>
-    public static double BudgetGiB(GpuSample? sample)
-    {
-        var best = sample?.Adapters.Where(a => a.FreeMiB is > 0).Select(a => a.FreeMiB!.Value).DefaultIfEmpty(0).Max() ?? 0;
-        return best > 0 ? best / 1024d * .85 : 8;
-    }
-
     /// <summary>Weights plus KV cache and working memory for an 8K context: about 15% of the weights plus 1.5 GiB.</summary>
     public static double NeededGiB(long bytes) => bytes / 1073741824d * 1.15 + 1.5;
 

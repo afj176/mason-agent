@@ -97,7 +97,7 @@ final class ActivityScenesTests: XCTestCase {
     }
 
     func testMacToolsMapToTheirKinds() {
-        for tool in ["read_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map", "inspect_symbol", "navigate_code", "git_status"] {
+        for tool in ["read_file", "read_lines", "list_files", "search_files", "search_next", "repository_map", "inspect_symbol", "navigate_code", "git_status"] {
             XCTAssertEqual(ActivityScenes.kind(of: tool), .read, tool)
         }
         for tool in ["edit_file", "write_file", "apply_edits"] { XCTAssertEqual(ActivityScenes.kind(of: tool), .edit, tool) }

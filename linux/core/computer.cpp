@@ -338,8 +338,7 @@ std::vector<ToolSpec> tools(bool enabled, bool plan) {
                            {"text", {{"type", "string"}}},
                            {"repeat", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}}},
                            {"duration", {{"type", "number"}, {"minimum", 0}, {"maximum", 10}}},
-                           {"display", {{"type", "integer"}}},
-                           {"target", {{"type", "string"}}}}},
+                           {"display", {{"type", "integer"}}}}},
                          {"required", {"action"}}};
     const auto schema = [](json properties, std::vector<std::string> required) {
         return json{{"type", "object"}, {"properties", std::move(properties)}, {"required", std::move(required)}, {"additionalProperties", false}};
@@ -398,40 +397,6 @@ bool stop_asked(const fs::path& home, const std::string& session) {
     if (trim(read_file(home / "computer-use.stop")) != session) return false;
     fs::remove(home / "computer-use.stop", failure);
     return true;
-}
-
-// ---- the seer ----
-
-json ModelSeer::ask(const std::string& png, const std::string& prompt, const json& schema, const CancelToken& cancel) {
-    const json content = json::array({{{"type", "text"}, {"text", prompt}}, {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + base64(png)}}}}});
-    const json body = {{"model", endpoint_.model}, {"stream", false}, {"temperature", 0}, {"max_tokens", 600},
-                       {"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "answer"}, {"strict", true}, {"schema", schema}}}}},
-                       {"messages", json::array({{{"role", "user"}, {"content", content}}})}};
-    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: computer-use"};
-    if (!endpoint_.key.empty()) headers.push_back("Authorization: Bearer " + endpoint_.key);
-    const HttpResponse reply = http_send("POST", validated_endpoint(endpoint_.url) + "v1/chat/completions", headers, body.dump(), 300, 8 * 1024 * 1024, nullptr, cancel);
-    if (reply.status != 200) throw Error("The visual model could not look at the screenshot (HTTP " + std::to_string(reply.status) + ").");
-    const json answer = json::parse(reply.body, nullptr, false);
-    if (!answer.is_object() || !answer.contains("choices") || !answer["choices"].is_array() || answer["choices"].empty() || !answer["choices"][0].is_object() ||
-        !answer["choices"][0].contains("message") || !answer["choices"][0]["message"].is_object() || !answer["choices"][0]["message"].contains("content") || !answer["choices"][0]["message"]["content"].is_string()) {
-        throw Error("The visual model did not answer about the screenshot.");
-    }
-    const json parsed = json::parse(answer["choices"][0]["message"]["content"].get<std::string>(), nullptr, false);
-    if (!parsed.is_object()) throw Error("The visual model did not answer in the form asked for.");
-    return parsed;
-}
-
-std::string ModelSeer::describe(const std::string& png, int width, int height, const CancelToken& cancel) {
-    const json schema = {{"type", "object"}, {"properties", {{"description", {{"type", "string"}}}}}, {"required", {"description"}}, {"additionalProperties", false}};
-    const json answer = ask(png, "This is a screenshot, " + std::to_string(width) + " by " + std::to_string(height) + " pixels, (0, 0) at the top left. Describe what is on the screen for someone who must operate it without seeing it: the windows, their controls and text, and roughly where each is in pixels.", schema, cancel);
-    return utf8_prefix(answer.value("description", ""), 4000);
-}
-
-std::optional<std::pair<int, int>> ModelSeer::locate(const std::string& png, int width, int height, const std::string& target, const CancelToken& cancel) {
-    const json schema = {{"type", "object"}, {"properties", {{"found", {{"type", "boolean"}}}, {"x", {{"type", "integer"}}}, {"y", {{"type", "integer"}}}}}, {"required", {"found", "x", "y"}}, {"additionalProperties", false}};
-    const json answer = ask(png, "This is a screenshot, " + std::to_string(width) + " by " + std::to_string(height) + " pixels, (0, 0) at the top left. Find: " + target + ". Give the pixel at its centre, or found false when it is not on the screen.", schema, cancel);
-    if (!answer.value("found", false) || !answer.contains("x") || !answer.contains("y") || !answer["x"].is_number() || !answer["y"].is_number()) return std::nullopt;
-    return std::make_pair(answer["x"].get<int>(), answer["y"].get<int>());
 }
 
 // ---- the run ----
@@ -549,7 +514,7 @@ std::string Run::save_shot(const std::string& png) {
     return "";
 }
 
-Outcome Run::computer(const json& arguments, bool plan, bool images, Seer* seer, const CancelToken& cancel) {
+Outcome Run::computer(const json& arguments, bool plan, bool images, const CancelToken& cancel) {
     Outcome out;
     settings_ = Settings::load(home_);
     if (!settings_.enabled) {
@@ -609,17 +574,9 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, Seer* seer,
         try {
             if (name.empty()) throw Refused("Each action needs an action name.");
             if (plan && !kLooking.count(name)) throw Refused("At Plan Mason can look but not act. Ask the user for an access level that can change things.");
-            // A point the model names: a coordinate of the latest screenshot, or a target the visual model finds.
+            // A point the model names: a coordinate of the latest screenshot.
             const auto point = [&](const char* key) -> std::pair<int, int> {
-                std::optional<std::pair<int, int>> at = point_of(action, key);
-                const std::string target = text_of(action, "target");
-                if (!at && !target.empty()) {
-                    if (images) throw Refused("Give a coordinate from the screenshot; target is only for models that do not read images.");
-                    if (!seer) throw Refused("No visual model is set, so a target can't be found. Use app_find and app_act, or keys.");
-                    if (frame_.width == 0) frame_ = capture_frame();
-                    at = seer->locate(encode_png(frame_), frame_.width, frame_.height, target, cancel);
-                    if (!at) throw Refused("The visual model did not find " + target + " on the screen.");
-                }
+                const std::optional<std::pair<int, int>> at = point_of(action, key);
                 if (!at) throw Refused(name + " needs a coordinate [x, y].");
                 if (frame_.width == 0) throw Refused("Take a screenshot first; coordinates are pixels of the latest screenshot.");
                 if (at->first < 0 || at->second < 0 || at->first >= frame_.width || at->second >= frame_.height) throw Refused(outside(at->first, at->second));
@@ -882,7 +839,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, Seer* seer,
         text += "\nScreen " + std::to_string(frame_.width) + "×" + std::to_string(frame_.height) + " (display " + std::to_string(display_ + 1) + " of " + std::to_string(std::max<size_t>(1, displays_.size())) + ")." +
                 (front.empty() ? "" : " Front app: " + front + ".");
         if (!images) {
-            // A model that does not read images gets the controls of the app in front and the visual model's words (§1).
+            // A model that does not read images gets the controls of the app in front (§1).
             if (const std::optional<App> app = driver_->focused(); app && allowed(*app)) {
                 try {
                     json query = {{"app", app->name}};
@@ -890,15 +847,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, Seer* seer,
                 } catch (const std::exception&) {
                 }
             }
-            if (seer) {
-                try {
-                    text += "\nWhat the screen shows (from the visual model): " + seer->describe(out.png, out.width, out.height, cancel);
-                } catch (const std::exception& error) {
-                    text += std::string("\nThe visual model could not describe the screen: ") + error.what();
-                }
-            } else {
-                text += "\nThis model does not read images and no visual model is set, so only app_find, app_act and keys can be used. The user can set a Visual verifier in Settings › Model roles.";
-            }
+            text += "\nThis model does not read images, so only app_find, app_act and keys can be used.";
         }
     }
     out.text = text;

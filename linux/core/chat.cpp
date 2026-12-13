@@ -57,7 +57,7 @@ ChatConversation conversation_from_json(const json& value) {
     conversation.prompt_tokens = value.value("promptTokens", 0);
     conversation.compactions = value.value("compactions", 0);
     conversation.automatic_compaction = value.value("automaticCompaction", true);
-    conversation.reasoning = value.value("reasoning", "");
+    conversation.reasoning = thinking::level_of(value.value("reasoning", ""));
     conversation.max_tokens = value.value("maxTokens", 0);
     conversation.reference = value.value("reference", "");
     for (const json& item : value.value("messages", json::array())) conversation.messages.push_back(message_from_json(item));
@@ -199,6 +199,36 @@ void ChatStore::remove(const std::string& id) {
     conversations_.erase(std::remove_if(conversations_.begin(), conversations_.end(), [&](const ChatConversation& item) { return item.id == id; }), conversations_.end());
 }
 
+namespace thinking {
+
+const std::vector<Choice>& choices() {
+    static const std::vector<Choice> list = {
+        {"auto", "Auto", "Lets the model decide", "Thinks to plan, skips it on small steps"},
+        {"off", "Off", "Answers straight away", "Answers straight away"},
+        {"low", "Low", "A short think first", "A short think first"},
+        {"medium", "Medium", "More care, a bit slower", "More care, a bit slower"},
+        {"high", "High", "Most care, slowest", "Most care, slowest"},
+    };
+    return list;
+}
+
+std::optional<std::string> parse(const std::string& text) {
+    const std::string value = to_lower(trim(text));
+    if (value.empty() || value == "auto" || value == "default") return "";
+    if (value == "max") return "high";
+    const bool known = std::any_of(choices().begin(), choices().end(), [&](const Choice& choice) { return choice.key == value; });
+    return known ? std::optional<std::string>(value) : std::nullopt;
+}
+
+std::string level_of(const std::string& saved) { return parse(saved).value_or(""); }
+
+std::string label(const std::string& level) {
+    const std::string key = level_of(level).empty() ? "auto" : level_of(level);
+    return std::find_if(choices().begin(), choices().end(), [&](const Choice& choice) { return choice.key == key; })->label;
+}
+
+}  // namespace thinking
+
 namespace chat {
 
 json extra_body(const ChatConversation& conversation) {
@@ -219,10 +249,11 @@ json reasoning_body(const std::string& level) {
 }
 
 void configure(ChatConversation& conversation, const std::string& reasoning, int max_tokens, const std::string& reference) {
-    if (reasoning != "default" && reasoning != "off" && reasoning != "low" && reasoning != "medium" && reasoning != "high") throw Error("Choose default, off, low, medium or high.");
+    const std::optional<std::string> level = thinking::parse(reasoning);
+    if (!level) throw Error(thinking::kUsage);
     if (max_tokens != 0 && (max_tokens < 16 || max_tokens > 1000000)) throw Error("An answer's limit is from 16 to 1,000,000 tokens, or empty for the server's own.");
     if (utf8_length(reference) > kMaxReference) throw Error("A reference is at most 100,000 characters.");
-    conversation.reasoning = reasoning == "default" ? "" : reasoning;
+    conversation.reasoning = *level;
     conversation.max_tokens = max_tokens;
     conversation.reference = trim(reference).empty() ? "" : reference;
 }

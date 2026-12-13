@@ -26,11 +26,19 @@ struct HeldMessage: Equatable {
 /// After a llama.cpp install with a model running on the old build.
 struct ReloadAsk: Equatable {
     let model: LocalModel
-    let context: Int
+    let setup: CardSetup
     let tag: String
     let newRuntime: String
     let oldRuntime: String
-    var question: String { RuntimeCheck.reloadQuestion(model.name, tag: tag) }
+    var question: String { RuntimeCheck.reloadQuestion(model.displayName, tag: tag) }
+}
+
+/// The running request needs to look at something the model in use can't see (docs/design/models-page.md).
+struct ImageAsk {
+    let card: ImageCard
+    let answer: CheckedContinuation<ChatModel?, Never>
+    /// True while the model to switch to loads.
+    var loading = false
 }
 
 extension AppModel {
@@ -38,22 +46,131 @@ extension AppModel {
 
     /// The title-bar model chip: Loading, Warming up, Ready or Failed.
     var modelChip: ModelChipState {
-        if let path = startingPath {
-            let name = localModels.first { $0.path == path }?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        if let path = startingPath, !startingAlongside {
+            let name = localModels.first { $0.path == path }?.displayName ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             return startStage == .warmUp ? .warmingUp(model: name) : .loading(model: name, percent: loadPercent)
         }
         if let adopting { return .warmingUp(model: adopting.model) }
         if let modelFailure { return .failed(model: modelFailure.name, reason: modelFailure.reason) }
         guard let endpoint else { return .none }
-        if let own = server, own.endpoint == endpoint { return .ready(model: own.model.name, source: "local") }
+        if let server { return .ready(model: server.model.displayName, source: "local") }
         let found = servers.first { $0.endpoint == endpoint }
         let source = found.map { $0.name == "Mason" ? "local" : $0.name } ?? "local"
         return .ready(model: endpoint.model, source: source)
     }
 
+    /// The name of the model in use, as the title bar says it.
+    var modelName: String { server?.model.displayName ?? endpoint?.model ?? "" }
+
+    /// The model in use changed: what it declares decides whether the Thinking button shows, and the lists follow.
+    func modelChanged() {
+        refreshRows()
+        guard let current = endpoint, let client = try? OpenAIClient(current) else { modelThinks = false; return }
+        let home = dataHome
+        Task {
+            let thinks = await ModelAbilities.thinks(client, home: home)
+            if endpoint == current { modelThinks = thinks }
+        }
+    }
+
+    // MARK: when the model can't read images
+
+    /// Asks in the thread what the request should do, and gives it the model to go on with; nil keeps going without.
+    func askAboutImages(_ need: ImageNeed) async -> ChatModel? {
+        let files = localModels, home = dataHome, inUse = server?.modelPath, memory = CardMemory.now(loaded: loaded.servers.map(\.use))
+        let best = await Task.detached { ImageCandidate.best(ImageCandidate.find(files, inUse: inUse, memory: memory, home: home)) }.value
+        guard running, !Task.isCancelled else { return nil }
+        let card = ImageCard(model: modelName, need: need, suggestion: best)
+        NSApp.requestUserAttention(.informationalRequest)
+        notify("Mason needs your answer", card.title)
+        return await withCheckedContinuation { imageAsk = ImageAsk(card: card, answer: $0) }
+    }
+
+    /// The card's answer. Switching loads the suggested model in place of the one in use, and the request goes on with it.
+    func answerImages(switching: Bool) {
+        guard let ask = imageAsk, !ask.loading else { return }
+        guard switching else { endImageAsk(nil); return }
+        guard let wanted = ask.card.suggestion, let item = localModels.first(where: { $0.path == wanted.path }) else {
+            // Nothing to suggest: the page shows what is here and on Hugging Face. The card waits, and the request goes
+            // on by itself once a model that reads images is in use.
+            modelsPage.showImageModels()
+            pane = .models
+            return
+        }
+        if loaded.file(item.path)?.isRunning == true { pick(item); return }
+        guard modelBusy == nil else { notice = "Wait for the model work in progress to finish, then switch."; return }
+        let before = server.map { (model: $0.model, setup: $0.setup) }
+        imageAsk?.loading = true
+        start(item, waiting: true)
+        Task {
+            await modelTask?.value
+            // It did not start, and the model the request was using made room for it: that one comes back.
+            if server == nil, let before, imageAsk != nil {
+                start(before.model, setup: before.setup, waiting: true)
+                await modelTask?.value
+            }
+            endImageAsk(server.flatMap { try? OpenAIClient($0.endpoint) })
+        }
+    }
+
+    /// A model that reads images came into use while the card waits: the request goes on with it.
+    func goOnWithImages() {
+        guard let ask = imageAsk, !ask.loading, let current = endpoint, let client = try? OpenAIClient(current) else { return }
+        let file = server?.model, home = dataHome
+        Task {
+            let reads: Bool
+            if let file { reads = await Task.detached { ModelAbilities.readsImages(file, home: home) }.value }
+            else { reads = await ModelAbilities.declared(for: client, home: home)?.vision == true }
+            if reads, endpoint == current { endImageAsk(client) }
+        }
+    }
+
+    func endImageAsk(_ chosen: ChatModel?) {
+        guard let ask = imageAsk else { return }
+        imageAsk = nil
+        ask.answer.resume(returning: chosen)
+    }
+
+    // MARK: thinking
+
+    /// The Thinking button: kept with the session, or with the chat. It never reloads the model.
+    func setThinking(_ level: ThinkingLevel, chat: Bool) {
+        if chat { setChatThinking(level); return }
+        guard var current = session else { return }
+        current.reasoning = level.saved
+        save(current)
+    }
+
+    /// `/thinking LEVEL` typed in the request box; alone it says the level.
+    func thinkingCommand(_ rest: String) {
+        let now = ThinkingLevel(saved: session?.reasoning)
+        guard !rest.isEmpty else { notice = "\(now.chip). \(now.hint(code: true)). Use /thinking " + ThinkingLevel.choices + "."; return }
+        guard let level = ThinkingLevel(typed: rest) else { notice = "Use /thinking " + ThinkingLevel.choices + "."; return }
+        setThinking(level, chat: false)
+        notice = "\(level.chip). \(level.hint(code: true))." + (modelThinks || endpoint == nil ? "" : " \(modelName) doesn't say it thinks, so this may change nothing.")
+    }
+
     /// True when a model has answered a real reply and is in use; a message sent otherwise waits (while loading) or
     /// says no model is running.
     var modelReady: Bool { if case .ready = modelChip { return true }; return false }
+
+    /// `/model` typed in the request box opens the Models page; with a name it picks that model.
+    func modelCommand(_ rest: String) {
+        guard !rest.isEmpty else { pane = .models; return }
+        let files = localModels.filter { memoryProfiles[$0.path] != nil && $0.name.localizedCaseInsensitiveContains(rest) }
+        let found = files.first { $0.name.caseInsensitiveCompare(rest) == .orderedSame || $0.displayName.caseInsensitiveCompare(rest) == .orderedSame } ?? (files.count == 1 ? files.first : nil)
+        if let found { pick(found); return }
+        if let other = connectedModels.first(where: { $0.endpoint.model.localizedCaseInsensitiveContains(rest) }) { use(other.endpoint, name: other.endpoint.model); return }
+        modelsPage.show(.card)
+        modelsPage.query = rest
+        modelsPage.picking = true
+        pane = .models
+    }
+
+    /// Models served by a connected server (LM Studio, Ollama and others), without the ones Mason loaded.
+    var connectedModels: [(name: String, endpoint: ModelEndpoint)] {
+        servers.filter { server in loaded.at(server.endpoint) == nil && LocalModel.nonChatRole(server.endpoint.model) == nil }
+    }
 
     // MARK: no model, no send (small-model-harness.md §7)
 
@@ -64,21 +181,16 @@ extension AppModel {
         if chip.isLoading { return .loading }
         if endpoint != nil { return .ready }
         let preferences = Preferences.load()
-        let names = Dictionary(localModels.filter(\.startable).map { ($0.path, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let names = Dictionary(localModels.filter { memoryProfiles[$0.path] != nil }.map { ($0.path, $0.displayName) }, uniquingKeysWith: { first, _ in first })
         return ComposerGate.decide(chip: chip, endpointInUse: false, scanned: modelsPage.lastScan != nil,
                                    lastEndpoint: preferences.lastEndpoint, lastModelPath: preferences.lastModelPath,
                                    failedPath: modelFailure?.model?.path, names: names)
     }
 
-    /// Load <model> on the composer's line: starts it as Models does, with its remembered context and device.
+    /// Load <model> on the composer's line: starts it as Models does, with the settings it last ran with.
     func loadGatedModel() {
         guard case .stopped(_, let path) = composerGate, let item = localModels.first(where: { $0.path == path }) else { return }
-        let preferences = Preferences.load()
-        if preferences.lastModelPath == path {
-            start(item, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false)
-        } else {
-            start(item)
-        }
+        start(item)
     }
 
     /// Every few seconds: with no model in use and the composer stopped, looks for a server started elsewhere (the
@@ -90,7 +202,7 @@ extension AppModel {
         if let current = endpoint {
             guard ModelServer.isOwn(current), let port = URL(string: current.url)?.port else { return }
             let up = await Task.detached { PortCheck.listening(port) }.value
-            if !up { await refreshModels() }
+            if !up || loaded.servers.contains(where: { !$0.isRunning }) { await refreshModels() }
         } else if composerGate.blocksSend {
             let found = await LocalServers.detect()
             if !found.isEmpty { await refreshModels() }
@@ -101,7 +213,7 @@ extension AppModel {
     func dismissModelFailure() { modelFailure = nil }
 
     func loadFailed(_ model: LocalModel, _ error: Error) {
-        modelFailure = ModelFailure(model: model, name: model.name, reason: describe(error), tooOld: error as? RuntimeTooOld)
+        modelFailure = ModelFailure(model: model, name: model.displayName, reason: describe(error), tooOld: error as? RuntimeTooOld)
         cancelHeldMessage()
     }
 
@@ -177,7 +289,7 @@ extension AppModel {
     func reloadOnNewRuntime() {
         guard let ask = reloadAsk else { return }
         reloadAsk = nil
-        start(ask.model, context: ask.context, cpuOnly: Preferences.load().lastCpuOnly ?? false, runtime: ask.newRuntime, fallback: ask.oldRuntime)
+        start(ask.model, setup: ask.setup, runtime: ask.newRuntime, fallback: ask.oldRuntime)
     }
 
     /// Settings on the Models page: use a llama-server of your own instead of Mason's.
@@ -303,8 +415,9 @@ extension AppModel {
         if let url = URL(string: version.map(UpdateCheck.page) ?? UpdateCheck.releasesPage) { NSWorkspace.shared.open(url) }
     }
 
-    /// True while a request or a chat answer is working, so Restart now waits for it.
-    var runWorking: Bool { running || chatRunning }
+    /// True while a request, a chat answer or a review is working: the model it started with stays until it ends, and
+    /// Restart now waits for it.
+    var runWorking: Bool { running || chatRunning || reviewing }
 
     /// Restart now: stops the models this app started, puts the update in place and reopens Mason on this session.
     /// While a run is working it waits for the run to end.
@@ -323,7 +436,7 @@ extension AppModel {
         }
         guard let prepared = preparedUpdate else { return }
         AppUpdate.rememberSession(selection, home: dataHome)
-        server?.stop()
+        loaded.stopAll()
         do {
             try AppUpdate.installNow(prepared, waitFor: ProcessInfo.processInfo.processIdentifier, relaunch: true, home: dataHome)
         } catch {

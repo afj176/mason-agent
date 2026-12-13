@@ -60,8 +60,7 @@ internal static class TaskCommands
             var options=spec.Models;
             tasks.ForgetKeys(spec);
             var main=options?.Main??new TaskModelConnection(spec.Endpoint,spec.Model,"",spec.ModelLifetime);
-            foreach(var id in new[]{main.Lifetime,options?.Reviewer?.Lifetime,options?.Visual?.Lifetime}.OfType<Guid>().Distinct())
-                runtimes.Add(OwnedModelProcess.RetainForTask(id));
+            if(main.Lifetime is {} id)runtimes.Add(OwnedModelProcess.RetainForTask(id));
             using var store=new CodeStore(tasks.Journal(task),home);
             // B3: the run is a session titled "Background: …", listed under its project and compared with where it started.
             var session=worker.Begin(store,spec);
@@ -83,16 +82,11 @@ internal static class TaskCommands
                 while(!await Answers(main.Endpoint,stop.Token))await Task.Delay(3000,stop.Token);
                 worker.WaitingFor(null);
             }
-            var roles=new RoleModels(model,options?.Reviewer is {} review?Connect(review):model,
-                options?.Visual is {} visual?Connect(visual):model,home,
-                traceDirectory:options?.Trace==true?Path.Combine(home,"model-decisions",session.Id.ToString("N")):null,
-                inspectBrowserFrames:options?.Visual!=null,roleLimit:options?.RoleLimit??64,
-                background:true,waitingForGpu:worker.GpuWaiting);
+            var working=new SessionModel(model,home,background:true,waitingForGpu:worker.GpuWaiting);
             int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
-            AiEndpointProfile Profile(TaskModelConnection binding)=>new(){Endpoint=binding.Endpoint,Model=binding.Model};
-            try{await worker.Run(store,roles,spec.Prompt,stop.Token,spec.Model);}
+            try{await worker.Run(store,working,spec.Prompt,stop.Token,spec.Model);}
             catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
-            finally{ModelAbilities.RecordRun(session,Profile(main),firstActivity,runStarted,failure:runFailure,dataRoot:home,visualProfile:options?.Visual is {} seen?Profile(seen):null);}
+            finally{ModelAbilities.RecordRun(session,new AiEndpointProfile{Endpoint=main.Endpoint,Model=main.Model},firstActivity,runStarted,failure:runFailure,dataRoot:home);}
             return session.State=="Completed"?0:2;
         } catch(OperationCanceledException) when(stop.IsCancellationRequested) {worker.Phase("Stopped","Task cancelled.");return 2;}
         catch(Exception e) {worker.Fail(e.Message); return 1;}

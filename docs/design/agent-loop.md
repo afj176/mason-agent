@@ -13,7 +13,7 @@ Like Codex and Claude Code, the model decides what to do and when it is done. Ma
 
 - Results the language servers already have are passed to the model.
 - The project's own hooks and verify workflow run when it has them.
-- The reviewer model runs only when one is set up.
+- A review uses the model in use. There is no separate reviewer model.
 - All of these together hand the work back to the model at most once.
 - The prompt never asks for tests the user didn't request.
 

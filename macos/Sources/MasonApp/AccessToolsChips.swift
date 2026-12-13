@@ -438,55 +438,42 @@ struct ToolsPopover: View {
     }
 }
 
-/// One of the user's models that declares image input, with its record for looking at pages and windows.
-struct ImageChoice: Identifiable {
-    let model: LocalModel
-    let record: String
-    var id: String { model.path }
-}
-
-/// When the coding model does not read images: why computer use and visual checks need one, and the user's models
-/// that do, each with its record and a Use button. Shows nothing when the model reads images.
+/// When the model in use can't read images: why pages and windows need one that does, and the way to it. Shows nothing
+/// when it reads images.
 struct ImageAdviceView: View {
     @EnvironmentObject var model: AppModel
     @State private var problem: String?
-    @State private var choices: [ImageChoice] = []
+    @State private var best: ImageCandidate?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let problem {
                 Text(problem).font(.system(size: Size.ui)).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
-                if choices.isEmpty {
-                    Text("None of your models declares image input.").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                ForEach(choices) { choice in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(choice.model.name).lineLimit(1).truncationMode(.middle)
-                            Text(choice.record).font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Use") { model.start(choice.model) }.disabled(model.modelBusy != nil)
+                HStack(spacing: 10) {
+                    if let best, let item = model.localModels.first(where: { $0.path == best.path }) {
+                        Button("Use " + best.name) { model.pick(item) }.disabled(model.modelBusy != nil)
                     }
+                    Button("Show models that can") { model.modelsPage.showImageModels(); model.pane = .models }.buttonStyle(LinkButtonStyle())
                 }
             }
         }
-        .task { await check() }
+        .task(id: model.endpoint?.model) { await check() }
     }
 
     @MainActor func check() async {
-        let home = model.dataHome
-        let name: String, reads: Bool
-        if let server = model.server, server.isRunning {
-            name = server.model.name; reads = ModelAbilities.readsImages(server.model, home: home)
-        } else if let endpoint = model.endpoint, let client = try? OpenAIClient(endpoint) {
-            name = endpoint.model; reads = await ModelAbilities.declared(for: client, home: home)?.vision == true
+        guard let endpoint = model.endpoint else { problem = nil; return }
+        let home = model.dataHome, files = model.localModels, inUse = model.server?.modelPath
+        let reads: Bool
+        if let file = model.server?.model {
+            reads = await Task.detached { ModelAbilities.readsImages(file, home: home) }.value
+        } else if let client = try? OpenAIClient(endpoint) {
+            reads = await ModelAbilities.declared(for: client, home: home)?.vision == true
         } else { return }
-        problem = ModelJobs.needsImages(model: name, readsImages: reads)
+        problem = ImageWords.problem(model: model.modelName, readsImages: reads)
         guard problem != nil else { return }
         // Reading every model's header is file work: it is done off the main thread.
-        let models = model.localModels
-        choices = await Task.detached { ModelAbilities.imageModels(models, home: home).map { ImageChoice(model: $0.model, record: $0.record) } }.value
+        let memory = CardMemory.now(loaded: model.loaded.servers.map(\.use))
+        best = await Task.detached { ImageCandidate.best(ImageCandidate.find(files, inUse: inUse, memory: memory, home: home)) }.value
     }
 }
 

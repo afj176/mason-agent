@@ -40,7 +40,7 @@ public enum ResultBudget {
             return "Read a smaller range with offset and limit to see the rest."
         case "web_fetch":
             return "Call web_fetch again with an offset to read further."
-        case "search_text", "search_files", "search_next", "semantic_search", "list_files":
+        case "search_text", "search_files", "search_next", "list_files":
             return "Narrow the search or the folder to see the rest."
         default:
             return "Ask for a smaller part to see the rest."

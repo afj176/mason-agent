@@ -158,12 +158,12 @@ final class ChatCLI: ModelSelection {
             attachments.removeAll { $0.name == attachment.name }
             attachments.append(attachment)
             Term.line(Term.paint(Term.green, "  ✓ Attached \(attachment.name)") + Term.paint(Term.dim, "  ·  it goes with your next message"))
-        case "/reasoning":
-            let level = rest.lowercased()
-            guard ["off", "low", "medium", "high", "default"].contains(level) else { throw MasonError("Use /reasoning off, low, medium, high or default.") }
-            try Chat.configure(&conversation, reasoning: level, maxTokens: conversation.maxTokens ?? 0, reference: conversation.reference ?? "")
+        case "/thinking", "/reasoning":
+            guard !rest.isEmpty else { Term.line(ThinkingLevel(saved: conversation.reasoning).line(code: false)); break }
+            guard let level = ThinkingLevel(typed: rest) else { throw MasonError("Use /thinking \(ThinkingLevel.choices).") }
+            conversation.reasoning = level.saved
             try store.save(conversation)
-            Term.line(Term.paint(Term.dim, "  Reasoning: " + (level == "default" ? "the server's default" : level)))
+            Term.line(level.line(code: false))
         case "/compact":
             guard rest.lowercased() == "auto" || rest.lowercased().hasPrefix("auto ") else { throw MasonError("Use /compact auto on or /compact auto off.") }
             let said = try Compaction.autoText(String(rest.dropFirst(4)).trimmingCharacters(in: .whitespaces), current: conversation.compactsAutomatically, chat: true)
@@ -194,11 +194,11 @@ final class ChatCLI: ModelSelection {
             ("/new", "Start a new chat"),
             ("/resume [number]", "List recent chats and continue one"),
             ("/attach FILE", "Attach a text file, picture, PDF or Word document to your next message (up to 5)"),
-            ("/reasoning off|low|medium|high|default", "How much the model thinks before answering"),
+            ("/thinking auto|off|low|medium|high", "How much the model thinks in this chat; /reasoning does the same"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
             ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
-            ("/model [number]", "List running model servers, or switch to one"),
+            ("/model [NUMBER|NAME]", "List the models that are running, or use one"),
             ("/search", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
             ("/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the search provider; Brave and Tavily ask for the key"),
             ("/search test [query]", "Run one search with the chosen provider"),
@@ -231,17 +231,17 @@ final class ChatCLI: ModelSelection {
     func chooseModel(_ rest: String) async throws {
         let servers = await LocalServers.detect()
         guard !servers.isEmpty else { Term.line(Term.paint(Term.dim, "  No model server is running on this computer. Start one with mason (/models).")); return }
-        if let number = Int(rest), number >= 1, number <= servers.count {
-            let chosen = servers[number - 1]
+        if !rest.isEmpty {
+            let chosen = servers[try pickModel(rest, names: servers.map(\.endpoint.model))]
             use(chosen.endpoint, name: chosen.endpoint.model + " (\(chosen.name))", pinned: true)
             Term.line("  Model: " + Term.paint(Term.bold, endpointName)); return
         }
         Term.line()
         for (index, item) in servers.enumerated() {
             let current = item.endpoint.url == endpoint?.url && item.endpoint.model == endpoint?.model
-            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.green, "●")) \(current ? Term.paint(Term.bold, item.endpoint.model) : item.endpoint.model)" + Term.paint(Term.dim, "  \(item.name) · \(item.endpoint.url)" + (current ? "  ← current" : "")))
+            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.green, "●")) \(current ? Term.paint(Term.bold, item.endpoint.model) : item.endpoint.model)" + Term.paint(Term.dim, "  \(item.name) · \(item.endpoint.url)" + (current ? "  ← in use" : "")))
         }
-        Term.line(Term.paint(Term.dim, "  Choose with /model NUMBER."))
+        Term.line(Term.paint(Term.dim, "  Choose with /model NUMBER or NAME."))
     }
 
     // MARK: sending

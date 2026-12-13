@@ -34,7 +34,7 @@ public struct ChatConversation: Codable, Identifiable, Equatable {
     public var messages: [ChatMessage] = []
     /// The model that answered last, for display.
     public var model: String?
-    /// How much the model should think before answering: off, low, medium or high. Nil leaves it to the server.
+    /// How much the model thinks before answering: off, low, medium or high. Nil is Auto. See ThinkingLevel.
     public var reasoning: String?
     /// The most tokens one answer may take. Nil leaves it to the server.
     public var maxTokens: Int?
@@ -168,7 +168,6 @@ public final class ChatStore {
 
 public enum Chat {
     public static let maxReference = 100_000
-    public static let reasoningLevels = ["off", "low", "medium", "high"]
 
     /// The request fields for a conversation's output limit and reasoning level. The reasoning fields are the ones
     /// llama.cpp reads; another server may ignore them.
@@ -179,21 +178,20 @@ public enum Chat {
         return body
     }
 
-    /// The request fields for a reasoning level, shared by Chat and coding sessions. Empty for nil or "default".
-    public static func reasoningBody(_ level: String?) -> [String: Any] {
-        guard let level, reasoningLevels.contains(level) else { return [:] }
-        var body: [String: Any] = ["chat_template_kwargs": ["enable_thinking": level != "off"]]
-        if level == "off" { body["reasoning_effort"] = "none" }
-        body["thinking_budget_tokens"] = ["off": 0, "low": 512, "medium": 2048, "high": 8192][level] ?? 0
+    /// The request fields for a saved thinking level, shared by Chat and coding sessions. Empty for Auto.
+    public static func reasoningBody(_ saved: String?) -> [String: Any] {
+        let level = ThinkingLevel(saved: saved)
+        guard level != .auto else { return [:] }
+        var body: [String: Any] = ["chat_template_kwargs": ["enable_thinking": level != .off]]
+        if level == .off { body["reasoning_effort"] = "none" }
+        body["thinking_budget_tokens"] = [ThinkingLevel.off: 0, .low: 512, .medium: 2048, .high: 8192][level] ?? 0
         return body
     }
 
-    /// Sets a conversation's reasoning level ("default" clears it), output limit (0 clears it) and pinned reference.
-    public static func configure(_ conversation: inout ChatConversation, reasoning: String, maxTokens: Int, reference: String) throws {
-        guard reasoning == "default" || reasoningLevels.contains(reasoning) else { throw MasonError("Choose default, off, low, medium or high.") }
+    /// Sets a conversation's output limit (0 clears it) and pinned reference.
+    public static func configure(_ conversation: inout ChatConversation, maxTokens: Int, reference: String) throws {
         guard maxTokens == 0 || (16...1_000_000).contains(maxTokens) else { throw MasonError("An answer's limit is from 16 to 1,000,000 tokens, or empty for the server's own.") }
         guard reference.count <= maxReference else { throw MasonError("Pinned notes are at most 100,000 characters.") }
-        conversation.reasoning = reasoning == "default" ? nil : reasoning
         conversation.maxTokens = maxTokens == 0 ? nil : maxTokens
         conversation.reference = reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : reference
     }
@@ -242,10 +240,8 @@ public enum Chat {
     nonisolated(unsafe) static var refused = Set<String>()
     static let refusedLock = NSLock()
     static func connection(_ model: ChatModel) -> String {
-        var inner: ChatModel = model
-        while let role = inner as? RoleModel { inner = role.base }
-        if let client = inner as? OpenAIClient { return client.endpoint.url + "|" + client.endpoint.model }
-        return inner.name
+        if let client = model as? OpenAIClient { return client.endpoint.url + "|" + client.endpoint.model }
+        return model.name
     }
 
     /// The skills Chat may read: the user's own in DATA_HOME/skills/NAME/SKILL.md, then those of installed bundles. The

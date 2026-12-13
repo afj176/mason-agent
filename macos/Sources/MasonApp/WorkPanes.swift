@@ -2,7 +2,7 @@ import SwiftUI
 import MasonCore
 
 // Settings for the things that are also commands: project policy, experiments, pull requests and background tasks;
-// model roles and the network; bundles. Each control runs the same code as its command.
+// the network; generation settings; bundles. Each control runs the same code as its command.
 
 extension AppModel {
     /// Runs one of the commands shared with the command line. Returns what it says, and a request to put in the
@@ -10,7 +10,6 @@ extension AppModel {
     func commandText(_ name: String, _ rest: String) async throws -> (text: String, request: String?) {
         let home = store?.folder.deletingLastPathComponent() ?? DataHome.url
         switch name {
-        case "/roles": return (try Roles.command(rest, home: home), nil)
         case "/network":
             // In a session the choice is the session's; without one it is the computer's.
             guard var current = session else { return (try NetworkSettings.command(rest, home: home), nil) }
@@ -159,43 +158,6 @@ struct ProjectPane: View {
     }
 
     func run(_ name: String, _ rest: String, show: Bool = false) { model.runControl(name, rest, show: show, then: load) }
-}
-
-/// The models in each role. The internet setting lives under Tools.
-struct RolesPane: View {
-    @EnvironmentObject var model: AppModel
-    @State private var roles = ModelRoles()
-
-    var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("Reviewer", value: roles.reviewer.map { "\($0.model) at \($0.url)" } ?? "The model doing the work")
-                CommandField(prompt: "http://127.0.0.1:8081/  MODEL", label: "Use") { run("/roles", "reviewer " + $0) }
-                if roles.reviewer != nil { Button("Turn the Reviewer Off") { run("/roles", "reviewer off") } }
-                LabeledContent("Visual model", value: roles.visual.map { "\($0.model) at \($0.url)" } ?? "The model doing the work")
-                CommandField(prompt: "http://127.0.0.1:8082/  MODEL", label: "Use") { run("/roles", "visual " + $0) }
-                if roles.visual != nil { Button("Turn the Visual Model Off") { run("/roles", "visual off") } }
-                else { ImageAdviceView() }
-                LabeledContent("Reviewer calls in one review", value: "\(roles.limit)")
-                CommandField(prompt: "1 to 500", label: "Set") { run("/roles", "limit " + $0) }
-                LabeledContent("Record every model call", value: roles.trace ?? "Off")
-                CommandField(prompt: "A folder outside your projects", label: "Record") { run("/roles", "trace " + $0) }
-                if roles.trace != nil { Button("Stop Recording") { run("/roles", "trace off") } }
-            } header: {
-                Text("Model roles")
-            } footer: {
-                Text("Other local models beside the one doing the work. A reviewer reads what a request changed before it may finish, and for the Review button. A visual model looks at pictures of a window.")
-            }
-            GenerationSection()
-        }
-        .formStyle(.grouped)
-        .onAppear(perform: load)
-    }
-
-    func load() { roles = Roles.load(home: home) }
-    func run(_ name: String, _ rest: String) { model.runControl(name, rest, then: load) }
 }
 
 /// Folders of skills and documentation installed for every project.

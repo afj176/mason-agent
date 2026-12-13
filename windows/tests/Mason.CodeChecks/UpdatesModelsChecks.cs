@@ -228,8 +228,6 @@ internal static class UpdatesModelsChecks
               await Resolve(nightly.Replace("b12977", "b12978")) == null && await Resolve(nightly.Replace("false", "true")) == null &&
               await Resolve(nightly.Replace(sha, new string('z', 64))) == null && await Resolve(nightly.Replace("github.com", "example.com")) == null,
             "llama.cpp: reject changed pointers, wrong tags, drafts, invalid hashes and foreign assets");
-        check(!LlamaRuntime.Outdated(null, cpu) && LlamaRuntime.Outdated(8000, cpu) && !LlamaRuntime.Outdated(8980, cpu) && !LlamaRuntime.Outdated(8000, null),
-            "llama.cpp: an unknown build never counts as outdated");
 
         var managed = Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", "llama-server.exe");
         var own = @"C:\tools\llama\llama-server.exe";

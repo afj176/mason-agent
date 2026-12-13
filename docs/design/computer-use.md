@@ -79,10 +79,9 @@ refused. An app already allowed or always allowed answers at once without asking
 
 - **A coding model that reads images** (declared, `docs/design/models-page.md`) gets each screenshot and zoom as an
   image in the tool result, as `read_file` already returns pictures.
-- **A coding model that does not** gets text instead: the controls `app_find` would list for the app under focus, and
-  a description from the **Visual verifier** role model when one is set. Its `computer` call may then give a
-  `target` ("the blue Apply button") in place of a coordinate; the visual model finds the point. With no visual model,
-  only `app_find` / `app_act` and keys work, and the tool says so.
+- **A coding model that does not** gets text instead: the controls `app_find` would list for the app under focus. Only
+  `app_find` / `app_act` and keys work, and the tool says so. In code, Mason offers once to switch to a model that reads
+  images (`docs/design/models-page.md`). There is no second model for looking.
 
 Plan level offers only `screenshot`, `zoom`, `cursor_position` and `app_find`.
 

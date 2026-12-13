@@ -1,6 +1,6 @@
 namespace Mason;
 
-/// <summary>Resolve the picker and the request against the same snapshot of warmed-up servers.</summary>
+/// <summary>The models chat and code can use, and the one in use, from one snapshot of saved connections and loaded models.</summary>
 internal sealed class ComposerModels
 {
     public AiEndpointProfile[] Choices { get; }
@@ -17,13 +17,12 @@ internal sealed class ComposerModels
             .Concat(Running).DistinctBy(p => p.Id).ToArray();
     }
 
+    /// <summary>The model in use: the chosen one when it can answer (a connected server is checked on send), else the last
+    /// one that loaded, else the chosen one though it is stopped, so a message box can offer to load it.</summary>
     public AiEndpointProfile? Resolve(Guid? id)
     {
         var selected = Choices.FirstOrDefault(p => p.Id == id);
-        // External servers are checked on send. Never replace one just because Mason doesn't own it.
-        if (selected != null && (selected.ManagedCapability == null || Running.Any(p => p.Id == id)))
-            return selected;
-        // A stale session can follow one running replacement. With several, let the user choose.
-        return Running.Length == 1 ? Choices.First(p => p.Id == Running[0].Id) : selected;
+        return selected is { ManagedCapability: null } || Running.Any(p => p.Id == id) || Running.Length == 0 ? selected
+            : Choices.First(p => p.Id == Running[^1].Id);
     }
 }

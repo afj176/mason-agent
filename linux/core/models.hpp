@@ -4,6 +4,7 @@
 #include <chrono>
 #include <ctime>
 #include <map>
+#include <set>
 
 #include "model.hpp"
 
@@ -15,6 +16,8 @@ struct LocalModel {
     std::string source;
     /// True for a folder of Transformers weights rather than a GGUF file.
     bool transformers = false;
+    /// Why the file can't be run whatever the engine ("The file is cut short."), or empty. It is listed all the same.
+    std::string problem = "";
 
     /// coding, vision, projector, embeddings or reranker.
     std::string role() const;
@@ -25,7 +28,7 @@ struct LocalModel {
     bool startable() const;
     /// The mmproj file of a vision model, if any: beside it, else one folder up (projector_for).
     std::string projector() const;
-    /// What it is to the agent, in a few words: "Coding agent", "Coding agent · vision", "Code search · embeddings".
+    /// What it is to the agent, in a few words: "Coding agent", "Coding agent · vision", "Embeddings".
     std::string role_label() const;
     /// The Hugging Face repository it came from (OWNER/NAME), when the path says: Mason's downloads or the
     /// Hugging Face cache. Empty when not known.
@@ -41,10 +44,29 @@ std::string projector_for(const fs::path& weights);
 /// Runs a small helper program and returns what it printed, or nothing when it is missing or fails.
 std::string program_output(const std::vector<std::string>& arguments);
 
+/// Where new downloads go: Mason's own folder, or the one the user chose.
 fs::path download_folder();
-/// Folders where GGUF files usually are: Mason's own downloads, the Hugging Face cache, LM Studio and llama.cpp's cache.
-std::vector<std::pair<std::string, fs::path>> common_model_folders();
-std::vector<LocalModel> scan_models(const std::vector<std::pair<std::string, fs::path>>& folders = common_model_folders(), size_t limit = 400);
+/// `/models folders` and the Files and folders page: "add" or "remove" a folder, "downloads" to one, "common" "on" or
+/// "off". Throws Error in plain words. Nothing is moved or deleted.
+void change_model_folder(const std::string& action, const std::string& value);
+/// A folder Mason looks for models in.
+struct ModelFolder {
+    enum class Kind { Mason, Usual, Earlier, Added };
+    Kind kind;
+    std::string name;  ///< "Mason's folder", "Hugging Face", or the path of an added one, with ~ for the home folder
+    fs::path path;
+};
+/// Mason's folder, the usual places when they are on (the Hugging Face cache, LM Studio, llama.cpp's cache), folders
+/// downloads went to before, and the ones the user added. A folder named twice is listed once.
+std::vector<ModelFolder> model_folders();
+/// The names of the usual places: "Hugging Face, LM Studio, llama.cpp, ~/models".
+std::string usual_places();
+/// Whether a model's file lies in a folder.
+bool in_folder(const LocalModel& model, const fs::path& folder);
+/// The vision companion files that load with a model in the list: part of that model, not models of their own.
+std::set<std::string> companion_files(const std::vector<LocalModel>& models);
+/// Every model file in the folders. None is left out: one Mason can't run says why.
+std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders = model_folders());
 
 /// Memory a model may use: 85% of free NVIDIA video memory when there is some, else half of the computer's memory.
 int64_t memory_budget_bytes();
@@ -214,6 +236,37 @@ struct RunningServer {
 /// Local OpenAI-compatible servers that are already running: llama.cpp, LM Studio, Ollama and Mason's own.
 std::vector<RunningServer> detect_servers();
 
+/// The models Mason has loaded and which one is in use (docs/design/models-page.md). Each stops when it is unloaded,
+/// and all of them when this goes away. Not for use from two threads.
+class LoadedModels {
+public:
+    using Server = std::shared_ptr<ModelServer>;
+    const std::vector<Server>& all() const { return servers_; }
+    bool empty() const { return servers_.empty(); }
+    /// The one in use, or null when none is loaded or a connected server's model is in use.
+    ModelServer* in_use() const;
+    ModelServer* find(const std::string& path) const;
+    ModelServer* find(const ModelEndpoint& endpoint) const;
+    /// Before `path` is loaded: stops the one in use unless `alongside`, and the one already running that file.
+    void make_room(const std::string& path, bool alongside);
+    /// A model that has started: it is the one in use, unless it was loaded alongside another that is.
+    void add(Server server, bool alongside);
+    /// Uses a loaded model. False when it is not loaded.
+    bool use(const std::string& path);
+    /// A connected server's model is in use: the loaded ones stay loaded.
+    void use_none() { in_use_.clear(); }
+    /// Stops one. When it was in use, the one used before it is in use next, if any is left.
+    void unload(const std::string& path);
+    /// Forgets servers whose process has ended. True when there were any.
+    bool drop_ended();
+    void clear();
+
+private:
+    void leave(const std::string& path);
+    std::vector<Server> servers_;  ///< the latest used last
+    std::string in_use_;           ///< its path
+};
+
 /// What the app and command line remember between launches.
 struct Preferences {
     std::optional<ModelEndpoint> last_endpoint;
@@ -229,9 +282,6 @@ struct Preferences {
     std::string runtime;
     /// Folders and drives the user added to the library (Models › Library › Add a folder or drive…).
     std::vector<std::string> model_folders;
-    /// The Thinking choice on Models › In use before it was kept per model (model-thinking.json): "off", "planning" or
-    /// "on". Read as the choice of every model that has none of its own.
-    std::string thinking;
     /// "Show full step details" in a session's ⋯ menu: every step under "Worked …" opens with its full output.
     bool full_step_details = false;
     /// The step limit the user chose (1–500), or 0 for the default: no limit, for every run (Agent::step_limit,
@@ -248,8 +298,13 @@ struct Preferences {
     int changes_list_width = 0;
     /// The size of the window Chat's Preview opens in, as last left; 0 is 720 × 520.
     int chat_preview_width = 0, chat_preview_height = 0;
+    /// Also look for models in the usual places.
+    bool include_common = true;
+    /// Where new downloads go when the user chose a folder, and where they went before: still looked in.
+    std::string model_destination;
+    std::vector<std::string> previous_downloads;
     static Preferences load();
-    void save() const;
+    void save(bool report_failure = false) const;
 };
 
 // ---- Hugging Face ----------------------------------------------------------------------------------------------
@@ -316,11 +371,5 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nul
 std::vector<HubBuild> hub_builds(const json& siblings);
 /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
 fs::path hub_download(const HubBuild& build, const HubRepository& repository, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel = nullptr);
-struct HubSuggestion {
-    HubRepository repository;
-    HubBuild build;
-};
-/// Coding models from well-known publishers whose best build fits this computer's memory, largest first.
-std::vector<HubSuggestion> hub_suggestions(size_t limit = 4, const std::function<void(const std::string&)>& progress = nullptr, const CancelToken& cancel = nullptr);
 
 }  // namespace mason

@@ -9,10 +9,8 @@ public sealed record CodeSessionSummary(Guid Id, string Title, string State, Dat
     /// <summary>The folder the session is listed under (<see cref="CodeStore.Home"/>). Null in an index written before
     /// it was kept; such an index is not used to open the store lazily.</summary>
     public string? Home { get; init; }
-    /// <summary>The coding model the session last used, and its reviewer and visual models (the connections page's "Used by").</summary>
+    /// <summary>The model the session last used.</summary>
     public Guid? Model { get; init; }
-    public Guid? ReviewerModel { get; init; }
-    public Guid? VisualModel { get; init; }
     /// <summary>The session has at least one message (the CLI's /resume lists only these).</summary>
     public bool Talked { get; init; }
     /// <summary>The open question or access request (asks.md): <see cref="CodeAsk.QuestionKind"/>, <see cref="CodeAsk.AccessKind"/> or null.</summary>
@@ -47,7 +45,7 @@ public sealed partial class CodeStore
             (session.ChangesMode is CodeChangesSettings.Review or CodeChangesSettings.Keep ? session.ChangesMode : DefaultChangesMode()) != CodeChangesSettings.Keep);
         return new(session.Id, session.Title, session.State, session.Updated, session.Workspace)
         {
-            Home = Home(session), Model = session.Model, ReviewerModel = session.ReviewerModel, VisualModel = session.VisualModel, Talked = session.Turns.Count > 0, Ask = session.Ask?.Kind, Review = review,
+            Home = Home(session), Model = session.Model, Talked = session.Turns.Count > 0, Ask = session.Ask?.Kind, Review = review,
             BackgroundTask = session.BackgroundTask, BackgroundSettled = session.BackgroundSettled,
         };
     }

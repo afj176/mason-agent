@@ -16,10 +16,10 @@ rebuilds the window per event, and shows tool calls and thinking only after they
 - `toolArgs(index, bytes, lines)`: running size of its arguments (for big writes).
 
 The agent emits `ToolCallStarted` from that, so the row appears while the model is still writing the call, and a
-`ModelCallStarted(purpose)` before every model call (step, reviewer, compaction), so each
+`ModelCallStarted(purpose)` before every model call (step, review, compaction), so each
 call starts a new text item instead of gluing onto the last.
 
-Secondary calls that today run silently (digest/compaction, reviewer, source edit) stream too, or at least show a named live row with elapsed time.
+Secondary calls that today run silently (digest/compaction, review, source edit) stream too, or at least show a named live row with elapsed time.
 
 Fewer round trips before generation: measure once per step and reuse it for planning; cache server identity
 (`/v1/models`, `/props`) per run. Today Windows makes 12 calls with the full prompt before each step.
@@ -33,7 +33,7 @@ The live turn is an ordered list of items, each with a stable id:
 | Thinking | open row `Thinking · 12s` (elapsed ticks every second) over the streamed reasoning; the header folds it | `Thought for 12s`, stays open in place; the finished reply keeps its thinking above it under `Thought` |
 | Text | the streamed answer, rendered as Markdown as it arrives | frozen; never replaced |
 | Tool | row appears on `ToolCallStarted`: spinner + human label (`Writing index.html · 412 lines`, `Reading app.js`, `Running npm test`) + elapsed; command output tails inside it | same row turns ✓ / ✗ with its result |
-| Check | `Checking the request · 6s`, `Opening the page in a browser`, `Having the reviewer read the changes` | ✓ / ✗ row, then the result card |
+| Check | `Checking the request · 6s`, `Opening the page in a browser`, `Reviewing the changes` | ✓ / ✗ row, then the result card |
 
 Rules:
 

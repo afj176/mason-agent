@@ -9,9 +9,10 @@
 #include "navigation.hpp"
 #include "preview.hpp"
 #include "review.hpp"
-#include "roles.hpp"
 #include "shell.hpp"
 
+#include "abilities.hpp"
+#include "chat.hpp"
 #include "documents.hpp"
 #include "json_schema.hpp"
 #include "models.hpp"
@@ -25,18 +26,17 @@
 namespace mason::script {
 
 const std::set<std::string>& names() {
-    static const std::set<std::string> all = {"exec", "map", "symbol", "git-status", "worktree", "review", "serve", "browse", "compare-decision", "task-start", "task-list", "task-show", "task-allow", "task-deny", "task-cancel", "task-run"};
+    static const std::set<std::string> all = {"exec", "map", "symbol", "git-status", "worktree", "review", "serve", "browse", "task-start", "task-list", "task-show", "task-allow", "task-deny", "task-cancel", "task-run"};
     return all;
 }
 
 const char* const kUsage =
     "mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]\n"
     "           [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]\n"
-    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N] [--reasoning default|off|low|medium|high]\n"
+    "           [--max-steps N] [--thinking auto|off|low|medium|high]\n"
     "mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE\n"
     "mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]\n"
     "mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]\n"
-    "mason compare-decision --trace FILE --endpoint URL --model ID\n"
     "mason map --workspace PATH --query NAME\n"
     "mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics\n"
     "mason git-status --workspace PATH\n"
@@ -57,7 +57,6 @@ const char* const kUsage =
     "  exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
-    "  compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.\n"
     "  serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.\n"
     "  A task runs in the background and keeps going after this command returns, in its own worktree on a mason/ branch\n"
     "  (--here runs it in the project folder, as does a project without Git). Without --auto it runs at\n"
@@ -97,15 +96,6 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             if (digits.empty() || digits.size() > 9 || digits.find_first_not_of("0123456789") != std::string::npos || std::stoi(digits) < 1) throw Error("--line and --column are numbers from 1.");
             return std::stoi(digits);
         };
-        if (operation == "compare-decision") {
-            std::unique_ptr<OpenAIClient> owned;
-            if (!model) {
-                owned = std::make_unique<OpenAIClient>(ModelEndpoint{validated_endpoint(get("endpoint")), get("model"), ""});
-                model = owned.get();
-            }
-            event("decision.comparison", roles::compare(get("trace"), *model, cancel));
-            return 0;
-        }
         if (operation.rfind("task-", 0) == 0) {
             const fs::path home = values.count("task-home") ? fs::path(values["task-home"]) : data_home();
             if (operation == "task-run") {
@@ -199,8 +189,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             turn.request = prompt;
             turn.changes.push_back(FileChange{path, std::nullopt, workspace.read(path)});
             reading.turns.push_back(turn);
-            const std::unique_ptr<RoleModel> reviewer = roles::reviewer(*model, &workspace, data_home());
-            const ReviewFindings found = review::findings(reading, workspace, *reviewer, cancel);
+            const ReviewFindings found = review::findings(reading, workspace, *model, cancel);
             json findings = json::array();
             for (const ReviewComment& item : found.comments) findings.push_back({{"line", item.line}, {"quote", item.quote}, {"problem", item.note}});
             event("review.result", {{"path", path}, {"dropped", found.dropped}, {"findings", findings}});
@@ -222,14 +211,9 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                 owned = std::make_unique<OpenAIClient>(ModelEndpoint{validated_endpoint(get("endpoint")), get("model"), ""});
                 model = owned.get();
             }
-            // The answer is checked independently: by the visual model with a picture of the page when one is chosen,
-            // otherwise by the reviewer (or the same model) from what the page shows.
-            const ModelRoles chosen_roles = roles::load(data_home());
-            std::unique_ptr<OpenAIClient> visual;
-            if (owned && chosen_roles.visual) visual = std::make_unique<OpenAIClient>(*chosen_roles.visual);
-            const std::unique_ptr<RoleModel> reviewer = roles::reviewer(*model, &workspace, data_home());
-            ChatModel* checker = values.count("no-review") ? nullptr : visual ? static_cast<ChatModel*>(visual.get()) : reviewer.get();
-            const BrowseOutcome outcome = browse::run(workspace, values.count("page") ? values["page"] : "index.html", prompt, *model, 12, cancel, checker, visual != nullptr);
+            // The answer is checked in a context of its own, with a picture of the page when the model reads images.
+            const bool picture = owned && abilities::read_server(owned->endpoint()).reads_images();
+            const BrowseOutcome outcome = browse::run(workspace, values.count("page") ? values["page"] : "index.html", prompt, *model, 12, cancel, values.count("no-review") ? nullptr : model, picture);
             json data = {{"completed", outcome.completed}, {"answer", outcome.answer}, {"steps", outcome.steps}, {"errors", outcome.errors}, {"turns", outcome.turns}};
             if (outcome.reviewed) data["supported"] = outcome.supported;
             if (!outcome.review.empty()) data["review"] = outcome.review;
@@ -360,16 +344,8 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             session->pending_images.push_back(documents::data_url(image, content.str()));
         }
         event("run.started", {{"id", session->id}, {"workspace", workspace.root()}, {"profile", profile.string()}, {"model", values.count("model") ? values["model"] : ""}, {"mode", automatic ? "build" : edits_only ? "edits" : "ask"}});
-        std::unique_ptr<RoleModel> traced = roles::implementer(*model, &workspace, data_home());
-        if (values.count("trace-dir")) {
-            const fs::path place = fs::absolute(values["trace-dir"]).lexically_normal();
-            fs::create_directories(place);
-            std::error_code unused;
-            if ((fs::weakly_canonical(place, unused).string() + "/").rfind(fs::weakly_canonical(workspace.root(), unused).string() + "/", 0) == 0) throw Error("Keep decision traces outside the project.");
-            traced = std::make_unique<RoleModel>(*model, "implementer", 0, place);
-        }
         std::atomic<int> approvals_unavailable{0};
-        Agent agent(store, traced ? static_cast<ChatModel&>(*traced) : *model,
+        Agent agent(store, *model,
                     [&](const ApprovalRequest& request) {
                         ++approvals_unavailable;
                         event("approval.required", {{"tool", request.tool}, {"title", request.title}, {"subject", request.subject}});
@@ -379,18 +355,15 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                         if (change.kind != AgentEvent::Kind::ActivityFinished) return;
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
                     });
-        if (values.count("visual-model")) {
-            agent.set_seer(std::make_shared<computer::ModelSeer>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
-        }
         {
             const Preferences chosen = Preferences::load();
             // mason exec (§1): no step limit unless the user saved one, or gives --max-steps N.
             agent.action_limit = Agent::step_limit(chosen.step_limit);
-            if (values.count("reasoning")) {
-                const auto& level = values.at("reasoning");
-                if (level != "default" && level != "off" && level != "low" && level != "medium" && level != "high")
-                    throw Error("Use --reasoning default, off, low, medium or high.");
-                session->reasoning = level == "default" ? "" : level;
+            for (const char* option : {"thinking", "reasoning"}) {
+                if (!values.count(option)) continue;
+                const std::optional<std::string> level = thinking::parse(values.at(option));
+                if (!level) throw Error(std::string("--") + option + ": " + thinking::kUsage);
+                session->reasoning = *level;
             }
             if (values.count("max-steps")) {
                 const std::string given = trim(values["max-steps"]);
@@ -434,7 +407,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         std::vector<std::string> paths;
         if (!session->turns.empty()) for (const auto& change : session->turns.back().changes)
             if (change.by_command) paths.push_back(change.path);
-        event("run.checks", {{"approvalsUnavailable", approvals_unavailable.load()}, {"verification", session->verification}, {"reviewStatus", session->review_status}, {"paths", paths}});
+        event("run.checks", {{"approvalsUnavailable", approvals_unavailable.load()}, {"verification", session->verification}, {"paths", paths}});
         event("run.finished", finished);
         return session->state == "Completed" && follows && (!fail_on_approval || approvals_unavailable == 0) ? 0 : 2;
     } catch (const std::exception& error) {

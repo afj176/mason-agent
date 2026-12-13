@@ -75,28 +75,6 @@ std::pair<std::string, int> parse_cpuinfo(const std::string& text) {
     return {folded, count};
 }
 
-int cpu_busy_percent(const std::string& before, const std::string& after) {
-    auto parse = [](const std::string& line, int64_t& idle, int64_t& total) {
-        std::istringstream in(line);
-        std::string label;
-        in >> label;
-        if (label != "cpu") return false;
-        int64_t value = 0;
-        int index = 0;
-        idle = total = 0;
-        while (in >> value) {
-            total += value;
-            if (index == 3 || index == 4) idle += value;
-            index++;
-        }
-        return index >= 4;
-    };
-    int64_t idle_a = 0, total_a = 0, idle_b = 0, total_b = 0;
-    if (!parse(before, idle_a, total_a) || !parse(after, idle_b, total_b) || total_b <= total_a) return -1;
-    const double busy = 1.0 - static_cast<double>(idle_b - idle_a) / static_cast<double>(total_b - total_a);
-    return std::clamp(static_cast<int>(std::lround(busy * 100)), 0, 100);
-}
-
 Machine read_machine() {
     Machine machine;
     const GpuSample sample = gpu::read();
@@ -141,24 +119,6 @@ Placement place(double need, const Machine& machine) {
     return Placement::TooLarge;
 }
 
-std::string placement_text(Placement placement) {
-    switch (placement) {
-        case Placement::Graphics: return "● On graphics card";
-        case Placement::Split: return "◐ Graphics + memory";
-        case Placement::TooLarge: break;
-    }
-    return "● Too large";
-}
-
-std::string placement_text(Placement placement, const Machine& machine) {
-    if (placement == Placement::Graphics && !machine.has_gpu()) return "● All in memory";
-    return placement_text(placement);
-}
-
-Tone placement_tone(Placement placement) {
-    return placement == Placement::Graphics ? Tone::Good : placement == Placement::Split ? Tone::Tight : Tone::Over;
-}
-
 int room_for(double weight_bytes, double usable, int cap, const MemoryProfile* profile) {
     // Without the model's context-memory profile the room is a guess: it stays within 32K; 128K only when known.
     if (!profile || !profile->estimated()) cap = std::min(cap, 32768);
@@ -181,91 +141,7 @@ std::string fit_sentence(double weight_bytes, const Machine& machine) {
     return "Too large for this PC";
 }
 
-std::vector<FitRow> fit_rows(const MemoryProfile& profile, double weight_bytes, const Machine& machine) {
-    std::vector<int> sizes = {8192, 32768, 131072};
-    // Context memory unknown: the 32K cap. 128K only when the profile says what context costs.
-    const int cap = !profile.estimated() ? std::min(profile.context_declared ? profile.max_context : 32768, 32768) : profile.context_declared ? profile.max_context : 131072;
-    if (cap < 131072) {
-        sizes.pop_back();
-        if (cap > 32768) sizes.push_back(cap);
-        else if (cap > 8192 && cap < 32768) sizes.back() = cap;
-    }
-    const double usable = usable_bytes(machine);
-    std::vector<FitRow> rows;
-    for (int tokens : sizes) {
-        FitRow row;
-        row.tokens = tokens;
-        row.label = k_text(tokens);
-        const double need = need_at(profile, weight_bytes, tokens);
-        row.share = usable > 0 ? std::min(1.0, need / usable) : 0;
-        const Placement where = place(need, machine);
-        row.words = where == Placement::Graphics ? "fits" : where == Placement::Split ? "spills to RAM" : "too large";
-        row.tone = placement_tone(where);
-        rows.push_back(row);
-    }
-    return rows;
-}
-
-// ---- jobs ---------------------------------------------------------------------------------------------------------
-
-const std::vector<std::string>& job_keys() {
-    static const std::vector<std::string> keys = {"all", "code", "pages", "search", "none"};
-    return keys;
-}
-
-std::string job_title(const std::string& key) {
-    if (key == "code") return "Writes code";
-    if (key == "pages") return "Looks at pages";
-    if (key == "search") return "Searches code";
-    if (key == "none") return "Not for Mason";
-    return "All";
-}
-
-std::string parse_job(const std::string& text) {
-    const std::string value = to_lower(trim(text));
-    if (value.empty() || value == "all") return value.empty() ? "" : "all";
-    if (value == "code" || value == "writes code" || value == "coding") return "code";
-    if (value == "pages" || value == "looks at pages" || value == "vision") return "pages";
-    if (value == "search" || value == "searches code" || value == "embeddings") return "search";
-    if (value == "none" || value == "not for mason" || value == "other") return "none";
-    return "";
-}
-
-std::vector<std::string> jobs_of(const LocalModel& model, const DeclaredAbilities& declared) {
-    const std::string role = model.role();
-    if (role == "projector") return {};
-    if (role == "embeddings" || role == "reranker") return {"search"};
-    std::vector<std::string> jobs;
-    const bool specialty = !abilities::card_specialty(declared).empty();
-    // A model whose file or server says it can't call tools doesn't write code with Mason.
-    if (!specialty && declared.tool_calls.value_or(true)) jobs.push_back("code");
-    if (declared.reads_images() || role == "vision") jobs.push_back("pages");
-    if (jobs.empty()) jobs.push_back("none");
-    return jobs;
-}
-
-std::string job_column(const std::vector<std::string>& jobs) {
-    const bool code = in_job(jobs, "code"), pages = in_job(jobs, "pages");
-    if (code && pages) return "Code and pages";
-    if (code) return "Writes code";
-    if (pages) return "Looks at pages";
-    if (in_job(jobs, "search")) return "Searches code";
-    return "Not for Mason";
-}
-
-bool in_job(const std::vector<std::string>& jobs, const std::string& key) {
-    if (key.empty() || key == "all") return !jobs.empty();
-    return std::find(jobs.begin(), jobs.end(), key) != jobs.end();
-}
-
 // ---- the record ---------------------------------------------------------------------------------------------------
-
-std::string runs_text(const ModelRecord* record) {
-    if (!record || record->coding.runs == 0) return "not used yet";
-    return std::to_string(record->coding.completed) + " of " + std::to_string(record->coding.runs) + " finished";
-}
-
-bool runs_poor(const ModelRecord* record) { return record && record->coding.runs > 0 && record->coding.completed * 2 < record->coding.runs; }
 
 std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const ModelRecord* record, int64_t max_context) {
     std::vector<AbilityRow> rows;
@@ -283,7 +159,7 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
     AbilityRow finishes{"Finishes coding requests", "—", "not yet used"};
     if (ran) {
         finishes.proven = std::to_string(record->coding.completed) + " of " + std::to_string(record->coding.runs);
-        finishes.proven_good = !runs_poor(record);
+        finishes.proven_good = record->coding.completed * 2 >= record->coding.runs;
     }
     rows.push_back(finishes);
     const int64_t context = declared.context_train > 0 ? declared.context_train : max_context;
@@ -297,13 +173,8 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
         longer.proven_good = true;
     }
     rows.push_back(longer);
-    rows.push_back({"Thinking", declared.reasons || !declared.reasoning.empty() ? "declared" : "not declared", "not yet used"});
-    AbilityRow pages{"Looks at pages", declared.reads_images() ? "declared" : "no picture reader", "not yet used"};
-    if (!declared.reads_images()) {
-        pages.proven = "Pick a helper";
-        pages.pick_helper = true;
-    }
-    rows.push_back(pages);
+    rows.push_back({"Thinking", declared.thinks() ? "declared" : "not declared", "not yet used"});
+    rows.push_back({"Reads images", declared.reads_images() ? "declared" : "not declared", "not yet used"});
     return rows;
 }
 
@@ -486,6 +357,42 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
     return best;
 }
 
+std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu) {
+    std::optional<HubBuild> build = sized_build(repository, usable);
+    if (!build) {
+        for (const HubBuild& item : repository.builds) {
+            if (item.bytes <= 0 || item.is_projector() || split_part(item) || draft_head(item)) continue;
+            if (!build || item.bytes < build->bytes) build = item;
+        }
+    }
+    if (!build) return std::nullopt;
+    const DeclaredAbilities declared = abilities::parse_hub(repository.entry);
+    Found found;
+    found.id = repository.id;
+    found.name = repository.id.substr(repository.id.find('/') + 1);
+    for (const char* suffix : {"-GGUF", "-gguf", "_GGUF"}) {
+        if (ends_with(found.name, suffix)) found.name.resize(found.name.size() - std::string(suffix).size());
+    }
+    found.repository = repository;
+    found.build = *build;
+    if (repository.reads_images()) found.companion = repository.projector();
+    found.bytes = static_cast<double>(build->bytes) + reader_bytes(repository, false);
+    int room = 0;
+    for (int size : {131072, 65536, 32768, 16384, 8192, 4096}) {
+        if ((!declared.context_train || size <= declared.context_train) && catalog_need(found.bytes, size) <= usable) { room = size; break; }
+    }
+    if (usable <= 0) found.fit = "Checked when it loads";
+    else if (room >= records::kAgentMinimum) found.fit = "Up to " + context_label(room), found.tone = Tone::Good;
+    else if (room > 0) found.fit = "Tight at " + context_label(room), found.tone = Tone::Tight;
+    else found.fit = gpu ? "Spills out of graphics memory" : "Too large for this computer", found.tone = Tone::Tight;
+    std::vector<std::string> can;
+    if (declared.tool_calls.value_or(false)) can.push_back("Calls tools");
+    if (declared.thinks()) can.push_back("Thinks");
+    if (declared.reads_images() || repository.reads_images()) can.push_back("Reads images");
+    found.why = can.empty() ? "Doesn't say it writes code" : join(can, " · ");
+    return found;
+}
+
 std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds) {
     for (const auto& [size, rate] : speeds) {
         if (rate > 0 && size > 0 && std::abs(size - weight_bytes) <= weight_bytes * 0.25) return "about " + std::to_string(static_cast<int>(std::lround(rate))) + " tok/s";
@@ -508,7 +415,7 @@ std::optional<Candidate> candidate_of(const HubRepository& repository) {
     Candidate candidate;
     candidate.repository = repository;
     candidate.tools = declared.tool_calls.value_or(false);
-    candidate.thinking = declared.reasons || !declared.reasoning.empty();
+    candidate.thinking = declared.thinks();
     candidate.architecture = declared.architecture;
     return candidate;
 }
@@ -753,7 +660,7 @@ std::vector<Fact> result_facts(const HubModel& result, int on_pc) {
     if (declared.tool_calls.value_or(false)) facts.push_back({"tool calls", Tone::Good});
     else facts.push_back({"tool calls not declared", Tone::Muted});
     if (declared.reads_images()) facts.push_back({"reads pictures", Tone::Muted, true});
-    if (declared.reasons || !declared.reasoning.empty()) facts.push_back({"thinking", Tone::Muted, true});
+    if (declared.thinks()) facts.push_back({"thinking", Tone::Muted, true});
     if (on_pc > 0) facts.push_back({std::to_string(on_pc) + " on this PC", Tone::Good});
     return facts;
 }
@@ -818,86 +725,6 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
         fit.tone = Tone::Over;
     }
     return fit;
-}
-
-std::string discover_note(const Machine& machine) {
-    return "All GGUF sizes · About " + gb_text(usable_bytes(machine)) + " available for a model";
-}
-
-// ---- thinking -----------------------------------------------------------------------------------------------------
-
-const std::vector<std::pair<std::string, std::string>>& thinking_choices() {
-    static const std::vector<std::pair<std::string, std::string>> choices = {{"off", "Off"}, {"planning", "On for planning only"}, {"on", "On"}};
-    return choices;
-}
-
-bool declares_thinking(const DeclaredAbilities& declared) { return declared.reasons || !declared.reasoning.empty(); }
-
-std::vector<std::pair<std::string, std::string>> thinking_options(bool declares) {
-    std::vector<std::pair<std::string, std::string>> options;
-    for (const auto& option : thinking_choices()) {
-        if (option.first != "planning" || declares) options.push_back(option);
-    }
-    return options;
-}
-
-namespace {
-std::string full_path(const std::string& path) {
-    std::error_code failure;
-    const fs::path absolute = fs::absolute(path, failure);
-    return (failure ? fs::path(path) : absolute).lexically_normal().string();
-}
-json saved_thinking_all(const fs::path& home) {
-    try {
-        const json saved = json::parse(read_file(home / "model-thinking.json"), nullptr, false);
-        if (saved.is_object()) return saved;
-    } catch (const std::exception&) {
-    }
-    return json::object();
-}
-bool known_choice(const std::string& choice) { return choice == "off" || choice == "planning" || choice == "on"; }
-}  // namespace
-
-std::string saved_thinking(const std::string& path, const fs::path& home) {
-    const json saved = saved_thinking_all(home);
-    const std::string key = full_path(path);
-    if (saved.contains(key) && saved[key].is_string() && known_choice(saved[key].get<std::string>())) return saved[key].get<std::string>();
-    // Before Thinking was kept per model, one choice was kept for every model.
-    const std::string older = Preferences::load().thinking;
-    return known_choice(older) ? older : "on";
-}
-
-void save_thinking(const std::string& path, const std::string& choice, const fs::path& home) {
-    if (!known_choice(choice)) throw Error("Use off, on or planning.");
-    json saved = saved_thinking_all(home);
-    saved[full_path(path)] = choice;
-    write_file_atomic(home / "model-thinking.json", saved.dump(1));
-}
-
-std::string thinking_choice(const std::string& path, bool declares, const fs::path& home) {
-    const std::string saved = saved_thinking(path, home);
-    return saved == "planning" && !declares ? "on" : saved;
-}
-
-std::string thinking_choice_for(const ModelEndpoint& endpoint, const std::optional<LocalModel>& file, const fs::path& home) {
-    if (file && !file->path.empty()) return thinking_choice(file->path, declares_thinking(abilities::known(*file, home)), home);
-    // A server Mason started earlier (another window, a background run) is known by its file's record key.
-    const std::string key = abilities::key_for(endpoint);
-    const json saved = saved_thinking_all(home);
-    for (auto item = saved.begin(); item != saved.end(); ++item) {
-        if (abilities::key_of_file(item.key()) != key || !item.value().is_string()) continue;
-        const std::optional<DeclaredAbilities> declared = abilities::remembered(key, home);
-        const std::string choice = item.value().get<std::string>();
-        if (!known_choice(choice)) return "on";
-        return choice == "planning" && !(declared && declares_thinking(*declared)) ? "on" : choice;
-    }
-    return "";
-}
-
-std::string thinking_for(const std::string& choice, Permission permission, bool ask_only) {
-    if (choice == "off" || choice == "on") return choice;
-    if (choice == "planning") return permission == Permission::ReadOnly || ask_only ? "on" : "planning";
-    return "";
 }
 
 // ---- no model, no send ----------------------------------------------------------------------------------------------

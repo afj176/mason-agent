@@ -131,7 +131,7 @@ final class SkillsToolsWebTests: XCTestCase {
         try put(".mason/skills/release/SKILL.md", "---\ndescription: d\n---\nbody")
         let workspace = try Workspace(path: folder.path)
         var (_, session) = try session(.workspaceEdits)
-        var offered = Agent.tools + Agent.extraTools(session: session, workspace: workspace, semantic: true, presents: true, home: home)
+        var offered = Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: true, home: home)
             + ComputerTools.offered(enabled: true, available: true, plan: false) + Agent.mcpTools + Agent.webTools(for: session, home: home)
         offered.append(Agent.loaderTool(for: offered, enabled: [])!)
         // Tools that depend on what is installed on this computer are named by hand.

@@ -40,7 +40,7 @@
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
-#include "roles.hpp"
+#include "model_card.hpp"
 #include "preview.hpp"
 #include "network.hpp"
 #include "bundles.hpp"
@@ -472,11 +472,13 @@ static void test_sha_and_models() {
         fs::create_directories((root / name).parent_path());
         std::ofstream(root / name, std::ios::binary) << std::string(std::string(name).find("stub") != std::string::npos ? 10 : 1'100'000, 'x');
     }
-    const std::vector<LocalModel> models = scan_models({{"Test", root}});
+    const std::vector<LocalModel> models = scan_models({{ModelFolder::Kind::Added, "Test", root}});
     std::vector<std::string> names, roles;
     for (const LocalModel& model : models) { names.push_back(model.name); roles.push_back(model.role()); CHECK(!model.verdict().empty()); }
-    CHECK(names == (std::vector<std::string>{"Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8"}));
-    CHECK(roles == (std::vector<std::string>{"coding", "coding", "vision", "projector", "embeddings"}));
+    CHECK(names == (std::vector<std::string>{"Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8", "stub"}));
+    CHECK(roles == (std::vector<std::string>{"coding", "coding", "vision", "projector", "embeddings", "coding"}));
+    // A file that can't run stays in the list and says why.
+    CHECK(models.back().name == "stub" && !models.back().startable() && !models.back().problem.empty() && models.back().verdict() == models.back().problem);
 
     HubRepository repository{"a/b", std::string(40, 'a'), "mit", false, {{"m-Q8_0.gguf", 400LL << 30, ""}, {"m-Q4_K_M.gguf", 1 << 20, ""}, {"mmproj-Q8_0.gguf", 1 << 20, ""}}};
     const auto pick = repository.suggested(8LL << 30);
@@ -489,7 +491,7 @@ static void test_sha_and_models() {
     CHECK(starts_with(hub("Qwen/Coder-GGUF", {"gguf"}, "text-generation").verdict(), "Coding agent · GGUF"));
     CHECK(starts_with(hub("a/sdxl", {}, "text-to-image").verdict(), "Not used by the agent"));
     CHECK(hub("a/coder", {"safetensors"}, "text-generation").verdict().find("look for a GGUF build") != std::string::npos);
-    CHECK(starts_with(hub("nomic/embed-GGUF", {"gguf"}, "feature-extraction").verdict(), "Code search"));
+    CHECK(starts_with(hub("nomic/embed-GGUF", {"gguf"}, "feature-extraction").verdict(), "Not used by the agent"));
     CHECK_THROWS(hub_inspect("../etc"));
 }
 
@@ -907,15 +909,6 @@ static void test_cli_parity() {
     CHECK_THROWS(customization::create(workspace, "careful", false));
     CHECK_THROWS(customization::create(workspace, "../out", true));
     CHECK_THROWS(customization::create(workspace, "compact", true));
-
-    OpenAIClient client(ModelEndpoint{"http://127.0.0.1:9", "m", ""});
-    Agent::apply_reasoning("", client);
-    CHECK(!client.extra_body().contains("chat_template_kwargs"));
-    RoleModel role(client, "implementer");
-    Agent::apply_reasoning("off", role);
-    CHECK(client.extra_body()["reasoning_effort"] == "none" && client.extra_body()["thinking_budget_tokens"] == 0);
-    Agent::apply_reasoning("high", client);
-    CHECK(client.extra_body()["thinking_budget_tokens"] == 8192 && client.extra_body()["chat_template_kwargs"]["enable_thinking"] == true);
 
     SessionStore store(box.home);
     Session session = store.create(workspace.root());
@@ -1667,48 +1660,6 @@ static void test_extra_tools() {
         CHECK(refused);  // an id is never a path
     }
 
-    // A role counts its calls, writes a trace, and is chosen by command.
-    {
-        Sandbox box;
-        const fs::path trace = box.home / "traces";
-        ScriptedModel three;
-        three.replies = {say("one"), say("two"), say("three")};
-        RoleModel limited(three, "reviewer", 2, trace);
-        const ModelReply first = limited.complete({ChatMessage{"user", "Look", {}, ""}}, {}, [](const std::string&) {}, nullptr);
-        limited.complete({ChatMessage{"user", "Again", {}, ""}}, {}, [](const std::string&) {}, nullptr);
-        CHECK(first.text == "one");
-        bool refused = false;
-        try { limited.complete({}, {}, [](const std::string&) {}, nullptr); } catch (const Error&) { refused = true; }
-        CHECK(refused);  // the third call is past the limit
-        std::vector<fs::path> written;
-        for (const auto& entry : fs::directory_iterator(trace)) written.push_back(entry.path());
-        std::sort(written.begin(), written.end());
-        CHECK(written.size() == 2);
-        if (written.size() == 2) {
-            const json record = json::parse(read_file(written[0]));
-            CHECK(record["role"] == "reviewer" && record["reply"]["text"] == "one" && record["messages"][0]["content"] == "Look");
-        }
-        CHECK(roles::command("", box.home).find("reviewer  the model doing the work") != std::string::npos);
-        CHECK(roles::command("reviewer http://127.0.0.1:8081 judge", box.home).find("judge at http://127.0.0.1:8081") != std::string::npos);
-        refused = false;
-        try { roles::command("visual http://example.com seer", box.home); } catch (const std::exception&) { refused = true; }
-        CHECK(refused);  // a role's model is on this computer, like any other
-        roles::command("limit 3", box.home);
-        roles::command("trace " + trace.string(), box.home);
-        const ModelRoles chosen = roles::load(box.home);
-        CHECK(chosen.reviewer && chosen.reviewer->model == "judge" && chosen.limit == 3);
-        const Workspace workspace(box.project.string());
-        ScriptedModel main_model;
-        main_model.replies = {say("from the main model")};
-        CHECK(roles::reviewer(main_model, &workspace, box.home)->name() == "judge");  // the chosen reviewer reviews
-        CHECK(roles::implementer(main_model, &workspace, box.home) != nullptr);  // with tracing on, the working model is written down
-        roles::command("trace " + (box.project / "t").string(), box.home);
-        CHECK(roles::implementer(main_model, &workspace, box.home) == nullptr);  // a trace folder inside the project is not used
-        roles::command("reviewer off", box.home);
-        roles::command("trace off", box.home);
-        CHECK(roles::reviewer(main_model, &workspace, box.home)->complete({}, {}, [](const std::string&) {}, nullptr).text == "from the main model");  // without a reviewer the main model reviews
-    }
-
     // The Website tab's pieces, and the tools that show things to the user.
     {
         Sandbox box;
@@ -1963,7 +1914,7 @@ static void test_extra_tools() {
         Session session;
         session.workspace = workspace.root();
         auto offers = [&](const fs::path& home) {
-            for (const ToolSpec& tool : Agent::extra_tools(session, workspace, false, false, home)) {
+            for (const ToolSpec& tool : Agent::extra_tools(session, workspace, false, home)) {
                 if (tool.name == "read_documentation") return true;
             }
             return false;
@@ -2063,49 +2014,6 @@ static void test_extra_tools() {
         CHECK(tables::find("| just | one row |\nno rule").empty());
         const std::string prose = tables::prose(answer);
         CHECK(prose.find("Here are the sales.") != std::string::npos && prose.find("| Jan |") == std::string::npos && prose.find("| a | b |") != std::string::npos);  // the table's own lines are left out, and code is kept
-    }
-
-    // A decision can be compared later, and the reviewer takes part in a request.
-    {
-        Sandbox box;
-        const fs::path trace = box.home / "traces";
-        ScriptedModel first;
-        first.replies = {call("read_file", {{"path", "calc.py"}})};
-        RoleModel recorded(first, "implementer", 0, trace);
-        recorded.complete({ChatMessage{"user", "Look at calc.py", {}, ""}}, Agent::tools(), [](const std::string&) {}, nullptr);
-        fs::path file;
-        for (const auto& entry : fs::directory_iterator(trace)) file = entry.path();
-        ScriptedModel again;
-        again.replies = {call("read_file", {{"path", "calc.py"}})};
-        CHECK(roles::compare(file, again)["same"] == true);
-        ScriptedModel other;
-        other.replies = {call("list_files", {{"path", "."}})};
-        const json different = roles::compare(file, other);
-        CHECK(different["same"] == false && different["sameTools"] == false);
-        std::vector<json> events;
-        ScriptedModel third;
-        third.replies = {call("read_file", {{"path", "calc.py"}})};
-        CHECK(script::run({"compare-decision", "--trace", file.string()}, [&](const std::string& line) { events.push_back(json::parse(line)); }, &third) == 0);
-        CHECK(events.size() == 1 && events[0]["data"]["same"] == true);
-    }
-
-    // A chosen reviewer reads the changes before a request finishes.
-    {
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = store.create(Workspace(box.project.string()).root(), Permission::Auto);
-        ScriptedModel worker, judge;
-        worker.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a * b\n"}}), say("Done."), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Fixed after review.")};
-        judge.replies = {say(R"J([{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies instead of adding."}])J")};
-        Agent agent(store, worker, [](const ApprovalRequest&) { return true; }, quiet);
-        agent.set_reviewer(&judge);
-        agent.run(session, "Make add return the sum");
-        CHECK(session.state == "Completed" && session.turns.back().answer == "Fixed after review.");
-        CHECK(judge.seen.size() == 1);  // the reviewer reads the changes once, not after every repair
-        bool told = false;
-        for (const ChatMessage& message : session.messages) told = told || (message.role == "user" && message.content.find("A separate reviewer read your changes") != std::string::npos && message.content.find("calc.py:2") != std::string::npos);
-        CHECK(told);
-        CHECK(box.read("calc.py") == "def add(a, b):\n    return a + b\n");
     }
 
     // An afterPlan hook runs first.
@@ -2366,35 +2274,6 @@ static void test_browser() {
     CHECK(!black.passed() && black.steps.size() == 1 && black.steps[0].detail.find("shows a single colour") != std::string::npos);
 }
 
-/// Embeds text as counts of a few known words, so ranking is predictable.
-struct WordModels : SemanticModels {
-    bool reranks = false;
-    size_t embedded = 0;
-    std::string identity() const override { return "words"; }
-    bool can_rerank() const override { return reranks; }
-    std::vector<std::vector<float>> embed(const std::vector<std::string>& texts, const CancelToken&) override {
-        embedded += texts.size();
-        std::vector<std::vector<float>> vectors;
-        for (const std::string& text : texts) {
-            std::vector<float> vector;
-            const std::string lower = to_lower(text);
-            for (const char* word : {"invoice", "total", "tax", "login", "password", "color"}) {
-                float count = 0;
-                for (size_t at = lower.find(word); at != std::string::npos; at = lower.find(word, at + 1)) count++;
-                vector.push_back(count);
-            }
-            vector.push_back(0.01f);
-            vectors.push_back(vector);
-        }
-        return vectors;
-    }
-    std::vector<double> rerank(const std::string&, const std::vector<std::string>& documents, const CancelToken&) override {
-        std::vector<double> scores;
-        for (const std::string& document : documents) scores.push_back(document.find("File: auth.py") != std::string::npos ? 9 : 0);
-        return scores;
-    }
-};
-
 static void test_planning() {
     const auto approve = [](const ApprovalRequest&) { return true; };
     const auto quiet = [](const AgentEvent&) {};
@@ -2507,58 +2386,6 @@ static void test_planning() {
         CHECK(typed.milestones.size() == 1 && typed.milestones[0].title == "Documented" && typed.milestones[0].depends_on.empty());
     }
 
-    // Code is found by meaning, with each passage embedded once.
-    {
-        Sandbox box;
-        const Workspace workspace(box.project.string());
-        box.write("billing.py", "def invoice_total(items):\n    # the invoice total with tax\n    return sum(items) * 1.2\n");
-        box.write("auth.py", "def login(user, password):\n    # check the password for a login\n    return user == 'ada'\n");
-        box.write("node_modules/x/invoice.js", "function invoice() { return 'invoice invoice invoice total total'; }\n");
-        box.write("logo.png", "invoice total invoice total invoice total");
-        auto models = std::make_shared<WordModels>();
-        const SemanticResult result = semantic::search(workspace, *models, "where is the invoice total and tax worked out");
-        CHECK(!result.hits.empty() && result.hits[0].path == "billing.py" && result.hits[0].start_line == 1 && result.files == 3);
-        for (const SemanticHit& hit : result.hits) CHECK(hit.path.find("node_modules") == std::string::npos && !ends_with(hit.path, ".png"));
-        CHECK(result.report().find("billing.py lines 1–") != std::string::npos && result.report().find("invoice_total") != std::string::npos);
-        const size_t first = models->embedded;
-        semantic::search(workspace, *models, "login");
-        CHECK(models->embedded == first + 1);  // only the new question is embedded the second time
-        models->reranks = true;
-        const SemanticResult reordered = semantic::search(workspace, *models, "invoice total");
-        CHECK(reordered.reranked && reordered.hits[0].path == "auth.py");  // the reranker's order wins
-        models->reranks = false;
-        std::string hundred;
-        for (int i = 1; i <= 100; i++) hundred += "line number " + std::to_string(i) + (i < 100 ? "\n" : "");
-        const std::vector<semantic::Chunk> pieces = semantic::chunks("a.py", hundred);
-        CHECK(pieces.size() == 3 && pieces[0].start == 1 && pieces[1].start == 33 && pieces[2].start == 65);
-
-        // The tool is offered only when an embeddings server is chosen, and the agent can call it.
-        SessionStore store(box.home);
-        Session session = store.create(workspace.root(), Permission::ReadOnly);
-        const auto offered = [&](bool semantic) {
-            for (const ToolSpec& tool : Agent::extra_tools(session, workspace, semantic)) {
-                if (tool.name == "semantic_search") return true;
-            }
-            return false;
-        };
-        CHECK(!offered(false) && offered(true));
-        CHECK(!semantic::load(box.home));
-        CHECK_THROWS(semantic::save(EmbeddingSettings{"ftp://x", "m", "", "", ""}, box.home));
-        CHECK(starts_with(semantic::command("", box.home), "Code search by meaning is off"));
-        CHECK_THROWS(semantic::command("http://example.com/ m", box.home));  // only servers on this computer
-        semantic::command("http://127.0.0.1:9/ embed", box.home);
-        semantic::command("rerank http://127.0.0.1:9/ ranker", box.home);
-        CHECK(semantic::load(box.home) == std::optional<EmbeddingSettings>(EmbeddingSettings{"http://127.0.0.1:9/", "embed", "", "http://127.0.0.1:9/", "ranker"}));
-        CHECK_THROWS(semantic::command("test", box.home));  // nothing answers on that port
-        semantic::command("off", box.home);
-        CHECK(!semantic::load(box.home));
-        ScriptedModel model;
-        model.replies = {call("semantic_search", {{"query", "invoice total"}, {"path", "."}}), say("Found.")};
-        Agent agent(store, model, approve, quiet);
-        agent.set_semantic(models);
-        agent.run(session, "Where are totals?");
-        CHECK(session.activities.size() == 1 && session.activities[0].state == "completed" && session.activities[0].result.find("billing.py lines") != std::string::npos);
-    }
 }
 
 static void test_transformers() {
@@ -2583,7 +2410,7 @@ static void test_transformers() {
     setenv("MASON_PYTHON", python.c_str(), 1);
     setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
 
-    const std::vector<LocalModel> listed = scan_models({{"Hugging Face cache", box.base / "hub"}});
+    const std::vector<LocalModel> listed = scan_models({{ModelFolder::Kind::Usual, "Hugging Face", box.base / "hub"}});
     CHECK(listed.size() == 1 && listed[0].name == "acme/tiny-coder" && listed[0].transformers && listed[0].startable() && listed[0].bytes == 4096);
     CHECK(listed[0].verdict() == "Coding agent · Transformers weights · runs through Python with PyTorch");
     CHECK_THROWS(transformers::model_at(box.base.string()));  // a folder without weights is not a model
@@ -2702,20 +2529,6 @@ struct FakeComputer : computer::Driver {
         return {save, secret};
     }
     void act(const computer::App&, const computer::Control& control, const std::string& operation, const std::string& value) override { log.push_back("act " + control.id + " " + operation + " " + value); }
-};
-
-/// Says what a screenshot shows and where a target is, for a model that does not read images.
-struct FakeSeer : computer::Seer {
-    std::vector<std::string> asked;
-    std::string describe(const std::string& png, int width, int height, const CancelToken&) override {
-        asked.push_back("describe " + std::to_string(width) + "x" + std::to_string(height) + (png.substr(1, 3) == "PNG" ? " png" : ""));
-        return "A drawing app with a Rectangle tool at the top left.";
-    }
-    std::optional<std::pair<int, int>> locate(const std::string&, int, int, const std::string& target, const CancelToken&) override {
-        asked.push_back("locate " + target);
-        if (target == "the Rectangle tool") return std::make_pair(150, 150);
-        return std::nullopt;
-    }
 };
 
 static void test_computer_use_engine() {
@@ -2919,27 +2732,23 @@ static void test_computer_use_agent() {
     CHECK(session.activities.back().result.find("2. key: failed — Stopped: the user pressed Esc.") != std::string::npos);
     CHECK(session.state != "Completed");
 
-    // A model that does not read images gets the controls and the visual model's words, and may name a target.
-    auto seer = std::make_shared<FakeSeer>();
+    // A model that does not read images works from the controls' names.
     ScriptedModel text_only;
-    text_only.replies = {actions({{{"action", "screenshot"}}}), actions({{{"action", "left_click"}, {"target", "the Rectangle tool"}}}), call("app_find", {{"app", "Paint"}}),
+    text_only.replies = {actions({{{"action", "screenshot"}}}), call("app_find", {{"app", "Paint"}}),
                          call("app_act", {{"id", "c1"}, {"operation", "press"}}), call("app_act", {{"id", "c2"}, {"operation", "set"}, {"value", "x"}}), say("Done.")};
     {
         Agent agent(store, text_only, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
         agent.set_computer(driver);
-        agent.set_seer(seer);
         agent.reads_images_override = false;
-        agent.run(session, "Click the rectangle tool");
+        agent.run(session, "Press Save");
     }
-    const size_t tx = session.activities.size() - 5;
-    CHECK(session.activities[tx].result.find("What the screen shows (from the visual model): A drawing app with a Rectangle tool at the top left.") != std::string::npos);
+    const size_t tx = session.activities.size() - 4;
     CHECK(session.activities[tx].result.find("c1 · push button · Save · (450, 420) · press") != std::string::npos && session.activities[tx].result.find("hunter2") == std::string::npos);
-    CHECK(session.activities[tx + 1].state == "completed" && seer->asked[1] == "locate the Rectangle tool" && std::find(driver->log.begin(), driver->log.end(), "move 300,300") != driver->log.end());
-    CHECK(session.activities[tx + 2].subject == "Paint\nRead the controls of Paint");
-    CHECK(session.activities[tx + 3].subject == "Paint\nPressed Save" && std::find(driver->log.begin(), driver->log.end(), "act c1 press ") != driver->log.end());
-    CHECK(session.activities[tx + 4].state == "failed" && session.activities[tx + 4].result == computer::kPassword);
+    CHECK(session.activities[tx + 1].subject == "Paint\nRead the controls of Paint");
+    CHECK(session.activities[tx + 2].subject == "Paint\nPressed Save" && std::find(driver->log.begin(), driver->log.end(), "act c1 press ") != driver->log.end());
+    CHECK(session.activities[tx + 3].state == "failed" && session.activities[tx + 3].result == computer::kPassword);
     bool no_picture = true;
-    for (size_t i = session.messages.size() - 6; i < session.messages.size(); i++) no_picture = no_picture && session.messages[i].images.empty();
+    for (size_t i = session.messages.size() - 5; i < session.messages.size(); i++) no_picture = no_picture && session.messages[i].images.empty();
     CHECK(no_picture);
 
     // At Plan the model may look but not act.
@@ -3658,7 +3467,7 @@ static void test_web() {
         // With the internet off, the web group is not offered at all.
         const Workspace workspace(box.project.string());
         auto offers_web = [&] {
-            for (const ToolSpec& tool : Agent::extra_tools(session, workspace, false, false, box.home)) {
+            for (const ToolSpec& tool : Agent::extra_tools(session, workspace, false, box.home)) {
                 if (tool.name == "web_fetch" || tool.name == "web_search") return true;
             }
             return false;
@@ -3892,14 +3701,14 @@ static void test_tool_catalogue() {
     Sandbox box;
     SessionStore store(box.home);
     const Workspace workspace(box.project.string());
-    // A project with everything: workflows, docs, skills, an MCP server, a window, a model for search by meaning.
+    // A project with everything: workflows, docs, skills, an MCP server, a window.
     box.write("mason.workflows.json", R"({"version": 1, "workflows": {"test": {"executable": "true"}}})");
     box.write(".mason/docs/notes.md", "# Notes\nText.");
     box.write(".mason/skills/release/SKILL.md", "---\ndescription: Release\n---\nSteps.");
     Session session = store.create(workspace.root(), Permission::Auto);
     std::set<std::string> offered;
     for (const ToolSpec& tool : Agent::tools()) offered.insert(tool.name);
-    for (const ToolSpec& tool : Agent::extra_tools(session, workspace, true, true, box.home)) offered.insert(tool.name);
+    for (const ToolSpec& tool : Agent::extra_tools(session, workspace, true, box.home)) offered.insert(tool.name);
     for (const ToolSpec& tool : computer::tools(true, false)) offered.insert(tool.name);
     for (const ToolSpec& tool : Agent::mcp_tools()) offered.insert(tool.name);
     for (const ToolSpec& tool : web::tools()) offered.insert(tool.name);
@@ -5263,6 +5072,41 @@ struct FakeHttp {
     }
 };
 
+/// A stand-in llama-server: it answers as a ready one does, or fails the way MASON_FAKE_SERVER says.
+static fs::path fake_llama_server(const fs::path& base) {
+    const fs::path fake = base / "fake" / "bin" / "llama-server";
+    fs::create_directories(fake.parent_path());
+    std::ofstream(fake) << R"py(#!/usr/bin/env python3
+import sys, json, os, http.server
+args = sys.argv
+port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
+mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
+if mode == 'arch':
+    print("llama_model_load: error loading model architecture: unknown model architecture: 'qwen9'", flush=True); sys.exit(1)
+if mode == 'memory':
+    print("ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory", flush=True); sys.exit(1)
+state = {'health': 0, 'chat': 0}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, value):
+        data = json.dumps(value).encode()
+        self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path == '/v1/models': self.reply(200, {'data': [{'id': alias}]})
+        elif self.path == '/health':
+            state['health'] += 1; self.reply(503 if state['health'] < 3 else 200, {'status': 'ok'})
+        else: self.reply(404, {})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        state['chat'] += 1
+        if state['chat'] < 2: self.reply(503, {'error': {'message': 'Loading model'}})
+        else: self.reply(200, {'choices': [{'message': {'content': 'OK'}}]})
+http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+)py";
+    fs::permissions(fake, fs::perms::owner_all);
+    return fake;
+}
+
 /// In-app updates, llama.cpp notices and gating, and models that count as loaded only after a real reply.
 static void test_updates_and_models() {
     Sandbox box;
@@ -5469,36 +5313,7 @@ static void test_updates_and_models() {
     }
 
     // The whole start, against a stand-in llama-server: stages tick only when they really pass.
-    const fs::path fake = box.base / "fake" / "bin" / "llama-server";
-    fs::create_directories(fake.parent_path());
-    std::ofstream(fake) << R"py(#!/usr/bin/env python3
-import sys, json, os, http.server
-args = sys.argv
-port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
-mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
-if mode == 'arch':
-    print("llama_model_load: error loading model architecture: unknown model architecture: 'qwen9'", flush=True); sys.exit(1)
-if mode == 'memory':
-    print("ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory", flush=True); sys.exit(1)
-state = {'health': 0, 'chat': 0}
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def reply(self, code, value):
-        data = json.dumps(value).encode()
-        self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
-    def do_GET(self):
-        if self.path == '/v1/models': self.reply(200, {'data': [{'id': alias}]})
-        elif self.path == '/health':
-            state['health'] += 1; self.reply(503 if state['health'] < 3 else 200, {'status': 'ok'})
-        else: self.reply(404, {})
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get('Content-Length', 0)))
-        state['chat'] += 1
-        if state['chat'] < 2: self.reply(503, {'error': {'message': 'Loading model'}})
-        else: self.reply(200, {'choices': [{'message': {'content': 'OK'}}]})
-http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
-)py";
-    fs::permissions(fake, fs::perms::owner_all);
+    const fs::path fake = fake_llama_server(box.base);
     const fs::path file = box.base / "models" / "Coder-7B-Q4_K_M.gguf";
     GgufHeader().text("general.architecture", "qwen3moe").write(file, 4096);
     const LocalModel coder{"Coder-7B-Q4_K_M", file.string(), 4096, "Test"};
@@ -5736,11 +5551,6 @@ static void test_model_abilities_and_records() {
     family.tool_calls = true;
     CHECK(abilities::chips(family).size() == 1 && abilities::chips(family)[0].chips == (std::vector<std::string>{"Calls tools"}));
 
-    // B2: a job is "Not declared", "Declared · not tried yet", or the record, never "not tried yet" once there is one.
-    std::vector<records::JobState> jobs = records::jobs(qwen, nullptr);
-    CHECK(jobs.size() == 3 && jobs[0].state == "Declared · not tried yet" && jobs[1].state == "Not declared" && !jobs[1].possible && jobs[2].state == "Not declared");
-    CHECK(records::jobs(DeclaredAbilities{}, nullptr)[0].state == "Works through Mason's action format");
-    CHECK(records::jobs(inkling, nullptr)[1].state == "Declared · not tried yet" && records::jobs(inkling, nullptr)[2].possible);
 
     // B3: a run becomes a record; records merge and survive a second writer.
     Sandbox box;
@@ -5797,9 +5607,7 @@ static void test_model_abilities_and_records() {
     records::update(box.home, "coder.gguf", [](ModelRecord& record) { record.coding.runs++; });
     CHECK(records::load(box.home).count("other.gguf") == 1 && records::find("coder.gguf", box.home)->coding.runs == 3);
 
-    // B2 and B4 from the record.
-    jobs = records::jobs(qwen, &*coder);
-    CHECK(jobs[0].state == "Completed 1 of 2 runs" && jobs[2].state == "2 of 4 steps worked");
+    // B4 from the record.
     CHECK(records::track_heading(nullptr) == "No runs yet. This fills in as you use the model." && records::track_heading(&*coder) == "Track record here · from your last 2 runs");
     const std::vector<records::TrackRow> rows = records::track(*coder);
     CHECK(rows.size() == 5 && rows[0].label == "Edits applied" && rows[0].value == "2 of 4 edits" && rows[0].share && *rows[0].share == 0.5);
@@ -5853,10 +5661,6 @@ static void test_model_abilities_and_records() {
         const DeclaredAbilities ocr_declared = abilities::from_files(ocr, cache.home);
         CHECK(abilities::chips(ocr_declared).back().chips == (std::vector<std::string>{"Card: Image to text, OCR, documents"}) && abilities::card_specialty(ocr_declared) == "OCR");
         CHECK(abilities::role_label(ocr, ocr_declared) == "OCR · reads images");
-        // Not counted as ready for coding: listed under its specialty instead.
-        const std::vector<records::Readiness> ready = records::readiness({ocr}, cache.home);
-        CHECK(ready[0].best.empty() && ready[0].missing == "No model on this computer can run the agent");
-        CHECK(records::specialties({ocr}, cache.home) == (std::vector<std::string>{"OCRia-1-Q4_K_M · Card: OCR"}));
         // A repository that could not be read is remembered, and not asked again.
         int failed = 0;
         const LocalModel other{"x", (cache.project / "hub" / "models--a--b" / "x.gguf").string(), 0, "Hugging Face cache"};
@@ -5865,9 +5669,6 @@ static void test_model_abilities_and_records() {
         abilities::fetch_cards({other}, cache.home, refusing);
         CHECK(failed == 1 && !abilities::cached_card("a/b", cache.home));
     }
-    // A model that reads images is offered when the one in use does not.
-    CHECK(records::image_warning("Qwen2.5 Coder 7B", qwen) == "Qwen2.5 Coder 7B doesn't read images (its model file says text only). Computer use and visual checks need a model that does.");
-    CHECK(records::image_warning("Inkling", inkling).empty());
 }
 
 /// Every ledger kind a scripted run can trigger is recorded on the session and the request, and on the record.
@@ -6010,8 +5811,6 @@ static void test_helpers() {
         CHECK(record && record->coding.runs == 1 && record->helper.runs == 1 && record->helper.done == 1);
         CHECK(record && record->caught.count("format") && record->caught.at("format") == 1 && record->tools.count("edit") && record->tools.at("edit").ok == 1 && record->tools.at("edit").failed == 1);
         CHECK(record && records::to_json(*record)["jobs"]["helper"] == json({{"runs", 1}, {"done", 1}}));
-        const std::vector<records::JobState> jobs = record ? records::jobs({}, &*record) : std::vector<records::JobState>{};
-        CHECK(!jobs.empty() && jobs.back().job == "Helper" && jobs.back().state == "Finished 1 of 1 helper task");
     }
     // A helper never has more permission than its parent: in Review edits its write asks through the parent, and a
     // read-only run is not offered delegate_task at all.
@@ -6037,10 +5836,10 @@ static void test_helpers() {
         Session reading = store.create(workspace.root(), Permission::ReadOnly);
         reading.ask_only = true;
         bool offered = false;
-        for (const ToolSpec& tool : Agent::extra_tools(reading, workspace, false, false, box.home)) offered = offered || tool.name == "delegate_task";
+        for (const ToolSpec& tool : Agent::extra_tools(reading, workspace, false, box.home)) offered = offered || tool.name == "delegate_task";
         CHECK(!offered);
         Session building = store.create(workspace.root(), Permission::Auto);
-        for (const ToolSpec& tool : Agent::extra_tools(building, workspace, false, false, box.home)) offered = offered || tool.name == "delegate_task";
+        for (const ToolSpec& tool : Agent::extra_tools(building, workspace, false, box.home)) offered = offered || tool.name == "delegate_task";
         // Always sent when the run can edit, never behind enable_tools, so a model sees it without loading a group.
         CHECK(offered && tool_groups::group_of("delegate_task").empty());
         ScriptedModel refused;
@@ -6370,16 +6169,9 @@ static void test_models_page_picks() {
     Machine no_card;
     no_card.ram_total = 32 * kGiB;
     CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 32k tokens");
-    CHECK(placement_text(Placement::Graphics, no_card) == "● All in memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
-    CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
     CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 32k context");
     CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 32k context · about 41 tok/s");
     CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
-    {
-        MemoryProfile profile;
-        const std::vector<FitRow> rows = fit_rows(profile, 16 * kGiB, machine);
-        CHECK(rows.size() == 3 && rows[0].label == "8k" && rows[0].words == "fits" && rows[2].label == "128k" && rows[2].words == "spills to RAM");
-    }
     // One ranked list with a single top pick.
     Candidate a{small, false, "", 10, true}, b{mid, true, "qwen3", 5, true}, c{big, false, "", 1, true};
     Sandbox box;
@@ -6468,43 +6260,23 @@ static void test_models_page_picks() {
     const std::vector<Fact> facts = result_facts({"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, 2);
     CHECK(facts.size() == 2 && facts[0].text == "tool calls" && facts[0].tone == Tone::Good && facts[1].text == "2 on this PC");
     CHECK(result_facts({"x/y", 1, 0, {}, "text-generation", false, nullptr}, 0)[0].text == "tool calls not declared");
-    CHECK(discover_note(machine) == "All GGUF sizes · About 22.6 GB available for a model");
-    // Thinking: planning is decided per request, except in Read only and Ask, where every request is planning.
-    CHECK(thinking_for("off", Permission::Auto, false) == "off" && thinking_for("on", Permission::Auto, false) == "on");
-    CHECK(thinking_for("planning", Permission::Auto, false) == "planning" && thinking_for("planning", Permission::ReadOnly, true) == "on" && thinking_for("", Permission::Auto, false).empty());
 }
 
 static void test_models_page_library() {
     using namespace models_view;
     DeclaredAbilities tools;
     tools.tool_calls = true;
-    DeclaredAbilities no_tools;
-    no_tools.tool_calls = false;
-    DeclaredAbilities sees = tools;
-    sees.vision = true;
-    const LocalModel coder{"Coder-Q4_K_M", "/m/coder.gguf", 1, "test"}, embed{"nomic-embed-text-v1.5", "/m/nomic-embed-text.gguf", 1, "test"}, reader{"mmproj-Coder-F16", "/m/mmproj-coder.gguf", 1, "test"};
-    CHECK(jobs_of(coder, tools) == std::vector<std::string>{"code"} && jobs_of(coder, DeclaredAbilities{}) == std::vector<std::string>{"code"});
-    CHECK(jobs_of(coder, sees) == (std::vector<std::string>{"code", "pages"}) && jobs_of(coder, no_tools) == std::vector<std::string>{"none"});
-    CHECK(jobs_of(embed, tools) == std::vector<std::string>{"search"} && jobs_of(reader, tools).empty());
-    CHECK(job_column({"code", "pages"}) == "Code and pages" && job_column({"code"}) == "Writes code" && job_column({"search"}) == "Searches code" && job_column({"none"}) == "Not for Mason");
-    CHECK(in_job({"code", "pages"}, "pages") && in_job({"code"}, "all") && !in_job({}, "all") && !in_job({"search"}, "code") && in_job({"none"}, "none"));
-    CHECK(parse_job("code") == "code" && parse_job("Writes code") == "code" && parse_job("pages") == "pages" && parse_job("search") == "search" && parse_job("none") == "none" && parse_job("all") == "all" && parse_job("fish").empty());
-    CHECK(job_keys() == (std::vector<std::string>{"all", "code", "pages", "search", "none"}) && job_title("pages") == "Looks at pages");
-    // Your runs and WHAT IT CAN DO.
+    // What a model declares beside what it did here.
     ModelRecord record;
-    CHECK(runs_text(nullptr) == "not used yet" && runs_text(&record) == "not used yet");
-    record.coding.runs = 14;
-    record.coding.completed = 11;
-    CHECK(runs_text(&record) == "11 of 14 finished" && !runs_poor(&record));
-    record.coding.completed = 6;
-    CHECK(runs_poor(&record));
     const std::vector<AbilityRow> rows = ability_rows(tools, nullptr, 32768);
     CHECK(rows.size() == 5 && rows[0].ability == "Calls tools" && rows[0].declared == "declared" && rows[0].proven == "not yet used");
-    CHECK(rows[2].declared == "32k declared" && rows[4].declared == "no picture reader" && rows[4].pick_helper);
+    CHECK(rows[2].declared == "32k declared" && rows[4].ability == "Reads images" && rows[4].declared == "not declared");
+    record.coding.runs = 14;
+    record.coding.completed = 6;
+    CHECK(ability_rows(tools, &record, 32768)[1].proven == "6 of 14" && !ability_rows(tools, &record, 32768)[1].proven_good);
     // Context sizes count thousands of 1024 tokens, the way models declare them.
     record.contexts[32768].peak_prompt_tokens = 20480;
     CHECK(ability_rows(tools, &record, 32768)[2].proven == "proven to 20k");
-    CHECK(std::string(kAbilityNote) == "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.");
 }
 
 static void test_models_page_coding_test() {
@@ -7259,7 +7031,7 @@ static void test_resumable_downloads() {
     CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, downloads::Source{server.url(), {"huggingface.co", "hf.co"}}));
 }
 
-/// Thinking "On for planning only": decided per request, not by a server setting; kept per model; offered only when declared.
+/// Auto on a model that says it thinks: it thinks for planning only, decided per request, not by a server setting.
 static void test_thinking_for_planning() {
     Sandbox box;
     setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
@@ -7282,7 +7054,7 @@ static void test_thinking_for_planning() {
     const std::vector<ChatMessage> step = {{"user", "hello", {}, ""}, asked, {"tool", "the file", {}, "call_1"}};
     OpenAIClient client({server.url(), "coder", ""});
     client.add_extra_body({{"chat_template_kwargs", {{"keep", 1}}}, {"temperature", 0.2}});
-    Agent::apply_thinking("planning", client);
+    Agent::apply_thinking("", true, false, client);
     CHECK(client.thinking_for_planning());
     // Planning: the first call of the request thinks, with the tools offered all the same.
     client.complete(first, tools, nullptr, nullptr);
@@ -7304,49 +7076,30 @@ static void test_thinking_for_planning() {
         CHECK(bodies[0]["chat_template_kwargs"]["keep"] == 1 && bodies[1]["chat_template_kwargs"]["keep"] == 1 && bodies[1]["temperature"] == 0.2);
         CHECK(!bodies[1].contains("reasoning_effort") && !bodies[1].contains("thinking_budget_tokens"));
     }
-    // On sends nothing (the server's own); Off turns it off on every request; a session's own level replaces planning-only.
+    // Auto in Plan, and on a model that doesn't say it thinks, sends nothing; Off turns it off on every request; a
+    // session's own level replaces planning-only.
     bodies.clear();
     OpenAIClient always({server.url(), "coder", ""});
-    Agent::apply_thinking("on", always);
+    Agent::apply_thinking("", true, true, always);
     always.complete(step, tools, nullptr, nullptr);
     OpenAIClient never({server.url(), "coder", ""});
-    Agent::apply_thinking("off", never);
+    Agent::apply_thinking("off", true, false, never);
     never.complete(first, tools, nullptr, nullptr);
-    Agent::apply_thinking("planning", always);
-    Agent::apply_reasoning("off", always);
+    OpenAIClient hard({server.url(), "coder", ""});
+    Agent::apply_thinking("high", true, false, hard);
+    hard.complete(step, tools, nullptr, nullptr);
+    Agent::apply_thinking("", true, false, always);
+    Agent::apply_thinking("off", true, false, always);
     {
         const PlanningCall planning;
         always.complete(first, {}, nullptr, nullptr);
     }
-    CHECK(bodies.size() == 3 && !bodies[0].contains("chat_template_kwargs") && bodies[1]["chat_template_kwargs"]["enable_thinking"] == false &&
-          bodies[2]["chat_template_kwargs"]["enable_thinking"] == false && !always.thinking_for_planning());
-    // Kept per model file in model-thinking.json, by full path; the older single choice is the default for files
-    // without their own, and On when there is neither.
-    using namespace models_view;
-    const fs::path home = box.base / "data";
-    const std::string model_file = (box.base / "models" / "Coder-Q4_K_M.gguf").string();
-    CHECK(saved_thinking(model_file, home) == "on" && thinking_choice(model_file, true, home) == "on");
-    save_thinking(model_file, "planning", home);
-    CHECK(json::parse(read_file(home / "model-thinking.json"))[model_file] == "planning");
-    CHECK(saved_thinking((box.base / "models" / "." / "Coder-Q4_K_M.gguf").string(), home) == "planning");
-    CHECK(thinking_choice(model_file, true, home) == "planning");
-    CHECK_THROWS(save_thinking(model_file, "sometimes", home));
-    Preferences older;
-    older.thinking = "off";
-    older.save();
-    CHECK(saved_thinking((box.base / "models" / "Other.gguf").string(), home) == "off" && saved_thinking(model_file, home) == "planning");
-    // "On for planning only" is offered only when the model declares thinking; a saved one reads as On otherwise.
-    CHECK(thinking_choice(model_file, false, home) == "on");
-    CHECK(thinking_options(true).size() == 3 && thinking_options(true)[1].second == "On for planning only");
-    CHECK(thinking_options(false) == (std::vector<std::pair<std::string, std::string>>{{"off", "Off"}, {"on", "On"}}));
-    DeclaredAbilities thinks;
-    thinks.reasoning = {"on"};
-    CHECK(declares_thinking(thinks) && !declares_thinking(DeclaredAbilities{}));
-    // A server Mason did not start: nothing is sent.
-    CHECK(thinking_choice_for({server.url(), "someone-elses", ""}, std::nullopt, home).empty());
+    CHECK(bodies.size() == 4 && !bodies[0].contains("chat_template_kwargs") && bodies[1]["chat_template_kwargs"]["enable_thinking"] == false && bodies[1]["thinking_budget_tokens"] == 0 &&
+          bodies[2]["chat_template_kwargs"]["enable_thinking"] == true && bodies[2]["thinking_budget_tokens"] == 8192 && bodies[3]["chat_template_kwargs"]["enable_thinking"] == false && !always.thinking_for_planning());
     OpenAIClient untouched({server.url(), "coder", ""});
-    Agent::apply_thinking("", untouched);
+    Agent::apply_thinking("", false, false, untouched);
     CHECK(!untouched.thinking_for_planning() && !untouched.extra_body().contains("chat_template_kwargs"));
+    unsetenv("MASON_DATA_HOME");
 }
 
 /// A "New session" left without a request has no row in the sidebar once its screen is left.
@@ -7966,7 +7719,7 @@ static void test_step_out() {
     {
         Session session = store.create(workspace.root(), Permission::Auto);
         std::vector<ToolSpec> offered = Agent::tools();
-        const std::vector<ToolSpec> extra = Agent::extra_tools(session, workspace, false, false, box.home);
+        const std::vector<ToolSpec> extra = Agent::extra_tools(session, workspace, false, box.home);
         offered.insert(offered.end(), extra.begin(), extra.end());
         int seen = 0;
         for (const ToolSpec& tool : offered) {
@@ -8080,7 +7833,8 @@ static void test_step_out() {
     CHECK(std::string(reasoning::kCaption) == "Thought");
 
     // No model, or one Mason picked: said in words.
-    CHECK(model_words::picked("Qwen4", model_words::kPickRunning) == "Using Qwen4 · this session had no model, so Mason picked it because it is the model running now. Change it under ⋯ › More › Model.");
+    CHECK(model_words::picked("Qwen4", model_words::kPickRunning) == "Using Qwen4 · this session had no model, so Mason picked it because it is the model running now. Change it in the title bar.");
+    CHECK(std::string(model_words::kOneModel) == "Mason uses one model. Pick it with /model.");
     CHECK(std::string(model_words::kNoModelTitle) == "Choose a model first" && std::string(model_words::kNoModel) == "This session has no model to run. Add or start one in Models, then send again.");
 }
 
@@ -9356,7 +9110,7 @@ static void test_harness_like_codex_claude() {
         const std::set<std::string> core = tool_names(Agent::tools());
         CHECK(core == (std::set<std::string>{"list_files", "read_file", "search_files", "search_next", "edit_file", "write_file", "run_command", "update_plan"}));
         Session session = store.create(box.project.string(), Permission::Auto);
-        const std::set<std::string> extra = tool_names(Agent::extra_tools(session, Workspace(box.project.string()), false, false, box.home));
+        const std::set<std::string> extra = tool_names(Agent::extra_tools(session, Workspace(box.project.string()), false, box.home));
         CHECK(extra.count("find_symbol") == 1);
         for (const char* old : {"read_lines", "apply_edits", "apply_patch", "run_shell", "navigate_code", "repository_map", "inspect_symbol", "check_page", "create_file", "replace_file", "search_text"}) {
             CHECK(core.count(old) == 0 && extra.count(old) == 0);
@@ -10003,8 +9757,8 @@ static void test_agent_loop() {
         CHECK(model.seen.size() == 1 && session.state == "Completed" && session.turns.back().changes.empty() && session.ending && session.ending->code == "done");
     }
 
-    // §2 All of Mason's checks together hand the work back at most once: here the project's beforeVerify hook and the
-    // reviewer, in one message. The answer after that is accepted.
+    // §2 All of Mason's checks together hand the work back at most once: here the project's beforeVerify hook. The
+    // answer after that is accepted.
     {
         Sandbox box;
         const Workspace workspace(box.project.string());
@@ -10013,19 +9767,17 @@ static void test_agent_loop() {
         policies::command("hooks on", workspace, box.home);
         SessionStore store(box.home);
         Session session = store.create(workspace.root(), Permission::Auto);
-        ScriptedModel worker, judge;
+        ScriptedModel worker;
         worker.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a * b\n"}}), say("Done."), say("Still done."), say("Never reached.")};
-        judge.replies = {say(R"J([{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies."}])J")};
         Agent agent(store, worker, yes, quiet);
         agent.set_hooks_need_sandbox(false);
-        agent.set_reviewer(&judge);
         agent.run(session, "Make add return the sum");
         std::vector<std::string> handed;
         for (const ChatMessage& message : session.messages) {
             if (message.role == "user" && message.content.find("Fix what is real, then answer again.") != std::string::npos) handed.push_back(message.content);
         }
-        CHECK(handed.size() == 1 && handed[0].find("The hook gate (beforeVerify) failed") != std::string::npos && handed[0].find("A separate reviewer read your changes") != std::string::npos);
-        CHECK(session.state == "Completed" && session.turns.back().answer == "Still done." && worker.replies.size() == 1 && judge.seen.size() == 1);
+        CHECK(handed.size() == 1 && handed[0].find("The hook gate (beforeVerify) failed") != std::string::npos);
+        CHECK(session.state == "Completed" && session.turns.back().answer == "Still done." && worker.replies.size() == 1);
     }
 
     // §3 The system message stays the same for the session; notes, the plan and milestones open each user message.
@@ -10549,6 +10301,7 @@ static void test_small_model_harness() {
 
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
+#include "models_tests.inc"
 #include <cmath>
 #include "design_live_tests.inc"
 
@@ -10558,10 +10311,12 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"computer use: the engine", test_computer_use_engine}, {"computer use: the agent", test_computer_use_agent}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments and milestones", test_planning}, {"Transformers models", test_transformers}, {"computer use: the engine", test_computer_use_engine}, {"computer use: the agent", test_computer_use_agent}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
+        {"one model: the card", test_model_card}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
+        {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},
         {"design: state from files", test_design_state}, {"design: the watcher", test_design_watcher}, {"design: comments, text, knobs and variants", test_design_edits}, {"design: cards and skills", test_design_cards_and_skills}, {"design: rendering and export", test_design_render_and_export}, {"design: the agent and the CLI", test_design_agent_and_cli}, {"design: variants side by side", test_design_variants_side_by_side},

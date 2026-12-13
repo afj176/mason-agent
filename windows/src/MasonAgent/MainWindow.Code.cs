@@ -16,8 +16,6 @@ public sealed partial class MainWindow
 {
     CodeStore? codeStore;
     CancellationTokenSource? codeOperation;
-    Action? refreshCodeProfiles;
-    Action<Guid>? selectCodingModel;
     Func<IEnumerable<TitleHit>>? codeSearchHits;
     Func<Task>? compactCodeContext;
 
@@ -56,7 +54,7 @@ public sealed partial class MainWindow
         TextBox draft = null!; Grid draftHost = null!; TextBlock designHint = null!;
     /// <summary>The answers panel on the message box (asks.md) and the ask the user closed with ✕, so it stays closed.</summary>
     ContentControl askHost = null!; CodeAsk? askClosed = null; FrameworkElement composerBox = null!;
-        ComboBox reasoning = null!; Segmented agentMode = null!;
+        Segmented agentMode = null!;
         // Approval cards line up with the message box under them: the same 720 px column, the same left edge.
         var approvalHost = new ContentControl { MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         TaskCompletionSource<bool>? pendingApproval = null;
@@ -128,8 +126,6 @@ public sealed partial class MainWindow
         projectSwitcher.Padding=new Thickness(11,7,11,7);
         AutomationProperties.SetName(projectSwitcher,"Switch coding project");
         var projectMenu=Fluent.Acrylic(new MenuFlyout());projectSwitcher.Flyout=projectMenu;
-        var profiles = new ComboBox { PlaceholderText = "Choose model", MinWidth = 130, MaxWidth = 210 };
-        AutomationProperties.SetName(profiles, "Coding model");
         // The Access chip and popover, "What Mason can touch": the session permission (Changes), the session network
         // setting (Internet) and, under Advanced, the command shell. Words and order come from CodeAccess.
         var shellKinds = new[] { CodeShellKind.Recommended, CodeShellKind.CommandPrompt, CodeShellKind.PowerShell, CodeShellKind.GitBash, CodeShellKind.Direct };
@@ -207,7 +203,10 @@ public sealed partial class MainWindow
         var fileProject=CodeNote("",11);fileProject.MaxWidth=150;fileProject.MaxLines=1;fileProject.TextTrimming=TextTrimming.CharacterEllipsis;
         var transcript = new StackPanel { Spacing = 18, Margin = new Thickness(24, 28, 24, 20), MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center };
         StackPanel? resultActions = null;
-        var transcriptScroll = CodeScroll(transcript); bool followTail = true, pendingTranscriptTail = true;
+        // The "can't read images" card sits at the end of the thread, outside the rows a live run redraws.
+        var imagesHost = new ContentControl { MaxWidth = 720, Margin = new Thickness(24, 0, 24, 20), HorizontalAlignment = HorizontalAlignment.Center, HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false, Visibility = Visibility.Collapsed }; CodeSession? imagesFor = null;
+        var thread = new StackPanel(); thread.Children.Add(transcript); thread.Children.Add(imagesHost);
+        var transcriptScroll = CodeScroll(thread); bool followTail = true, pendingTranscriptTail = true;
         // The shape of a file list while the project's files are being listed (added to the Files area below).
         var fileSkeleton = Fluent.Skeleton(.5, .72, .62, .8, .44, .68, .56); fileSkeleton.Margin = new Thickness(6, 8, 6, 0); fileSkeleton.Visibility = Visibility.Collapsed;
         // Behind the onboarding and intro states only, across the whole conversation area rather than the reading column.
@@ -243,15 +242,16 @@ public sealed partial class MainWindow
         }
         transcriptScroll.Loaded += (_, _) => DispatcherQueue.TryEnqueue(RestoreTranscriptTail);
         // Size the transcript from the scroller, as Chat does. Left to stretch, the scroller centres it by its natural width first and the stretched panel then overflows to the right by that margin.
-        transcriptScroll.SizeChanged += (_, _) => { transcript.Width = Math.Max(200, Math.Min(transcript.MaxWidth, transcriptScroll.ActualWidth - 56)); if (emptyHost != null) FitWelcome(emptyHost, transcriptScroll.ActualHeight - 60); };
+        transcriptScroll.SizeChanged += (_, _) => { transcript.Width = imagesHost.Width = Math.Max(200, Math.Min(transcript.MaxWidth, transcriptScroll.ActualWidth - 56)); if (emptyHost != null) FitWelcome(emptyHost, transcriptScroll.ActualHeight - 60); };
         var state = CodeNote("");
         var context = CodeNote("Context measured before each action"); context.MaxLines = 2; context.TextTrimming = TextTrimming.CharacterEllipsis;
         contextLink = CodeLink("Context", (_, _) => OpenTab("context", "", true)); contextLink.FontSize = 12;
         AutomationProperties.SetName(contextLink, "Coding context and checkpoints");
-        draft = new TextBox { PlaceholderText = "Describe a change, ask about the repo, or @ a file…", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 76, MaxHeight = 170, MaxLength = 16000, BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+        draft = new TextBox { PlaceholderText = "Ask for a change, or @ a file", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 76, MaxHeight = 170, MaxLength = 16000, BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
         ToolTipService.SetToolTip(draft,"Build keeps the current task’s requirements across follow-ups. Type /new followed by a request to start a separate task.");
         AutomationProperties.SetName(draft, "Coding message"); ComposerBox(draft);
-        reasoning = new ComboBox { ItemsSource = new[] { "Default", "Off", "Low", "Medium", "High" }, SelectedIndex = 0, MinWidth = 95 }; AutomationProperties.SetName(reasoning, "Coding reasoning");
+        // Thinking belongs to the session (docs/design/models-page.md); it shows when the model in use declares it.
+        var (thinking, showThinking) = ThinkingButton(() => session?.Reasoning ?? CodeThinking.Auto, choice => { if (session != null) { session.Reasoning = choice; Save(); } }, code: true);
         agentMode = new Segmented("Coding mode", new (string Label, string? Glyph)[] { ("Build", ""), ("Ask", "") }, 0, stretch: true);
         ToolTipService.SetToolTip(agentMode.View, "Build performs workspace work. Ask explores without file writes or commands.");
         spinner = BrandControl(new ProgressRing { Width = 15, Height = 15, Visibility = Visibility.Collapsed });
@@ -348,7 +348,7 @@ public sealed partial class MainWindow
         followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
         followUpButtons.Spacing = 6; followUpButtons.Visibility=Visibility.Collapsed;
         foreach (var control in followUpButtons.Children.OfType<Button>()) control.Style = Token("MasonToolButton");
-        foreach (var control in new Control[] { profiles, accessChip, toolsChip, runBackground })
+        foreach (var control in new Control[] { accessChip, toolsChip, runBackground })
         {
             control.Height = 32; control.MinHeight = 0; control.FontSize = 13; control.VerticalAlignment = VerticalAlignment.Center;
             if (control is Button) control.Padding = new Thickness(12, 0, 12, 0);
@@ -373,9 +373,9 @@ public sealed partial class MainWindow
         plus.Flyout = plusMenu;
         // docs/design/access.md: one access chip, "What Mason may do", replaces Build / Ask, "When Mason changes files" and
         // Access in the + menu. Four levels, then Internet, "Review changes when done" and "Also commit after each run".
-        changesLabel = new TextBlock { Text = "Ask before changes", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        levelGlyph = Glyph("", 12);
-        levelChip = new Button { Content = Row(levelGlyph, changesLabel, Glyph("", 9)), Height = 28, MinHeight = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center };
+        changesLabel = new TextBlock { Text = "Ask before changes", VerticalAlignment = VerticalAlignment.Center, FontSize = 13 };
+        levelGlyph = Glyph("\uEA18", 12);
+        levelChip = new Button { Content = Row(levelGlyph, changesLabel, Glyph("", 9)), Height = 28, MinHeight = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center };
         ((StackPanel)levelChip.Content).Spacing = 6;
         AutomationProperties.SetName(levelChip, "What Mason may do");
         // Tinted with the theme accent; high contrast keeps the system button colours.
@@ -385,7 +385,7 @@ public sealed partial class MainWindow
             bool dark = levelChip.ActualTheme == ElementTheme.Dark;
             // access.md board A: amber with a shield while Full access is on, so it is never on by surprise.
             bool full = session != null && CodeAccess.IsFull(session);
-            levelGlyph.Glyph = full ? "\uEA18" : "\uE70F";
+            levelGlyph.Visibility = full ? Visibility.Visible : Visibility.Collapsed;
             if (full)
             {
                 var caution = ThemePalette.Caution(dark);
@@ -394,14 +394,13 @@ public sealed partial class MainWindow
                 levelChip.Foreground = new SolidColorBrush(caution);
                 return;
             }
-            levelChip.Background = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)40 : (byte)24));
-            levelChip.BorderBrush = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)110 : (byte)80));
+            levelChip.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); levelChip.ClearValue(Control.BorderBrushProperty);
             levelChip.Foreground = new SolidColorBrush(ThemePalette.Accent(dark));
         }
         // The chip moves between the new-session screen and the thread, so it is tinted again whenever it is placed.
         TintLevelChipNow = TintLevelChip;
         TintLevelChip(); levelChip.ActualThemeChanged += (_, _) => TintLevelChip(); levelChip.Loaded += (_, _) => TintLevelChip();
-        var levelMenu = new StackPanel { Spacing = 2, Width = 400 };
+        var levelMenu = new StackPanel { Spacing = 2, Width = 338 };
         var levelFlyout = Fluent.Acrylic(new Flyout { Content = levelMenu, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         levelChip.Flyout = levelFlyout;
         // Sets a level on the session and shows it everywhere it appears.
@@ -432,16 +431,14 @@ public sealed partial class MainWindow
             if (session == null) return;
             var owner = session;
             var current = CodeAccess.EffectivePermission(owner);
-            levelMenu.Children.Add(new TextBlock { Text = "WHAT MASON MAY DO", Style = Token("MasonGroupLabel"), Margin = new Thickness(10, 4, 10, 4) });
             foreach (var choice in CodeAccess.Changes)
             {
                 bool chosen = choice.Permission == current;
-                var check = new TextBlock { Text = "✓", Width = 14, Style = Token("MasonAccentText"), Opacity = chosen ? 1 : 0, VerticalAlignment = VerticalAlignment.Top };
-                var words = new StackPanel { Spacing = 2 };
+                var check = Sign("\uE73E", 12, Ink.Accent); check.Opacity = chosen ? 1 : 0;
+                var words = new StackPanel { Spacing = 1 };
                 words.Children.Add(new TextBlock { Text = choice.Name, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
                 words.Children.Add(new TextBlock { Text = choice.Detail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-                var option = new Button { Content = Row(check, words), Style = Token("SubtleButtonStyle"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 8, 10, 8) };
-                ((StackPanel)option.Content).Spacing = 10;
+                var option = new Button { Content = Columns("* auto", 10, words, check), Style = Token("SubtleButtonStyle"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(10, 6, 10, 7), CornerRadius = new CornerRadius(7) };
                 AutomationProperties.SetName(option, choice.Name + (chosen ? ", selected" : ""));
                 if (chosen) option.Background = (Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"];
                 // Board A: the chosen Full access row is amber, like its chip.
@@ -501,7 +498,8 @@ public sealed partial class MainWindow
         var pillRow = Row(new TextBlock { Text = CodeSessionAllows.Pill, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, pillOff); pillRow.Spacing = 2;
         commandsPill = new Border { Child = pillRow, Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(10, 0, 4, 0), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
             Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], Visibility = Visibility.Collapsed };
-        Grid.SetColumn(commandsPill, 2); composerTools.Children.Add(commandsPill);
+        var afterLevel = Row(thinking, commandsPill); afterLevel.Spacing = 0; afterLevel.Margin = new Thickness(4, 0, 0, 0);
+        Grid.SetColumn(afterLevel, 2); composerTools.Children.Add(afterLevel);
         CodeSessionAllows.Changed += _ => DispatcherQueue.TryEnqueue(ShowAccess);
         Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
         Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
@@ -544,9 +542,9 @@ public sealed partial class MainWindow
         holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
         holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
         holdLine.Child = holdRow;
-        (modelLine, showModelGate) = ModelGateLine(profiles, coding: true);
+        (modelLine, showModelGate) = ModelGateLine();
         modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(Enable);
-        ModelLibraryChanged += () => DispatcherQueue.TryEnqueue(Enable);
+        ModelsChanged += Enable;
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
         {
             if (!heldSend || !ModelReady) return;
@@ -756,7 +754,7 @@ public sealed partial class MainWindow
         var undoButton=MenuItem("\uE7A7","Undo last request",()=>UndoRequest(false));
         var sessionMenu=new StackPanel{Spacing=2,Width=320};
         // The ⋯ menu (thread-first.md §2, steps-and-rewind.md §2): rename, Notes and step details, settings and delete, and under More the model,
-        // reasoning and agent, the undo, fork and transfer actions, then delete.
+        // agent, the undo, fork and transfer actions, then delete.
         var sessionFlyout=Fluent.Acrylic(new Flyout{Placement=FlyoutPlacementMode.BottomEdgeAlignedRight});
         Button OpenItem(string glyph,string label,Action run)=>MenuItem(glyph,label,()=>{sessionFlyout.Hide();run();return Task.CompletedTask;});
         var deliveryItem=OpenItem("","Commit & pull request",()=>OpenTab("delivery","",true));
@@ -783,22 +781,17 @@ public sealed partial class MainWindow
         var deleteWords=new TextBlock{Text="Delete session",Foreground=(Brush)Application.Current.Resources["SystemFillColorCriticalBrush"]};deleteSession.Content=Row(Glyph(""),deleteWords);
         sessionMenu.Children.Add(deleteSession);
         // Under More, only what Codex and Claude Code also offer for a session (follow-codex-claude): background tasks,
-        // commit and pull request, the model and its reasoning, undo, fork and export. Mason's other pages stay reachable
+        // commit and pull request, undo, fork and export. Mason's other pages stay reachable
         // from the command palette and the slash commands.
         var moreMenu=new StackPanel{Spacing=2};
         foreach(var item in new FrameworkElement[]{
             OpenItem("","Background tasks",()=>OpenTab("tasks","",true)),
             deliveryItem})moreMenu.Children.Add(item);
         moreMenu.Children.Add(Divider());
-        profiles.Header="Model";profiles.Height=double.NaN;profiles.HorizontalAlignment=HorizontalAlignment.Stretch;profiles.MaxWidth=double.PositiveInfinity;profiles.Margin=new Thickness(0,6,0,0);
-        reasoning.Header="Reasoning";reasoning.HorizontalAlignment=HorizontalAlignment.Stretch;reasoning.Margin=new Thickness(0,6,0,8);
-        moreMenu.Children.Add(profiles);
-        moreMenu.Children.Add(reasoning);
-        moreMenu.Children.Add(Divider());
         foreach(var item in new FrameworkElement[]{undoButton,MenuItem("","Fork from a request…",ForkSession),MenuItem("","Fork into a worktree…",()=>{sessionFlyout.Hide();return ForkIntoWorktree();}),MenuItem("","Export session…",ExportSession)})moreMenu.Children.Add(item);
         sessionMenu.Children.Add(new Expander{Header="More",Content=moreMenu,IsExpanded=false,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,Margin=new Thickness(0,4,0,0)});
         sessionFlyout.Content=new ScrollViewer{Content=sessionMenu,MaxHeight=640,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(0,0,8,0)};
-        sessionFlyout.Opening+=(_,_)=>{RefreshModels();undoButton.IsEnabled=session!=null&&CodeRewind.LatestUndoable(session)!=null;
+        sessionFlyout.Opening+=(_,_)=>{undoButton.IsEnabled=session!=null&&CodeRewind.LatestUndoable(session)!=null;
             ((TextBlock)((StackPanel)deliveryItem.Content).Children[1]).Text=session?.Delivery?.Url!=null?"Pull request & CI":"Commit & pull request";};
         sessionTools.Flyout=sessionFlyout;
         sessionTools.Style=Token("MasonIconSquare");sessionTools.Content=Glyph("",16);
@@ -913,7 +906,7 @@ public sealed partial class MainWindow
         surfaceHeader.Children.Add(panelTabs);
         surfaceMore=ChatIcon("More viewer pages","",(_,_)=>{});surfaceMore.Style=Token("MasonIconSquare");
         var morePages=Fluent.Acrylic(new MenuFlyout());
-        foreach(var (label,kind) in new[]{("Plan & repository map","plan"),("Model roles & decisions","roles"),("Background tasks","tasks"),("Context checkpoints","context")})
+        foreach(var (label,kind) in new[]{("Plan & repository map","plan"),("Background tasks","tasks"),("Context checkpoints","context")})
         {var item=new MenuFlyoutItem{Text=label};item.Click+=(_,_)=>OpenTab(kind,"",true);morePages.Items.Add(item);}
         surfaceMore.Flyout=morePages;
         undoAll=new Button{Content="Undo all",Style=Token("MasonToolButton")};AutomationProperties.SetName(undoAll,"Undo every change still to review");
@@ -1591,6 +1584,24 @@ public sealed partial class MainWindow
             CaptureViewer(null); if (session == null) return;
             EmptySession(); draft.Text = ""; OpenPanel("design");
         }));
+        // models-page.md: a thread whose page Mason changed and opened, then the "can't read images" card.
+        captureModelThread = asking =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            var sample = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Title == "Add catalog pagination");
+            if (sample == null)
+            {
+                sample = NewSession(session.Workspace); sample.Title = "Add catalog pagination"; var at = DateTimeOffset.UtcNow.AddMinutes(-2);
+                sample.Turns.Add(new CodeTurn { Role = "user", Text = "The product grid looks off at phone width. Check the page and fix it.", FirstActivity = 0 });
+                sample.Activities.Add(new CodeActivity { Tool = "edit_file", At = at, State = "Completed", Arguments = "{\"path\":\"styles.css\"}", Result = "Edited styles.css" });
+                sample.Activities.Add(new CodeActivity { Tool = "browse_page", At = at.AddSeconds(14), State = "Completed", Arguments = "{\"url\":\"index.html\"}", Result = "Opened index.html" });
+                sample.Turns.Add(new CodeTurn { Role = "assistant", Text = "I changed the grid to two columns under 600 px. Next I’ll look at the page to check it.", FirstActivity = 2 });
+                sample.State = "Completed"; CodeAccess.Apply(sample, CodePermission.WorkspaceEdits); Save();
+            }
+            Select(sample, project);
+            imagesFor = asking ? session : null; imagesHost.Content = asking && CurrentModel() is { } shown ? ImagesCard(shown, () => { }) : null; Enable();
+        };
+        captureThinking += code => { if (code) OpenThinking(thinking, () => session?.Reasoning ?? "", _ => { }, true); };
         // updates-models.md D: a model still loading, with a message held in the request box.
         extraCaptures.Add(("code-model-loading", () =>
         {
@@ -1636,7 +1647,6 @@ public sealed partial class MainWindow
         sessions.Collapsed+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,false);};
         files.ItemInvoked += (_, e) => { if ((e.InvokedItem as TreeViewNode)?.Content is CodeExplorerItem { Directory: false } item) OpenTab("file", item.Path, true); };
         files.SelectionChanged += (_, _) => reference.IsEnabled = codeOperation == null && CodeExplorerSelection(files) is { Directory: false };
-        profiles.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Model = SelectedChatProfile(profiles)?.Id; Save(); } Enable(); };
         accessFlyout.Opening += (_, _) => ShowAccess();
         toolsFlyout.Opening += (_, _) => RenderTools();
         toolFilter.TextChanged += (_, _) => RenderTools();
@@ -1666,7 +1676,6 @@ public sealed partial class MainWindow
             if(CodeShells.Unavailable(candidate) is {} reason){state.Text=reason;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;return;}
             try{if(project!=null)store.SetProjectShell(project.Id,kind);session.Shell = kind; session.ShellExecutable = executable; ShowShell(); ShowAccess(); Enable(); Save();}catch(Exception error){state.Text=error.Message;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;}
         };
-        reasoning.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Reasoning = (reasoning.SelectedItem?.ToString() ?? "Default").ToLowerInvariant(); Save(); } };
         agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; ShowAccess(); Enable(); Save(); } };
         draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = draft.Text; draftSave.Stop(); draftSave.Start(); } };
         draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
@@ -1746,9 +1755,7 @@ public sealed partial class MainWindow
         page.SizeChanged += (_, _) => Arrange();
         // Leaving the session page gives the window sidebar back; coming back folds it again if the panel is open.
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (page.Visibility == Visibility.Visible) Arrange(); else FoldSidebarForPanel(false); });
-        refreshCodeProfiles = () => { if (currentRoute == "Code") RefreshModels(); };
-        selectCodingModel = id => { RefreshModels(); profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == id); };
-        page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { RefreshModels(); DispatcherQueue.TryEnqueue(RestoreTranscriptTail); } });
+        page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { Enable(); DispatcherQueue.TryEnqueue(RestoreTranscriptTail); } });
         var args = Environment.GetCommandLineArgs(); int workspaceArg = Array.IndexOf(args, "--code-workspace");
         if (workspaceArg >= 0 && workspaceArg + 1 < args.Length)
         {
@@ -1842,7 +1849,7 @@ public sealed partial class MainWindow
         // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
         liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask;
             // MASON_LIVE_DEMO_ACCESS=edits: the run may write files without asking (to see a written frame stay); else Plan.
-            if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO_ACCESS") is "edits") { session.Mode = "build"; session.Permission = CodePermission.WorkspaceEdits; } else session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
+            if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO_ACCESS") is "edits") { session.Mode = "build"; session.Permission = CodePermission.WorkspaceEdits; } else session.Mode = "ask"; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
         return page;
 
         void RenderProjects()
@@ -1901,12 +1908,11 @@ public sealed partial class MainWindow
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
                 var dest=session.Workspace+"-"+slug;
                 var origin=await CodeExperiment.Fork(session,dest,"mason/"+slug,CancellationToken.None);
-                var fork=store.New(dest);fork.Experiment=origin;fork.Model=session.Model;fork.ReviewerModel=session.ReviewerModel;fork.VisualModel=session.VisualModel;
+                var fork=store.New(dest);fork.Experiment=origin;fork.Model=session.Model;
                 fork.Permission=session.Permission;fork.Mode=session.Mode;fork.Milestones=session.Milestones.ToArray();
                 fork.Messages.AddRange(session.Messages);
                 fork.Turns.AddRange(session.Turns.Where(t=>!t.Rewound).Select(t=>new CodeTurn{Role=t.Role,Text=t.Text,Evidence=t.Evidence}));
                 fork.Shell=session.Shell;fork.ShellExecutable=session.ShellExecutable;fork.Reasoning=session.Reasoning;
-                fork.ManageRoleMemory=session.ManageRoleMemory;fork.RoleCallLimit=session.RoleCallLimit;fork.RecordModelDecisions=session.RecordModelDecisions;
                 fork.Title=slug;store.Save(fork);
                 Select(fork,store.ProjectForWorkspace(dest));
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
@@ -2052,7 +2058,6 @@ public sealed partial class MainWindow
                             try { CodeToolRows.Switch(Store.Root, owner.Workspace, row, toggle.IsOn); }
                             catch (Exception error) { state.Text = error.Message; }
                             DispatcherQueue.TryEnqueue(RenderTools);
-                            if (toggle.IsOn && row.Kind == CodeToolRowKind.BuiltIn && row.Tools?.Any(t => t is "browse_page" or "computer") == true) _ = ExplainLooking(owner, "computerUse");
                         };
                         control = toggle;
                     }
@@ -2062,14 +2067,6 @@ public sealed partial class MainWindow
                 }
             }
             AutomationProperties.SetName(toolsChip, "What Mason can use · Tools " + toolsCount.Text);
-        }
-        // B6: computer use and visual checks need a model that reads images. The one that looks is the session's visual
-        // role, else the coding model; "Use" makes another model the visual role for this session.
-        async Task ExplainLooking(CodeSession owner, string job)
-        {
-            List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { saved = []; }
-            var looking = owner.VisualModel is { } id ? saved.FirstOrDefault(p => p.Id == id) ?? SelectedChatProfile(profiles) : SelectedChatProfile(profiles);
-            await ExplainImages(looking, job, chosen => { owner.VisualModel = chosen.Id; store.Save(owner); state.Text = chosen.DisplayName + " now looks at pages and windows for this session."; });
         }
         async Task OpenAddTools(MainWindow.AddToolsSection section)
         {
@@ -2108,7 +2105,6 @@ public sealed partial class MainWindow
                             case "list": Show(CodeToolRows.Render(CodeToolRows.Groups(Store.Root, owner))); break;
                             case "on" or "off":
                                 Show(CodeToolRows.SwitchCommand(Store.Root, owner, request.Target!, request.Verb == "on")); CountTools();
-                                if (request.Verb == "on" && request.Target is "browser" or "browse_page" or "computer") _ = ExplainLooking(owner, "computerUse");
                                 break;
                             default:
                                 if (request.Target == null) { Show(CodeToolRows.AddList()); break; }
@@ -2251,7 +2247,6 @@ public sealed partial class MainWindow
             yield return Command("Plan & repository map", () => OpenTab("plan", "", true));
             yield return Command("Repository status", () => OpenTab("git", "", true));
             yield return Command("Commit & open pull request", () => OpenTab("delivery", "", true));
-            yield return Command("Model roles & decisions", () => OpenTab("roles", "", true));
             yield return Command("Background tasks", () => OpenTab("tasks", "", true));
             yield return Command("Project settings", () => OpenTab("harness", "", true));
             yield return Command("Fork session into a worktree", () => _ = ForkIntoWorktree());
@@ -2280,38 +2275,6 @@ public sealed partial class MainWindow
         void Save()=>TrySaveCurrent();
         // A session the app starts can change files after asking, as on macOS and Linux; "Look only" is a choice under Access, never the default.
         CodeSession NewSession(string workspace) { var created = store.New(workspace); created.Permission = CodePermission.ReviewEdits; store.Save(created); return created; }
-        void RefreshModels()
-        {
-            if (codeOperation != null) return;
-            try
-            {
-                var current = session?.Model;
-                var models = ComposerChoices(coding: true, selected: current);
-                var watching = BackgroundLive(session);
-                var pick = watching ? models.Choices.FirstOrDefault(p => p.Id == current) : models.Resolve(current);
-                string reason = CodeModelWords.PickRunning;
-                // Without a live option, keep the existing new-session preference for the last model used.
-                if (!watching && pick == null && models.Running.Length == 0 && models.Choices.Length > 0)
-                {
-                    pick = store.Summaries.Where(s => s.Model != null)
-                        .Select(s => models.Choices.FirstOrDefault(c => c.Id == s.Model)).FirstOrDefault(c => c != null);
-                    reason = pick != null ? CodeModelWords.PickRecent : CodeModelWords.PickFirst;
-                    pick ??= models.Choices[0];
-                }
-                updating = true; PresentChatModels(profiles, models.Choices);
-                profiles.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><TextBlock Text='{Binding DisplayName}' FontSize='13' MaxWidth='210' TextTrimming='CharacterEllipsis'/></DataTemplate>");
-                profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == pick?.Id);
-                if (session != null && pick != null && current != pick.Id)
-                {
-                    session.Model = pick.Id;
-                    state.Text = current != null && models.Running.Length == 1
-                        ? $"Using {pick.DisplayName} because the previous model is unavailable."
-                        : CodeModelWords.Picked(pick.DisplayName, reason);
-                }
-            }
-            catch (Exception error) { state.Text = "Models unavailable · " + error.Message; }
-            finally { updating = false; Enable(); }
-        }
         async void Select(CodeSession? selected,CodeProject? selectedProject=null,bool selectionSaved=false)
         {
             if (codeOperation != null) return;
@@ -2330,15 +2293,14 @@ public sealed partial class MainWindow
                 fileProject.Text=project?.Name??"No project selected";ToolTipService.SetToolTip(fileProject,project?.Workspace??"");fileState.Text="";
                 shells.SelectedIndex = Array.IndexOf(shellKinds, selected?.Shell ?? CodeShellKind.Recommended); ShowShell(); ShowAccess(); commandNotice.IsOpen = false; SidebarTab(selected?.SidebarFiles==true);
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
-                reasoning.SelectedItem = (selected?.Reasoning ?? "default") switch { "off" => "Off", "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Default" };
                 forcedPanel = null; panelMode = null;
-                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? detail : "Ready · choose a model and describe the work";
+                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? detail : "Ready · describe the work";
                 footerText.Text=project==null?"Sessions stay on this computer":project.Name+" · Sessions stay on this computer";
                 context.Text = ContextCaption(selected); ContextLabel(); allFiles = []; gitStatus = null; RenderFiles();
             }
             finally { updating = false; }
             WatchDesign(selected); variantsAskFor = null; designPanel.Show(selected);
-            RefreshModels(); RenderReferences(); RenderTranscript(); RenderTabs(); Arrange(); Enable(); RefreshReviewDesk();
+            AdoptModel(selected?.Model); RenderReferences(); RenderTranscript(); RenderTabs(); Arrange(); Enable(); RefreshReviewDesk();
             DispatcherQueue.TryEnqueue(RestoreTranscriptTail);
             int generation = ++fileGeneration;
             if (selected != null)
@@ -2951,7 +2913,7 @@ public sealed partial class MainWindow
             shells.IsEnabled = internetModes.IsEnabled = ready && workspaceReady;
             accessChip.IsEnabled = toolsChip.IsEnabled = levelChip.IsEnabled = workspaceReady; ShowRewindHint();
             deleteSession.IsEnabled = ready && workspaceReady;
-            profiles.IsEnabled = reasoning.IsEnabled = ready && workspaceReady;
+            thinking.IsEnabled = ready && workspaceReady; showThinking(workspaceReady && ModelThinks()); imagesHost.Visibility = session == imagesFor && session != null ? Visibility.Visible : Visibility.Collapsed;
             reference.IsEnabled = ready && CodeExplorerSelection(files) is { Directory: false };
             agentMode.IsEnabled = ready && workspaceReady; foreach (var radio in changeChoices) radio.IsEnabled = ready && workspaceReady && session?.Mode != "ask";
             contextLink.IsEnabled = branch.IsEnabled = changeButton.IsEnabled = preview.IsEnabled = workspaceReady;
@@ -2960,7 +2922,7 @@ public sealed partial class MainWindow
             bool canGuide=liveEngine!=null && session==liveOwner;
             bool watching = BackgroundLive(session);
             // §7: with no model to answer, typing still works but Send waits for one; the line above says how to get one.
-            var (gate, gateModel) = session != null && ready && !canGuide && !watching ? ModelGateFor(SelectedChatProfile(profiles)) : (CodeModelGate.Ready, null);
+            var (gate, gateModel) = session != null && ready && !canGuide && !watching ? ModelGateFor(CurrentModel()) : (CodeModelGate.Ready, null);
             showModelGate(heldSend ? CodeModelGate.Loading : gate, gateModel);
             draft.IsEnabled = session != null && (ready||canGuide) && !watching; send.IsEnabled = session != null && ready && !watching && CodeModelGates.CanSend(gate);
             runBackground.IsEnabled = session != null && !canGuide && !watching && session.Mode == "build";
@@ -3203,15 +3165,33 @@ public sealed partial class MainWindow
             try { return await completion.Task; }
             finally { approvalHost.Content = null; pendingApproval = null; TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
         }
+        // The "can't read images" card, in the thread under what Mason has done so far. It ends when the user keeps going,
+        // or when a model that reads images is in use: switched here, in the title bar or on the Models page.
+        async Task AskForImages(CodeSession owner, AiEndpointProfile asked, CancellationToken token)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancelled = token.Register(() => { modelLoad?.Cancel(); done.TrySetCanceled(token); });
+            void Show()
+            {
+                if (modelLoad == null && CurrentModel() is { } now && now.Id != asked.Id && ModelSees(now)) { done.TrySetResult(); return; }
+                imagesHost.Content = ImagesCard(asked, () => done.TrySetResult());
+            }
+            imagesFor = owner; Show(); Enable(); ModelsChanged += Show;
+            var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
+            if (imagesHost.Content is FrameworkElement card) { FadeIn(card); card.StartBringIntoView(); }
+            try { await done.Task; }
+            finally { ModelsChanged -= Show; imagesFor = null; imagesHost.Content = null; Enable(); TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
+        }
         async Task CompactContext()
         {
             if (session == null || codeOperation != null || aiOperation != null) return;
-            if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model before compacting."; return; }
+            if (CurrentModel() is not { } profile) { Enable(); return; }
+            using var answering = modelServing.Hold(profile.Id);
             using var cancellation = new CancellationTokenSource(); codeOperation = aiOperation = cancellation; Enable();
             try
             {
-                var key = aiSessionKeys.GetValueOrDefault(profile.Id) ?? Store.Unprotect(profile.Secret);
-                var model = new CodeLocalModel(profile, key, session.Reasoning, value => OnUi(() => context.Text = value));
+                var model = new CodeLocalModel(profile, KeyOf(profile), CodeThinking.ForCode(session), value => OnUi(() => context.Text = value));
                 await new CodeEngine(store, model, Approve, RefreshRun).Compact(session, cancellation.Token);
                 context.Text = ContextCaption(session); state.Text = session.Detail; RenderTabs();
             }
@@ -3230,8 +3210,7 @@ public sealed partial class MainWindow
         {
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (BackgroundLive(session) || dialogOpen) return;
-            if (SelectedChatProfile(profiles) == null) RefreshModels();
-            if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { await NoModel(); return; }
+            if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = draft.Text.Trim(); if (input.Length == 0) return;
@@ -3253,7 +3232,7 @@ public sealed partial class MainWindow
                 state.Text = sameFolder ? "Starting in the background…" : "Copying the project into a worktree…";
                 runBackground.IsEnabled = false;
                 var place = await Task.Run(() => CodeBackground.Prepare(home, Store.Root, input, sameFolder, CancellationToken.None));
-                var models = BackgroundModels(owner, profile.Id);
+                owner.Model = profile.Id; var models = BackgroundModels(owner, profile.Id);
                 new LocalTasks(Store.Root).Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), place.Workspace, input, models.Main.Endpoint, models.Main.Model, permission, models.Main.Lifetime,
                     models: models, place: place, connection: profile.Id);
                 if (owner == session) { updating = true; draft.Text = ""; updating = false; }
@@ -3264,21 +3243,6 @@ public sealed partial class MainWindow
             }
             catch (Exception error) { state.Text = error.Message; }
             finally { dialogOpen = false; Enable(); }
-        }
-        // With no model to run, say so in a dialog that leads to Models, not in the status line where it is easy to miss.
-        async Task NoModel()
-        {
-            if (RunningChatModels(coding: true).Length > 0) { Enable(); return; }
-            state.Text = CodeModelWords.NoModel;
-            if (dialogOpen) return;
-            dialogOpen = true;
-            try
-            {
-                var ask = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = CodeModelWords.NoModelTitle, Content = CodeNote(CodeModelWords.NoModel, 14),
-                    PrimaryButtonText = "Open Models", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
-                if (await ask.ShowAsync() == ContentDialogResult.Primary) Navigate("Models");
-            }
-            finally { dialogOpen = false; }
         }
         // Continue on the step-limit card (harness-speed §8): the same request resumes with a fresh step budget. It goes
         // through the one send path, so held models, follow-ups and records behave exactly as for a typed message.
@@ -3296,8 +3260,7 @@ public sealed partial class MainWindow
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (custom == null && await BoxCommand(draft.Text.Trim())) return;
-            if (SelectedChatProfile(profiles) == null) RefreshModels();
-            if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { await NoModel(); return; }
+            if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = custom != null ? "" : draft.Text.Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
@@ -3336,13 +3299,31 @@ public sealed partial class MainWindow
             }
             followTail = true; pendingTranscriptTail = true;
             var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable();
+            // The model stays loaded until this request ends; the session remembers which one answered.
+            var answering = modelServing.Hold(profile.Id); active.Model = profile.Id;
             // The model's record (model-records.json) gets this run when it ends, however it ends.
             int firstActivity = active.Activities.Count; var runStarted = DateTimeOffset.UtcNow; string? runFailure = null; runPeakPrompt = 0;
             try
             {
                 // Model progress can arrive from the stream reader off the UI thread; the activity line itself belongs to the frame tick.
-                var model = SessionModels(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
-                var engine = new CodeEngine(store, model, Approve, RefreshRun) { ModelName = profile.DisplayName };
+                var model = ModelFor(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
+                CodeEngine engine = null!;
+                engine = new CodeEngine(store, model, Approve, RefreshRun)
+                {
+                    ModelName = NameOf(profile),
+                    // models-page.md "When the model can't read images": the request lets go of its model while the card
+                    // waits, so another can take its place, and carries on with the one in use afterwards.
+                    OfferImages = (asked, token) => OnUiAsync(async () =>
+                    {
+                        answering.Dispose();
+                        try { await AskForImages(asked, profile, token); }
+                        finally
+                        {
+                            var next = CurrentModel() ?? profile; answering = modelServing.Hold(next.Id);
+                            if (next.Id != profile.Id) { profile = next; model.SwitchTo(next, KeyOf(next)); active.Model = next.Id; engine.ModelName = NameOf(next); }
+                        }
+                    })
+                };
                 liveEngine=engine;liveOwner=active;Enable();
                 active.ActionLimit = CodeStepLimit.ForRun(Store.Root); // Settings › General › Step limit, shared with /steps; none by default
                 if (custom == null) submittedDraft = draft.Text;
@@ -3373,7 +3354,7 @@ public sealed partial class MainWindow
                 catch (Exception error) { fileState.Text = "File listing refresh failed · " + error.Message; }
             }
             catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
-            finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
+            finally { answering.Dispose(); var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
                 // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
                 if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (runFailure != null && active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
                 bool saved = active == session && TrySaveCurrent() && active.SaveWarning == null;

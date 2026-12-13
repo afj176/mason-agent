@@ -42,7 +42,7 @@ extension Agent {
                     let host = Agent(store: parent.store, model: parent.model, approve: parent.approve, emit: parent.emit)
                     host.choose = parent.choose
                     host.stepLimit = parent.stepLimit; host.timeLimit = parent.timeLimit
-                    host.computer = parent.computer; host.seer = parent.seer; host.semantic = parent.semantic
+                    host.computer = parent.computer
                     host.webTransport = parent.webTransport; host.webResolve = parent.webResolve
                     host.hooksNeedSandbox = parent.hooksNeedSandbox
                     host.visionPinned = parent.visionPinned

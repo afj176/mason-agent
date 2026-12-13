@@ -58,15 +58,4 @@ public sealed partial class MainWindow
         var commands = ScrollTools(Row(actions)); Grid.SetColumn(commands, 1); grid.Children.Add(commands);
         return grid;
     }
-
-    static DropDownButton DrawerButton(string title, FrameworkElement content)
-    {
-        var toggle = new DropDownButton { Content = title };
-        var body = new Grid { Width = 480, MaxHeight = 650 };
-        body.Children.Add(ScrollPage(content));
-        var flyout = Fluent.Acrylic(new Flyout { Content = body, Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight,
-            FlyoutPresenterStyle=new Style(typeof(FlyoutPresenter)){Setters={new Setter(FrameworkElement.MaxWidthProperty,560d)}} });
-        flyout.Opening+=(_,_)=>body.Width=Math.Min(480,Math.Max(280,(toggle.XamlRoot?.Size.Width??544)-64));toggle.Flyout=flyout;
-        AutomationProperties.SetName(toggle, title); return toggle;
-    }
 }

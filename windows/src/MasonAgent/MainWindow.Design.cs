@@ -174,26 +174,6 @@ public sealed partial class MainWindow
         }
     }
 
-    /// <summary>Label/value pairs: Caption Secondary labels over Body values, Cascadia Mono for paths and identifiers.
-    /// Replaces read-only text boxes used to show details.</summary>
-    static FrameworkElement DetailList(params (string Label, string Value, bool Mono)[] rows)
-    {
-        var grid = new Grid { ColumnSpacing = 16, RowSpacing = 10 };
-        grid.ColumnDefinitions.Add(new() { Width = new GridLength(140) });
-        grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        int row = 0;
-        foreach (var (label, value, mono) in rows.Where(r => !string.IsNullOrEmpty(r.Value)))
-        {
-            grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            var key = new TextBlock { Text = label, Style = Token("MasonCaptionSecondary"), Margin = new Thickness(0, 2, 0, 0) };
-            var text = new TextBlock { Text = value, Style = Token(mono ? "MasonMono" : "MasonBody"), IsTextSelectionEnabled = true };
-            Grid.SetRow(key, row); Grid.SetRow(text, row); Grid.SetColumn(text, 1);
-            grid.Children.Add(key); grid.Children.Add(text); row++;
-        }
-        grid.SizeChanged += (_, e) => grid.ColumnDefinitions[0].Width = new GridLength(e.NewSize.Width < 420 ? 96 : 140);
-        return grid;
-    }
-
     /// <summary>A page header: Title (Manrope) with a secondary line and right-aligned actions.</summary>
     static FrameworkElement PageHeader(string title, string? subtitle, params UIElement[] actions)
     {

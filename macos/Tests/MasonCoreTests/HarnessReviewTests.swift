@@ -168,7 +168,6 @@ extension HarnessSpeedTests {
         try Data(count: 2_000_000).write(to: models.appendingPathComponent("small-Q8_0.gguf"))
         let found = try XCTUnwrap(ModelLibrary.scan([("Test", models)]).first)
         XCTAssertEqual(found.precision, ModelPrecision.of(found))
-        XCTAssertEqual(found.precisionLabel, "Q8_0")
     }
 }
 

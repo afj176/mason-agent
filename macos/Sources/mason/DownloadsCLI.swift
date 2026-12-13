@@ -61,27 +61,23 @@ extension CLI {
 
     // MARK: Thinking
 
-    /// /thinking [off|on|planning]: Thinking for the model in use, saved for that model. Off takes effect when the
-    /// model starts again; On and On for planning only switch per request.
+    /// /thinking [auto|off|low|medium|high]: how much the model thinks in this session. It is sent with each request
+    /// and never reloads the model.
     func thinkingCommand(_ argument: String) async throws {
-        guard let endpoint else { throw MasonError("No model is running. /models start NUMBER loads one.") }
-        // Thinking is kept per model file, so it is set for a model this session started.
-        guard let running = server, running.endpoint.url == endpoint.url else {
-            throw MasonError("Thinking is set for models Mason starts. /models start NUMBER loads one.")
-        }
-        let key = ModelRecords.key(file: running.model.path)
-        let declared = ModelAbilities.cached(key, home: home)?.reasoning == true || ModelAbilities.fromFile(running.model, home: home).reasoning == true
-        guard declared else { Term.line(Term.paint(Term.dim, "  \(running.model.name) does not declare thinking.")); return }
-        let current = ModelThinking.saved(file: running.model.path, home: home)
         guard !argument.isEmpty else {
-            Term.line("  Thinking: " + current.words + Term.paint(Term.dim, "  ·  /thinking off|on|planning"))
+            Term.line(ThinkingLevel(saved: session.reasoning).line(code: true) + Term.paint(Term.dim, "  ·  /thinking auto|off|low|medium|high"))
             return
         }
-        guard let chosen = ModelThinking(words: argument) else { throw MasonError("Use /thinking off, on or planning.") }
-        try ModelThinking.save(chosen, file: running.model.path, home: home)
-        Term.line(Term.paint(Term.dim, "  Thinking: " + chosen.words + (chosen.hint.isEmpty ? "" : " · " + chosen.hint)))
-        if ModelThinking.needsRestart(from: current, to: chosen) {
-            Term.line(Term.paint(Term.dim, "  It applies when \(running.model.name) starts again: /models start \(running.model.name)"))
+        guard let level = ThinkingLevel(typed: argument) else { throw MasonError("Use /thinking \(ThinkingLevel.choices).") }
+        session.reasoning = level.saved
+        try store.save(session)
+        Term.line(level.line(code: true))
+        if level != .auto, let endpoint, let client = try? OpenAIClient(endpoint), await !ModelAbilities.thinks(client, home: home) {
+            Term.line(Term.paint(Term.dim, "  \(endpointName) doesn't say that it thinks, so this may change nothing."))
         }
     }
+}
+
+extension ThinkingLevel {
+    func line(code: Bool) -> String { "  " + chip + Term.paint(Term.dim, " · " + hint(code: code)) }
 }

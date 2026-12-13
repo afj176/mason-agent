@@ -8,6 +8,8 @@ import Foundation
 public struct ModelMemoryProfile: Equatable {
     /// The file consumes hidden states from layers of a separate target model.
     public var requiresTargetModel = false
+    /// The header names an architecture but none of a language model's sizes, as image-model files do.
+    public var notChat = false
     public var blocks = 0
     public var windowBytes = 0.0
     public var projectorBytes = 0.0
@@ -264,11 +266,7 @@ public enum ModelMemory {
         switch role {
         case .projector: return FitSummary(marks: [("─", nil)], note: "vision companion")
         case .draft: return FitSummary(marks: [("─", nil)], note: "needs a main model")
-        case .embeddings, .reranker:
-            let fit = assess(profile, memory: memory, context: 2048)
-            if fit.state == .waiting { return FitSummary(marks: [("?", nil)], note: "waiting for a memory reading") }
-            let over = fit.weightsGiB + (fit.spareGiB ?? 0) > (fit.freeGiB ?? 0)
-            return over ? FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory") : FitSummary(marks: [("●", .likelyFits)], note: "fits")
+        case .embeddings, .reranker, .other: return FitSummary(marks: [("─", nil)], note: "Mason can't run it")
         case .coding, .vision: break
         }
         let first = assess(profile, memory: memory, context: 2048)
@@ -484,6 +482,7 @@ public enum ModelMemory {
             profile.parameterCount = parameterCount
             profile.chatTemplate = chatTemplate
             profile.fileType = fileType
+            profile.notChat = !architecture.isEmpty && !declared && chatTemplate == nil && values[architecture + ".block_count"] == nil
             return profile
         }
         // Integrated prediction layers can be part of a full model. A list of target layers instead

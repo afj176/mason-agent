@@ -1,48 +1,125 @@
-# Models workspace
+# Models
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../images/models-dark.png"><img src="../images/models-light.png" alt="A running local model, its assignments and capabilities, and a paged library"></picture>
+Mason uses one model at a time for chat and code. You pick it in the title bar or on the Models page. There are no
+models "by job": no reviewer, visual, code search or draft model to set up, on any screen or in the terminal.
 
-The running model and library share a page on Windows, macOS and Linux. Use the controls beside the running model to change context and compute, test speed or unload. Assignments show which jobs a model handles. Capabilities separate what a model declares from what Mason has observed.
+## The model in use
 
-- **Your library** groups model files by job. Search or filter before paging. Select a name for details, **Load** to review settings, or **Run test** to compare coding behavior. A test can switch the running model.
-- **Find models** opens a tray with five recommendations per page. Select a candidate for its build and download size. Search Hugging Face for other repositories and inspect a build before downloading.
-- **Downloads** tracks transfers. A download leaves the current model running. Open a finished download to review setup.
-- **Engines** manages the runtime and local connections. Return to setup after installing a missing runtime.
+- One choice for the whole app. Chat, code, reviews and page checks all use the model in the title bar.
+- A request that is running keeps the model it started with until it ends.
+- Picking a model that is not loaded loads it and stops the one in use. That is the default everywhere.
+- **Load alongside** on the Models page keeps both loaded. Loaded models switch instantly from the title bar.
+  Unloading the one in use moves to another loaded model if there is one.
+- Nothing stops a load that spills out of graphics memory. The page says how much spills before you load.
+
+## Title bar
+
+The model button sits in the title bar on every screen: a state dot, the name and a chevron. It opens a list, 440 wide:
+
+- Heading **Model**, with "Chat and code both use this one".
+- One row per runnable model: name, quant, **In use** or **Loaded**, and the context that fits ("Up to 64K", "Spills at 16K").
+- Footer: "Picking one loads it and stops the other.", or "Loaded models switch instantly." when more than one is loaded.
+  **Open Models** on the right.
+- Models served by a connected server (LM Studio, Ollama and others) are in the list too, under **Connected**. Picking
+  one uses it and leaves the models Mason loaded alone.
+
+## Models page
+
+One column, 880 wide, centred. A single card, top to bottom:
+
+1. State line: "Not loaded", "Loading", "Ready", "Not loaded · NAME is running" or "Loaded · NAME is in use".
+2. The model name as a dropdown button, then quant and size, then what it can do: Calls tools, Thinks, Reads images.
+   A missing ability reads "Can't read images" with **Show ones that can**. A file that declares nothing says so.
+   The bear on the right follows the state (choosing, loading, running).
+3. **Context window**: 16K, 32K, 64K and 128K tiles with the memory each needs and Fits, Tight, "Spills N GB" or "Ran here before".
+4. **Graphics memory**, directly under the context window: other apps, the model, its context, then any other loaded
+   model. One plain sentence below says what is used and what is free. When another model is running it adds
+   "Both together: N GB, which fits." or "which spills."
+5. **Run on** (Graphics card, Split, Processor only) and **Context memory** (Full quality, Smaller, Smallest), always in view.
+   Changing either updates the tiles and the bar at once.
+6. "Mason remembers these for NAME." and the buttons:
+
+| State | Buttons |
+| --- | --- |
+| Nothing loaded | **Load at 64K** |
+| This model in use | Test speed, Unload |
+| In use, settings changed | **Reload at 32K**, Test speed, Unload |
+| Another model in use | Load alongside, **Switch to this model** |
+| Loaded, not in use | Unload, **Use this model** |
+
+Below the card, two links: **Files and folders** and **Engine**. Each opens its own page with "Models / NAME" at the top.
+
+The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
+searches Hugging Face. Results appear under "On Hugging Face" with **Get · N GB**, or **Downloading**. Picking a model
+here only selects it. Nothing loads until you press the button.
+
+## Files and folders
+
+Folders on the left: All models, Mason's folder, then each folder you added, with counts and sizes. Below them, where new
+downloads go, the switch for the usual places and **Check again**. **Add folder** is at the top right. A chosen folder
+offers **Show in File Explorer** (or the platform's file manager) and, for folders you added, **Stop looking here**.
+
+On the right, downloads in progress with Pause and Cancel, then every file: Model, Reads images (Yes, No or Doesn't say),
+Context that fits, Coding test and Size. The row menu holds Run coding test, Details, Show in folder and Delete. Files
+Mason can't run stay in the list and say why. Vision files that load with a model are counted in one line
+under the table.
+
+## Thinking
+
+Thinking belongs to the conversation, not to loading. The message box in chat and code has one **Thinking** button, shown
+only when the model in use declares that it thinks:
+
+| Choice | Chat | Code |
+| --- | --- | --- |
+| Auto (default) | Lets the model decide | Thinks to plan, skips it on small steps |
+| Off | Answers straight away | Answers straight away |
+| Low, Medium, High | More thinking, slower | More thinking on every step, slower |
+
+The choice is kept with the session. It never reloads the model. Servers always start with thinking available. Sessions
+saved with "default" open as Auto. Planning as a way of working is the **Plan** choice in the access button beside it.
+
+## When the model can't read images
+
+If code needs to look at a page or window and the model in use can't read images, the thread shows one card:
+"NAME can't read images", a model on this computer that can and the context it fits, then **Keep going without** and
+**Switch model**. Switching loads that model as the one in use, and the same request carries on. Without a suitable
+model the card offers **Open Models**. It is asked once per session.
 
 ## Terminal
 
 | Command | Result |
 | --- | --- |
-| `/models` | Running model, jobs and first library page |
-| `/models library [code\|pages\|search\|other] [--page N]` | Six matching files at a time |
-| `/models picks [smallest] [--page N]` | Five recommended downloads at a time |
-| `/models tests [--page N]` | Six eligible models with local results and failed scenario names |
-| `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) with a local coding model. Omit the argument for the running model. |
+| `/models` | The model in use, other loaded models and the files on this computer |
+| `/models start NUMBER` | Load a model and stop the one in use |
+| `/models start NUMBER --alongside` | Load a model and keep the others |
+| `/model NUMBER` or `NAME` | Use a loaded or connected model |
+| `/models stop [NAME]` | Unload the model in use, or the named one |
+| `/models library [--images] [--page N]` | Six files at a time, or only those that read images |
+| `/models folders` | List folders and whether the usual places are scanned |
+| `/models folders add PATH` or `remove PATH` | Start or stop looking in a folder |
+| `/models folders common on` or `off` | Look in the usual places or not |
+| `/models folders downloads PATH` | Where new downloads go |
+| `/models picks [smallest] [--page N]` | Five suggested downloads at a time |
+| `/models tests [--page N]` | Coding test results |
+| `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) |
 | `/models search TEXT` | Find other builds |
 | `/models connections` | Show local servers |
+| `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session. `/reasoning` does the same. |
 
-Use the number printed in the most recent listing. Page numbers start at one. Add `--page N` after the job or sort option.
+Use the number printed in the most recent listing. Page numbers start at one.
 
 ## Setup and fit
 
-Review the current model and its replacement side by side. **Advanced** shows memory estimates and cache settings. The running model stays active until you confirm the switch.
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="../images/models-switch-dark.png"><img src="../images/models-switch-light.png" alt="Model switch dialog comparing the running and selected models above launch settings"></picture>
-
-Use the model number from `/models list` or a matching name. Bare `/models setup` still offers discovery.
-These examples assume model 2 is a local coding model.
-
 ```text
 /models setup 2 32k gpu
-/models start 2 128k gpu --thinking planning --dry-run
-/models start 2 16k cpu --thinking off
+/models start 2 128k gpu --dry-run
 /models start 2 64k gpu --kv q8_0 --dry-run
 /models setup 2 32k gpu --kv q4_0 --gpu-layers 12
 ```
 
 Setup with a model previews the settings and asks before loading in an interactive terminal. In a pipe it only
-previews. The dry run prints the plan without initiating a model load, download or preference change. Thinking
-accepts `off`, `on` and `planning`. A successful interactive setup remembers the context and device for that file.
+previews. The dry run prints the plan without loading, downloading or saving anything. Mason remembers the context,
+device and cache settings of the last successful load for each file.
 
 ### Cache and GPU settings
 
@@ -70,7 +147,7 @@ Mason stores up to 24 recent observations per configuration under `fit-history` 
 Only the past 30 days participate. The key includes model and shard paths, sizes and modification times,
 the projector if attached, the runtime file version, device identity and cache/offload choices. Each record
 contains the context, memory measurement when available and time. A context stepped down after an allocation
-failure counts only at the size that started. GGUF draft and adapter launches on Windows are excluded.
+failure counts only at the size that started.
 
 For a known GGUF profile, the last two or three usable measurements at the same context must agree within
 15 percent. Measurements outside 65 percent of the lower through 150 percent of the upper estimate are

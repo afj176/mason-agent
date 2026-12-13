@@ -9,7 +9,7 @@ internal sealed partial class Interactive
     public const string ExecUsage = """
         mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID] [--max-steps N]
-                   [--reasoning default|off|low|medium|high]
+                   [--reasoning auto|off|low|medium|high]
           exec runs at Plan (it only reads) unless you pass --edits (it edits files; commands are declined) or --auto, which
           runs it at Auto: it edits files, and runs the commands this project's saved rules allow. Nothing is ever asked: an
           approval it would need is reported and declined. Without --endpoint and --model it uses the model interactive mason uses: the first saved
@@ -21,9 +21,8 @@ internal sealed partial class Interactive
 
     public static string ExecReasoning(IReadOnlyDictionary<string, string> values)
     {
-        var level = values.GetValueOrDefault("reasoning", "default").ToLowerInvariant();
-        return ReasoningLevels.Contains(level) ? level :
-            throw new ArgumentException("Choose default, off, low, medium or high for --reasoning.");
+        var level = values.GetValueOrDefault("reasoning", CodeThinking.Auto);
+        return CodeThinking.Valid(level) ? CodeThinking.Normalize(level) : throw new ArgumentException("Choose auto, off, low, medium or high for --reasoning.");
     }
 
     /// <summary>harness-like-codex-claude.md §1: --max-steps N for this run, else the saved step limit, else none.</summary>

@@ -179,18 +179,18 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertEqual(ModelAbilities.groups(server: nil, file: card).last, AbilityGroup(source: "Declared by its model card", chips: ["Reads images", "Card: OCR, documents"]))
     }
 
-    func testJobsSayDeclaredUntilThereIsARecord() {
-        var jobs = ModelJobs.states(readsImages: false, toolCalls: true, record: nil)
-        XCTAssertEqual(jobs.map(\.state), ["Declared · not tried yet", "Not declared", "Not declared"])
-        XCTAssertEqual(ModelJobs.states(readsImages: false, toolCalls: nil, record: nil)[0].state, "Works through Mason's action format")
-        var record = ModelRecord(name: "m")
-        record.jobs.coding.runs = 4; record.jobs.coding.completed = 3
-        record.jobs.visual.looks = 9
-        record.jobs.computerUse.steps = 14; record.jobs.computerUse.worked = 12
-        jobs = ModelJobs.states(readsImages: true, toolCalls: true, record: record)
-        XCTAssertEqual(jobs.map(\.state), ["Completed 3 of 4 runs", "Looked at 9 pages", "12 of 14 steps worked"])
-        XCTAssertEqual(ModelJobs.needsImages(model: "Qwen", readsImages: false), "Qwen doesn't read images (its model file says text only). Computer use and visual checks need a model that does.")
-        XCTAssertNil(ModelJobs.needsImages(model: "Qwen", readsImages: true))
+    func testThinkingIsDeclaredByTheServerOrItsTemplate() {
+        func said(_ json: String) -> Bool? { ModelAbilities.parseLlamaCpp(props: Data(json.utf8), models: nil)?.thinks }
+        XCTAssertEqual(said(#"{"chat_template": "{% if enable_thinking %}<think>{% endif %}"}"#), true)
+        XCTAssertEqual(said(#"{"chat_template": "{{ messages }}"}"#), false)
+        XCTAssertEqual(said(#"{"chat_template_caps": {"reasoning_effort_levels": ["none", "low", "high"]}}"#), true)
+        XCTAssertEqual(said(#"{"chat_template_caps": {"reasoning_effort_levels": ["none"]}}"#), false)
+        XCTAssertNil(DeclaredAbilities(source: "file").thinks, "nothing said")
+    }
+
+    func testTheWarningForPagesAndWindows() {
+        XCTAssertEqual(ImageWords.problem(model: "Qwen", readsImages: false), "Qwen can't read images, so it can't look at pages or windows. Pick a model that reads images for that.")
+        XCTAssertNil(ImageWords.problem(model: "Qwen", readsImages: true))
     }
 
     // MARK: B3 the track record

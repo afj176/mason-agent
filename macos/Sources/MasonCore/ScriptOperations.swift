@@ -59,7 +59,7 @@ extension RepositoryMap {
 /// one `{"type": ..., "data": ...}` object per line, and returns the exit code: 0 completed, 2 ran and did not
 /// complete, 1 error.
 public enum ScriptOperations {
-    public static let names: Set<String> = ["exec", "map", "symbol", "git-status", "worktree", "review", "serve", "browse", "compare-decision", "task-start", "task-list", "task-show", "task-allow", "task-deny", "task-cancel", "task-run"]
+    public static let names: Set<String> = ["exec", "map", "symbol", "git-status", "worktree", "review", "serve", "browse", "task-start", "task-list", "task-show", "task-allow", "task-deny", "task-cancel", "task-run"]
 
     /// The path of the running mason, which is what a background task's worker is started from.
     public static var ownProgram: String { (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "mason")).resolvingSymlinksInPath().path }
@@ -67,11 +67,10 @@ public enum ScriptOperations {
     public static let usage = """
         mason exec [--workspace PATH] [--endpoint URL --model ID] [--prompt TEXT | --prompt-file PATH] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]… [--profile PATH] [--resume SESSION_ID]
-                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER] [--max-steps N] [--reasoning default|off|low|medium|high]
+                   [--max-steps N] [--reasoning auto|off|low|medium|high]
         mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE
         mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]
         mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]
-        mason compare-decision --trace FILE --endpoint URL --model ID
         mason map --workspace PATH --query NAME
         mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics
         mason git-status --workspace PATH
@@ -90,7 +89,6 @@ public enum ScriptOperations {
           exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.
           review has the model read one file against what it was meant to do; it exits 2 when it finds something.
           browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.
-          compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.
           serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.
           A task runs in the background and keeps going after this command returns, in its own Git worktree (branch
           mason/NAME) unless --here or the project is not a Git repository. Without --auto it waits for task-allow before
@@ -134,12 +132,6 @@ public enum ScriptOperations {
             func get(_ name: String) throws -> String {
                 guard let value = values[name] else { throw MasonError("--\(name) is required.") }
                 return value
-            }
-            if operation == "compare-decision" {
-                let chosen: ChatModel
-                if let model { chosen = model } else { chosen = try OpenAIClient(ModelEndpoint(url: try ModelEndpoint.validated(try get("endpoint")).absoluteString, model: try get("model"))) }
-                event("decision.comparison", try await Roles.compare(trace: URL(fileURLWithPath: try get("trace")), model: chosen))
-                return 0
             }
             if operation.hasPrefix("task-") {
                 let home = values["task-home"].map { URL(fileURLWithPath: $0) } ?? DataHome.url
@@ -197,7 +189,7 @@ public enum ScriptOperations {
                 var turn = Turn(request: prompt)
                 turn.changes = [FileChange(path: path, before: nil, after: try workspace.read(path))]
                 reading.turns = [turn]
-                let found = try await Review.findings(reading, workspace: workspace, model: Roles.reviewer(main: chosen, workspace: workspace))
+                let found = try await Review.findings(reading, workspace: workspace, model: chosen)
                 event("review.result", ["path": path, "dropped": found.dropped, "findings": found.comments.map { ["line": $0.line, "quote": $0.quote, "problem": $0.note] as [String: Any] }])
                 return found.comments.isEmpty ? 0 : 2
 
@@ -205,12 +197,10 @@ public enum ScriptOperations {
                 let prompt = try values["prompt-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? get("prompt")
                 let chosen: ChatModel
                 if let model { chosen = model } else { chosen = try OpenAIClient(ModelEndpoint(url: try ModelEndpoint.validated(try get("endpoint")).absoluteString, model: try get("model"))) }
-                // The answer is checked independently: by the visual model with a picture of the page when one is chosen,
-                // otherwise by the reviewer (or the same model) from what the page shows.
-                let roles = Roles.load()
-                let visual = model == nil ? roles.visual.flatMap { try? OpenAIClient($0) } : nil
-                let checker: ChatModel? = values["no-review"] != nil ? nil : (visual ?? Roles.reviewer(main: chosen, workspace: workspace))
-                let outcome = try await Browse.run(workspace, page: values["page"] ?? "index.html", task: prompt, model: chosen, reviewer: checker, picture: visual != nil)
+                // The answer is checked by the same model in a call of its own, with a picture when it reads images.
+                let checked = values["no-review"] == nil
+                let sees = checked ? await ModelAbilities.declared(for: chosen)?.vision == true : false
+                let outcome = try await Browse.run(workspace, page: values["page"] ?? "index.html", task: prompt, model: chosen, reviewer: checked ? chosen : nil, picture: sees)
                 var data: [String: Any] = ["completed": outcome.completed, "answer": outcome.answer, "steps": outcome.steps, "errors": outcome.errors, "turns": outcome.turns]
                 if let supported = outcome.supported { data["supported"] = supported }
                 if !outcome.review.isEmpty { data["review"] = outcome.review }
@@ -311,15 +301,8 @@ public enum ScriptOperations {
                 if !images.isEmpty { session.pendingImages = images }
                 let mode = level == .auto ? "build" : level == .workspaceEdits ? "edits" : "ask"
                 event("run.started", ["id": session.id.uuidString, "workspace": workspace.root.path, "profile": profile.path, "model": values["model"] ?? "", "mode": mode])
-                var working = Roles.implementer(chosen, workspace: workspace)
-                if let folder = values["trace-dir"] {
-                    let place = URL(fileURLWithPath: folder).standardizedFileURL
-                    try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
-                    guard !(realPath(place.path) + "/").hasPrefix(realPath(workspace.root.path) + "/") else { throw MasonError("Keep decision traces outside the project.") }
-                    working = RoleModel(chosen, role: "implementer", trace: place)
-                }
                 var approvalsUnavailable = 0
-                let agent = Agent(store: store, model: working, approve: { request in
+                let agent = Agent(store: store, model: chosen, approve: { request in
                     approvalsUnavailable += 1
                     event("approval.required", ["tool": request.tool, "title": request.title, "subject": request.subject])
                     return false
@@ -332,13 +315,10 @@ public enum ScriptOperations {
                 agent.unattended = true
                 // No step limit unless the user set one; --max-steps N sets one for this run.
                 if let level = values["reasoning"] {
-                    guard level == "default" || Chat.reasoningLevels.contains(level) else { throw MasonError("Use --reasoning default, off, low, medium or high.") }
-                    session.reasoning = level == "default" ? nil : level
+                    guard let chosen = ThinkingLevel(typed: level) else { throw MasonError("Use --reasoning " + ThinkingLevel.choices + ".") }
+                    session.reasoning = chosen.saved
                 }
                 if let given = values["max-steps"] { agent.stepLimit = try Agent.maxSteps(given) }
-                if let visual = values["visual-model"] {
-                    agent.seer = VisualRoleSeer(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
-                }
                 await agent.run(&session, request: schema.map { prompt + "\n\n" + ExecOutput.instruction($0) } ?? prompt)
                 try store.flush(session.id)
                 var answer = session.turns.last?.answer ?? ""
@@ -355,7 +335,7 @@ public enum ScriptOperations {
                 if let path = values["output-last-message"] {
                     try Data((answer.hasSuffix("\n") ? answer : answer + "\n").utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
                 }
-                event("run.checks", ["approvalsUnavailable": approvalsUnavailable, "verification": session.verification ?? "", "reviewStatus": session.reviewStatus ?? "",
+                event("run.checks", ["approvalsUnavailable": approvalsUnavailable, "verification": session.verification ?? "",
                                      "paths": session.turns.last?.changes.filter { $0.byCommand == true }.map(\.path) ?? []])
                 event("run.finished", ["id": session.id.uuidString, "state": session.state, "detail": session.detail, "answer": answer])
                 return session.state == "Completed" && valid && (!failOnApproval || approvalsUnavailable == 0) ? 0 : 2

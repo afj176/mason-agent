@@ -10,6 +10,19 @@ protocol ModelSelection: AnyObject {
 }
 
 extension ModelSelection {
+    /// A model from a list by its number, or by its name or a part of it that only one has.
+    func pickModel(_ text: String, names: [String]) throws -> Int {
+        if let number = Int(text) {
+            guard number >= 1, number <= names.count else { throw MasonError("Choose a number from 1 to \(names.count), or a name. /model lists them.") }
+            return number - 1
+        }
+        let exact = names.indices.filter { names[$0].caseInsensitiveCompare(text) == .orderedSame }
+        let matches = exact.isEmpty ? names.indices.filter { names[$0].localizedCaseInsensitiveContains(text) } : exact
+        guard let first = matches.first else { throw MasonError("No running model matches \"\(text)\". /model lists them; /models start NAME loads one.") }
+        guard matches.count == 1 else { throw MasonError("Multiple matches. Use the number from /model.") }
+        return first
+    }
+
     func use(_ target: ModelEndpoint, name: String, pinned: Bool = false) {
         endpoint = target
         endpointName = name

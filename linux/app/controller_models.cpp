@@ -7,17 +7,6 @@
 
 namespace mason::app {
 
-namespace {
-
-std::string model_name_of(const std::vector<LocalModel>& models, const std::string& path) {
-    for (const LocalModel& model : models) {
-        if (model.path == path) return model.name;
-    }
-    return fs::path(path).stem().string();
-}
-
-}  // namespace
-
 // ---- a new Mason -------------------------------------------------------------------------------------------------
 
 void Controller::check_updates() {
@@ -152,8 +141,8 @@ bool Controller::install_update(bool relaunch) {
     try {
         updates::install(update_file_, update_kind_, program);
         if (relaunch) {
-            // The model Mason started stops with it; the new version starts on its own a moment later.
-            server_.reset();
+            // The models Mason started stop with it; the new version starts on its own a moment later.
+            loaded_.clear();
             updates::relaunch_later(updates::relaunch_target(update_kind_, program));
         }
         return true;
@@ -205,7 +194,7 @@ void Controller::restart_to_update() {
                 changed.emit();
                 return;
             }
-            server_.reset();
+            loaded_.clear();
             updates::relaunch_later(updates::relaunch_target(kind, updates::self()));
             update = UpdateCard{};
             quit_requested.emit();
@@ -253,7 +242,7 @@ void Controller::check_runtime() {
 
 void Controller::update_runtime() {
     const std::optional<llama::Release> known = runtime_update;
-    model_task("Finding the current llama.cpp release…", [this, known](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    run_task(engine_task_, "Finding the current llama.cpp release…", [this, known](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = known ? *known : llama::latest(cancel);
         const std::string path = llama::install(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(path));
@@ -267,9 +256,9 @@ void Controller::update_runtime() {
             runtime_update.reset();
             notice.emit("llama.cpp " + release.tag + " is installed.");
             // A model running on the old build is reloaded only when the user says so.
-            if (server_ && !server_->model.transformers && runtime_path != previous) {
-                reload_path_ = server_->model.path;
-                reload_asked.emit(server_->model.name, release.tag);
+            if (const ModelServer* now = loaded_.in_use(); now && !now->model.transformers && runtime_path != previous) {
+                reload_path_ = now->model.path;
+                reload_asked.emit(model_card::display_name(now->model), release.tag);
             }
             changed.emit();
         };
@@ -278,16 +267,9 @@ void Controller::update_runtime() {
 
 void Controller::reload_on_new_runtime() {
     if (reload_path_.empty()) return;
-    const std::string path = reload_path_;
-    reload_path_.clear();
-    const int context = server_ ? server_->context : 0;
-    const bool cpu = server_ ? server_->cpu_only : false;
-    for (const LocalModel& model : local_models) {
-        if (model.path == path) {
-            start_model(model, context, cpu);
-            return;
-        }
-    }
+    const std::string path = std::exchange(reload_path_, "");
+    // With the settings it runs with now, and in use as it is now.
+    if (const ModelServer* now = loaded_.find(path)) start_model(LocalModel(now->model), settings_of(*now));
 }
 
 void Controller::choose_runtime(const std::string& path) {
@@ -326,7 +308,7 @@ void Controller::update_runtime_and_load(const std::string& path) {
     const auto found = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& m) { return m.path == path; });
     if (found == local_models.end()) return;
     const LocalModel model = *found;
-    model_task("Updating llama.cpp for " + model.name + "…", [this, model](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    run_task(engine_task_, "Updating llama.cpp for " + model_card::display_name(model) + "…", [this, model](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = llama::latest(cancel);
         const std::string server = llama::install(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(server));
@@ -347,16 +329,14 @@ void Controller::update_runtime_and_load(const std::string& path) {
 
 Controller::ModelChip Controller::model_chip() const {
     ModelChip chip;
-    if (!starting_path.empty()) {
-        const std::string name = model_name_of(local_models, starting_path);
-        // "check" is the warm-up: the server is up and a test reply is on its way.
-        if (starting_stage == kStartStages[2]) {
-            chip.state = ModelChip::State::WarmingUp;
-            chip.text = "Warming up " + name;
-        } else {
-            chip.state = ModelChip::State::Loading;
-            chip.text = "Loading " + name + (load_percent >= 0 ? " · " + std::to_string(load_percent) + "%" : "");
+    // A model loading alongside leaves the one in use as it is.
+    if (!starting_path.empty() && !endpoint) {
+        chip.state = ModelChip::State::Loading;
+        std::string name = fs::path(starting_path).stem().string();
+        for (const LocalModel& model : local_models) {
+            if (model.path == starting_path) name = model_card::display_name(model);
         }
+        chip.text = name + " · loading" + (load_percent >= 0 ? " " + std::to_string(load_percent) + "%" : "");
         return chip;
     }
     if (!load_failure.empty() && !endpoint) {
@@ -370,11 +350,9 @@ Controller::ModelChip Controller::model_chip() const {
         chip.text = (endpoint_name.empty() ? endpoint->model : endpoint_name) + " · local";
         return chip;
     }
-    chip.text = "No model";
+    chip.text = "No model running";
     return chip;
 }
-
-bool Controller::model_ready() const { return endpoint.has_value() && starting_path.empty(); }
 
 // ---- no model, no send ----------------------------------------------------------------------------------------------
 
@@ -382,7 +360,7 @@ models_view::SendGate Controller::send_gate() const {
     const Preferences preferences = Preferences::load();
     std::error_code failure;
     const bool here = !preferences.last_model_path.empty() && fs::exists(preferences.last_model_path, failure);
-    return models_view::send_gate(endpoint.has_value(), !starting_path.empty(), preferences.last_endpoint, preferences.last_model_path, local_models, here);
+    return models_view::send_gate(endpoint.has_value(), !starting_path.empty() && !endpoint, preferences.last_endpoint, preferences.last_model_path, local_models, here);
 }
 
 void Controller::load_chosen() {
@@ -408,19 +386,20 @@ void Controller::load_chosen() {
             model = LocalModel{gate.name, gate.path, static_cast<int64_t>(fs::file_size(file, failure)), "Remembered"};
         }
     }
-    start_model(model, preferences.last_context, preferences.last_cpu, {}, false, preferences.last_cache);
+    start_model(model, {preferences.last_context, preferences.last_cpu, preferences.last_cache});
     changed.emit();
 }
 
 void Controller::cancel_load() {
     held_message.clear();
-    if (!starting_path.empty()) cancel_model_work();
+    waiting_load_.reset();
+    if (load_task_.busy()) load_task_.cancel->store(true);
     changed.emit();
 }
 
 void Controller::model_ready_now() {
     // The new build has served a reply: older builds nothing uses can go.
-    if (server_ && !server_->model.transformers && llama::managed(runtime_path)) {
+    if (const ModelServer* now = loaded_.in_use(); now && !now->model.transformers && loaded_.all().size() == 1 && llama::managed(runtime_path)) {
         const std::string kept = runtime_path;
         std::thread([kept] { llama::prune_older(kept); }).detach();
     }

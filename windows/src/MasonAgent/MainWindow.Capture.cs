@@ -24,9 +24,11 @@ public sealed partial class MainWindow
         // RenderTargetBitmap cannot draw the Mica backdrop; stand in the theme's solid base colour, which Mica approximates.
         var backdrop = (Microsoft.UI.Xaml.Controls.Border)Microsoft.UI.Xaml.Markup.XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{ThemeResource SolidBackgroundFillColorBaseBrush}'/>");
         Microsoft.UI.Xaml.Controls.Grid.SetRowSpan(backdrop, Math.Max(1, root.RowDefinitions.Count)); root.Children.Insert(0, backdrop);
-        // Lay out at 1600×1000 effective pixels whatever the display scaling, so captures match the published screenshots.
+        // Lay out at 1600×1000 effective pixels whatever the display scaling, so captures match the published screenshots;
+        // MASON_UI_CAPTURE_SIZE ("1440x900") draws them at a mockup's size instead.
+        var size = (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_SIZE") ?? "").Split('x') is [var across, var down] && int.TryParse(across, out var w) && int.TryParse(down, out var h) ? (W: w, H: h) : (W: 1600, H: 1000);
         var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96d;
-        AppWindow.ResizeClient(new Windows.Graphics.SizeInt32((int)Math.Round(1600 * scale), (int)Math.Round(1000 * scale)));
+        AppWindow.ResizeClient(new Windows.Graphics.SizeInt32((int)Math.Round(size.W * scale), (int)Math.Round(size.H * scale)));
         await Task.Delay(1500);
         var shots = new List<(string Name, Action Go)>
         {
@@ -34,9 +36,6 @@ public sealed partial class MainWindow
             ("chat", () => Navigate("Chat")),
             ("web-search", OpenSearchSettings),
         };
-        // The Models page's five tabs (boards M1–M5).
-        foreach (var (name, tab) in new[] { ("models-inuse", 0), ("models-picks", 1), ("models-library", 2), ("models-discover", 3), ("models-engines", 4) })
-            shots.Add((name, () => { Navigate("Models and connections"); selectModelsTab?.Invoke(tab); }));
         foreach (var (name, open) in extraCaptures) shots.Add((name, open));
         // MASON_UI_CAPTURE_ONLY ("code-session,code-changes") captures just those screens. Some captures change the session
         // (a new empty session, an opened settings tab), so the README and site shots are taken on their own.
@@ -65,8 +64,6 @@ public sealed partial class MainWindow
                 // A chip or update-card preview belongs to its own capture; the screens after it show the real state.
                 if (!name.StartsWith("chip-") && chipPreview != null) { chipPreview = null; titleModelShown = ""; UpdateTitleModel(); }
                 if (!name.StartsWith("update-") && updatePreview) { updatePreview = false; updateStage = UpdateStage.None; ShowUpdateNotice(); }
-                if (name != "models-inuse-thinking") inUsePreview = null;
-                if (name is not ("models-discover-quants" or "models-downloads")) downloadsPreview = null;
                 captureFlyout = null;
                 try { go(); } catch (Exception error) { File.WriteAllText(Path.Combine(folder, name + "-error.txt"), error.ToString()); continue; }
                 // The Design canvas loads its frames (and Compare renders its pictures) before the shot.
@@ -86,6 +83,8 @@ public sealed partial class MainWindow
                 // A web view is not part of a render either: the Design canvas is drawn in from its own picture.
                 if (!flyout && captureWebView != null && await captureWebView() is { } web) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, web.View, web.Png);
                 if (!flyout) foreach (var thumb in await ThumbPictures()) await Overlay(bytes, bitmap.PixelWidth, bitmap.PixelHeight, thumb.View, thumb.Png);
+                // An open menu is drawn over the window where it opened, then closed.
+                if (!flyout) foreach (var open in Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)) { if (open.Child is FrameworkElement menu) await OverlayMenu(bytes, bitmap.PixelWidth, bitmap.PixelHeight, menu, theme == ElementTheme.Dark); open.IsOpen = false; }
                 if (!flyout && captureFloating?.Invoke() is { } floating) await OverlayElement(bytes, bitmap.PixelWidth, bitmap.PixelHeight, floating);
                 var path = Path.Combine(folder, named ? $"{name}-{family.Slug}-{theme.ToString().ToLowerInvariant()}.png" : $"{name}-{theme.ToString().ToLowerInvariant()}.png");
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
@@ -106,13 +105,32 @@ public sealed partial class MainWindow
     /// <summary>The Design tab's floating controls, for captures (set by the session page).</summary>
     Func<FrameworkElement?>? captureFloating;
 
-    /// <summary>Draws a XAML element that floats over a web view on top of the web view's picture.</summary>
-    async Task OverlayElement(byte[] target, int width, int height, FrameworkElement element)
+    /// <summary>Draws an open menu: its surface (the presenter itself has no render of its own), then what is in it.</summary>
+    async Task OverlayMenu(byte[] target, int width, int height, FrameworkElement presenter, bool dark)
     {
-        if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.XamlRoot == null) return;
+        if (presenter.ActualWidth <= 0) return;
+        double k = width / root.ActualWidth; var at = presenter.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point(0, 0));
+        double x0 = at.X * k, y0 = at.Y * k, w = presenter.ActualWidth * k, h = presenter.ActualHeight * k, r = 12 * k;
+        Windows.UI.Color card = ThemePalette.Card(dark), line = InkColor(Ink.Line, dark);
+        for (int y = (int)y0; y < Math.Min(height, y0 + h); y++)
+            for (int x = (int)x0; x < Math.Min(width, x0 + w); x++)
+            {
+                double dx = Math.Max(0, Math.Max(x0 + r - x, x - (x0 + w - 1 - r))), dy = Math.Max(0, Math.Max(y0 + r - y, y - (y0 + h - 1 - r))), far = Math.Sqrt(dx * dx + dy * dy);
+                if (x < 0 || y < 0 || far > r) continue;
+                var colour = far > r - 1.5 || x - x0 < 1.5 || x0 + w - 1 - x < 1.5 || y - y0 < 1.5 || y0 + h - 1 - y < 1.5 ? line : card;
+                int t = (y * width + x) * 4; target[t] = colour.B; target[t + 1] = colour.G; target[t + 2] = colour.R; target[t + 3] = 255;
+            }
+        for (DependencyObject? part = presenter; part is FrameworkElement element; part = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(part) > 0 ? Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(part, 0) : null)
+            if (await OverlayElement(target, width, height, element)) return;
+    }
+
+    /// <summary>Draws a XAML element that floats over a web view on top of the web view's picture. Returns whether it had one.</summary>
+    async Task<bool> OverlayElement(byte[] target, int width, int height, FrameworkElement element)
+    {
+        if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.XamlRoot == null) return false;
         var bitmap = new RenderTargetBitmap();
         await bitmap.RenderAsync(element);
-        if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0) return;
+        if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0) return false;
         var pixels = System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(await bitmap.GetPixelsAsync());
         using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
@@ -120,7 +138,7 @@ public sealed partial class MainWindow
         await encoder.FlushAsync();
         var png = new byte[stream.Size]; stream.Seek(0);
         using (var reader = new Windows.Storage.Streams.DataReader(stream)) { await reader.LoadAsync((uint)stream.Size); reader.ReadBytes(png); reader.DetachStream(); }
-        await Overlay(target, width, height, element, png);
+        await Overlay(target, width, height, element, png); return true;
     }
 
     /// <summary>Draws a web view's own picture over its place in a window render (premultiplied BGRA, source over).</summary>

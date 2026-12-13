@@ -41,6 +41,7 @@ inline const char* const choose_model = "choose-model";
 inline const char* const downloading = "downloading";
 inline const char* const loading_model = "loading-model";
 inline const char* const connected = "connected";
+inline const char* const running = "running";
 inline const char* const approval = "awaiting-approval";
 inline const char* const failed = "check-failed";
 inline const char* const restored = "restored";
@@ -71,6 +72,8 @@ PoseView* pose_picture(const std::string& name, int height, const std::string& m
 void set_pose(PoseView& view, const std::string& name, int height, const std::string& meaning);
 /// The app icon (the bear with the level-bot): the brand mark and the agent's speaker mark.
 Gtk::Image* app_icon(int size);
+/// Removes every child of a box.
+void clear(Gtk::Box& box);
 /// A notice with a pose beside it: pose::attention when the environment needs the user, pose::failed when something broke.
 Gtk::Widget* problem_notice(const std::string& name, const std::string& title, const std::string& detail);
 /// The line that says who is speaking: "You", or the app icon and "Mason Agent".

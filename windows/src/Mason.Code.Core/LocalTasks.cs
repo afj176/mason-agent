@@ -6,7 +6,8 @@ namespace Mason.Code;
 public sealed record TerminalLaunch(string Executable,string[] Arguments,string Directory);
 public sealed record TerminalLine(string? Text);
 public sealed record TaskModelConnection(string Endpoint,string Model,string ProtectedKey,Guid? Lifetime);
-public sealed record TaskModelOptions(TaskModelConnection Main,TaskModelConnection? Reviewer,TaskModelConnection? Visual,string Reasoning,int RoleLimit,bool Trace);
+/// <summary>The model a background run uses, and how much it thinks.</summary>
+public sealed record TaskModelOptions(TaskModelConnection Main,string Reasoning);
 /// <param name="Project">B2: the project the run belongs to when <paramref name="Workspace"/> is its worktree.</param>
 /// <param name="Branch">The worktree's branch (mason/SLUG), or null for a run in the project folder.</param>
 /// <param name="Origin">The snapshot the worktree started from, which its changes are compared with.</param>
@@ -71,8 +72,7 @@ public sealed class LocalTasks
     public void ForgetKeys(LocalTaskSpec spec)
     {
         if(spec.Models is not {} options)return;
-        static TaskModelConnection? Clear(TaskModelConnection? value)=>value is null?null:value with{ProtectedKey=""};
-        Write(Path.Combine(Folder(spec.Id),"request.json"),spec with {Models=options with {Main=Clear(options.Main)!,Reviewer=Clear(options.Reviewer),Visual=Clear(options.Visual)}},true);
+        Write(Path.Combine(Folder(spec.Id),"request.json"),spec with {Models=options with {Main=options.Main with{ProtectedKey=""}}},true);
     }
     public LocalTaskStatus Status(Guid id)
     {

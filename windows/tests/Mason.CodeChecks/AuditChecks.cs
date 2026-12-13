@@ -68,23 +68,15 @@ static class AuditChecks
         }
     }
 
-    sealed class Model(params CodeAction[] steps) : ICodeModel, ICodeChangeReviewer
+    sealed class Model(params CodeAction[] steps) : ICodeModel
     {
         int step;
-        public ReviewSource[] Reviewed = [];
-        public bool FailReview;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> update, CancellationToken ct)
         {
             Offered = messages.FirstOrDefault(m => m.AvailableTools != null)?.AvailableTools?.ToArray() ?? [];
             return Task.FromResult(steps[step++]);
         }
         public string[] Offered = [];
-        public Task<ReviewFinding[]> ReviewChanges(string request, IReadOnlyList<ReviewSource> sources, CancellationToken ct)
-        {
-            Reviewed = sources.ToArray();
-            if (FailReview) throw new IOException("review offline");
-            return Task.FromResult(Array.Empty<ReviewFinding>());
-        }
     }
 
     public static async Task Run(string root, Action<bool,string> check)
@@ -180,11 +172,10 @@ static class AuditChecks
         void Workflow(string command) => File.WriteAllText(Path.Combine(workspace, "mason.workflows.json"),
             JsonSerializer.Serialize(new { version = 1, workflows = new { tests = new {
                 executable = cmd, arguments = new[] { "/d", "/c", command }, beforeVerify = true } } }));
-        async Task<CodeSession> RunModel(Model model, bool review = false)
+        async Task<CodeSession> RunModel(Model model)
         {
             var run = store.New(workspace);
             run.Mode = "build"; run.Permission = CodePermission.Auto; run.CommitAfterRun = true;
-            if (review) run.ReviewerModel = Guid.NewGuid();
             await new CodeEngine(store, model, (_, _) => Task.FromResult(true), () => {}).Run(run, "Make the requested change.", default);
             return run;
         }
@@ -211,10 +202,8 @@ static class AuditChecks
         git.ArgumentList.Add("init"); git.ArgumentList.Add("-q");
         using (var process = System.Diagnostics.Process.Start(git)!) await process.WaitForExitAsync();
         var generator = new Model(Tool("run_command", new { executable=cmd, arguments=new[] { "/d","/c","echo hello>generated.py" } }), Done());
-        var generated = await RunModel(generator, true);
-        check(generator.Reviewed is [{ Path:"generated.py", Before:null }] && generated.ReviewStatus == "Reviewed 1 file",
-            "The reviewer sees a command-only source change. " + generated.Detail + " " + generated.ReviewStatus);
-        check(generated.Turns.First().CommandPaths is ["generated.py"], "The run summary includes the command-only file");
+        var generated = await RunModel(generator);
+        check(generated.Turns.First().CommandPaths is ["generated.py"], "The run summary includes the command-only file. " + generated.Detail);
         var blocked = store.New(workspace);
         blocked.Mode = "build"; blocked.Permission = CodePermission.Auto;
         await new CodeEngine(store, new Model(Tool("run_command", new { executable=cmd, arguments=new[] { "/c","exit 0" } }), Done()),
@@ -227,8 +216,5 @@ static class AuditChecks
         await new CodeEngine(store, fileModel, (_, _) => Task.FromResult(false), () => {}) { Unattended = true }.Run(edits, "Check it", default);
         check(!fileModel.Offered.Contains("run_command") && fileModel.Offered.Contains("read_file"),
             "Edits-only unattended runs offer file tools and omit commands without an approval path");
-        var offline = new Model(Tool("create_file", new { path="other.py", content="x = 1" }), Done()) { FailReview = true };
-        var unavailable = await RunModel(offline, true);
-        check(unavailable.ReviewStatus == "Independent review unavailable", "An unavailable reviewer is distinct from a clean review");
     }
 }

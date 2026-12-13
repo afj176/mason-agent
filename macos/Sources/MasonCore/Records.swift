@@ -161,7 +161,7 @@ public enum ModelRecords {
 
     /// The key of the model behind `model`: the file a Mason-started server runs, else its connection, else its name.
     public static func key(for model: ChatModel, home: URL = DataHome.url) -> String {
-        guard let endpoint = Roles.endpoint(of: model) else { return model.name.lowercased() }
+        guard let endpoint = (model as? OpenAIClient)?.endpoint else { return model.name.lowercased() }
         return ModelKeys.file(for: endpoint, home: home) ?? key(endpoint: endpoint)
     }
 
@@ -170,7 +170,7 @@ public enum ModelRecords {
     /// The family a tool is counted under.
     public static func family(_ tool: String) -> String {
         switch tool {
-        case "search_files", "search_next", "semantic_search": return "search"
+        case "search_files", "search_next": return "search"
         case "edit_file", "write_file", "apply_edits", "apply_patch": return "edit"
         case "check_page", "browse_page", "open_preview": return "page"
         case "web_fetch", "web_search": return "web"

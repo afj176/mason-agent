@@ -20,8 +20,6 @@ public static class CodeSchema
         names.Add("browse_page");
         // design-tools.md §9.2: view_design whenever the project has design/; otherwise the Design group loads it.
         if(CodeDesignTools.Offered(session))names.Add(CodeDesignTools.ViewTool);
-        // Meaning-based code search is offered whenever the host has a code search model connected.
-        if(CodeSemanticIndex.Available)names.Add("semantic_search");
         if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)
         {
             // docs/design/asks.md §2: at Plan the run can ask the user for more access; a helper cannot.
@@ -55,7 +53,6 @@ public static class CodeSchema
     {
         "navigate_code"=>"Find symbol definitions, references, related tests or compiler diagnostics in a workspace directory. C# uses compiler binding. Other supported source languages return labeled text candidates.",
         "repository_map"=>"Find ranked definitions, callers, import and test references by identifier or qualified name. C# references are compiler bound. Exact JavaScript, TypeScript and Python declarations can include language-service references. Other matches are labelled as candidates.",
-        "semantic_search"=>"Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Uses the connected embeddings model, and its reranker when one is connected. Returns ranked line ranges to read next.",
         "inspect_symbol"=>"Resolve definitions, references or diagnostics at a 1-based source position. TypeScript, JavaScript and Python are answered by services that ship with Mason; other languages by the language server installed for them, which the user is asked about before it starts.",
         "enable_tools"=>"Load specialized tools for code (Git status and read-only helper questions), workflows (named tasks and skills), jobs (background processes), mcp (registered tools), docs (registered documentation), web (read HTTPS pages and search the web, when the session has internet) or design (view_design, to look at design frames in design/).",
         "find_symbol"=>"Find where a name is defined or used, its related tests, or compiler diagnostics. kind is definition, references, tests or diagnostics. Give name to search the project for it (path narrows it to a folder or file), or path and line to ask the language's own tools about the name on that line. C# is compiler bound; other languages return labelled candidates.",
@@ -197,7 +194,6 @@ public static class CodeSchema
         tools.Add(Tool("search_next",Fields(("cursor",Text()))));
         tools.Add(Tool("git_status",Fields()));
         tools.Add(Tool("repository_map",Fields(("query",Text()))));
-        tools.Add(Tool("semantic_search",Fields(("query",Text()),("path",existingDirectory))));
         tools.Add(Tool("delegate_task",new{type="object",properties=new Dictionary<string,object>{["task"]=new{type="string",minLength=1,maxLength=2000},["files"]=new{type="array",minItems=1,maxItems=12,items=Text()},["check"]=new{type="string",maxLength=500}},required=new[]{"task","files"},additionalProperties=false}));
         tools.Add(Tool("delegate_readonly",Fields(("question",Text()),("paths",new{type="array",minItems=1,maxItems=8,items=Text()}))));
         tools.Add(Tool("read_lines",Fields(("path",Text()),("start",integer),("count",new{type="integer",minimum=1,maximum=200}))));

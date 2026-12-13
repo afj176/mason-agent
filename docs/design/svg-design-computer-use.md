@@ -64,7 +64,7 @@ huggingface.co/starvector/starvector-8b-im2svg, huggingface.co/OmniSVG/OmniSVG1.
 
 - **Harness lane.** SVG is code the agent can put in a project (icons, illustrations, diagrams, traced logos), so an
   SVG model is an agent helper, not a picture generator. This is a change to harness-lane; it needs the user's OK.
-- **A new helper job, "Draws SVG".** Like the visual verifier: the coding model calls a tool
+- **Parked: a helper model that draws SVG.** Mason uses one model (`models-page.md`), so this needs a new decision. The idea: the coding model calls a tool
   (`draw_svg {prompt?, image?, out_path}`) and the SVG model answers. Image-to-SVG models get the image path;
   text-to-SVG models get the prompt. Result is checked as XML, saved, and shown live (part 2).
 - **Declared then proven, no name lists** (rule: declared-then-proven). What a model accepts comes from its declaration
@@ -254,8 +254,8 @@ accessibility-first control (cheaper and more reliable than pixels for small mod
 6. Esc to stop, one controller at a time, hide other apps optionally.
 7. Browser: give the model screenshots, scroll, keys and console; offer `computer_use` as a model tool on macOS and
    Linux.
-8. A coding model that reads images gets the screenshot itself; the vision role only helps models that cannot see.
-9. App and `mason` together: `/tools` and `/roles` explain computer use the same way the app does.
+8. A model that reads images gets the screenshot itself.
+9. App and `mason` together: `/tools` explains computer use the same way the app does.
 
 ---
 

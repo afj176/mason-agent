@@ -31,6 +31,12 @@ public struct DeclaredAbilities: Codable, Equatable {
     public var repository: String?
     public var modelName: String?
     public init(source: String) { self.source = source }
+
+    /// Whether the model thinks before it answers; nil when nothing says.
+    public var thinks: Bool? {
+        if let reasoningLevels { return reasoningLevels.contains { !["none", "off"].contains($0.lowercased()) } }
+        return reasoning
+    }
 }
 
 /// One group of ability chips with the words saying where they come from.
@@ -46,7 +52,6 @@ public enum ModelAbilities {
     public static let byFile = "Declared by the model file"
     public static let byHub = "Declared by its Hugging Face entry"
     public static let byCard = "Declared by its model card"
-    public static let guessedFromName = "guessed from the file name"
 
     // MARK: reading declarations
 
@@ -104,6 +109,7 @@ public enum ModelAbilities {
             declared.toolCalls = caps["supports_tool_calls"] as? Bool
             if let levels = caps["reasoning_effort_levels"] as? [String] { declared.reasoningLevels = levels }
         }
+        if let text = object["chat_template"] as? String, !text.isEmpty { declared.reasoning = template(text).reasoning }
         if let models, let list = try? JSONSerialization.jsonObject(with: models) as? [String: Any],
            let first = (list["data"] as? [[String: Any]])?.first, let meta = first["meta"] as? [String: Any] {
             declared.contextTrain = (meta["n_ctx_train"] as? NSNumber)?.intValue
@@ -118,7 +124,8 @@ public enum ModelAbilities {
         var declared = DeclaredAbilities(source: "Ollama")
         declared.vision = capabilities.contains("vision")
         declared.toolCalls = capabilities.contains("tools")
-        if capabilities.contains("thinking") { declared.reasoningLevels = ["on"] }
+        declared.reasoning = capabilities.contains("thinking")
+        if declared.reasoning == true { declared.reasoningLevels = ["on"] }
         if let info = object["model_info"] as? [String: Any] {
             declared.parameters = (info["general.parameter_count"] as? NSNumber)?.int64Value
             declared.architecture = info["general.architecture"] as? String
@@ -212,15 +219,6 @@ public enum ModelAbilities {
     /// How many file headers are cached, for tests.
     static var headerCount: Int { headerLock.lock(); defer { headerLock.unlock() }; return headers.count }
 
-    /// What a model is for, as a list row says it: the card's specialty when it declares one ("OCR · reads images"),
-    /// otherwise the model's own role.
-    public static func roleLabel(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
-        if let specialty = specialty(declared) {
-            return specialty + (readsImages(server: nil, file: declared) ? " · reads images" : "")
-        }
-        return model.verdict
-    }
-
     // MARK: the cache
 
     static func cacheFile(_ home: URL) -> URL { home.appendingPathComponent("model-abilities.json") }
@@ -242,9 +240,18 @@ public enum ModelAbilities {
     public static func declared(for model: ChatModel, home: URL = DataHome.url) async -> DeclaredAbilities? {
         let key = ModelRecords.key(for: model, home: home)
         if let known = cached(key, home: home), known.source != "file" { return known }
-        guard let endpoint = Roles.endpoint(of: model), let found = await fromServer(endpoint) else { return cached(key, home: home) }
+        guard let endpoint = (model as? OpenAIClient)?.endpoint, let found = await fromServer(endpoint) else { return cached(key, home: home) }
         remember(found, key: key, home: home)
         return found
+    }
+
+    /// Whether the model declares that it thinks. A server's answer kept by an earlier version may not say; it is asked again.
+    public static func thinks(_ model: ChatModel, home: URL = DataHome.url) async -> Bool {
+        let key = ModelRecords.key(for: model, home: home)
+        if let said = cached(key, home: home)?.thinks { return said }
+        guard let endpoint = (model as? OpenAIClient)?.endpoint, let found = await fromServer(endpoint) else { return false }
+        remember(found, key: key, home: home)
+        return found.thinks == true
     }
 
     // MARK: words
@@ -379,101 +386,11 @@ extension String {
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 
-// MARK: jobs
+// MARK: pictures
 
-/// A job a model can take and where it stands with it.
-public struct ModelJob: Equatable {
-    public var name: String
-    public var state: String
-    /// False when the model cannot take the job at all.
-    public var possible: Bool
-}
-
-public enum ModelJobs {
-    public static let notTried = "Declared · not tried yet"
-    public static let actionFormat = "Works through Mason's action format"
-
-    /// Coding agent, Visual checks and Computer use, each with its record, or what is declared when there is none.
-    public static func states(readsImages: Bool, toolCalls: Bool?, record: ModelRecord?) -> [ModelJob] {
-        let coding = record?.jobs.coding, visual = record?.jobs.visual, computer = record?.jobs.computerUse
-        let codingState: String
-        if let coding, coding.runs > 0 { codingState = "Completed \(coding.completed) of \(coding.runs) run\(coding.runs == 1 ? "" : "s")" }
-        else { codingState = toolCalls == true ? notTried : actionFormat }
-        let visualState: String
-        if let visual, visual.looks > 0 { visualState = "Looked at \(visual.looks) page\(visual.looks == 1 ? "" : "s")" }
-        else { visualState = readsImages ? notTried : ModelAbilities.notDeclared }
-        let computerState: String
-        if let computer, computer.steps > 0 { computerState = "\(computer.worked) of \(computer.steps) step\(computer.steps == 1 ? "" : "s") worked" }
-        else { computerState = readsImages ? notTried : ModelAbilities.notDeclared }
-        return [
-            ModelJob(name: "Coding agent", state: codingState, possible: true),
-            ModelJob(name: "Visual checks", state: visualState, possible: readsImages || (visual?.looks ?? 0) > 0),
-            ModelJob(name: "Computer use", state: computerState, possible: readsImages || (computer?.steps ?? 0) > 0),
-        ]
-    }
-
-    /// What a model's record says about looking at pages or operating windows, for a list of models to choose from.
-    public static func imageRecord(_ record: ModelRecord?) -> String {
-        var parts: [String] = []
-        if let looks = record?.jobs.visual.looks, looks > 0 { parts.append("Looked at \(looks) page\(looks == 1 ? "" : "s")") }
-        if let computer = record?.jobs.computerUse, computer.steps > 0 { parts.append("\(computer.worked) of \(computer.steps) steps worked") }
-        return parts.isEmpty ? "not tried for this yet" : parts.joined(separator: " · ")
-    }
-
-    /// Why computer use and visual checks will not work with this model, or nil when it reads images.
-    public static func needsImages(model: String, readsImages: Bool) -> String? {
-        readsImages ? nil : "\(model) doesn't read images (its model file says text only). Computer use and visual checks need a model that does."
-    }
-}
-
-// MARK: readiness
-
-/// One job of the agent and the model best placed to do it here.
-public struct ReadinessRow: Equatable {
-    public var job: String
-    /// The best model by its record, then by what it declares; nil when none can do the job.
-    public var best: String?
-    public var detail: String
-    /// What is missing, such as "No model that reads images".
-    public var missing: String?
-}
-
-public enum AgentReadiness {
-    public static let noImages = "No model that reads images"
-    public static let noCoding = "No model for coding"
-
-    /// Coding, visual checks and computer use, each with the best model on this computer; then the models whose card
-    /// declares another specialty, under it, so they are not counted as ready for coding.
-    public static func rows(_ models: [LocalModel], home: URL = DataHome.url) -> [ReadinessRow] {
-        struct Known { let model: LocalModel; let server: DeclaredAbilities?; let file: DeclaredAbilities; let record: ModelRecord? }
-        let known = models.filter(\.startable).map { model -> Known in
-            let key = ModelRecords.key(file: model.path)
-            return Known(model: model, server: ModelAbilities.cached(key, home: home).flatMap { $0.source == "file" ? nil : $0 },
-                         file: ModelAbilities.fromFile(model, home: home), record: ModelRecords.record(key, home: home))
-        }
-        let coders = known.filter { ModelAbilities.specialty($0.file) == nil }
-        let seeing = known.filter { ModelAbilities.readsImages(server: $0.server, file: $0.file) }
-        func rate(_ done: Int, _ of: Int) -> Double { of == 0 ? -1 : Double(done) / Double(of) }
-        var rows: [ReadinessRow] = []
-        let coding = coders.max { a, b in
-            let left = (rate(a.record?.jobs.coding.completed ?? 0, a.record?.jobs.coding.runs ?? 0), (a.server?.toolCalls ?? a.file.toolCalls) == true ? 1 : 0)
-            let right = (rate(b.record?.jobs.coding.completed ?? 0, b.record?.jobs.coding.runs ?? 0), (b.server?.toolCalls ?? b.file.toolCalls) == true ? 1 : 0)
-            return left < right
-        }
-        if let coding {
-            let state = ModelJobs.states(readsImages: false, toolCalls: coding.server?.toolCalls ?? coding.file.toolCalls, record: coding.record)[0].state
-            rows.append(ReadinessRow(job: "Coding agent", best: coding.model.name, detail: state, missing: nil))
-        } else { rows.append(ReadinessRow(job: "Coding agent", best: nil, detail: "", missing: noCoding)) }
-        for (job, index) in [("Visual checks", 1), ("Computer use", 2)] {
-            let best = seeing.max { a, b in
-                let score: (Known) -> Double = { index == 1 ? Double($0.record?.jobs.visual.looks ?? 0) : rate($0.record?.jobs.computerUse.worked ?? 0, $0.record?.jobs.computerUse.steps ?? 0) }
-                return score(a) < score(b)
-            }
-            if let best {
-                rows.append(ReadinessRow(job: job, best: best.model.name, detail: ModelJobs.states(readsImages: true, toolCalls: best.server?.toolCalls, record: best.record)[index].state, missing: nil))
-            } else { rows.append(ReadinessRow(job: job, best: nil, detail: "", missing: noImages)) }
-        }
-        for item in known { if let specialty = ModelAbilities.specialty(item.file) { rows.append(ReadinessRow(job: specialty, best: item.model.name, detail: ModelAbilities.byCard, missing: nil)) } }
-        return rows
+public enum ImageWords {
+    /// Why computer use and page checks will not see anything with this model, or nil when it reads images.
+    public static func problem(model: String, readsImages: Bool) -> String? {
+        readsImages ? nil : "\(model) can't read images, so it can't look at pages or windows. Pick a model that reads images for that."
     }
 }

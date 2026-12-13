@@ -82,7 +82,7 @@ public sealed partial class MainWindow
             hit.Run();
         };
 
-        BuildTitleModel();
+        BuildTitleModel(); AddModelCaptures();
         return titleBar;
     }
 

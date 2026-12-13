@@ -3,18 +3,10 @@ using Mason;
 using Mason.Code;
 
 /// <summary>The core behind the CLI's session, settings and workflow commands: /schedule (and --run-due), /agent new and
-/// /commands new, /theme light|dark|system, /fork, /export and /import, /comment, /milestone, /roles and /generation.
+/// /commands new, /theme light|dark|system, /fork, /export and /import, /comment, /milestone and /generation.
 /// Each check writes only inside its own folder under the checks root.</summary>
 internal static class CliCommandChecks
 {
-    sealed class FakeSearch : ICodeSemanticModels
-    {
-        public string EmbeddingIdentity => "fake";
-        public bool CanRerank => false;
-        public Task<float[][]> Embed(IReadOnlyList<string> texts, CancellationToken ct) => Task.FromResult(texts.Select(_ => new[] { 1f }).ToArray());
-        public Task<double[]> Rerank(string query, IReadOnlyList<string> documents, CancellationToken ct) => throw new NotSupportedException();
-    }
-
     static bool Throws<T>(Action action) where T : Exception { try { action(); return false; } catch (T) { return true; } }
 
     internal static async Task Run(string root, Action<bool, string> check)
@@ -126,34 +118,7 @@ internal static class CliCommandChecks
             check(Throws<ArgumentException>(() => CodeMilestones.Command("remove 1", scope, session, false, CancellationToken.None).GetAwaiter().GetResult()) &&
                   await CodeMilestones.Command("remove 2", scope, session, false, CancellationToken.None) == "Removed Docs." && session.Milestones.Length == 1,
                 "/milestone remove drops one, but not one another depends on");
-
-            // ── /roles ───────────────────────────────────────────────────────────────────────────────────────────
-            var first = Guid.NewGuid(); var second = Guid.NewGuid();
-            var connections = new List<(Guid, string)> { (first, "Qwen coder"), (second, "Gemma vision") };
-            var roles = CodeRoles.Command("reviewer 1", session, connections);
-            check(session.ReviewerModel == first && roles.StartsWith("reviewer  Qwen coder\nvisual    the model doing the work"), "/roles reviewer NUMBER uses a saved connection for reviews");
-            CodeRoles.Command("visual gemma", session, connections);
-            CodeRoles.Command("limit 12", session, connections); CodeRoles.Command("trace on", session, connections);
-            check(session.VisualModel == second && session.RoleCallLimit == 12 && session.RecordModelDecisions, "/roles visual NAME, limit and trace set the session's roles");
-            check(Throws<ArgumentException>(() => CodeRoles.Command("limit 500", session, connections)) && Throws<ArgumentException>(() => CodeRoles.Command("reviewer 3", session, connections)),
-                "/roles refuses a limit over 128 and a connection that is not listed");
-            CodeRoles.Command("reviewer off", session, connections);
-            check(session.ReviewerModel == null, "/roles reviewer off goes back to the coding model");
         }
-
-        // ── /embeddings off ──────────────────────────────────────────────────────────────────────────────────────
-        var priorProvider = CodeSemanticIndex.Provider;
-        try
-        {
-            var searchSession = new CodeSession { Workspace = project, Mode = "build", Permission = CodePermission.ReviewEdits };
-            File.WriteAllText(Path.Combine(profile, CodeSemanticIndex.SettingsFile), "{\"Embeddings\":\"" + Guid.NewGuid() + "\",\"Reranker\":null,\"Off\":false}");
-            CodeSemanticIndex.Use(profile, () => new FakeSearch());
-            check(!CodeSemanticIndex.IsOff(profile) && CodeSchema.Available(searchSession).Contains("semantic_search"), "With an embeddings connection, semantic_search is offered");
-            File.WriteAllText(Path.Combine(profile, CodeSemanticIndex.SettingsFile), "{\"Embeddings\":\"" + Guid.NewGuid() + "\",\"Reranker\":null,\"Off\":true}");
-            check(CodeSemanticIndex.IsOff(profile) && !CodeSemanticIndex.Available && !CodeSchema.Available(searchSession).Contains("semantic_search"),
-                "Code search switched off (\"Off\": true in code-search.json) removes semantic_search");
-        }
-        finally { CodeSemanticIndex.Provider = priorProvider; }
 
         // ── /generation ──────────────────────────────────────────────────────────────────────────────────────────
         var endpoint = new AiEndpointProfile { Name = "Qwen", Endpoint = "http://127.0.0.1:8099/", Model = "qwen" };

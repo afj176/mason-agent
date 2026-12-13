@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace Mason;
 
-/// <summary>The job a model can do for the coding agent. Every model is shown; this says what it is for.</summary>
+/// <summary>What kind of model a file is. Mason runs the first two; every other one stays listed with the reason.</summary>
 public enum AgentRole { Implementer, Vision, CodeSearch, Reranker, Draft, Adapter, Projector, NotUsed, Unknown }
 public enum ModelReadiness { Ready, NeedsRuntime, NeedsRuntimeUpdate, UseGgufBuild, NotSupported, CheckFiles }
 
@@ -12,26 +12,25 @@ public sealed record ModelVerdict(AgentRole Role, ModelReadiness Readiness, stri
     public string RoleLabel => Label(Role);
     public static string Label(AgentRole role) => role switch
     {
-        AgentRole.Implementer => "Coding agent",
-        AgentRole.Vision => "Coding agent · vision",
-        AgentRole.CodeSearch => "Code search · embeddings",
-        AgentRole.Reranker => "Code search · reranker",
-        AgentRole.Draft => "Faster turns · draft model",
-        AgentRole.Adapter => "Fine-tune · LoRA adapter",
-        AgentRole.Projector => "Vision companion file",
-        AgentRole.NotUsed => "Not used by the agent",
+        AgentRole.Implementer => "Chat and code",
+        AgentRole.Vision => "Chat and code · reads images",
+        AgentRole.CodeSearch => "Embeddings model",
+        AgentRole.Reranker => "Reranker",
+        AgentRole.Draft => "Draft model",
+        AgentRole.Adapter => "LoRA adapter",
+        AgentRole.Projector => "Image reader for another model",
+        AgentRole.NotUsed => "Not a chat model",
         _ => "Unclassified"
     };
-    public static string Jobs(AgentRole role) => role switch
+    /// <summary>Why Mason doesn't run a model of this kind, or null for a chat model.</summary>
+    public static string? CantChat(AgentRole role) => role switch
     {
-        AgentRole.Implementer => "Implementer, Reviewer, Chat",
-        AgentRole.Vision => "Visual verifier, Implementer, Reviewer, Chat",
-        AgentRole.CodeSearch => "Semantic code search for the agent",
-        AgentRole.Reranker => "Reorders code search results",
-        AgentRole.Draft => "Speculative decoding for a larger model of the same family",
-        AgentRole.Adapter => "Loaded on top of its base model",
-        AgentRole.Projector => "Gives a GGUF chat model image input",
-        _ => "None"
+        AgentRole.CodeSearch => "An embeddings model turns text into numbers. It can't chat.",
+        AgentRole.Reranker => "A reranker scores search results. It can't chat.",
+        AgentRole.Draft => "A draft model is a helper file for a larger model. It can't run on its own.",
+        AgentRole.Adapter => "A LoRA adapter is an add-on for another model. It can't run on its own.",
+        AgentRole.Projector => "An image reader belongs to a chat model. It can't run on its own.",
+        _ => null
     };
     public string Badge => Readiness switch
     {
@@ -40,7 +39,7 @@ public sealed record ModelVerdict(AgentRole Role, ModelReadiness Readiness, stri
         ModelReadiness.NeedsRuntimeUpdate => "Update llama.cpp",
         ModelReadiness.UseGgufBuild => "Use a GGUF build",
         ModelReadiness.CheckFiles => "Check files",
-        _ => Role == AgentRole.NotUsed ? "Not for the agent" : "Not supported"
+        _ => Role is AgentRole.Implementer or AgentRole.Vision ? "Not supported" : "Not a chat model"
     };
     /// <summary>True when Mason can run it for the agent now or after a runtime step it can explain.</summary>
     public bool Runnable => Readiness is ModelReadiness.Ready or ModelReadiness.NeedsRuntime or ModelReadiness.NeedsRuntimeUpdate or ModelReadiness.CheckFiles;
@@ -106,20 +105,18 @@ public static partial class ModelCompatibility
     public static ModelVerdict Assess(HubModel model, RuntimeFacts runtime)
     {
         var role = Classify(model.Task, model.Tags, model.Id, model.Library);
-        if (role == AgentRole.NotUsed) return new(role, ModelReadiness.NotSupported, Plain(model.Task) + " models don't take part in coding work.", "Look for a chat, vision, embedding or reranker model instead.");
+        if (role == AgentRole.NotUsed) return new(role, ModelReadiness.NotSupported, Plain(model.Task) + " models can't chat.", "Look for a chat model instead.");
+        if (ModelVerdict.CantChat(role) is { } reason) return new(role, ModelReadiness.NotSupported, reason, "Look for a chat model instead.");
         if (role == AgentRole.Unknown) return new(role, ModelReadiness.CheckFiles, "The repository doesn't declare a task.", "Open it to inspect its files and model card.");
         if (model.Tags.Contains("mlx") || model.Library == "mlx") return new(role, ModelReadiness.NotSupported, "MLX weights run on Apple Silicon only.", "Choose a GGUF build of the same model.");
         if (model.Format == "GGUF") return Gguf(role, model.Architecture, runtime);
         if (model.Format == "Safetensors")
         {
-            if (role == AgentRole.Adapter) return runtime.Python ? new(role, ModelReadiness.Ready, "LoRA adapter for the Transformers runtime. It loads on its base model.", "Download the base model too.") : new(role, ModelReadiness.NeedsRuntime, "Loads with the Transformers runtime, which isn't set up.", "Choose Python in Runtimes.");
             if (role is AgentRole.Implementer && model.Architecture.Length > 0 && runtime.TransformersFamilies.Contains(model.Architecture))
-                return runtime.Python ? new(role, ModelReadiness.Ready, "Runs with the local Transformers runtime.") : new(role, ModelReadiness.NeedsRuntime, "Runs with Transformers once Python is chosen.", "Choose Python in Runtimes.");
+                return runtime.Python ? new(role, ModelReadiness.Ready, "Runs with the local Transformers runtime.") : new(role, ModelReadiness.NeedsRuntime, "Runs with Transformers once Python is chosen.", "Choose Python on the Engine page.");
             var why = role switch
             {
                 AgentRole.Vision => "Mason serves vision models through llama.cpp, which needs GGUF weights and a projector.",
-                AgentRole.CodeSearch or AgentRole.Reranker => "Mason serves embeddings and rerankers through llama.cpp, which needs GGUF weights.",
-                AgentRole.Draft => "Draft models run inside llama.cpp, which needs GGUF weights.",
                 _ => model.Architecture.Length > 0 ? $"No local Transformers adapter for “{model.Architecture}”." : "No local Transformers adapter for this architecture."
             };
             return new(role, ModelReadiness.UseGgufBuild, why, "Search this exact ID to see its GGUF quantizations.");
@@ -129,12 +126,12 @@ public static partial class ModelCompatibility
 
     internal static ModelVerdict Gguf(AgentRole role, string architecture, RuntimeFacts runtime)
     {
-        var use = role switch { AgentRole.CodeSearch => "an embeddings server", AgentRole.Reranker => "a reranking server", AgentRole.Draft => "a draft beside its target model", AgentRole.Adapter => "a LoRA on its base model", AgentRole.Vision => "a vision chat model with its projector", _ => "a chat model" };
-        if (!runtime.LlamaServer) return new(role, ModelReadiness.NeedsRuntime, $"Runs in llama.cpp as {use}. No llama.cpp runtime is set up.", "Install llama.cpp in Runtimes.");
-        if (role == AgentRole.Adapter) return new(role, ModelReadiness.Ready, "Runs in llama.cpp on top of its base model.", "Choose it when starting the base model.");
+        if (ModelVerdict.CantChat(role) is { } reason) return new(role, ModelReadiness.NotSupported, reason);
+        var use = role == AgentRole.Vision ? "a chat model that reads images" : "a chat model";
+        if (!runtime.LlamaServer) return new(role, ModelReadiness.NeedsRuntime, $"Runs in llama.cpp as {use}. No llama.cpp runtime is set up.", "Install llama.cpp on the Engine page.");
         return runtime.Loads(architecture) switch
         {
-            false => new(role, ModelReadiness.NeedsRuntimeUpdate, $"llama.cpp {runtime.BuildLabel} can't load the “{architecture}” architecture.", "Update llama.cpp in Runtimes."),
+            false => new(role, ModelReadiness.NeedsRuntimeUpdate, $"llama.cpp {runtime.BuildLabel} can't load the “{architecture}” architecture.", "Update llama.cpp on the Engine page."),
             true => new(role, ModelReadiness.Ready, $"Runs in llama.cpp {runtime.BuildLabel} as {use}."),
             null => new(role, ModelReadiness.Ready, $"Runs in llama.cpp as {use}. The architecture is confirmed when files are inspected.")
         };
@@ -177,7 +174,7 @@ public static partial class ModelCompatibility
     /// <summary>Best variant for the agent: the highest quality that fits fully on the GPU, else the smallest balanced one.</summary>
     public static HubVariant? Recommend(IReadOnlyList<HubVariant> variants, double? gpuTotalGiB, double systemGiB)
     {
-        var main = variants.Where(v => v.Role is AgentRole.Implementer or AgentRole.Vision or AgentRole.CodeSearch or AgentRole.Reranker).ToArray();
+        var main = variants.Where(v => v.Role is AgentRole.Implementer or AgentRole.Vision).ToArray();
         if (main.Length == 0) return variants.FirstOrDefault();
         int Rank(HubVariant v) => QuantQuality(v.Name) switch { "balanced" => 0, "high quality" => 1, "very high quality" => 2, "near-lossless" => 3, "full precision" => 4, "smaller · lower quality" => 5, "" => 6, _ => 7 };
         double Need(HubVariant v) => v.Bytes / 1073741824d * 1.08 + 1.0;

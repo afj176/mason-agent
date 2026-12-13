@@ -3,104 +3,107 @@ using Mason;
 using Mason.Code;
 
 /// <summary>
-/// The Models page in the terminal (docs/design/models-page.md "CLI"): /models shows the In use summary; /models picks,
-/// /models library [job], /models test [name] and /models connections print the page's tables with the same words.
+/// The Models page in the terminal (docs/design/models-page.md, "Terminal"): /models shows the model in use, the other
+/// loaded ones and the files on this computer; /models library, picks, tests and connections print the page's lists with
+/// the same words; /thinking sets how much the model thinks in this session.
 /// </summary>
 internal sealed partial class Interactive
 {
-    sealed record PageRow(LocalModel Model, ModelJob Job, ModelDeclaration? Declared, string? Specialty, ModelRecord? Record, PcFitKind Fit, int? Room);
+    /// <summary>One file with what it declares, how it fits with the setup it would load with, and why it can't run here (null when it can).</summary>
+    sealed record FileRow(LocalModel Model, ModelDeclaration? Declared, string? Specialty, ModelRecord? Record, bool? Reads, LaunchPreset Setup, ContextTile[] Tiles, string? Cant);
+    /// <summary>The last listing was of files, so /model NUMBER means a file; otherwise it means a connection of /model.</summary>
+    bool filesListed;
 
-    async Task<(PageRow[] Rows, PcMemory Pc)> PageRows()
+    // ---- loaded models and the one in use ----------------------------------------------------------------------
+
+    /// <summary>The models this session loaded and still runs.</summary>
+    ServedModel[] Loaded => serving?.Running.Where(s => s.Owner.IsRunning).ToArray() ?? [];
+    /// <summary>The model in use when this session loaded it; null when it is a connected server or there is none.</summary>
+    ServedModel? InUse => profile is { } used ? Loaded.FirstOrDefault(s => s.Profile.Id == used.Id) : null;
+    ServedModel? LoadedFile(LocalModel model) => Loaded.FirstOrDefault(s => s.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase));
+    string NameOf(AiEndpointProfile used) => Loaded.FirstOrDefault(s => s.Profile.Id == used.Id) is { } live ? ModelsPage.Name(live.Model) : used.DisplayName;
+
+    /// <summary>Uses a model this session loaded, from the next message on.</summary>
+    void Use(ServedModel live)
+    {
+        profile = live.Profile; key = ""; pinnedProfile = null; needsModelChoice = false;
+        session.Model = live.Profile.Id; store.Save(session);
+        if (conversation != null) { conversation.ProfileId = live.Profile.Id; SaveChats(); }
+    }
+
+    static LaunchPreset SetupOf(ServedModel live) => new(live.Options?.ContextTokens ?? 4096, live.OnGpu, live.Options?.Cache ?? new());
+    ModelMemoryProfile? Tuned(LocalModel model, LaunchPreset setup, Reading reading) => ModelsCard.Tuned(reading.Profiles.GetValueOrDefault(model.Path), setup, HistoryOf(model, setup, reading));
+    FitHistory? HistoryOf(LocalModel model, LaunchPreset setup, Reading reading) =>
+        setup.Gpu ? FitHistory.Open(host, model, Library().LlamaServer, FitHistory.Device(reading.Sample), setup.Cache ?? new()) : null;
+    /// <summary>The graphics memory a loaded model holds: measured while it loaded, else the estimate for its setup.</summary>
+    double HeldGiB(ServedModel live, Reading reading) => !live.OnGpu ? 0 : live.MemoryGiB
+        ?? ModelMemory.Assess(Tuned(live.Model, SetupOf(live), reading), null, SetupOf(live).Context).LowGiB ?? 0;
+    /// <summary>The graphics reading as it will be when a model loads: the models that stay and other apps keep theirs.</summary>
+    GpuSample? RoomFor(LocalModel model, Reading reading, bool alongside = false)
+    {
+        var loaded = Loaded;
+        if (loaded.Length == 0) return reading.Sample;
+        var leaves = LoadedFile(model) ?? (alongside ? null : InUse);
+        return ModelsCard.Room(reading.Sample, loaded.Where(s => s.Id != leaves?.Id).Sum(s => HeldGiB(s, reading)), ModelsCard.Apps(reading.Sample, loaded.Sum(s => HeldGiB(s, reading))));
+    }
+    static double FreeSystemGiB() { var memory = GC.GetGCMemoryInfo(); return Math.Max(0, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes) / ModelsPage.GiB; }
+    ContextTile[] Tiles(LocalModel model, LaunchPreset setup, Reading reading, ModelRecord? record)
+    {
+        var tuned = Tuned(model, setup, reading); var history = HistoryOf(model, setup, reading); var room = RoomFor(model, reading);
+        return ModelsCard.Contexts(reading.Profiles.GetValueOrDefault(model.Path)).Select(t => ModelsCard.Tile(tuned, room, t, setup.Gpu, setup.Gpu ? 0 : FreeSystemGiB(), ModelsCard.Past(record, history, setup, t))).ToArray();
+    }
+
+    async Task<(FileRow[] Rows, Reading Reading)> FileRows()
     {
         if (local.Length == 0) await Scan();
         var reading = await ReadMemory(local);
-        var settings = Library();
-        var pc = PcMemory.From(reading.Sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB, LlamaRuntime.BackendKey(settings.LlamaServer));
+        var settings = Library(); var facts = await Facts(settings, CancellationToken.None); bool managed = LlamaRuntime.IsManaged(settings.LlamaServer);
         var rows = await Task.Run(() => local.Select(m =>
         {
-            var about = m.Task == "Chat" && m.Launchable ? ModelAbilities.Describe(m) : default;
-            var profile = reading.Profiles.GetValueOrDefault(m.Path);
-            double? Need(int t) => ModelsPage.NeededGiB(profile, t) ?? ModelsPage.NeededGiB(m.Bytes, t);
-            return new PageRow(m, ModelsPage.Job(m, about.Merged, about.Specialty), about.Merged, about.Specialty, RecordOf(m), profile == null ? ModelsPage.Fit(Need, m.Bytes, pc) : ModelsPage.Fit(profile, m.Bytes, pc), ModelsPage.Room(Need, pc.UsableGiB, profile?.MaxContext));
+            var about = m.Launchable ? ModelAbilities.Describe(m) : default;
+            var record = RecordOf(m); var memory = reading.Profiles.GetValueOrDefault(m.Path);
+            var setup = LoadedFile(m) is { } live ? SetupOf(live) : LaunchPreset.Read(host, m.Path) is { } saved ? ModelsCard.Valid(saved, memory) : new(16384, true, new());
+            string? cant = !m.Launchable ? ModelCompatibility.Assess(m, facts) is { Reason.Length: > 0 } verdict ? verdict.Reason : m.Support
+                : !Startable(m) ? "Load it in the desktop app." : ModelCompatibility.Pick(m, facts, settings.LlamaServer, managed) is { CanPick: false } pick ? pick.Text : null;
+            ContextTile[] tiles = m.Launchable ? Tiles(m, setup, reading, record) : [];
+            if (LoadedFile(m) == null && LaunchPreset.Read(host, m.Path) == null && tiles.Length > 0) setup = setup with { Context = ModelsCard.Best(tiles) };
+            return new FileRow(m, about.Merged, about.Specialty, record, ModelsCard.ReadsImages(about.Merged, memory?.ProjectorBytes > 0), setup, tiles, cant);
         }).ToArray());
-        return (rows, pc);
+        return (rows, reading);
     }
     static string Cell(string text, int width) => Term.Clip(text, width).PadRight(width);
 
-    /// <summary>/models: the In use summary.</summary>
+    // ---- /models -----------------------------------------------------------------------------------------------
+
+    /// <summary>/models: the model in use, then the other loaded ones.</summary>
     async Task InUseSummary()
     {
-        var (rows, pc) = await PageRows();
+        var (rows, reading) = await FileRows();
         Term.Line();
-        var loaded = served is { } s && s.Owner.IsRunning ? rows.FirstOrDefault(r => r.Model.Path.Equals(s.Model.Path, StringComparison.OrdinalIgnoreCase)) : null;
-        if (loaded == null)
+        if (InUse is { } live && rows.FirstOrDefault(r => r.Model.Path.Equals(live.Model.Path, StringComparison.OrdinalIgnoreCase)) is { } row)
         {
-            Term.Line("  " + Term.Paint(Term.Bold, "No model is loaded"));
-            var best = rows.Where(r => ModelsPage.Codes(r.Job) && Startable(r.Model) && r.Fit != PcFitKind.TooLarge).OrderByDescending(r => r.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(r => r.Model.Bytes).FirstOrDefault();
-            Term.Line(Term.Paint(Term.Dim, best != null ? $"  {ModelsPage.Name(best.Model)} is on this PC. {ModelsPage.FitSentence(best.Fit, best.Room)}. /models start {Array.IndexOf(local, best.Model) + 1} loads it." : "  Nothing on this PC is ready to write code yet. /models picks finds one."));
+            var setup = SetupOf(live); var name = ModelsPage.Name(live.Model);
+            Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
+                + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context), ModelsCard.RunOnChoices[(int)ModelsCard.On(setup)].Name }.Where(x => !string.IsNullOrEmpty(x)))));
+            Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, ModelServing.Projector(live.Model.Path) != null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
+            if (ModelLadder.PrecisionWarning(live.Model) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
+            if (reading.Sample is { Error: null, Adapters: [{ TotalMiB: { } total }] } && live.OnGpu)
+            {
+                double held = HeldGiB(live, reading); var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held);
+                var others = Loaded.Where(s => s.Id != live.Id).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s, reading))).ToArray();
+                Term.Line(Term.Paint(Term.Dim, "  " + ModelsCard.Sentence(ModelCardState.InUse, new(total / 1024, ModelsCard.Apps(reading.Sample, Loaded.Sum(s => HeldGiB(s, reading))), model, window, others))));
+            }
         }
+        else if (profile is { } connected) Term.Line("  " + Term.Paint(Term.Green, "● In use") + "  " + Term.Paint(Term.Bold, connected.DisplayName) + Term.Paint(Term.Dim, "  connected at " + connected.Endpoint));
         else
         {
-            var m = loaded.Model;
-            Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsPage.StateLine(loaded.Job, null)));
-            Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(m)) + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(m), ModelLadder.Repository(m)?.Split('/')[0], m.Architecture, ModelsPage.Size(m.Bytes) }.Where(x => !string.IsNullOrEmpty(x)))));
-            if (ModelLadder.PrecisionWarning(m) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
-            if ((await ReadMemory([m])).Sample is { Error: null, Adapters: [{ TotalMiB: > 0, UsedMiB: { } used } gpu, ..] })
-            {
-                var (usedText, spare, spills) = ModelsPage.MemoryLine(used / 1024, gpu.TotalMiB!.Value / 1024);
-                Term.Line("  " + usedText + " graphics memory · " + Term.Paint(spills ? Term.Yellow : Term.Green, spare));
-            }
-            var thinking = served?.Options?.Mode ?? ThinkingMode.On;
-            Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(thinking)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(thinking) + " · /thinking " + string.Join(" | ", ModelsPage.ThinkingChoices(DeclaresThinking(loaded.Declared)).Select(ModelThinking.Key))));
-            Term.Line();
-            Term.Line(Term.Paint(Term.Dim, "  WHAT IT CAN DO".PadRight(30) + "DECLARED".PadRight(16) + "PROVEN"));
-            foreach (var (ability, declared, proven, good) in ModelsPage.CanDo(loaded.Declared, loaded.Record, null, ModelServing.Projector(m.Path) != null))
-                Term.Line("  " + Cell(ability, 28) + Term.Paint(Term.Dim, Cell(declared, 16)) + Term.Paint(good ? Term.Green : Term.Dim, proven));
-            Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.CanDoFootnote));
+            Term.Line("  " + Term.Paint(Term.Bold, "No model is loaded"));
+            var best = rows.Where(r => r.Cant == null && ModelsCard.ForCode(r.Model, r.Declared, r.Specialty) && r.Tiles.Any(t => t.Good)).OrderByDescending(r => r.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(r => r.Model.Bytes).FirstOrDefault();
+            Term.Line(Term.Paint(Term.Dim, best != null ? $"  {ModelsPage.Name(best.Model)} is on this computer. {ModelsCard.Short(best.Tiles).Text}. /models start {Array.IndexOf(local, best.Model) + 1} loads it." : "  /models picks finds one that fits this computer."));
         }
-        Term.Line();
-        Term.Line(Term.Paint(Term.Dim, "  JOBS"));
-        string Pick(Func<PageRow, bool> job) => rows.Where(job).OrderByDescending(r => r.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(r => r.Model.Bytes).Select(r => ModelsPage.Name(r.Model)).FirstOrDefault() ?? "None";
-        Term.Line("  " + Cell("Writes code", 18) + (loaded != null ? ModelsPage.Name(loaded.Model) + Term.Paint(Term.Green, "  ● Ready") : Pick(r => ModelsPage.Codes(r.Job)) + Term.Paint(Term.Dim, "  ○ Not loaded")));
-        Term.Line("  " + Cell("Looks at pages", 18) + Pick(r => ModelsPage.LooksAtPages(r.Job)));
-        Term.Line("  " + Cell("Searches code", 18) + Pick(r => r.Job == ModelJob.SearchesCode) + (CodeSemanticIndex.Available ? Term.Paint(Term.Green, "  ● Ready") : Term.Paint(Term.Dim, "  ○ Optional")));
+        foreach (var other in Loaded.Where(s => s.Profile.Id != profile?.Id))
+            Term.Line("  " + Term.Paint(Term.Green, "○ Loaded") + "  " + ModelsPage.Name(other.Model) + Term.Paint(Term.Dim, $"  {ModelLadder.Label(SetupOf(other).Context)} · /model {Array.FindIndex(local, m => m.Path.Equals(other.Model.Path, StringComparison.OrdinalIgnoreCase)) + 1} uses it"));
         DownloadsSection();
-        Term.Line(Term.Paint(Term.Dim, "  /models library · picks · test · runtime · connections"));
-    }
-
-    static bool DeclaresThinking(ModelDeclaration? declared) => declared?.Thinks == true || declared?.Reasoning.Length > 0;
-
-    /// <summary>/thinking [off|on|planning]: the In use Thinking select for this session's model (or the last one it
-    /// started), with the same words. Saved per model in model-thinking.json, shared with the app; a running model
-    /// reloads to apply it. "planning" is offered only when the model declares thinking.</summary>
-    async Task ThinkingCommand(string rest)
-    {
-        var running = served is { } s && s.Owner.IsRunning ? s : null;
-        string? path = running?.Model.Path;
-        if (path == null)
-            try { if (File.Exists(LastModelFile)) path = JsonSerializer.Deserialize<LastModel>(File.ReadAllText(LastModelFile))?.Path; }
-            catch (Exception e) when (e is JsonException or IOException) { }
-        if (path == null) { Term.Line(Term.Paint(Term.Yellow, "  No model yet. /models start NUMBER loads one; /thinking then sets how it thinks.")); return; }
-        var (rows, _) = await PageRows();
-        var row = rows.FirstOrDefault(r => r.Model.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
-        string name = row != null ? ModelsPage.Name(row.Model) : Path.GetFileNameWithoutExtension(path);
-        var current = running?.Options?.Mode ?? ModelThinking.Read(host, path);
-        var choices = ModelsPage.ThinkingChoices(DeclaresThinking(row?.Declared) || current == ThinkingMode.Planning);
-        if (rest.Trim().Length == 0)
-        {
-            Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(current)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(current) + " · " + name + " · /thinking " + string.Join(" | ", choices.Select(ModelThinking.Key))));
-            return;
-        }
-        var wanted = ModelThinking.Parse(rest) ?? throw new ArgumentException("Use /thinking off, on or planning.");
-        if (!choices.Contains(wanted)) throw new ArgumentException(name + " doesn't declare thinking, so it can't think for planning only. Use /thinking off or on.");
-        ModelThinking.Save(host, path, wanted);
-        Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(wanted)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(wanted) + " · " + name));
-        if (running != null && wanted != current)
-        {
-            if (Confirm("Reload " + name + " with it now?")) await StartModel(running.Model, servedGpu, servedTokens);
-            else Term.Line(Term.Paint(Term.Dim, "  It applies the next time " + name + " loads."));
-        }
-        else if (running == null) Term.Line(Term.Paint(Term.Dim, "  It applies the next time " + name + " loads."));
     }
 
     static IEnumerable<T> ModelPage<T>(T[] items, int page, int size)
@@ -111,31 +114,36 @@ internal sealed partial class Interactive
         return items.Skip((page - 1) * size).Take(size);
     }
 
-    /// <summary>/models library [job]: the Library table, filtered by job (code, pages, search, other).</summary>
-    async Task LibraryTable(string job, int page)
+    /// <summary>/models library [--images]: every file, six at a time. One Mason can't run stays listed and says why.</summary>
+    async Task LibraryTable(bool images, int page)
     {
-        int filter = job.ToLowerInvariant() switch { "" or "all" => 0, "code" or "writes" or "coding" => 1, "pages" or "vision" or "looks" => 2, "search" or "searches" => 3, "other" or "not" => 4, _ => throw new ArgumentException("Use /models library, or with code, pages, search or other.") };
-        var (rows, pc) = await PageRows();
-        var shown = rows.Where(r => r.Job != ModelJob.Companion).ToArray();
-        var counts = ModelsPage.Counts(shown.Select(r => r.Job));
+        var (rows, _) = await FileRows();
+        filesListed = true;
+        // An image reader belongs to the model beside it, so it is counted here and listed by /models all.
+        var shown = rows.Where(r => r.Model.Role != AgentRole.Projector).ToArray();
         Term.Line();
-        Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.LibraryLine(shown.Length, shown.Sum(r => r.Model.Bytes), shown.Select(r => r.Model.Source).Distinct().Count(), null, 0, DateTimeOffset.Now).Count)
-            + Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsPage.JobFilters.Select((_, i) => ModelsPage.FilterLabel(i, counts[i])))));
-        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 52) + Cell("JOB", 16) + Cell("FITS", 28) + Cell("YOUR RUNS", 20) + "SIZE"));
-        foreach (var r in ModelPage(shown.Where(r => ModelsPage.InFilter(r.Job, filter)).ToArray(), page, 6))
+        Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, "  " + ModelsPage.Count(shown.Length, shown.Sum(r => r.Model.Bytes)) + (images ? $" · {shown.Count(r => r.Reads == true)} read images" : "")));
+        if (shown.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  No model files yet. /models picks suggests one that fits · /models folders add PATH looks in another folder.")); return; }
+        Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 48) + Cell("READS IMAGES", 14) + Cell("CONTEXT THAT FITS", 23) + Cell("CODING TEST", 15) + "SIZE"));
+        foreach (var r in ModelPage(shown.Where(r => !images || r.Reads == true).ToArray(), page, 6))
         {
-            var (runs, bad) = ModelsPage.Runs(r.Record);
-            string fits = r.Job == ModelJob.NotForMason ? "—" : ModelsPage.FitCell(r.Fit, pc.GpuGiB != null);
-            Term.Line($"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.QuantLabel(r.Model) ?? ""), 52) + Cell(ModelsPage.WorkspaceJob(r.Job), 16)
-                + Term.Paint(r.Fit is PcFitKind.OnGraphicsCard or PcFitKind.Tiny ? Term.Green : r.Fit == PcFitKind.TooLarge ? Term.Red : Term.Yellow, Cell(fits, 28)) + Term.Paint(bad ? Term.Red : Term.Dim, Cell(r.Job == ModelJob.NotForMason ? "—" : runs, 20)) + ModelsPage.Size(r.Model.Bytes));
+            string mark = LoadedFile(r.Model) is { } live ? live.Profile.Id == profile?.Id ? "In use" : "Loaded" : "";
+            string name = Term.Clip((ModelsPage.Name(r.Model) + " " + ModelLadder.QuantLabel(r.Model)).Trim(), mark.Length > 0 ? 39 : 47);
+            string cell = name + (mark.Length > 0 ? "  " + Term.Paint(Term.Green, mark) : "") + new string(' ', 48 - name.Length - (mark.Length > 0 ? mark.Length + 2 : 0));
+            string number = $"  {Array.IndexOf(local, r.Model) + 1,2} ";
+            if (!r.Model.Launchable) { Term.Line(number + cell + Term.Paint(Term.Yellow, Term.Clip(r.Cant ?? "", 51).PadRight(52)) + ModelsPage.Size(r.Model.Bytes)); continue; }
+            var fit = ModelsCard.Short(r.Tiles);
+            Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelsCard.TestCell(ModelsCard.ForCode(r.Model, r.Declared, r.Specialty), r.Record?.Jobs.Test), 15)) + ModelsPage.Size(r.Model.Bytes));
+            if (r.Cant != null) Term.Line("       " + Term.Paint(Term.Yellow, r.Cant));
         }
-        Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER · /models test NUMBER · /models tests"));
+        Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one and stops the one in use · add --alongside to keep both · /help lists the rest"));
     }
 
-    /// <summary>/models picks: ranked picks sized to this PC.</summary>
+    /// <summary>/models picks: suggested downloads that fit this computer, five at a time.</summary>
     async Task PicksTable(bool smallest, int page)
     {
-        var (rows, pc) = await PageRows();
+        var (rows, reading) = await FileRows();
+        var pc = PcMemory.From(reading.Sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB, LlamaRuntime.BackendKey(Library().LlamaServer));
         using var hub = Hub();
         bool Own(string id) => rows.Any(r => r.Record is { Jobs.Coding.Completed: > 0 } && id.Split('/').Last().StartsWith(ModelsPage.Name(r.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
         var options = (await Busy("Finding models that fit this PC…", (ct, say) => ModelsPage.Picks(hub, host, pc, Own, say, ct))).Select(o => o.Option).ToList();
@@ -148,34 +156,40 @@ internal sealed partial class Interactive
             Term.Line();
             if (pick == ranked[0]) Term.Line("  " + Term.Paint(Term.Accent, "TOP PICK"));
             Term.Line("  " + Term.Paint(Term.Bold, pick.Name) + Term.Paint(Term.Dim, $"  {pick.Publisher} · {QuickSetup.Quant(pick.Variant.Name)} · {ModelsPage.Size(pick.Variant.Bytes)}"));
-            Term.Line("  " + Term.Paint(pick.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, pick.Estimate) + Term.Paint(Term.Dim, " · " + ModelsPage.Declares(pick.ToolCalls, pick.Thinking) + (pick.PictureReader ? " · picture reader" : "")));
+            Term.Line("  " + Term.Paint(pick.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, pick.Estimate) + Term.Paint(Term.Dim, " · " + ModelsPage.Declares(pick.ToolCalls, pick.Thinking) + (pick.PictureReader ? " · reads images" : "")));
             Term.Line(Term.Paint(Term.Dim, $"  /models download {pick.Repository} {pick.Variant.Name}"));
         }
         Term.Line();
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.PicksFootnote));
     }
 
-    void TestTable(PageRow[] rows, int page)
+    async Task TestTable(int page)
     {
+        var (rows, _) = await FileRows();
+        filesListed = true;
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "How your models do on Mason's coding test"));
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
-        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("SCENARIOS", 14) + "SPEED"));
-        foreach (var r in ModelPage(rows.Where(r => Startable(r.Model) && ModelsPage.Codes(r.Job)).ToArray(), page, 6))
+        Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("SCENARIOS", 14) + "SPEED"));
+        foreach (var r in ModelPage(rows, page, 6))
         {
-            string name = $"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);
-            if (r.Record?.Jobs.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + (Array.IndexOf(local, r.Model) + 1) + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
+            int number = Array.IndexOf(local, r.Model) + 1;
+            string name = $"  {number,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);
+            // Every file is listed: one that can't be tested, or doesn't say it writes code, says so.
+            if (r.Record?.Jobs.Test == null && (r.Cant ?? (ModelsCard.ForCode(r.Model, r.Declared, r.Specialty) ? null : ModelsCard.TestCell(false, null))) is { } why)
+            { Term.Line(name + Term.Paint(Term.Dim, Term.Clip(why, 70))); continue; }
+            if (r.Record?.Jobs.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + number + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
             var (finished, tools, tests, speed, good) = ModelsPage.TestRow(t);
             Term.Line(name + Term.Paint(good ? Term.Green : Term.Red, Cell(finished, 16)) + Cell(tools, 24) + Cell(tests, 14) + Term.Paint(Term.Dim, speed));
             if (t.FailedScenarios is { Length: > 0 }) Term.Line("       Failed · " + string.Join(", ", t.FailedScenarios));
         }
     }
 
-    /// <summary>/models test [name]: runs Mason's coding test with a model (the loaded one when no name is given) and records it.</summary>
+    /// <summary>/models test [NUMBER or NAME]: runs Mason's coding test with a model (the one in use when none is given) and records it.</summary>
     async Task TestCommand(string argument)
     {
         if (local.Length == 0) await Scan();
-        LocalModel? model = served?.Model;
+        LocalModel? model = InUse?.Model;
         if (int.TryParse(argument, out int n)) model = n >= 1 && n <= local.Length ? local[n - 1] : null;
         else if (argument.Length > 0)
         {
@@ -186,17 +200,77 @@ internal sealed partial class Interactive
             model = matches.FirstOrDefault();
         }
         if (model == null) throw new ArgumentException(argument.Length == 0 ? "Load a model first, or name one: /models test NUMBER or NAME." : "No model on this computer matches \"" + argument + "\".");
-        if (!Startable(model) || !(await PageRows()).Rows.Any(r => r.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase) && ModelsPage.Codes(r.Job)))
-            throw new ArgumentException("Choose a local coding model from /models library code.");
-        if (served?.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase) != true && !await StartModel(model)) return;
-        var chosen = served!.Profile;
+        var about = ModelAbilities.Describe(model);
+        if (!Startable(model) || about.Specialty != null)
+            throw new ArgumentException(ModelsPage.Name(model) + (about.Specialty is { } made ? " is made for " + made + ", not code." : " can't run here.") + " /models tests lists the ones to test.");
+        if (LoadedFile(model) == null && !await StartModel(model)) return;
+        var chosen = LoadedFile(model)!.Profile;
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
-        var result = await Busy("Copying the sample project", (ct, say) => ModelCodingTest.Run(new CodeLocalModel(chosen, key, "default", _ => { }), host, ModelAbilities.KeyFor(model), ModelsPage.Name(model), say, ct));
+        var result = await Busy("Copying the sample project", (ct, say) => ModelCodingTest.Run(new CodeLocalModel(chosen, "", CodeThinking.ForCode(CodeThinking.Auto, false), _ => { }), host, ModelAbilities.KeyFor(model), ModelsPage.Name(model), say, ct));
         var (finished, tools, tests, speed, good) = ModelsPage.TestRow(result);
         Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(model)) + "  " + Term.Paint(good ? Term.Green : Term.Red, finished) + " · " + tools + " · " + tests + (speed.Length > 0 ? " · " + speed : ""));
         if (result.FailedScenarios.Length > 0) Term.Line("  Failed · " + string.Join(", ", result.FailedScenarios));
-        Term.Line(Term.Paint(Term.Dim, $"  Recorded in model-records.json · run {result.Runs}."));
+        Term.Line(Term.Paint(Term.Dim, $"  Saved with this model's results · run {result.Runs}."));
     }
+
+    // ---- thinking ----------------------------------------------------------------------------------------------
+
+    /// <summary>/thinking and /reasoning: how much the model thinks in this session (or chat). It never reloads the model.</summary>
+    void Thinking(string rest)
+    {
+        bool code = conversation == null;
+        string now = CodeThinking.Normalize(code ? session.Reasoning : conversation!.Generation.Reasoning), words = string.Join("|", CodeThinking.Choices);
+        if (rest.Trim().Length > 0)
+        {
+            if (!CodeThinking.Valid(rest)) throw new ArgumentException("Use /thinking " + words + ".");
+            now = CodeThinking.Normalize(rest);
+            if (code) { session.Reasoning = now; store.Save(session); } else { conversation!.Generation.Reasoning = CodeThinking.ForChat(now); SaveChats(); }
+        }
+        bool quiet = profile is { } used && ModelAbilities.Describe(used).Merged is { } declared && !ModelsCard.Thinks(declared);
+        Term.Line("  Thinking: " + Term.Paint(Term.Bold, CodeThinking.Label(now)) + Term.Paint(Term.Dim, " · " + CodeThinking.Hint(now, code) + (rest.Trim().Length > 0 ? "" : " · /thinking " + words)));
+        if (quiet) Term.Line(Term.Paint(Term.Dim, "  " + NameOf(profile!) + " doesn't say it thinks, so this may change nothing until you switch model."));
+    }
+
+    // ---- when the model can't read images ----------------------------------------------------------------------
+
+    /// <summary>Requests waiting for an answer about images. The engine asks on its thread; the console answers on this one.</summary>
+    readonly Queue<TaskCompletionSource> imageAsks = new();
+    Task OfferImages(CancellationToken token)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        token.Register(() => done.TrySetCanceled(token));
+        lock (imageAsks) imageAsks.Enqueue(done);
+        return done.Task;
+    }
+    /// <summary>The app's card in words: keep going without looking, or switch to a model that reads images and carry on.</summary>
+    async Task AskForImages(SessionModel model, CodeEngine engine, CancellationToken token)
+    {
+        if (profile is not { } asked) return;
+        try
+        {
+            var (rows, _) = await FileRows();
+            static int Fits(FileRow r) => r.Tiles.LastOrDefault(t => t.Good)?.Tokens ?? 0;
+            var other = ModelsCard.Seeing(rows.Where(r => r.Cant == null || LoadedFile(r.Model) != null).Select(r => (r, r.Reads, LoadedFile(r.Model) != null, Fits(r), r.Model.Bytes)));
+            Term.Line();
+            Term.Line("  " + Term.Paint(Term.Bold, ModelsCard.CantSeeTitle(NameOf(asked))));
+            Term.Line("  " + ModelsCard.CantSee(other == null ? null : ModelsPage.Name(other.Model), other == null || Fits(other) == 0 ? null : ModelLadder.Label(Fits(other)))
+                + (other == null ? Term.Paint(Term.Dim, " /models search vision finds one.") : ""));
+            Term.Write("  " + Term.Paint(Term.Accent, "k") + " keep going without" + (other != null ? "   " + Term.Paint(Term.Accent, "s") + " switch model" : "") + "  " + Term.Paint(Term.Accent, "› "));
+            bool change = Choose(other != null ? "ks\x1b" : "k\x1b", token) == 's';
+            Term.Line(change ? "switch model" : "keep going without");
+            if (!change) return;
+            if (LoadedFile(other!.Model) is { } live) Use(live); else await StartModel(other.Model, other.Setup);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  ✗ " + error.Message)); }
+        finally
+        {
+            profile ??= asked;
+            if (profile.Id != asked.Id) { model.SwitchTo(profile, key); engine.ModelName = NameOf(profile); }
+        }
+    }
+
+    // ---- connections -------------------------------------------------------------------------------------------
 
     /// <summary>/models connections [add URL]: servers found on this PC's usual ports and the saved connections; add saves
     /// a loopback server the desktop app's Connections editor then lists too.</summary>

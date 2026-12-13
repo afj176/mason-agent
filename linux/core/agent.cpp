@@ -15,7 +15,6 @@
 #include "model_memory.hpp"
 #include "navigation.hpp"
 #include "planning.hpp"
-#include "roles.hpp"
 #include "browse.hpp"
 #include "bundles.hpp"
 #include "chat.hpp"
@@ -554,13 +553,9 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
         computer_run_->shots_folder = !computer_shots_.empty() ? computer_shots_ : store_.home() / "computer-shots" / session.id;
         computer::Run& run = *computer_run_;
         if (call.name == "computer") {
-            std::shared_ptr<computer::Seer> seer = seer_;
-            if (!seer) {
-                if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) seer = std::make_shared<computer::ModelSeer>(*visual);
-            }
-            const bool images = model_reads_images();
+            const bool images = can_see(session, "the window");
             emit_({AgentEvent::Kind::Status, "Using the computer", {}});
-            const computer::Outcome out = run.computer(arguments, plan, images, seer.get(), cancel);
+            const computer::Outcome out = run.computer(arguments, plan, images, cancel);
             if (images && !out.png.empty()) {
                 pending_images_.push_back("data:image/png;base64," + computer::base64(out.png));
                 pending_image_names_.push_back("screenshot.png");
@@ -597,13 +592,7 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
     }
 }
 
-std::shared_ptr<SemanticModels> Agent::semantic_models() const {
-    if (semantic_) return semantic_;
-    if (const std::optional<EmbeddingSettings> saved = semantic::load(store_.home())) return std::make_shared<EmbeddingServers>(*saved);
-    return nullptr;
-}
-
-std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace& workspace, bool semantic, bool presents, const fs::path& home) {
+std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace& workspace, bool presents, const fs::path& home) {
     auto schema = [](json properties, std::vector<std::string> required) {
         return json{{"type", "object"}, {"properties", std::move(properties)}, {"required", std::move(required)}, {"additionalProperties", false}};
     };
@@ -665,10 +654,6 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
             // A manifest that cannot be read offers no workflows.
         }
     }
-    if (semantic) {
-        list.push_back({"semantic_search", "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
-                        schema({{"query", text}, {"path", {{"type", "string"}, {"description", "Folder to search, relative to the project. Use . for the whole project."}}}}, {"query", "path"})});
-    }
     if (!browser::find().empty()) {
         // One browser tool (§3): browse_page covers every check_page step; check_page and the older {path, task}
         // form of browse_page are accepted but not offered.
@@ -702,7 +687,7 @@ std::string Agent::loaded_text(const std::string& group, const std::vector<ToolS
 
 std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace) const {
     std::vector<ToolSpec> offered = tools();
-    const std::vector<ToolSpec> extra = extra_tools(session, workspace, semantic_models() != nullptr, static_cast<bool>(present_), store_.home());
+    const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), store_.home());
     offered.insert(offered.end(), extra.begin(), extra.end());
     // Computer use (docs/design/computer-use.md §11.2): only when it is on, and never for a helper.
     if (depth_ == 0) {
@@ -843,14 +828,6 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         emit_({AgentEvent::Kind::Status, "Asking the language service", {}});
         return Outcome{"completed", symbols::query(workspace, *path, whole("line"), whole("column"), *mode, cancel)};
     }
-    if (call.name == "semantic_search") {
-        const std::shared_ptr<SemanticModels> models = semantic_models();
-        if (!models) throw Error("No embeddings server is chosen for code search.");
-        const auto query = text("query");
-        if (!query) throw Error("semantic_search needs a query.");
-        emit_({AgentEvent::Kind::Status, "Searching by meaning", {}});
-        return Outcome{"completed", semantic::search(workspace, *models, *query, text("path").value_or("."), 8, cancel).report()};
-    }
     if (call.name == "find_symbol") {
         // One lookup tool for what navigate_code, inspect_symbol and repository_map answered (§3), each answer as it was.
         const std::string kind = to_lower(trim(text("kind").value_or("definition")));
@@ -898,7 +875,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     }
     if (call.name == "view_design") {
         // docs/design/design-tools.md §9.2: the frame in a headless browser at its size, with no network, as a picture
-        // for a model that reads images, or described by the visual role for one that does not.
+        // for a model that reads images.
         const std::string path = trim(text("path").value_or(""));
         if (path.empty()) throw Error("view_design needs path, a frame under design/.");
         // The frame's scripts run in a browser outside the command sandbox, so outside Auto and Full access this asks
@@ -907,6 +884,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             if (!allowed({call.name, "Look at the design frames in a browser", "Opens frames from design/ in a headless browser with a fresh profile and no network beyond this computer.", "design/"}, session))
                 return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
         }
+        const bool images = can_see(session, "the page");
         emit_({AgentEvent::Kind::Status, "Looking at " + path, {}});
         const fs::path shot = fs::temp_directory_path() / ("mason-frame-" + new_id().substr(0, 12) + ".png");
         const design::View seen = design::view(workspace, path, text("size").value_or(""), text("region").value_or(""), shot, cancel);
@@ -917,26 +895,12 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         std::error_code failure;
         if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 6 * 1024 * 1024) {
             const std::string png = read_file(shot);
-            if (model_reads_images()) {
+            if (images) {
                 pending_images_.push_back("data:image/png;base64," + computer::base64(png));
                 pending_image_names_.push_back(fs::path(seen.path).filename().string() + ".png");
                 said += "\nThe picture of the frame goes with this result.";
             } else {
-                std::shared_ptr<computer::Seer> seer = seer_;
-                if (!seer) {
-                    if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) seer = std::make_shared<computer::ModelSeer>(*visual);
-                }
-                std::string described;
-                if (seer) {
-                    try {
-                        const auto size = design::png_size(png);
-                        described = trim(seer->describe(png, size ? size->first : seen.width, size ? size->second : seen.height, cancel));
-                    } catch (const Cancelled&) {
-                        throw;
-                    } catch (const std::exception&) {
-                    }
-                }
-                said += described.empty() ? "\nThis model does not read images and no visual model is set, so the picture is not shown." : "\nWhat the frame shows:\n" + described;
+                said += "\nThis model does not read images, so the picture is not shown.";
             }
         }
         fs::remove(shot, failure);
@@ -956,9 +920,10 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
                                        std::to_string(steps.size()) + (steps.size() == 1 ? " step." : " steps.");
             if (!allowed({call.name, "Check " + *path + " in a browser", detail, *path}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
         }
-        emit_({AgentEvent::Kind::Status, "Checking " + *path + " in a browser", {}});
         // A screenshot step returns the page as a picture to a model that reads images (computer-use.md §6).
         const bool picture = browser::wants_screenshot(steps);
+        const bool images = picture && can_see(session, "the page");
+        emit_({AgentEvent::Kind::Status, "Checking " + *path + " in a browser", {}});
         const fs::path shot = picture ? fs::temp_directory_path() / ("mason-page-" + new_id().substr(0, 12) + ".png") : fs::path();
         const browser::Result result = browser::run(workspace, *path, steps, cancel, shot);
         std::string said = browser::report(result, *path);
@@ -981,7 +946,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (picture) {
             std::error_code failure;
             if (fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 4 * 1024 * 1024) {
-                if (model_reads_images()) {
+                if (images) {
                     pending_images_.push_back("data:image/png;base64," + computer::base64(read_file(shot)));
                     pending_image_names_.push_back(*path + ".png");
                     said += "\nThe picture of the page goes with this result.";
@@ -995,17 +960,16 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     }
     if (call.name == "browse_page") {
         // The older {path, task} form, accepted but not offered (§3). The page task tool (computer-use.md §6; Windows' former computer_use): the same model works the page step by
-        // step in a headless browser, and the final picture goes to the visual model, which judges the answer.
+        // step in a headless browser, and when it reads images the answer is checked against a picture of the page in a separate context.
         if (session.permission != Permission::Auto && session.permission != Permission::FullAccess) throw Error("This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.");
         const auto path = text("path");
         const std::string task = trim(text("task").value_or(""));
         if (!path || task.empty()) throw Error("browse_page needs the path of an HTML file in the project and a task.");
         emit_({AgentEvent::Kind::Status, "Working on " + *path + " in a browser", {}});
-        const ModelRoles chosen_roles = roles::load(store_.home());
-        std::unique_ptr<OpenAIClient> visual = chosen_roles.visual ? std::make_unique<OpenAIClient>(*chosen_roles.visual) : nullptr;
-        const BrowseOutcome outcome = browse::run(workspace, *path, task, model_, 16, cancel, visual.get(), visual != nullptr);
+        const bool images = can_see(session, "the page");
+        const BrowseOutcome outcome = browse::run(workspace, *path, task, model_, 16, cancel, images ? &model_ : nullptr, images);
         std::string said = std::string(outcome.completed ? "Done" : "Not done") + " in " + std::to_string(outcome.turns) + (outcome.turns == 1 ? " step" : " steps") + ": " + outcome.answer;
-        if (outcome.reviewed) said += "\nThe visual model " + std::string(outcome.supported ? "found the answer supported by the page." : "did not find the answer supported by the page.") + (outcome.review.empty() ? "" : " " + outcome.review);
+        if (outcome.reviewed) said += "\nA check of the page " + std::string(outcome.supported ? "found the answer supported." : "did not find the answer supported.") + (outcome.review.empty() ? "" : " " + outcome.review);
         if (!outcome.steps.empty()) said += "\nSteps: " + outcome.steps.dump();
         if (!outcome.errors.empty()) said += "\nScript errors:\n  " + join(outcome.errors, "\n  ");
         return Outcome{outcome.completed ? "completed" : "failed", said};
@@ -1192,33 +1156,23 @@ const FollowUp* next_follow_up(const std::vector<FollowUp>& pending) {
 }  // namespace
 
 namespace {
-/// The client under role and turn-taking wrappers, when there is one.
+/// The client under the turn-taking wrapper, when there is one.
 OpenAIClient* client_of(ChatModel& model) {
     ChatModel* inner = &model;
-    for (int depth = 0; depth < 4; depth++) {
-        if (auto* role = dynamic_cast<RoleModel*>(inner)) inner = &role->base();
-        else if (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
-        else break;
-    }
+    while (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
     return dynamic_cast<OpenAIClient*>(inner);
 }
 }  // namespace
 
-void Agent::apply_reasoning(const std::string& level, ChatModel& model) {
-    OpenAIClient* client = client_of(model);
-    if (!client) return;
-    const json body = chat::reasoning_body(level);
-    client->add_extra_body(body);
-    // A level for every request replaces the planning-only choice.
-    if (!body.empty()) client->set_thinking_for_planning(false);
+void Agent::apply_thinking(const std::string& level, bool declares, bool planning_only, ChatModel& model) {
+    if (OpenAIClient* client = client_of(model)) client->set_thinking(chat::reasoning_body(level), thinking::level_of(level).empty() && declares && !planning_only);
 }
 
-void Agent::apply_thinking(const std::string& choice, ChatModel& model) {
-    // "on" sends nothing: the server's own, with thinking available.
-    if (choice == "off") apply_reasoning("off", model);
-    else if (choice == "planning") {
-        if (OpenAIClient* client = client_of(model)) client->set_thinking_for_planning(true);
-    }
+void Agent::apply_session_thinking(const Session& session) {
+    const OpenAIClient* client = client_of(model_);
+    if (!client) return;
+    const std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), store_.home());
+    apply_thinking(session.reasoning, declared && declared->thinks(), session.ask_only || session.permission == Permission::ReadOnly, model_);
 }
 
 void Agent::run(Session& session, const std::string& request, const CancelToken& cancel) {
@@ -1227,7 +1181,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         bool top;
         ~FlushAtEnd() { if (top) SessionStore::flush(); }
     } flush_at_end{depth_ == 0};
-    apply_reasoning(session.reasoning, model_);
+    apply_session_thinking(session);
     std::string input = request;
     if (to_lower(trim(request)) == "/queue") {
         const FollowUp* next = next_follow_up(session.pending_input);
@@ -1288,7 +1242,6 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             } end_computer{this};
             commit_allowed_ = false;
             session.verification.clear();
-            session.review_status.clear();
             run_turn(session, input, turn);
         }
         finished.store(true);
@@ -1814,7 +1767,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     try {
         bool finished = false, asked = false;
         int repairs = 0;
-        bool reviewed = false;
         // The previous tool call of this request, with its arguments parsed, how many times in a row it was asked for,
         // and what each of those runs returned.
         std::optional<std::pair<std::string, json>> previous_call;
@@ -1842,8 +1794,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         // With hooks on, the project's afterPlan workflows run before any work.
         const std::string planned = resuming ? std::string() : run_hooks("afterPlan", *workspace, session, cancel);
         if (!planned.empty()) session.messages.back().content += "\n\nThe project's afterPlan hook failed before work began:\n" + planned;
-        const int window = model_.context_window();
-        window_ = window;
+        window_ = model_.context_window();
         report_progress(session);
         // agent-loop.md §15: the tool list is fixed when the run starts and sent byte for byte on every step. Loading
         // a group later answers with the group's definitions as text; the model calls them by name from then on.
@@ -1868,8 +1819,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             if (depth_ == 0) take_steering(session);
             if (!session.automatic_compaction) {
                 // Off: never summarized by itself; a full context stops the run, with the originals kept.
-                if (compaction::full(session.prompt_tokens, window)) throw Error(compaction::kFullMessage);
-            } else if (compaction::needed(session, window)) {
+                if (compaction::full(session.prompt_tokens, window_)) throw Error(compaction::kFullMessage);
+            } else if (compaction::needed(session, window_)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
                 // What the last accepted prompt held, and how much of it was not the messages (the tools, the template),
                 // so the size after is the messages left plus that.
@@ -1880,7 +1831,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 bool enough = false;
                 if (compaction::clear_old_results(session.messages) > 0) {
                     const int cleared_to = compaction::estimate_tokens(session.messages) + overhead;
-                    if (cleared_to < window * compaction::kClearedEnough) {
+                    if (cleared_to < window_ * compaction::kClearedEnough) {
                         const std::string clearing = begin_check("Compacting the conversation");
                         end_check(&session, clearing, compaction::kClearedLine, kNoteState);
                         session.prompt_tokens = cleared_to;
@@ -1907,7 +1858,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         } catch (const Cancelled&) {
                             throw;
                         } catch (const std::exception&) {
-                            kept_newest = compaction::keep_newest(session, window, 6);
+                            kept_newest = compaction::keep_newest(session, window_, 6);
                         }
                     }
                     // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
@@ -2040,8 +1991,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     }
                 }
                 // The model is done (docs/design/agent-loop.md §2). Mason reports what it already has: errors a language
-                // server found, a failed beforeVerify hook, and a reviewer's findings when one is set up. Together they
-                // go back to the model at most once; the answer after that is accepted.
+                // server found and a failed beforeVerify hook. Together they go back to the model at most once; the answer
+                // after that is accepted.
                 const bool may_hand_back = repairs < kRepairLimit;
                 std::vector<std::string> findings;
                 // Errors a language server found in the last edit.
@@ -2078,34 +2029,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     findings.push_back(session.verification);
                 } else if (starts_with(session.verification, "Invalid JSON after editing:")) {
                     session.verification.clear();
-                }
-                // A separate reviewer, only when the user set one up. It reads what this session changed, once.
-                if (depth_ == 0 && auto_or_full(session.permission) && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
-                    reviewed = true;
-                    emit_({AgentEvent::Kind::Status, "Having the reviewer read the changes", {}});
-                    emit_({AgentEvent::Kind::ModelCallStarted, "reviewer", {}});
-                    const std::string reviewing = begin_check("Having the reviewer read the changes");
-                    ReviewFindings found;
-                    try {
-                        const std::unique_ptr<RoleModel> chosen = reviewer_ ? nullptr : roles::reviewer(model_, &*workspace, store_.home());
-                        found = review::findings(session, *workspace, reviewer_ ? *reviewer_ : *chosen, cancel);
-                    } catch (const Cancelled&) {
-                        throw;
-                    } catch (const std::exception&) {
-                    }
-                    const size_t defects = found.comments.size();
-                    std::set<std::string> skipped;
-                    for (const auto& change : session.turns.back().changes)
-                        if (std::find(found.files.begin(), found.files.end(), change.path) == found.files.end()) skipped.insert(change.path);
-                    session.review_status = found.files.empty() ? "Reviewer unavailable" :
-                        skipped.empty() ? "Reviewer reported " + std::to_string(defects) + " findings" :
-                        "Review skipped " + join(std::vector<std::string>(skipped.begin(), skipped.end()), ", ");
-                    end_check(&session, reviewing, session.review_status, defects == 0 && skipped.empty() ? "completed" : "failed");
-                    if (!found.comments.empty()) {
-                        std::string listed;
-                        for (const ReviewComment& item : found.comments) listed += "\n- " + item.path + ":" + std::to_string(item.line) + " “" + item.quote + "”: " + item.note;
-                        findings.push_back("A separate reviewer read your changes and reports these defects:" + listed + "\nSay which you disagree with and why.");
-                    }
                 }
                 if (!findings.empty() && may_hand_back) {
                     repairs++;
@@ -2421,11 +2344,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         } else if (finished) {
             session.state = "Completed";
             session.detail.clear();
-            for (const auto& status : {session.verification, session.review_status}) {
-                if (status.empty()) continue;
-                if (!session.detail.empty()) session.detail += " ";
-                session.detail += status;
-                emit_({AgentEvent::Kind::Status, status, {}});
+            if (!session.verification.empty()) {
+                session.detail = session.verification;
+                emit_({AgentEvent::Kind::Status, session.verification, {}});
             }
             end_run(session, "done");
         } else {
@@ -2624,14 +2545,33 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
 bool Agent::model_reads_images() {
     if (reads_images_override) return *reads_images_override;
     try {
-        const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model_);
-        if (!endpoint) return false;
-        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*endpoint), store_.home());
-        if (!declared) declared = abilities::read_server(*endpoint, store_.home());
+        const OpenAIClient* client = client_of(model_);
+        if (!client) return false;
+        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), store_.home());
+        if (!declared) declared = abilities::read_server(client->endpoint(), store_.home());
         return declared && declared->reads_images();
     } catch (const std::exception&) {
         return false;
     }
+}
+
+bool Agent::can_see(Session& session, const std::string& what) {
+    if (model_reads_images()) return true;
+    if (!offers_model_switch || unattended || depth_ != 0 || session.asked_for_images) return false;
+    session.asked_for_images = true;
+    ApprovalRequest request{ApprovalRequest::kReadImages, "This model can't read images", what, ""};
+    request.choices = {"Keep going without", "Switch model"};
+    request.chosen = std::make_shared<int>(-1);
+    request.switched = std::make_shared<std::optional<ModelEndpoint>>();
+    if (!allowed(request, session) || !*request.switched) return false;
+    OpenAIClient* client = client_of(model_);
+    if (!client) return false;
+    // The same request carries on with the new model: its context size, thinking and tool-call form are read afresh.
+    client->use(**request.switched);
+    apply_session_thinking(session);
+    window_ = model_.context_window();
+    reads_images_override.reset();
+    return model_reads_images();
 }
 
 std::optional<bool> Agent::answered_unasked(const ApprovalRequest& request, const Session& session) {
@@ -2708,15 +2648,7 @@ std::string Agent::ask_readonly(const json& arguments, const Workspace& workspac
                    "At most 8 findings. Every quote is copied exactly from the line it cites. If the files do not answer the question, reply {\"findings\":[]}.", {}, ""},
         {"user", source + "Question: " + question, {}, ""},
     };
-    // The reviewer answers when the user chose one; otherwise the model doing the work, in this separate context.
-    std::unique_ptr<RoleModel> chosen;
-    ChatModel* asked = reviewer_;
-    if (!asked && roles::load(store_.home()).reviewer) {
-        chosen = roles::reviewer(model_, &workspace, store_.home());
-        asked = chosen.get();
-    }
-    if (!asked) asked = &model_;
-    const std::string reply = trim(asked->complete(ask, {}, [](const std::string&) {}, cancel).text);
+    const std::string reply = trim(model_.complete(ask, {}, [](const std::string&) {}, cancel).text);
     const size_t open = reply.find('{'), close = reply.rfind('}');
     const json parsed = open == std::string::npos || close == std::string::npos || close < open ? json() : json::parse(reply.substr(open, close - open + 1), nullptr, false);
     if (!parsed.is_object() || !parsed.contains("findings") || !parsed["findings"].is_array()) throw Error("The read-only helper did not answer in the expected form, so nothing it said was used.");
@@ -2809,7 +2741,6 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
             host.hooks_need_sandbox_ = hooks_need_sandbox_;
             host.web_resolve_ = web_resolve_;
             host.web_fetch_ = web_fetch_;
-            host.semantic_ = semantic_;
             outcome.result = host.run_helper(tasks[index], workspace, outcome.copy, outcome.activity, slots[index], cancel);
             outcome.done = true;
         } catch (const std::exception& error) {
@@ -2969,7 +2900,6 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     helper.hooks_need_sandbox_ = hooks_need_sandbox_;
     helper.web_resolve_ = web_resolve_;
     helper.web_fetch_ = web_fetch_;
-    helper.semantic_ = semantic_;
     helper.run(child, task + (check.empty() ? "" : "\n\nHow to check it: " + check), cancel);
 
     // What the helper changed belongs to this request too, so it shows with it and undo puts it back.
@@ -3261,7 +3191,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!bytes) throw Error(*path + " does not exist.");
                 if (kind == "image") {
                     if (bytes->size() > 10 * 1024 * 1024) throw Error(*path + " is larger than 10 MB, too large to send as an image.");
-                    if (!model_reads_images()) return finish("completed", *path + " is an image (" + std::to_string(bytes->size() / 1024) + " KB). This model does not declare that it reads images, so it is not shown.");
+                    if (!can_see(session, "the picture")) return finish("completed", *path + " is an image (" + std::to_string(bytes->size() / 1024) + " KB). This model does not declare that it reads images, so it is not shown.");
                     pending_images_.push_back(documents::data_url(*path, *bytes));
                     pending_image_names_.push_back(*path);
                     return finish("completed", *path + " is an image; it follows as a picture.");

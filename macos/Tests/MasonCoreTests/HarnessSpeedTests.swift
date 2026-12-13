@@ -64,9 +64,9 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(model.seen.count, 2, "one model call for the three reads")
         XCTAssertEqual(model.seen[1].first?.content, system, "the system prompt is the same on every step")
 
-        // With tools offered, planning-mode thinking is off on every step; a tool-less planning call still thinks.
+        // With tools offered, Auto thinks on no step; a tool-less planning call still thinks.
         var body: [String: Any] = [:]
-        ModelThinking.apply(.planning, messages: [ChatMessage(role: "user", content: "x")], tools: true, to: &body)
+        PlanningThinking.apply(messages: [ChatMessage(role: "user", content: "x")], tools: true, to: &body)
         XCTAssertEqual((body["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool, false)
     }
 
@@ -319,6 +319,18 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(Set(lazy.summaries(in: folder.path).map(\.title)), ["First, renamed elsewhere", "Second"])
         XCTAssertNil(lazy.session(second.id), "only opened on demand, so the spoiled file shows up only now")
         XCTAssertEqual(lazy.session(first.id)?.turns.count, 1)
+    }
+
+    func testFlushWaitsForTheIndexOfASaveStillInTheQueue() throws {
+        let store = try SessionStore(home: home)
+        var session = try store.create(workspace: folder.path)
+        for round in 0..<300 {
+            session.title = "Round \(round)"
+            store.saveSoon(session)
+            store.flush()
+            let indexed = try JSONDecoder.iso.decode([SessionSummary].self, from: Data(contentsOf: store.indexFile))
+            XCTAssertEqual(indexed.first?.title, session.title)
+        }
     }
 
     func testTheLibraryScanWalksEachFolderOnceAndRemembersFiles() throws {

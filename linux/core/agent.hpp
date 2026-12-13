@@ -19,7 +19,6 @@
 #include "tools.hpp"
 #include "hooks.hpp"
 #include "model.hpp"
-#include "semantic.hpp"
 #include "shell.hpp"
 
 namespace mason {
@@ -38,6 +37,10 @@ struct ApprovalRequest {
     std::string heading = "";
     /// Computer use's ask (computer-use.md, board A): the app's icon, an icon-theme name or a PNG path, or empty.
     std::string icon = "";
+    /// For kReadImages: the model the request carries on with, once the user switched and it is ready.
+    std::shared_ptr<std::optional<ModelEndpoint>> switched = nullptr;
+    /// The ask's tool when the model in use can't read a picture a step needs. `detail` names what it would look at.
+    static constexpr const char* kReadImages = "read_images";
 };
 
 /// The ask's words for a command (small-model-harness.md §4), the same as Windows.
@@ -62,7 +65,7 @@ struct RunProgress {
 struct AgentEvent {
     /// Helper: a helper (delegate_task) moved on; `activity` is the parent's delegate_task call with its card updated.
     /// Reasoning: thinking text as it streams. ModelCallStarted: a model call begins (`text` is its purpose: "step",
-    /// "planning", "reviewer", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
+    /// "planning", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
     /// `text`, their first bytes). Check: a step Mason takes itself, such as compacting (`id`, `text` its label, `state` running/completed/failed).
     /// Steered: a steering message joined the running request (`text`), before its next model call.
@@ -200,7 +203,7 @@ public:
     /// What a skipped re-read of something unchanged adds to the earlier result it gives back.
     static constexpr const char* kSkippedReread = "[Mason: nothing in the workspace has changed since you made this exact call earlier, so this is that result again; the call was not run. Use what you have, make the change, or finish.]";
     /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
-    static inline const std::set<std::string> kReadOnlyTools = {"read_file", "open_file", "list_files", "search_files", "search_next", "read_lines", "semantic_search"};
+    static inline const std::set<std::string> kReadOnlyTools = {"read_file", "open_file", "list_files", "search_files", "search_next", "read_lines"};
     /// Added to the second unchanged result of a read made earlier (not back to back) since the workspace last changed.
     static constexpr const char* kUnchangedReadWarning = "[Mason: you already made this exact call earlier and nothing in the workspace has changed since, so this is the same result. Use what you have, make the change, or finish. Mason will not run this call a third time until something changes.]";
     /// True when text for a source file has no real line breaks but several literal \n sequences followed by indentation
@@ -217,34 +220,31 @@ public:
     /// Offered only when the user has registered an MCP server, so sessions without one keep a short tool list.
     static const std::vector<ToolSpec>& mcp_tools();
     /// Tools beyond the basic file and shell ones. Which of them a request is offered depends on the session and the project.
-    static std::vector<ToolSpec> extra_tools(const Session& session, const Workspace& workspace, bool semantic = false, bool presents = false, const fs::path& home = data_home());
+    static std::vector<ToolSpec> extra_tools(const Session& session, const Workspace& workspace, bool presents = false, const fs::path& home = data_home());
     /// Set by an app that can show things to the user: a file at a line ("file") or a project page ("page").
     /// Hooks run only inside the sandbox. Tests on a computer without one turn this off.
     void set_hooks_need_sandbox(bool needed) { hooks_need_sandbox_ = needed; }
-    /// The reviewer that reads a request's changes before it may finish. Normally the model chosen with /roles; a test supplies its own.
     /// The relay this session's sandboxed commands may use, or nothing when they have no network. For tests.
     NetworkRelay* relay_for(const Session& session) { return relay(session); }
     /// For tests: how web_fetch and web_search resolve names and read pages, instead of the network.
     void set_web(web::Resolve resolve, web::Fetch fetch) { web_resolve_ = std::move(resolve); web_fetch_ = std::move(fetch); }
-    void set_reviewer(ChatModel* reviewer) { reviewer_ = reviewer; }
     void set_presenter(std::function<void(const std::string& kind, const std::string& path, int line)> present) { present_ = std::move(present); }
     /// What sees the screen and makes the input for computer use. Left unset, it is this computer's (X11 or Wayland).
     void set_computer(std::shared_ptr<computer::Driver> driver) { computer_ = std::move(driver); }
-    /// What describes screenshots for a model that does not read images. Left unset, the Visual verifier role.
-    void set_seer(std::shared_ptr<computer::Seer> seer) { seer_ = std::move(seer); }
     /// Where screenshots are saved (the CLI's .mason/out). Left unset, a folder of the session in Mason's data folder.
     void set_computer_shots(const fs::path& folder) { computer_shots_ = folder; }
     /// For tests: whether the coding model reads images, instead of asking its server.
     std::optional<bool> reads_images_override;
+    /// Set where a person is there to answer: a step that needs a picture the model can't read asks once per session
+    /// whether to switch to a model that can (docs/design/models-page.md).
+    bool offers_model_switch = false;
     /// The computer use tools a session is offered (docs/design/computer-use.md §11.2): none while it is off.
     static std::vector<ToolSpec> computer_tools(const Session& session, const fs::path& home, bool available);
-    /// What searches code by meaning. Left unset, it is the embeddings server saved in settings, if there is one.
-    void set_semantic(std::shared_ptr<SemanticModels> models) { semantic_ = std::move(models); }
     /// True when no background job from the last request is still held.
     bool jobs_empty() { return jobs_.empty(); }
     static constexpr size_t kFollowUpLimit = 16;
-    /// How many times what Mason has when the model stops (language-server errors, a failed hook, the reviewer's
-    /// findings) goes back to the model in one request: all of it together, once (docs/design/agent-loop.md §2).
+    /// How many times what Mason has when the model stops (language-server errors, a failed hook) goes
+    /// back to the model in one request: all of it together, once (docs/design/agent-loop.md §2).
     static constexpr int kRepairLimit = 1;
     /// How many questions delegate_readonly answers in one request.
     static constexpr int kReadOnlyBudget = 4;
@@ -264,12 +264,11 @@ public:
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it. A file changed
     /// again since is left alone and reported. Returns nothing when there is no such request.
     static std::optional<UndoResult> undo_latest(Session& session, SessionStore& store, bool redo = false);
-    /// Sends a session's reasoning level with its requests the way Chat sends it, in the client's extra body.
-    /// Each run gets its own client, so this never reaches another session's requests.
-    static void apply_reasoning(const std::string& level, ChatModel& model);
-    /// The Thinking choice of Models › In use: "off" for every request, "on" sends nothing, "planning" decided per request (thinks
-    /// on Mason's planning calls, not on tool-call steps). Empty sends nothing.
-    static void apply_thinking(const std::string& choice, ChatModel& model);
+    /// Sends the conversation's Thinking choice with the requests of `model` (docs/design/models-page.md): a level for
+    /// every request, or Auto: the model thinks on Mason's planning calls and skips it on tool-call steps when it
+    /// declares that it thinks, and is left alone otherwise and at Plan, where every step is planning. Decided once
+    /// for a request, so the prompt the server cached stays valid from step to step.
+    static void apply_thinking(const std::string& level, bool declares, bool planning_only, ChatModel& model);
     /// A tool call without a result would make the next request invalid for the model, so calls that were cut short are closed.
     static void close_open_calls(Session& session);
 
@@ -305,7 +304,7 @@ private:
     /// Asks the model for the next step, streaming what it sends as events (text, thinking, tool calls as they start),
     /// and keeps its thinking and any text before a tool call on the turn, so the thread shows them after the run too.
     ModelReply ask_model(Session& session, const std::vector<ToolSpec>& tools, const CancelToken& cancel);
-    /// A step Mason takes itself (compacting, the reviewer): a live row while it runs and, with a session, a note on the turn when it ends.
+    /// A step Mason takes itself (compacting): a live row while it runs and, with a session, a note on the turn when it ends.
     std::string begin_check(const std::string& label);
     void end_check(Session* session, const std::string& id, const std::string& label, const std::string& state);
     std::map<std::string, std::chrono::steady_clock::time_point> checks_started_;
@@ -355,7 +354,6 @@ private:
     std::optional<OpenAsk> pending_ask_;
     /// Whether this request has suggested its one note with suggest_note.
     bool suggested_note_ = false;
-    ChatModel* reviewer_ = nullptr;
     /// The project's policy, read when a request starts.
     std::optional<ProjectPolicy> policy_;
     bool hooks_need_sandbox_ = true;
@@ -387,6 +385,9 @@ private:
     std::set<std::string> mcp_hosts_;    // HTTPS MCP hosts the user allowed in this agent's life (§11)
     std::vector<std::string> pending_images_, pending_image_names_;  // pictures read_file returned this step (§13)
     bool model_reads_images();
+    /// The same, after offering to switch to a model that can.
+    bool can_see(Session& session, const std::string& what);
+    void apply_session_thinking(const Session& session);
     bool hook_allows_ = false, hook_denied_ = false;
     std::string hook_context_;
     int stop_blocks_ = 0;
@@ -396,9 +397,7 @@ private:
     bool compared_ = false;
     std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
-    std::shared_ptr<SemanticModels> semantic_;
     std::shared_ptr<computer::Driver> computer_;
-    std::shared_ptr<computer::Seer> seer_;
     fs::path computer_shots_;
     std::shared_ptr<computer::Driver> computer_driver() const { return computer_ ? computer_ : computer::system(); }
     /// This request's use of the computer, made at its first computer call and finished when the request ends.
@@ -407,7 +406,6 @@ private:
     /// The caller's stop for the request in progress: Esc stops the run as the Stop button does.
     CancelToken caller_cancel_;
     std::string perform_computer(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
-    std::shared_ptr<SemanticModels> semantic_models() const;
     /// Follow-ups that arrive while a request runs. Everything here is read and changed under the lock.
     std::mutex inbox_lock_;
     std::vector<FollowUp> inbox_;

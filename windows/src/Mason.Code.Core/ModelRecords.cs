@@ -64,9 +64,6 @@ public sealed class ModelRecord
     [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
-/// <summary>One row of the image-model chooser. Local means a library file that "Use" starts first.</summary>
-public sealed record ImageChoice(string Name, string Key, string Record, bool Local, int Index);
-
 public sealed class ModelRecordFile
 {
     public int Version { get; set; } = 1;
@@ -108,11 +105,22 @@ public static class ModelRecords
     public static string Key(string? localPath, string endpoint, string modelId) =>
         !string.IsNullOrWhiteSpace(localPath) ? Path.GetFileName(localPath.TrimEnd('\\', '/')).ToLowerInvariant() : endpoint.Trim().TrimEnd('/').ToLowerInvariant() + "|" + modelId;
 
-    /// <summary>The key for a saved connection: a model Mason started has a launch recipe (model-launches/ID.json) that
+    /// <summary>The key for a saved connection: a model Mason started has its file saved (model-launches/ID.json) that
     /// names its file; anything else is keyed by endpoint and model id.</summary>
     public static string KeyForConnection(string dataRoot, Guid profileId, string endpoint, string modelId) => Key(LaunchedFile(dataRoot, profileId), endpoint, modelId);
 
-    /// <summary>The model file a managed connection serves, from its launch recipe, or null.</summary>
+    /// <summary>Keeps which file a connection serves, so its runs are recorded with the model wherever they happen.</summary>
+    public static void SaveLaunch(string dataRoot, Guid profileId, string modelPath)
+    {
+        try
+        {
+            var path = Path.Combine(dataRoot, "model-launches", profileId.ToString("N") + ".json"); var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new { Model = new { Path = modelPath } })); File.Move(temporary, path, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+    /// <summary>The model file a managed connection serves, or null.</summary>
     public static string? LaunchedFile(string dataRoot, Guid profileId)
     {
         try
@@ -247,59 +255,50 @@ public static class ModelRecords
             BuiltInSkills = session.Turns.Where(t => t.Role == "user" && t.FirstActivity >= firstActivity).SelectMany(t => t.BuiltInSkills ?? []).Distinct(StringComparer.Ordinal).ToArray()
         };
     }
-    /// <summary>Adds a run to a record. Visual and computer-use counts go to <paramref name="visual"/> when a separate
-    /// visual model did that work, else to the coding model's record.</summary>
-    public static void Apply(ModelRecord record, ModelRunDelta run, bool includeVisual = true, bool includeCoding = true)
+    /// <summary>Adds a run to the record of the model that did it.</summary>
+    public static void Apply(ModelRecord record, ModelRunDelta run)
     {
-        if (includeCoding)
+        var coding = record.Jobs.Coding;
+        if (run.Outcome.Length > 0)
         {
-            var coding = record.Jobs.Coding;
-            if (run.Outcome.Length > 0)
+            coding.Runs++;
+            switch (run.Outcome)
             {
-                coding.Runs++;
-                switch (run.Outcome)
-                {
-                    case "completed": coding.Completed++; break;
-                    case "stopped": coding.Stopped++; break;
-                    default: coding.Failed++; break;
-                }
-            }
-            foreach (var (family, (ok, failed)) in run.Tools)
-            {
-                if (!record.Tools.TryGetValue(family, out var tool)) record.Tools[family] = tool = new();
-                tool.Ok += ok; tool.Failed += failed;
-            }
-            foreach (var (kind, count) in run.Caught) record.Caught[kind] = record.Caught.GetValueOrDefault(kind) + count;
-            if (run.Outcome.Length > 0)
-                foreach (var name in run.BuiltInSkills)
-                {
-                    if (!record.Skills.TryGetValue(name, out var skill)) record.Skills[name] = skill = new();
-                    skill.Runs++; if (run.Outcome == "completed") skill.Completed++;
-                }
-            record.Jobs.Helper.Runs += run.HelperRuns; record.Jobs.Helper.Done += run.HelperDone;
-            if (run.ContextTokens is { } tokens && run.Outcome.Length > 0)
-            {
-                var key = tokens.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                if (!record.Contexts.TryGetValue(key, out var context)) record.Contexts[key] = context = new();
-                context.Runs++; context.PeakPromptTokens = Math.Max(context.PeakPromptTokens, run.PeakPromptTokens);
-                context.Compactions += run.Compactions; context.Cleared += run.Cleared; if (run.RanOutOfRoom) context.RanOutOfRoom++;
+                case "completed": coding.Completed++; break;
+                case "stopped": coding.Stopped++; break;
+                default: coding.Failed++; break;
             }
         }
-        if (includeVisual)
+        foreach (var (family, (ok, failed)) in run.Tools)
         {
-            record.Jobs.ComputerUse.Steps += run.ComputerSteps; record.Jobs.ComputerUse.Worked += run.ComputerWorked;
+            if (!record.Tools.TryGetValue(family, out var tool)) record.Tools[family] = tool = new();
+            tool.Ok += ok; tool.Failed += failed;
         }
+        foreach (var (kind, count) in run.Caught) record.Caught[kind] = record.Caught.GetValueOrDefault(kind) + count;
+        if (run.Outcome.Length > 0)
+            foreach (var name in run.BuiltInSkills)
+            {
+                if (!record.Skills.TryGetValue(name, out var skill)) record.Skills[name] = skill = new();
+                skill.Runs++; if (run.Outcome == "completed") skill.Completed++;
+            }
+        record.Jobs.Helper.Runs += run.HelperRuns; record.Jobs.Helper.Done += run.HelperDone;
+        if (run.ContextTokens is { } tokens && run.Outcome.Length > 0)
+        {
+            var key = tokens.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!record.Contexts.TryGetValue(key, out var context)) record.Contexts[key] = context = new();
+            context.Runs++; context.PeakPromptTokens = Math.Max(context.PeakPromptTokens, run.PeakPromptTokens);
+            context.Compactions += run.Compactions; context.Cleared += run.Cleared; if (run.RanOutOfRoom) context.RanOutOfRoom++;
+        }
+        record.Jobs.ComputerUse.Steps += run.ComputerSteps; record.Jobs.ComputerUse.Worked += run.ComputerWorked;
     }
 
     /// <summary>Called by every host (app, CLI, CLI exec and tasks) at the end of each run. Never throws: a record that
     /// cannot be written is not a reason to fail the run.</summary>
-    public static void Update(string dataRoot, string key, string name, ModelRunDelta run, string? visualKey = null, string visualName = "")
+    public static void Update(string dataRoot, string key, string name, ModelRunDelta run)
     {
         try
         {
-            bool separate = visualKey != null && visualKey != key;
-            Change(dataRoot, key, name, record => Apply(record, run, includeVisual: !separate));
-            if (separate && run.ComputerSteps > 0) Change(dataRoot, visualKey!, visualName, record => Apply(record, run, includeCoding: false));
+            Change(dataRoot, key, name, record => Apply(record, run));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
     }
@@ -337,20 +336,7 @@ public static class ModelRecords
 
     // ---- words shown for a record ---------------------------------------------------------------------------------
 
-    public const string NotTried = "Declared · not tried yet", NotDeclared = "Not declared", ActionFormat = "Works through Mason's action format";
     public const string EmptyRecord = "No runs yet. This fills in as you use the model.";
-
-    /// <summary>B2: the jobs a model can take and their state. Once a job has any record, "not tried yet" never shows again.</summary>
-    public static (string Job, string State, bool Can)[] Jobs(ModelDeclaration? declared, ModelRecord? record)
-    {
-        var coding = record?.Jobs.Coding; var computer = record?.Jobs.ComputerUse;
-        bool images = declared?.ReadsImages == true;
-        string Coding() => coding is { Runs: > 0 } c ? $"Completed {c.Completed} of {c.Runs} {(c.Runs == 1 ? "run" : "runs")}" : declared?.ToolCalls == true ? NotTried : ActionFormat;
-        string Computer() => computer is { Steps: > 0 } s ? $"{s.Worked} of {s.Steps} steps worked" : images ? NotTried : NotDeclared;
-        (string, string, bool)[] jobs = [("Coding agent", Coding(), true), ("Visual checks", images ? "Declared" : NotDeclared, images), ("Computer use", Computer(), images || computer is { Steps: > 0 })];
-        // H1: helpers appear once the model has run one, with its record.
-        return record?.Jobs.Helper is { Runs: > 0 } h ? [.. jobs, ("Helpers", $"Finished {h.Done} of {h.Runs} helper {(h.Runs == 1 ? "task" : "tasks")}", true)] : jobs;
-    }
 
     /// <summary>B4: one row per bar. Part is null for a tool never used ("none yet", no bar).</summary>
     public static (string Label, double? Part, string Text)[] Bars(ModelRecord record)
@@ -368,17 +354,6 @@ public static class ModelRecords
             runs == 0 ? ("Mason caught per run", null, "none yet") : ("Mason caught per run", Math.Min(1, caught / (double)runs / 5), $"{caught / (double)runs:0.#}")
         ];
     }
-    /// <summary>B6: a model's record of looking at pages and windows (computer use), or "not tried for this yet".</summary>
-    public static string JobRecord(ModelRecord? record) =>
-        record is { Jobs.ComputerUse.Steps: > 0 } c ? $"{c.Jobs.ComputerUse.Worked} of {c.Jobs.ComputerUse.Steps} steps worked" : "not tried for this yet";
-
-    /// <summary>B6: every model the user has that declares image input, saved connections and local library models
-    /// alike, one row per record key (a connection to a local file is the same model, and is listed once, as the
-    /// connection, since it is ready to use). <see cref="ImageChoice.Index"/> points back into the candidates.</summary>
-    public static ImageChoice[] ImageChoices(IReadOnlyList<(string Name, string Key, bool ReadsImages, bool Local)> candidates, IReadOnlyDictionary<string, ModelRecord> records, string job) =>
-        candidates.Select((c, i) => (c, i)).Where(x => x.c.ReadsImages).OrderBy(x => x.c.Local ? 1 : 0).DistinctBy(x => x.c.Key)
-            .Select(x => new ImageChoice(x.c.Name, x.c.Key, JobRecord(records.GetValueOrDefault(x.c.Key)), x.c.Local, x.i)).ToArray();
-
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
 

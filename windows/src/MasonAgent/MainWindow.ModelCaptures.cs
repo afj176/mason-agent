@@ -1,0 +1,120 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Mason.Code;
+
+namespace Mason;
+
+/// <summary>
+/// Design review only (MASON_UI_CAPTURE with a throwaway MASON_DATA_HOME): the Models screens with stand-in files, readings
+/// and loaded models, so every state in docs/design/models-page.md can be drawn without starting a model.
+/// </summary>
+public sealed partial class MainWindow
+{
+    sealed class StandInHost : IModelHost
+    {
+        public bool IsRunning => true; public uint ExitCode => 0; public int ProcessId => 0; public Guid? Lifetime => null; public bool Embedded => false;
+        public void Stop() { } public void Dispose() { }
+    }
+
+    void AddModelCaptures()
+    {
+        if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is not { Length: > 0 }) return;
+        const double GiB = 1024d * 1024 * 1024;
+        var folder = Path.Combine(Store.Root, "Models"); const string added = @"D:\AI\models";
+        LocalModel File(string name, string quant, double gib, bool own) => new(name, Path.Combine(own ? folder : added, $"{name}-{quant}.gguf"), "", "GGUF", "Chat", (long)(gib * GiB), "") { FileType = quant };
+        var ink = File("Inkling-2-Mini", "IQ4_NL", 16.4, true); var inkXl = File("Inkling-2-Mini", "Q4_K_XL", 16.4, true);
+        var gemma = File("gemma-4-26B-A4B-it", "Q5_K_S", 17.6, true); var lfm = File("LFM3-Omni-2B", "BF16", 3.2, true);
+        var qwen = File("Qwen4-35B-A3B", "IQ1_S", 19.8, false); var ocr = File("OCRia-1", "Q8_0", 4.8, false); var coder = File("Qwen3-Coder-30B", "Q4_K_M", 18.0, true);
+        var reader = File("mmproj-Inkling-2-Mini", "F16", 0.9, true) with { Role = AgentRole.Projector };
+        LocalModel[] files = [ink, inkXl, gemma, lfm, qwen, ocr, coder];
+        // What each needs at 16K, and how much 16K more takes.
+        (LocalModel Model, double At16, double Per16)[] needs = [(ink, 18.2, .5), (inkXl, 18.2, .5), (gemma, 20.8, 1.75), (lfm, 4.9, 1), (qwen, 23.3, 2), (ocr, 6.5, 1), (coder, 21.2, 1.8)];
+
+        void Scene(ServedModel[] loaded, Guid? used)
+        {
+            modelScan?.Cancel(); loadedPreview = loaded; libraryFiles = [.. files, reader]; setupDrafts.Clear(); cardPath = null; modelNote = null; filesFolder = null; filesFilter = ""; engineNote = "";
+            downloadsPreview = null; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null; testRunning = null;
+            librarySettings = librarySettings with { Locations = [new("models", added, true)], IncludeCommon = true, LlamaServer = StandInServer() };
+            llamaBuild = new(librarySettings.LlamaServer, 13019, "", new HashSet<string>(), "CUDA"); runtimeFacts = new(true, 13019, null, true, false, []); llamaCurrent = true; SetLlamaNotice(null);
+            lastScan = DateTimeOffset.UtcNow.AddMinutes(-2); scanProblem = "";
+            memoryProfiles = needs.ToDictionary(n => n.Model.Path, n => new ModelMemoryProfile(n.Model.Bytes, n.Per16 * GiB / 16384, (n.At16 - n.Per16) * GiB - n.Model.Bytes, 131072, "") { Blocks = 48 }, StringComparer.OrdinalIgnoreCase);
+            double apps = 1.2, held = loaded.Sum(s => s.MemoryGiB ?? 0);
+            gpuSample = new(DateTimeOffset.Now, [new("0", "NVIDIA GeForce RTX 4090", 4, 24 * 1024, (apps + held) * 1024, (24 - apps - held) * 1024)], [], null, null);
+            declarations.Clear();
+            foreach (var m in files)
+            {
+                bool code = m != ocr;
+                var said = new ModelDeclaration { ToolCalls = code ? true : null, Thinks = code && m != lfm && m != coder ? true : null, Vision = !code ? null : m != coder };
+                declarations[m.Path] = (said.Chips() is { Length: > 0 } chips ? [new(ModelDeclaration.SourceLabel("file"), chips)] : [], said, null);
+            }
+            modelRecords = new(StringComparer.OrdinalIgnoreCase)
+            {
+                [ModelAbilities.KeyFor(ink)] = new() { Contexts = { ["131072"] = new() { Starts = 1, MemoryGiB = 21.7 } } },
+                [ModelAbilities.KeyFor(qwen)] = new() { Jobs = { Test = new TestRecord { Passing = 3, Of = 4 } } }
+            };
+            modelInUse.Use(used); modelsSeen = ""; titleModelShown = "";
+        }
+        static string StandInServer()
+        {
+            var file = Path.Combine(LlamaRuntime.ManagedRoot, "b13019-cuda-12.4", "llama-server.exe"); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            if (!System.IO.File.Exists(file)) { System.IO.File.WriteAllText(file, ""); System.IO.File.WriteAllText(Path.Combine(Path.GetDirectoryName(file)!, "ggml-cuda.dll"), ""); }
+            return file;
+        }
+        ServedModel Served(LocalModel m, int context)
+        {
+            var need = needs.First(n => n.Model == m); var id = ModelServing.ProfileId(m);
+            return new(id, m, new AiEndpointProfile { Id = id, Name = ModelsPage.Name(m), Endpoint = "http://127.0.0.1:18310/", Model = ModelsPage.Name(m), ManagedCapability = AiCapability.Chat }, new StandInHost(), "", new(context)) { MemoryGiB = need.At16 + need.Per16 * (context / 16384 - 1) };
+        }
+        void Show(ServedModel[] loaded, ServedModel? used, ModelsView view = ModelsView.Card) { Scene(loaded, used?.Profile.Id); Navigate("Models"); OpenModels(view); ModelsChanged?.Invoke(); }
+        void Press(string name, Action<Button>? with = null) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
+        {
+            await Task.Delay(250);
+            if (modelsPage != null && Controls(modelsPage).OfType<Button>().FirstOrDefault(b => Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(b).StartsWith(name, StringComparison.Ordinal)) is { } button)
+                if (with != null) with(button); else ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button)).Invoke();
+        });
+
+        extraCaptures.Add(("models-start", () => Show([], null)));
+        extraCaptures.Add(("models-picker", () => { Show([], null); Press("Choose a model"); }));
+        extraCaptures.Add(("models-picker-hub", () =>
+        {
+            Show([], null);
+            HubRow Row(string id, string quant, double gib, string fit, string why) { var v = new HubVariant(quant, "GGUF", [new(id + "-" + quant + ".gguf", (long)(gib * GiB), "", true)], ""); return new(new(id, "", [], 0, ""), new(id, "", "", false, [v]), v, fit, why, true); }
+            hubPreview = [Row("unsloth/Qwen3-Coder-30B-A3B-Instruct", "Q4_K_M", 18, "Up to 16K", "Best fit for this PC"), Row("unsloth/Qwen3.8-27B", "Q4_K_XL", 17.7, "Up to 16K", "Calls tools, thinks"),
+                Row("bartowski/Qwen2.5-Coder-7B-Instruct", "Q5_K_M", 5.7, "Up to 32K", "Leaves room for other apps"), Row("Qwen/Qwen3.5-4B", "Q8_0", 4.8, "Up to 128K", "Small and quick")];
+            Press("Choose a model", b => OpenPicker(b, false, "qwen"));
+        }));
+        extraCaptures.Add(("models-run-on", () => { Show([], null); Press("Run on"); }));
+        extraCaptures.Add(("models-loading", () => { Show([], null); loadingModel = ink.Path; modelLoad = new(); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-running", () => { var s = Served(coder, 16384); Show([s], s); }));
+        extraCaptures.Add(("models-changed", () => { var s = Served(coder, 16384); Show([s], s); setupDrafts[coder.Path] = ModelsCard.WithMemory(new(32768, true, new()), 1); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-alongside", () => { var s = Served(lfm, 32768); Show([s], s); cardPath = ocr.Path; setupDrafts[ocr.Path] = new(16384, true, new()); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-both", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); }));
+        extraCaptures.Add(("models-both-other", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); cardPath = ocr.Path; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-files", () => Show([], null, ModelsView.Files)));
+        extraCaptures.Add(("models-files-downloading", () =>
+        {
+            Show([], null, ModelsView.Files);
+            downloadsPreview = [new() { Repository = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", Variant = "Q4_K_M", Format = "GGUF", State = "Downloading", Files = [new("a", (long)(18 * GiB), "", true)], Received = (long)(7.4 * GiB), BytesPerSecond = 61e6, LastByteAt = DateTimeOffset.UtcNow }];
+            libraryFiles = [.. files, new("nomic-embed-text", Path.Combine(added, "nomic-embed-text-Q8_0.gguf"), "", "GGUF", "Embeddings", (long)(.14 * GiB), "Turns text into numbers for search. It can’t chat or write code.") { FileType = "Q8_0" }];
+            ModelsChanged?.Invoke();
+        }));
+        extraCaptures.Add(("models-engine", () =>
+        {
+            var s = Served(ink, 65536); serversFound = [(new("Ollama", "http://127.0.0.1:11434/", ["qwen3:8b"]), .1)]; Show([s], s, ModelsView.Engine);
+        }));
+        extraCaptures.Add(("models-engine-update", () => { Show([], null, ModelsView.Engine); SetLlamaNotice(new(13102, 13019, "CUDA", "b13102", new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b13102"), "cuda-12.4")); ModelsChanged?.Invoke(); }));
+
+        // Chat and code share the model in use: the title bar list and the Thinking menu over both.
+        void Over(string page, LocalModel m, int context, Action? then = null) { var s = Served(m, context); Scene([s], s.Profile.Id); Navigate(page); if (page == "Code") captureModelThread?.Invoke(false); else captureModelChat?.Invoke(); ModelsChanged?.Invoke(); UpdateTitleModel(); then?.Invoke(); }
+        extraCaptures.Add(("title-list-chat", () => Over("Chat", ink, 65536, OpenTitleList)));
+        extraCaptures.Add(("title-list-code", () => Over("Code", coder, 16384, OpenTitleList)));
+        extraCaptures.Add(("title-list-two", () => { Over("Chat", lfm, 32768); loadedPreview = [Served(lfm, 32768), Served(ocr, 16384)]; ModelsChanged?.Invoke(); OpenTitleList(); }));
+        extraCaptures.Add(("chat-thinking", () => Over("Chat", ink, 65536, () => captureThinking?.Invoke(false))));
+        extraCaptures.Add(("code-thinking", () => Over("Code", ink, 65536, () => captureThinking?.Invoke(true))));
+        extraCaptures.Add(("code-images", () => { Over("Code", coder, 16384); captureModelThread?.Invoke(true); }));
+        extraCaptures.Add(("code-images-loading", () => { Over("Code", coder, 16384); loadingModel = ink.Path; modelLoad = new(); captureModelThread?.Invoke(true); ModelsChanged?.Invoke(); }));
+    }
+    /// <summary>Set by the code and chat pages for the captures above: the sample thread (with the images card), the sample
+    /// chat, and opening the Thinking menu (true for code).</summary>
+    Action<bool>? captureModelThread; Action? captureModelChat; Action<bool>? captureThinking;
+}

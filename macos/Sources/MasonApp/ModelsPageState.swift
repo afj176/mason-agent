@@ -2,13 +2,12 @@ import AppKit
 import Foundation
 import MasonCore
 
-// The Models page's state and actions (docs/design/models-page.md). The engine decisions are in MasonCore's
-// ModelsPage.swift and ModelTest.swift; this file holds what the page remembers while it is open and starts the work.
+// The Models page's state and actions (docs/design/models-page.md). What the card, the lists and the buttons say is
+// decided in MasonCore (ModelCard.swift, ModelRows.swift, ModelsPage.swift); this file holds what the page remembers
+// while the app is open and starts the work.
 
-enum ModelsTab: String, CaseIterable, Identifiable {
-    case inUse = "In use", picks = "Picks for this Mac", library = "Library", discover = "Discover", engines = "Engines"
-    var id: String { rawValue }
-}
+/// The page and the two pages its links open.
+enum ModelsPlace { case card, files, engine }
 
 /// A coding test that is running: which model and what it is doing.
 struct RunningTest: Equatable {
@@ -47,110 +46,149 @@ struct FailedDownload: Identifiable {
     var id: String { download.repository.id + "/" + download.build.file }
 }
 
-/// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
-struct FinishedDownload: Equatable {
-    let name: String
-    let path: String
-    let at: Date
-}
-
 final class ModelsPage: ObservableObject {
-    @Published var setupPath: String?
-    @Published var rememberSetup = true
-    @Published var draftCache: CachePlan?
-    @Published var draftContext: Int?
-    @Published var draftGPU: Bool?
-    @Published var draftThinking: ModelThinking?
-    @Published var review: RunningDownload?
-    @Published var tab: ModelsTab = .inUse
-    // In use
+    @Published var place = ModelsPlace.card
+
+    // The card
+    /// The file chosen in the dropdown; nil shows the model in use.
+    @Published var selected: String?
+    /// Settings changed on the card and not loaded yet, per file.
+    @Published private(set) var drafts: [String: CardSetup] = [:]
+    /// What each file last ran with, or what Mason suggests for it.
+    @Published private(set) var remembered: [String: CardSetup] = [:]
+    /// How the memory is shared now.
+    @Published var memory = CardMemory.now(loaded: [])
+    /// Earlier starts with the settings on the card, for "Ran here before".
+    @Published var history: [String: [FitObservation]] = [:]
+    /// The name of the graphics.
+    @Published var graphics = ""
     @Published var speed: SpeedReading?
     @Published var measuring = false
-    @Published var context: Int?
-    @Published var allLayers = true
-    /// The Thinking select; nil until the user changes it, then the card reads the mode saved for the model.
-    @Published var thinking: ModelThinking?
-    // Picks
-    @Published var candidates: [PickCandidate] = []
-    @Published var picksBusy: String?
-    @Published var picksRead = false
-    @Published var testing: RunningTest?
-    // Library
-    @Published var filter: LibraryFilter = .all
+    /// The model Mason started last, read when the files are scanned.
+    var last: String?
+
+    // The lists
+    @Published var rows: [ModelRow] = []
+    var rowsTask: Task<Void, Never>?
+    @Published var picking = false
+    @Published var query = ""
+    @Published var imagesOnly = false
+    @Published var hub: [HubRow] = []
+    @Published var hubBusy = false
+    @Published var hubProblem: String?
+    var candidates: [PickCandidate] = []
+
+    // Files and folders
+    @Published var folders: [LibraryFolder] = []
+    @Published var places = LibraryPlaces()
+    /// The chosen row on the left: a folder's path, or "" for All models.
+    @Published var folder = ""
     @Published var filterText = ""
-    @Published var selected: String?
+    /// The file whose details are open.
+    @Published var details: String?
     @Published var lastScan: Date?
     @Published var added = 0
     @Published var removed = 0
     var knownPaths: Set<String>?
-    // Discover
-    @Published var discoverJob = "Any"
-    @Published var includeProjector = true
-    @Published var finished: FinishedDownload?
+    @Published var testing: RunningTest?
+    var testTask: Task<Void, Never>?
+
+    // Downloads
     @Published var paused: [PausedDownload] = []
     @Published var failed: [FailedDownload] = []
-    /// The Downloads list under the header's Downloads button.
-    @Published var downloadsShown = false
     var downloadTask: Task<Void, Never>?
-    var running: RunningDownload?
-    /// The download paused last in this session, so Resume brings back its picture reader and start-after too.
+    @Published var running: RunningDownload?
+    /// The download paused last in this session, so Resume brings back the file that reads images too.
     var lastPaused: RunningDownload?
     /// Set before the running download is stopped: Pause keeps its bytes, Cancel deletes them.
     var stopKeeps = true
-    // Engines
+
+    // The engine
     @Published var connections: [ConnectionRow] = []
     @Published var connectionsRead = false
     @Published var runtimeBuild: String?
 
-    var testTask: Task<Void, Never>?
+    func show(_ place: ModelsPlace) { self.place = place; picking = false }
+
+    /// "Show ones that can": the dropdown with only the models that read images.
+    func showImageModels() { show(.card); query = ""; imagesOnly = true; picking = true }
+
+    /// Picking in the dropdown only selects.
+    func select(_ path: String) { selected = path; picking = false; query = ""; imagesOnly = false; speed = nil }
+
+    func change(_ path: String, to setup: CardSetup) { drafts[path] = setup }
+    func remember(_ path: String, _ setup: CardSetup) { if remembered[path] != setup { remembered[path] = setup } }
+    /// A model loaded: the settings on the card are the ones it runs with.
+    func loaded(_ path: String, setup: CardSetup) { drafts[path] = nil; remembered[path] = setup; speed = nil }
 }
 
 extension AppModel {
-    // MARK: what the page shows
+    // MARK: the card
 
-    func prepareModel(_ item: LocalModel) {
-        modelsPage.selected = nil
-        let page = modelsPage
-        if page.setupPath != item.path {
-            page.draftCache = nil
-            page.draftContext = nil
-            page.draftGPU = nil
-            page.draftThinking = nil
+    /// The file the card is about: the one picked, else the one loading or in use, else the last one used.
+    var cardModel: LocalModel? {
+        func file(_ path: String?) -> LocalModel? {
+            guard let path, memoryProfiles[path] != nil else { return nil }
+            return localModels.first { $0.path == path }
         }
-        page.setupPath = item.path == server?.model.path ? nil : item.path
-        page.tab = .inUse
+        return file(modelsPage.selected) ?? file(startingAlongside ? nil : startingPath) ?? server?.model ?? file(modelsPage.last)
+            ?? localModels.first { memoryProfiles[$0.path] != nil }
     }
 
-    /// The library rows: every file but companion files, with its job.
-    var libraryRows: [(model: LocalModel, job: LibraryJob)] {
-        localModels.compactMap { item in LibraryJobs.job(item, declared: fileDeclarations[item.path]).map { (model: item, job: $0) } }
+    func profile(of item: LocalModel) -> ModelMemoryProfile { memoryProfiles[item.path] ?? ModelMemory.read(item) }
+
+    /// What a model loads with when nothing was changed: what it last ran with, else what fits.
+    func rememberedSetup(_ item: LocalModel, alongside: Bool = false) -> CardSetup {
+        let stops = alongside ? [item.path] : [item.path, server?.modelPath].compactMap { $0 }
+        let memory = CardMemory.now(loaded: loaded.servers.map(\.use)).reading(stopping: stops)
+        return CardSetup.chosen(for: item, profile: profile(of: item), memory: memory, preferences: Preferences.load(), home: dataHome)
     }
 
-    /// The model file in use, when Mason started it.
-    var loadedFile: LocalModel? { server?.model }
+    /// The settings on the card.
+    func cardSetup(_ item: LocalModel) -> CardSetup {
+        modelsPage.drafts[item.path] ?? loaded.file(item.path)?.setup ?? modelsPage.remembered[item.path]
+            ?? CardSetup(context: min(16384, profile(of: item).capacity))
+    }
 
-    /// Graphics memory models can use here. A Mac shares its memory: this is the share Mason keeps for a model.
-    var graphicsBytes: Int64 { MemoryFit.budgetBytes }
-    var memoryBytes: Int64 { Int64(ProcessInfo.processInfo.physicalMemory) }
+    func changeSetup(_ item: LocalModel, _ change: (inout CardSetup) -> Void) {
+        var setup = cardSetup(item)
+        change(&setup)
+        modelsPage.change(item.path, to: setup)
+    }
 
-    /// Measured speeds of files here, for "about <n> tok/s".
-    var measuredSpeeds: [(bytes: Int64, tokensPerSecond: Double)] {
-        let records = ModelRecords.load(home: dataHome).models
-        var speeds: [(bytes: Int64, tokensPerSecond: Double)] = []
-        for item in localModels {
-            if let test = records[ModelRecords.key(file: item.path)]?.jobs.test, test.tokensPerSecond > 0 { speeds.append((bytes: item.bytes, tokensPerSecond: test.tokensPerSecond)) }
+    private func historyKey(_ item: LocalModel, _ setup: CardSetup) -> String { "\(item.path)|\(setup.cpu)|\(setup.cache.kv)|\(setup.cache.layers)" }
+
+    func card(_ item: LocalModel) -> ModelCard {
+        let setup = cardSetup(item)
+        var profile = setup.cache.configured(profile(of: item))
+        profile.observations = modelsPage.history[historyKey(item, setup)] ?? []
+        let inUse: (name: String, path: String?)? = endpoint == nil ? nil : (name: modelName, path: server?.modelPath)
+        return ModelCard(name: item.displayName, path: item.path, setup: setup, running: loaded.file(item.path)?.setup, inUse: inUse,
+                         loading: startingPath == item.path, memory: modelsPage.memory, profile: profile)
+    }
+
+    /// What the card needs from files: the settings remembered for the model, and earlier starts with these settings.
+    func readCard(_ item: LocalModel) async {
+        if loaded.file(item.path) == nil { modelsPage.remember(item.path, rememberedSetup(item)) }
+        let setup = cardSetup(item), key = historyKey(item, setup), runtime = runtimePath, home = dataHome
+        let rows = await Task.detached {
+            FitObservation.read(FitObservation.file(item, runtime: runtime, cpu: setup.cpu, cache: setup.cache, home: home))
+        }.value
+        if modelsPage.history[key] != rows { modelsPage.history[key] = rows }
+    }
+
+    /// A button under the card.
+    func press(_ action: CardAction, _ item: LocalModel) {
+        switch action {
+        case .load, .switchTo: start(item, setup: cardSetup(item))
+        case .loadAlongside: start(item, setup: cardSetup(item), alongside: true)
+        // A loaded model that is not in use is loaded again beside the one that is.
+        case .reload: start(item, setup: cardSetup(item), alongside: server?.modelPath != item.path)
+        case .use: pick(item)
+        case .testSpeed: testSpeed()
+        case .unload: unload(item.path)
         }
-        return speeds
     }
-
-    /// The fit of a library file at 16k context, as the Fits column says it.
-    func libraryFit(_ item: LocalModel) -> FitState? {
-        guard item.startable else { return item.role == .embeddings || item.role == .reranker ? .likelyFits : nil }
-        let profile = memoryProfiles[item.path] ?? ModelMemory.read(item)
-        return ModelMemory.assess(profile, memory: MemoryReading.unified(), context: 16384).state
-    }
-
-    // MARK: In use
 
     /// Test speed: one short reply on the model in use, timed.
     func testSpeed() {
@@ -162,142 +200,160 @@ extension AppModel {
         }
     }
 
-    /// Reload with changes: the model in use again with the context, layers and thinking chosen on the card.
-    func reloadWithChanges() {
-        guard let running = server else { return }
-        let page = modelsPage
-        // Thinking is saved for the model when it starts. Off is a server setting; the others switch per request.
-        start(running.model, context: page.context ?? running.context, cpuOnly: !page.allLayers, thinking: page.thinking, cache: running.cache)
+    // MARK: the lists
+
+    /// Reads the memory and builds every row again, off the main thread.
+    func refreshRows() {
+        let page = modelsPage, uses = loaded.servers.map(\.use)
+        var memory = CardMemory.now(loaded: uses)
+        // While a model loads its memory is neither measured nor another app's.
+        if startingPath != nil { memory.others = page.memory.others }
+        if page.memory != memory { page.memory = memory }
+        let models = localModels.filter { $0.role != .projector }, declared = fileDeclarations, profiles = memoryProfiles, inUse = server?.modelPath, home = dataHome, shared = memory
+        page.rowsTask?.cancel()
+        page.rowsTask = Task {
+            let rows = await Task.detached { ModelRow.list(models, declared: declared, profiles: profiles, memory: shared, inUse: inUse, home: home) }.value
+            if !Task.isCancelled, page.rows != rows { page.rows = rows }
+        }
+    }
+
+    /// Keeps the numbers current while a list or the page is open.
+    func followMemory() async {
+        while !Task.isCancelled {
+            refreshRows()
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+    }
+
+    func file(_ row: ModelRow) -> LocalModel? { localModels.first { $0.path == row.path } }
+
+    /// What a model may use once the one in use stops.
+    var graphicsBytes: Int64 { modelsPage.memory.free(stopping: [server?.modelPath].compactMap { $0 }) }
+    var memoryBytes: Int64 { modelsPage.memory.physical }
+
+    /// "On Hugging Face" in the dropdown: Mason's picks for this Mac, or what a search finds.
+    func findOnHub() async {
+        let page = modelsPage, text = page.query.trimmingCharacters(in: .whitespacesAndNewlines), home = dataHome
+        page.hubProblem = nil
+        if text.count >= 2 {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+        }
+        page.hubBusy = true
+        var rows: [HubRow] = []
+        var problem: String?
+        if text.count >= 2 {
+            do {
+                let found = try await HubRow.search(text)
+                rows = found.map { HubRow($0, asked: text, graphics: graphicsBytes, memory: memoryBytes) }
+                if rows.isEmpty { problem = "Nothing on Hugging Face matches that." }
+            } catch { problem = "Hugging Face didn't answer. Check your connection." }
+        } else {
+            if page.candidates.isEmpty { page.candidates = await ModelPicks.read(home: home) }
+            let families = ModelPicks.familyRecords(localModels, records: ModelRecords.load(home: home).models)
+            let picks = ModelPicks.choose(page.candidates, graphics: graphicsBytes, memory: memoryBytes, families: families)
+            for pick in picks.prefix(8) {
+                guard let candidate = page.candidates.first(where: { $0.id == pick.repository }) else { continue }
+                rows.append(HubRow(candidate.repository, best: rows.isEmpty, graphics: graphicsBytes, memory: memoryBytes))
+            }
+            if rows.isEmpty { problem = ModelPicks.emptyMessage(page.candidates) }
+        }
+        guard !Task.isCancelled else { return }
+        page.hub = rows
+        page.hubProblem = problem
+        page.hubBusy = false
+    }
+
+    /// The local file of a build, when it is already here.
+    func localFile(for build: HubBuild) -> LocalModel? {
+        let name = URL(fileURLWithPath: build.file).lastPathComponent
+        return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name }
     }
 
     // MARK: the coding test
 
-    /// Runs Mason's coding test on a library model. A model that is not loaded is loaded first; the one in use stays
-    /// in use afterwards.
+    /// Runs Mason's coding test on a model. One that is not loaded is loaded first, in place of the one in use, which
+    /// comes back when the test ends.
     func runCodingTest(_ item: LocalModel) {
-        guard modelsPage.testing == nil, !runWorking, modelBusy == nil, item.startable,
-              LibraryJobs.job(item, declared: fileDeclarations[item.path])?.writesCode == true else { return }
-        modelsPage.testing = RunningTest(path: item.path, step: "Loading \(item.name)")
+        guard modelsPage.testing == nil, !runWorking, modelBusy == nil, memoryProfiles[item.path] != nil else { return }
+        let before = server.map { (model: $0.model, setup: $0.setup) }, connected = server == nil ? endpoint : nil
+        modelsPage.testing = RunningTest(path: item.path, step: "Loading \(item.displayName)")
         let home = dataHome
         modelsPage.testTask = Task {
-            if self.server?.model.path != item.path || self.server?.isRunning != true || self.server?.endpoint.url != self.endpoint?.url {
-                self.start(item)
-                while self.startingPath != nil || self.modelBusy != nil {
-                    if Task.isCancelled { self.modelsPage.testing = nil; return }
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
+            let here = loaded.file(item.path)?.isRunning == true
+            if !here {
+                start(item)
+                let loading = modelTask
+                await withTaskCancellationHandler { () async -> Void in await loading?.value } onCancel: { loading?.cancel() }
             }
-            guard !Task.isCancelled, let server = self.server, server.isRunning, server.model.path == item.path,
-                  server.endpoint.url == self.endpoint?.url, !server.endpoint.isRemote,
-                  let client = try? OpenAIClient(server.endpoint) else {
-                if !Task.isCancelled { self.notice = "Could not start the selected local model. No test result was saved." }
-                self.modelsPage.testing = nil
-                return
+            if !Task.isCancelled {
+                if let running = loaded.file(item.path), running.isRunning, let client = try? OpenAIClient(running.endpoint) {
+                    do {
+                        let report = try await ModelTest.run(model: client, key: ModelRecords.key(file: item.path), name: item.name, home: home) { step in
+                            Task { @MainActor in self.modelsPage.testing?.step = step.text }
+                        }
+                        notice = "Coding test · " + ModelTest.tests(report) + " · " + ModelTest.tools(report)
+                            + (report.failedScenarios.isEmpty ? "" : " · Failed: " + report.failedScenarios.joined(separator: ", "))
+                    } catch is CancellationError {
+                    } catch { if !Task.isCancelled { notice = "The coding test did not finish. \(describe(error))" } }
+                } else { notice = "\(item.displayName) did not start, so no test result was saved." + (modelFailure.map { " " + $0.reason } ?? "") }
             }
-            do {
-                let report = try await ModelTest.run(model: client, key: ModelRecords.key(file: item.path), name: item.name, home: home) { step in
-                    Task { @MainActor in self.modelsPage.testing?.step = step.text }
-                }
-                self.notice = "Coding test · " + ModelTest.tests(report) + " · " + ModelTest.tools(report)
-                    + (report.failedScenarios.isEmpty ? "" : " · Failed: " + report.failedScenarios.joined(separator: ", "))
-            } catch is CancellationError {
-            } catch { self.notice = "The coding test did not finish. \(self.describe(error))" }
-            self.modelsPage.testing = nil
-            self.objectWillChange.send()
+            modelsPage.testing = nil
+            refreshRows()
+            guard !here else { return }
+            if let before { if loaded.file(before.model.path)?.isRunning != true { start(before.model, setup: before.setup) } }
+            else if let connected { use(connected, name: connected.model) }
         }
     }
 
     func cancelCodingTest() { modelsPage.testTask?.cancel() }
 
-    // MARK: Picks
+    // MARK: files and folders
 
-    /// Rank all models against a single memory reading.
-    func picks(budget: Int64) -> [ModelPick] {
-        let families = ModelPicks.familyRecords(localModels, records: ModelRecords.load(home: dataHome).models)
-        return ModelPicks.choose(modelsPage.candidates, graphics: budget, memory: memoryBytes, families: families)
-    }
-
-    /// Reads Mason's picks from Hugging Face (or the copy read within a day); Look again reads them live again.
-    func loadPicks(force: Bool = false) {
-        guard force || !modelsPage.picksRead, modelsPage.picksBusy == nil else { return }
-        modelsPage.picksBusy = "Reading Mason's picks on Hugging Face"
-        let home = dataHome
-        Task {
-            let read = await ModelPicks.read(home: home, force: force) { text in Task { @MainActor in self.modelsPage.picksBusy = text } }
-            self.modelsPage.candidates = read
-            self.modelsPage.picksRead = true
-            self.modelsPage.picksBusy = nil
-        }
-    }
-
-    /// The local file of a pick, when it is already here.
-    func localFile(for build: HubBuild) -> LocalModel? {
-        let name = URL(fileURLWithPath: build.file).lastPathComponent
-        return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name && $0.role != .draft }
-    }
-
-    /// Review either a local setup or a download, including the picture reader.
-    func takePick(_ pick: ModelPick) {
-        if let local = localFile(for: pick.build) { prepareModel(local); return }
-        guard let candidate = modelsPage.candidates.first(where: { $0.id == pick.repository }) else { return }
-        // A repository tagged image-text-to-text brings its projector along (run-fixes.md §4).
-        modelsPage.review = RunningDownload(build: pick.build, repository: candidate.repository, projector: pick.projector)
-    }
-
-    // MARK: Library
-
-    /// Look again: scans the folders and says what changed since the last look.
+    /// Check again: scans the folders and says what changed since the last look.
     func lookAgain() {
         Task { await refreshModels() }
     }
 
-    /// Called after every scan: when it was and what changed.
+    /// Called after every scan: when it was, what changed, and the folders with what they hold.
     func noteScan() {
-        let paths = Set(localModels.map(\.path))
-        if let known = modelsPage.knownPaths {
-            modelsPage.added = paths.subtracting(known).count
-            modelsPage.removed = known.subtracting(paths).count
+        let page = modelsPage, paths = Set(localModels.map(\.path))
+        if let known = page.knownPaths {
+            page.added = paths.subtracting(known).count
+            page.removed = known.subtracting(paths).count
         }
-        modelsPage.knownPaths = paths
-        modelsPage.lastScan = Date()
+        page.knownPaths = paths
+        page.lastScan = Date()
+        page.last = Preferences.load().lastModelPath
+        page.places = LibraryPlaces.load(home: dataHome)
+        page.folders = LibraryFolder.list(localModels, places: page.places)
+        if !page.folders.contains(where: { $0.id == page.folder }) { page.folder = "" }
+        refreshRows()
     }
 
-    /// Add a folder or drive…: its model files are listed where they are, never copied.
-    func addLibraryFolder() {
+    /// Add folder, Stop looking here, the usual places and where downloads go. Files are never moved or copied.
+    func changePlaces(_ action: String, _ value: String) {
+        do { try LibraryPlaces.change(action, value, home: dataHome) } catch { notice = describe(error); return }
+        modelsPage.places = LibraryPlaces.load(home: dataHome)
+        lookAgain()
+    }
+
+    func chooseFolder(_ action: String) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
-        panel.prompt = "Add"
-        panel.message = "Choose a folder or drive with model files. Mason lists them where they are and never copies them."
+        panel.canCreateDirectories = action == "downloads"
+        panel.prompt = action == "downloads" ? "Choose" : "Add"
+        panel.message = action == "downloads" ? "Choose where new downloads go. Models already downloaded stay where they are."
+            : "Choose a folder or drive with model files. Mason lists them where they are and never copies them."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        LibraryPlaces.add(url.path, home: dataHome)
-        lookAgain()
+        changePlaces(action, url.path)
     }
 
-    /// Remove from library: the file stays where it is; Mason stops listing it.
-    func removeFromLibrary(_ item: LocalModel) {
-        LibraryPlaces.hide(item.path, home: dataHome)
-        if modelsPage.selected == item.path { modelsPage.selected = nil }
-        lookAgain()
-    }
+    // MARK: downloads
 
-    /// Use for pages: a model that reads pictures looks at pages while the model in use writes code. A model that
-    /// is running answers at its own address; one that is only a file is loaded first.
-    func useForPages(_ item: LocalModel) {
-        if let running = server, running.model.path == item.path {
-            var roles = Roles.load(home: dataHome)
-            roles.visual = running.endpoint
-            do { try Roles.save(roles, home: dataHome); notice = "\(item.name) looks at pages now." } catch { notice = describe(error) }
-            objectWillChange.send()
-        } else {
-            start(item)
-        }
-    }
-
-    // MARK: Discover and downloads
-
-    /// Downloads a file, with its picture reader first when asked, and verifies each against its published hash.
-    /// The header chip and the downloads strip follow it; when it is done it reads `Ready · Use` for a minute.
-    /// A paused download of the same file continues where it stopped.
+    /// Get: downloads a build, with the file that reads its images first when it has one, and verifies each against its
+    /// published hash. The dropdown and Files and folders follow it. A paused download of the same file continues
+    /// where it stopped.
     func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?) {
         guard download == nil else { return }
         let files = [projector, build].compactMap { $0 }
@@ -327,9 +383,6 @@ extension AppModel {
                 }
                 self.download = nil
                 await self.refreshModels()
-                if let item = self.localFile(for: build) {
-                    self.modelsPage.finished = FinishedDownload(name: name, path: item.path, at: Date())
-                }
             } catch is CancellationError {
                 self.download = nil
                 // Cancel deletes the bytes; Pause keeps them for Resume, also after Mason restarts.
@@ -392,7 +445,7 @@ extension AppModel {
         refreshPausedDownloads()
     }
 
-    /// Where a file of a repository stands in the downloads, for Discover's file table; nil when it is in none.
+    /// Where a file of a repository stands in the downloads, for the dropdown; nil when it is in none.
     func downloadState(of build: HubBuild, in repository: String) -> DownloadJobState? {
         if let running = modelsPage.running, running.holds(build, of: repository), let download { return .running(fraction: download.fraction) }
         if modelsPage.failed.contains(where: { $0.download.holds(build, of: repository) }) { return .attention }
@@ -401,7 +454,7 @@ extension AppModel {
     }
 
     /// Reads the paused downloads in Mason's model folder; the one running and those that need attention are not
-    /// among them. A finished download whose file is gone from the Library is forgotten.
+    /// among them.
     func refreshPausedDownloads() {
         var skipped = Set(modelsPage.running?.targets.map(\.path) ?? [])
         for failed in modelsPage.failed { skipped.formUnion(failed.download.targets.map(\.path)) }
@@ -409,12 +462,7 @@ extension AppModel {
             .map { PausedDownload(download: $0.download, target: $0.target, received: $0.received) }
     }
 
-    /// Drops a finished download whose file is no longer in the Library (moved to the Trash, removed, deleted).
-    func forgetGoneDownloads() {
-        if let finished = modelsPage.finished, !localModels.contains(where: { $0.path == finished.path }) { modelsPage.finished = nil }
-    }
-
-    // MARK: Engines
+    // MARK: the engine
 
     func readConnections() {
         let home = dataHome
@@ -429,7 +477,7 @@ extension AppModel {
         do { try Connections.add(text, home: dataHome); readConnections() } catch { notice = describe(error) }
     }
 
-    /// Use for code: the first model a connection serves becomes the one in use.
+    /// Use: the first model a connection serves becomes the one in use.
     func useConnection(_ row: ConnectionRow) {
         guard let first = row.models.first else { return }
         use(ModelEndpoint(url: "http://" + row.address + "/", model: first), name: first)

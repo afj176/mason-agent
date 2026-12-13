@@ -294,7 +294,6 @@ final class DownloadResumeTests: XCTestCase {
 
     func testPausedWords() {
         XCTAssertEqual(PartialDownloads.pausedLine(received: 3_435_973_837, total: 18_575_754_035), "Paused · 3.2 of 17.3 GB")
-        XCTAssertEqual(ModelsWords.pausedChip("Qwen3 Coder Q4_K_M", fraction: 0.42), "Paused Qwen3 Coder Q4_K_M · 42%")
         XCTAssertEqual([ModelsWords.pause, ModelsWords.resume, ModelsWords.cancel], ["Pause", "Resume", "Cancel"])
         XCTAssertEqual(Downloader.contentRange("bytes 100-299/300")?.start, 100)
         XCTAssertEqual(Downloader.contentRange("bytes 100-299/300")?.total, 300)
@@ -303,12 +302,12 @@ final class DownloadResumeTests: XCTestCase {
     }
 }
 
-/// Thinking "On for planning only": thinking on Mason's planning calls, not on tool-call steps, switched per request.
+/// Auto in code: thinking on Mason's planning calls, not on tool-call steps, switched per request. The choices are the session's.
 final class ModelThinkingTests: XCTestCase {
-    func client(_ thinking: ModelThinking?) throws -> OpenAIClient {
+    func client(toPlan: Bool) throws -> OpenAIClient {
         let client = try OpenAIClient(ModelEndpoint(url: "http://127.0.0.1:18399/", model: "mason-test"))
         client.extraBody = [:]
-        client.thinking = thinking
+        client.thinksToPlan = toPlan
         return client
     }
     let planning = [ChatMessage(role: "system", content: "s"), ChatMessage(role: "user", content: "Add a button")]
@@ -319,8 +318,8 @@ final class ModelThinkingTests: XCTestCase {
 
     func kwargs(_ body: [String: Any]) -> [String: Any]? { body["chat_template_kwargs"] as? [String: Any] }
 
-    func testPlanningOnlyThinksOnPlanningCallsAndNotOnToolSteps() throws {
-        let model = try client(.planning)
+    func testAutoThinksOnPlanningCallsAndNotOnToolSteps() throws {
+        let model = try client(toPlan: true)
         XCTAssertEqual(kwargs(model.requestBody(messages: planning, tools: []))?["enable_thinking"] as? Bool, true)
         XCTAssertEqual(kwargs(model.requestBody(messages: toolStep, tools: []))?["enable_thinking"] as? Bool, false)
         // A hand-back after a failed check is a planning call again.
@@ -329,62 +328,40 @@ final class ModelThinkingTests: XCTestCase {
         // The body is valid JSON as sent.
         let data = try JSONSerialization.data(withJSONObject: model.requestBody(messages: toolStep, tools: []))
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains(#""chat_template_kwargs":{"enable_thinking":false}"#))
+        // With tools offered the switch is the same on every step, so the cached prompt stays the same.
+        let first = model.requestBody(messages: planning, tools: Agent.tools), later = model.requestBody(messages: toolStep, tools: Agent.tools)
+        XCTAssertEqual(kwargs(first)?["enable_thinking"] as? Bool, false)
+        XCTAssertEqual(kwargs(later)?["enable_thinking"] as? Bool, false)
     }
 
-    func testOnAndOffSendNoSwitch() throws {
-        for mode in [ModelThinking.on, .off, nil] {
-            let model = try client(mode)
-            XCTAssertNil(kwargs(model.requestBody(messages: toolStep, tools: [])), "\(String(describing: mode))")
-        }
+    func testAModelThatDoesNotSayItThinksGetsNoSwitch() throws {
+        XCTAssertNil(kwargs(try client(toPlan: false).requestBody(messages: toolStep, tools: [])))
     }
 
-    func testASessionReasoningLevelWins() throws {
-        let model = try client(.planning)
+    func testAChosenLevelWins() throws {
+        let model = try client(toPlan: true)
         for (name, value) in Chat.reasoningBody("high") { model.extraBody[name] = value }
         XCTAssertEqual(kwargs(model.requestBody(messages: toolStep, tools: []))?["enable_thinking"] as? Bool, true)
         // Other template switches the caller set stay beside the thinking switch.
-        let other = try client(.planning)
+        let other = try client(toPlan: true)
         other.extraBody["chat_template_kwargs"] = ["reasoning_effort": "low"]
         let sent = kwargs(other.requestBody(messages: toolStep, tools: []))
         XCTAssertEqual(sent?["enable_thinking"] as? Bool, false)
         XCTAssertEqual(sent?["reasoning_effort"] as? String, "low")
     }
 
-    func testServerArgumentsPerMode() {
-        XCTAssertEqual(ModelServer.serverThinkingArguments(.off), ["--reasoning-budget", "0"])
-        XCTAssertEqual(ModelServer.serverThinkingArguments(.planning), [], "planning only starts with thinking available")
-        XCTAssertEqual(ModelServer.serverThinkingArguments(.on), [])
-        XCTAssertTrue(ModelThinking.needsRestart(from: .off, to: .planning))
-        XCTAssertTrue(ModelThinking.needsRestart(from: .on, to: .off))
-        XCTAssertFalse(ModelThinking.needsRestart(from: .on, to: .planning))
-    }
-
-    func testSavedPerModel() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-thinking-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: home) }
-        XCTAssertEqual(ModelThinking.saved(file: "/models/a.gguf", home: home), .on)
-        try ModelThinking.save(.planning, file: "/models/a.gguf", home: home)
-        try ModelThinking.save(.off, file: "/models/B.gguf", home: home)
-        XCTAssertEqual(ModelThinking.saved(file: "/models/a.gguf", home: home), .planning)
-        XCTAssertEqual(ModelThinking.saved(file: "/models/B.gguf", home: home), .off)
-        XCTAssertEqual(ModelThinking.saved(file: "/other/a.gguf", home: home), .on, "kept per file")
-        let file = try JSONSerialization.jsonObject(with: Data(contentsOf: home.appendingPathComponent("model-thinking.json"))) as? [String: String]
-        XCTAssertEqual(file, ["/models/a.gguf": "planning", "/models/B.gguf": "off"])
-        try ModelThinking.save(.on, file: "/models/a.gguf", home: home)
-        XCTAssertEqual(ModelThinking.saved(file: "/models/a.gguf", home: home), .on)
-        // A server Mason started is found by its address.
-        let endpoint = ModelEndpoint(url: "http://127.0.0.1:18311/", model: "mason-abc")
-        XCTAssertNil(ModelThinking.saved(endpoint: endpoint, home: home))
-        ModelKeys.register(endpoint, file: "/models/B.gguf", home: home)
-        XCTAssertEqual(ModelThinking.saved(endpoint: endpoint, home: home), .off)
-    }
-
-    func testWords() {
-        XCTAssertEqual(ModelsWords.thinkingChoices, ["Off", "On for planning only", "On"])
-        XCTAssertEqual(ModelThinking(words: "planning"), .planning)
-        XCTAssertEqual(ModelThinking(words: "On for planning only"), .planning)
-        XCTAssertEqual(ModelThinking(words: "OFF"), .off)
-        XCTAssertNil(ModelThinking(words: "maybe"))
-        XCTAssertEqual(ModelThinking.planning.hint, "Faster edits, careful plans")
+    func testLevelsReadWhatEarlierVersionsSaved() {
+        XCTAssertEqual(["default", "max", "off", "low", "medium", "high", "none", "auto", "strange"].map(ThinkingLevel.init(saved:)), [.auto, .high, .off, .low, .medium, .high, .off, .auto, .auto])
+        XCTAssertEqual(ThinkingLevel(saved: nil), .auto)
+        XCTAssertNil(ThinkingLevel.auto.saved, "Auto saves nothing")
+        XCTAssertEqual(ThinkingLevel.high.saved, "high")
+        XCTAssertEqual(ThinkingLevel(typed: " MAX "), .high)
+        XCTAssertEqual(ThinkingLevel(typed: "default"), .auto)
+        XCTAssertNil(ThinkingLevel(typed: "planning"))
+        XCTAssertEqual(ThinkingLevel.auto.chip, "Thinking: Auto")
+        XCTAssertEqual(ThinkingLevel.auto.hint(code: true), "Thinks to plan, skips it on small steps")
+        XCTAssertEqual(ThinkingLevel.auto.hint(code: false), "Lets the model decide")
+        XCTAssertTrue(Chat.reasoningBody("default").isEmpty)
+        XCTAssertEqual(Chat.reasoningBody("max")["thinking_budget_tokens"] as? Int, 8192)
     }
 }

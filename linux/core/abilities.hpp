@@ -30,6 +30,8 @@ struct DeclaredAbilities {
     std::string source;
     /// The model reads images: declared by its server, or through a companion file beside it.
     bool reads_images() const { return vision.value_or(false) || (companion && !vision.has_value()); }
+    /// The model thinks before it answers: its chat template or server says so.
+    bool thinks() const { return reasons || !reasoning.empty(); }
     /// Some ability or size was declared by the model or its server.
     bool any() const;
 };
@@ -105,7 +107,7 @@ std::string key_of_file(const std::string& path);
 void register_server(const ModelEndpoint& endpoint, const std::string& path);
 /// The record key for a model reached at this endpoint: the file's key when Mason started it, else "endpoint|model id".
 std::string key_for(const ModelEndpoint& endpoint);
-/// The record key for whatever is behind a chat model, through role wrappers; its name in lower case when it has no endpoint.
+/// The record key for whatever is behind a chat model, through wrappers; its name in lower case when it has no endpoint.
 std::string key_for(ChatModel& model);
 
 }  // namespace abilities
@@ -175,14 +177,6 @@ void record_helper(const fs::path& home, const std::string& key, const std::stri
 /// Records a server start at a context size: whether it started, why not, and the memory it took when known.
 void record_start(const fs::path& home, const std::string& key, const std::string& name, int context, bool started, const std::string& error, std::optional<double> memory_gib);
 
-/// A job a model can take, and where it stands for this model.
-struct JobState {
-    std::string job;    ///< "Coding agent", "Visual checks", "Computer use"
-    bool possible = false;
-    std::string state;  ///< "Not declared", "Declared · not tried yet", "Works through Mason's action format", or the record
-};
-std::vector<JobState> jobs(const DeclaredAbilities& declared, const ModelRecord* record);
-
 /// A row of the track record: a label, what it says, and the share for a bar when there is one.
 struct TrackRow {
     std::string label, value;
@@ -191,30 +185,6 @@ struct TrackRow {
 /// "Track record here · from your last N runs", or the empty-record line.
 std::string track_heading(const ModelRecord* record);
 std::vector<TrackRow> track(const ModelRecord& record);
-
-/// For the agent readiness panel: per job, the best model by record then declaration, or what is missing.
-struct Readiness {
-    std::string job;      ///< "Coding agent", "Visual checks", "Computer use"
-    std::string best;     ///< The model's name, or empty when none can take the job
-    std::string why;      ///< "Completed 3 of 4 runs", "Declared · not tried yet"
-    std::string missing;  ///< "No model that reads images", when no model can take the job
-};
-/// The search that finds GGUF models whose card declares image input, for the Discover link.
-constexpr const char* kImageSearch = "task:image-text-to-text";
-std::vector<Readiness> readiness(const std::vector<LocalModel>& models, const fs::path& home = data_home());
-/// Models whose card declares a specialty other than coding, as "name · Card: OCR"; they are not counted as ready for coding.
-std::vector<std::string> specialties(const std::vector<LocalModel>& models, const fs::path& home = data_home());
-
-/// A model that reads images, for the choice offered when computer use or visual checks are turned on.
-struct ImageCandidate {
-    LocalModel model;
-    std::string state;  ///< Its record for the job, or "not tried for this yet"
-};
-/// "<model> doesn't read images (its model file says text only). Computer use and visual checks need a model that does."
-/// Empty when the model declares image input.
-std::string image_warning(const std::string& name, const DeclaredAbilities& declared);
-/// The models here that declare image input, each with its record for `job` ("visual" or "computerUse").
-std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, const std::string& job, const fs::path& home = data_home());
 
 /// The context to suggest: the largest size of at least 16K that fits, up to 128K (kSuggestedContextCap), else 0.
 int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits);

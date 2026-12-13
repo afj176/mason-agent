@@ -168,26 +168,6 @@ std::string icon_of(const std::string& app_id);
 /// This computer's driver: X11 or Wayland as the session is, or null when this build has neither.
 std::shared_ptr<Driver> system();
 
-/// What looks at a screenshot for a model that does not read images (§1, C13): the Visual verifier role.
-class Seer {
-public:
-    virtual ~Seer() = default;
-    virtual std::string describe(const std::string& png, int width, int height, const CancelToken& cancel) = 0;
-    /// The point of `target` in the picture, or nothing when it is not there.
-    virtual std::optional<std::pair<int, int>> locate(const std::string& png, int width, int height, const std::string& target, const CancelToken& cancel) = 0;
-};
-/// A model asked over the chat completions API with JSON-schema decoding (§5).
-class ModelSeer : public Seer {
-public:
-    explicit ModelSeer(ModelEndpoint endpoint) : endpoint_(std::move(endpoint)) {}
-    std::string describe(const std::string& png, int width, int height, const CancelToken& cancel) override;
-    std::optional<std::pair<int, int>> locate(const std::string& png, int width, int height, const std::string& target, const CancelToken& cancel) override;
-
-private:
-    json ask(const std::string& png, const std::string& prompt, const json& schema, const CancelToken& cancel);
-    ModelEndpoint endpoint_;
-};
-
 /// Key names the same on every platform (§1): "ctrl+s" → {"Control_L", "s"}; on Linux cmd is Ctrl.
 std::vector<std::string> keysyms(const std::string& chord);
 /// "ctrl+s" → "Ctrl+S" for the step line.
@@ -236,9 +216,8 @@ public:
     Run(const Run&) = delete;
     Run& operator=(const Run&) = delete;
 
-    /// Runs a `computer` call. `plan` allows only looking; `images` says whether the model reads pictures; `seer`
-    /// describes pictures and finds `target`s for a model that does not.
-    Outcome computer(const json& arguments, bool plan, bool images, Seer* seer, const CancelToken& cancel);
+    /// Runs a `computer` call. `plan` allows only looking; `images` says whether the model reads pictures.
+    Outcome computer(const json& arguments, bool plan, bool images, const CancelToken& cancel);
     /// app_find: controls with their centres in screenshot pixels.
     std::string find(const json& arguments, const std::string& session_unused = "");
     /// app_act: press or set a control from the latest app_find. Returns the step line in `step`.

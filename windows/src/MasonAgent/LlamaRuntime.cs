@@ -103,9 +103,6 @@ public static partial class LlamaRuntime
     public static LlamaRelease? Pick(IEnumerable<LlamaRelease> releases, string backend) =>
         releases.Where(r => !r.Prerelease && r.For(backend) != null).OrderByDescending(r => r.Build).FirstOrDefault();
 
-    /// <summary>True only when both builds are known and the release is newer. An unknown build is never "outdated".</summary>
-    public static bool Outdated(int? current, LlamaRelease? latest) => current is { } build && latest != null && latest.Build > build;
-
     /// <summary>A build in Mason's own runtimes folder; only these get update notices and "Update and load".</summary>
     public static bool IsManaged(string? server)
     {

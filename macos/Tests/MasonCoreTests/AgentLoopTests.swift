@@ -54,13 +54,12 @@ final class AgentLoopTests: XCTestCase {
     func testFindingsHandTheWorkBackAtMostOnce() async throws {
         // Two findings in a row: only the first hands the work back; the second answer is final.
         var (store, session) = try newSession()
-        let model = ScriptedModel([call("write_file", ["path": "a.txt", "content": "one"]), ModelReply(text: "Done."),
-                                   call("write_file", ["path": "a.txt", "content": "two"]), ModelReply(text: "Done again.")])
+        let model = ScriptedModel([call("write_file", ["path": "a.json", "content": "{one"]), ModelReply(text: "Done."),
+                                   call("write_file", ["path": "a.json", "content": "{two"]), ModelReply(text: "Done again.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.reviewer = ScriptedModel([ModelReply(text: #"{"comments": [{"path": "a.txt", "line": 1, "quote": "one", "note": "Should say two."}]}"#)])
-        await agent.run(&session, request: "Write a.txt")
+        await agent.run(&session, request: "Write a.json")
         let handed = session.messages.filter { $0.role == "user" && $0.content.hasPrefix("Mason checked your work") }
-        XCTAssertLessThanOrEqual(handed.count, 1, "the findings together hand back at most once")
+        XCTAssertEqual(handed.count, 1, "the findings together hand back at most once")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertTrue(Agent.handBack(["x"]).hasSuffix("Fix what is real, then answer again."))
     }

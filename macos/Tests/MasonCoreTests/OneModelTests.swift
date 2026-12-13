@@ -1,0 +1,341 @@
+import XCTest
+@testable import MasonCore
+
+/// One model for the whole app, several loaded, the card on the Models page and the "can't read images" question
+/// (docs/design/models-page.md).
+final class OneModelTests: XCTestCase {
+    var home: URL!
+    var folder: URL!
+    let gb: Int64 = 1_073_741_824
+
+    override func setUpWithError() throws {
+        home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-one-" + UUID().uuidString)
+        folder = home.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: home) }
+
+    // MARK: loaded models
+
+    final class FakeServer: OwnedServer {
+        let modelPath: String, endpoint: ModelEndpoint
+        var isRunning = true, stops = 0
+        init(_ name: String, port: Int) { modelPath = "/m/\(name).gguf"; endpoint = ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: name) }
+        func stop() { isRunning = false; stops += 1 }
+    }
+
+    func testAPickReplacesTheModelInUseUnlessItGoesAlongside() {
+        let a = FakeServer("a", port: 1), b = FakeServer("b", port: 2), c = FakeServer("c", port: 3)
+        var loaded = LoadedModels<FakeServer>()
+        loaded.makeRoom(for: a.modelPath, inUse: nil); loaded.add(a)
+        loaded.makeRoom(for: b.modelPath, inUse: a.endpoint, alongside: true); loaded.add(b)
+        XCTAssertTrue(a.isRunning && b.isRunning, "alongside keeps both")
+        XCTAssertTrue(loaded.at(a.endpoint) === a && loaded.file(b.modelPath) === b)
+        loaded.makeRoom(for: c.modelPath, inUse: b.endpoint); loaded.add(c)
+        XCTAssertFalse(b.isRunning, "the one in use stops")
+        XCTAssertEqual(loaded.paths, [a.modelPath, c.modelPath], "the other loaded one stays")
+        loaded.stop(c.modelPath)
+        XCTAssertTrue(loaded.next === a, "another loaded model takes over")
+        loaded.stopAll()
+        XCTAssertTrue(loaded.servers.isEmpty && ![a, b, c].contains { $0.isRunning })
+        XCTAssertNil(loaded.next)
+    }
+
+    func testAModelLoadedAlongsideLeavesTheOneInUseInUse() {
+        let a = FakeServer("a", port: 1), b = FakeServer("b", port: 2)
+        var loaded = LoadedModels<FakeServer>()
+        XCTAssertTrue(loaded.takesOver(a.modelPath, inUse: nil, alongside: true), "the only one is used")
+        loaded.add(a)
+        XCTAssertFalse(loaded.takesOver(b.modelPath, inUse: a.endpoint, alongside: true))
+        XCTAssertTrue(loaded.takesOver(b.modelPath, inUse: a.endpoint, alongside: false))
+        XCTAssertTrue(loaded.takesOver(a.modelPath, inUse: a.endpoint, alongside: true), "a reload of the one in use")
+        XCTAssertFalse(loaded.takesOver(b.modelPath, inUse: ModelEndpoint(url: "http://127.0.0.1:1234/", model: "elsewhere"), alongside: true))
+    }
+
+    func testAConnectedModelInUseLeavesTheLoadedOnesAlone() {
+        let a = FakeServer("a", port: 1), b = FakeServer("b", port: 2)
+        var loaded = LoadedModels<FakeServer>()
+        loaded.add(a)
+        loaded.makeRoom(for: b.modelPath, inUse: ModelEndpoint(url: "http://127.0.0.1:1234/", model: "elsewhere")); loaded.add(b)
+        XCTAssertTrue(a.isRunning)
+        XCTAssertNil(loaded.at(ModelEndpoint(url: "http://127.0.0.1:1234/", model: "elsewhere")))
+    }
+
+    func testARunningRequestKeepsItsModelUntilItEnds() {
+        let a = FakeServer("a", port: 1), b = FakeServer("b", port: 2)
+        var loaded = LoadedModels<FakeServer>()
+        loaded.add(a)
+        loaded.makeRoom(for: b.modelPath, inUse: a.endpoint, busy: true); loaded.add(b)
+        XCTAssertTrue(a.isRunning, "the request still uses it")
+        loaded.stop(b.modelPath)
+        XCTAssertNil(loaded.next, "a model about to stop does not take over")
+        loaded.settle()
+        XCTAssertFalse(a.isRunning)
+        // Picked again before the request ended: it stays.
+        let c = FakeServer("c", port: 3), d = FakeServer("d", port: 4)
+        loaded.add(c); loaded.makeRoom(for: d.modelPath, inUse: c.endpoint, busy: true); loaded.add(d)
+        loaded.keep(c.modelPath); loaded.settle()
+        XCTAssertTrue(c.isRunning && d.isRunning)
+    }
+
+    func testLoadingTheSameFileAgainStopsItsOldCopyAndAStoppedServerIsDropped() {
+        let old = FakeServer("a", port: 1), new = FakeServer("a", port: 2)
+        var loaded = LoadedModels<FakeServer>()
+        loaded.add(old)
+        loaded.makeRoom(for: old.modelPath, inUse: nil, alongside: true); loaded.add(new)
+        XCTAssertFalse(old.isRunning)
+        XCTAssertTrue(loaded.file(new.modelPath) === new)
+        new.isRunning = false
+        XCTAssertTrue(loaded.dropStopped().first === new)
+        XCTAssertTrue(loaded.servers.isEmpty)
+    }
+
+    // MARK: settings
+
+    func testRunOnAndContextMemory() {
+        var setup = CardSetup(context: 32768)
+        XCTAssertEqual(setup.runOn, .graphics); XCTAssertEqual(setup.contextMemory, .full)
+        setup.run(on: .split, blocks: 33)
+        XCTAssertEqual(setup.cache.layers, 16, "half the blocks")
+        setup.keep(.smaller)
+        XCTAssertEqual(setup.cache, CachePlan(kv: "q8_0", layers: 16))
+        setup.run(on: .processor, blocks: 33)
+        XCTAssertTrue(setup.cpu); XCTAssertEqual(setup.contextMemory, .full, "the processor keeps the context at full quality")
+        setup.keep(.smallest)
+        XCTAssertEqual(setup.contextMemory, .full)
+        setup.run(on: .graphics, blocks: 33)
+        XCTAssertEqual(setup, CardSetup(context: 32768))
+        var custom = CardSetup(context: 8192, cache: CachePlan(kv: "q4_0", layers: 12))
+        XCTAssertEqual(custom.runOn, .split, "a number of layers from the command line shows as Split")
+        custom.run(on: .split, blocks: 40)
+        XCTAssertEqual(custom.cache.layers, 12, "and is kept")
+        XCTAssertEqual(RunOn.allCases.map(\.name), ["Graphics", "Split", "Processor only"])
+        XCTAssertEqual(ContextMemory.allCases.map(\.name), ["Full quality", "Smaller", "Smallest"])
+    }
+
+    func testTheCardOpensOnTheRememberedSettings() {
+        let model = LocalModel(name: "m-Q4_K_M", path: "/m/m.gguf", bytes: 4 * gb, source: "Test")
+        var preferences = Preferences()
+        preferences.remember(model.path, context: 32768, cpu: false, cache: CachePlan(kv: "q8_0", layers: 12))
+        let memory = MemoryReading(freeBytes: 24e9, totalBytes: 32e9, label: "Unified memory")
+        let chosen = CardSetup.chosen(for: model, profile: profile(), memory: memory, preferences: preferences, home: home)
+        XCTAssertEqual(chosen, CardSetup(context: 32768, cache: CachePlan(kv: "q8_0", layers: 12)))
+        preferences.remember(model.path, context: 999_999_999, cpu: false)
+        XCTAssertNotEqual(CardSetup.chosen(for: model, profile: profile(), memory: memory, preferences: preferences, home: home).context, 999_999_999, "a size it can't hold is not used")
+    }
+
+    // MARK: the card
+
+    /// 8 GB of weights, 0.5 GB of working memory and 128 KB of context for each token: 2 GB at 16K.
+    func profile(max: Int = 131072) -> ModelMemoryProfile {
+        var profile = ModelMemoryProfile(weightBytes: Double(8 * gb), kvBytesPerToken: 131072, workspaceBytes: Double(gb) / 2, maxContext: max)
+        profile.blocks = 32
+        return profile
+    }
+    func card(context: Int = 32768, running: CardSetup? = nil, inUse: (String, String?)? = nil, others: Int64 = 3, loaded: [LoadedUse] = [], loading: Bool = false) -> ModelCard {
+        ModelCard(name: "Qwen", path: "/m/q.gguf", setup: CardSetup(context: context), running: running, inUse: inUse.map { (name: $0.0, path: $0.1) }, loading: loading,
+                  memory: CardMemory(ceiling: 24 * gb, physical: 40 * gb, others: others * gb, loaded: loaded), profile: profile())
+    }
+    var gemma: LoadedUse { LoadedUse(path: "/m/g.gguf", name: "Gemma", bytes: 6 * gb) }
+
+    func testTheStateLineAndButtonsOfEveryState() {
+        func say(_ card: ModelCard) -> [String] { [card.stateLine] + card.buttons.map { ($0.primary ? "*" : "") + $0.title } }
+        XCTAssertEqual(say(card()), ["Not loaded", "*Load at 32K"])
+        XCTAssertEqual(say(card(inUse: ("LM Studio model", nil))), ["Not loaded", "*Load at 32K"], "a connected model is not one Mason stops")
+        XCTAssertEqual(say(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma])), ["Not loaded · Gemma is running", "Load alongside", "*Switch to this model"])
+        XCTAssertEqual(say(card(loading: true)), ["Loading"])
+        let running = CardSetup(context: 32768), own = LoadedUse(path: "/m/q.gguf", name: "Qwen", bytes: 12 * gb)
+        XCTAssertEqual(say(card(running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own])), ["Ready", "Test speed", "Unload"])
+        XCTAssertEqual(say(card(context: 65536, running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own])), ["Ready", "*Reload at 64K", "Test speed", "Unload"])
+        XCTAssertEqual(say(card(running: running, inUse: ("Gemma", "/m/g.gguf"), loaded: [own, gemma])), ["Loaded · Gemma is in use", "Unload", "*Use this model"])
+        XCTAssertEqual(say(card(context: 16384, running: running, inUse: ("Gemma", "/m/g.gguf"), loaded: [own, gemma])), ["Loaded · Gemma is in use", "Unload", "*Reload at 16K"])
+        XCTAssertEqual(card().remembers, "Mason remembers these for Qwen.")
+    }
+
+    func testTheMemorySentenceAddsUp() {
+        XCTAssertEqual(card().sentence, "If you load it: 12.5 GB for the model and its context, 3.0 GB for other apps, 8.5 GB free.")
+        XCTAssertEqual(card(context: 131072).sentence, "If you load it: 24.5 GB for the model and its context, 3.0 GB for other apps, 3.5 GB more than the graphics can use.")
+        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma]).sentence,
+                       "If you switch, Gemma stops first: 12.5 GB for the model and its context, 3.0 GB for other apps, 8.5 GB free. Both together: 18.5 GB, which fits.")
+        XCTAssertTrue(card(inUse: ("Gemma", "/m/g.gguf"), others: 8, loaded: [gemma]).sentence.hasSuffix("Both together: 18.5 GB, which spills."))
+        let running = CardSetup(context: 32768), own = LoadedUse(path: "/m/q.gguf", name: "Qwen", bytes: 12 * gb)
+        XCTAssertEqual(card(running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own, gemma]).sentence,
+                       "In use: 12.0 GB for the model and its context, 6.0 GB for Gemma, 3.0 GB for other apps, 3.0 GB free.", "what it measured while it runs")
+        XCTAssertTrue(card(context: 16384, running: running, inUse: ("Qwen", "/m/q.gguf"), loaded: [own]).sentence.hasPrefix("If you reload: 10.5 GB"))
+    }
+
+    func testTheBarHoldsEveryPartAndNeverLessThanTheGraphics() {
+        let plain = card()
+        XCTAssertEqual(plain.bar.map(\.label), ["Other apps", "Qwen", "32K context"])
+        XCTAssertEqual(plain.bar.map(\.bytes), [3 * gb, 8 * gb + gb / 2, 4 * gb])
+        XCTAssertFalse(plain.bar.contains(where: \.live), "nothing is loaded yet")
+        XCTAssertEqual(plain.barTotal, 24 * gb)
+        XCTAssertGreaterThan(card(context: 131072).barTotal, 24 * gb)
+        let own = LoadedUse(path: "/m/q.gguf", name: "Qwen", bytes: 12 * gb)
+        let both = card(running: CardSetup(context: 32768), inUse: ("Qwen", "/m/q.gguf"), loaded: [own, gemma])
+        XCTAssertEqual(both.bar.map(\.label), ["Other apps", "Qwen", "32K context", "Gemma"])
+        XCTAssertEqual(both.bar.map(\.live), [false, true, true, true])
+        XCTAssertEqual(card(inUse: ("Gemma", "/m/g.gguf"), loaded: [gemma]).bar.map(\.label), ["Other apps", "Qwen", "32K context"], "the one that stops first is not drawn")
+    }
+
+    func testTheContextTiles() {
+        let tiles = card().tiles
+        XCTAssertEqual(tiles.map(\.label), ["16K", "32K", "64K", "128K"])
+        XCTAssertEqual(tiles.map(\.need), ["10.5 GB", "12.5 GB", "16.5 GB", "24.5 GB"])
+        XCTAssertEqual(tiles[3].words, "Spills 3.5 GB")
+        XCTAssertEqual(tiles[0].verdict, .fits)
+        XCTAssertEqual(tiles.map(\.selected), [false, true, false, false])
+        XCTAssertEqual(ModelCard.sizes(profile(max: 8192)), [8192], "a smaller model offers its own limit")
+        XCTAssertEqual(card(context: 24576).tiles.map(\.label).count, 5, "a size chosen in the command line has its own tile")
+        var ran = card()
+        ran.profile.observations = [FitObservation(tokens: 65536, gib: 15, time: 1)]
+        XCTAssertEqual(ran.tiles.first { $0.tokens == 65536 }?.words, "Ran here before")
+    }
+
+    func testFitWordsInLists() {
+        let memory = CardMemory(ceiling: 24 * gb, physical: 40 * gb, others: 3 * gb, loaded: [gemma])
+        XCTAssertEqual(ContextFit.of(profile(), memory: memory.reading(stopping: [gemma.path])).text, "Up to 64K")
+        let none = ContextFit.of(profile(), memory: MemoryReading(freeBytes: Double(4 * gb), totalBytes: Double(40 * gb), label: ""))
+        XCTAssertEqual(none, ContextFit(text: "Spills at 16K", tone: .spills))
+        let now = CardMemory.now(loaded: [gemma], ceiling: 24 * gb, available: 12 * gb, physical: 40 * gb)
+        XCTAssertEqual(now.others, 6 * gb, "what is neither available nor Mason's")
+        XCTAssertEqual(now.free(stopping: [gemma.path]), 18 * gb)
+        XCTAssertEqual(now.free(stopping: []), 12 * gb)
+    }
+
+    func testTheMarksAndCells() {
+        var declared = DeclaredAbilities(source: "file")
+        XCTAssertEqual(AbilityMarks.of(declared).map(\.text), ["Doesn't say it writes code", "Can't read images"])
+        declared.toolCalls = true; declared.reasoning = true; declared.vision = true
+        XCTAssertEqual(AbilityMarks.of(declared).map(\.text), ["Calls tools", "Thinks", "Reads images"])
+        XCTAssertTrue(AbilityMarks.of(declared).allSatisfy(\.has))
+        let chat = LocalModel(name: "a", path: "/a.gguf", bytes: gb, source: "x"), embed = LocalModel(name: "nomic-embed-text", path: "/n.gguf", bytes: gb, source: "x")
+        XCTAssertEqual(CodingTestWords.cell(chat, record: nil), "Not tested")
+        XCTAssertEqual(CodingTestWords.cell(embed, record: nil), "Not for code")
+        XCTAssertNotNil(embed.cannotRun); XCTAssertNil(chat.cannotRun)
+        XCTAssertEqual(LocalModel(name: "Qwen3-Coder-30B-Q4_K_M", path: "/q.gguf", bytes: gb, source: "x").displayName, "Qwen3-Coder-30B")
+    }
+
+    // MARK: files
+
+    func testNoModelFileIsLeftOutAndOllamasAreFound() throws {
+        let store = home.appendingPathComponent("ollama"), digest = String(repeating: "a", count: 64)
+        func put(_ path: String, _ data: Data) throws {
+            let file = store.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        try put("blobs/sha256-" + digest, Data("GGUF".utf8) + Data(count: 2_000_000))
+        try put("manifests/registry.ollama.ai/library/qwen3/8b", Data(#"{"layers": [{"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:\#(digest)"}, {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:../../etc/passwd"}]}"#.utf8))
+        try put("tiny.gguf", Data("GGUF".utf8) + Data(count: 100))
+        let found = ModelLibrary.scan([("Ollama", store)])
+        XCTAssertEqual(Set(found.map(\.name)), ["qwen3:8b", "tiny"])
+        XCTAssertEqual(found.first { $0.name == "qwen3:8b" }?.startable, true)
+        XCTAssertNotNil(found.first { $0.name == "tiny" }?.cannotRun, "listed, with the reason")
+    }
+
+    // MARK: pictures
+
+    func testTheListsHoldEveryFileAndFilterByWords() throws {
+        func file(_ name: String, _ bytes: Int64 = 4_000_000_000) -> LocalModel { LocalModel(name: name, path: "/m/a/\(name).gguf", bytes: bytes, source: "x") }
+        let models = [file("nomic-embed-text-Q8_0"), file("Tiny-Coder-Q4_K_M"), file("Looker-Q5_K_M")]
+        var looks = DeclaredAbilities(source: "file"); looks.vision = true
+        let memory = CardMemory(ceiling: 20 * gb, physical: 32 * gb, others: 0, loaded: [])
+        let rows = ModelRow.list(models, declared: [models[2].path: looks], profiles: [:], memory: memory, inUse: nil, home: home)
+        XCTAssertEqual(rows.map(\.name), ["Tiny-Coder", "Looker", "nomic-embed-text"], "a file Mason can't run stays, last")
+        XCTAssertNotNil(rows[2].why)
+        XCTAssertEqual(rows[2].fit, .none)
+        XCTAssertEqual(rows.map(\.images), ["Doesn't say", "Yes", "Doesn't say"])
+        XCTAssertEqual(ModelRow.matching(rows, "coder q4").map(\.name), ["Tiny-Coder"])
+        XCTAssertEqual(ModelRow.matching(rows, "", imagesOnly: true).map(\.name), ["Looker"])
+        XCTAssertEqual(ModelRow.matching(rows, " ").count, 3)
+    }
+
+    func testAHubRowTakesTheBestFileOrTheOneAskedFor() {
+        func build(_ file: String, _ size: Double) -> HubBuild { HubBuild(file: file, bytes: Int64(size * Double(gb)), sha256: String(repeating: "a", count: 64)) }
+        var declared = DeclaredAbilities(source: "file"); declared.toolCalls = true; declared.reasoning = true; declared.contextTrain = 131072
+        func repository(gated: Bool = false, _ builds: [HubBuild]) -> HubRepository {
+            HubRepository(id: "org/Qwen9-GGUF", revision: "r", license: "", gated: gated, builds: builds, declared: declared)
+        }
+        let files = [build("Qwen9-Q4_K_M.gguf", 8), build("Qwen9-Q8_0.gguf", 60)]
+        let row = HubRow(repository(files), graphics: 16 * gb, memory: 32 * gb)
+        XCTAssertEqual(row.build?.variant, "Q4_K_M")
+        XCTAssertEqual(row.get, "Get · 8.0 GB")
+        XCTAssertTrue(row.line.hasPrefix("Up to ") && row.line.hasSuffix(" · Calls tools, thinks"), row.line)
+        XCTAssertEqual(HubRow(repository(files), best: true, graphics: 16 * gb, memory: 32 * gb).why, "Best fit for this Mac")
+        let asked = HubRow(repository(files), asked: "qwen9 q8_0", graphics: 16 * gb, memory: 32 * gb)
+        XCTAssertEqual(asked.build?.variant, "Q8_0")
+        XCTAssertEqual(asked.fit.text, "Too big for this Mac")
+        XCTAssertNotNil(asked.get, "nothing stops a download that is too big")
+        XCTAssertNil(HubRow(repository(gated: true, files), graphics: 16 * gb, memory: 32 * gb).get)
+        XCTAssertEqual(HubRow(repository([]), graphics: 16 * gb, memory: 32 * gb).line, "No file here that Mason can run")
+        XCTAssertEqual(HubRow.searchText("qwen9 Q8_0"), "qwen9")
+        XCTAssertEqual(HubRow.searchText("Q8_0"), "Q8_0")
+    }
+
+    func testTheEngineLine() {
+        XCTAssertEqual(EngineWords.line(installed: false, build: nil, update: nil, current: false), "llama.cpp is not installed yet")
+        XCTAssertEqual(EngineWords.line(installed: true, build: "b1", update: nil, current: true), "llama.cpp b1 · \(LlamaRuntime.backend) · up to date")
+        XCTAssertEqual(EngineWords.line(installed: true, build: "b1", update: "b2", current: false), "llama.cpp b1 · \(LlamaRuntime.backend) · b2 is out")
+    }
+
+    func testTheCardOffersALoadedModelFirstThenTheOneWithTheMostContext() {
+        func candidate(_ name: String, _ context: Int, fits: Bool = true, loaded: Bool = false) -> ImageCandidate { ImageCandidate(name: name, path: "/" + name, context: context, fits: fits, loaded: loaded) }
+        XCTAssertNil(ImageCandidate.best([candidate("big", 16384, fits: false)]))
+        XCTAssertEqual(ImageCandidate.best([candidate("a", 16384), candidate("b", 65536)])?.name, "b")
+        XCTAssertEqual(ImageCandidate.best([candidate("a", 16384, loaded: true), candidate("b", 65536)])?.name, "a")
+        let card = ImageCard(model: "Qwen", need: .page, suggestion: candidate("Gemma", 65536))
+        XCTAssertEqual([card.title, card.text, card.action], ["Qwen can't read images", "So it can't look at the page. Gemma can, and it fits at 64K.", "Switch model"])
+        let none = ImageCard(model: "Qwen", need: .window, suggestion: nil)
+        XCTAssertEqual([none.text, none.action], ["So it can't look at the window. None of your models that fit reads images.", "Open Models"])
+        XCTAssertEqual(card.question.choices, ["Switch model", "Keep going without"])
+    }
+
+    func testTheRequestCarriesOnWithTheOtherModelAndIsAskedOnce() async throws {
+        let store = try SessionStore(home: home)
+        var session = try store.create(workspace: Workspace(path: folder.path).root.path, permission: .auto)
+        let blind = ScriptedModel([ModelReply(text: "unused")]), other = ScriptedModel([ModelReply(text: "unused")])
+        let agent = Agent(store: store, model: blind, approve: { _ in true }, emit: { _ in })
+        agent.visionPinned = false
+        var asked: [ImageNeed] = []
+        agent.switchForImages = { need in asked.append(need); agent.visionPinned = true; return other }
+        let sees = await agent.seesImages(.page, session: &session)
+        XCTAssertTrue(sees); XCTAssertEqual(asked, [.page])
+        XCTAssertTrue((agent.model as AnyObject) === other, "the rest of the request uses the model that was picked")
+        agent.visionDeclared = false
+        let again = await agent.seesImages(.window, session: &session)
+        XCTAssertFalse(again); XCTAssertEqual(asked, [.page], "asked once per session")
+        // Saved with the session, so it is not asked again after a restart.
+        let saved = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(saved.askedAboutImages, true)
+    }
+
+    func testKeepGoingWithoutAndAnUnattendedRunChangeNothing() async throws {
+        let store = try SessionStore(home: home)
+        var session = try store.create(workspace: Workspace(path: folder.path).root.path, permission: .auto)
+        let agent = Agent(store: store, model: ScriptedModel([]), approve: { _ in true }, emit: { _ in })
+        agent.visionPinned = false
+        var asked = 0
+        agent.switchForImages = { _ in asked += 1; return nil }
+        agent.unattended = true
+        let alone = await agent.seesImages(.page, session: &session)
+        XCTAssertFalse(alone); XCTAssertEqual(asked, 0); XCTAssertNil(session.askedAboutImages, "nobody was there to answer")
+        agent.unattended = false
+        let kept = await agent.seesImages(.page, session: &session)
+        XCTAssertFalse(kept); XCTAssertEqual(asked, 1)
+    }
+
+    // MARK: old files
+
+    func testSessionsAndSettingsFromBeforeStillOpen() throws {
+        let session = Session(workspace: folder.path)
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as! [String: Any]
+        object["reviewStatus"] = "Reviewed"; object["reasoning"] = "max"; object["visualModel"] = ["url": "http://127.0.0.1:1", "model": "v"]
+        let opened = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(ThinkingLevel(saved: opened.reasoning), .high)
+        XCTAssertNil(opened.askedAboutImages)
+        for name in ["roles.json", "embeddings.json", "model-thinking.json"] { try "{}".write(to: home.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+        XCTAssertNoThrow(try SessionStore(home: home))
+        XCTAssertEqual(ModelsWords.oneModel, "Mason uses one model. Pick it with /model.")
+    }
+}

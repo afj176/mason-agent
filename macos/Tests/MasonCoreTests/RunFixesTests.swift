@@ -293,7 +293,7 @@ final class RunFixesTests: XCTestCase {
         try touch(snapshot.appendingPathComponent("mmproj-F32.gguf"))
         try touch(snapshot.appendingPathComponent("mmproj-F16.gguf"))
         XCTAssertEqual(Projector.find(for: weights.path)?.lastPathComponent, "mmproj-F16.gguf", "F16 first")
-        let model = LocalModel(name: "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002", path: weights.path, bytes: 16, source: "Hugging Face")
+        let model = LocalModel(name: "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002", path: weights.path, bytes: 16_000_000, source: "Hugging Face")
         XCTAssertEqual(model.role, .vision, "a model with a projector reads pictures")
         XCTAssertEqual(model.projector?.lastPathComponent, "mmproj-F16.gguf")
         XCTAssertEqual(ModelAbilities.fromFile(model, home: home).vision, true, "its declared abilities show it")
@@ -341,6 +341,28 @@ final class RunFixesTests: XCTestCase {
         let blocked = DesignRender.external(workspace, path: "design/home.html", source: try workspace.read("design/home.html"))
         XCTAssertEqual(blocked, ["https://fonts.googleapis.com/css2?family=Fredoka", "https://cdn.example.com/x.woff2"], "only what leaves this computer; local files are never listed")
         XCTAssertTrue(DesignRender.viewHarness.contains("new URL(x.name).origin === origin"), "the frame's own origin is never blocked")
+    }
+
+    func testAStuckBrowserIsTriedAgainWithACleanProfile() async throws {
+        // Stands in for a browser: the first two runs hang, the next writes the picture and then never exits.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mason-stuck-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let browser = folder.appendingPathComponent("browser"), runs = folder.appendingPathComponent("runs")
+        try """
+            #!/bin/sh
+            for a in "$@"; do case "$a" in --screenshot=*) out="${a#--screenshot=}";; --user-data-dir=*) echo "$a" >> '\(runs.path)';; esac; done
+            if [ "$(wc -l < '\(runs.path)')" -ge 3 ]; then printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\0\\0\\0\\310\\0\\0\\0\\144\\0\\0\\0\\0IEND\\256B`\\202' > "$out"; fi
+            exec sleep 60
+            """.write(to: browser, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: browser.path)
+        let began = Date()
+        let picture = await DesignRender.screenshot(browser: browser.path, address: "http://127.0.0.1/", width: 200, height: 100, scale: 1)
+        XCTAssertEqual(picture.flatMap(DesignRender.pngSize)?.0, 200)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 45, "it does not wait for a browser that already took the picture")
+        let profiles = try String(contentsOf: runs, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(profiles.count, 3)
+        XCTAssertEqual(Set(profiles).count, 3, "each try has its own profile")
     }
 
     func testViewDesignOverflowRegionImportAndDecorationWhenABrowserIsInstalled() async throws {

@@ -96,7 +96,7 @@ public sealed record CodeComputerResult(
 
 /// <summary>One action of computer {actions:[…]} as the model sent it (§11.2).</summary>
 public sealed record CodeComputerAction(string Action, int[]? Coordinate, int[]? StartCoordinate, int[]? Region, string? Modifiers, string? ScrollDirection,
-    int? ScrollAmount, string? Text, int? Repeat, double? Duration, int? Display, string? Target);
+    int? ScrollAmount, string? Text, int? Repeat, double? Duration, int? Display);
 
 /// <summary>Reading, checking and wording computer actions: the same rules on every platform (§1, §11).</summary>
 public static class CodeComputer
@@ -113,7 +113,7 @@ public static class CodeComputer
     /// <summary>Actions that need a point: clicks, drags, moves and scrolls are checked against the app under it.</summary>
     public static bool Pointer(string action) => Clicks.Contains(action) || action is "left_click_drag" or "mouse_move" or "left_mouse_down" or "left_mouse_up" or "scroll";
     public static bool Keyboard(string action) => action is "type" or "key" or "hold_key";
-    static readonly string[] Fields = ["action", "coordinate", "start_coordinate", "region", "modifiers", "scroll_direction", "scroll_amount", "text", "repeat", "duration", "display", "target"];
+    static readonly string[] Fields = ["action", "coordinate", "start_coordinate", "region", "modifiers", "scroll_direction", "scroll_amount", "text", "repeat", "duration", "display"];
 
     /// <summary>The JSON schema of computer {actions} (§11.2).</summary>
     public static object Schema()
@@ -131,7 +131,6 @@ public static class CodeComputer
             ["repeat"] = new { type = "integer", minimum = 1, maximum = 100 },
             ["duration"] = new { type = "number", minimum = 0, maximum = 10 },
             ["display"] = new { type = "integer" },
-            ["target"] = new { type = "string" },
         };
         return new
         {
@@ -185,7 +184,7 @@ public static class CodeComputer
             var direction = Str("scroll_direction");
             if (direction != null && direction is not ("up" or "down" or "left" or "right")) throw new ArgumentException("scroll_direction is up, down, left or right.");
             parsed.Add(new(name, Ints("coordinate", 2), Ints("start_coordinate", 2), Ints("region", 4), Str("modifiers"), direction, Int("scroll_amount", 1, 20),
-                Str("text"), Int("repeat", 1, 100), Seconds(), Int("display", 0, 64), Str("target")));
+                Str("text"), Int("repeat", 1, 100), Seconds(), Int("display", 0, 64)));
         }
         return [.. parsed];
     }
@@ -204,14 +203,13 @@ public static class CodeComputer
             "switch_display" => a.Action + " " + a.Display,
             _ => a.Action + point(a.Coordinate)
         };
-        if (a.Coordinate == null && a.Target is { Length: > 0 } target && Pointer(a.Action)) what += " \"" + target + "\"";
         return what.TrimEnd() + (app is { Length: > 0 } && a.Action is not ("screenshot" or "zoom" or "wait" or "cursor_position" or "switch_display") ? " in " + app : "") + ": " + state + (why is { Length: > 0 } ? (state == CodeComputerStep.Failed ? " — " : " — ") + why : "");
     }
 
     /// <summary>The thread's words for a step that ran (§11.4).</summary>
     public static string Words(CodeComputerAction a, string? app, string? control, (int X, int Y)? at)
     {
-        string where = control is { Length: > 0 } name ? name : at is { } p ? $"at ({p.X}, {p.Y})" : a.Coordinate is { Length: 2 } c ? $"at ({c[0]}, {c[1]})" : a.Target ?? "";
+        string where = control is { Length: > 0 } name ? name : at is { } p ? $"at ({p.X}, {p.Y})" : a.Coordinate is { Length: 2 } c ? $"at ({c[0]}, {c[1]})" : "";
         return a.Action switch
         {
             "screenshot" => "Took a screenshot",

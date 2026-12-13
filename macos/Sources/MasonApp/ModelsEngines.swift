@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import MasonCore
 
-/// M5 · Engines: what runs the model files (llama.cpp, Transformers), the servers already running, and the log.
+/// The Engine page: what runs the model files (llama.cpp, Transformers), the servers already running, and the log.
 struct ModelsEngines: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
@@ -10,25 +10,20 @@ struct ModelsEngines: View {
     @State private var address = "http://127.0.0.1:"
     @State private var python: String?
     @State private var pythonChecked = false
-    @State private var adapter = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if page.setupPath != nil { Button("Return to model setup") { page.tab = .inUse }.buttonStyle(.link) }
+                ModelsBreadcrumb(page: page, title: "Engine")
+                ModelsNotices(shown: nil)
                 engines
                 connections
                 runtimeOutput
             }
-            .padding(.horizontal, 32).padding(.vertical, 24)
+            .padding(.horizontal, 32).padding(.vertical, 22)
         }
         .onAppear { if !page.connectionsRead { model.readConnections() } }
         .task { await checkPython() }
-        .task { adapter = await Task.detached { Gpu.read().adapters.first?.name ?? "" }.value }
-        .task(id: model.runtimePath) {
-            guard let path = model.runtimePath else { page.runtimeBuild = nil; return }
-            page.runtimeBuild = await Task.detached { LlamaRuntime.build(at: path) }.value
-        }
         .sheet(isPresented: $adding) { addSheet }
     }
 
@@ -39,14 +34,14 @@ struct ModelsEngines: View {
 
     // MARK: engines
 
-    /// Models in the library this llama.cpp can't load.
+    /// Models here that this llama.cpp can't load.
     var cannotLoad: [String] {
-        model.localModels.filter { !model.pickState($0).isSelectable }.map { $0.name }
+        model.localModels.filter { !(model.pickStates[$0.path] ?? .selectable).isSelectable }.map { $0.displayName }
     }
 
     var engines: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ModelsSectionTitle(title: "Engines", note: "What runs the model files on this PC")
+            ModelsSectionTitle(title: "Engine", note: "What runs the model files on this Mac")
             VStack(spacing: 0) {
                 llamaRow
                 Rectangle().fill(Brand.seam).frame(height: 1)
@@ -69,7 +64,7 @@ struct ModelsEngines: View {
                     Text(model.runtimePath == nil ? "not installed" : [page.runtimeBuild ?? "installed", LlamaRuntime.backend, where_].joined(separator: " · "))
                         .font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
                 }
-                Text("Runs GGUF files." + (model.runtimePath == nil ? " Install it to load the models in your library." : loads))
+                Text("Runs GGUF files." + (model.runtimePath == nil ? " Install it to load your models." : loads))
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -106,7 +101,7 @@ struct ModelsEngines: View {
         let old = page.runtimeBuild ?? "the current build"
         let new = model.runtimeUpdate?.tag
         return HStack(spacing: 14) {
-            Text("Build for this PC: \(LlamaRuntime.backend)" + (adapter.isEmpty ? "" : " (\(adapter))")).font(.system(size: 12))
+            Text("Build for this Mac: \(LlamaRuntime.backend)" + (page.graphics.isEmpty ? "" : " (\(page.graphics))")).font(.system(size: 12))
             Text("Other choices: none on a Mac").font(.system(size: 12)).foregroundStyle(Brand.muted)
             Spacer()
             if let new { Text("Keeps \(old) until \(new) has answered a test reply").font(.system(size: 12)).foregroundStyle(Brand.muted) }
@@ -134,7 +129,7 @@ struct ModelsEngines: View {
     var connections: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                ModelsSectionTitle(title: "Connections", note: "Model servers already running on this PC. Mason finds the common ones; only this computer can be reached.")
+                ModelsSectionTitle(title: "Connections", note: "Model servers already running on this Mac. Mason finds the common ones; only this computer can be reached.")
                 Spacer()
                 QuietButton(title: ModelsWords.addServer) { adding = true }
             }
@@ -162,8 +157,8 @@ struct ModelsEngines: View {
             Group {
                 if inUse {
                     Text("In use").font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.fitGood)
-                } else if row.action == ModelsWords.useForCode {
-                    QuietButton(title: ModelsWords.useForCode) { model.useConnection(row) }
+                } else if row.action == ModelsWords.use {
+                    QuietButton(title: ModelsWords.use) { model.useConnection(row) }
                 } else if row.action == ModelsWords.showModels {
                     Menu(ModelsWords.showModels) {
                         ForEach(row.models, id: \.self) { name in
@@ -201,7 +196,7 @@ struct ModelsEngines: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Runtime output").font(.system(size: 13, weight: .semibold))
-                Text("What llama.cpp printed while loading and running \(model.loadedFile?.name ?? "the last model"). Kept to the newest 1 MB per model.")
+                Text("What llama.cpp printed while loading and running \(model.server?.model.displayName ?? "the last model"). Kept to the newest 1 MB per model.")
                     .font(.system(size: 12)).foregroundStyle(Brand.muted)
             }
             Spacer()

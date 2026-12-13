@@ -179,13 +179,6 @@ public sealed class HubClient : IDisposable
           Library = String(m, "library_name"), Architecture = architecture, Parameters = Math.Max(Long(gguf, "total"), Long(tensors, "total")), Likes = m.TryGetProperty("likes", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt64() : 0, Gated = gated, Declared = Mason.Code.ModelDeclaration.FromHub(m) };
     }
     static string String(JsonElement e, string key) => e.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
-    /// <summary>Plain-text model card for the inspector. Front matter, HTML, images and link targets are dropped.</summary>
-    public async Task<string> Readme(string id, string revision, CancellationToken ct)
-    {
-        using var response = await Send(FileUrl(id, revision, "README.md"), 0, ct).ConfigureAwait(false);
-        var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        return CardText(text);
-    }
     public static string CardText(string text)
     {
         if (text.Length > 200_000) text = text[..200_000];
@@ -273,11 +266,8 @@ public sealed class HubClient : IDisposable
             var projector = role is AgentRole.Implementer && !ModelsPage.Companion(System.IO.Path.GetFileName(ordered[0].Path)) ? Projector(ordered[0]) : null;
             string note = role switch
             {
-                AgentRole.Projector => "Vision companion file. It is bundled with each chat variant; download it alone only to add vision to weights you already have.",
-                AgentRole.Draft => "Draft model for speculative decoding. Start the main model with this as its draft for faster agent turns.",
-                AgentRole.CodeSearch => "Embeddings model · powers the agent's semantic code search.",
-                AgentRole.Reranker => "Reranker · reorders the agent's code search results.",
-                AgentRole.Adapter => "LoRA adapter · loads on top of its base model.",
+                AgentRole.Projector => "Image reader. It comes with each chat build; download it alone only to add it to weights you already have.",
+                _ when ModelVerdict.CantChat(role) is { } reason => reason,
                 _ => split.Success ? "Every shard is included; llama.cpp loads them from the first file." : "Runs in llama.cpp" + (projector != null ? " with image input (projector " + System.IO.Path.GetFileName(projector.Path) + " included)." : ".")
             };
             variants.Add(new(group.Key.Name + (split.Success ? " (split)" : "") + (projector == null ? "" : " + vision"), "GGUF", projector == null ? ordered : [.. ordered, projector], note) { Role = projector != null ? AgentRole.Vision : role });
