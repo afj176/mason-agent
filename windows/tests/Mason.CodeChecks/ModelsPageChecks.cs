@@ -3,7 +3,7 @@ using Mason;
 using Mason.Code;
 
 /// <summary>
-/// docs/design/models-page.md on Windows, without a window: pick sizing and the three picks, fit sentences, the
+/// docs/design/models-page.md on Windows, without a window: pick sizing and ranked picks, fit sentences, the
 /// Library's job filters and counts, the Discover best fit, the coding test's record in model-records.json (read and
 /// write, same JSON shape on every platform) and the test's score from a recorded run. Nothing reaches the network.
 /// </summary>
@@ -66,9 +66,9 @@ internal static class ModelsPageChecks
 
         // ---- picks ------------------------------------------------------------------------------------------------
         var repo = new[] { Gguf("Q2_K", 12), Gguf("Q3_K_XL", 15.3), Gguf("Q4_K_XL", 21.6), Gguf("Q6_K", 28.9), Gguf("BF16", 70.1) };
-        check(ModelsPage.LargestThatFits(repo, pc)?.Name == "Q4_K_XL" || ModelsPage.LargestThatFits(repo, pc)?.Name == "Q3_K_XL", "the largest quant that fits with 16k is picked");
+        check(ModelsPage.BestFit(repo, pc)?.Name == "Q4_K_XL" || ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "the largest quant that fits with 16k is picked");
         check(ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "BEST FIT is the largest that fits all on the graphics card at 16k");
-        check(ModelsPage.LargestThatFits([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
+        check(ModelsPage.BestFit([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
 
         // ---- Discover's file table: every quant, no prediction heads or projectors as rows ------------------------
         // The shape of unsloth/Qwen3.8-27B-GGUF as Hugging Face's tree API lists it (2026-12-07): quants at the top,
@@ -110,8 +110,8 @@ internal static class ModelsPageChecks
         check(ModelsPage.QueueCell(Job("Downloading")) == "Downloading · 42%" && ModelsPage.QueueCell(Job("Paused")) == "Paused" && ModelsPage.QueueCell(Job("Needs attention")) == "Needs attention"
             && ModelsPage.QueueCell(Job("Ready in library")) == null && ModelsPage.QueueCell(null) == null, "Discover's On this PC cell shows a queued file's state");
         var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
-        check(ModelsPage.LargestThatFits([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
-        check(ModelsPage.LargestThatFits([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
+        check(ModelsPage.BestFit([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
+        check(ModelsPage.BestFit([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
         check(new[] { "Q3_K_M", "UD-Q3_K_XL", "IQ3_M", "Q4_K_M", "IQ4_XS", "Q8_0", "BF16" }.All(n => !ModelsPage.BelowPickFloor(Gguf(n, 1))) &&
               new[] { "IQ3_XXS", "IQ3_XS", "IQ3_S", "TQ1_0", "Q2_K_L" }.All(n => ModelsPage.BelowPickFloor(Gguf(n, 1))), "the pick floor is Q3_K_M / IQ3_M");
         var declared = new ModelDeclaration { ToolCalls = true, Thinks = true };
@@ -122,14 +122,17 @@ internal static class ModelsPageChecks
             ModelsPage.Option("unsloth/Qwen3.8-27B-GGUF", Gguf("Q5_K_M", 19.4), pc, declared),
             ModelsPage.Option("someone/NoTools-GGUF", Gguf("Q4_K_M", 12), pc, new ModelDeclaration { ToolCalls = false }),
         };
-        var (quick, balanced, careful) = ModelsPage.Choose(options);
-        check(balanced?.Repository == "unsloth/Qwen4-35B-A3B-GGUF" && careful?.Repository == "unsloth/Qwen3.8-27B-GGUF" && quick?.Repository == "unsloth/Flash-GGUF", $"picks: quick {quick?.Name}, balanced {balanced?.Name}, careful {careful?.Name}");
-        check(!new[] { quick, balanced, careful }.Any(p => p?.Repository == "someone/NoTools-GGUF"), "a model that doesn't declare tool calls is never a pick");
-        check(balanced!.Name == "Qwen4-35B-A3B" && balanced.Publisher == "unsloth", "a pick's name drops -GGUF");
-        check(ModelsPage.PickButton(balanced, true, false) == "Download and use · 15.3 GB" && ModelsPage.PickButton(quick!, false, false) == "Download · 9.1 GB" && ModelsPage.PickButton(careful!, false, true) == "On this PC · Use", "pick buttons");
+        var ranked = ModelsPage.Choose(options);
+        check(ranked.Length == 4 && !ranked.Last().ToolCalls, "models without tools follow tool-capable models");
+        check(options[1].Name == "Qwen4-35B-A3B" && options[1].Publisher == "unsloth", "a pick's name drops -GGUF");
         check(ModelsPage.Declares(true, true) == "Declares tool calls · thinking", "pick checklist line");
-        check(ModelsPage.Choose([]) == (null, null, null), "no options, no picks");
-        // BALANCED is the most-downloaded fitting one between the smallest and the largest; the user's own family moves up.
+        check(ModelsPage.Choose([]).Length == 0, "no options, no picks");
+        var low = new PcMemory(3.3, 8);
+        var tiny = ModelsPage.Option("a/Tiny", Gguf("Q8_0", .135), low, new ModelDeclaration { TrainContext = 8192 });
+        var shortTask = ModelsPage.Option("b/Short", Gguf("Q4_K_M", 1.9), low, new ModelDeclaration { ToolCalls = true });
+        check(tiny.Room == 8192 && shortTask.Room == 4096 && ModelsPage.Choose([tiny, shortTask]).Length == 2, "short contexts and sub-512 MB chat files are eligible");
+        check(ModelsPage.BestFit([tiny.Variant], new PcMemory(null, 8)) != null && ModelsPage.BestFit([tiny.Variant], new PcMemory(.8, 8)) == null, "CPU fallback respects budget and a busy GPU never overcommits");
+        check(ModelsPage.BestFit([Gguf("F16", 1.9), Gguf("Q8_0", .996), Gguf("Q4_K_M", .75)], low)?.Name == "Q8_0", "Gemma 1B fits at 16k");
         var middle = new[]
         {
             ModelsPage.Option("a/Small-GGUF", Gguf("Q4_K_M", 4), pc, declared) with { Downloads = 10 },
@@ -137,17 +140,17 @@ internal static class ModelsPageChecks
             ModelsPage.Option("a/MidMore-GGUF", Gguf("Q4_K_M", 14), pc, declared) with { Downloads = 900 },
             ModelsPage.Option("a/Large-GGUF", Gguf("Q4_K_M", 19.4), pc, declared) with { Downloads = 5 },
         };
-        check(ModelsPage.Choose(middle) is ({ Name: "Small" }, { Name: "MidMore" }, { Name: "Large" }), "quick is the smallest, careful the largest, balanced the most downloaded in between");
+        check(ModelsPage.Choose(middle)[0].Name == "MidMore", "popular models first");
         middle[1] = middle[1] with { OwnRecord = true };
-        check(ModelsPage.Choose(middle).Balanced?.Name == "MidLess", "the user's own family record moves a pick up for balanced");
-        check(ModelsPage.Choose(middle.Take(1)) is (null, { Name: "Small" }, null) && ModelsPage.Choose([middle[0], middle[3]]) is (null, { Name: "Small" }, { Name: "Large" }), "with one or two that fit, balanced is still filled");
-        // Candidates: the 30 most downloaded updated within 12 months, then only those declaring tool calls.
-        var pickDay = new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        check(ModelsPage.Choose(middle)[0].Name == "MidLess", "the user's own family record moves a pick up");
+        check(ModelsPage.Choose(middle.Take(1)).Length == 1 && ModelsPage.Choose([middle[0], middle[3]]).Length == 2, "one or two matches only");
         HubModel Hub(string id, long downloads, string updated, bool? tools) => new(id, "text-generation", ["gguf"], downloads, updated) { Declared = new ModelDeclaration { ToolCalls = tools } };
         var hubs = Enumerable.Range(0, 35).Select(i => Hub("unsloth/M" + i + "-GGUF", 1000 - i, "2026-10-01T00:00:00Z", i % 2 == 0)).Append(Hub("unsloth/Old-GGUF", 99999, "2025-06-01T00:00:00Z", true)).ToArray();
-        var candidates = ModelsPage.PickCandidates(hubs, pickDay);
-        check(candidates.Length == 15 && candidates.All(c => c.Declared!.ToolCalls == true) && !candidates.Any(c => c.Id == "unsloth/Old-GGUF") && !candidates.Any(c => c.Id == "unsloth/M30-GGUF"), "pick candidates: the 30 most downloaded of the last 12 months, keeping those that declare tool calls");
-        check(ModelsPage.PickQuery("bartowski") == "https://huggingface.co/api/models?author=bartowski&filter=gguf&sort=downloads&direction=-1&limit=20" && ModelsPage.PickPublishers.SequenceEqual(["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]), "picks are read live from the five publishers, never a hand-kept list");
+        var candidates = ModelsPage.PickCandidates(hubs.Append(Hub("p/Tiny", 1, "", null) with { Parameters = 135000000, HasChatTemplate = true })
+            .Append(Hub("p/Gated", 999999, "", true) with { Gated = true }).Append(Hub("p/GLM-OCR", 999999, "", true)));
+        check(candidates.Length == 30 && candidates.Any(c => c.Id == "p/Tiny") && candidates.Any(c => c.Id == "unsloth/Old-GGUF")
+            && !candidates.Any(c => c.Id == "p/Gated" || c.Id == "p/GLM-OCR"), "popular small and stable chat models stay eligible");
+        check(ModelsPage.PickQuery("bartowski") == "https://huggingface.co/api/models?author=bartowski&filter=gguf&sort=downloads&direction=-1&limit=100" && ModelsPage.PickPublishers.SequenceEqual(["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]), "picks are read live from the five publishers, never a hand-kept list");
         var vision = Gguf("Q4_K_M", 9, projector: true);
         check(ModelsPage.Option("x/y-GGUF", vision, pc, declared).PictureReader, "a bundled projector is a picture reader");
 

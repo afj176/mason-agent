@@ -101,24 +101,23 @@ extension CLI {
         Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · /models info NUMBER shows what it declares and its record"))
     }
 
-    /// /models picks: three models sized to this Mac, then how your models do on the coding test.
-    func modelsPicks() async throws {
+    /// /models picks: models ranked to this Mac, then how your models do on the coding test.
+    func modelsPicks(smallest: Bool) async throws {
         let graphics = MemoryFit.budgetBytes, memory = Int64(ProcessInfo.processInfo.physicalMemory)
         let candidates = try await busy("Reading Mason's picks on Hugging Face") { progress in await ModelPicks.read(progress: progress) }
         let local = ModelLibrary.scan()
         let families = ModelPicks.familyRecords(local, records: ModelRecords.load().models)
         let picks = ModelPicks.choose(candidates, graphics: graphics, memory: memory, families: families)
         Term.line()
-        Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "Unified memory · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · graphics memory models can use about \(ModelsWords.gb(graphics))"))
+        Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "Unified memory · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · available for a model about \(ModelsWords.gb(graphics))"))
         Term.line()
         if picks.isEmpty { Term.line(Term.paint(Term.yellow, "  " + ModelPicks.emptyMessage(candidates) + " /models search TEXT looks on Hugging Face.")) }
-        for pick in picks {
+        let displayed = smallest ? picks.sorted { $0.bytes < $1.bytes } : picks
+        for pick in displayed {
             let onThisPC = local.contains { $0.path.hasSuffix("/" + URL(fileURLWithPath: pick.build.file).lastPathComponent) }
-            Term.line(Term.paint(pick.kind == .balanced ? Term.bold : Term.dim, "  " + pick.kind.rawValue) + Term.paint(Term.dim, "  " + pick.purpose))
-            Term.line("  " + Term.paint(Term.bold, pick.name) + Term.paint(Term.dim, "  " + pick.detail))
-            Term.line(Term.paint(pick.fit.green ? Term.green : Term.yellow, "  " + PickSizing.sentence(pick.fit)))
-            Term.line(Term.paint(Term.dim, "  ✓ " + pick.declares + "  " + pick.pictureReader))
-            Term.line(Term.paint(Term.dim, "  " + pick.button(onThisPC: onThisPC) + ": /models download \(pick.repository) " + URL(fileURLWithPath: pick.build.file).lastPathComponent))
+            Term.line("  " + Term.paint(Term.bold, pick.name) + Term.paint(Term.dim, "  " + pick.detail) + (pick == picks.first ? " · TOP PICK" : ""))
+            Term.line(Term.paint(pick.fit.green ? Term.green : Term.yellow, "  About \(ModelsWords.gb(pick.estimatedBytes)) at \(ModelsWords.k(pick.context)) context · " + pick.declares + (pick.projector != nil ? " · Picture reader included" : "")))
+            Term.line(Term.paint(Term.dim, onThisPC ? "  On this Mac · /models library" : "  /models download \(pick.repository) " + URL(fileURLWithPath: pick.build.file).lastPathComponent))
             Term.line()
         }
         Term.line(Term.paint(Term.dim, "  " + ModelsWords.picksFootnote))

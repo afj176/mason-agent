@@ -217,7 +217,7 @@ struct ModelsInUse: View {
                 Text(ModelsWords.noModel).font(.system(size: 20, weight: .semibold))
                 if let best = bestPick {
                     Text("\(best.name) · \(best.detail)").font(.system(size: 13)).foregroundStyle(Brand.muted)
-                    Text(PickSizing.sentence(best.fit)).font(.system(size: 12)).foregroundStyle(best.fit.green ? Brand.fitGood : Brand.fitTight)
+                    Text(best.declares + " · " + ModelsWords.k(best.context) + " context" + (best.context < 16384 ? " · Short tasks only" : "")).font(.system(size: 12)).foregroundStyle(best.fit.green ? Brand.fitGood : Brand.fitTight)
                     AccentButton(title: model.localFile(for: best.build) == nil ? "Review download" : "Set up model") { model.takePick(best) }
                         .disabled(model.download != nil || model.modelBusy != nil)
                 } else if let busy = page.picksBusy {
@@ -234,7 +234,7 @@ struct ModelsInUse: View {
     }
 
     var bestPick: ModelPick? {
-        model.picks.first { $0.kind == .balanced }
+        model.picks(budget: model.graphicsBytes).first
     }
 
     var stateLine: (text: String, color: Color) {

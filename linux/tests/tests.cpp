@@ -6380,8 +6380,8 @@ static void test_models_page_picks() {
         const std::vector<FitRow> rows = fit_rows(profile, 16 * kGiB, machine);
         CHECK(rows.size() == 3 && rows[0].label == "8k" && rows[0].words == "fits" && rows[2].label == "128k" && rows[2].words == "spills to RAM");
     }
-    // The three picks: QUICK the smallest that fits, MOST CAREFUL the largest, BALANCED the most downloaded in between.
-    Candidate a{small, false, ""}, b{mid, true, "qwen3"}, c{big, false, ""};
+    // One ranked list with a single top pick.
+    Candidate a{small, false, "", 10, true}, b{mid, true, "qwen3", 5, true}, c{big, false, "", 1, true};
     Sandbox box;
     const std::string here = (box.base / "Small-Q4_K_M.gguf").string();
     const std::vector<LocalModel> local = {{"Small-Q4_K_M", here, static_cast<int64_t>(4 * kGiB), "test"}, {"Older-Q4_K_M", (box.base / "older.gguf").string(), static_cast<int64_t>(8 * kGiB), "test"}};
@@ -6391,39 +6391,46 @@ static void test_models_page_picks() {
     const std::vector<Pick> picks = choose_picks({c, a, b}, machine, local, {{local[1].path, "qwen3"}}, records, "qwen3", {});
     CHECK(picks.size() == 3);
     if (picks.size() == 3) {
-        CHECK(picks[0].kind == "QUICK" && picks[0].name == "Small" && picks[0].button == "On this PC · Use" && picks[0].local_path == here);
-        CHECK(picks[1].kind == "BALANCED · RECOMMENDED" && picks[1].recommended && picks[1].name == "Mid" && picks[1].publisher == "Qwen" && picks[1].quant == "Q8_0");
-        CHECK(picks[1].purpose == "The best fit for coding on this PC" && picks[1].button == "Download and use · 16.0 GB" && !picks[1].tight);
-        CHECK(picks[1].checklist == (std::vector<std::pair<bool, std::string>>{{true, "Declares tool calls · thinking"}, {true, "Picture reader · 2.0 GB"}, {true, "Same family you use now: 3 of 4 runs finished"}}));
-        CHECK(picks[2].kind == "MOST CAREFUL" && picks[2].button == "Download · 19.0 GB" && picks[2].tight && picks[2].fit == "Just fits · keep the context near 16k");
+        CHECK(picks[1].name == "Small" && picks[1].local_path == here);
+        CHECK(picks[0].recommended && picks[0].name == "Mid" && picks[0].publisher == "Qwen" && picks[0].quant == "Q8_0");
+        CHECK(!picks[0].tight && picks[0].checklist.front().second == "Declares tool calls · thinking");
+        CHECK(picks[0].checklist.back().second == "Same family you use now: 3 of 4 runs finished");
+        CHECK(picks[2].name == "Big" && picks[2].tight && picks[2].fit.find("16k context") != std::string::npos);
         CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
     }
     CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
     {
-        // BALANCED is the most downloaded between the smallest and the largest; a family the user's runs finished with moves up.
+        // A family the user's runs finished with moves up.
         auto sized = [](const std::string& id, double gib) { return HubRepository{id, "main", "", false, {{"M-Q4_K_M.gguf", static_cast<int64_t>(gib * kGiB), ""}}}; };
         Candidate d{sized("unsloth/D-GGUF", 4), false, "", 10}, e{sized("unsloth/E-GGUF", 9), false, "llama", 100}, f{sized("unsloth/F-GGUF", 12), false, "gemma", 300}, g{sized("unsloth/G-GGUF", 19), false, "", 5};
         std::vector<Pick> chosen = choose_picks({g, f, e, d}, machine, {}, {}, {}, "", {});
-        CHECK(chosen.size() == 3 && chosen[0].name == "D" && chosen[1].name == "F" && chosen[2].name == "G");
+        CHECK(chosen.size() == 4 && chosen[0].name == "F" && chosen[3].name == "G");
         const std::vector<LocalModel> mine = {{"Mine", "/m/mine.gguf", 1, "test"}};
         std::map<std::string, ModelRecord> mine_records;
         mine_records["mine.gguf"].coding.runs = 4;
         mine_records["mine.gguf"].coding.completed = 3;
         chosen = choose_picks({g, f, e, d}, machine, mine, {{"/m/mine.gguf", "llama"}}, mine_records, "", {});
-        CHECK(chosen.size() == 3 && chosen[1].name == "E" && chosen[1].checklist.back() == (std::pair<bool, std::string>{true, "Same family as your llama models: 3 of 4 runs finished"}));
+        CHECK(chosen.size() == 4 && chosen[0].name == "E" && chosen[0].checklist.back() == (std::pair<bool, std::string>{true, "Same family as your llama models: 3 of 4 runs finished"}));
         chosen = choose_picks({f, d}, machine, {}, {}, {}, "", {});
-        CHECK(chosen.size() == 2 && chosen[0].kind == "QUICK" && chosen[0].name == "D" && chosen[1].kind == "BALANCED · RECOMMENDED" && chosen[1].name == "F");
+        CHECK(chosen.size() == 2 && chosen[0].recommended && chosen[0].name == "F" && chosen[1].name == "D");
+        Machine low;
+        low.ram_total = 8 * kGiB;
+        low.ram_used = 4.7 * kGiB;
+        Candidate tiny{sized("a/Tiny-GGUF", .135), false, "", 100};
+        tiny.repository.entry = json::parse(R"({"gguf":{"context_length":8192,"chat_template":"{{message}}"}})");
+        Candidate short_model{sized("a/Short-GGUF", 1.9), false, "", 5, true};
+        chosen = choose_picks({tiny, short_model}, low, {}, {}, {}, "", {});
+        CHECK(chosen.size() == 2 && chosen[0].fit.find("4k context") != std::string::npos && chosen[1].fit.find("8k context") != std::string::npos);
+        CHECK(chosen.back().checklist[0].second == "Tool calls not declared");
         // Cached for 24 hours.
         cache_candidates({e, f}, box.home, 1765022400);
         const auto cached = cached_candidates(box.home, 1765022400 + 3600);
         CHECK(cached && cached->size() == 2 && (*cached)[1].repository.id == "unsloth/F-GGUF" && (*cached)[1].downloads == 300 && (*cached)[1].repository.builds.size() == 1 && (*cached)[0].architecture == "llama");
         CHECK(!cached_candidates(box.home, 1765022400 + 25 * 3600));
     }
-    // Candidates are read live: each publisher's GGUF list, the 30 most downloaded changed in the last 12 months, and
-    // of those only the ones whose chat template declares tool calls.
+    // Small, stable chat models remain eligible even in crowded listings.
     const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{% if tools %}{{ tools }}{% endif %}"}})");
-    const json plain_entry = json::parse(R"({"gguf":{"chat_template":"{{ bos_token }}"}})");
-    const std::time_t today = 1765022400;  // 2025-12-06
+    const json plain_entry = json::parse(R"({"gguf":{"total":135000000,"chat_template":"{{ bos_token }}"}})");
     for (const bool crowded : {false, true}) {
         std::vector<std::string> asked, inspected;
         const std::vector<Candidate> found = find_candidates(nullptr, make_cancel(), [&](const std::string& query) {
@@ -6443,14 +6450,14 @@ static void test_models_page_picks() {
         }, [&](const std::string& id) {
             inspected.push_back(id);
             HubRepository repository{id, "main", "", false, {{"Coder-Q4_K_M.gguf", static_cast<int64_t>(5 * kGiB), ""}}};
-            repository.entry = tools_entry;
+            repository.entry = id == "unsloth/Plain-GGUF" ? plain_entry : tools_entry;
             return repository;
-        }, today);
+        });
         CHECK(asked == (std::vector<std::string>{"author:ggml-org", "author:unsloth", "author:bartowski", "author:Qwen", "author:lmstudio-community"}));
         if (!crowded) {
-            CHECK(found.size() == 1 && found[0].repository.id == "unsloth/Coder-GGUF" && found[0].downloads == 500 && inspected == std::vector<std::string>{"unsloth/Coder-GGUF"});
+            CHECK(found.size() == 3 && found[0].repository.id == "unsloth/Plain-GGUF" && !found[0].tools && found[1].repository.id == "unsloth/Old-GGUF");
         } else {
-            CHECK(found.size() == 30 && found[0].repository.id == "lmstudio-community/M34-GGUF" && inspected.size() == 30);
+            CHECK(found.size() == 30 && found[0].repository.id == "unsloth/Plain-GGUF" && inspected.size() == 30);
             CHECK(std::none_of(found.begin(), found.end(), [](const Candidate& item) { return item.repository.id == "unsloth/Coder-GGUF"; }));
         }
     }
@@ -6461,7 +6468,7 @@ static void test_models_page_picks() {
     const std::vector<Fact> facts = result_facts({"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, 2);
     CHECK(facts.size() == 2 && facts[0].text == "tool calls" && facts[0].tone == Tone::Good && facts[1].text == "2 on this PC");
     CHECK(result_facts({"x/y", 1, 0, {}, "text-generation", false, nullptr}, 0)[0].text == "tool calls not declared");
-    CHECK(discover_note(machine) == "Only GGUF releases that fit in 64 GB of memory");
+    CHECK(discover_note(machine) == "All GGUF sizes · About 22.6 GB available for a model");
     // Thinking: planning is decided per request, except in Read only and Ask, where every request is planning.
     CHECK(thinking_for("off", Permission::Auto, false) == "off" && thinking_for("on", Permission::Auto, false) == "on");
     CHECK(thinking_for("planning", Permission::Auto, false) == "planning" && thinking_for("planning", Permission::ReadOnly, true) == "on" && thinking_for("", Permission::Auto, false).empty());

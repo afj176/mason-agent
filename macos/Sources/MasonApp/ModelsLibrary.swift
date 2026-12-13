@@ -126,7 +126,7 @@ struct ModelsLibrary: View {
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 HStack(spacing: 14) {
                     PoseImage(pose: .chooseModel, height: 56)
-                    Text(rows.isEmpty ? "No model files were found. Picks for this PC suggests one that fits." : "No models here have that job.")
+                    Text(rows.isEmpty ? "No model files were found. Picks for this Mac suggests one that fits." : "No models here have that job.")
                         .font(.system(size: 13)).foregroundStyle(Brand.muted)
                 }
                 .padding(16)

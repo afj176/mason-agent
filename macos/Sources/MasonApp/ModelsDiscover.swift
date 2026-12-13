@@ -70,7 +70,7 @@ struct ModelsDiscover: View {
                         .disabled(model.modelBusy != nil)
                 }
                 Spacer()
-                Text(ModelsWords.discoverNote(memoryBytes: model.memoryBytes)).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                Text(ModelsWords.discoverNote(budget: model.graphicsBytes)).font(.system(size: 12)).foregroundStyle(Brand.muted)
             }
         }
     }
@@ -105,7 +105,7 @@ struct ModelsDiscover: View {
         if declared?.reasoning == true { list.append(("thinking", Brand.ink)) }
         if let architecture = declared?.architecture, let names, !names.contains(architecture) { list.append(("needs a newer llama.cpp", Brand.caution)) }
         let here = model.localModels.filter { $0.repository?.lowercased() == result.id.lowercased() && $0.role != .projector && $0.role != .draft }.count
-        if here > 0 { list.append(("\(here) on this PC", Brand.fitGood)) }
+        if here > 0 { list.append(("\(here) on this Mac", Brand.fitGood)) }
         return list
     }
 
@@ -161,7 +161,7 @@ struct RepositoryPanel: View {
 
     var publisher: String { String(repository.id.split(separator: "/").first ?? "") }
     var projector: HubBuild? { ModelPicks.projector(repository.builds) }
-    var best: HubBuild? { PickSizing.bestFit(repository.builds, graphics: model.graphicsBytes) }
+    var extraBytes: Int64 { page.includeProjector ? projector?.bytes ?? 0 : 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -196,13 +196,13 @@ struct RepositoryPanel: View {
         if declared?.toolCalls == true { good.append("tool calls") }
         if declared?.reasoning == true { good.append("thinking") }
         if declared?.vision == true { parts.append("Reads pictures.") }
-        if !good.isEmpty { parts.append("Good for writing code — declares " + good.joined(separator: " and ") + ".") }
-        else if declared?.toolCalls == false { parts.append("Doesn't declare tool calls, so Mason works with it through its action format.") }
+        if !good.isEmpty { parts.append("Declares " + good.joined(separator: " and ") + ".") }
+        if declared?.toolCalls != true && ModelAbilities.specialty(declared) == nil { parts.append("Doesn't declare tool calls, so Mason works with it through its action format.") }
         if declared?.contextTrain != nil { parts.append(ModelAbilities.contextWords(declared!.contextTrain!) + ".") }
         let here = model.localModels.filter { $0.repository?.lowercased() == repository.id.lowercased() && $0.role != .projector && $0.role != .draft }
         for item in here {
             if let coding = ModelRecords.record(ModelRecords.key(file: item.path), home: model.dataHome)?.jobs.coding, coding.runs > 0 {
-                parts.append("Mason's record on this PC: the \(item.quantization.isEmpty ? item.name : item.quantization) file finished \(coding.completed) of \(coding.runs) runs.")
+                parts.append("Mason's record on this Mac: the \(item.quantization.isEmpty ? item.name : item.quantization) file finished \(coding.completed) of \(coding.runs) runs.")
             }
         }
         return parts.joined(separator: " ")
@@ -210,26 +210,27 @@ struct RepositoryPanel: View {
 
     var filesTable: some View {
         let builds = repository.builds.filter { !$0.isProjector }
+        let budget = model.graphicsBytes
+        let best = PickSizing.bestFit(builds, graphics: budget, maxContext: repository.declared?.contextTrain, extraBytes: extraBytes)
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 CapsLabel(text: "FILE").frame(width: 120, alignment: .leading)
                 CapsLabel(text: "SIZE").frame(width: 70, alignment: .leading)
                 Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
-                CapsLabel(text: "ON THIS PC").frame(width: 170, alignment: .trailing)
+                CapsLabel(text: "ON THIS MAC").frame(width: 170, alignment: .trailing)
             }
             .frame(height: 30)
             ForEach(builds, id: \.file) { build in
                 Rectangle().fill(Brand.seam).frame(height: 1)
-                fileRow(build)
+                fileRow(build, budget: budget, isBest: build == best)
             }
         }
     }
 
-    func fileRow(_ build: HubBuild) -> some View {
-        let fit = PickSizing.fit(weights: build.bytes, graphics: model.graphicsBytes, memory: model.memoryBytes, maxContext: repository.declared?.contextTrain)
+    func fileRow(_ build: HubBuild, budget: Int64, isBest: Bool) -> some View {
+        let fit = PickSizing.fit(weights: build.bytes + extraBytes, graphics: budget, memory: model.memoryBytes, maxContext: repository.declared?.contextTrain)
         let here = model.localFile(for: build) != nil
-        let isBest = build == best
-        let withProjector = build.bytes + (page.includeProjector ? projector?.bytes ?? 0 : 0)
+        let withProjector = build.bytes + extraBytes
         let color: Color = fit.green ? Brand.fitGood : fit == .tooLarge ? Brand.fitOver : Brand.fitTight
         return HStack(spacing: 10) {
             Text(build.variant.isEmpty ? URL(fileURLWithPath: build.file).deletingPathExtension().lastPathComponent : build.variant)
@@ -237,7 +238,7 @@ struct RepositoryPanel: View {
             Text(ModelsWords.gb(build.bytes)).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 70, alignment: .leading)
             HStack(spacing: 6) {
                 Text(PickSizing.fileCell(fit, aboutTokensPerSecond: PickSizing.aboutSpeed(bytes: build.bytes, measured: model.measuredSpeeds)))
-                    .font(.system(size: 12)).foregroundStyle(color).lineLimit(1)
+                    .font(.system(size: 12)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
                 if isBest {
                     Text(ModelsWords.bestFit).font(.system(size: 10, weight: .bold)).foregroundStyle(Brand.onAccent)
                         .padding(.horizontal, 6).padding(.vertical, 2).background(Brand.accent, in: Capsule())

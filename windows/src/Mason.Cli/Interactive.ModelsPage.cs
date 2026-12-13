@@ -124,23 +124,23 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one."));
     }
 
-    /// <summary>/models picks: three picks sized to this PC, then the coding test table.</summary>
-    async Task PicksTable()
+    /// <summary>/models picks: ranked picks sized to this PC, then the coding test table.</summary>
+    async Task PicksTable(bool smallest)
     {
         var (rows, pc) = await PageRows();
         using var hub = Hub();
         bool Own(string id) => rows.Any(r => r.Record is { Jobs.Coding.Completed: > 0 } && id.Split('/').Last().StartsWith(ModelsPage.Name(r.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
         var options = (await Busy("Finding models that fit this PC…", (ct, say) => ModelsPage.Picks(hub, host, pc, Own, say, ct))).Select(o => o.Option).ToList();
-        var (quick, balanced, careful) = ModelsPage.Choose(options);
+        var ranked = ModelsPage.Choose(options);
         Term.Line();
-        Term.Line(Term.Paint(Term.Dim, "  THIS PC  ") + (pc.GpuName.Length > 0 ? pc.GpuName : "No graphics card reading") + Term.Paint(Term.Dim, pc.UsableGiB is { } u ? $" · graphics memory models can use about {u:0.0} GB" : ""));
-        foreach (var (label, pick, recommended) in new[] { ("QUICK", quick, false), ("BALANCED · RECOMMENDED", balanced, true), ("MOST CAREFUL", careful, false) })
+        Term.Line(Term.Paint(Term.Dim, "  THIS PC  ") + (pc.GpuName.Length > 0 ? pc.GpuName : "System memory") + Term.Paint(Term.Dim, $" · about {pc.PickBudgetGiB:0.0} GB available for a model"));
+        if (ranked.Length == 0) Term.Line(Term.Paint(Term.Yellow, "  No fitting model found. Try /models search TEXT."));
+        foreach (var pick in smallest ? ranked.OrderBy(p => p.Variant.Bytes).ToArray() : ranked)
         {
             Term.Line();
-            Term.Line("  " + Term.Paint(recommended ? Term.Accent : Term.Dim, label));
-            if (pick == null) { Term.Line(Term.Paint(Term.Dim, "  Nothing else fits this PC.")); continue; }
+            if (pick == ranked[0]) Term.Line("  " + Term.Paint(Term.Accent, "TOP PICK"));
             Term.Line("  " + Term.Paint(Term.Bold, pick.Name) + Term.Paint(Term.Dim, $"  {pick.Publisher} · {QuickSetup.Quant(pick.Variant.Name)} · {ModelsPage.Size(pick.Variant.Bytes)}"));
-            Term.Line("  " + Term.Paint(pick.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, ModelsPage.FitSentence(pick.Fit, pick.Room)) + Term.Paint(Term.Dim, " · " + ModelsPage.Declares(pick.ToolCalls, pick.Thinking) + (pick.PictureReader ? " · picture reader" : "")));
+            Term.Line("  " + Term.Paint(pick.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, pick.Estimate) + Term.Paint(Term.Dim, " · " + ModelsPage.Declares(pick.ToolCalls, pick.Thinking) + (pick.PictureReader ? " · picture reader" : "")));
             Term.Line(Term.Paint(Term.Dim, $"  /models download {pick.Repository} {pick.Variant.Name}"));
         }
         Term.Line();

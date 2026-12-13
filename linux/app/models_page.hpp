@@ -105,6 +105,7 @@ private:
     void job_picker(Gtk::Widget& anchor, const std::string& job);
 
     // ---- M2 Picks ----
+    bool smallest_first_ = false;
     void build_picks(Gtk::Box& body);
     std::vector<models_view::Pick> picks() const;
 
