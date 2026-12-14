@@ -42,7 +42,7 @@ public sealed partial class MainWindow
             Ink.Bar => Mix(ThemePalette.Muted(dark), card, .45),
             Ink.Apps => Mix(ThemePalette.Muted(dark), card, .55),
             Ink.Model => Mix(card, ThemePalette.Accent(dark), dark ? .24 : .3),
-            Ink.ContextInUse => Mix(card, ThemePalette.Accent(dark), dark ? .48 : .38),
+            Ink.ContextInUse => Mix(card, ThemePalette.Accent(dark), dark ? .55 : .5),
             Ink.Context => Mix(card, ThemePalette.Accent(dark), dark ? .12 : .16),
             _ => Mix(ThemePalette.Muted(dark), card, .62)
         };
@@ -195,15 +195,7 @@ public sealed partial class MainWindow
         }
         return flyout;
     }
-    /// <summary>A drop-down with its label above and what the choice does below.</summary>
-    StackPanel Option(string label, (string Name, string Hint)[] options, int selected, Action<int> chosen)
-    {
-        var button = new Button { Height = 32, MinHeight = 32, Padding = new Thickness(11, 0, 11, 0), CornerRadius = new CornerRadius(6), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, IsEnabled = options.Length > 1 };
-        button.Content = Columns("* auto", 8, Txt(options[selected].Name), Sign("\uE70D", 10, Ink.Muted));
-        button.Click += (_, _) => OptionMenu(options, selected, chosen, Math.Max(260, button.ActualWidth - 12)).ShowAt(button);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label + ": " + options[selected].Name);
-        return Down(6, Txt(label, 13, strong: true), button, Txt(options[selected].Hint, 12, Ink.Muted));
-    }
+    static Ink ToneInk(SizeTone tone) => tone switch { SizeTone.Good => Ink.Good, SizeTone.Warn => Ink.Warn, _ => Ink.Muted };
     /// <summary>An icon in one of the page's colours.</summary>
     FontIcon Sign(string glyph, double size, Ink ink) => Painted(Glyph(glyph, size), (g, dark) => g.Foreground = InkBrush(ink, dark));
 

@@ -95,7 +95,6 @@ public sealed record ModelRunDelta
 public static class ModelRecords
 {
     public const string FileName = "model-records.json";
-    public const int AgentMinimumContext = 16384, SuggestedContext = 131072;
     static readonly JsonSerializerOptions Options = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DictionaryKeyPolicy = null, WriteIndented = true };
     static readonly object Gate = new();
 
@@ -357,47 +356,16 @@ public static class ModelRecords
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
 
-/// <summary>B5: which context size to suggest and what to say under each size. Agent minimum 16K; 128K (harness-speed §4) suggested when
-/// it fits, else the largest size of at least 16K that fits. A size the model already ran at shows what happened there.</summary>
+/// <summary>What the terminal says under each context size. Which size is suggested, and what is enough for coding, are
+/// <see cref="ContextSizes"/>'s rules.</summary>
 public static class ContextAdvice
 {
-    public const string TooSmall = "too small for the agent", MeasuredWhenStarted = "memory measured when started";
+    public const string TooSmall = "short chats only", MeasuredWhenStarted = "memory measured when started";
 
-    /// <summary>A size below 16K is usable only when the record shows a run there that did not run out of room.</summary>
-    public static bool Usable(int tokens, ModelRecord? record) =>
-        tokens >= ModelRecords.AgentMinimumContext || record?.At(tokens) is { Runs: > 0 } r && r.RanOutOfRoom < r.Runs;
+    /// <summary>Whether a size is enough for coding sessions (<see cref="ContextSizes.Enough(int, ModelRecord?)"/>).</summary>
+    public static bool Usable(int tokens, ModelRecord? record) => ContextSizes.Enough(tokens, record);
 
-    /// <summary>The size to suggest. <paramref name="fits"/> says whether a size fits in free memory (null: unknown).
-    /// A recorded start at a size counts as fitting; a recorded failure to start as not fitting.</summary>
-    public static (int? Tokens, bool Known) Suggest(IReadOnlyList<int> sizes, Func<int, bool?> fits, ModelRecord? record = null, bool measured = false, Func<int, bool>? exceedsMemory = null)
-    {
-        bool? Fits(int t)
-        {
-            if (exceedsMemory?.Invoke(t) == true) return false;
-            if (record?.At(t) is { } r)
-            {
-                if (r.Runs > 0) return r.RanOutOfRoom < r.Runs;
-                if (r.Starts > r.StartFailures) return true;
-                if (r.Starts > 0 && r.StartFailures == r.Starts) return false;
-            }
-            return fits(t);
-        }
-        var usable = sizes.Where(t => Usable(t, record) && t <= ModelRecords.SuggestedContext).OrderByDescending(t => t).ToArray();
-        // run-fixes.md §3: no estimate for the architecture: the largest size not recorded as failing to start or running
-        // out of room, measured when it starts.
-        if (measured)
-            foreach (var t in usable)
-            {
-                if (record?.At(t) is { Runs: > 0 } ran && ran.RanOutOfRoom == ran.Runs) continue;
-                if (Fits(t) is var known && known != false) return (t, known == true);
-            }
-        foreach (var t in usable) if (Fits(t) == true) return (t, true);
-        // Nothing is known to fit: suggest the smallest size the agent can use and let the start measure it.
-        var floor = usable.Where(t => Fits(t) != false).OrderBy(t => t).FirstOrDefault();
-        return floor > 0 ? (floor, false) : (null, false);
-    }
-
-    /// <summary>What a size shows, in order of preference: the record, "too small for the agent" below 16K, a real
+    /// <summary>What a size shows, in order of preference: the record, "short chats only" below the coding floor, a real
     /// per-size estimate, else "memory measured when started".</summary>
     public static string Note(int tokens, ModelRecord? record, string? estimate)
     {
@@ -434,7 +402,7 @@ public static class CodeRunStrip
         var parts = new List<string>();
         if (caught > 0) parts.Add($"Mason caught {caught}");
         if (TokensPerSecond(session) is { } speed) parts.Add($"{speed:0.0} tok/s");
-        if (context && session.PromptTokens is int used && session.ContextTokens is int window && window > 0) parts.Add($"{ModelDeclaration.Tokens(used)} / {ModelDeclaration.Tokens(window)}");
+        if (context && session.PromptTokens is int used && session.ContextTokens is int window && window > 0) parts.Add($"{ModelDeclaration.Tokens(used)} / {ContextSizes.Label(window)}");
         return parts.ToArray();
     }
     /// <summary>"Mason caught 3: 2 loops stopped, 1 JavaScript error", or null when nothing was caught.</summary>

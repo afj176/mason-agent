@@ -81,7 +81,7 @@ public enum TransformersRuntime {
         let manifest = FileManager.default.temporaryDirectory.appendingPathComponent("mason-transformers-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: manifest) }
         let process = Process()
-        let arguments = command(model, python: python, script: script, alias: "check", device: device(cpuOnly: cpuOnly), port: 18399, context: 8192, manifest: manifest, checkOnly: true)
+        let arguments = command(model, python: python, script: script, alias: "check", device: device(cpuOnly: cpuOnly), port: 18399, context: MemoryFit.transformersContext(ModelMemory.read(model)), manifest: manifest, checkOnly: true)
         process.executableURL = URL(fileURLWithPath: arguments[0])
         process.arguments = Array(arguments.dropFirst())
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice

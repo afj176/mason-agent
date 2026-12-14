@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "gpu.hpp"
+#include "model_sizes.hpp"
 
 namespace mason::models_view {
 
@@ -19,7 +20,6 @@ std::string one_decimal(double value) {
 }
 
 constexpr double kMiB = 1048576.0;
-constexpr int kPickContext = 16384;
 
 }  // namespace
 
@@ -35,8 +35,16 @@ std::string gb_number(double bytes) { return one_decimal(std::max(0.0, bytes) / 
 std::string tokens_text(int tokens) { return group_digits(tokens) + " tokens"; }
 
 std::string k_text(int tokens) {
-    if (tokens >= 1000000) return std::to_string(static_cast<int>(std::llround(tokens / 1048576.0))) + "M";
-    return std::to_string(static_cast<int>(std::llround(tokens / 1024.0))) + "k";
+    // context_label is the one rule for a size's label; this is its small-k spelling.
+    std::string label = context_label(tokens);
+    if (!label.empty() && label.back() == 'K') label.back() = 'k';
+    return label;
+}
+
+std::string picks_note() {
+    const std::string floor = k_text(sizes::coding_floor());
+    return "Mason favors declared tool calls, room for " + floor + " context and models that worked well here. Below " + floor +
+           ", try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
 }
 
 // ---- this PC ------------------------------------------------------------------------------------------------------
@@ -103,7 +111,7 @@ Machine read_machine() {
 
 // ---- what a model needs -------------------------------------------------------------------------------------------
 
-double estimate_need(double weight_bytes, int tokens) { return weight_bytes * 1.1 + 0.5 * kGiB + 65536.0 * tokens; }
+double estimate_need(double weight_bytes, int tokens) { return rough_need(weight_bytes, tokens); }
 
 double need_at(const MemoryProfile& profile, double weight_bytes, int tokens) {
     if (!profile.estimated() || profile.weight_bytes <= 0) return estimate_need(weight_bytes, tokens);
@@ -117,28 +125,6 @@ Placement place(double need, const Machine& machine) {
     if (need <= usable) return Placement::Graphics;
     if (machine.has_gpu() && need <= usable + std::min(machine.ram_total * 0.6, std::max(0.0, machine.ram_total - machine.ram_used))) return Placement::Split;
     return Placement::TooLarge;
-}
-
-int room_for(double weight_bytes, double usable, int cap, const MemoryProfile* profile) {
-    // Without the model's context-memory profile the room is a guess: it stays within 32K; 128K only when known.
-    if (!profile || !profile->estimated()) cap = std::min(cap, 32768);
-    int room = 0;
-    for (int tokens : {16384, 32768, 65536, 131072}) {
-        if (tokens > cap && tokens != 16384) break;
-        const double need = profile ? need_at(*profile, weight_bytes, tokens) : estimate_need(weight_bytes, tokens);
-        if (need <= usable) room = tokens;
-    }
-    return room;
-}
-
-std::string fit_sentence(double weight_bytes, const Machine& machine) {
-    const double usable = usable_bytes(machine);
-    const int room = room_for(weight_bytes, usable);
-    const std::string where = machine.has_gpu() ? "All on the graphics card" : "All in memory";
-    if (room >= 32768) return where + ", room for " + k_text(room) + " tokens";
-    if (room == 16384) return "Just fits · keep the context near 16k";
-    if (place(estimate_need(weight_bytes, kPickContext), machine) == Placement::Split) return "Graphics + memory · slower";
-    return "Too large for this PC";
 }
 
 // ---- the record ---------------------------------------------------------------------------------------------------
@@ -315,14 +301,20 @@ bool too_coarse(const HubBuild& build) {
 }
 
 namespace {
+/// What a file not yet downloaded needs at a context: the file, a twentieth more, 0.5 GiB of workspace, and for the
+/// conversation 64 KiB a token, or a tenth of the file for every 16,384 tokens when that is more.
 double catalog_need(double bytes, int context) {
-    return bytes * 1.05 + 0.5 * kGiB + std::max<double>(kGiB, bytes * 0.1) * context / 16384;
+    constexpr double kTokensPerTenth = 16384;
+    return bytes * 1.05 + 0.5 * kGiB + std::max<double>(kGiB, bytes * 0.1) * context / kTokensPerTenth;
 }
 
+/// The largest of the model's sizes (ladder_steps of what its entry declares; `cap` 0 is undeclared) that fits, or 0.
 int catalog_room(double bytes, double usable, int64_t cap) {
-    for (int size : {32768, 16384, 8192, 4096})
-        if ((!cap || size <= cap) && catalog_need(bytes, size) <= usable) return size;
-    return 0;
+    int room = 0;
+    for (int size : ladder_steps(cap)) {
+        if (catalog_need(bytes, size) <= usable) room = size;
+    }
+    return room;
 }
 
 int quality(const HubBuild& build) {
@@ -347,7 +339,7 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
     int best_room = 0;
     for (const HubBuild& build : repository.builds) {
         if (build.bytes <= 0 || build.is_projector() || split_part(build) || draft_head(build) || too_coarse(build)) continue;
-        const int room = std::min(kPickContext, catalog_room(build.bytes + extra, usable, declared.context_train));
+        const int room = std::min(sizes::coding_floor(), catalog_room(build.bytes + extra, usable, declared.context_train));
         if (!room) continue;
         if (!best || std::tuple(room, -quality(build), build.bytes) > std::tuple(best_room, -quality(*best), best->bytes)) {
             best = build;
@@ -377,12 +369,9 @@ std::optional<Found> found_on_hub(const HubRepository& repository, double usable
     found.build = *build;
     if (repository.reads_images()) found.companion = repository.projector();
     found.bytes = static_cast<double>(build->bytes) + reader_bytes(repository, false);
-    int room = 0;
-    for (int size : {131072, 65536, 32768, 16384, 8192, 4096}) {
-        if ((!declared.context_train || size <= declared.context_train) && catalog_need(found.bytes, size) <= usable) { room = size; break; }
-    }
+    const int room = catalog_room(found.bytes, usable, declared.context_train);
     if (usable <= 0) found.fit = "Checked when it loads";
-    else if (room >= records::kAgentMinimum) found.fit = "Up to " + context_label(room), found.tone = Tone::Good;
+    else if (sizes::enough_for_coding(room, nullptr)) found.fit = "Up to " + context_label(room), found.tone = Tone::Good;
     else if (room > 0) found.fit = "Tight at " + context_label(room), found.tone = Tone::Tight;
     else found.fit = gpu ? "Spills out of graphics memory" : "Too large for this computer", found.tone = Tone::Tight;
     std::vector<std::string> can;
@@ -584,7 +573,7 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
     }
     auto rank = [&](const Sized& item) {
         const auto [done, runs] = history[item.candidate->architecture];
-        return std::tuple(item.candidate->tools, std::min(item.room, kPickContext), runs > 0 && done * 2 >= runs, item.candidate->downloads);
+        return std::tuple(item.candidate->tools, std::min(item.room, sizes::coding_floor()), runs > 0 && done * 2 >= runs, item.candidate->downloads);
     };
     std::sort(sized.begin(), sized.end(), [&](const Sized& a, const Sized& b) {
         return rank(a) != rank(b) ? rank(a) > rank(b) : a.candidate->repository.id < b.candidate->repository.id;
@@ -607,7 +596,7 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
         pick.needed = catalog_need(pick.download, item.room);
         pick.fit = "About " + gb_text(pick.needed) + " at " + k_text(item.room) + " context";
         pick.share = usable > 0 ? std::min(1.0, pick.needed / usable) : 0;
-        pick.tight = item.room < 32768;
+        pick.tight = item.room <= sizes::coding_floor();
         const bool tools = item.candidate->tools;
         pick.checklist.push_back({tools, std::string(tools ? "Declares tool calls" : "Tool calls not declared") + (item.candidate->thinking ? " · thinking" : "")});
         int64_t projector = 0;
@@ -706,7 +695,7 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
     const int room = catalog_room(bytes + extra, usable, cap);
     const std::string speed = expected_speed(bytes, speeds);
     const std::string where = machine.has_gpu() ? "All on graphics card" : "All in memory";
-    if (room >= 32768) {
+    if (room > sizes::coding_floor()) {
         fit.text = "● " + where + " · " + k_text(room) + " context" + (speed.empty() ? "" : " · " + speed);
         return fit;
     }
@@ -715,7 +704,7 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
         fit.tone = Tone::Tight;
         return fit;
     }
-    fit.placement = place(catalog_need(bytes + extra, 4096), machine);
+    fit.placement = place(catalog_need(bytes + extra, kSmallestContext), machine);
     if (fit.placement == Placement::Split) {
         fit.text = "◐ Graphics + memory" + (speed.empty() ? "" : " · " + speed);
         fit.tone = Tone::Tight;

@@ -29,6 +29,8 @@ public sealed partial class MainWindow
     readonly Dictionary<(string Path, CachePlan Cache, string Device), FitHistory?> fitHistories = [];
     /// <summary>Settings changed on the card but not loaded yet, by file.</summary>
     readonly Dictionary<string, LaunchPreset> setupDrafts = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The answer to "How should it fit?" given on the card, by file, until the app closes; the loaded setup keeps it after.</summary>
+    readonly Dictionary<string, FitChoice> fitAnswers = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<Guid> unloading = [];
     RuntimeFacts runtimeFacts = RuntimeFacts.None;
     LlamaBuildInfo? llamaBuild;
@@ -242,7 +244,7 @@ public sealed partial class MainWindow
         // The model is gone, so its finished download is too: it never comes back as a download to retry.
         try { modelDownloads?.ForgetDeleted(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         bool Same(LocalModel x) => x.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase);
-        libraryFiles = libraryFiles.Where(x => !Same(x)).ToArray(); memoryProfiles.Remove(m.Path); setupDrafts.Remove(m.Path);
+        libraryFiles = libraryFiles.Where(x => !Same(x)).ToArray(); memoryProfiles.Remove(m.Path); setupDrafts.Remove(m.Path); fitAnswers.Remove(m.Path);
         foreach (var key in registeredDownloads.Keys.ToArray()) registeredDownloads[key] = registeredDownloads[key].Where(x => !Same(x)).ToArray();
         ModelsChanged?.Invoke();
     }
@@ -285,17 +287,20 @@ public sealed partial class MainWindow
         return await LoadModel(m) != null;
     }
 
-    /// <summary>The setup the card shows for a file: changes not loaded yet, what it runs with, what worked last time, or the
-    /// whole graphics card at the largest context that fits.</summary>
+    /// <summary>The setup the card shows for a file: changes not loaded yet, what it runs with, or the size that worked
+    /// last time (the best fit when there is none), placed by Mason for the memory there is now. A setup placed by hand
+    /// in the terminal is kept as it is.</summary>
     LaunchPreset SetupFor(LocalModel m)
     {
         if (setupDrafts.TryGetValue(m.Path, out var draft)) return draft;
         if (LoadedModel(m) is { } live) return SetupOf(live);
-        if (LaunchPreset.Read(Store.Root, m.Path) is { } saved) return ModelsCard.Valid(saved, ProfileOf(m));
-        var setup = new LaunchPreset(16384, true, new());
-        return setup with { Context = ModelsCard.Best(Tiles(m, setup)) };
+        var saved = LaunchPreset.Read(Store.Root, m.Path) is { } kept ? ModelsCard.Valid(kept, ProfileOf(m)) : null;
+        if (saved is { ByHand: true }) return saved;
+        return PlaceFor(m, saved?.Context ?? BestOf(m), fitAnswers.TryGetValue(m.Path, out var answer) ? answer : saved?.Cache is { Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory).Setup;
     }
-    static LaunchPreset SetupOf(ServedModel s) => new(s.Options?.ContextTokens ?? 4096, s.OnGpu, s.Options?.Cache ?? new());
+    static LaunchPreset SetupOf(ServedModel s) => new(s.Options?.ContextTokens ?? new ModelLaunchOptions().ContextTokens, s.OnGpu, s.Options?.Cache ?? new()) { ByHand = s.Options?.ByHand ?? false };
+    /// <summary>The answer in force for a file: the one given on the card, else the one its setup shows.</summary>
+    FitChoice AnswerFor(LocalModel m, LaunchPreset setup) => fitAnswers.TryGetValue(m.Path, out var answer) ? answer : setup.Cache is { Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory;
 
     /// <summary>Loads a file with a setup (its own when null). It replaces the one in use, or the same file's running copy;
     /// <paramref name="alongside"/> keeps the others. A request being answered keeps its model until it ends.</summary>
@@ -323,7 +328,7 @@ public sealed partial class MainWindow
         try
         {
             Task<ServedModel> Start(bool gpu) => modelServing.Start(m, librarySettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token, null,
-                new ModelLaunchOptions(setup.Context) { Cache = setup.Cache ?? new() }, null, replacing);
+                new ModelLaunchOptions(setup.Context) { Cache = setup.Cache ?? new(), ByHand = setup.ByHand }, null, replacing);
             ServedModel served;
             try { served = await Start(setup.Gpu); }
             catch (ModelCudaUnavailableException error)
@@ -334,7 +339,7 @@ public sealed partial class MainWindow
             }
             try { SaveConnection(served.Profile); } catch { modelServing.Stop(served); throw; }
             var ran = SetupOf(served);
-            LaunchPreset.Save(Store.Root, m.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null);
+            LaunchPreset.Save(Store.Root, m.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null, ran.ByHand);
             setupDrafts.Remove(m.Path);
             if (takesOver) modelInUse.Use(served.Profile.Id);
             if (served.Profile.Checks.LastOrDefault() is { } check && check.State != "Passed") modelNote = (m.Path, "It loaded, but its test reply needs attention: " + check.Detail);
@@ -387,16 +392,25 @@ public sealed partial class MainWindow
         return Loaded().Where(s => s.Id != replaced && !s.Model.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
     double AppsGiB() => ModelsCard.Apps(gpuSample, Loaded().Sum(HeldGiB));
-    ContextTile[] Tiles(LocalModel m, LaunchPreset setup, params int[] also)
+    /// <summary>The graphics reading as it will be when this file loads: the models that stay and other apps keep theirs.</summary>
+    GpuSample? RoomFor(LocalModel m) => ModelsCard.Room(gpuSample, Staying(m).Sum(HeldGiB), AppsGiB());
+    /// <summary>The file's sizes (and any other size asked for), each as it would sit wholly on the graphics card.</summary>
+    ContextTile[] Tiles(LocalModel m, params int[] also)
     {
-        var tuned = TunedProfile(m, setup); var history = HistoryOf(m, setup); var record = RecordOf(m); double system = setup.Gpu ? 0 : FreeSystemGiB();
-        var room = ModelsCard.Room(gpuSample, Staying(m).Sum(HeldGiB), AppsGiB());
-        return ModelsCard.Contexts(ProfileOf(m), also).Select(t => ModelsCard.Tile(tuned, room, t, setup.Gpu, system, ModelsCard.Past(record, history, setup, t))).ToArray();
+        var whole = new LaunchPreset(0, true, new());
+        var tuned = TunedProfile(m, whole); var history = HistoryOf(m, whole); var record = RecordOf(m); var room = RoomFor(m);
+        return ModelsCard.Tiles(ProfileOf(m), tuned, room, t => ModelsCard.Past(record, history, whole, t), m.Format == "GGUF", history, FreeSystemGiB(), also);
     }
-    /// <summary>The fit in a list row: "Up to 64K" or "Spills at 16K", with the setup the file would load with.</summary>
-    (string Text, bool Good) FitOf(LocalModel m) => ModelsCard.Short(Tiles(m, SetupFor(m)));
+    /// <summary>The best fit for this computer among the file's sizes.</summary>
+    int BestOf(LocalModel m) => ModelsCard.Best(Tiles(m), RecordOf(m)).Tokens;
+    /// <summary>Where Mason puts a size of this file with the memory there is now.</summary>
+    Placement PlaceFor(LocalModel m, int tokens, FitChoice choice) =>
+        ModelsCard.Place(ProfileOf(m), RoomFor(m), tokens, choice, m.Format == "GGUF", HistoryOf(m, new(tokens, true, new())), FreeSystemGiB(),
+            ModelsCard.Past(RecordOf(m), HistoryOf(m, new(tokens, true, new())), new(tokens, true, new()), tokens) == true);
+    /// <summary>The fit in a list row: "Up to 64K" or "Spills at 16K".</summary>
+    (string Text, bool Good) FitOf(LocalModel m) => ModelsCard.Short(Tiles(m), RecordOf(m));
     /// <summary>The largest context that fits, for choosing between models; 0 when none is known to.</summary>
-    int RoomOf(LocalModel m) => Tiles(m, SetupFor(m)).LastOrDefault(t => t.Good)?.Tokens ?? 0;
+    int RoomOf(LocalModel m) => Tiles(m).LastOrDefault(t => t.Good)?.Tokens ?? 0;
     static double FreeSystemGiB()
     {
         var info = new MemoryStatus { Length = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatus>() };

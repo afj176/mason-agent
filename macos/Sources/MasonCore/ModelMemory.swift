@@ -45,8 +45,8 @@ public struct ModelMemoryProfile: Equatable {
     }
 
     public var isUnknown: Bool { unknownReason != nil }
-    /// The context the ladder and estimates go up to: the declared capacity, or 32K when the model declares none.
-    public var capacity: Int { contextDeclared ? maxContext : 32768 }
+    /// The context the ladder goes up to: the declared capacity, or 32K when the model declares none.
+    public var capacity: Int { contextDeclared ? maxContext : ContextSizes.undeclaredTop }
 }
 
 /// Memory free for a model now. On a Mac the CPU and GPU share memory: free is the budget Mason keeps for a model.
@@ -70,10 +70,13 @@ public struct MemoryReading: Equatable {
 
 public enum FitState: String, Equatable {
     case likelyFits = "Likely fits"
-    case tight = "Tight fit"
-    case tooLarge = "Above suggested budget"
+    case tight = "Just fits"
+    case tooLarge = "Too big for this Mac's memory"
     case unverified = "Fit unverified"
     case waiting = "Waiting for a memory reading"
+
+    /// The words inside a sentence: "likely fits", "too big for this Mac's memory".
+    public var inline: String { rawValue.prefix(1).lowercased() + rawValue.dropFirst() }
 }
 
 /// One context length judged against the memory free now.
@@ -113,7 +116,6 @@ public struct FitSummary: Equatable {
 public enum ModelMemory {
     public static let gib = 1_073_741_824.0
     static let headerLimit: Int64 = 16 * 1024 * 1024
-    public static let candidates = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
     public static let unreadable = "Model metadata could not be read safely. Check files and compatibility; no fit claim is made."
     public static let unsupportedArchitecture = "This GGUF architecture needs a runtime-specific memory estimate."
     static let architectures: Set<String> = ["qwen35", "llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi2", "phi3", "mistral", "gptneox", "gpt2", "qwen2moe", "qwen3moe"]
@@ -132,21 +134,11 @@ public enum ModelMemory {
         }
         return (value < 0 ? "-" : "") + out
     }
-    /// A context length as the ladder labels it: under 1000 as is; whole thousands as thousands (128000 → "128K",
-    /// 32000 → "32K"); otherwise in units of 1024 (2048 → "2K", 40960 → "40K", 131072 → "128K").
-    public static func label(_ tokens: Int) -> String {
-        if tokens < 1000 { return String(tokens) }
-        if tokens % 1000 == 0 { return "\(tokens / 1000)K" }
-        return "\(Int((Double(tokens) / 1024).rounded()))K"
-    }
+    /// A context length as every screen labels it (ContextSizes.label): "2K", "128K", "200K", "1M", "1.5M".
+    public static func label(_ tokens: Int) -> String { ContextSizes.label(tokens) }
 
-    /// A context size as typed: 16384, 16k or 16K. nil for anything else.
-    public static func parseContext(_ text: String) -> Int? {
-        let word = text.trimmingCharacters(in: .whitespaces)
-        if let tokens = Int(word), tokens > 0 { return tokens }
-        guard let last = word.last, last == "k" || last == "K", let thousands = Int(word.dropLast()), thousands > 0, thousands <= 4096 else { return nil }
-        return thousands * 1024
-    }
+    /// A context size as typed (ContextSizes.parse): 16384, 16k or 1m. nil for anything else.
+    public static func parseContext(_ text: String) -> Int? { ContextSizes.parse(text) }
 
     /// The quantisation named in a file name, such as Q4_K_M, IQ4_XS or BF16; empty when there is none.
     public static func quantization(_ name: String) -> String {
@@ -156,21 +148,16 @@ public enum ModelMemory {
 
     // MARK: the ladder
 
-    /// Every context step up to the model's capacity, plus the capacity itself when it is not a step.
-    static func allSteps(_ profile: ModelMemoryProfile) -> [Int] {
-        let cap = profile.capacity
-        var steps = candidates.filter { $0 <= cap }
-        if !candidates.contains(cap), cap > (steps.last ?? 0) { steps.append(cap) }
-        return steps
-    }
-    /// The steps the ladder shows: at most six, dropping the smallest first.
-    public static func ladder(_ profile: ModelMemoryProfile) -> [Int] { Array(allSteps(profile).suffix(6)) }
+    /// Every size of a model (ContextSizes.ladder): doubling from 2K, with what the model declares last.
+    static func allSteps(_ profile: ModelMemoryProfile) -> [Int] { ContextSizes.ladder(profile) }
+    public static func ladder(_ profile: ModelMemoryProfile) -> [Int] { ContextSizes.ladder(profile) }
 
     // MARK: estimate
 
     /// Judges one context length against the memory free now.
     public static func assess(_ profile: ModelMemoryProfile, memory: MemoryReading?, context: Int) -> FitAssessment {
-        let tokens = max(1, min(context, profile.capacity))
+        // A model that declares no context is estimated at the size asked for; a custom size may pass 32K.
+        let tokens = max(1, profile.contextDeclared ? min(context, profile.maxContext) : context)
         let weights = profile.weightBytes / gib
         var low: Double?, high: Double?
         if !profile.isUnknown {
@@ -199,18 +186,15 @@ public enum ModelMemory {
     /// micro-batch, so 0.5 GiB at the GPU's 1,024.
     public static func batchBytes(microBatch: Int = 1024) -> Double { Double(microBatch) * 512 * 1024 }
 
-    /// The most context Mason suggests by itself (harness-speed.md §4); the user may choose more.
-    public static let suggestionCap = 131072
-
-    /// The context and device to start with: the largest step up to 128K that likely fits, else the CPU when even a
-    /// small context is tight, else a 2K starting point whose fit is checked when it starts.
+    /// The context and device to start with, from the estimate alone: the largest size that likely fits, else the CPU
+    /// when even the smallest size is tight, else the smallest size, whose fit is checked when it starts.
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading?) -> ContextRecommendation {
-        let cap = max(64, min(profile.capacity, suggestionCap))
-        for step in allSteps(profile).filter({ $0 <= cap }).reversed() where assess(profile, memory: memory, context: step).state == .likelyFits {
+        let sizes = allSteps(profile)
+        for step in sizes.reversed() where assess(profile, memory: memory, context: step).state == .likelyFits {
             return ContextRecommendation(gpu: true, context: step, text: "Suggested: \(label(step)) on GPU · largest likely fit")
         }
-        let start = min(2048, cap)
-        let small = assess(profile, memory: memory, context: min(512, cap))
+        let start = sizes[0]
+        let small = assess(profile, memory: memory, context: start)
         if small.state == .tight || small.state == .tooLarge {
             let weightsAlone = small.lowerBound || (small.spareGiB.map { small.weightsGiB + $0 } ?? 0) > (small.freeGiB ?? .infinity)
             return ContextRecommendation(gpu: false, context: start, text: "Suggested: CPU · " + (weightsAlone ? "weights exceed free memory" : "GPU headroom is limited"))
@@ -261,7 +245,10 @@ public enum ModelMemory {
             + "Context includes prompt, reasoning and output. Restart the model to apply a different loaded window."
     }
 
-    /// The command line list's fit column: a dot per step from 2K to 32K, or a single mark, and a short note.
+    /// The dots the command line list has room for.
+    static let summaryMarks = 5
+
+    /// The command line list's fit column: a dot for each of the model's largest sizes, or a single mark, and a short note.
     public static func summary(_ profile: ModelMemoryProfile, memory: MemoryReading?, role: LocalModel.Role) -> FitSummary {
         switch role {
         case .projector: return FitSummary(marks: [("─", nil)], note: "vision companion")
@@ -269,25 +256,26 @@ public enum ModelMemory {
         case .embeddings, .reranker, .other: return FitSummary(marks: [("─", nil)], note: "Mason can't run it")
         case .coding, .vision: break
         }
-        let first = assess(profile, memory: memory, context: 2048)
+        let sizes = allSteps(profile)
+        let first = assess(profile, memory: memory, context: sizes[0])
         if first.state == .waiting { return FitSummary(marks: [("?", nil)], note: "waiting for a memory reading") }
         if profile.isUnknown {
             return first.lowerBound ? FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory") : FitSummary(marks: [("?", .unverified)], note: "fit unverified")
         }
-        let steps = candidates.filter { $0 <= min(32768, profile.capacity) }
-        let fits = (steps.isEmpty ? [profile.capacity] : steps).map { (step: $0, fit: assess(profile, memory: memory, context: $0)) }
+        let fits = sizes.map { (step: $0, fit: assess(profile, memory: memory, context: $0)) }
         if !fits.contains(where: { $0.fit.state == .likelyFits || $0.fit.state == .tight }) {
             return FitSummary(marks: [("✕", .tooLarge)], note: "needs \(one(first.lowGiB ?? 0))+ GiB · try CPU")
         }
-        let marks = fits.map { item -> (symbol: String, state: FitState?) in
+        let marks = fits.suffix(summaryMarks).map { item -> (symbol: String, state: FitState?) in
             switch item.fit.state {
             case .likelyFits: return ("●", .likelyFits)
             case .tight: return ("◐", .tight)
             default: return ("○", .tooLarge)
             }
         }
-        if let best = fits.last(where: { $0.fit.state == .likelyFits }) { return FitSummary(marks: marks, note: "up to \(label(best.step))") }
-        return FitSummary(marks: marks, note: "tight at \(label(fits[0].step))")
+        // The same size the Files table gives (ContextFit.largest).
+        guard let most = ContextFit.largest(profile, memory: memory) else { return FitSummary(marks: marks, note: "") }
+        return FitSummary(marks: marks, note: (most.justFits ? "just fits at " : "up to ") + label(most.tokens))
     }
 
     // MARK: reading metadata

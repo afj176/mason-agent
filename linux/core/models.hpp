@@ -74,8 +74,6 @@ std::string memory_budget_source();
 /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
 int64_t memory_needed_bytes(int64_t weights);
 bool memory_fits(int64_t weights);
-/// The largest context, up to 32K, that leaves room.
-int context_for(int64_t weights);
 
 namespace llama {
 fs::path managed_folder();
@@ -272,7 +270,9 @@ struct Preferences {
     std::optional<ModelEndpoint> last_endpoint;
     std::string last_model_path;
     int last_context = 0;
-    struct Setup { int context; bool cpu; CachePlan cache{}; };
+    /// `by_hand`: the cache and layers were chosen in the terminal (--kv, --gpu-layers, cpu), so Mason keeps them as they are
+    /// instead of placing the model again for the memory free now.
+    struct Setup { int context; bool cpu; CachePlan cache{}; bool by_hand = false; };
     std::map<std::string, Setup> setups;
     bool last_cpu = false;
     CachePlan last_cache;

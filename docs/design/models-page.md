@@ -31,17 +31,34 @@ One column, 880 wide, centred. A single card, top to bottom:
 2. The model name as a dropdown button, then quant and size, then what it can do: Calls tools, Thinks, Reads images.
    A missing ability reads "Can't read images" with **Show ones that can**. A file that declares nothing says so.
    The bear on the right follows the state (choosing, loading, running).
-3. **Context window**: 16K, 32K, 64K and 128K tiles with the memory each needs and Fits, Tight, "Spills N GB" or "Ran here before".
-4. **Graphics memory**, directly under the context window: other apps, the model, its context, then any other loaded
-   model. One plain sentence below says what is used and what is free. When another model is running it adds
-   "Both together: N GB, which fits." or "which spills."
-5. **Run on** (Graphics card, Split, Processor only) and **Context memory** (Full quality, Smaller, Smallest), always in view.
-   Changing either updates the tiles and the bar at once.
-6. "Mason remembers these for NAME." and the buttons:
+3. **The size in view**, on the left, with the buttons on the right. A small label, a large headline and three lines:
+   - Label: "Best fit for this computer" while the best fit is chosen, "Your choice" for any other size.
+   - Headline: "64K context".
+   - Coding: "Enough for coding sessions", or "Small for coding. Short chats only."
+   - Placement: "All on your RTX 5090 Laptop, full speed", "1.3 GB in system memory, slower replies" or
+     "Runs on the processor, slowest".
+   - Memory: "23.8 of 23.9 GB graphics memory".
+4. **The memory bar**, one slim bar: other apps, the model, its context, then any other loaded model. A sentence
+   appears under it only when there is something to say: other apps are using graphics memory, another model is
+   loaded ("Both together: N GB, which fits." or "which doesn't fit."), or part of this one goes to system memory.
+   It never reports zero of anything.
+5. **Other sizes**, with "Coding sessions need 64K or more" on the right (the number is the coding floor, below).
+   Four chips, each a size and one line: "Best fit", "Ran here before", "Short chats only", "Fits",
+   "Just fits" (it fits with little room to spare), "Slower: 1.3 GB too big" ("1.3 GB too big" on a Mac) or, on the last chip, "Most this model holds". When the model has more sizes than the
+   chips show, two links sit under them: **All N sizes**, a list of every size with its memory and the same line, and
+   **Custom size**, a box that takes `48k`, `200000` or `1m`.
+6. **How should it fit?** Only when the chosen size is too big for graphics memory:
+   "128K is 1.3 GB too big for this card. How should it fit?"
+   - **Put 1.3 GB in system memory** (the default): "Full accuracy. Replies are slower."
+   - **Pack the conversation tighter**: "Stays on the graphics card at full speed. Very long sessions can lose a
+     little accuracy." Offered only when packing makes the size fit and the engine supports it.
+
+   The answer updates the headline lines and the bar at once. There are no **Run on** or **Context memory** menus.
+7. "Mason places the model for you and remembers your choice for NAME." and the buttons:
 
 | State | Buttons |
 | --- | --- |
-| Nothing loaded | **Load at 64K** |
+| Nothing loaded | **Load model** |
 | This model in use | Test speed, Unload |
 | In use, settings changed | **Reload at 32K**, Test speed, Unload |
 | Another model in use | Load alongside, **Switch to this model** |
@@ -52,6 +69,52 @@ Below the card, two links: **Files and folders** and **Engine**. Each opens its 
 The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
 searches Hugging Face. Results appear under "On Hugging Face" with **Get · N GB**, or **Downloading**. Picking a model
 here only selects it. Nothing loads until you press the button.
+
+## Sizes, best fit and the coding floor
+
+Nothing here is a fixed list. Each platform has one function for each rule below, and every screen and the terminal
+call those functions.
+
+- **Sizes come from the model.** They double from 2K up to the context the model declares, and the declared size is
+  always the last one, whatever it is (200K, 1M, 4M). Mason sets no upper limit. A model that declares nothing gets
+  sizes up to 32K, and **Custom size** still takes more.
+- **Labels.** Below a million: `16K`, `128K`, `200K`. From a million: `1M`, `2M`, `1.5M`. A size in whole decimal
+  thousands or millions is shown as one (128,000 is `128K`, 1,000,000 is `1M`); any other size counts in 1,024s
+  (131,072 is `128K`, 262,144 is `256K`, 1,048,576 is `1M`), to one decimal from a million.
+- **Typed sizes.** `k` is 1,024 and `m` is 1,048,576. A typed size whose label matches the model's declared size
+  means the declared size, so `1m` on a model that declares 1,000,000 is 1,000,000.
+- **Fit never goes backwards.** When a size is known or estimated to fit, every smaller size fits too. A smaller size
+  is never shown as tighter than a larger one.
+- **Best fit** is the largest size that is enough for coding and is known or estimated to sit wholly in graphics
+  memory. With none, it is the largest size that sits wholly in graphics memory. With none of those either, it is the
+  coding floor, with the overflow in system memory. It has no ceiling of its own.
+- **The coding floor** is measured, not written down: the size of Mason's own instructions and tool descriptions for a
+  code session, times four, rounded up to the next size. A size also counts as enough when Mason's record shows
+  coding runs finishing there without running out of room, and as too small when they mostly ran out.
+- **The four chips** are the best fit, the size below it, the size above it and the most the model holds. Duplicates
+  drop out and the nearest remaining sizes fill in. A size chosen from **All sizes** or **Custom size** takes the place
+  of the neighbour nearest to it.
+- **Placement is automatic.** A size that fits goes wholly on the graphics card. One that doesn't keeps as many layers
+  on the card as fit and puts the rest in system memory, or packs the conversation (`q8_0`, then `q4_0`) when the
+  person picks that. On a Mac, where memory is shared, the question offers only packing, and a size that is still too
+  big says "Too big for this Mac's memory".
+- **One number.** The question, its first answer, the placement line and the sentence under the bar all give the
+  amount that will really go to system memory.
+- **System memory is checked too.** When the part that would go to system memory is more than the system memory that
+  is free, the first answer is not offered. If packing makes the size fit on the card, the question offers only
+  **Pack the conversation tighter**. Otherwise the question is not asked, the chip reads "Too big for this computer"
+  ("Too big for this Mac") and the placement line reads "Too big for this computer's memory". The load button stays;
+  Mason says what happened if the load fails.
+- **Just fits.** A size whose lower estimate fits but leaves no reserve reads "Just fits" on every platform. It loads
+  wholly on the graphics card with no question, and is never the best fit. If it fails to start, Mason steps down as
+  it does today and says so.
+- **A model Mason can't estimate** from its file is judged by the rough estimate from its size that the downloads
+  list already uses, plus the record: sizes that started fit, sizes that failed don't. With no memory reading at all,
+  nothing is said to fit and the best fit is the coding floor.
+- **A custom size** above what the model declares is refused with "NAME holds up to 1M."
+
+The terminal's `--kv`, `--gpu-layers` and `cpu` choices stay for people who want to place a model by hand. A model
+loaded that way shows what was chosen in the placement line.
 
 ## Files and folders
 
@@ -116,6 +179,10 @@ Use the number printed in the most recent listing. Page numbers start at one.
 /models start 2 64k gpu --kv q8_0 --dry-run
 /models setup 2 32k gpu --kv q4_0 --gpu-layers 12
 ```
+
+A size is any size up to what the model declares: `32k`, `200000`, `1m`. A larger one is refused with
+"NAME holds up to 1M." The preview prints the best fit and, for a size that is too big for the graphics card, the
+ways to make it fit with the flag for each.
 
 Setup with a model previews the settings and asks before loading in an interactive terminal. In a pipe it only
 previews. The dry run prints the plan without loading, downloading or saving anything. Mason remembers the context,

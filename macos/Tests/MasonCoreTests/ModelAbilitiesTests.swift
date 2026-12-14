@@ -257,14 +257,14 @@ final class ModelAbilitiesTests: XCTestCase {
         let profile = ModelMemoryProfile(weightBytes: 4 * ModelMemory.gib, kvBytesPerToken: 57344, workspaceBytes: 0.75 * ModelMemory.gib, maxContext: 131072)
         let roomy = MemoryReading(freeBytes: 40 * ModelMemory.gib, totalBytes: 64 * ModelMemory.gib, label: "Unified memory")
         let sizes = [4096, 8192, 16384, 32768, 65536, 131072]
-        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 131072, "the largest that fits, up to 128K (harness-speed.md 4)")
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 131072, "the largest that fits, up to what the model declares")
         var longer = profile; longer.maxContext = 262144
-        XCTAssertEqual(ContextAdvice.suggest(sizes + [262144], profile: longer, memory: MemoryReading(freeBytes: 400 * ModelMemory.gib, totalBytes: 512 * ModelMemory.gib, label: "Unified memory"), record: nil), 131072, "never more than 131,072 by itself")
+        XCTAssertEqual(ContextAdvice.suggest(sizes + [262144], profile: longer, memory: MemoryReading(freeBytes: 400 * ModelMemory.gib, totalBytes: 512 * ModelMemory.gib, label: "Unified memory"), record: nil), 262144, "with no ceiling of its own")
         let tight = MemoryReading(freeBytes: 8.2 * ModelMemory.gib, totalBytes: 16 * ModelMemory.gib, label: "Unified memory")
-        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tight, record: nil), 16384, "else the largest of 16K or more that fits")
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tight, record: nil), 16384, "else the largest size enough for coding that fits")
         let tiny = MemoryReading(freeBytes: 5.6 * ModelMemory.gib, totalBytes: 8 * ModelMemory.gib, label: "Unified memory")
-        XCTAssertNil(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: nil), "nothing below 16K is suggested")
-        XCTAssertTrue(ContextAdvice.note(8192, profile: profile, memory: roomy, record: nil).hasPrefix("too small for the agent · "))
+        XCTAssertNil(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: nil), "nothing below the coding floor is suggested")
+        XCTAssertTrue(ContextAdvice.note(8192, profile: profile, memory: roomy, record: nil).hasPrefix("small for coding · "))
         XCTAssertTrue(ContextAdvice.note(32768, profile: profile, memory: roomy, record: nil).contains("GiB estimated"))
 
         var record = ModelRecord(name: "m")
@@ -274,11 +274,11 @@ final class ModelAbilitiesTests: XCTestCase {
         var small = ModelRecord.Context(); small.starts = 1; small.runs = 2; small.peakPromptTokens = 7000
         record.contexts = ["65536": worked, "16384": full, "131072": failed, "8192": small]
         XCTAssertEqual(ContextAdvice.note(65536, profile: profile, memory: roomy, record: record), "worked in 3 runs · peak 21.4K · 18.0 GiB measured")
-        XCTAssertEqual(ContextAdvice.note(16384, profile: profile, memory: roomy, record: record), "ran out of room in 1 run")
+        XCTAssertEqual(ContextAdvice.note(16384, profile: profile, memory: roomy, record: record), "small for coding · ran out of room in 1 run", "a size whose runs mostly ran out of room is too small")
         XCTAssertEqual(ContextAdvice.note(131072, profile: profile, memory: roomy, record: record), "didn't start: out of memory")
-        XCTAssertEqual(ContextAdvice.note(8192, profile: profile, memory: roomy, record: record), "worked in 2 runs · peak 7.0K", "a size below 16K that worked is not too small")
+        XCTAssertEqual(ContextAdvice.note(8192, profile: profile, memory: roomy, record: record), "worked in 2 runs · peak 7.0K", "a size below the floor that worked is not too small")
         XCTAssertFalse(ContextAdvice.rows(sizes, profile: profile, memory: roomy, record: record).first { $0.tokens == 8192 }!.tooSmall)
-        XCTAssertNil(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: record), "current pressure overrides past starts")
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tiny, record: record), 8192, "under pressure, the size whose runs finished here")
         XCTAssertEqual(MemoryFit.budget(physical: 1000, available: 200), 200)
         XCTAssertEqual(MemoryFit.budget(physical: 1000, available: 900), 600)
         XCTAssertEqual(MemoryFit.budget(physical: 1000, available: nil), 600)

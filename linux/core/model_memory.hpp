@@ -9,6 +9,10 @@
 namespace mason {
 
 constexpr double kGiB = 1073741824.0;
+/// Where the sizes start: they double from here up to what the model declares (docs/design/models-page.md).
+constexpr int kSmallestContext = 2048;
+/// A model that declares no context gets sizes up to this; Custom size still takes more.
+constexpr int kUndeclaredContext = 32768;
 
 /// What a model needs, per its metadata. When `unknown` is set there is no estimate, only the reason, though
 /// `weight_bytes`, `max_context` and `context_declared` may still be known.
@@ -36,8 +40,8 @@ struct MemoryProfile {
     /// File bytes (all shards) × 8 / general.parameter_count, when both are known.
     std::optional<double> bits_per_weight() const;
     bool estimated() const { return unknown.empty(); }
-    /// The largest context the ladder offers: the declared one, else 32K.
-    int context_cap() const { return context_declared ? max_context : 32768; }
+    /// The largest context the sizes offer: the declared one, else kUndeclaredContext.
+    int context_cap() const { return context_declared ? max_context : kUndeclaredContext; }
 };
 
 /// The parts of a split GGUF (`-00001-of-00003.gguf`) in order, or just the file itself.
@@ -56,6 +60,9 @@ struct MemoryReading {
     double free_bytes = 0, total_bytes = 0;
     bool gpu = false;
     bool ambiguous = false;
+    /// Beside a graphics card: the system memory that is free, where the part of a model that does not fit goes.
+    /// 0 when it was not read.
+    double system_free_bytes = 0;
     bool usable() const { return total_bytes > 0 && free_bytes >= 0 && free_bytes <= total_bytes; }
     double free_gib() const { return free_bytes / kGiB; }
     double total_gib() const { return total_bytes / kGiB; }
@@ -83,7 +90,7 @@ void forget_memory_reading();
 std::string short_device_name(const std::string& name);
 
 enum class Fit { Likely, Tight, TooLarge, Unverified, Waiting };
-/// "Likely fits", "Tight fit", "Too large for free memory", "Fit unverified", "Waiting for a memory reading".
+/// "Likely fits", "Just fits", "Too large for free memory", "Fit unverified", "Waiting for a memory reading".
 std::string fit_label(Fit fit);
 
 struct FitAssessment {
@@ -98,33 +105,32 @@ struct FitAssessment {
 };
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context);
 
-/// The context lengths offered: powers of two from 2K up to the model's capacity (32K when undeclared), the
-/// capacity itself when it is not one of them, at most six, dropping the smallest first.
+/// The one rule for the sizes a model offers (docs/design/models-page.md, "Sizes come from the model"): they double
+/// from 2K up to the context it declares, and the declared size is always last, whatever it is (200K, 1M, 4M). There
+/// is no upper limit. `declared` 0 is a model that declares nothing: sizes up to kUndeclaredContext.
+std::vector<int> ladder_steps(int64_t declared);
 std::vector<int> ladder_steps(const MemoryProfile& profile);
-/// tokens/1000 + "K" for whole thousands, else round(tokens/1024) + "K": 2048 → "2K", 40960 → "40K", 128000 and 131072 → "128K", 32000 → "32K".
+/// The one rule for a size's label. Below a million: "16K", "128K" (128000 and 131072), "200K". From a million: "1M"
+/// (1,048,576 and 1,000,000), "2M", "1.5M". Below a thousand the number itself.
 std::string context_label(int tokens);
-/// "16384", "16k" and "16K" are all 16384. Nothing for text that is not a size of at least 512 tokens.
+/// "16384", "16k" and "16K" are 16384; "1m" is 1,048,576; "1.5m" and "200000" work too. Nothing for text that is not
+/// a size of at least 512 tokens.
 std::optional<int> parse_context_size(const std::string& text);
+/// About how much memory a model of these weights needs at a context when its header says too little for an estimate:
+/// the weights, a tenth more for buffers, 0.5 GiB of workspace and 64 KiB a token.
+double rough_need(double weight_bytes, int tokens);
 /// 32768 → "32,768".
 std::string group_digits(int64_t value);
 /// One decimal: 6.04 → "6.0".
 std::string gib_text(double gib);
-
-struct Recommendation {
-    bool gpu = true;
-    int context = 2048;
-    std::string text;
-};
-/// The largest step up to 128K (kSuggestedContextCap) that likely fits on the GPU; else CPU when the GPU is too tight even at 512 tokens;
-/// else a 2K starting point whose fit is checked when it starts.
-Recommendation recommend(const MemoryProfile& profile, const MemoryReading& memory);
 
 /// The line under the fit, for the panel. `step` is the context label ("16K").
 std::string fit_detail(const FitAssessment& fit, const MemoryProfile& profile, bool cpu);
 /// How the estimate is made, shown behind the "?" button and the CLI's ? key.
 std::string fit_explanation(const MemoryProfile& profile);
 
-/// The fit of a model at a glance, for the lists: one mark per step up to 32K and a short note.
+/// The fit of a model at a glance, for the terminal's list: a mark for each size on show and a short note
+/// (sizes::summarize_fit).
 enum class Tone { Good, Tight, Over, Muted };
 Tone tone_of(Fit fit);
 struct FitMark {
@@ -135,13 +141,9 @@ struct FitSummary {
     std::vector<FitMark> marks;
     std::string note;
 };
-FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, const MemoryReading& memory);
 
 /// The quantisation named in a file name, such as Q4_K_M, or empty.
 std::string quant_in_name(const std::string& name);
-
-/// The default context is the largest step that fits, up to the model's declared maximum, at most 128K.
-constexpr int kSuggestedContextCap = 131072;
 
 /// The quantisation general.file_type names ("Q4_K_M", "IQ1_S"), or empty for a number Mason does not know.
 std::string file_type_name(int type);

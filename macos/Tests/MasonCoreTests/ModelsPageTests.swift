@@ -25,11 +25,17 @@ final class ModelsPageTests: XCTestCase {
 
     func testFitSentencesFollowTheRoomLeft() {
         let graphics = 24 * gb, memory = 64 * gb
-        let small = PickSizing.fit(weights: 9 * gb, graphics: graphics, memory: memory)
+        let small = PickSizing.fit(weights: 9 * gb, graphics: graphics, memory: memory, maxContext: 1_048_576)
         XCTAssertEqual(PickSizing.sentence(small), "Estimated room for 128k tokens")
+        XCTAssertEqual(PickSizing.fit(weights: 9 * gb, graphics: 10 * graphics, memory: memory, maxContext: 1_048_576), .fits(room: 1_048_576), "a model that holds a million is offered it")
+        XCTAssertEqual(PickSizing.sentence(.fits(room: 1_048_576)), "Estimated room for 1M tokens")
+        // A file that says nothing about its context is judged up to 32K.
+        XCTAssertEqual(PickSizing.fit(weights: 9 * gb, graphics: graphics, memory: memory), .fits(room: 32768))
         XCTAssertTrue(small.green)
-        let near = PickSizing.fit(weights: 19 * gb, graphics: graphics, memory: memory)
-        XCTAssertEqual(PickSizing.sentence(near), "Just fits · keep the context near 16k")
+        // Room only below the coding floor.
+        let floor = ContextSizes.codingFloor()
+        let near = PickSizing.fit(weights: 23 * gb, graphics: 26 * gb, memory: memory, maxContext: floor / 2)
+        XCTAssertEqual(PickSizing.sentence(near), "Just fits · keep the context near \(ModelsWords.k(floor / 2))")
         XCTAssertFalse(near.green)
         XCTAssertEqual(PickSizing.fit(weights: 29 * gb, graphics: graphics, memory: memory), .spills)
         XCTAssertEqual(PickSizing.sentence(PickSizing.fit(weights: 70 * gb, graphics: graphics, memory: memory)), "Above estimated capacity")
@@ -46,7 +52,7 @@ final class ModelsPageTests: XCTestCase {
         let builds = [build("m-IQ1_S.gguf", 9), build("m-Q3_K_XL.gguf", 15.3), build("m-Q4_K_XL.gguf", 21.6), build("m-Q6_K.gguf", 28.9), build("mmproj-F16.gguf", 0.8)]
         XCTAssertEqual(PickSizing.bestFit(builds, graphics: 24 * gb)?.file, "m-Q3_K_XL.gguf")
         XCTAssertNil(PickSizing.bestFit(builds, graphics: 4 * gb))
-        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536), aboutTokensPerSecond: nil), "● Likely fits · 32k context")
+        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536), aboutTokensPerSecond: nil), "● Likely fits · 64k context")
         XCTAssertEqual(PickSizing.fileCell(.spills, aboutTokensPerSecond: 40.2), "◐ Above suggested budget · about 40 tok/s")
     }
 

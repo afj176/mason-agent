@@ -31,7 +31,7 @@ internal sealed partial class Interactive
         if (conversation != null) { conversation.ProfileId = live.Profile.Id; SaveChats(); }
     }
 
-    static LaunchPreset SetupOf(ServedModel live) => new(live.Options?.ContextTokens ?? 4096, live.OnGpu, live.Options?.Cache ?? new());
+    static LaunchPreset SetupOf(ServedModel live) => new(live.Options?.ContextTokens ?? new ModelLaunchOptions().ContextTokens, live.OnGpu, live.Options?.Cache ?? new()) { ByHand = live.Options?.ByHand ?? false };
     ModelMemoryProfile? Tuned(LocalModel model, LaunchPreset setup, Reading reading) => ModelsCard.Tuned(reading.Profiles.GetValueOrDefault(model.Path), setup, HistoryOf(model, setup, reading));
     FitHistory? HistoryOf(LocalModel model, LaunchPreset setup, Reading reading) =>
         setup.Gpu ? FitHistory.Open(host, model, Library().LlamaServer, FitHistory.Device(reading.Sample), setup.Cache ?? new()) : null;
@@ -47,11 +47,16 @@ internal sealed partial class Interactive
         return ModelsCard.Room(reading.Sample, loaded.Where(s => s.Id != leaves?.Id).Sum(s => HeldGiB(s, reading)), ModelsCard.Apps(reading.Sample, loaded.Sum(s => HeldGiB(s, reading))));
     }
     static double FreeSystemGiB() { var memory = GC.GetGCMemoryInfo(); return Math.Max(0, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes) / ModelsPage.GiB; }
-    ContextTile[] Tiles(LocalModel model, LaunchPreset setup, Reading reading, ModelRecord? record)
+    /// <summary>The file's sizes, each as it would sit wholly on the graphics card. The reading's sample is the room it loads into.</summary>
+    ContextTile[] Tiles(LocalModel model, Reading reading, ModelRecord? record, params int[] also)
     {
-        var tuned = Tuned(model, setup, reading); var history = HistoryOf(model, setup, reading); var room = RoomFor(model, reading);
-        return ModelsCard.Contexts(reading.Profiles.GetValueOrDefault(model.Path)).Select(t => ModelsCard.Tile(tuned, room, t, setup.Gpu, setup.Gpu ? 0 : FreeSystemGiB(), ModelsCard.Past(record, history, setup, t))).ToArray();
+        var whole = new LaunchPreset(0, true, new()); var tuned = Tuned(model, whole, reading); var history = HistoryOf(model, whole, reading);
+        return ModelsCard.Tiles(reading.Profiles.GetValueOrDefault(model.Path), tuned, reading.Sample, t => ModelsCard.Past(record, history, whole, t), model.Format == "GGUF", history, FreeSystemGiB(), also);
     }
+    /// <summary>Where Mason puts a size of this file in the room the reading's sample describes.</summary>
+    Placement PlaceFor(LocalModel model, Reading reading, int tokens, FitChoice choice) =>
+        ModelsCard.Place(reading.Profiles.GetValueOrDefault(model.Path), reading.Sample, tokens, choice, model.Format == "GGUF", HistoryOf(model, new(tokens, true, new()), reading), FreeSystemGiB(),
+            ModelsCard.Past(RecordOf(model), HistoryOf(model, new(tokens, true, new()), reading), new(tokens, true, new()), tokens) == true);
 
     async Task<(FileRow[] Rows, Reading Reading)> FileRows()
     {
@@ -62,11 +67,11 @@ internal sealed partial class Interactive
         {
             var about = m.Launchable ? ModelAbilities.Describe(m) : default;
             var record = RecordOf(m); var memory = reading.Profiles.GetValueOrDefault(m.Path);
-            var setup = LoadedFile(m) is { } live ? SetupOf(live) : LaunchPreset.Read(host, m.Path) is { } saved ? ModelsCard.Valid(saved, memory) : new(16384, true, new());
+            var room = reading with { Sample = RoomFor(m, reading) };
             string? cant = !m.Launchable ? ModelCompatibility.Assess(m, facts) is { Reason.Length: > 0 } verdict ? verdict.Reason : m.Support
                 : !Startable(m) ? "Load it in the desktop app." : ModelCompatibility.Pick(m, facts, settings.LlamaServer, managed) is { CanPick: false } pick ? pick.Text : null;
-            ContextTile[] tiles = m.Launchable ? Tiles(m, setup, reading, record) : [];
-            if (LoadedFile(m) == null && LaunchPreset.Read(host, m.Path) == null && tiles.Length > 0) setup = setup with { Context = ModelsCard.Best(tiles) };
+            ContextTile[] tiles = m.Launchable ? Tiles(m, room, record) : [];
+            var setup = LoadedFile(m) is { } live ? SetupOf(live) : StartSetup(m, room);
             return new FileRow(m, about.Merged, about.Specialty, record, ModelsCard.ReadsImages(about.Merged, memory?.ProjectorBytes > 0), setup, tiles, cant);
         }).ToArray());
         return (rows, reading);
@@ -83,15 +88,19 @@ internal sealed partial class Interactive
         if (InUse is { } live && rows.FirstOrDefault(r => r.Model.Path.Equals(live.Model.Path, StringComparison.OrdinalIgnoreCase)) is { } row)
         {
             var setup = SetupOf(live); var name = ModelsPage.Name(live.Model);
+            var memory = reading.Profiles.GetValueOrDefault(live.Model.Path); var room = RoomFor(live.Model, reading); var view = ModelsCard.View(memory, room, setup, HistoryOf(live.Model, setup, reading));
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
-                + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context), ModelsCard.RunOnChoices[(int)ModelsCard.On(setup)].Name }.Where(x => !string.IsNullOrEmpty(x)))));
+                + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
             Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, ModelServing.Projector(live.Model.Path) != null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
             if (ModelLadder.PrecisionWarning(live.Model) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
-            if (reading.Sample is { Error: null, Adapters: [{ TotalMiB: { } total }] } && live.OnGpu)
+            double held = HeldGiB(live, reading), total = ModelsCard.TotalGiB(reading.Sample);
+            Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsCard.CodingLine(setup.Context, row.Record).Text, ModelsCard.PlacementLine(setup, ModelsCard.CardName(reading.Sample), view.SystemGiB, memory?.Blocks ?? 0, view.Known).Text,
+                ModelsCard.MemoryLine(setup, live.OnGpu && held > 0 ? held : view.NeedGiB, total, double.MaxValue, view.AtLeast).Text)));
+            if (total > 0 && live.OnGpu)
             {
-                double held = HeldGiB(live, reading); var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held);
+                var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held);
                 var others = Loaded.Where(s => s.Id != live.Id).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s, reading))).ToArray();
-                Term.Line(Term.Paint(Term.Dim, "  " + ModelsCard.Sentence(ModelCardState.InUse, new(total / 1024, ModelsCard.Apps(reading.Sample, Loaded.Sum(s => HeldGiB(s, reading))), model, window, others))));
+                if (ModelsCard.Sentence(new(total, ModelsCard.Apps(reading.Sample, Loaded.Sum(s => HeldGiB(s, reading))), model, window, others), null, view.SystemGiB) is { Length: > 0 } says) Term.Line(Term.Paint(Term.Dim, "  " + says));
             }
         }
         else if (profile is { } connected) Term.Line("  " + Term.Paint(Term.Green, "● In use") + "  " + Term.Paint(Term.Bold, connected.DisplayName) + Term.Paint(Term.Dim, "  connected at " + connected.Endpoint));
@@ -99,7 +108,7 @@ internal sealed partial class Interactive
         {
             Term.Line("  " + Term.Paint(Term.Bold, "No model is loaded"));
             var best = rows.Where(r => r.Cant == null && ModelsCard.ForCode(r.Model, r.Declared, r.Specialty) && r.Tiles.Any(t => t.Good)).OrderByDescending(r => r.Record?.Jobs.Coding.Completed ?? 0).ThenByDescending(r => r.Model.Bytes).FirstOrDefault();
-            Term.Line(Term.Paint(Term.Dim, best != null ? $"  {ModelsPage.Name(best.Model)} is on this computer. {ModelsCard.Short(best.Tiles).Text}. /models start {Array.IndexOf(local, best.Model) + 1} loads it." : "  /models picks finds one that fits this computer."));
+            Term.Line(Term.Paint(Term.Dim, best != null ? $"  {ModelsPage.Name(best.Model)} is on this computer. {ModelsCard.Short(best.Tiles, best.Record).Text}. /models start {Array.IndexOf(local, best.Model) + 1} loads it." : "  /models picks finds one that fits this computer."));
         }
         foreach (var other in Loaded.Where(s => s.Profile.Id != profile?.Id))
             Term.Line("  " + Term.Paint(Term.Green, "○ Loaded") + "  " + ModelsPage.Name(other.Model) + Term.Paint(Term.Dim, $"  {ModelLadder.Label(SetupOf(other).Context)} · /model {Array.FindIndex(local, m => m.Path.Equals(other.Model.Path, StringComparison.OrdinalIgnoreCase)) + 1} uses it"));
@@ -132,7 +141,7 @@ internal sealed partial class Interactive
             string cell = name + (mark.Length > 0 ? "  " + Term.Paint(Term.Green, mark) : "") + new string(' ', 48 - name.Length - (mark.Length > 0 ? mark.Length + 2 : 0));
             string number = $"  {Array.IndexOf(local, r.Model) + 1,2} ";
             if (!r.Model.Launchable) { Term.Line(number + cell + Term.Paint(Term.Yellow, Term.Clip(r.Cant ?? "", 51).PadRight(52)) + ModelsPage.Size(r.Model.Bytes)); continue; }
-            var fit = ModelsCard.Short(r.Tiles);
+            var fit = ModelsCard.Short(r.Tiles, r.Record);
             Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelsCard.TestCell(ModelsCard.ForCode(r.Model, r.Declared, r.Specialty), r.Record?.Jobs.Test), 15)) + ModelsPage.Size(r.Model.Bytes));
             if (r.Cant != null) Term.Line("       " + Term.Paint(Term.Yellow, r.Cant));
         }

@@ -291,32 +291,25 @@ public enum MemoryFit {
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
-    /// The largest context, up to 32K, that leaves room when the file's metadata says nothing better: each 8K of
-    /// context is counted as roughly 0.5 GiB. This rough estimate can be 2–4 times under the real KV cache, so it
-    /// never goes past 32K; larger defaults need the model's KV profile (`defaultContext`).
-    public static func context(weights: Int64, budget: Int64 = budgetBytes) -> Int {
-        let spare = budget - neededBytes(weights: weights)
-        for context in [32768, 16384, 8192] where spare >= Int64(context / 8192 - 1) * 536_870_912 { return context }
-        return 4096
-    }
+    /// The context a Transformers folder starts with: the coding floor, or the most it holds when that is less. Its
+    /// memory under Python is not estimated well enough to offer more by itself.
+    public static func transformersContext(_ profile: ModelMemoryProfile) -> Int { min(ContextSizes.codingFloor(), profile.capacity) }
 
-    /// The context a model starts with when the user chose none (harness-speed.md §4, run-fixes.md §3): the largest
-    /// ladder step up to the model's declared maximum and at most 131,072 that is known to fit from Mason's record,
-    /// else estimated to fit, else (no estimate for the architecture) not yet recorded as failing to start, as the
-    /// Library, picker and CLI suggest. A start that runs out of memory steps down by itself (ModelServer.start).
+    /// The context a model starts with when the user chose none (docs/design/models-page.md): its best fit, as the
+    /// Models page and the command line suggest. A start that runs out of memory steps down by itself (ModelServer.start).
     public static func defaultContext(_ model: LocalModel, cpuOnly: Bool = false, home: URL = DataHome.url) -> Int {
-        if model.transformers { return 8192 }
         let profile = ModelMemory.read(model)
+        if model.transformers { return transformersContext(profile) }
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
         let memory = MemoryReading.unified()
         return ContextAdvice.recommend(profile, memory: memory, record: record).context
     }
 }
 
-/// A start that runs out of memory goes again at half the size, down to 32K, and says so (run-fixes.md §3).
+/// A start that runs out of memory goes again at half the size, down to the coding floor, and says so (run-fixes.md §3).
 public enum ContextStart {
-    /// The smallest size a start steps down to.
-    public static let floor = 32768
+    /// The smallest size a start steps down to: the measured coding floor.
+    public static var floor: Int { ContextSizes.codingFloor() }
 
     /// The size to try after a start at `size` ran out of memory; nil at the floor.
     public static func smaller(than size: Int) -> Int? {
@@ -532,7 +525,7 @@ public final class ModelServer {
                 throw CancellationError()
             } catch {
                 ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
-                // Out of memory at this size: the failure is recorded, and the start goes again at half the size, down to 32K.
+                // Out of memory at this size: the failure is recorded, and the start goes again at half the size, down to the coding floor.
                 guard !model.transformers, ContextStart.outOfMemory(error), let smaller = ContextStart.smaller(than: size) else { throw error }
                 didNotFit = size
                 size = smaller
@@ -619,6 +612,7 @@ public final class ModelServer {
         guard let script = TransformersRuntime.scriptFolder() else { throw MasonError("The Transformers server that ships with Mason was not found.") }
         guard let python = TransformersRuntime.python() else { throw MasonError("No python3 was found. Install Python with PyTorch and Transformers, or choose one with /models python PATH.") }
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
+        let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         let alias = "mason-" + UUID().uuidString.prefix(8).lowercased()
         let folder = DataHome.url.appendingPathComponent("model-servers")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -629,7 +623,7 @@ public final class ModelServer {
         let watcher = ModelServer.watcher
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", watcher, "mason-model", runFile.path, log.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: context ?? 8192, manifest: manifest)
+        process.arguments = ["-c", watcher, "mason-model", runFile.path, log.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: tokens, manifest: manifest)
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("Python could not start: \(error.localizedDescription)") }
@@ -653,7 +647,7 @@ public final class ModelServer {
                     try? FileManager.default.removeItem(at: runFile)
                     throw error
                 }
-                return ModelServer(model: model, endpoint: endpoint, context: status.context ?? context ?? 8192, log: log, runFile: runFile, process: process)
+                return ModelServer(model: model, endpoint: endpoint, context: status.context ?? tokens, log: log, runFile: runFile, process: process)
             }
             progress(status.text)
             try? await Task.sleep(nanoseconds: 700_000_000)

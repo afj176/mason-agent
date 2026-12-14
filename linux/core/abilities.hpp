@@ -151,7 +151,6 @@ struct ModelRecord {
 namespace records {
 
 constexpr const char* kFile = "model-records.json";
-constexpr int kAgentMinimum = 16384;
 constexpr const char* kNoRuns = "No runs yet. This fills in as you use the model.";
 
 json to_json(const ModelRecord& record);
@@ -186,23 +185,12 @@ struct TrackRow {
 std::string track_heading(const ModelRecord* record);
 std::vector<TrackRow> track(const ModelRecord& record);
 
-/// The context to suggest: the largest size of at least 16K that fits, up to 128K (kSuggestedContextCap), else 0.
-int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits);
-/// docs/design/run-fixes.md §3: the context to start a model at. The largest size up to 128K and the declared capacity
-/// that is known to fit from the record (it started there), else estimated to fit, else, when there is no estimate, not
-/// yet recorded as failing to start. A start at one size says that size fits, not that larger ones do not. When nothing
-/// qualifies, recommend()'s answer (the CPU, or a small starting point).
-Recommendation suggest(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
-/// A start that failed for memory is tried again at half the size, down to this.
-constexpr int kStepDownFloor = 32768;
 /// A start error that says the model did not fit in memory.
 bool memory_failure(const std::string& error);
 /// "Started at 64K: 128K did not fit in the graphics card's memory."
 std::string stepped_down(int started, int failed);
-/// Below 16K the agent has no room to work, unless a run there did not run out of room.
-bool too_small(int tokens, const ModelRecord* record);
 /// What to say beside a size: the record at that size, else `estimate` when it is a real one for this size, else
-/// "memory measured when started". Below the agent minimum, "too small for the agent" leads.
+/// "memory measured when started". A size that is not enough for coding (sizes::enough_for_coding) leads with "too small for the agent".
 std::string context_note(int tokens, const ModelRecord* record, const std::string& estimate = "");
 /// "21.4K": prompt tokens in thousands, one decimal.
 std::string thousands(int tokens);

@@ -40,10 +40,7 @@ public enum ModelsWords {
     public static func tokens(_ count: Int) -> String { ModelMemory.grouped(count) + " tokens" }
 
     /// "16k", "128k", "1M" for a context size.
-    public static func k(_ tokens: Int) -> String {
-        if tokens >= 1_000_000 { return "\(tokens / 1_000_000)M" }
-        return "\(tokens / 1024)k"
-    }
+    public static func k(_ tokens: Int) -> String { ContextSizes.label(tokens).replacingOccurrences(of: "K", with: "k") }
 
     /// "0.4" seconds, "3m 10s".
     public static func seconds(_ value: Double) -> String { value < 10 ? String(format: "%.1f", value) : String(Int(value.rounded())) }
@@ -206,25 +203,26 @@ public enum DownloadFit: Equatable {
 
 public enum PickSizing {
     static let gib = 1_073_741_824.0
-    public static let ladder = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
+    /// The sizes a file that is not here yet is judged at: up to what it declares, or up to 32K when it says nothing.
+    public static func ladder(_ maxContext: Int?) -> [Int] { ContextSizes.ladder(upTo: maxContext ?? ContextSizes.undeclaredTop) }
 
     /// About how much memory a file needs at a context size: the weights, a working allowance, and a cache that grows
     /// with the context. It is an estimate before the file's header can be read, so every sentence built on it says
     /// "about" or names a fit, never an exact figure.
     public static func needed(weights: Int64, context: Int) -> Int64 {
         let w = Double(weights)
+        // The cache is counted as a tenth of the weights, and at least 1 GiB, for every 16,384 tokens.
         let perSixteenK = max(1.0 * gib, w * 0.1)
         return Int64(w * 1.05 + 0.5 * gib + perSixteenK * Double(context) / 16384)
     }
 
     /// The fit of a file of `weights` bytes against `graphics` bytes models can use and `memory` bytes of the computer.
     public static func fit(weights: Int64, graphics: Int64, memory: Int64, maxContext: Int? = nil) -> DownloadFit {
-        let limit = maxContext ?? ladder.last!
-        if let room = ladder.last(where: { $0 <= limit && needed(weights: weights, context: $0) <= graphics }) {
-            return room >= 32768 ? .fits(room: room) : .justFits(near: room)
+        let sizes = ladder(maxContext), floor = ContextSizes.codingFloor()
+        if let room = sizes.last(where: { needed(weights: weights, context: $0) <= graphics }) {
+            return room >= floor ? .fits(room: room) : .justFits(near: room)
         }
-        if limit < ladder[0], needed(weights: weights, context: limit) <= graphics { return .justFits(near: limit) }
-        if needed(weights: weights, context: min(16384, limit)) <= memory { return .spills }
+        if needed(weights: weights, context: min(floor, sizes.last ?? floor)) <= memory { return .spills }
         return .tooLarge
     }
 
@@ -242,16 +240,17 @@ public enum PickSizing {
     public static func fileCell(_ fit: DownloadFit, aboutTokensPerSecond: Double?) -> String {
         let speed = aboutTokensPerSecond.map { " · about \(Int($0.rounded())) tok/s" } ?? ""
         switch fit {
-        case .fits(let room): return "● Likely fits · \(ModelsWords.k(min(room, 32768))) context" + speed
+        case .fits(let room): return "● Likely fits · \(ModelsWords.k(room)) context" + speed
         case .justFits(let near): return "◐ Just fits · keep context near \(ModelsWords.k(near))" + speed
         case .spills: return "◐ Above suggested budget" + speed
         case .tooLarge: return "● " + ModelsWords.tooLargeForThisPC
         }
     }
 
-    /// Prefer 16k, then try shorter contexts before giving up. Respect the model's own limit.
+    /// Prefer the coding floor, then try shorter contexts before giving up. Respect the model's own limit.
     public static func bestFit(_ builds: [HubBuild], graphics: Int64, maxContext: Int? = nil, extraBytes: Int64 = 0) -> HubBuild? {
-        for context in ladder.reversed() where context <= min(maxContext ?? 16384, 16384) {
+        let floor = ContextSizes.codingFloor()
+        for context in ContextSizes.ladder(upTo: min(maxContext ?? floor, floor)).reversed() {
             if let build = ModelPicks.sized(builds, graphics: graphics, context: context, extraBytes: extraBytes) { return build }
         }
         return nil
@@ -305,7 +304,7 @@ public struct ModelPick: Equatable {
     public var context: Int {
         switch fit {
         case .justFits(let near): return near
-        case .fits(let room): return min(room, 32768)
+        case .fits(let room): return room
         default: return 0
         }
     }
@@ -320,7 +319,7 @@ public struct ModelPick: Equatable {
 public enum ModelPicks {
     public static func emptyMessage(_ candidates: [PickCandidate]) -> String {
         candidates.isEmpty ? "Couldn’t load model details from Hugging Face. Check your connection and try again."
-            : "None of the models checked fit the current budget, even at 4k context. Close other apps and check again."
+            : "None of the models checked fit the current budget, even with a small context. Close other apps and check again."
     }
 
     /// Publishers whose GGUF conversions are widely used. Picks are read live from their repositories on Hugging
@@ -330,7 +329,7 @@ public enum ModelPicks {
     public static let considered = 30
     public static let cacheHours = 24.0
 
-    /// Best quality first; the largest of these that fits with a 16k context is the one sized for this computer.
+    /// Best quality first; the largest of these that fits at the coding floor is the one sized for this computer.
     static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M"]
 
     /// A build below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, IQ3_XXS/XS/S, Q3_K_S): never a pick.
@@ -350,7 +349,7 @@ public enum ModelPicks {
     /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
     /// or F16 releases) that fits at the chosen context; nil when none does. Never below Q3_K_M / IQ3_M,
     /// so a model that only fits at IQ1/IQ2/Q2 is left out.
-    public static func sized(_ builds: [HubBuild], graphics: Int64, context: Int = 16384, extraBytes: Int64 = 0) -> HubBuild? {
+    public static func sized(_ builds: [HubBuild], graphics: Int64, context: Int = ContextSizes.codingFloor(), extraBytes: Int64 = 0) -> HubBuild? {
         let models = builds.filter { $0.bytes > 0 && !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
         let fitting = models.filter { PickSizing.needed(weights: $0.bytes + extraBytes, context: context) <= graphics }
         for quant in quality { if let build = fitting.filter({ $0.quant == quant }).max(by: { $0.bytes < $1.bytes }) { return build } }
@@ -378,7 +377,7 @@ public enum ModelPicks {
     static func chatModel(_ id: String, declared: DeclaredAbilities?) -> Bool {
         guard let declared, LocalModel.nonChatRole(name(id)) == nil, !name(id).lowercased().contains("ocr"), ModelAbilities.specialty(declared) == nil,
               ["", "text-generation", "image-text-to-text", "any-to-any"].contains(declared.cardTask ?? ""),
-              (declared.contextTrain ?? 16384) >= 4096 else { return false }
+              declared.contextTrain.map({ $0 >= ContextSizes.smallest * 2 }) ?? true else { return false }
         return declared.toolCalls != nil || declared.cardTags?.contains("conversational") == true
     }
 
@@ -432,7 +431,7 @@ public enum ModelPicks {
         }
         func rank(_ pick: ModelPick) -> (Int, Int, Int, Int) {
             let proven = families[family(pick.name)].map { $0.runs > 0 && $0.completed * 2 >= $0.runs } ?? false
-            return (pick.toolCalls ? 1 : 0, min(16384, pick.context), proven ? 1 : 0, pick.downloads)
+            return (pick.toolCalls ? 1 : 0, min(ContextSizes.codingFloor(), pick.context), proven ? 1 : 0, pick.downloads)
         }
         return fitting.sorted { rank($0) != rank($1) ? rank($0) > rank($1) : $0.repository < $1.repository }
     }
@@ -533,15 +532,16 @@ public enum AbilityTable {
 // MARK: fit rows in the detail panel
 
 public enum FitRows {
-    /// Compare the suggested unified memory budget at common context sizes up to the declared limit.
-    public static func rows(_ profile: ModelMemoryProfile, memory: MemoryReading) -> [(size: String, text: String, state: FitState)] {
-        let top = min(131072, profile.capacity)
-        return Array(Set([8192, 16384, 32768, 65536, top].filter { $0 <= top })).sorted().map { tokens in
+    /// Compare the suggested unified memory budget at the sizes the card's chips show: the best fit, its neighbours
+    /// and the most the model holds.
+    public static func rows(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord? = nil) -> [(size: String, text: String, state: FitState)] {
+        let best = ContextSizes.bestFit(profile, memory: memory, record: record).tokens
+        return ContextSizes.chips(ContextSizes.ladder(profile), best: best).map { tokens in
             let fit = ModelMemory.assess(profile, memory: memory, context: tokens)
             let text: String
             switch fit.state {
             case .likelyFits: text = "fits"
-            case .tight: text = "tight fit"
+            case .tight: text = "just fits"
             case .tooLarge: text = "above budget"
             case .unverified, .waiting: text = "not known"
             }

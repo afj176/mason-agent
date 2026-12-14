@@ -200,7 +200,7 @@ internal sealed partial class Interactive
         catch (Exception e) when (e is JsonException or IOException or ArgumentException) { return []; }
     }
 
-    /// <summary>"/models start NUMBER|NAME [16k] [cpu|gpu] [--alongside]". Without a size the picker opens; a typed size that is tight or too large asks first.</summary>
+    /// <summary>"/models start NUMBER|NAME [16k|1m] [cpu|gpu] [--alongside]". Without a size the picker opens; a typed size that is too big for the card asks how it should fit.</summary>
     async Task StartNamed(string argument, bool setup = false)
     {
         var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
@@ -233,29 +233,20 @@ internal sealed partial class Interactive
         if (!Startable(model)) throw new ArgumentException(ModelsPage.Name(model) + " can't start here. " + (ModelVerdict.CantChat(model.Role) ?? (model.Launchable ? "Load it in the desktop app." : model.Support)));
         var reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
         reading = reading with { Sample = RoomFor(model, reading, alongside) };
-        var raw = reading.Profiles.GetValueOrDefault(model.Path);
+        var raw = reading.Profiles.GetValueOrDefault(model.Path); string name = ModelsPage.Name(model); bool gguf = model.Format == "GGUF";
+        if (context is { } typedSize) context = ContextSizes.Typed(typedSize, ModelLadder.Declared(raw));
+        if (context is { } asked && ModelLadder.Declared(raw) is { } most && asked > most) throw new ArgumentException(ContextSizes.Refused(name, most));
         bool advanced = kv != null || layers != null;
         if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
-        if (advanced) gpu = true;
-        // The setup it would load with: what was typed, else what loaded last time, else the suggestion.
-        var start = StartSetup(model, reading, context != null);
-        var cache = CachePlan.Parse(kv, layers, gpu == false || advanced ? null : start.Cache, raw?.Blocks ?? 0);
-        start = new(Math.Min(context ?? start.Context, raw is { ContextDeclared: true } ? raw.MaxContext : int.MaxValue), gpu ?? start.Gpu, cache);
-        if (raw != null) reading.Profiles[model.Path] = cache.Apply(raw) with { History = HistoryOf(model, start with { Gpu = true }, reading) };
-        if (context is { } typed && typed > start.Context) Term.Line(Term.Paint(Term.Dim, $"  {model.Name} holds up to {start.Context:N0} tokens; using that."));
+        // Placed by hand (--kv, --gpu-layers or cpu), else by Mason: the size typed, the one that loaded last time, or the best fit.
+        bool byHand = advanced || gpu == false;
+        var record = RecordOf(model); int best = ModelsCard.Best(Tiles(model, reading, record), record).Tokens;
+        var start = StartSetup(model, reading, context, fresh: gpu == true);
+        if (byHand) start = new LaunchPreset(context ?? start.Context, gpu != false, CachePlan.Parse(kv, layers, null, raw?.Blocks ?? 0)) { ByHand = true };
         if (setup || preview || advanced)
         {
-            var profile = reading.Profiles.GetValueOrDefault(model.Path);
-            var fit = ModelMemory.Assess(profile, reading.Sample, start.Context);
-            Term.Line($"  {model.Name}  {start.Context:N0} tokens  {(start.Gpu ? "GPU" : "CPU")}");
-            Term.Line(start.Gpu ? "  " + fit.State + "  " + fit.Detail : "  CPU only. GPU estimates do not apply.");
-            if (start.Gpu && raw != null)
-            {
-                Term.Line("  " + cache.Explain(raw));
-                if (profile?.History?.Evidence(start.Context) is { Length: > 0 } verified) Term.Line("  " + verified);
-                if (fit.State == ModelFit.Tight) Term.Line("  Possible with limited headroom.");
-            }
-            Term.Line("  " + ModelMemory.Recommend(profile, reading.Sample, RecordOf(model)).Text);
+            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), FreeSystemGiB())) Term.Line("  " + line);
+            if (start is { Gpu: true, ByHand: true } && raw != null) Term.Line(Term.Paint(Term.Dim, "  " + (start.Cache ?? new()).Explain(raw)));
             if (preview || (setup && !Term.Interactive)) return;
             var stops = Stops(model, alongside);
             if (setup && !Confirm(stops == null ? "Load this setup?" : "Stop " + ModelsPage.Name(stops.Model) + " and load this setup?")) return;
@@ -265,21 +256,24 @@ internal sealed partial class Interactive
             if (Picker(model, reading, start) is { } pick) await StartModel(model, pick, reading, alongside);
             return;
         }
-        if (context != null && start.Gpu)
+        else if (context != null && !start.ByHand)
         {
-            if (ConfirmTyped(model, start.Context, reading) is not { } confirmed) return;
-            start = start with { Context = confirmed.Tokens, Gpu = confirmed.Gpu };
+            if (ConfirmTyped(model, start, best, reading) is not { } confirmed) return;
+            start = confirmed;
         }
         await StartModel(model, start, reading, alongside);
     }
 
-    /// <summary>The setup a file starts with: the last one that loaded, else the suggestion for this computer.</summary>
-    LaunchPreset StartSetup(LocalModel model, Reading reading, bool typed)
+    /// <summary>The setup a file starts with: the size typed, else the one that loaded last time, else the best fit for
+    /// this computer, placed by Mason for the memory in <paramref name="reading"/> (whose sample is the room the file
+    /// loads into). A setup placed by hand is kept unless a size was typed or <paramref name="fresh"/> asks for Mason's own.</summary>
+    LaunchPreset StartSetup(LocalModel model, Reading reading, int? typed = null, bool fresh = false)
     {
-        var memory = reading.Profiles.GetValueOrDefault(model.Path);
-        if (LaunchPreset.Read(host, model.Path) is { } saved) return ModelsCard.Valid(typed ? saved with { Gpu = true } : saved, memory);
-        var suggested = ModelMemory.Recommend(memory, reading.Sample, RecordOf(model));
-        return new(suggested.Context, typed || suggested.Gpu, new());
+        var memory = reading.Profiles.GetValueOrDefault(model.Path); var record = RecordOf(model);
+        var saved = LaunchPreset.Read(host, model.Path) is { } kept ? ModelsCard.Valid(kept, memory) : null;
+        if (typed == null && !fresh && saved is { ByHand: true }) return saved;
+        int size = typed ?? saved?.Context ?? ModelsCard.Best(Tiles(model, reading, record), record).Tokens;
+        return PlaceFor(model, reading, size, saved is { ByHand: false, Cache.Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory).Setup;
     }
     /// <summary>The loaded model a start stops: the same file, else the one in use unless it loads alongside.</summary>
     ServedModel? Stops(LocalModel model, bool alongside) =>
@@ -323,7 +317,7 @@ internal sealed partial class Interactive
             reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
             reading = reading with { Sample = RoomFor(model, reading, alongside) };
         }
-        var start = setup ?? StartSetup(model, reading, false); var cache = start.Cache ?? new();
+        var start = setup ?? StartSetup(model, reading); var cache = start.Cache ?? new();
         var stops = Stops(model, alongside); var name = ModelsPage.Name(model);
         // Beside a model that still answers the new one only waits its turn; otherwise it is used from the next message.
         bool connected = alongside && InUse == null && profile is { } server && await Serves(server, key);
@@ -334,7 +328,7 @@ internal sealed partial class Interactive
         {
             Term.Line();
             Term.Line("  " + Term.Paint(Term.Bold, "Starting " + model.Name) + Term.Paint(Term.Dim, $" · {ModelLadder.Label(start.Context)} · {(device ? "GPU" : "CPU")}" + (stops != null && stops.Model.Path != model.Path ? " · stops " + ModelsPage.Name(stops.Model) : "")));
-            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, new ModelLaunchOptions(start.Context) { Cache = cache }, phase, stops));
+            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, new ModelLaunchOptions(start.Context) { Cache = cache, ByHand = start.ByHand }, phase, stops));
         }
         ServedModel live;
         try
@@ -357,7 +351,7 @@ internal sealed partial class Interactive
         // run-fixes.md §3: a start that stepped down for memory runs at the smaller size and says so.
         if (live.StartNote is { } stepped) Term.Line(Term.Paint(Term.Yellow, "  " + stepped));
         var ran = SetupOf(live);
-        LaunchPreset.Save(host, model.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null);
+        LaunchPreset.Save(host, model.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null, ran.ByHand);
         if (takesOver)
         {
             Use(live);
@@ -520,7 +514,7 @@ internal sealed partial class Interactive
                 var v = variants[i];
                 var estimate = ModelsPage.Option(id, v, pc, declared);
                 string fit = v.Format != "GGUF" ? Term.Paint(Term.Dim, "runs in the desktop app") : estimate.Room != null
-                    ? Term.Paint(estimate.Room >= 32768 ? Term.Green : Term.Yellow, estimate.Estimate)
+                    ? Term.Paint(estimate.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, estimate.Estimate)
                     : Term.Paint(Term.Yellow, "Above suggested budget");
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Clip(v.Name, 46).PadRight(46)} {Term.Paint(Term.Dim, (HubFormat.Size(v.Bytes) + (v.Quality.Length > 0 ? " · " + v.Quality : "")).PadRight(40))} {fit}{(v == best ? Term.Paint(Term.Accent, "  ← suggested") : "")}");
             }
@@ -683,7 +677,7 @@ internal sealed partial class Interactive
             for (int i = 0; i < choices.Length; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, Term.Clip(choices[i].Name, 60))}" + Term.Paint(Term.Dim, $"  {choices[i].Size}"));
             Term.Write("  Start which? Type a number, or press Enter to skip: ");
             var answer = Console.ReadLine()?.Trim();
-            if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading, StartSetup(chosen, reading, false)) is { } pick) await StartModel(chosen, pick, reading); }
+            if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading, StartSetup(chosen, reading)) is { } pick) await StartModel(chosen, pick, reading); }
             else Term.Line(Term.Paint(Term.Dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server."));
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.") + Term.Paint(Term.Dim, " /models continues when you are ready.")); }

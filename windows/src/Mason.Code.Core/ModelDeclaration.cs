@@ -57,13 +57,13 @@ public sealed record ModelDeclaration
         var levels = Reasoning.Where(l => !l.Equals("none", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (levels.Length > 0) chips.Add("Reasoning: " + string.Join(", ", levels));
         else if (Thinks == true) chips.Add("Reasoning");
-        if (TrainContext is > 0 and var context) chips.Add("Up to " + Tokens(context) + " context");
+        if (TrainContext is > 0 and var context) chips.Add("Up to " + ContextSizes.Label(context) + " context");
         if (Parameters is > 0 and var parameters) chips.Add(Count(parameters) + " parameters");
         if (CardLine(CardTags) is { } card) chips.Add(card);
         return chips.ToArray();
     }
 
-    /// <summary>262144 → "262K", 32768 → "32K", 1048576 → "1M".</summary>
+    /// <summary>A count of tokens: 262144 → "262K", 32768 → "32K". A context size is labelled by <see cref="ContextSizes.Label"/> instead (262,144 is "256K").</summary>
     public static string Tokens(long tokens) => tokens >= 1_000_000 ? $"{tokens / 1048576d:0.#}M" : tokens >= 1000 ? $"{tokens / 1000}K" : tokens.ToString();
     /// <summary>7615616512 → "7.6B", 27_300_000_000 → "27.3B", 600_000_000 → "600M".</summary>
     public static string Count(long parameters) => parameters >= 1_000_000_000 ? $"{parameters / 1e9:0.#}B" : $"{parameters / 1e6:0}M";

@@ -20,7 +20,6 @@ namespace {
 constexpr int64_t kHeaderLimit = 16LL * 1024 * 1024;
 /// The compute buffer of a 1024-token microbatch (logits and activations), on top of the runtime's own 0.75 GiB.
 constexpr double kComputeBuffer = kGiB * 0.5;
-constexpr int kCandidates[] = {2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144};
 const char* const kUnreadable = "Model metadata could not be read safely. Check files and compatibility; no fit claim is made.";
 
 /// Metadata that breaks the format's rules or Mason's bounds.
@@ -126,18 +125,6 @@ bool whole(double value) { return value == std::floor(value); }
 std::string without_period(std::string text) {
     while (!text.empty() && text.back() == '.') text.pop_back();
     return text;
-}
-
-/// Every step up to the model's capacity, before trimming to six.
-std::vector<int> all_steps(const MemoryProfile& profile) {
-    const int cap = profile.context_cap();
-    std::vector<int> steps;
-    for (int candidate : kCandidates) {
-        if (candidate <= cap) steps.push_back(candidate);
-    }
-    const bool candidate = std::find(std::begin(kCandidates), std::end(kCandidates), cap) != std::end(kCandidates);
-    if (!candidate && (steps.empty() || cap > steps.back())) steps.push_back(cap);
-    return steps;
 }
 
 std::string fixed(double value, int decimals) {
@@ -252,7 +239,7 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
             const double window = number("attention.sliding_window");
             const double local_key = number("attention.key_length_swa", key_length), local_value = number("attention.value_length_swa", value_length);
             if (!mask || !counts || mask->size() != layers || counts->size() != layers || begin < 0 || end <= begin || end > layers ||
-                repeats < 1 || repeats > 64 || window < 1 || window > 1048576 ||
+                repeats < 1 || repeats > 64 || window < 1 || window > 2147483647.0 ||
                 !whole(begin) || !whole(end) || !whole(repeats) || !whole(window)) return unavailable(insufficient);
             for (double length : {key_length, value_length, local_key, local_value})
                 if (length <= 0 || length > 8192 || !whole(length)) return unavailable(insufficient);
@@ -592,6 +579,12 @@ MemoryReading read_memory() {
         } catch (const std::exception&) {
         }
     }
+    if (reading.gpu) {
+        try {
+            if (auto system = parse_meminfo(read_file("/proc/meminfo"))) reading.system_free_bytes = system->free_bytes;
+        } catch (const std::exception&) {
+        }
+    }
     reading.ambiguous = multiple;
     std::lock_guard<std::mutex> guard(reading_lock);
     last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
@@ -616,7 +609,7 @@ void forget_memory_reading() {
 std::string fit_label(Fit fit) {
     switch (fit) {
         case Fit::Likely: return "Likely fits";
-        case Fit::Tight: return "Tight fit";
+        case Fit::Tight: return "Just fits";
         case Fit::TooLarge: return "Too large for free memory";
         case Fit::Unverified: return "Fit unverified";
         case Fit::Waiting: break;
@@ -712,7 +705,8 @@ std::string MemoryProfile::evidence(int context) const {
 
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context) {
     FitAssessment out;
-    out.tokens = std::min(context, profile.context_cap());
+    // Never more than the model says it holds; one that says nothing is taken at the size asked for.
+    out.tokens = profile.context_declared ? std::min(context, profile.max_context) : context;
     out.weight_gib = profile.weight_bytes / kGiB;
     if (profile.estimated()) {
         const double cache = profile.kv_bytes_per_token * out.tokens;
@@ -743,31 +737,44 @@ FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, 
     return out;
 }
 
-std::vector<int> ladder_steps(const MemoryProfile& profile) {
-    std::vector<int> steps = all_steps(profile);
-    if (steps.size() > 6) steps.erase(steps.begin(), steps.end() - 6);
+std::vector<int> ladder_steps(int64_t declared) {
+    const int64_t cap = std::clamp<int64_t>(declared > 0 ? declared : kUndeclaredContext, 1, INT32_MAX);
+    std::vector<int> steps;
+    for (int64_t step = kSmallestContext; step < cap; step *= 2) steps.push_back(static_cast<int>(step));
+    steps.push_back(static_cast<int>(cap));
     return steps;
 }
 
+std::vector<int> ladder_steps(const MemoryProfile& profile) { return ladder_steps(profile.context_declared ? profile.max_context : 0); }
+
 std::string context_label(int tokens) {
     if (tokens < 1000) return std::to_string(tokens);
-    // A declared size in decimal thousands stays one (128000 → 128K); the rest count binary ones (16384 → 16K).
-    if (tokens % 1000 == 0) return std::to_string(tokens / 1000) + "K";
-    return std::to_string(std::llround(tokens / 1024.0)) + "K";
+    // A size in decimal thousands stays one (128000 → 128K, 1000000 → 1M); the rest count binary ones (16384 → 16K).
+    const bool decimal = tokens % 1000 == 0;
+    if (tokens < 1000000) return std::to_string(decimal ? tokens / 1000 : std::llround(tokens / 1024.0)) + "K";
+    const double millions = decimal ? tokens / 1e6 : tokens / 1048576.0;
+    const long long tenths = std::llround(millions * 10);
+    return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") + "M";
 }
 
 std::optional<int> parse_context_size(const std::string& text) {
-    std::string value = trim(text);
-    int64_t multiplier = 1;
-    if (!value.empty() && (value.back() == 'k' || value.back() == 'K')) {
-        multiplier = 1024;
+    std::string value = to_lower(trim(text));
+    double multiplier = 1;
+    if (!value.empty() && (value.back() == 'k' || value.back() == 'm')) {
+        multiplier = value.back() == 'k' ? 1024 : 1048576;
         value.pop_back();
     }
-    if (value.empty() || value.size() > 9 || !std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isdigit(c); })) return std::nullopt;
-    const int64_t tokens = std::stoll(value) * multiplier;
-    if (tokens < 512 || tokens > (1LL << 24)) return std::nullopt;
+    // Digits, with one decimal point only before a K or an M ("1.5m").
+    const size_t point = value.find('.');
+    const std::string whole = value.substr(0, point), part = point == std::string::npos ? "" : value.substr(point + 1);
+    const auto digits = [](const std::string& s) { return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); }); };
+    if (whole.empty() || whole.size() > 10 || !digits(whole) || !digits(part) || part.size() > 3 || (point != std::string::npos && (multiplier == 1 || part.empty()))) return std::nullopt;
+    const double tokens = std::round(std::stod(value) * multiplier);
+    if (tokens < 512 || tokens > INT32_MAX) return std::nullopt;
     return static_cast<int>(tokens);
 }
+
+double rough_need(double weight_bytes, int tokens) { return weight_bytes * 1.1 + 0.5 * kGiB + 64.0 * 1024 * tokens; }
 
 std::string group_digits(int64_t value) {
     std::string digits = std::to_string(value < 0 ? -value : value), out;
@@ -779,21 +786,6 @@ std::string group_digits(int64_t value) {
 }
 
 std::string gib_text(double gib) { return fixed(gib, 1); }
-
-Recommendation recommend(const MemoryProfile& profile, const MemoryReading& memory) {
-    const int cap = std::min(profile.context_cap(), kSuggestedContextCap);
-    const std::vector<int> steps = ladder_steps(profile);
-    for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
-        if (*step <= cap && assess(profile, memory, *step).fit == Fit::Likely) return {true, *step, "Suggested: " + context_label(*step) + " on GPU · largest likely fit"};
-    }
-    const int start = std::min(2048, cap);
-    const FitAssessment small = assess(profile, memory, std::min(512, cap));
-    if (small.fit == Fit::Tight || small.fit == Fit::TooLarge) {
-        const bool weights = small.lower_bound || small.weight_gib + small.spare_gib > small.free_gib;
-        return {false, start, std::string("Suggested: CPU · ") + (weights ? "weights exceed free memory" : "GPU headroom is limited")};
-    }
-    return {true, start, "Suggested starting point: GPU · " + context_label(start) + " · fit unverified"};
-}
 
 std::string fit_detail(const FitAssessment& fit, const MemoryProfile& profile, bool cpu) {
     if (cpu) return "Runs from system RAM. Available RAM is not checked here, and CPU turns are much slower.";
@@ -828,39 +820,6 @@ Tone tone_of(Fit fit) {
         case Fit::TooLarge: return Tone::Over;
         default: return Tone::Muted;
     }
-}
-
-FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, const MemoryReading& memory) {
-    const std::string role = model.role();
-    if (role == "projector") return {{{"─", Tone::Muted}}, "vision companion"};
-    if (!memory.usable()) return {{{"?", Tone::Muted}}, "waiting for a memory reading"};
-    if (role == "embeddings" || role == "reranker") {
-        const double spare = std::max(0.5, memory.total_gib() * 0.05), weights = profile.weight_bytes / kGiB;
-        if (weights + spare <= memory.free_gib()) return {{{"●", Tone::Good}}, "fits"};
-        return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
-    }
-    if (!profile.estimated()) {
-        if (assess(profile, memory, 2048).lower_bound) return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
-        return {{{"?", Tone::Muted}}, "fit unverified"};
-    }
-    std::vector<int> steps;
-    for (int step : all_steps(profile)) {
-        if (step <= kSuggestedContextCap) steps.push_back(step);
-    }
-    if (steps.size() > 5) steps.erase(steps.begin(), steps.end() - 5);
-    if (steps.empty()) steps.push_back(std::min(2048, profile.context_cap()));
-    FitSummary summary;
-    int largest_likely = 0;
-    bool any = false;
-    for (int step : steps) {
-        const Fit fit = assess(profile, memory, step).fit;
-        summary.marks.push_back({fit == Fit::Likely ? "●" : fit == Fit::Tight ? "◐" : "○", fit == Fit::TooLarge ? Tone::Muted : tone_of(fit)});
-        if (fit == Fit::Likely) largest_likely = step;
-        any = any || fit == Fit::Likely || fit == Fit::Tight;
-    }
-    if (!any) return {{{"✕", Tone::Over}}, "needs " + gib_text(assess(profile, memory, steps.front()).low_gib) + "+ GiB · try CPU"};
-    summary.note = largest_likely > 0 ? "up to " + context_label(largest_likely) : "tight at " + context_label(steps.front());
-    return summary;
 }
 
 std::string quant_in_name(const std::string& name) {

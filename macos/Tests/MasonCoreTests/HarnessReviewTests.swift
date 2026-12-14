@@ -95,9 +95,10 @@ extension HarnessSpeedTests {
 
     // MARK: the context default
 
-    func testTheRoughEstimateNeverSuggestsMoreThan32K() {
-        XCTAssertEqual(MemoryFit.context(weights: 1_000_000, budget: 1 << 40), 32768)
-        XCTAssertEqual(MemoryFit.context(weights: 1_000_000, budget: 1_000_000_000), 4096)
+    func testAModelThatDeclaresNoContextGetsSizesUpTo32K() {
+        let undeclared = ModelMemoryProfile(weightBytes: 1_000_000, kvBytesPerToken: 1, workspaceBytes: 0, maxContext: 4096, contextDeclared: false)
+        XCTAssertEqual(ContextSizes.ladder(undeclared).last, ContextSizes.undeclaredTop)
+        XCTAssertEqual(ModelMemory.label(ContextSizes.undeclaredTop), "32K")
     }
 
     // MARK: loose edits

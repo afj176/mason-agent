@@ -20,7 +20,8 @@ internal sealed partial class Interactive
         });
 
     static string ToneColor(FitTone tone) => tone switch { FitTone.Fits => Term.Green, FitTone.Tight => Term.Yellow, FitTone.TooLarge => Term.Red, _ => Term.Dim };
-    static string Symbol(ModelFit fit) => ModelLadder.Tone(fit) switch { FitTone.Fits => "●", FitTone.Tight => "◐", FitTone.TooLarge => "○", _ => "?" };
+    static string Symbol(FitTone tone) => tone switch { FitTone.Fits => "●", FitTone.Tight => "◐", FitTone.TooLarge => "○", _ => "?" };
+    static string Symbol(ModelFit fit) => Symbol(ModelLadder.Tone(fit));
     static string Paint(ModelFit fit, string text) => Term.Paint(ToneColor(ModelLadder.Tone(fit)), text);
 
     /// <summary>"RTX 4070 · 8.2 of 12.0 GiB free", or why there is no reading.</summary>
@@ -31,22 +32,25 @@ internal sealed partial class Interactive
         return sample is { Adapters.Length: > 1 } ? "several GPUs · fit is not estimated" : "no GPU memory reading";
     }
 
-    /// <summary>The GPU fit column: one symbol per ladder step up to 32K, and a short note.</summary>
+    /// <summary>The GPU fit column: one symbol for each of the sizes the card would show as chips, and a short note.</summary>
     (string Symbols, int Width, string Note) FitColumn(LocalModel model, Reading reading)
     {
         if (ModelVerdict.CantChat(model.Role) is { } reason) return ("─", 1, reason);
         if (!model.Launchable) return ("─", 1, model.Support);
         var profile = reading.Profiles.GetValueOrDefault(model.Path);
         if (!Startable(model)) return ("─", 1, "load it in the desktop app");
-        var steps = ModelLadder.Steps(profile).Where(t => t <= ModelLadder.SuggestedMax).TakeLast(5).ToArray();
+        var record = RecordOf(model); var ladder = ModelLadder.Steps(profile);
+        var tiles = Tiles(model, reading, record);
+        var steps = ContextSizes.Chips(ladder, ModelsCard.Best(tiles, record).Tokens);
         var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
-        if (fits.All(f => ModelLadder.Tone(f) == FitTone.Muted))
+        var shown = steps.Select(t => tiles.First(x => x.Tokens == t)).ToArray();
+        if (shown.All(t => ModelsCard.Tone(t) == FitTone.Muted))
             return fits[0].State == ModelFit.Unverified ? (Term.Paint(Term.Dim, "?"), 1, "fit unverified") : (Term.Paint(Term.Dim, "—"), 1, fits[0].State.ToLowerInvariant());
-        if (fits.All(f => f.State == ModelFit.TooLarge))
+        if (shown.All(t => ModelsCard.Tone(t) == FitTone.TooLarge))
             return (Term.Paint(Term.Red, "✕"), 1, fits[0].Estimated ? $"needs {fits[0].LowGiB:0.0}+ GiB · try CPU" : "weights alone exceed free memory");
-        string symbols = string.Concat(fits.Select(f => Paint(f, Symbol(f))));
-        int best = Array.FindLastIndex(fits, f => f.State == ModelFit.Fits);
-        string note = best >= 0 ? "up to " + ModelLadder.Label(steps[best]) : "tight at " + ModelLadder.Label(steps[Array.FindIndex(fits, f => f.State == ModelFit.Tight)]);
+        // The symbols and the note read the settled sizes, so a smaller size never looks tighter than a larger one.
+        string symbols = string.Concat(shown.Select(t => Term.Paint(ToneColor(ModelsCard.Tone(t)), Symbol(ModelsCard.Tone(t)))));
+        string note = ModelsCard.Short(tiles, record).Text; note = char.ToLowerInvariant(note[0]) + note[1..];
         return (symbols, fits.Length, note);
     }
 
@@ -84,7 +88,7 @@ internal sealed partial class Interactive
             }
             if (local.Length > shown.Length) rows.Add(Term.Paint(Term.Dim, $"       … and {local.Length - shown.Length} more files"));
             rows.Add("");
-            rows.Add(Term.Paint(Term.Dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 16k" + Term.Paint(Term.Dim, " to skip the picker"));
+            rows.Add(Term.Paint(Term.Dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 " + ModelLadder.Label(ContextSizes.CodingFloor()).ToLowerInvariant() + Term.Paint(Term.Dim, " to skip the picker"));
             return rows;
         }
         bool canChoose = Term.Interactive && Term.Ansi && shown.Length + 8 < SafeHeight();
@@ -106,7 +110,7 @@ internal sealed partial class Interactive
             if (!Startable(model)) { Term.Line(Term.Paint(Term.Yellow, "  " + model.Name + ": " + columns[selected].Note + ".")); return; }
             if (LoadedFile(model) is { } running) { Use(running); Term.Line("  Model: " + Term.Paint(Term.Bold, ModelsPage.Name(model))); return; }
             var room = reading with { Sample = RoomFor(model, reading) };
-            if (Picker(model, room, StartSetup(model, room, false)) is { } pick) await StartModel(model, pick, room);
+            if (Picker(model, room, StartSetup(model, room)) is { } pick) await StartModel(model, pick, room);
             return;
         }
     }
@@ -122,16 +126,22 @@ internal sealed partial class Interactive
         var profile = reading.Profiles.GetValueOrDefault(model.Path);
         var steps = ModelLadder.Steps(profile);
         var record = RecordOf(model);
-        var suggested = ModelMemory.Recommend(profile, reading.Sample, record);
+        var tiles = Tiles(model, reading, record);
+        int best = ModelsCard.Best(tiles, record).Tokens;
         var abilities = AbilityLines(model);
         int at = Array.IndexOf(steps, start.Context); if (at < 0) at = Math.Max(0, Array.FindLastIndex(steps, t => t <= start.Context));
         bool gpu = start.Gpu, explain = false;
         if (!Term.Interactive || !Term.Ansi) return start;
         var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
+        // Colours and symbols come from the settled sizes: fit never goes backwards.
+        var tones = steps.Select(t => tiles.FirstOrDefault(x => x.Tokens == t) is { } tile ? ModelsCard.Tone(tile) : FitTone.Muted).ToArray();
         List<string> Lines()
         {
             string Cell(string text, int i, string color) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + text + " " : "[" + text + "]").PadLeft(8)) : Term.Paint(color, text.PadLeft(8));
             var fit = fits[at];
+            // A model with many sizes shows the seven around the one in view.
+            int from = Math.Clamp(at - 3, 0, Math.Max(0, steps.Length - 7)), shown = Math.Min(7, steps.Length - from);
+            IEnumerable<string> Row<T>(T[] of, Func<T, int, string> cell) => Enumerable.Range(from, shown).Select(i => cell(of[i], i));
             var facts = new[] { ModelLadder.QuantLabel(model), model.Format, model.Architecture, profile is { ContextDeclared: true } ? "max " + ModelLadder.Label(profile.MaxContext) : "", model.Size + " on disk" }.Where(x => !string.IsNullOrEmpty(x));
             var lines = new List<string>
             {
@@ -142,10 +152,10 @@ internal sealed partial class Interactive
             lines.AddRange(new[]
             {
                 "",
-                Term.Paint(Term.Dim, "  Context ") + string.Concat(steps.Select((t, i) => Cell(ModelLadder.Label(t), i, ""))),
-                Term.Paint(Term.Dim, "  GiB     ") + string.Concat(fits.Select((f, i) => Cell(f.LowGiB is { } low ? (f.Estimated ? $"{low:0.0}" : $"{low:0.0}+") : "—", i, gpu ? ToneColor(ModelLadder.Tone(f)) : Term.Dim))),
-                Term.Paint(Term.Dim, "  Fit     ") + string.Concat(fits.Select((f, i) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + Symbol(f) + " " : "[" + Symbol(f) + "]").PadLeft(8)) : (gpu ? Paint(f, Symbol(f).PadLeft(8)) : Term.Paint(Term.Dim, Symbol(f).PadLeft(8))))),
-                Term.Paint(Term.Dim, "  At " + ModelLadder.Label(steps[at]) + "  ") + SizeNote(steps[at], record, fit) + (steps[at] == suggested.Context ? Term.Paint(Term.Dim, " · suggested") : ""),
+                Term.Paint(Term.Dim, "  Context ") + string.Concat(Row(steps, (t, i) => Cell(ModelLadder.Label(t), i, ""))) + (from + shown < steps.Length ? Term.Paint(Term.Dim, "  …") : ""),
+                Term.Paint(Term.Dim, "  GiB     ") + string.Concat(Row(fits, (f, i) => Cell(f.LowGiB is { } low ? (f.Estimated ? $"{low:0.0}" : $"{low:0.0}+") : "—", i, gpu ? ToneColor(tones[i]) : Term.Dim))),
+                Term.Paint(Term.Dim, "  Fit     ") + string.Concat(Row(tones, (f, i) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + Symbol(f) + " " : "[" + Symbol(f) + "]").PadLeft(8)) : Term.Paint(gpu ? ToneColor(f) : Term.Dim, Symbol(f).PadLeft(8)))),
+                Term.Paint(Term.Dim, "  At " + ModelLadder.Label(steps[at]) + "  ") + SizeNote(steps[at], record, fit) + (steps[at] == best ? Term.Paint(Term.Dim, " · best fit") : ""),
                 "", BarLine(fit, reading.Sample, gpu)
             });
             if (gpu && fit.LowGiB.HasValue && reading.Sample is { Error: null, Adapters.Length: 1 }) lines.Add(Term.Paint(Term.Dim, "           other apps  model + cache   margin  spare"));
@@ -171,7 +181,8 @@ internal sealed partial class Interactive
             {
                 case ConsoleKey.LeftArrow: at = Math.Max(0, at - 1); break;
                 case ConsoleKey.RightArrow: at = Math.Min(steps.Length - 1, at + 1); break;
-                case ConsoleKey.Enter: return start with { Context = steps[at], Gpu = gpu };
+                // On the graphics card Mason places the size; the processor is a choice made by hand.
+                case ConsoleKey.Enter: return gpu ? PlaceFor(model, reading, steps[at], start is { ByHand: false, Cache.Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory).Setup : new LaunchPreset(steps[at], false, new()) { ByHand = true };
                 case ConsoleKey.Escape: Term.Line(Term.Paint(Term.Dim, "  Not started.")); return null;
                 default:
                     switch (char.ToLowerInvariant(key.KeyChar))
@@ -213,24 +224,32 @@ internal sealed partial class Interactive
         if (line.Length > 0) yield return line.ToString();
     }
 
-    // ---- step 4: a typed size that is tight or too large ------------------------------------------------------
+    // ---- step 4: a typed size that is too big for the card -----------------------------------------------------
 
-    /// <summary>Asks before starting at a typed size that is tight or too large. Returns the size and device to use, or null to cancel.</summary>
-    static (int Tokens, bool Gpu)? ConfirmTyped(LocalModel model, int tokens, Reading reading)
+    /// <summary>Asks how a typed size that is too big for the card should fit. Returns the setup to load, or null to cancel.
+    /// Without a terminal to ask, it loads as Mason placed it.</summary>
+    LaunchPreset? ConfirmTyped(LocalModel model, LaunchPreset start, int best, Reading reading)
     {
-        var profile = reading.Profiles.GetValueOrDefault(model.Path);
-        var fit = ModelMemory.Assess(profile, reading.Sample, tokens);
-        if (fit.State is not (ModelFit.Tight or ModelFit.TooLarge)) return (tokens, true);
-        string label = ModelLadder.Label(tokens);
-        string needed = fit.LowGiB is { } low ? (fit.Estimated ? $"{low:0.0}–{fit.HighGiB:0.0} GiB needed" : $"{low:0.0}+ GiB needed") : "";
-        Term.Line("  " + Paint(fit, (fit.State == ModelFit.Tight ? "◐ Tight fit at " : "✕ Too large at ") + label) + Term.Paint(Term.Dim, $" · {needed}, {fit.FreeGiB:0.0} GiB free, {fit.SpareGiB:0.0} kept spare"));
-        var suggested = ModelMemory.Recommend(profile, reading.Sample, ModelRecords.Find(Store.Root, ModelAbilities.KeyFor(model)));
-        if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "    Starting anyway: there is no terminal to ask.")); return (tokens, true); }
+        var profile = reading.Profiles.GetValueOrDefault(model.Path); bool gguf = model.Format == "GGUF";
+        var placed = PlaceFor(model, reading, start.Context, start.Cache is { Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory);
+        if (placed.TooBig) { Term.Line("  " + Term.Paint(Term.Yellow, ModelLadder.Label(start.Context) + ": " + ModelsCard.TooBigForMemory + ".")); return placed.Setup; }
+        if (!placed.Asks) return start;
+        Term.Line("  " + Term.Paint(Term.Yellow, ModelsCard.FitQuestion(start.Context, placed.MoveGiB)));
+        if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "    " + ModelsCard.PlacementLine(start, ModelsCard.CardName(reading.Sample), placed.SystemGiB, profile?.Blocks ?? 0).Text)); return start; }
         string Key(string key, string what) => Term.Paint(Term.Accent, key) + " " + what;
-        Term.Write("    " + Key("y", "start anyway") + "   " + (suggested.Gpu ? Key("s", $"use {ModelLadder.Label(suggested.Context)} instead") : Key("c", "use CPU")) + "   " + Key("n", "cancel") + "  " + Term.Paint(Term.Accent, "› "));
-        char choice = Choose(suggested.Gpu ? "ysn\x1b" : "ycn\x1b", CancellationToken.None);
-        Term.Line(choice switch { 'y' => "start anyway", 's' => "use " + ModelLadder.Label(suggested.Context), 'c' => "use CPU", _ => "cancel" });
-        return choice switch { 'y' => (tokens, true), 's' => (suggested.Context, true), 'c' => (tokens, false), _ => null };
+        var choices = ModelsCard.FitChoices(placed, profile, reading.Sample, gguf);
+        string system = choices[0].Title, pack = "pack the conversation tighter", smaller = "use " + ModelLadder.Label(best) + ", the best fit";
+        bool packs = placed.CanPack, shrinks = best < start.Context, splits = !placed.PackOnly;
+        Term.Write("    " + string.Join("   ", new[] { splits ? Key("s", char.ToLowerInvariant(system[0]) + system[1..]) : "", packs ? Key("p", pack) : "", shrinks ? Key("b", smaller) : "", Key("n", "cancel") }.Where(x => x.Length > 0)) + "  " + Term.Paint(Term.Accent, "› "));
+        char choice = Choose((splits ? "s" : "") + (packs ? "p" : "") + (shrinks ? "b" : "") + "n\x1b", CancellationToken.None);
+        Term.Line(choice switch { 's' => system, 'p' => pack, 'b' => smaller, _ => "cancel" });
+        return choice switch
+        {
+            's' => PlaceFor(model, reading, start.Context, FitChoice.SystemMemory).Setup,
+            'p' => PlaceFor(model, reading, start.Context, FitChoice.Pack).Setup,
+            'b' => PlaceFor(model, reading, best, FitChoice.SystemMemory).Setup,
+            _ => null
+        };
     }
 
     // ---- status ------------------------------------------------------------------------------------------------

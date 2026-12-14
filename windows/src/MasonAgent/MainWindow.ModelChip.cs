@@ -84,7 +84,7 @@ public sealed partial class MainWindow
             var name = libraryFiles.FirstOrDefault(m => m.Path == path) is { } loading ? ModelsPage.Name(loading) : "the model";
             return Panel(Columns("auto * auto", 16, Pose(PoseLoadingModel, 64, "loading the model"), Down(3, Txt("Loading " + name, 14, strong: true), Txt("This request carries on when it’s ready.", 13, Ink.Muted)), Act("Cancel", CancelModelLoad, height: 30)), new Thickness(18, 14, 18, 14), 12);
         }
-        int Fits(LocalModel m) => Tiles(m, SetupFor(m)).Where(t => t.Good).Select(t => t.Tokens).DefaultIfEmpty(0).Max();
+        int Fits(LocalModel m) => RoomOf(m);
         var other = ModelsCard.Seeing(ListedFiles().Where(m => LoadedModel(m) != null || CantRun(m) == null).Select(m => (m, ReadsImages(m), LoadedModel(m) != null, Fits(m), m.Bytes)));
         var fits = other == null || Fits(other) == 0 ? null : ModelLadder.Label(Fits(other));
         var words = Down(3, Txt(ModelsCard.CantSeeTitle(NameOf(asked)), 14, strong: true), Wrapped(ModelsCard.CantSee(other == null ? null : ModelsPage.Name(other), fits), 13));

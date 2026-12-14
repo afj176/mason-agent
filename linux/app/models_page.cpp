@@ -37,7 +37,10 @@ menubutton.mp-name { margin-left: -10px; }
 menubutton.mp-name > button label { font-size: 24px; font-weight: 700; }
 .mp-tile { padding: 10px 12px; border-radius: 7px; border: 1px solid @mason_seam; background: transparent; box-shadow: none; font-weight: 400; min-height: 0; }
 .mp-tile:hover { background: alpha(@view_fg_color, 0.04); }
-.mp-tile:checked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.1); }
+.mp-tile:checked, .mp-tile.mp-picked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.1); }
+.mp-size-label { font-size: 12px; font-weight: 600; color: @accent_color; }
+.mp-headline { font-size: 36px; font-weight: 600; letter-spacing: -0.5px; }
+.mp-model-card button.mp-button { min-height: 34px; }
 menubutton.mp-select > button { min-height: 30px; padding: 0 11px; border: 1px solid @mason_seam; border-radius: 6px; background: mix(@card_bg_color, @view_fg_color, 0.05); box-shadow: none; font-weight: 400; font-size: 13px; }
 menubutton.mp-select > button:hover { background: mix(@card_bg_color, @view_fg_color, 0.09); }
 popover.mp-menu > contents { padding: 12px 8px; border-radius: 12px; background-clip: border-box; border: 1px solid alpha(@view_fg_color, 0.16); }
@@ -335,28 +338,26 @@ void ModelsPage::build_card(Gtk::Box& body) {
     top->append(bear_);
     card_.append(*top);
 
-    // The sizes, with the memory each needs.
-    auto* context = column(9);
-    auto* heading = row(10);
-    heading->append(*label("Context window", {"mp-strong"}));
-    heading->append(*spacer());
-    context_note_.add_css_class("mp-note");
-    heading->append(context_note_);
-    context->append(*heading);
-    tile_row_.set_homogeneous(true);
-    context->append(tile_row_);
-    details_.append(*context);
+    // The size in view on the left, the buttons on the right.
+    auto* fit = row(28);
+    size_label_.set_xalign(0);
+    size_label_.add_css_class("mp-size-label");
+    size_block_.append(size_label_);
+    headline_.set_xalign(0);
+    headline_.add_css_class("mp-headline");
+    size_block_.append(headline_);
+    lines_.set_margin_top(4);
+    size_block_.append(lines_);
+    fit->append(size_block_);
+    auto* gap = spacer();
+    fit->append(*gap);
+    buttons_.set_valign(Gtk::Align::END);
+    buttons_.set_size_request(200, -1);
+    fit->append(buttons_);
+    card_.append(*fit);
 
-    // How the memory is shared, and the one sentence.
-    auto* shared = column(10);
-    auto* memory = row(10);
-    memory_title_.add_css_class("mp-h2");
-    memory->append(memory_title_);
-    memory->append(*spacer());
-    memory_note_.add_css_class("mp-small-text");
-    memory_note_.add_css_class("mp-muted");
-    memory->append(memory_note_);
-    shared->append(*memory);
+    // One slim bar, and a sentence only when there is something to say.
+    auto* shared = column(8);
     shared->append(memory_bar_);
     sentence_.set_xalign(0);
     sentence_.set_wrap(true);
@@ -365,34 +366,77 @@ void ModelsPage::build_card(Gtk::Box& body) {
     shared->append(sentence_);
     details_.append(*shared);
 
-    // Where it runs and how its context is kept, always in view.
-    auto* how = row(20);
-    how->set_homogeneous(true);
-    auto choice = [&](const std::string& title, ChoiceButton& button) {
-        auto* box = column(6);
-        box->append(*label(title, {"mp-strong"}));
-        button.add_css_class("mp-select");
-        button.set_menu_width(392);
-        box->append(button);
-        auto* hint = label("", {"mp-small-text", "mp-muted"});
-        box->append(*hint);
-        how->append(*box);
-        return box;
-    };
-    run_on_box_ = choice("Run on", run_on_);
-    context_memory_box_ = choice("Context memory", context_memory_);
-    run_on_.picked.connect([this](const std::string& key) {
-        const LocalModel* model = selected();
-        if (!model) return;
-        const auto profile = controller_.profiles.find(model->path);
-        change(model_card::with_run_on(draft_, key, profile == controller_.profiles.end() ? 0 : profile->second.blocks));
+    // Other sizes: four chips, then every size and a size of your own.
+    auto* other = column(8);
+    auto* heading = row(10);
+    heading->append(*label("Other sizes", {"mp-strong"}));
+    heading->append(*spacer());
+    floor_note_.add_css_class("mp-note");
+    heading->append(floor_note_);
+    other->append(*heading);
+    chip_row_.set_homogeneous(true);
+    other->append(chip_row_);
+    size_links_.set_margin_top(2);
+    for (Gtk::MenuButton* menu : {&all_sizes_, &custom_size_}) {
+        menu->add_css_class("mp-link");
+        menu->set_halign(Gtk::Align::START);
+        size_links_.append(*menu);
+    }
+    all_popover_.set_has_arrow(false);
+    all_popover_.add_css_class("mp-menu");
+    all_popover_.set_halign(Gtk::Align::START);
+    auto* all_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+    all_scroll->set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+    all_scroll->set_propagate_natural_height(true);
+    all_scroll->set_max_content_height(420);
+    all_list_.set_size_request(430, -1);
+    all_scroll->set_child(all_list_);
+    all_popover_.set_child(*all_scroll);
+    all_sizes_.set_popover(all_popover_);
+    // A label of its own, so the links carry no menu arrow.
+    all_sizes_.set_child(all_label_);
+    custom_size_.set_child(*label("Custom size"));
+    accessible(custom_size_, "Custom size");
+    custom_popover_.set_has_arrow(false);
+    custom_popover_.add_css_class("mp-menu");
+    custom_popover_.set_halign(Gtk::Align::START);
+    auto* custom = column(8);
+    custom->set_margin_start(6);
+    custom->set_margin_end(6);
+    custom->set_size_request(280, -1);
+    custom->append(*label("A size of your own", {"mp-strong"}));
+    auto* typed = row(8);
+    custom_entry_.set_placeholder_text("48k, 200000 or 1m");
+    custom_entry_.set_hexpand(true);
+    custom_entry_.add_css_class("mp-find");
+    accessible(custom_entry_, "Custom size, such as 48k, 200000 or 1m");
+    typed->append(custom_entry_);
+    typed->append(*button("Use", [this] { use_custom_size(); }, true));
+    custom->append(*typed);
+    custom_problem_.set_xalign(0);
+    custom_problem_.set_wrap(true);
+    custom_problem_.add_css_class("mp-small-text");
+    custom_problem_.add_css_class("mp-tight");
+    custom_problem_.set_visible(false);
+    custom->append(custom_problem_);
+    custom_popover_.set_child(*custom);
+    custom_size_.set_popover(custom_popover_);
+    custom_entry_.signal_activate().connect([this] { use_custom_size(); });
+    custom_popover_.signal_show().connect([this] {
+        custom_problem_.set_visible(false);
+        custom_entry_.set_text("");
+        custom_entry_.grab_focus();
     });
-    context_memory_.picked.connect([this](const std::string& key) {
-        model_card::Settings settings = draft_;
-        settings.cache.kv = key;
-        change(settings);
-    });
-    details_.append(*how);
+    other->append(size_links_);
+    details_.append(*other);
+
+    // How should it fit? Only for a size that is too big for graphics memory.
+    question_title_.set_xalign(0);
+    question_title_.set_wrap(true);
+    question_title_.add_css_class("mp-strong");
+    question_.append(question_title_);
+    question_.append(options_);
+    details_.append(question_);
     card_.append(details_);
 
     problem_.set_xalign(0);
@@ -401,15 +445,10 @@ void ModelsPage::build_card(Gtk::Box& body) {
     problem_.add_css_class("mp-small-text");
     problem_.add_css_class("mp-tight");
     card_.append(problem_);
-    auto* foot = row(8);
     remembers_.set_xalign(0);
-    remembers_.set_hexpand(true);
     remembers_.set_wrap(true);
     remembers_.add_css_class("mp-note");
-    foot->append(remembers_);
-    buttons_.set_valign(Gtk::Align::CENTER);
-    foot->append(buttons_);
-    card_.append(*foot);
+    card_.append(remembers_);
     body.append(card_);
 
     // The two pages beside it.
@@ -517,6 +556,7 @@ void ModelsPage::refresh_card() {
         kind_.set_visible(false);
         can_.set_visible(false);
         details_.set_visible(false);
+        size_block_.set_visible(false);
         problem_.set_visible(false);
         set_bear(pose::choose_model, 92, "choose a model");
         remembers_.set_text("Mason needs a model to chat and write code. Get one that fits this computer, or add a folder that has some.");
@@ -527,14 +567,17 @@ void ModelsPage::refresh_card() {
     const auto profile = c.profiles.find(model->path);
     const ModelServer* server = c.loaded().find(model->path);
     const bool loading = c.starting_path == model->path;
-    if (!draft_set_ || (!draft_changed_ && server)) {
+    // Until a size is picked the card follows the model: what it runs with, else Mason's placement for the memory free now.
+    if (!draft_set_ || !draft_changed_) {
         draft_ = loading && c.starting.context > 0 ? c.starting : server ? Controller::settings_of(*server) : c.settings_for(*model);
         draft_set_ = c.memory.usable() || server;
     }
     const model_card::Room room = c.room();
     const std::string name = model_card::display_name(*model);
     const std::optional<model_card::Settings> running = server ? std::optional(Controller::settings_of(*server)) : std::nullopt;
-    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings); }, running, loading, room);
+    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), c.home());
+    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings); }, running, loading, room,
+                                                   record ? &*record : nullptr, !model->transformers);
 
     const bool waiting = c.waiting_path() == model->path;
     show_state(waiting ? "Loads when the running request ends" : card.state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
@@ -545,6 +588,7 @@ void ModelsPage::refresh_card() {
     kind_.set_visible(true);
     can_.set_visible(true);
     details_.set_visible(true);
+    size_block_.set_visible(true);
 
     const std::vector<model_card::Can> can = model_card::can_do(c.declared(*model));
     std::string can_print;
@@ -572,94 +616,169 @@ void ModelsPage::refresh_card() {
     else if (card.state == model_card::State::InUse) set_bear(pose::running, 80, "running");
     else set_bear(pose::choose_model, 92, "not running");
 
-    // The tiles stay the same widgets while the sizes do, so the keyboard keeps its place.
-    context_note_.set_text(c.memory.gpu ? "More context uses more graphics memory" : "More context uses more memory");
-    std::string sizes;
-    for (const model_card::Tile& tile : card.tiles) sizes += tile.label + "|";
+    // The size in view: the label, the headline and its three lines.
+    size_label_.set_text(card.label);
+    headline_.set_text(card.headline);
+    std::string lines_print;
+    for (const model_card::Line& line : card.lines) lines_print += line.text + "|" + std::to_string(static_cast<int>(line.tone)) + "|";
+    if (lines_print != lines_shown_) {
+        lines_shown_ = lines_print;
+        clear(lines_);
+        for (const model_card::Line& line : card.lines) {
+            auto* one = row(10);
+            auto* mark = Gtk::make_managed<Gtk::Image>();
+            mark->set_from_icon_name(line.tone == Tone::Good ? "object-select-symbolic" : line.tone == Tone::Muted ? "dialog-information-symbolic" : "dialog-warning-symbolic");
+            mark->set_pixel_size(14);
+            mark->add_css_class(tone_class(line.tone));
+            one->append(*mark);
+            one->append(*wrapped(line.text));
+            lines_.append(*one);
+        }
+    }
+    accessible(size_block_, card.label + ": " + card.headline);
+
+    // The bar: other apps, the model, its context, then any other loaded model.
+    const bool in_use_here = card.state == model_card::State::InUse;
+    std::vector<SegmentBar::Part> parts;
+    std::string shares;
+    for (const model_card::Segment& segment : card.segments) {
+        using Kind = model_card::Segment::Kind;
+        SegmentBar::Part part{segment.share, "", 0.32};
+        if (segment.kind == Kind::Model) part = {segment.share, "accent_bg_color", 1.0};
+        else if (segment.kind == Kind::Context) part = {segment.share, "accent_bg_color", 0.35};
+        else if (segment.kind == Kind::Loaded) part.alpha = 0.2;
+        parts.push_back(part);
+        shares += (segment.kind == Kind::OtherApps ? "Other apps" : segment.text) + ", ";
+    }
+    memory_bar_.set_parts(parts);
+    memory_bar_.set_visible(!parts.empty());
+    sentence_.set_text(card.sentence);
+    sentence_.set_visible(!card.sentence.empty());
+    accessible(memory_bar_, "How the memory is shared: " + shares + card.sentence);
+
+    // The chips stay the same widgets while the sizes do, so the keyboard keeps its place.
+    floor_note_.set_text(card.floor_note);
+    std::string chips_print;
+    for (const model_card::Chip& chip : card.chips) chips_print += chip.label + "|";
     filling_ = true;
-    if (sizes != tiles_shown_) {
-        tiles_shown_ = sizes;
-        clear(tile_row_);
-        tiles_.clear();
-        for (const model_card::Tile& tile : card.tiles) {
-            TileView view{};
-            auto* inside = column(10);
-            auto* line = row(8);
-            auto* size = label(tile.label, {"mp-strong"});
-            size->set_hexpand(true);
-            line->append(*size);
-            view.need = label("", {"mp-small-text", "mp-muted"});
-            line->append(*view.need);
-            inside->append(*line);
-            view.bar = Gtk::make_managed<SegmentBar>(5);
-            inside->append(*view.bar);
-            view.verdict = label("", {"mp-small-text"});
-            view.verdict->set_ellipsize(Pango::EllipsizeMode::END);
-            inside->append(*view.verdict);
+    if (chips_print != chips_shown_) {
+        chips_shown_ = chips_print;
+        clear(chip_row_);
+        chips_.clear();
+        for (const model_card::Chip& chip : card.chips) {
+            ChipView view{};
+            auto* inside = column(1);
+            inside->append(*label(chip.label, {"mp-strong"}));
+            view.line = label("", {"mp-small-text"});
+            // No chip line ends in an ellipsis: a text too long for the chip wraps to a second line.
+            view.line->set_wrap(true);
+            view.line->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+            view.line->set_lines(2);
+            view.line->set_width_chars(8);
+            view.line->set_max_width_chars(8);
+            view.line->set_xalign(0);
+            inside->append(*view.line);
             view.button = Gtk::make_managed<Gtk::ToggleButton>();
             view.button->set_child(*inside);
             view.button->add_css_class("mp-tile");
-            if (!tiles_.empty()) view.button->set_group(*tiles_.front().button);
-            view.button->signal_toggled().connect([this, button = view.button, tokens = tile.tokens] {
+            if (!chips_.empty()) view.button->set_group(*chips_.front().button);
+            view.button->signal_toggled().connect([this, button = view.button, tokens = chip.tokens] {
                 if (filling_ || !button->get_active()) return;
-                soon([this, tokens] {
-                    model_card::Settings settings = draft_;
-                    settings.context = tokens;
-                    change(settings);
-                });
+                soon([this, tokens] { choose_size(tokens); });
             });
-            tile_row_.append(*view.button);
-            tiles_.push_back(view);
+            chip_row_.append(*view.button);
+            chips_.push_back(view);
         }
     }
-    for (size_t i = 0; i < card.tiles.size(); i++) {
-        const model_card::Tile& tile = card.tiles[i];
-        const TileView& view = tiles_[i];
-        view.button->set_active(tile.chosen);
+    for (size_t i = 0; i < card.chips.size(); i++) {
+        const model_card::Chip& chip = card.chips[i];
+        const ChipView& view = chips_[i];
+        view.button->set_active(chip.chosen);
         view.button->set_sensitive(!loading);
-        view.need->set_text(tile.need);
-        view.verdict->set_text(tile.verdict);
-        view.verdict->set_tooltip_text(tile.verdict);
-        for (const char* css : {"mp-good", "mp-tight", "mp-over", "mp-muted"}) view.verdict->remove_css_class(css);
-        view.verdict->add_css_class(tone_class(tile.tone));
-        view.bar->set_parts({{tile.share, tile.spills ? "mason_fit_tight" : tile.chosen ? "accent_bg_color" : "mason_muted", tile.spills || tile.chosen ? 1.0 : 0.8}});
-        accessible(*view.button, join(std::vector<std::string>{tile.label, "context.", tile.need.empty() ? "" : "Needs " + tile.need + ".", tile.verdict}, " "));
+        view.line->set_text(chip.line);
+        view.line->set_tooltip_text(chip.line);
+        for (const char* css : {"mp-good", "mp-tight", "mp-over", "mp-muted"}) view.line->remove_css_class(css);
+        view.line->add_css_class(tone_class(chip.tone));
+        accessible(*view.button, join(std::vector<std::string>{chip.label, "context.", chip.line + ".", chip.need.empty() ? "" : "Needs " + chip.need + "."}, " "));
     }
     filling_ = false;
 
-    memory_title_.set_text(card.memory_title);
-    memory_note_.set_text(card.memory_note);
-    sentence_.set_text(card.sentence);
-    const bool in_use_here = card.state == model_card::State::InUse;
-    std::vector<SegmentBar::Part> parts;
-    for (const model_card::Segment& segment : card.segments) {
-        using Kind = model_card::Segment::Kind;
-        SegmentBar::Part part{segment.share, "", 0.32, segment.text, false};
-        if (segment.kind == Kind::Model) part = {segment.share, "accent_bg_color", in_use_here ? 1.0 : 0.3, segment.text, in_use_here};
-        else if (segment.kind == Kind::Context) part = {segment.share, "accent_bg_color", in_use_here ? 0.45 : 0.16, segment.text, false};
-        else if (segment.kind == Kind::Loaded) part.alpha = 0.22;
-        parts.push_back(part);
-    }
-    memory_bar_.set_parts(parts);
-    accessible(memory_bar_, "How the memory is shared. " + card.sentence);
-
-    const int blocks = profile == c.profiles.end() ? 0 : profile->second.blocks;
-    auto entries = [](const std::vector<model_card::Choice>& list) {
-        std::vector<ChoiceButton::Entry> all;
-        for (const model_card::Choice& item : list) all.push_back({item.key, item.label, item.hint});
-        return all;
-    };
-    auto set_choice = [&](Gtk::Widget* box, ChoiceButton& button, const std::vector<model_card::Choice>& list, const std::string& key, const std::string& title) {
-        button.fill(entries(list), key, title);
-        button.set_sensitive(!loading);
-        for (const model_card::Choice& item : list) {
-            if (item.key == key) static_cast<Gtk::Label*>(box->get_last_child())->set_text(item.hint);
+    // Every size, and a size of your own, when the model has more than the chips show.
+    size_links_.set_visible(!card.all_sizes.empty());
+    all_sizes_.set_sensitive(!loading);
+    custom_size_.set_sensitive(!loading);
+    std::string sizes_print = card.all_sizes;
+    for (const model_card::Chip& size : card.sizes) sizes_print += "|" + size.label + size.need + size.line + (size.chosen ? "*" : "");
+    if (sizes_print != sizes_shown_) {
+        sizes_shown_ = sizes_print;
+        all_label_.set_text(card.all_sizes);
+        accessible(all_sizes_, card.all_sizes);
+        clear(all_list_);
+        for (const model_card::Chip& size : card.sizes) {
+            auto* line = row(12);
+            auto* name_cell = label(size.label, {"mp-strong"});
+            name_cell->set_size_request(56, -1);
+            line->append(*name_cell);
+            auto* need = label(size.need, {"mp-muted"});
+            need->set_size_request(96, -1);
+            line->append(*need);
+            auto* words = label(size.line, {tone_class(size.tone)});
+            words->set_hexpand(true);
+            line->append(*words);
+            auto* tick = Gtk::make_managed<Gtk::Image>();
+            tick->set_from_icon_name("object-select-symbolic");
+            tick->add_css_class("mp-accent");
+            tick->set_opacity(size.chosen ? 1 : 0);
+            line->append(*tick);
+            auto* item = Gtk::make_managed<Gtk::Button>();
+            item->set_child(*line);
+            item->add_css_class("mp-menu-row");
+            if (size.chosen) item->add_css_class("mp-chosen");
+            accessible(*item, join(std::vector<std::string>{size.label, size.chosen ? "context, chosen." : "context.", size.need.empty() ? "" : "Needs " + size.need + ".", size.line}, " "));
+            item->signal_clicked().connect([this, tokens = size.tokens] {
+                all_popover_.popdown();
+                soon([this, tokens] { choose_size(tokens); });
+            });
+            all_list_.append(*item);
         }
-    };
-    set_choice(run_on_box_, run_on_, model_card::run_on(c.memory.gpu, !model->transformers && blocks > 1), model_card::run_on_key(draft_), "Run on");
-    set_choice(context_memory_box_, context_memory_, model_card::context_memory(), draft_.cache.kv, "Context memory");
-    // The processor, and weights that run through Python, always keep the context at full quality.
-    context_memory_.set_sensitive(!loading && !draft_.cpu && !model->transformers);
+    }
+
+    // How should it fit?
+    question_.set_visible(card.question.has_value());
+    std::string question_print;
+    if (card.question) {
+        question_print = card.question->title + (loading ? "|loading" : "");
+        for (const model_card::Option& option : card.question->options) question_print += "|" + option.title + (option.chosen ? "*" : "");
+    }
+    if (question_print != question_shown_) {
+        question_shown_ = question_print;
+        clear(options_);
+        if (card.question) {
+            question_title_.set_text(card.question->title);
+            for (const model_card::Option& option : card.question->options) {
+                auto* line = row(12);
+                auto* mark = Gtk::make_managed<Gtk::Image>();
+                mark->set_from_icon_name(option.chosen ? "radio-checked-symbolic" : "radio-symbolic");
+                mark->set_valign(Gtk::Align::START);
+                mark->set_margin_top(3);
+                mark->add_css_class(option.chosen ? "mp-accent" : "mp-muted");
+                line->append(*mark);
+                auto* words = column(1);
+                words->set_hexpand(true);
+                words->append(*label(option.title, {"mp-strong"}));
+                words->append(*wrapped(option.hint, {"mp-small-text", "mp-muted"}));
+                line->append(*words);
+                auto* item = Gtk::make_managed<Gtk::Button>();
+                item->set_child(*line);
+                item->add_css_class("mp-tile");
+                if (option.chosen) item->add_css_class("mp-picked");
+                item->set_sensitive(!loading);
+                accessible(*item, option.title + (option.chosen ? ", chosen. " : ". ") + option.hint);
+                item->signal_clicked().connect([this, answer = option.answer] { soon([this, answer] { choose_size(draft_.context, answer); }); });
+                options_.append(*item);
+            }
+        }
+    }
 
     const Controller::PickState pick = c.pick_state(model->path);
     const bool no_engine = c.runtime_path.empty() && !model->transformers;
@@ -668,7 +787,7 @@ void ModelsPage::refresh_card() {
     problem_.set_text(failed);
     problem_.set_visible(!failed.empty() && !loading);
 
-    std::string remembers = "Mason remembers these for " + name + ".";
+    std::string remembers = card.remembers;
     if (in_use_here && c.speed_testing) remembers = "Testing the speed…";
     else if (in_use_here && c.last_speed) {
         char text[96];
@@ -740,6 +859,26 @@ void ModelsPage::act(Action action) {
     }
     draft_set_ = draft_changed_ = false;
     refresh();
+}
+
+void ModelsPage::choose_size(int tokens, std::optional<sizes::Answer> answer) {
+    const LocalModel* model = selected();
+    if (!model) return;
+    // Mason places the size: wholly on the card when it fits, else by the answer to "How should it fit?".
+    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), controller_.home());
+    change(model_card::placed(tokens, answer.value_or(model_card::answer_of(draft_)), [&](const CachePlan& plan) { return controller_.profile_under(*model, {tokens, false, plan}); },
+                              controller_.room().free_for(model->path), record ? &*record : nullptr, !model->transformers));
+}
+
+void ModelsPage::use_custom_size() {
+    const LocalModel* model = selected();
+    if (!model) return;
+    const sizes::CustomSize typed = sizes::custom_size(custom_entry_.get_text(), controller_.profile_under(*model, {}), model_card::display_name(*model));
+    custom_problem_.set_text(typed.problem);
+    custom_problem_.set_visible(!typed.tokens);
+    if (!typed.tokens) return;
+    custom_popover_.popdown();
+    soon([this, tokens = *typed.tokens] { choose_size(tokens); });
 }
 
 // ---- the list under the model's name -------------------------------------------------------------------------------

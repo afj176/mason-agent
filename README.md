@@ -131,7 +131,7 @@ In the terminal, use `/models` for the model in use and your files, `/models pic
 - **A server you already run**, such as llama.cpp, LM Studio or Ollama, on this computer.
 - **Transformers weights**, through your own Python with PyTorch and Transformers installed.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="Mason Agent showing the model in use, the context sizes that fit, how graphics memory is shared, and where the model runs."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="Mason Agent showing a model, the best context size for this computer, the other sizes it can run at, and how graphics memory is used."></picture>
 
 ### Where your data is kept
 

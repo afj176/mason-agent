@@ -425,10 +425,7 @@ public struct ContextRow: Equatable {
 }
 
 public enum ContextAdvice {
-    /// The least context the agent works with.
-    public static let agentMinimum = 16384
-    public static let preferred = 32768
-    public static let tooSmall = "too small for the agent"
+    public static let tooSmall = "small for coding"
     public static let measuredWhenStarted = "memory measured when started"
 
     /// "21.4K" tokens.
@@ -466,37 +463,59 @@ public enum ContextAdvice {
         return record.contexts.contains { key, context in (Int(key) ?? .max) <= tokens && failed(context) }
     }
 
-    /// True when a size can be suggested (run-fixes.md §3): known to fit from Mason's record; else estimated to fit;
-    /// else, when the architecture has no estimate, not yet recorded as failing to start (it is measured when it
-    /// starts). A recorded start at a smaller size says that size fits, not that more does not.
+    /// True when a size is known or estimated to sit wholly in the memory the graphics can use (run-fixes.md §3): known
+    /// from Mason's record; else estimated to fit; else, when the architecture has no estimate of its own, estimated
+    /// from the size of its weights (PickSizing.needed) and not yet recorded as failing to start. A recorded start at a
+    /// smaller size says that size fits, not that more does not.
+    ///
+    /// Fit never goes backwards: a size also fits when any larger size does (a ladder size, one in the record, or one
+    /// with an earlier start), so a smaller size is never shown as tighter than a larger one.
     static func fits(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
-        guard tokens <= profile.capacity else { return false }
+        if fitsAlone(tokens, profile: profile, memory: memory, record: record) { return true }
+        let seen = (record?.contexts.keys.compactMap { Int($0) } ?? []) + profile.observations.map(\.tokens)
+        return Set(ContextSizes.ladder(profile) + seen).contains { $0 > tokens && fitsAlone($0, profile: profile, memory: memory, record: record) }
+    }
+
+    /// The estimate for one size as the command line words it, read through `fits`: a size that is known to fit, or sits
+    /// below one that does, never reads "Just fits" or "Too large".
+    public static func assess(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> FitAssessment {
+        var fit = ModelMemory.assess(profile, memory: memory, context: tokens)
+        if fit.state == .tight || fit.state == .tooLarge, fits(tokens, profile: profile, memory: memory, record: record) { fit.state = .likelyFits }
+        return fit
+    }
+
+    /// One size judged by itself, without what larger sizes say.
+    static func fitsAlone(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
+        guard !profile.contextDeclared || tokens <= profile.maxContext else { return false }
+        // With no memory reading at all nothing is said to fit, whatever the record says.
+        guard let memory, memory.usable else { return false }
         let fit = ModelMemory.assess(profile, memory: memory, context: tokens).state
         guard fit != .tooLarge, !profile.scoped || fit != .tight else { return false }
         let previous = record?.contexts[String(tokens)]
         if let previous, previous.runs > 0 { return workedThere(previous) }
         if started(previous) { return true }
         if failedAtOrBelow(tokens, record: record) { return false }
-        return profile.isUnknown || fit == .likelyFits
+        guard profile.isUnknown else { return fit == .likelyFits }
+        return Double(PickSizing.needed(weights: Int64(profile.weightBytes), context: tokens)) <= memory.freeBytes
     }
 
-    /// The suggested size (harness-speed.md §4, run-fixes.md §3): the largest size of 16K or more that fits, up to the
-    /// model's declared maximum and at most 131,072; nil when none is known to.
+    /// The suggested size: the best fit (ContextSizes.bestFit) among `sizes` when it fits and is enough for coding;
+    /// nil when no size does both. There is no ceiling: a model that holds a million tokens is offered them when
+    /// they fit.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
-        sizes.filter { $0 >= agentMinimum && $0 <= ModelMemory.suggestionCap && fits($0, profile: profile, memory: memory, record: record) }.max()
+        let best = ContextSizes.bestFit(sizes, floor: ContextSizes.codingFloor(sizes, record: record),
+                                        fits: { fits($0, profile: profile, memory: memory, record: record) },
+                                        enough: { ContextSizes.enoughForCoding($0, record: record) })
+        return best.fits && best.enough ? best.tokens : nil
     }
 
-    /// Shared by the noninteractive CLI and the app when the user did not specify a size.
+    /// The size a model loads with when the user chose none: its best fit. Shared by the command line and the app.
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
-        let sizes = ModelMemory.allSteps(profile)
-        if let size = suggest(sizes, profile: profile, memory: memory, record: record) {
-            return ContextRecommendation(gpu: true, context: size, text: "Suggested: \(ModelMemory.label(size)) · " + note(size, profile: profile, memory: memory, record: record))
+        let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
+        if best.fits {
+            return ContextRecommendation(gpu: true, context: best.tokens, text: "Best fit: \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
         }
-        let fallback = ModelMemory.recommend(profile, memory: memory)
-        if fallback.context >= agentMinimum || failedAtOrBelow(fallback.context, record: record) {
-            return ContextRecommendation(gpu: false, context: min(profile.capacity, agentMinimum), text: "No reliable agent context. Review the run history or try another model.")
-        }
-        return ContextRecommendation(gpu: fallback.gpu, context: fallback.context, text: fallback.text + " · " + tooSmall)
+        return ContextRecommendation(gpu: false, context: best.tokens, text: "No size fits this Mac's memory now. \(size) is the least for coding sessions.")
     }
 
     /// The note for one size: the record first, else an estimate made for that size, else "memory measured when started".
@@ -506,9 +525,11 @@ public enum ContextAdvice {
         if let said = recorded(context) { note = said }
         else if !profile.isUnknown, let memory, memory.usable {
             let fit = ModelMemory.assess(profile, memory: memory, context: tokens)
-            note = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) GiB estimated · " + fit.state.rawValue.lowercased() } } ?? measuredWhenStarted
+            // A size below one that fits reads as fitting too.
+            let state = fit.state == .tight && fits(tokens, profile: profile, memory: memory, record: record) ? FitState.likelyFits : fit.state
+            note = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) GiB estimated · " + state.inline } } ?? measuredWhenStarted
         } else { note = measuredWhenStarted }
-        if tokens < agentMinimum, !workedThere(context) { note = tooSmall + " · " + note }
+        if !ContextSizes.enoughForCoding(tokens, record: record) { note = tooSmall + " · " + note }
         return note
     }
 
@@ -516,7 +537,7 @@ public enum ContextAdvice {
         let suggested = suggest(sizes, profile: profile, memory: memory, record: record)
         return sizes.map { tokens in
             ContextRow(tokens: tokens, note: note(tokens, profile: profile, memory: memory, record: record),
-                       tooSmall: tokens < agentMinimum && !workedThere(record?.contexts[String(tokens)]), suggested: tokens == suggested)
+                       tooSmall: !ContextSizes.enoughForCoding(tokens, record: record), suggested: tokens == suggested)
         }
     }
 }

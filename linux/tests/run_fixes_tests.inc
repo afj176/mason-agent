@@ -130,45 +130,45 @@ static void test_run_fixes_context() {
     const MemoryProfile bare = read_gguf_profile(root / "bare/b.gguf");
     CHECK(!bare.estimated() && bare.unknown == "GGUF attention metadata is insufficient for a fit estimate." && bare.max_context == 1048576);
 
-    // The suggestion for a model with no estimate: more than 32K, up to 128K and the declared capacity.
+    // The best fit for a model with no estimate: as much as a rough estimate of its memory allows, with no ceiling.
     const MemoryReading gpu{"NVIDIA GeForce RTX 5090 Laptop GPU", 22.0 * kGiB, 24.0 * kGiB, true};
-    const Recommendation open = records::suggest(bare, gpu, nullptr);
-    const auto ram = records::suggest(exp, {"System memory", 22 * kGiB, 24 * kGiB, false}, nullptr);
-    CHECK(!ram.gpu && ram.context == 131072 && ram.text.find("on CPU") != std::string::npos);
-    CHECK(open.gpu && open.context == 131072 && open.text == "Suggested: 128K on GPU · memory measured when it starts");
-    // A start that failed at 128K: the next suggestion steps down to 64K.
+    const sizes::BestFit open = sizes::best_fit(bare, gpu, nullptr);
+    const auto ram = sizes::best_fit(exp, {"System memory", 22 * kGiB, 24 * kGiB, false}, nullptr);
+    CHECK(ram.processor && ram.whole && ram.context >= 131072 && ram.why == "largest that fits in system memory");
+    CHECK(open.whole && !open.processor && open.context == 131072 && open.why == "memory is measured when it loads");
+    // A start that failed at 128K: the next best fit steps down to 64K.
     ModelRecord failed;
     failed.contexts[131072].start_failures = 1;
     failed.contexts[131072].last_start_error = "Not enough GPU memory";
-    CHECK(records::suggest(bare, gpu, &failed).context == 65536);
+    CHECK(sizes::best_fit(bare, gpu, &failed).context == 65536);
     // A record whose only size is 32K says 32K fits, not that more does not.
     ModelRecord only32;
     only32.contexts[32768].starts = 3;
     only32.contexts[32768].runs = 10;
-    CHECK(records::suggest(bare, gpu, &only32).context == 131072);
-    // With an estimate: the largest likely fit, unless the record says a larger size started here.
-    const Recommendation estimated = records::suggest(exp, gpu, nullptr);
-    CHECK(estimated.gpu && estimated.context == 131072 && estimated.text == "Suggested: 128K on GPU · largest likely fit");
+    CHECK(sizes::best_fit(bare, gpu, &only32).context == 131072);
+    // With an estimate: the largest that fits, unless the record says a larger size started here.
+    const sizes::BestFit estimated = sizes::best_fit(exp, gpu, nullptr);
+    CHECK(estimated.whole && estimated.context >= 131072 && estimated.why == "largest that fits the graphics card" && sizes::sits_wholly(exp, gpu, estimated.context, nullptr));
     const MemoryReading small{"NVIDIA GeForce RTX 4080", 14.5 * kGiB, 16.0 * kGiB, true};
-    CHECK(records::suggest(exp, small, nullptr).context == 65536);
+    CHECK(sizes::best_fit(exp, small, nullptr).context == 65536);
     ModelRecord started;
     started.contexts[131072].starts = 1;
-    const Recommendation known = records::suggest(exp, small, &started);
-    CHECK(known.context == 131072 && known.text == "Suggested: 128K on GPU · started here before");
-    // A declared capacity below the cap is the most suggested; weights that do not fit still mean the CPU.
+    const sizes::BestFit known = sizes::best_fit(exp, small, &started);
+    CHECK(known.context == 131072 && known.whole && known.why == "ran here before");
+    // A declared capacity is the most; weights that do not fit never sit wholly on the card.
     MemoryProfile short_model = bare;
     short_model.max_context = 40960;
-    CHECK(records::suggest(short_model, gpu, nullptr).context == 40960);
+    CHECK(sizes::best_fit(short_model, gpu, nullptr).context == 40960);
     MemoryProfile heavy = bare;
     heavy.weight_bytes = 30.0 * kGiB;
-    CHECK(!records::suggest(heavy, gpu, nullptr).gpu);
-    CHECK(!records::suggest(heavy, gpu, &started).gpu);
-    CHECK(!records::suggest(exp, {"Busy", 0, 24 * kGiB, true}, &started).gpu);
+    CHECK(!sizes::best_fit(heavy, gpu, nullptr).whole);
+    CHECK(!sizes::best_fit(heavy, gpu, &started).whole);
+    CHECK(!sizes::best_fit(exp, {"Busy", 0, 24 * kGiB, true}, &started).whole);
+    // Runs that ran out of room at a size make it too small for coding: the best fit is another size.
     started.contexts[131072].runs = 1;
     started.contexts[131072].ran_out_of_room = 1;
-    CHECK(records::suggest(exp, gpu, &started).context == 65536);
-    // A failed start steps down by half to 32K and says so.
-    CHECK(records::kStepDownFloor == 32768);
+    CHECK(sizes::best_fit(exp, small, &started).context == 65536);
+    // A failed start steps down by half and says so.
     CHECK(records::stepped_down(65536, 131072) == "Started at 64K: 128K did not fit in the graphics card's memory.");
     CHECK(records::memory_failure("Not enough GPU memory") && records::memory_failure("ggml_backend_cuda_buffer_type_alloc_buffer: failed to allocate CUDA0 buffer") &&
           !records::memory_failure("llama.cpp stopped while loading: bad magic"));

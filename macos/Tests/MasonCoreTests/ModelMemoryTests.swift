@@ -290,7 +290,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(over.state, .tooLarge)
         XCTAssertFalse(over.lowerBound)
         let overCard = ModelMemory.card(over, step: 32768, architecture: "qwen2", cpu: false, running: false)
-        XCTAssertEqual(overCard.title, "Above suggested budget")
+        XCTAssertEqual(overCard.title, "Too big for this Mac's memory")
         XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB budgeted.")
 
         // A context beyond the model's capacity is estimated at the capacity.
@@ -341,16 +341,16 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(steps(32768), [2048, 4096, 8192, 16384, 32768])
         XCTAssertEqual(steps(40960), [2048, 4096, 8192, 16384, 32768, 40960])
         XCTAssertEqual(steps(40960).map(ModelMemory.label), ["2K", "4K", "8K", "16K", "32K", "40K"])
-        // More than six steps: the smallest are dropped.
-        XCTAssertEqual(steps(131072), [4096, 8192, 16384, 32768, 65536, 131072])
-        XCTAssertEqual(steps(262144), [8192, 16384, 32768, 65536, 131072, 262144])
+        // Every size is there, however many: nothing is dropped.
+        XCTAssertEqual(steps(131072), [2048, 4096, 8192, 16384, 32768, 65536, 131072])
+        XCTAssertEqual(steps(262144), [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144])
         XCTAssertEqual(ModelMemory.label(131072), "128K")
         XCTAssertEqual(ModelMemory.label(128000), "128K")
         XCTAssertEqual(ModelMemory.label(32000), "32K")
         XCTAssertEqual(ModelMemory.label(16384), "16K")
         XCTAssertEqual(ModelMemory.label(2048), "2K")
         XCTAssertEqual(ModelMemory.label(512), "512")
-        XCTAssertEqual(steps(128000), [4096, 8192, 16384, 32768, 65536, 128000])
+        XCTAssertEqual(steps(128000), [2048, 4096, 8192, 16384, 32768, 65536, 128000])
         XCTAssertEqual(steps(128000).map(ModelMemory.label).last, "128K")
         XCTAssertEqual(steps(1024), [1024])
         XCTAssertEqual(steps(3000), [2048, 3000])
@@ -358,12 +358,12 @@ final class ModelMemoryTests: XCTestCase {
 
     func testRecommend() {
         XCTAssertEqual(ModelMemory.recommend(profile, memory: memory), ContextRecommendation(gpu: true, context: 8192, text: "Suggested: 8K on GPU · largest likely fit"))
-        // Room for everything: the suggestion goes up to the model's maximum, and stops at 128K (harness-speed.md 4).
+        // Room for everything: the suggestion goes up to the model's maximum, whatever it is.
         let roomy = MemoryReading(freeBytes: 64 * gib, totalBytes: 128 * gib, label: "Unified memory")
         var long = profile; long.maxContext = 131072
         XCTAssertEqual(ModelMemory.recommend(long, memory: roomy).context, 131072)
         long.maxContext = 262144
-        XCTAssertEqual(ModelMemory.recommend(long, memory: MemoryReading(freeBytes: 400 * gib, totalBytes: 512 * gib, label: "Unified memory")).context, 131072)
+        XCTAssertEqual(ModelMemory.recommend(long, memory: MemoryReading(freeBytes: 400 * gib, totalBytes: 512 * gib, label: "Unified memory")).context, 262144)
         // Weights fit but even a small context is tight: the CPU, because the GPU has little headroom.
         let heavy = ModelMemoryProfile(weightBytes: 6 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)
         XCTAssertEqual(ModelMemory.assess(heavy, memory: memory, context: 512).state, .tight)
@@ -380,7 +380,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(summary.symbols, "●●●◐○")
         XCTAssertEqual(summary.note, "up to 8K")
         let heavy = ModelMemoryProfile(weightBytes: 6 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)
-        XCTAssertEqual(ModelMemory.summary(heavy, memory: memory, role: .coding).note, "tight at 2K")
+        XCTAssertEqual(ModelMemory.summary(heavy, memory: memory, role: .coding).note, "just fits at 8K", "the largest size that just fits, as the Files table says it")
         let huge = ModelMemoryProfile(weightBytes: 9 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)
         let none = ModelMemory.summary(huge, memory: memory, role: .coding)
         XCTAssertEqual(none.symbols, "✕")
@@ -400,6 +400,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(ModelMemory.parseContext("16K"), 16384)
         XCTAssertNil(ModelMemory.parseContext("sixteen"))
         XCTAssertNil(ModelMemory.parseContext("k"))
+        XCTAssertEqual(ModelMemory.parseContext("1m"), 1_048_576)
         XCTAssertEqual(ModelMemory.quantization("Qwen2.5-Coder-7B-Instruct-Q4_K_M"), "Q4_K_M")
         XCTAssertEqual(ModelMemory.quantization("granite-IQ4_XS-00001-of-00002"), "IQ4_XS")
         XCTAssertEqual(ModelMemory.quantization("model.bf16"), "BF16")

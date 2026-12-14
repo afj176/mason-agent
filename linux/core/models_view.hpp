@@ -17,7 +17,7 @@ std::string gb_text(double bytes);
 std::string gb_number(double bytes);
 /// "16,384 tokens".
 std::string tokens_text(int tokens);
-/// "16k", "128k", "1M".
+/// "16k", "128k", "1M": context_label with a small k.
 std::string k_text(int tokens);
 
 // ---- this PC ------------------------------------------------------------------------------------------------------
@@ -50,12 +50,6 @@ double need_at(const MemoryProfile& profile, double weight_bytes, int tokens);
 enum class Placement { Graphics, Split, TooLarge };
 /// All on the graphics card, part on it and part in memory, or too large for both.
 Placement place(double need, const Machine& machine);
-/// The largest context of 16k, 32k, 64k and 128k (up to `cap`) that fits all on the card, or 0 when 16k doesn't.
-int room_for(double weight_bytes, double usable, int cap = 131072, const MemoryProfile* profile = nullptr);
-/// The sentence under a pick's bar: "All on the graphics card, room for 64k tokens", "Just fits · keep the context
-/// near 16k", "Graphics + memory · slower", "Too large for this PC". Without a graphics card: "All in memory, …".
-std::string fit_sentence(double weight_bytes, const Machine& machine);
-
 // ---- the record ---------------------------------------------------------------------------------------------------
 
 /// One row of a model's details: ability · declared · proven.
@@ -130,7 +124,7 @@ struct Pick {
     std::string name, publisher, quant;
     HubRepository repository;
     HubBuild build;
-    std::string fit;      ///< fit_sentence
+    std::string fit;      ///< "About 19.8 GB at 32k context"
     double share = 0;     ///< of the usable memory, for the bar
     bool tight = false;   ///< amber bar
     std::vector<std::pair<bool, std::string>> checklist;  ///< (✓ or ○, words)
@@ -146,7 +140,7 @@ bool split_part(const HubBuild& build);
 bool draft_head(const HubBuild& build);
 /// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left out.
 bool too_coarse(const HubBuild& build);
-/// Prefer a 16k context, then try 8k and 4k within the declared limit.
+/// Prefer a build with room for the coding floor (sizes::coding_floor), then the next sizes down within the declared limit.
 std::optional<HubBuild> sized_build(const HubRepository& repository, double usable, bool include_reader = false);
 /// Rank all fitting chat models by tool support, context, local record and downloads.
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
@@ -155,7 +149,7 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
 /// One repository under "On Hugging Face" in the model list: the build Mason would get, whether it fits and what it can do.
 struct Found {
     std::string name, id;
-    std::string fit;  ///< "Up to 32K", "Tight at 4K", "Spills at 4K"
+    std::string fit;  ///< "Up to 32K", "Just fits at 4K", "Spills at 4K"
     std::string why;  ///< "Calls tools · Reads images", or that it doesn't say
     Tone tone = Tone::Muted;
     HubRepository repository;
@@ -165,7 +159,8 @@ struct Found {
 };
 /// The build that fits best in `usable` bytes, else the smallest one. Nothing when the repository has no model file.
 std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu);
-constexpr const char* kPicksNote = "Mason favors declared tool calls, room for 16k context and models that worked well here. Below 16k, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
+/// The line under the picks: what Mason favors, with the coding floor as the context it wants room for.
+std::string picks_note();
 /// "about 35 tok/s" when a coding test measured a model within a quarter of this size here, else empty.
 std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds);
 

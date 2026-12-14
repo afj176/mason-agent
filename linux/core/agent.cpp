@@ -685,6 +685,25 @@ std::string Agent::loaded_text(const std::string& group, const std::vector<ToolS
     return "Loaded the " + group + " tools: " + join(names, ", ") + ". Call them by name from the next step, like the others. Their definitions:\n" + join(definitions, "\n");
 }
 
+int Agent::instructions_tokens() {
+    static const int measured = [] {
+        // A new session at the default level in a project with nothing in it, and the tools every step of it is sent
+        // (the ones always offered, and enable_tools for the groups that wait), written as the request writes them.
+        const Session session;
+        std::string sent = system_prompt(session);
+        std::vector<ToolSpec> allowed = tools();
+        try {
+            const std::vector<ToolSpec> extra = extra_tools(session, Workspace(fs::temp_directory_path().string()));
+            allowed.insert(allowed.end(), extra.begin(), extra.end());
+        } catch (const std::exception&) {
+            // No folder to stand in for a project: the tools every session has are counted.
+        }
+        for (const ToolSpec& tool : tool_groups::offered(allowed, {})) sent += json{{"type", "function"}, {"function", {{"name", tool.name}, {"description", tool.description}, {"parameters", tool.parameters}}}}.dump();
+        return compaction::estimate_tokens({ChatMessage{"system", sent, {}, ""}});
+    }();
+    return measured;
+}
+
 std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace) const {
     std::vector<ToolSpec> offered = tools();
     const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), store_.home());

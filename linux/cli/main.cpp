@@ -2239,9 +2239,9 @@ private:
             {"/models list", "The files on this computer with what fits; choose one with the arrow keys"},
             {"/models all", "The list with vision companion files as rows of their own"},
             {"/models library [--images] [--page N]", "Six files at a time, or only those that read images"},
-            {"/models start NUMBER|NAME [16k] [cpu]", "Load a model and stop the one in use; a size skips the picker"},
+            {"/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; a size such as 64k or 1m skips the picker"},
             {"/models start NUMBER|NAME --alongside", "Load a model and keep the others"},
-            {"/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"},
+            {"/models setup NUMBER|NAME [SIZE] [cpu|gpu]", "Review the best fit and settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"},
             {"/models stop [NAME]", "Unload the model in use, or the named one"},
             {"/models info NUMBER", "What a model declares and its track record here"},
             {"/models picks [smallest|NUMBER]", "Ranked models sized to this PC. Use --page N to browse or a number to download"},
@@ -2888,19 +2888,25 @@ private:
             const LocalModel& model = server->model;
             const std::string name = model_card::display_name(model), runtime = llama::find();
             const model_card::Settings settings{server->context, server->cpu_only, server->cache};
-            const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, memory_); }, settings, false, now);
+            const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
+            const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, memory_); }, settings, false, now,
+                                                           record ? &*record : nullptr, !model.transformers);
             term::line("  " + paint(term::green, "● " + card.state_line));
             term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.bytes))}, " · ")));
             std::vector<std::string> can;
             for (const model_card::Can& item : model_card::can_do(declared_of(model))) can.push_back((item.yes ? paint(term::green, "✓ ") : paint(term::yellow, "✕ ")) + item.text);
             term::line("  " + join(can, "   "));
             term::line();
-            term::line("  " + paint(term::dim, "Context window"));
-            for (const model_card::Tile& tile : card.tiles) {
-                term::line("  " + paint(tile.chosen ? term::accent : term::dim, tile.chosen ? "› " : "  ") + table_cell(tile.label, 6) + table_cell(tile.need, 10) + paint(tone_style(tile.tone), tile.verdict));
+            // The size in view and its lines, then the other sizes: the same words as the Models card.
+            term::line("  " + paint(term::accent, card.label) + "  " + paint(term::bold, card.headline));
+            for (const model_card::Line& line : card.lines) term::line("  " + (line.tone == Tone::Good ? paint(term::green, "✓ ") : paint(tone_style(line.tone), "· ")) + line.text);
+            if (!card.sentence.empty()) term::line(paint(term::dim, "  " + card.sentence));
+            term::line();
+            term::line("  " + paint(term::dim, "Other sizes · " + card.floor_note));
+            for (const model_card::Chip& chip : card.chips) {
+                term::line("  " + paint(chip.chosen ? term::accent : term::dim, chip.chosen ? "› " : "  ") + table_cell(chip.label, 6) + table_cell(chip.need, 10) + paint(tone_style(chip.tone), chip.line));
             }
-            term::line("  " + paint(term::dim, card.memory_title + "  ") + card.memory_note);
-            term::line(paint(term::dim, "  " + card.sentence));
+            if (!card.all_sizes.empty()) term::line(paint(term::dim, "  " + card.all_sizes + " and custom sizes: /models start NUMBER SIZE, such as 48k or 1m"));
         } else if (endpoint) {
             const bool answering = OpenAIClient::models(endpoint->url, endpoint->key, 3).has_value();
             term::line("  " + (answering ? paint(term::green, "● In use") : paint(term::yellow, "○ Not answering")) + "  " + paint(term::bold, endpoint_name) + paint(term::dim, "  " + endpoint->url));
@@ -2968,7 +2974,7 @@ private:
             for (const auto& [done, words] : pick.checklist) term::line("      " + (done ? paint(term::green, "✓ ") : paint(term::dim, "○ ")) + words);
             term::line("      " + paint(term::dim, "→ ") + pick.button);
         }
-        if (!chosen.empty()) term::line(paint(term::dim, std::string("  ") + kPicksNote));
+        if (!chosen.empty()) term::line(paint(term::dim, "  " + picks_note()));
         if (!chosen.empty()) term::line(paint(term::dim, "  Download a pick with /models picks NUMBER"));
     }
 
@@ -3178,7 +3184,7 @@ private:
     /// One row of the list, highlighted when chosen with the arrow keys.
     std::string model_row(size_t i, size_t name_width, bool highlighted) {
         const LocalModel& model = listed_[i];
-        const FitSummary fit = summarize_fit(model, profile_of(model), memory_);
+        const FitSummary fit = sizes::summarize_fit(model, profile_of(model), memory_);
         std::string marks, plain_marks;
         for (const FitMark& mark : fit.marks) {
             marks += paint(tone_style(mark.tone), mark.symbol);
@@ -3299,8 +3305,8 @@ private:
         if (hidden > 0) term::line(paint(term::dim, "      " + std::to_string(hidden) + (hidden == 1 ? " companion file" : " companion files") + " shown with their model · /models all lists them too"));
         term::line();
         const bool choose = term::interactive && static_cast<int>(shown) + after + 2 < term::height();
-        term::line(choose ? paint(term::dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 16k" + paint(term::dim, " to skip the picker")
-                          : paint(term::dim, "  Start one with ") + "/models start NUMBER [16k] [cpu]" + paint(term::dim, "; without a size it suggests one."));
+        term::line(choose ? paint(term::dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 64k" + paint(term::dim, " to skip the picker")
+                          : paint(term::dim, "  Start one with ") + "/models start NUMBER [SIZE] [cpu]" + paint(term::dim, "; without a size it uses the best fit."));
         if (!choose) return;
 
         // Arrow keys move a highlighted row; Enter opens the picker for it; anything else returns to the prompt.
@@ -3350,15 +3356,20 @@ private:
         if (const std::string warning = precision_warning(profile); !warning.empty()) lines.push_back("  " + paint(term::yellow, warning));
         lines.push_back("");
         std::string labels = "  " + paint(term::dim, term::pad("Context", 9)), memory = "  " + paint(term::dim, term::pad("GiB", 9)), fits = "  " + paint(term::dim, term::pad("Fit", 9));
-        for (size_t i = 0; i < steps.size(); i++) {
+        // A model can have many sizes: the columns on show are the ones around the chosen one.
+        constexpr size_t kColumns = 6;
+        const size_t first = steps.size() <= kColumns ? 0 : std::min(chosen > kColumns / 2 ? chosen - kColumns / 2 : 0, steps.size() - kColumns);
+        for (size_t i = first; i < std::min(steps.size(), first + kColumns); i++) {
             const FitAssessment fit = assess(profile, memory_, steps[i]);
             std::string gib_cell = "—", mark = "?";
             if (memory_.usable() && fit.estimated) gib_cell = gib_text(fit.low_gib);
             else if (memory_.usable() && fit.weight_gib > 0) gib_cell = gib_text(fit.weight_gib) + "+";
-            if (fit.fit == Fit::Likely) mark = "●";
-            else if (fit.fit == Fit::Tight) mark = "◐";
-            else if (fit.fit == Fit::TooLarge) mark = fit.lower_bound ? "✕" : "○";
-            const char* tone = cpu ? term::dim : tone_style(fit.fit == Fit::TooLarge && !fit.lower_bound ? Tone::Muted : tone_of(fit.fit));
+            // The one judge of fit, so a size never reads tighter than a larger one.
+            const sizes::Verdict verdict = sizes::judge(profile, memory_, steps[i], nullptr);
+            if (verdict == sizes::Verdict::Fits) mark = "●";
+            else if (verdict == sizes::Verdict::JustFits) mark = "◐";
+            else if (verdict == sizes::Verdict::TooBig) mark = fit.lower_bound ? "✕" : "○";
+            const char* tone = cpu ? term::dim : tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
             auto cell = [&](const std::string& text, const char* style) {
                 if (i != chosen) return paint(style, term::right_align(text, 7) + " ");
                 return term::styled ? paint(term::selected, term::right_align(text, 7) + " ") : term::right_align("[" + text + "]", 8);
@@ -3368,7 +3379,7 @@ private:
             fits += cell(mark, tone);
         }
         lines.insert(lines.end(), {labels, memory, fits});
-        const FitAssessment fit = assess(profile, memory_, steps.empty() ? 2048 : steps[chosen]);
+        const FitAssessment fit = assess(profile, memory_, steps.empty() ? kSmallestContext : steps[chosen]);
         if (!steps.empty()) {
             // What happened at this size before, else a real estimate for it, else that it is measured when started.
             const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
@@ -3421,10 +3432,17 @@ private:
         read_memory_for(model, alongside);
         // docs/design/run-fixes.md §3: the record, the estimate, else the largest size not yet seen failing.
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
-        const Recommendation suggestion = records::suggest(profile, memory_, record ? &*record : nullptr);
+        const std::string runtime = llama::find();
+        const sizes::Under under = [&](const CachePlan& plan) { return model_card::under(model, profile, {0, false, plan}, runtime, memory_); };
+        const sizes::BestFit suggestion = sizes::best_fit(under({}), memory_, record ? &*record : nullptr);
+        // Mason places the size: wholly on the card when it fits, else as many layers as fit.
+        const auto start_placed = [&](int context, bool cpu) {
+            const sizes::Placement placed = sizes::place(context, sizes::Answer::SystemMemory, under, memory_, record ? &*record : nullptr, !model.transformers);
+            start(model, context, cpu || placed.cpu, cpu ? CachePlan{} : placed.cache, alongside);
+        };
         if (!term::interactive) {
-            term::line(paint(term::dim, "  " + suggestion.text));
-            start(model, suggestion.context, cpu_asked || !suggestion.gpu, {}, alongside);
+            term::line(paint(term::dim, "  Best fit: " + context_label(suggestion.context) + " · " + suggestion.why));
+            start_placed(suggestion.context, cpu_asked);
             return;
         }
         std::vector<int> steps = ladder_steps(profile);
@@ -3437,7 +3455,7 @@ private:
         for (size_t i = 0; i < steps.size(); i++) {
             if (std::abs(steps[i] - wanted) < std::abs(steps[chosen] - wanted)) chosen = i;
         }
-        bool cpu = cpu_asked || !suggestion.gpu, explain = false;
+        bool cpu = cpu_asked || suggestion.processor, explain = false;
         int drawn = 0;
         term::raw(true);
         while (!g_ending) {
@@ -3451,7 +3469,7 @@ private:
             else if (pressed == '?') explain = true;
             else if (pressed == term::kEnter) {
                 term::raw(false);
-                start(model, steps.empty() ? suggestion.context : steps[chosen], cpu, {}, alongside);
+                start_placed(steps.empty() ? suggestion.context : steps[chosen], cpu);
                 return;
             } else if (pressed == term::kEscape || pressed == 3 || pressed == 'q') break;
         }
@@ -3460,7 +3478,7 @@ private:
 
     // ---- step 4: a typed size that may not fit ----
 
-    /// Asks before starting at a size that is tight or too large on the GPU. Returns the context and device to use,
+    /// Asks before starting at a size that just fits or is too large on the GPU. Returns the context and device to use,
     /// or nothing to cancel.
     std::optional<std::pair<int, bool>> check_typed_size(const LocalModel& model, int context, bool cpu, CachePlan plan, bool alongside) {
         if (cpu) return std::make_pair(context, cpu);
@@ -3470,12 +3488,12 @@ private:
         const FitAssessment fit = assess(profile, memory_, context);
         if (fit.fit != Fit::Tight && fit.fit != Fit::TooLarge) return std::make_pair(context, cpu);
         const std::string label = context_label(context);
-        const std::string mark = fit.fit == Fit::Tight ? paint(term::yellow, "◐ Tight fit at " + label) : paint(term::red, "✕ Too large at " + label);
+        const std::string mark = fit.fit == Fit::Tight ? paint(term::yellow, "◐ Just fits at " + label) : paint(term::red, "✕ Too large at " + label);
         const std::string spare = gib_text(fit.free_gib) + " GiB free, " + gib_text(fit.spare_gib) + " kept spare";
         term::line("  " + mark + paint(term::dim, fit.estimated ? " · " + gib_text(fit.low_gib) + "–" + gib_text(fit.high_gib) + " GiB needed, " + spare
                                                                 : " · the weights alone are " + gib_text(fit.weight_gib) + " GiB, " + spare));
-        const Recommendation suggestion = recommend(profile, memory_);
-        const bool smaller = suggestion.gpu && suggestion.context != context && assess(profile, memory_, suggestion.context).fit == Fit::Likely;
+        const sizes::BestFit suggestion = sizes::best_fit(profile, memory_, nullptr);
+        const bool smaller = suggestion.whole && !suggestion.processor && suggestion.context != context;
         if (!term::interactive) {
             term::line(paint(term::dim, "    Starting anyway, as asked. There is no terminal to ask."));
             return std::make_pair(context, cpu);
@@ -3566,40 +3584,81 @@ private:
         bool advanced = kv_given || plan.layers != -1;
         if (advanced && (cpu || chosen.transformers)) throw Error("Cache and layer settings require GPU compute and GGUF.");
         if (advanced) explicit_device = true;
-        if (setup || preview || advanced) {
-            read_memory_for(chosen, alongside);
-            const auto prefs = Preferences::load();
-            if (!advanced && !cpu && prefs.setups.count(chosen.path)) plan = prefs.setups.at(chosen.path).cache;
-            const auto& base = profile_of(chosen);
-            auto profile = configured(base, plan);
-            load_fit(profile, fit_file(chosen, llama::find(), memory_, plan, false));
-            const auto record = records::find(abilities::key_of_file(chosen.path));
-            const auto suggested = records::suggest(profile, memory_, record ? &*record : nullptr);
-            if (!context) {
-                const auto saved = prefs.setups.find(chosen.path);
-                if (saved != prefs.setups.end() && saved->second.context <= profile.context_cap()) {
-                    context = saved->second.context;
-                    if (!explicit_device) cpu = saved->second.cpu || !memory_.gpu;
-                } else if (!explicit_device) cpu = !suggested.gpu || !memory_.gpu;
+        const auto& base = profile_of(chosen);
+        // Any size up to what the model declares; more is refused ("NAME holds up to 1M.").
+        if (context) {
+            const sizes::CustomSize typed = sizes::custom_size(std::to_string(context), base, model_card::display_name(chosen));
+            if (!typed.tokens) throw Error(typed.problem);
+            context = *typed.tokens;
+        }
+        // No size and nothing to preview: the picker, or the best fit without a terminal.
+        if (context == 0 && !(setup || preview || advanced)) { picker(chosen, cpu, alongside); return; }
+        read_memory_for(chosen, alongside);
+        const auto prefs = Preferences::load();
+        const auto saved = prefs.setups.find(chosen.path);
+        const bool remembered = !context && saved != prefs.setups.end() && saved->second.context > 0 && saved->second.context <= base.context_cap();
+        // Placed by hand: --kv, --gpu-layers, cpu or gpu typed now, or kept from a setup that was.
+        bool by_hand = explicit_device;
+        if (remembered) {
+            context = saved->second.context;
+            if (!explicit_device && saved->second.by_hand) {
+                cpu = saved->second.cpu || !memory_.gpu;
+                if (!cpu) plan = saved->second.cache;
+                by_hand = true;
             }
-            context = std::min(context ? context : suggested.context, profile.context_cap());
+        }
+        const std::string runtime = llama::find();
+        const sizes::Under under = [&](const CachePlan& cache) { return model_card::under(chosen, base, {0, false, cache}, runtime, memory_); };
+        const auto record = records::find(abilities::key_of_file(chosen.path));
+        const sizes::BestFit best = sizes::best_fit(under({}), memory_, record ? &*record : nullptr);
+        if (!context) context = best.context;
+        // Mason places the size unless it was placed by hand: wholly on the card when it fits, else as many layers as fit.
+        const sizes::Answer answer = remembered ? model_card::answer_of({context, saved->second.cpu, saved->second.cache}) : sizes::Answer::SystemMemory;
+        const sizes::Placement placed = sizes::place(context, answer, under, memory_, record ? &*record : nullptr, !chosen.transformers);
+        if (!by_hand) {
+            cpu = placed.cpu;
+            plan = placed.cache;
+        }
+        const std::string size = context_label(context);
+        const bool too_big = memory_.gpu && !placed.whole && !placed.unread;
+        std::vector<std::string> choices;
+        if (placed.too_big) {
+            choices.push_back("  " + size + " is too big for this computer's memory.");
+        } else if (too_big) {
+            choices.push_back("  " + size + " is " + gib_text(placed.over_gib) + " GB too big for this card.");
+            if (!placed.no_room) choices.push_back(placed.split_layers > 0 ? "    Put " + gib_text(placed.split_gib) + " GB in system memory: --gpu-layers " + std::to_string(placed.split_layers) : "    Run it on the processor: cpu");
+            if (!placed.pack_kv.empty()) choices.push_back("    Pack the conversation tighter: --kv " + placed.pack_kv);
+        } else if (placed.just) {
+            choices.push_back("  " + size + " just fits.");
+        }
+        if (setup || preview || advanced) {
+            auto profile = under(plan);
             term::line("  " + chosen.name + "  " + std::to_string(context) + " tokens  " + (cpu ? "CPU" : "GPU"));
             if (!cpu && !chosen.transformers) term::line("  " + plan_detail(plan, base));
             if (!cpu && !profile.evidence(context).empty()) term::line("  " + profile.evidence(context));
             const auto fit = assess(profile, memory_, context);
             if (!cpu && fit.fit == Fit::Tight) term::line("  Possible with limited headroom.");
             term::line("  " + (cpu ? "" : fit.label() + "  ") + fit_detail(fit, profile, cpu));
-            term::line("  " + suggested.text);
+            term::line("  Best fit: " + context_label(best.context) + " · " + best.why);
+            for (const std::string& line : choices) term::line(line);
             if (preview || (setup && !term::interactive)) return;
             if (setup && !confirm(loaded_.in_use() && !alongside ? "Stop the running model and load this setup?" : "Load this setup?")) return;
+        } else if (!by_hand && !choices.empty()) {
+            // A size that is too big is placed, and says how.
+            term::line(paint(term::dim, choices[0]));
+            if (placed.too_big || placed.just) {
+            } else if (placed.packed) {
+                term::line(paint(term::dim, "  Pack the conversation tighter."));
+            } else if (choices.size() > 1) {
+                term::line(paint(term::dim, "  " + trim(choices[1].substr(0, choices[1].find(':'))) + "." + (placed.pack_kv.empty() ? "" : " Or pack the conversation tighter with --kv " + placed.pack_kv + ".")));
+            }
         }
-        // No size: the picker, or the suggestion without a terminal. A typed size that may not fit asks first.
-        if (context == 0) { picker(chosen, cpu, alongside); return; }
-        const auto settled = check_typed_size(chosen, context, cpu, plan, alongside);
+        // A size placed by hand that may not fit asks first.
+        const auto settled = by_hand ? check_typed_size(chosen, context, cpu, plan, alongside) : std::make_optional(std::make_pair(context, cpu));
         if (settled && start(chosen, settled->first, settled->second, plan, alongside) && setup) {
             if (const ModelServer* server = loaded_.find(chosen.path)) {
                 auto prefs = Preferences::load();
-                prefs.setups[chosen.path] = {server->context, server->cpu_only, server->cache};
+                prefs.setups[chosen.path] = {server->context, server->cpu_only, server->cache, by_hand};
                 prefs.save();
             }
         }
@@ -3657,7 +3716,7 @@ private:
         if (context <= 0) {
             memory_ = read_memory();
             const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
-            const model_card::Settings settings = model_card::remembered(model, model_card::under(model, profile, {}, runtime, memory_), memory_, Preferences::load(), record ? &*record : nullptr);
+            const model_card::Settings settings = model_card::remembered(model, [&](const CachePlan& cache) { return model_card::under(model, profile, {0, false, cache}, runtime, memory_); }, memory_, Preferences::load(), record ? &*record : nullptr);
             context = settings.context;
             if (!cpu_only) {
                 cpu_only = settings.cpu;
@@ -3965,7 +4024,7 @@ private:
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, pick.repository.id) + " · " + pick.quant + " · " + gb_text(pick.download));
             term::line(paint(term::dim, "      " + pick.fit + " · " + pick.checklist.front().second));
         }
-        term::line(paint(term::dim, kPicksNote));
+        term::line(paint(term::dim, picks_note()));
         if (!term::interactive) return;
         term::write("  Download which? Type a number, or press Enter to skip: ");
         const int number = std::atoi(trim(read_line().value_or("")).c_str());
