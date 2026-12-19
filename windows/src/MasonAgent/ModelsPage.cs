@@ -132,9 +132,10 @@ public static class ModelsPage
     public static string K(int tokens) => ContextSizes.Label(tokens);
     // ---- picks -----------------------------------------------------------------------------------------------------
 
-    static readonly System.Text.RegularExpressions.Regex TooSmallQuant = new(@"(?<![A-Z0-9])(IQ[12]_|TQ[12]_|Q[12]_|Q3_K_S(?![A-Z0-9])|IQ3_(XXS|XS|S)(?![A-Z0-9]))",
+    static readonly System.Text.RegularExpressions.Regex TooSmallQuant = new(@"(?<![A-Z0-9])(IQ[12]_|Q[12]_|Q3_K_S(?![A-Z0-9])|IQ3_(XXS|XS|S)(?![A-Z0-9]))",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-    /// <summary>Picks never go below Q3_K_M / IQ3_M: a model that only fits at IQ1, IQ2, Q2 or a small Q3 is left out.</summary>
+    /// <summary>Picks never go below Q3_K_M / IQ3_M: a model that only fits at IQ1, IQ2, Q2 or a small Q3 is left out.
+    /// Ternary files (TQ1_0, TQ2_0, TQ1_S) are the model at the precision it was trained at, so they can be picked.</summary>
     public static bool BelowPickFloor(HubVariant v) => TooSmallQuant.IsMatch(v.Name) || TooSmallQuant.IsMatch(Path.GetFileName(v.Files[0].Path));
     // mtp- files are multi-token prediction heads that ride beside a model, not models of their own.
     static bool Weights(HubVariant v) => v.Bytes > 0 && v.Files.Length > 0 && v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name

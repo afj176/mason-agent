@@ -452,10 +452,10 @@ public static class ModelLadder
         var gpu=sample.Adapters[0];
         return gpu.FreeMiB is {} free?$"{Short(gpu.Name)} · {free/1024:0.0} GiB free":Short(gpu.Name);
     }
-    /// <summary>The quantisation in a GGUF file name, such as Q4_K_M, IQ4_XS or UD-Q4_K_XL.</summary>
+    /// <summary>The quantisation in a GGUF file name, such as Q4_K_M, IQ4_XS, TQ1_S or UD-Q4_K_XL.</summary>
     public static string? Quant(LocalModel model)
     {
-        var match=System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(model.Path),@"(?<![A-Za-z0-9])((UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)(?![A-Za-z0-9])",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var match=System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(model.Path),@"(?<![A-Za-z0-9])((UD-)?(IQ\d_[A-Z0-9_]+|P?TQ\d_[A-Z0-9]+|PQ\d_[A-Z0-9]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)(?![A-Za-z0-9])",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success?match.Value.ToUpperInvariant():null;
     }
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string,(string? Type,long? Parameters)> Headers=new(StringComparer.OrdinalIgnoreCase);
@@ -471,6 +471,8 @@ public static class ModelLadder
     /// <summary>Below this many bits per weight the file is very low precision (a property of the file, not the family).</summary>
     public const double LowPrecisionBits=3.0;
     public const string LowPrecisionNote="Very low precision: coding tool calls are often unreliable.";
+    /// <summary>Ternary weight types: they hold models trained as -1/0/+1 weights, so their few bits lose nothing.</summary>
+    public static readonly string[] TernaryTypes=["TQ1_0","TQ2_0","TQ1_S","PTQ1_0","PQ2_0"];
     /// <summary>"IQ1_S · 1.6 bits/weight", "Q4_K_M" when the parameter count is unknown, or null.</summary>
     public static string? QuantLabel(LocalModel model)=>QuantLabel(Precision(model));
     public static string? QuantLabel((string? Quant,double? Bits) precision)
@@ -478,8 +480,8 @@ public static class ModelLadder
         var parts=new[]{precision.Quant,precision.Bits is {} bits?bits.ToString("0.0",System.Globalization.CultureInfo.InvariantCulture)+" bits/weight":null}.Where(x=>!string.IsNullOrEmpty(x)).ToArray();
         return parts.Length==0?null:string.Join(" · ",parts);
     }
-    /// <summary><see cref="LowPrecisionNote"/> below <see cref="LowPrecisionBits"/>, else null.</summary>
-    public static string? PrecisionWarning(LocalModel model)=>Precision(model).Bits is < LowPrecisionBits?LowPrecisionNote:null;
+    /// <summary><see cref="LowPrecisionNote"/> below <see cref="LowPrecisionBits"/>, except for <see cref="TernaryTypes"/>; else null.</summary>
+    public static string? PrecisionWarning(LocalModel model)=>Precision(model) is {Bits:< LowPrecisionBits} p && !TernaryTypes.Contains(p.Quant,StringComparer.OrdinalIgnoreCase)?LowPrecisionNote:null;
     /// <summary>The Hugging Face repository a local file came from: a Mason download record or the hub cache folder name.</summary>
     public static string? Repository(LocalModel model)
     {

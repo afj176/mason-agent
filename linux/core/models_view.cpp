@@ -271,8 +271,9 @@ std::string test_button(double weight_bytes) {
 
 std::string quant_of(const HubBuild& build) {
     // The last quantisation-shaped part of the file name, so names the short list doesn't know (UD-Q8_K_XL, MXFP4,
-    // Q4_1 …) keep their whole name; else the short list's.
-    static const std::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
+    // Q4_1 …) keep their whole name; else the short list's. A ternary name (TQ1_0, TQ2_0, TQ1_S, and PrismML's PTQ1_0
+    // and PQ2_0) is matched whole, so the Q1_S inside TQ1_S or the Q2_0 inside PQ2_0 is never taken for it.
+    static const std::regex shaped(R"((?:UD-)?(?:P?TQ\d_[A-Z0-9]+|PQ\d_[A-Z0-9]+|I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
     const std::string stem = fs::path(build.file).stem().string();
     std::string found;
     for (auto it = std::sregex_iterator(stem.begin(), stem.end(), shaped); it != std::sregex_iterator(); ++it) found = it->str();
@@ -294,7 +295,9 @@ bool draft_head(const HubBuild& build) {
 bool too_coarse(const HubBuild& build) {
     std::string quant = quant_of(build);
     if (starts_with(quant, "UD-")) quant = quant.substr(3);
-    for (const char* low : {"IQ1", "IQ2", "Q1", "Q2", "TQ1", "TQ2"}) {
+    // A ternary file (TQ1_0, TQ2_0, TQ1_S, PTQ1_0, PQ2_0) is the model at the precision it was trained at, so it is never
+    // too coarse: none of them starts with these.
+    for (const char* low : {"IQ1", "IQ2", "Q1", "Q2"}) {
         if (starts_with(quant, low)) return true;
     }
     return quant == "Q3_K_S" || quant == "IQ3_XXS" || quant == "IQ3_XS" || quant == "IQ3_S";

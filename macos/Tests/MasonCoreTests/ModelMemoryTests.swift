@@ -417,6 +417,30 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(cached.quantization, "Q4_K_M")
     }
 
+    func testATernaryNameIsReadWholeAndLeavesTheModelsName() throws {
+        XCTAssertEqual(ModelMemory.quantization("Pack-of-Pups-TQ1_S.gguf"), "TQ1_S")
+        XCTAssertEqual(ModelMemory.quantization("pack-of-pups-tq2_0-00001-of-00002"), "TQ2_0")
+        XCTAssertEqual(ModelMemory.quantization("x-TQ1_0"), "TQ1_0")
+        // A file found on disk: the name drops the suffix as it does for Q4_K_M.
+        try write("Pack-of-Pups-TQ1_S.gguf", GgufHeader(entries: [("general.architecture", .text("pups")), ("general.file_type", .u32(150))]))
+        let pups = try XCTUnwrap(ModelLibrary.scan([("Folder", folder)]).first { $0.path.hasSuffix("Pack-of-Pups-TQ1_S.gguf") })
+        XCTAssertEqual(pups.name, "Pack-of-Pups-TQ1_S")
+        XCTAssertEqual(pups.quantization, "TQ1_S")
+        XCTAssertEqual(pups.displayName, "Pack-of-Pups")
+        XCTAssertEqual(pups.precision?.type, "TQ1_S")
+        XCTAssertEqual(LocalModel(name: "Qwen3-Coder-30B-Q4_K_M", path: "/q.gguf", bytes: 1, source: "x").displayName, "Qwen3-Coder-30B")
+        // PrismML's ternary names (Ternary Bonsai 2.5, Thor-T) read whole too, never as TQ1_0, Q1_0 or Q2_0.
+        XCTAssertEqual(ModelMemory.quantization("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"), "PTQ1_0")
+        XCTAssertEqual(ModelMemory.quantization("Ternary-Bonsai-2.5-27B-PQ2_0.gguf"), "PQ2_0")
+        XCTAssertEqual(ModelMemory.quantization("x-Q2_0.gguf"), "Q2_0")
+        for name in ["Ternary-Bonsai-2.5-27B-PTQ1_0", "Ternary-Bonsai-2.5-27B-PQ2_0"] {
+            XCTAssertEqual(LocalModel(name: name, path: "/models/\(name).gguf", bytes: 1, source: "Folder").displayName, "Ternary-Bonsai-2.5-27B", name)
+        }
+        // The projector search: the stem and a folder named for the quantisation.
+        XCTAssertEqual(Projector.stem("Pack-of-Pups-TQ1_S-00001-of-00002.gguf"), "pack-of-pups")
+        XCTAssertTrue(Projector.parentIsTheModels(URL(fileURLWithPath: "/models/Pack-of-Pups/TQ1_S")))
+    }
+
     func testExplanationMentionsCapacityAndBasis() {
         let text = ModelMemory.explanation(profile)
         XCTAssertTrue(text.hasPrefix("Model capacity: 32,768 tokens. "))

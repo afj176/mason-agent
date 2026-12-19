@@ -152,7 +152,13 @@ std::string precision_label(const MemoryProfile& profile, const std::string& fil
 /// Below this many bits per weight a file gets the low-precision line. A property of the file, not the model family.
 constexpr double kLowPrecisionBits = 3.0;
 inline constexpr const char* kLowPrecision = "Very low precision: coding tool calls are often unreliable.";
-/// kLowPrecision below 3.0 bits per weight, else empty.
-std::string precision_warning(const MemoryProfile& profile);
+/// The weight types of models trained as ternary (-1/0/+1): about 1.6–2.5 bits per weight lose nothing for them.
+/// PTQ1_0 and PQ2_0 are PrismML's (Ternary Bonsai 2.5, Thor-T); PQ2_0 has no upstream number and shows only in file names.
+inline constexpr const char* kTernaryTypes[] = {"TQ1_0", "TQ2_0", "TQ1_S", "PTQ1_0", "PQ2_0"};
+/// Whether a quantisation name ("TQ1_S") is one of kTernaryTypes.
+bool is_ternary(const std::string& type);
+/// kLowPrecision below 3.0 bits per weight, else empty. Never for a ternary weight type: the header's file type, else
+/// the quantisation in `file_name` when the header names none.
+std::string precision_warning(const MemoryProfile& profile, const std::string& file_name = "");
 
 }  // namespace mason

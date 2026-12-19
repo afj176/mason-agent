@@ -184,7 +184,7 @@ public sealed partial class MainWindow
         {
             var check = await Task.Run(() => LlamaRuntime.CheckDaily(Store.Root, server, force, CancellationToken.None));
             SetLlamaNotice(LlamaRuntime.Notice(llamaBuild, check));
-            llamaCurrent = llamaNotice == null && LlamaRuntime.IsManaged(server) && check.Build is { } latest && llamaBuild?.Build >= latest && check.Backend == LlamaRuntime.BackendKey(server);
+            llamaCurrent = llamaNotice == null && LlamaRuntime.FromRepository(server) && check.Build is { } latest && llamaBuild?.Build >= latest && check.Backend == LlamaRuntime.BackendKey(server);
             ModelsChanged?.Invoke();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException) { }
@@ -200,7 +200,7 @@ public sealed partial class MainWindow
         catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { await Notice("llama.cpp", "Couldn't reach GitHub to find the newest llama.cpp: " + e.Message); return false; }
         if (release?.For(backend) is not { } files) { await Notice("llama.cpp", "No llama.cpp release has a " + LlamaRuntime.BackendLabel(backend) + " build for Windows yet."); return false; }
         if (!await AskFirst("Install llama.cpp " + release.Tag + "?", LlamaRuntime.BackendLabel(backend) + "\n" + string.Join("\n", files.Select(a => a.Name + " · " + HubFormat.Size(a.Size)))
-            + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays on disk, and a loaded model keeps using it until you reload it.", "Download and install")) return false;
+            + "\n\nFrom " + LlamaRuntime.Source + ". Each file is checked against the release before it is unpacked. Your current build stays on disk, and a loaded model keeps using it until you reload it.", "Download and install")) return false;
         var before = librarySettings.LlamaServer; var label = runtimeFacts.BuildLabel;
         bool worked = await EngineWork($"Downloading llama.cpp {release.Tag}…", async ct =>
         {

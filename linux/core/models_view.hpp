@@ -138,7 +138,8 @@ std::string quant_of(const HubBuild& build);
 bool split_part(const HubBuild& build);
 /// A small draft head shipped beside the model for speculative decoding (mtp-…, eagle3-…, …-draft), not the model.
 bool draft_head(const HubBuild& build);
-/// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left out.
+/// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q1, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left
+/// out. Ternary files (TQ1_0, TQ2_0, TQ1_S, PTQ1_0, PQ2_0) are the precision such a model was trained at and can be picks.
 bool too_coarse(const HubBuild& build);
 /// Prefer a build with room for the coding floor (sizes::coding_floor), then the next sizes down within the declared limit.
 std::optional<HubBuild> sized_build(const HubRepository& repository, double usable, bool include_reader = false);

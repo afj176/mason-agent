@@ -6,7 +6,35 @@ import FoundationNetworking
 /// Finds, checks and installs llama.cpp's server, which runs GGUF models.
 public enum LlamaRuntime {
     public static var managedFolder: URL { DataHome.url.appendingPathComponent("runtimes/llama.cpp") }
-    public static let releasesPage = URL(string: "https://github.com/ggml-org/llama.cpp/releases")!
+    /// Where Mason's llama.cpp builds come from: upstream llama.cpp plus the TQ1_S weight type (ternary models),
+    /// released with the same tags and file names as ggml-org/llama.cpp, until upstream has TQ1_S.
+    public static let repository = "afj176/llama.cpp"
+    /// Where the build comes from, as the app and the command line say it.
+    public static let source = "github.com/\(repository), which is llama.cpp with support for more ternary models"
+    public static let releasesPage = URL(string: "https://github.com/\(repository)/releases")!
+    /// The releases API for `repository`.
+    static let releasesAPI = URL(string: "https://api.github.com/repos/\(repository)/releases")!
+    /// The only download link Mason accepts for a release file.
+    static func downloadLink(tag: String, name: String) -> String { "https://github.com/\(repository)/releases/download/\(tag)/\(name)" }
+    /// Written into the top folder of each build Mason installs, holding `repository`. A managed build without it came
+    /// from ggml-org (an earlier Mason) and can't read every weight type, so it counts as out of date whatever its number.
+    public static let sourceFile = "mason-source.txt"
+
+    /// True when a build's top folder holds `sourceFile` naming `repository`.
+    static func marked(_ top: URL) -> Bool {
+        let marker = top.appendingPathComponent(sourceFile)
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: marker.path))?[.size] as? NSNumber, size.int64Value < 256,
+              let data = try? Data(contentsOf: marker) else { return false }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == repository
+    }
+
+    /// True only for a managed build that Mason installed from `repository`: its top folder under the runtimes folder
+    /// holds `sourceFile` with that repository in it.
+    public static func fromReleaseRepository(_ server: String, in folder: URL = managedFolder) -> Bool {
+        let managed = folder.standardizedFileURL.pathComponents, parts = URL(fileURLWithPath: server).standardizedFileURL.pathComponents
+        guard parts.count > managed.count, Array(parts.prefix(managed.count)) == managed else { return false }
+        return marked(folder.appendingPathComponent(parts[managed.count]))
+    }
 
     /// The build number in a tag or folder name: "b7240" and "b7240-2" read as 7240. nil for anything else.
     public static func buildNumber(_ tag: String) -> Int? {
@@ -39,16 +67,18 @@ public enum LlamaRuntime {
         return "b" + text[range].dropFirst(9)
     }
 
-    /// The llama-server programs Mason installed, newest build first. Builds are compared as numbers, so b10000 comes
-    /// before b9999; a folder without a build number comes last.
+    /// The llama-server programs Mason installed: the builds from `repository` first, then any others (from ggml-org,
+    /// installed by an earlier Mason), each group newest build first. Builds are compared as numbers, so b10000 comes
+    /// before b9999; a folder without a build number comes last in its group.
     public static func managedServers(in folder: URL = managedFolder) -> [String] {
         let builds = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
             .filter { !$0.lastPathComponent.hasPrefix(".") }
+            .map { (folder: $0, marked: marked($0), number: buildNumber($0.lastPathComponent) ?? -1) }
             .sorted { left, right in
-                let a = buildNumber(left.lastPathComponent) ?? -1, b = buildNumber(right.lastPathComponent) ?? -1
-                return a != b ? a > b : left.lastPathComponent > right.lastPathComponent
+                if left.marked != right.marked { return left.marked }
+                return left.number != right.number ? left.number > right.number : left.folder.lastPathComponent > right.folder.lastPathComponent
             }
-        return builds.compactMap { server(in: $0) }
+        return builds.compactMap { server(in: $0.folder) }
     }
 
     /// The llama-server inside an unpacked release. Release archives have changed their inner layout over time, so
@@ -60,7 +90,7 @@ public enum LlamaRuntime {
     }
 
     /// The llama-server Mason uses: the one chosen in settings (`/models runtime PATH`, or Choose in the app), else the
-    /// newest build Mason installed, else one on this computer.
+    /// first of `managedServers` (the newest build from `repository`, then any other), else one on this computer.
     public static func find(chosen: String? = Preferences.load().llamaServer) -> String? {
         if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return chosen }
         var candidates = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server"]
@@ -81,7 +111,7 @@ public enum LlamaRuntime {
         preferences.save()
     }
 
-    /// The release asset name suffix for this computer, as published by ggml-org.
+    /// The release asset name suffix for this computer, as published by ggml-org (the fork keeps the same names).
     public static var assetSuffix: String {
         #if os(macOS)
         #if arch(arm64)
@@ -128,7 +158,7 @@ public enum LlamaRuntime {
     }
 
     private static func verifiedAsset(in release: [String: Any], tag: String, name: String) -> (url: URL, size: Int64, sha: String)? {
-        let link = "https://github.com/ggml-org/llama.cpp/releases/download/\(tag)/\(name)"
+        let link = downloadLink(tag: tag, name: name)
         guard let assets = release["assets"] as? [[String: Any]],
               let asset = assets.first(where: { $0["name"] as? String == name && $0["browser_download_url"] as? String == link }),
               let url = URL(string: link), let size = asset["size"] as? Int64, size > 0,
@@ -148,7 +178,8 @@ public enum LlamaRuntime {
         try await latest(suffix: assetSuffix, fetch: fetch ?? { try await Net.data($0) })
     }
 
-    /// Stable v-tags carry nightly-tag.txt. Only that numbered build can bypass the prerelease filter.
+    /// The latest stable release: a b-number build published directly (as `repository` does), or a stable v-tag whose
+    /// nightly-tag.txt names the build. Only that numbered build can bypass the prerelease filter.
     static func latest(suffix: String, fetch: UpdateCheck.Fetch) async throws -> Release {
         func get(_ url: URL) async throws -> Data {
             var request = URLRequest(url: url, timeoutInterval: 15)
@@ -156,7 +187,7 @@ public enum LlamaRuntime {
             if url.host == "api.github.com" { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
             return try await fetch(request)
         }
-        let api = URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases")!
+        let api = releasesAPI
         let data = try await get(api.appendingPathComponent("latest"))
         guard let stable = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               stable["draft"] as? Bool != true, stable["prerelease"] as? Bool != true,
@@ -190,25 +221,32 @@ public enum LlamaRuntime {
         return target
     }
 
-    /// Reuse an executable managed build, including a newer one if the stable channel has moved back.
+    /// The build to reuse instead of installing `release`: the newest one Mason installed from `repository`, including a
+    /// newer one if the stable channel has moved back. A build from another repository never counts, whatever its number.
     public static func installed(for release: Release, in folder: URL = managedFolder) -> String? {
-        guard let wanted = release.build, let path = managedServers(in: folder).first else { return nil }
+        guard let wanted = release.build, let path = managedServers(in: folder).first(where: { fromReleaseRepository($0, in: folder) }) else { return nil }
         let depth = folder.standardizedFileURL.pathComponents.count
         let parts = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
         guard parts.count > depth, let current = buildNumber(parts[depth]), current >= wanted else { return nil }
         return path
     }
 
-    /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder and returns
-    /// the llama-server path. Older builds stay where they are.
+    /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder marked with
+    /// `sourceFile` and returns the llama-server path. Older builds stay where they are.
     public static func install(_ release: Release, progress: @escaping (String) -> Void) async throws -> String {
-        if let path = installed(for: release) { return path }
-        try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)
-        let staging = managedFolder.appendingPathComponent(".\(release.tag).partial-" + UUID().uuidString.prefix(8).lowercased())
+        try await install(release, in: managedFolder, allowLoopbackHTTP: false, progress: progress)
+    }
+
+    /// `folder` and `allowLoopbackHTTP` are for tests, which serve the archive from 127.0.0.1.
+    static func install(_ release: Release, in folder: URL, allowLoopbackHTTP: Bool, progress: @escaping (String) -> Void) async throws -> String {
+        if let path = installed(for: release, in: folder) { return path }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let staging = folder.appendingPathComponent(".\(release.tag).partial-" + UUID().uuidString.prefix(8).lowercased())
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: staging) }
         let archive = staging.appendingPathComponent(release.asset)
-        let digest = try await Downloader(allowedHosts: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]).download(release.url, to: archive, expectedBytes: release.size) { done, total in
+        let downloader = Downloader(allowedHosts: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"], allowLoopbackHTTP: allowLoopbackHTTP)
+        let digest = try await downloader.download(release.url, to: archive, expectedBytes: release.size) { done, total in
             progress("Downloading \(release.asset) · \(ByteText.size(done)) of \(ByteText.size(total))")
         }
         if let expected = release.sha256, expected.lowercased() != digest { throw MasonError("\(release.asset) didn't match the published file, so it was discarded.") }
@@ -220,8 +258,10 @@ public enum LlamaRuntime {
         unzip.arguments = ["-xzf", archive.path, "-C", unpacked.path]
         try unzip.run(); unzip.waitUntilExit()
         guard unzip.terminationStatus == 0, server(in: unpacked) != nil else { throw MasonError("The llama.cpp release did not unpack to a usable llama-server.") }
-        if let path = installed(for: release) { return path }
-        let target = freshFolder(for: release.tag)
+        // Says where the build came from before it is put in place, so a build without it came from elsewhere.
+        try Data(repository.utf8).write(to: unpacked.appendingPathComponent(sourceFile))
+        if let path = installed(for: release, in: folder) { return path }
+        let target = freshFolder(for: release.tag, in: folder)
         try FileManager.default.moveItem(at: unpacked, to: target)
         guard let installed = server(in: target) else { throw MasonError("The llama.cpp release did not unpack to a usable llama-server.") }
         return installed
@@ -316,13 +356,18 @@ public enum ModelPickState: Equatable {
     }
 }
 
-/// A load refused or failed because the llama.cpp build does not know the model's architecture.
+/// A load refused or failed because the llama.cpp build does not know the model's architecture, or one of its weight
+/// types. Either way the next step is the same: update a managed build, else the release page.
 public struct RuntimeTooOld: Error, LocalizedError, CustomStringConvertible {
+    /// The architecture the build does not know; empty when it was a weight type.
     public let architecture: String
+    /// The GGML type number the build could not read (150 is TQ1_S); nil when it was the architecture.
+    public let weightType: Int?
     /// True when the runtime is Mason's own, so updating it is offered.
     public let managed: Bool
-    public init(architecture: String, managed: Bool) { self.architecture = architecture; self.managed = managed }
-    public var description: String { RuntimeGate.cannotRun(architecture) }
+    public init(architecture: String, managed: Bool) { self.architecture = architecture; self.weightType = nil; self.managed = managed }
+    public init(weightType: Int, managed: Bool) { self.architecture = ""; self.weightType = weightType; self.managed = managed }
+    public var description: String { weightType == nil ? RuntimeGate.cannotRun(architecture) : RuntimeGate.cannotReadWeights }
     public var errorDescription: String? { description }
 }
 
@@ -333,6 +378,7 @@ public enum RuntimeGate {
     public static func needsNewer(build: String?) -> String { "Needs a newer llama.cpp · you have \(build ?? "an older build")" }
     public static func needsNewerThanOwn(folder: String) -> String { "Needs a newer llama.cpp than the one at \(folder)" }
     public static func cannotRun(_ architecture: String) -> String { "This llama.cpp can't run \(architecture) models yet. Update llama.cpp and try again." }
+    public static let cannotReadWeights = "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again."
 
     /// The decision, from what was read.
     public static func state(architecture: String?, runtime: String?, names: LibraryNames?, build: String?) -> ModelPickState {
@@ -361,6 +407,13 @@ public enum RuntimeGate {
         guard let range = log.range(of: #"unknown model architecture: '[^']{1,64}'"#, options: .regularExpression) else { return nil }
         return String(log[range].dropFirst("unknown model architecture: '".count).dropLast())
     }
+
+    /// llama.cpp's own words when it does not know a tensor's weight type, the type number:
+    /// `tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)`.
+    public static func unknownWeightType(in log: String) -> Int? {
+        guard let range = log.range(of: #"has invalid ggml type \d{1,9}"#, options: .regularExpression) else { return nil }
+        return Int(log[range].dropFirst("has invalid ggml type ".count))
+    }
 }
 
 /// Tells people when a newer llama.cpp is out for the build Mason manages. Checked at start and once a day while
@@ -374,9 +427,12 @@ public enum RuntimeCheck {
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("runtime-check.json") }
 
+    /// The last check. A release cached from another repository (ggml-org's, before Mason took its builds from
+    /// `LlamaRuntime.repository`) is not used, and GitHub is asked again.
     public static func load(home: URL = DataHome.url) -> Cache {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: file(home)), data.count <= 64 * 1024, let cache = try? decoder.decode(Cache.self, from: data) else { return Cache() }
+        if let latest = cache.latest, latest.build == nil || latest.url.absoluteString != LlamaRuntime.downloadLink(tag: latest.tag, name: latest.asset) { return Cache() }
         return cache
     }
 
@@ -417,10 +473,13 @@ public enum RuntimeCheck {
         }
     }
 
-    /// Only a known managed build can be compared with a verified release.
+    /// Only a managed build is compared with a verified release; the user's own llama-server gets no notice. A managed
+    /// build that did not come from `LlamaRuntime.repository` (an earlier Mason installed it from ggml-org) is out of
+    /// date whatever its number. One from it is current only when its number is the release's or higher.
     public static func status(_ cache: Cache, runtime: String?) -> Status {
-        guard let runtime, LlamaRuntime.isManaged(runtime), let latest = cache.latest, let newest = latest.build,
-              let current = LlamaRuntime.build(at: runtime).flatMap(LlamaRuntime.buildNumber) else { return .unknown }
+        guard let runtime, LlamaRuntime.isManaged(runtime), let latest = cache.latest, let newest = latest.build else { return .unknown }
+        guard LlamaRuntime.fromReleaseRepository(runtime) else { return .update(latest) }
+        guard let current = LlamaRuntime.build(at: runtime).flatMap(LlamaRuntime.buildNumber) else { return .unknown }
         return newest > current ? .update(latest) : .current
     }
 

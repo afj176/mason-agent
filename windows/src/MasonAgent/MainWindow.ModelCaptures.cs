@@ -102,7 +102,7 @@ public sealed partial class MainWindow
         {
             var s = Served(ink, 65536); serversFound = [(new("Ollama", "http://127.0.0.1:11434/", ["qwen3:8b"]), .1)]; Show([s], s, ModelsView.Engine);
         }));
-        extraCaptures.Add(("models-engine-update", () => { Show([], null, ModelsView.Engine); SetLlamaNotice(new(13102, 13019, "CUDA", "b13102", new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b13102"), "cuda-12.4")); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-engine-update", () => { Show([], null, ModelsView.Engine); SetLlamaNotice(new(13102, 13019, "CUDA", "b13102", LlamaRuntime.ReleasePage("b13102"), "cuda-12.4")); ModelsChanged?.Invoke(); }));
 
         // Chat and code share the model in use: the title bar list and the Thinking menu over both.
         void Over(string page, LocalModel m, int context, Action? then = null) { var s = Served(m, context); Scene([s], s.Profile.Id); Navigate(page); if (page == "Code") captureModelThread?.Invoke(false); else captureModelChat?.Invoke(); ModelsChanged?.Invoke(); UpdateTitleModel(); then?.Invoke(); }

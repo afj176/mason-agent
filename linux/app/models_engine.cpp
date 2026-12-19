@@ -162,7 +162,8 @@ void ModelsPage::build_engine(Gtk::Box& body) {
             sub->append(*built);
             sub->append(*label(std::string("Other choices: ") + (backend == "Vulkan" ? "CPU" : "Vulkan"), {"mp-note"}));
             sub->append(*spacer());
-            if (c.runtime_update && llama::build_of(c.runtime_path) > 0) sub->append(*label("Keeps b" + std::to_string(llama::build_of(c.runtime_path)) + " until " + c.runtime_update->tag + " has answered a test reply", {"mp-note"}));
+            // Only a build from llama::kRepository is removed once the new one has answered; one from ggml-org stays.
+            if (c.runtime_update && llama::build_of(c.runtime_path) > 0 && llama::from_release_repository(c.runtime_path)) sub->append(*label("Keeps b" + std::to_string(llama::build_of(c.runtime_path)) + " until " + c.runtime_update->tag + " has answered a test reply", {"mp-note"}));
             card->append(*sub);
         }
         {

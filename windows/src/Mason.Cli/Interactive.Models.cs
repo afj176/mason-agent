@@ -308,7 +308,7 @@ internal sealed partial class Interactive
             else
             {
                 Term.Line(Term.Paint(Term.Red, "  ✗ ") + error.Message);
-                Term.Line(Term.Paint(Term.Dim, "  Needs a newer llama.cpp than the one at " + Path.GetDirectoryName(settings.LlamaServer) + ": https://github.com/ggml-org/llama.cpp/releases/latest · or run /models runtime for one Mason manages."));
+                Term.Line(Term.Paint(Term.Dim, "  Needs a newer llama.cpp than the one at " + Path.GetDirectoryName(settings.LlamaServer) + ": " + LlamaRuntime.LatestPage + " · or run /models runtime for one Mason manages."));
                 return false;
             }
         }
@@ -444,7 +444,7 @@ internal sealed partial class Interactive
             return (wanted, found);
         });
         if (release == null) { Term.Line(Term.Paint(Term.Red, "  No llama.cpp release for Windows was found.")); return null; }
-        if (force && LlamaRuntime.IsManaged(settings.LlamaServer) && await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None) is { Build: { } have } && have >= release.Build)
+        if (force && LlamaRuntime.FromRepository(settings.LlamaServer) && await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None) is { Build: { } have } && have >= release.Build)
         {
             Term.Line(Term.Paint(Term.Dim, $"  llama.cpp b{have} is the newest release for {LlamaRuntime.BackendLabel(backend)}."));
             return settings.LlamaServer;
@@ -452,7 +452,7 @@ internal sealed partial class Interactive
         var assets = release.For(backend);
         if (assets == null) { Term.Line(Term.Paint(Term.Red, "  Release " + release.Tag + " has no Windows x64 build.")); return null; }
         Term.Line($"  llama.cpp {release.Tag} · {LlamaRuntime.BackendLabel(backend)} · {HubFormat.Size(assets.Sum(a => a.Size))}");
-        Term.Line(Term.Paint(Term.Dim, "  From the official ggml-org release on GitHub, checked against the release, installed under " + LlamaRuntime.ManagedRoot));
+        Term.Line(Term.Paint(Term.Dim, "  From github.com/" + LlamaRuntime.Repository + " (llama.cpp with support for more ternary models), checked against the release, installed under " + LlamaRuntime.ManagedRoot));
         if (!Confirm("Download and install it?")) return null;
         string installed = await Busy("Installing llama.cpp", (ct, progress) => LlamaRuntime.Install(http, release, backend, progress, ct));
         string server = Path.GetFileName(installed).Equals("llama-server.exe", StringComparison.OrdinalIgnoreCase) ? installed : Path.Combine(installed, "llama-server.exe");

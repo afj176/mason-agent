@@ -340,6 +340,11 @@ std::string file_type_name(int type) {
         {0, "F32"}, {1, "F16"}, {2, "Q4_0"}, {3, "Q4_1"}, {7, "Q8_0"}, {8, "Q5_0"}, {9, "Q5_1"}, {10, "Q2_K"}, {11, "Q3_K_S"}, {12, "Q3_K_M"}, {13, "Q3_K_L"},
         {14, "Q4_K_S"}, {15, "Q4_K_M"}, {16, "Q5_K_S"}, {17, "Q5_K_M"}, {18, "Q6_K"}, {19, "IQ2_XXS"}, {20, "IQ2_XS"}, {21, "Q2_K_S"}, {22, "IQ3_XS"}, {23, "IQ3_XXS"},
         {24, "IQ1_S"}, {25, "IQ4_NL"}, {26, "IQ3_S"}, {27, "IQ3_M"}, {28, "IQ2_S"}, {29, "IQ2_M"}, {30, "IQ4_XS"}, {31, "IQ1_M"}, {32, "BF16"}, {36, "TQ1_0"}, {37, "TQ2_0"}, {38, "MXFP4"},
+        {39, "NVFP4"}, {40, "Q1_0"}, {41, "Q2_0"}, {42, "F8_E4M3"},
+        // PrismML's ternary type (Ternary Bonsai 2.5, Thor-T).
+        {143, "PTQ1_0"},
+        // The ternary weight type of the llama.cpp Mason installs (llama::kRepository), not yet in upstream llama.cpp.
+        {150, "TQ1_S"},
     };
     const auto found = names.find(type);
     return found == names.end() ? "" : found->second;
@@ -358,7 +363,14 @@ std::string precision_label(const MemoryProfile& profile, const std::string& fil
     return (quant.empty() ? "" : quant + " · ") + fixed(*bits, 1) + " bits/weight";
 }
 
-std::string precision_warning(const MemoryProfile& profile) {
+bool is_ternary(const std::string& type) {
+    return std::any_of(std::begin(kTernaryTypes), std::end(kTernaryTypes), [&](const char* ternary) { return type == ternary; });
+}
+
+std::string precision_warning(const MemoryProfile& profile, const std::string& file_name) {
+    std::string type = file_type_name(profile.file_type);
+    if (type.empty()) type = quant_in_name(file_name);
+    if (is_ternary(type)) return "";
     const std::optional<double> bits = profile.bits_per_weight();
     return bits && *bits < kLowPrecisionBits ? kLowPrecision : "";
 }
@@ -825,7 +837,8 @@ Tone tone_of(Fit fit) {
 std::string quant_in_name(const std::string& name) {
     std::string upper = name;
     std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    for (const char* quant : {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL", "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
+    // A longer name before any name inside it: PTQ1_0 before TQ1_0.
+    for (const char* quant : {"PTQ1_0", "PQ2_0", "TQ1_S", "TQ1_0", "TQ2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL", "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
                               "Q4_K_S", "Q4_K_M", "Q4_0", "Q4_1", "Q5_K_S", "Q5_K_M", "Q5_0", "Q5_1", "Q6_K", "Q8_0", "MXFP4", "BF16", "FP16", "F16", "F32"}) {
         if (upper.find(quant) != std::string::npos) return quant;
     }

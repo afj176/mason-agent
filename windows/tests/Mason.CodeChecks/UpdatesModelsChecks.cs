@@ -191,7 +191,7 @@ internal static class UpdatesModelsChecks
     static async Task Llama(Action<bool, string> check)
     {
         const string sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        object Asset(string tag, string name) => new { name, size = 100, digest = "sha256:" + sha, browser_download_url = $"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}" };
+        object Asset(string tag, string name) => new { name, size = 100, digest = "sha256:" + sha, browser_download_url = $"https://github.com/{LlamaRuntime.Repository}/releases/download/{tag}/{name}" };
         var json = JsonSerializer.Serialize(new object[]
         {
             new { tag_name = "b9000", prerelease = true, draft = false, assets = new[] { Asset("b9000", "llama-b9000-bin-win-cpu-x64.zip") } },
@@ -203,8 +203,8 @@ internal static class UpdatesModelsChecks
         var cpu = LlamaRuntime.Pick(releases, "cpu");
         check(cpu?.Tag == "b8980" && LlamaRuntime.Pick(releases, "vulkan")?.Tag == "b8990" && LlamaRuntime.Pick(releases, "cuda-12.4") == null,
             "llama.cpp: skip unpinned prereleases and releases without the backend's asset (CUDA also needs its cudart archive)");
-        const string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases";
-        const string pointer = "https://github.com/ggml-org/llama.cpp/releases/download/v1.1.1/nightly-tag.txt";
+        const string api = "https://api.github.com/repos/" + LlamaRuntime.Repository + "/releases";
+        const string pointer = "https://github.com/" + LlamaRuntime.Repository + "/releases/download/v1.1.1/nightly-tag.txt";
         var stable = JsonSerializer.Serialize(new { tag_name = "v1.1.1", assets = new[] {
             new { name = "nightly-tag.txt", size = 7, digest = "sha256:" + Sha("b12977\n"u8.ToArray()), browser_download_url = pointer } } });
         var nightly = JsonSerializer.Serialize(new { tag_name = "b12977", prerelease = true, draft = false, assets = new[] {
@@ -228,10 +228,23 @@ internal static class UpdatesModelsChecks
               await Resolve(nightly.Replace("b12977", "b12978")) == null && await Resolve(nightly.Replace("false", "true")) == null &&
               await Resolve(nightly.Replace(sha, new string('z', 64))) == null && await Resolve(nightly.Replace("github.com", "example.com")) == null,
             "llama.cpp: reject changed pointers, wrong tags, drafts, invalid hashes and foreign assets");
+        var direct = JsonSerializer.Serialize(new { tag_name = "b13530", prerelease = false, draft = false, assets = new[] {
+            Asset("b13530", "llama-b13530-bin-win-vulkan-x64.zip"), Asset("b13530", "llama-b13530-bin-win-cuda-13.5-x64.zip"), Asset("b13530", "cudart-llama-bin-win-cuda-13.5-x64.zip") } });
+        async Task<LlamaRelease?> Direct(string latest, string backend)
+        {
+            using var client = new HttpClient(new Fake((request, _) => request.RequestUri!.AbsoluteUri == api + "/latest" ? Status(200, latest) : throw new Exception("Unexpected llama.cpp URL")));
+            return await LlamaRuntime.Latest(client, backend, CancellationToken.None);
+        }
+        check((await Direct(direct, "vulkan")) is { Build: 13530, Tag: "b13530" } found && found.Page == LlamaRuntime.ReleasePage("b13530") && (await Direct(direct, "cuda-13.5"))?.For("cuda-13.5")?.Length == 2 &&
+              await Direct(direct, "cpu") == null && await Direct(direct.Replace("\"prerelease\":false", "\"prerelease\":true"), "vulkan") == null &&
+              await Direct(direct.Replace(LlamaRuntime.Repository, "ggml-org/llama.cpp"), "vulkan") == null,
+            "llama.cpp: a latest release tagged bNNNN on Mason's release repository is used as is; assets from another repository are not");
 
         var managed = Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", "llama-server.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(managed)!);
+        File.WriteAllText(Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", LlamaRuntime.SourceFile), LlamaRuntime.Repository);
         var own = @"C:\tools\llama\llama-server.exe";
-        var cache = new LlamaRuntimeCheck(DateTimeOffset.UtcNow, 8980, "b8980", "https://github.com/ggml-org/llama.cpp/releases/tag/b8980", "cpu");
+        var cache = new LlamaRuntimeCheck(DateTimeOffset.UtcNow, 8980, "b8980", LlamaRuntime.ReleasePage("b8980").ToString(), "cpu");
         var names = new HashSet<string>();
         var notice = LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8000, "", names, "CPU"), cache);
         check(LlamaRuntime.IsManaged(managed) && !LlamaRuntime.IsManaged(own) && !LlamaRuntime.IsManaged(LlamaRuntime.ManagedRoot + "-evil\\llama-server.exe") && !LlamaRuntime.IsManaged(""),
@@ -242,6 +255,37 @@ internal static class UpdatesModelsChecks
               LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8980, "", names, "CPU"), cache) == null &&
               LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8000, "", names, "CPU"), cache with { Backend = "vulkan" }) == null,
             "llama.cpp notice: only for a managed build whose number is known, older than the release for its own backend");
+        // An earlier Mason installed ggml-org builds: no source file, and their numbers can be past the fork's.
+        var legacy = Path.Combine(LlamaRuntime.ManagedRoot, "b9000-cpu", "bin", "llama-server.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+        var other = Path.Combine(LlamaRuntime.ManagedRoot, "b9001-cpu", "llama-server.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(other)!);
+        File.WriteAllText(Path.Combine(LlamaRuntime.ManagedRoot, "b9001-cpu", LlamaRuntime.SourceFile), "ggml-org/llama.cpp");
+        check(LlamaRuntime.FromRepository(managed) && !LlamaRuntime.FromRepository(legacy) && !LlamaRuntime.FromRepository(other) && !LlamaRuntime.FromRepository(own) &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(legacy, 9000, "", names, "CPU"), cache) is { New: 8980, Old: 9000 } &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(legacy, 8980, "", names, "CPU"), cache) is { New: 8980 } &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(other, 9001, "", names, "CPU"), cache) is { New: 8980 },
+            "llama.cpp notice: a managed build not installed from Mason's release repository is out of date whatever its number");
+        var checks = Path.Combine(Path.GetTempPath(), "mason-llama-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(checks);
+        File.WriteAllText(Path.Combine(checks, "runtime-check.json"), JsonSerializer.Serialize(cache with { Page = "https://github.com/ggml-org/llama.cpp/releases/tag/b9100", Build = 9100, Tag = "b9100" }));
+        var ignored = LlamaRuntime.LoadCheck(checks);
+        File.WriteAllText(Path.Combine(checks, "runtime-check.json"), JsonSerializer.Serialize(cache));
+        check(ignored == new LlamaRuntimeCheck() && LlamaRuntime.LoadCheck(checks) is { Build: 8980, Tag: "b8980" },
+            "llama.cpp: a saved check about ggml-org's releases (an earlier Mason) is asked again");
+        var zip = new MemoryStream();
+        using (var archive = new System.IO.Compression.ZipArchive(zip, System.IO.Compression.ZipArchiveMode.Create, true))
+        using (var entry = archive.CreateEntry("llama-server.exe").Open()) entry.Write("MZ"u8);
+        var zipBytes = zip.ToArray();
+        var assetUrl = new Uri("https://github.com/" + LlamaRuntime.Repository + "/releases/download/b9100/llama-b9100-bin-win-cpu-x64.zip");
+        var release = new LlamaRelease(9100, "b9100", DateTimeOffset.UtcNow, LlamaRuntime.ReleasePage("b9100"),
+            [new LlamaAsset("llama-b9100-bin-win-cpu-x64.zip", zipBytes.Length, Sha(zipBytes), assetUrl)]);
+        string installed;
+        using (var client = new HttpClient(new Fake((request, _) => request.RequestUri == assetUrl ? Bytes(zipBytes) : throw new Exception("Unexpected llama.cpp URL"))))
+            installed = await LlamaRuntime.Install(client, release, "cpu", _ => { }, CancellationToken.None);
+        check(File.Exists(installed) && LlamaRuntime.FromRepository(installed) &&
+              File.ReadAllText(Path.Combine(Path.GetDirectoryName(installed)!, LlamaRuntime.SourceFile)) == LlamaRuntime.Repository,
+            "llama.cpp: an install records Mason's release repository beside the build");
         check(LlamaRuntime.BackendKey(managed) == "cpu" && LlamaRuntime.BackendKey(null) == "cpu", "llama.cpp: a build with no GPU libraries beside it is the CPU build");
     }
 
@@ -263,6 +307,12 @@ internal static class UpdatesModelsChecks
         var refused = "llama_model_loader: loaded meta data\nllama_model_load: error loading model: error loading model architecture: unknown model architecture: 'inkling2_loop'\nmain: exiting due to model loading error";
         check(ModelLoadLog.Plain(refused) == ModelCompatibility.CantRun("inkling2_loop") && ModelCompatibility.UnknownArchitecture(refused) == "inkling2_loop",
             "Gating: llama.cpp's \"unknown model architecture\" becomes the same sentence");
+        var weights = "llama_model_loader: loading model\ngguf_init_from_file_impl: tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)\nllama_model_load: error loading model: llama_model_loader: failed to load model";
+        check(ModelLoadLog.Plain(weights) == "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again." &&
+              ModelCompatibility.UnknownWeightType(weights) && !ModelCompatibility.UnknownWeightType(refused) && ModelCompatibility.UnknownArchitecture(weights) == null,
+            "Load failure: a weight type llama.cpp doesn't know asks for a newer llama.cpp");
+        check(GgufHeader.FileTypeName(150) == "TQ1_S" && GgufHeader.FileTypeName(36) == "TQ1_0" && GgufHeader.FileTypeName(149) == null,
+            "GGUF: file type 150 is TQ1_S (ternary with steps)");
         var memory = "load_tensors: loading model tensors\nggml_backend_cuda_buffer_type_alloc_buffer: allocating 20480.00 MiB on device 0: cudaMalloc failed: out of memory\nllama_model_load: error loading model";
         check(ModelLoadLog.Plain(memory, 11.6) == "Not enough GPU memory: needs 20 GB, 11 GB free" && ModelLoadLog.Plain(memory) == "Not enough GPU memory: needs 20 GB",
             "Load failure: out of GPU memory reads with the sizes");

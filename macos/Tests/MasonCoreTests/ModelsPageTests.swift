@@ -77,6 +77,27 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertTrue(ModelPicks.isPredictionHead("mtp-Qwen4-Q8_0.gguf"))
     }
 
+    func testATernaryBuildCanBeAPick() {
+        // The model at the precision it was trained at: never below the floor, and neither IQ1_ nor a Q2 entry reads into it.
+        for file in ["x-TQ1_0.gguf", "x-TQ2_0.gguf", "x-TQ1_S.gguf", "Pack-of-Pups-TQ1_S.gguf", "x-UD-TQ2_0-00001-of-00002.gguf",
+                     "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "Ternary-Bonsai-2.5-27B-PQ2_0.gguf"] {
+            XCTAssertFalse(ModelPicks.tooLow(file), file)
+        }
+        for file in ["x-IQ1_S.gguf", "x-IQ3_XXS.gguf", "x-Q2_K.gguf", "x-Q2_0.gguf", "x-UD-IQ2_M.gguf", "x-Q1_0.gguf", "Bonsai-8B-Q1_0.gguf"] {
+            XCTAssertTrue(ModelPicks.tooLow(file), file)
+        }
+        let pups = [build("Pack-of-Pups-TQ1_S.gguf", 17.4), build("mmproj-Pack-of-Pups-F16.gguf", 1)]
+        XCTAssertEqual(ModelPicks.sized(pups, graphics: 64 * gb)?.file, "Pack-of-Pups-TQ1_S.gguf")
+        // Hugging Face file names keep the whole ternary name.
+        XCTAssertEqual(build("Pack-of-Pups-TQ1_S.gguf", 1).variant, "TQ1_S")
+        XCTAssertEqual(build("pack-of-pups-tq2_0.gguf", 1).quant, "TQ2_0")
+        XCTAssertEqual(build("Pack-of-Pups-UD-TQ1_S-00001-of-00002.gguf", 1).variant, "UD-TQ1_S")
+        XCTAssertEqual(build("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", 1).variant, "PTQ1_0")
+        XCTAssertEqual(build("Ternary-Bonsai-2.5-27B-PQ2_0.gguf", 1).quant, "PQ2_0")
+        XCTAssertEqual(build("x-Q2_0.gguf", 1).quant, "Q2_0")
+        XCTAssertEqual(build("x-Q4_K_M.gguf", 1).variant, "Q4_K_M")
+    }
+
     func candidate(_ id: String, _ builds: [HubBuild], downloads: Int = 100, tools: Bool = true, thinking: Bool = false) -> PickCandidate {
         PickCandidate(repository(id, builds, tools: tools, thinking: thinking), downloads: downloads, lastModified: "2026-10-01T00:00:00.000Z")
     }

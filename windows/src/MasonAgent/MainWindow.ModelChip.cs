@@ -227,7 +227,7 @@ public sealed partial class MainWindow
         if (failure.Architecture != null && LlamaRuntime.IsManaged(librarySettings.LlamaServer))
             actions.Children.Add(Small("Update and load", async (_, _) => { flyout.Hide(); modelServing.ClearFailure(); await LoadModel(failure.Model); }, true));
         else if (failure.Architecture != null)
-            actions.Children.Add(Small("Release page", async (_, _) => { flyout.Hide(); await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/ggml-org/llama.cpp/releases/latest")); }));
+            actions.Children.Add(Small("Release page", async (_, _) => { flyout.Hide(); await Windows.System.Launcher.LaunchUriAsync(LlamaRuntime.LatestPage); }));
         actions.Children.Add(Small("Open Models", (_, _) => { flyout.Hide(); Navigate("Models"); }));
         actions.Children.Add(Small("Dismiss", (_, _) => { flyout.Hide(); modelServing.ClearFailure(); }));
         panel.Children.Add(actions);

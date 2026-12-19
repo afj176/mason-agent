@@ -500,7 +500,7 @@ void ModelsPage::show_details(const LocalModel& model) {
     if (profile != controller_.profiles.end()) {
         if (profile->second.context_declared) lines.push_back("Longest context: " + context_label(profile->second.max_context));
         if (!profile->second.estimated()) lines.push_back("Mason can't estimate the memory it needs.");
-        if (const std::string low = precision_warning(profile->second); !low.empty()) lines.push_back(low);
+        if (const std::string low = precision_warning(profile->second, fs::path(model.path).filename().string()); !low.empty()) lines.push_back(low);
     }
     lines.push_back("");
     // What the file says, then what happened here.

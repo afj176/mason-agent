@@ -523,8 +523,10 @@ void ModelsPage::refresh_card() {
         if (!c.engine_busy().empty()) engine = c.engine_busy();
         else if (!c.runtime_path.empty()) {
             const int build = llama::build_of(c.runtime_path);
+            // "up to date" only for a build from llama::kRepository: one from ggml-org (by an older Mason) can't read TQ1_S.
+            const std::string freshness = c.runtime_update ? " · update ready" : llama::from_release_repository(c.runtime_path) ? " · up to date" : "";
             engine = "llama.cpp" + (build > 0 ? " b" + std::to_string(build) : std::string()) + " · " +
-                     (!llama::managed(c.runtime_path) ? "your own" : llama::backend_of(c.runtime_path) + " · " + (c.runtime_update ? "update ready" : "up to date"));
+                     (!llama::managed(c.runtime_path) ? "your own" : llama::backend_of(c.runtime_path) + freshness);
         }
         engine_line_.set_text(engine);
     }

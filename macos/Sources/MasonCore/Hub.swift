@@ -250,10 +250,10 @@ public struct HubBuild: Equatable {
     /// Every file to download, in order.
     public var files: [HubBuild] { parts.isEmpty ? [self] : parts }
 
-    static let quantPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d[A-Za-z0-9_]*|MXFP\d[A-Za-z0-9_]*|TQ\d_\d|BF16|FP16|F16|F32))(?![A-Za-z0-9])"#, options: [.caseInsensitive])
+    static let quantPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d[A-Za-z0-9_]*|MXFP\d[A-Za-z0-9_]*|P?TQ\d_[A-Za-z0-9]+|PQ\d_[A-Za-z0-9]+|BF16|FP16|F16|F32))(?![A-Za-z0-9])"#, options: [.caseInsensitive])
 
-    /// The quantisation as the file names it, with unsloth's `UD-` mark: "UD-Q4_K_XL", "Q8_0", "BF16"; "" when the
-    /// name has none. The last such part of the name counts.
+    /// The quantisation as the file names it, with unsloth's `UD-` mark: "UD-Q4_K_XL", "Q8_0", "TQ1_S", "BF16"; "" when
+    /// the name has none. The last such part of the name counts.
     public var variant: String {
         var stem = (file as NSString).lastPathComponent
         if stem.lowercased().hasSuffix(".gguf") { stem.removeLast(5) }

@@ -2265,7 +2265,7 @@ final class CLI: ModelSelection {
             return path
         }
         Term.line("  llama.cpp \(release.tag) · \(release.asset) · \(ByteText.size(release.size))")
-        Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", checked against the release"), installed under \(LlamaRuntime.managedFolder.path)"))
+        Term.line(Term.paint(Term.dim, "  From github.com/\(LlamaRuntime.repository) (llama.cpp with support for more ternary models)\(release.sha256 == nil ? "" : ", checked against the release"), installed under \(LlamaRuntime.managedFolder.path)"))
         guard confirm("Download and install it?") else { return nil }
         return try await busy("Installing llama.cpp") { progress in try await LlamaRuntime.install(release, progress: progress) }
     }

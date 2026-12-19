@@ -5100,6 +5100,8 @@ port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') +
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
 if mode == 'arch':
     print("llama_model_load: error loading model architecture: unknown model architecture: 'qwen9'", flush=True); sys.exit(1)
+if mode == 'weights':
+    print("gguf_init_from_file_impl: tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)", flush=True); sys.exit(1)
 if mode == 'memory':
     print("ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory", flush=True); sys.exit(1)
 state = {'health': 0, 'chat': 0}
@@ -5199,18 +5201,46 @@ static void test_updates_and_models() {
     preferences.runtime.clear();
     preferences.save();
     CHECK(llama::find() == newest);
+    // Every runtime address comes from one repository: the llama.cpp with TQ1_S, until upstream has it.
+    CHECK(std::string(llama::kRepository) == "afj176/llama.cpp" && llama::releases_api() == "https://api.github.com/repos/afj176/llama.cpp/releases/");
+    CHECK(llama::download_url("b13530", "llama-b13530-bin-ubuntu-x64.tar.gz") == "https://github.com/afj176/llama.cpp/releases/download/b13530/llama-b13530-bin-ubuntu-x64.tar.gz");
+    CHECK(llama::release_page("b13530") == "https://github.com/afj176/llama.cpp/releases/tag/b13530" && llama::latest_page() == "https://github.com/afj176/llama.cpp/releases/latest");
+    const std::string api = llama::releases_api();
+    const std::string downloads = std::string("https://github.com/") + llama::kRepository + "/releases/download/";
     // GitHub's list: drafts and prereleases are skipped, the newest with this computer's file wins, and links are pinned.
     const std::string listing = R"([
-      {"tag_name": "b10300", "prerelease": true, "assets": [{"name": "llama-b10300-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10300/llama-b10300-bin-ubuntu-x64.tar.gz"}]},
+      {"tag_name": "b10300", "prerelease": true, "assets": [{"name": "llama-b10300-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": ")" + downloads + R"(b10300/llama-b10300-bin-ubuntu-x64.tar.gz"}]},
       {"tag_name": "b10200", "assets": [{"name": "llama-b10200-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://evil.example/llama-b10200-bin-ubuntu-x64.tar.gz"}]},
-      {"tag_name": "b10100", "assets": [{"name": "llama-b10100-bin-ubuntu-x64.tar.gz", "size": 7, "digest": "sha256:)" + std::string(64, 'd') + R"(", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10100/llama-b10100-bin-ubuntu-x64.tar.gz"}]},
-      {"tag_name": "b9000", "assets": [{"name": "llama-b9000-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b9000/llama-b9000-bin-ubuntu-x64.tar.gz"}]}])";
+      {"tag_name": "b10100", "assets": [{"name": "llama-b10100-bin-ubuntu-x64.tar.gz", "size": 7, "digest": "sha256:)" + std::string(64, 'd') + R"(", "browser_download_url": ")" + downloads + R"(b10100/llama-b10100-bin-ubuntu-x64.tar.gz"}]},
+      {"tag_name": "b9000", "assets": [{"name": "llama-b9000-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": ")" + downloads + R"(b9000/llama-b9000-bin-ubuntu-x64.tar.gz"}]}])";
     const auto picked = llama::parse_releases(listing, "bin-ubuntu-x64.tar.gz");
-    CHECK(picked && picked->tag == "b10100" && picked->sha256 == std::string(64, 'd') && picked->size == 7 && picked->page == "https://github.com/ggml-org/llama.cpp/releases/tag/b10100");
+    CHECK(picked && picked->tag == "b10100" && picked->sha256 == std::string(64, 'd') && picked->size == 7 && picked->page == "https://github.com/afj176/llama.cpp/releases/tag/b10100");
     CHECK(!llama::parse_releases(listing, "bin-ubuntu-vulkan-x64.tar.gz") && !llama::parse_releases("junk", "x"));
+    // ggml-org's own files are not the fork's: a link to another repository is never pinned.
+    const std::string upstream = R"([{"tag_name": "b10100", "assets": [{"name": "llama-b10100-bin-ubuntu-x64.tar.gz", "size": 7, "digest": "sha256:)" + std::string(64, 'd') +
+                                 R"(", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10100/llama-b10100-bin-ubuntu-x64.tar.gz"}]}])";
+    CHECK(!llama::parse_releases(upstream, "bin-ubuntu-x64.tar.gz"));
+    // The fork's latest release is a numbered build itself: it is taken directly, with no v-tag pointer to follow.
+    {
+        const std::string file = "llama-b13530-bin-ubuntu-vulkan-x64.tar.gz";
+        const json direct = {{"tag_name", "b13530"}, {"prerelease", false}, {"assets", json::array({
+            {{"name", "llama-b13530-bin-ubuntu-x64.tar.gz"}, {"size", 40}, {"browser_download_url", downloads + "b13530/llama-b13530-bin-ubuntu-x64.tar.gz"}, {"digest", "sha256:" + std::string(64, 'b')}},
+            {{"name", file}, {"size", 42}, {"browser_download_url", downloads + "b13530/" + file}, {"digest", "sha256:" + std::string(64, 'C')}}})}};
+        std::vector<std::string> asked;
+        const llama::Release fork = llama::resolve_release("bin-ubuntu-vulkan-x64.tar.gz", [&](const std::string& url, int64_t size) {
+            asked.push_back(url + "|" + std::to_string(size));
+            return url == api + "latest" && size == 0 ? direct.dump() : std::string("{}");
+        });
+        CHECK(fork.tag == "b13530" && fork.build() == 13530 && fork.asset == file && fork.size == 42 && fork.sha256 == std::string(64, 'c'));
+        CHECK(fork.url == "https://github.com/afj176/llama.cpp/releases/download/b13530/" + file && fork.page == "https://github.com/afj176/llama.cpp/releases/tag/b13530");
+        CHECK(asked == std::vector<std::string>{"https://api.github.com/repos/afj176/llama.cpp/releases/latest|0"});
+        // A latest build without this computer's file, or one marked a prerelease, is not installed.
+        CHECK_THROWS(llama::resolve_release("bin-ubuntu-arm64.tar.gz", [&](const std::string&, int64_t) { return direct.dump(); }));
+        json early = direct;
+        early["prerelease"] = true;
+        CHECK_THROWS(llama::resolve_release("bin-ubuntu-vulkan-x64.tar.gz", [&](const std::string&, int64_t) { return early.dump(); }));
+    }
     // Stable releases point to exactly one numbered build, even when GitHub labels it a prerelease.
-    const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
-    const std::string downloads = "https://github.com/ggml-org/llama.cpp/releases/download/";
     const std::string pointer = downloads + "v1.1.1/nightly-tag.txt";
     const std::string name = "llama-b12977-bin-ubuntu-x64.tar.gz";
     json stable = {{"tag_name", "v1.1.1"}, {"assets", json::array({{
@@ -5245,13 +5275,86 @@ static void test_updates_and_models() {
     nightly = original_build;
     stable["assets"][0]["browser_download_url"] = "https://example.com/nightly-tag.txt";
     CHECK_THROWS(resolve());
-    // The daily check, cached beside update-check.json; only a managed build with a known number is ever outdated.
+    // The daily check, cached beside update-check.json; only a managed build is ever offered the release.
     int llama_asked = 0;
     const llama::CheckState runtime_state = llama::check(box.home, false, 1'900'000'000, [&] { llama_asked++; return picked; });
     llama::check(box.home, false, 1'900'000'000 + 3600, [&] { llama_asked++; return picked; });
     CHECK(llama_asked == 1 && fs::exists(box.home / "runtime-check.json") && llama::load_check(box.home).latest->tag == "b10100");
     CHECK(llama::update_for(newest, runtime_state)->tag == "b10100" && !llama::update_for(own.string(), runtime_state) && !llama::update_for("", runtime_state));
+    // At the release's own number, a build from the fork is up to date.
+    fs::create_directories(managed / "b10100");
+    write_file_atomic(managed / "b10100" / llama::kSourceFile, llama::kRepository);
     CHECK(!llama::update_for((managed / "b10100" / "build" / "bin" / "llama-server").string(), runtime_state));
+    // A check cached while Mason took its builds from ggml-org is not offered: GitHub is asked again, for the fork's.
+    {
+        const fs::path older = box.base / "older-check";
+        fs::create_directories(older);
+        const json cached = {{"checkedAt", 1'900'000'000}, {"latest", {{"tag", "b10100"}, {"asset", "llama-b10100-bin-ubuntu-x64.tar.gz"},
+            {"url", "https://github.com/ggml-org/llama.cpp/releases/download/b10100/llama-b10100-bin-ubuntu-x64.tar.gz"}, {"sha256", std::string(64, 'd')}, {"size", 7},
+            {"page", "https://github.com/ggml-org/llama.cpp/releases/tag/b10100"}}}};
+        write_file_atomic(older / "runtime-check.json", cached.dump());
+        CHECK(!llama::load_check(older).latest && llama::load_check(older).checked_at == 0);
+        int asked_again = 0;
+        const llama::CheckState fresh = llama::check(older, false, 1'900'000'000 + 3600, [&] { asked_again++; return picked; });
+        CHECK(asked_again == 1 && fresh.latest && fresh.latest->url == downloads + "b10100/llama-b10100-bin-ubuntu-x64.tar.gz" && llama::load_check(older).latest);
+    }
+    // Where each managed build came from (mason-source.txt): the fork's builds come first, a ggml-org build left by an
+    // older Mason is offered the fork's release whatever its number, the install is never skipped for one, and nothing
+    // is deleted.
+    {
+        setenv("MASON_DATA_HOME", (box.base / "sources").c_str(), 1);
+        const fs::path root = llama::managed_folder();
+        auto build = [&](const std::string& folder) {
+            const fs::path server = root / folder / "build" / "bin" / "llama-server";
+            fs::create_directories(server.parent_path());
+            std::ofstream(server) << "#!/bin/sh\n";
+            fs::permissions(server, fs::perms::owner_all);
+            return server.string();
+        };
+        const std::string upstream_high = build("b13600");
+        const std::string upstream_equal = build("b13530");
+        CHECK(llama::find() == upstream_high && llama::managed(upstream_equal) && !llama::from_release_repository(upstream_high) && !llama::from_release_repository(upstream_equal));
+        CHECK(!llama::from_release_repository(own.string()) && !llama::from_release_repository(""));
+        // The notice shows for a ggml-org build at a higher or equal number; never for the user's own build.
+        llama::CheckState state;
+        const std::string asset = "llama-b13530-bin-ubuntu-x64.tar.gz";
+        state.latest = llama::Release{"b13530", asset, llama::download_url("b13530", asset), "", 1, llama::release_page("b13530")};
+        CHECK(llama::update_for(upstream_high, state)->tag == "b13530" && llama::update_for(upstream_equal, state)->tag == "b13530" && !llama::update_for(own.string(), state));
+        CHECK(!llama::update_for(upstream_high, llama::CheckState{}));
+        // The install is not skipped for the ggml-org folder of the same tag, and that folder is left as it is.
+        CHECK(llama::installed_build(*state.latest).empty());
+        const fs::path staging = box.base / "release-archive";
+        fs::create_directories(staging / "build" / "bin");
+        std::ofstream(staging / "build" / "bin" / "llama-server") << "#!/bin/sh\n";
+        fs::permissions(staging / "build" / "bin" / "llama-server", fs::perms::owner_all);
+        const fs::path archive = box.base / (asset + ".partial");
+        program_output({"tar", "-czf", archive.string(), "-C", staging.string(), "build"});
+        const std::string fork = llama::unpack(*state.latest, archive);
+        CHECK(fs::path(fork).parent_path().parent_path().parent_path() == root / "b13530-2" && fs::exists(upstream_equal) && !fs::exists(root / "b13530" / llama::kSourceFile));
+        // The marker holds just the repository.
+        CHECK(read_file(root / "b13530-2" / llama::kSourceFile) == "afj176/llama.cpp" && llama::from_release_repository(fork));
+        // A higher-numbered ggml-org build loses to the fork's lower one, and the fork's build at the release's number
+        // gets no notice and needs no second install.
+        CHECK(llama::find() == fork && llama::managed_builds() == (std::vector<fs::path>{root / "b13530-2", root / "b13600", root / "b13530"}));
+        CHECK(!llama::update_for(fork, state) && llama::installed_build(*state.latest) == fork);
+        // Another repository named in the file is not the fork.
+        const std::string other = build("b13700");
+        write_file_atomic(root / "b13700" / llama::kSourceFile, "ggml-org/llama.cpp");
+        CHECK(!llama::from_release_repository(other) && llama::find() == fork && llama::update_for(other, state));
+        // Pruning after the fork's build answered keeps every ggml-org build; nothing here is older and from the fork.
+        llama::prune_older(fork);
+        CHECK(fs::exists(upstream_high) && fs::exists(upstream_equal) && fs::exists(other) && fs::exists(fork));
+        // An older fork build is pruned once a newer fork build has answered; a ggml-org build never is.
+        const std::string fork_old = build("b13000");
+        write_file_atomic(root / "b13000" / llama::kSourceFile, llama::kRepository);
+        const std::string upstream_old = build("b12000");
+        llama::prune_older(fork);
+        CHECK(!fs::exists(fork_old) && fs::exists(upstream_old) && fs::exists(upstream_equal));
+        // Pruning from a ggml-org build removes nothing.
+        llama::prune_older(upstream_high);
+        CHECK(fs::exists(upstream_old) && fs::exists(fork));
+        setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
+    }
 
     // ---- C: what a build can load, from the bytes of its libllama ----
     const std::string table = std::string("\x7f" "ELF junk", 9) + std::string("llama\0qwen2\0gemma\0qwen3moe\0gemma3\0", 34);
@@ -5266,6 +5369,20 @@ static void test_updates_and_models() {
     std::string architecture;
     CHECK(load_failure("llama_model_load: error loading model architecture: unknown model architecture: 'qwen4next'\n", &architecture) ==
               "This llama.cpp can't run qwen4next models yet. Update llama.cpp and try again." && architecture == "qwen4next");
+    // A weight type the build doesn't know (TQ1_S in a build without it) asks for the same update.
+    {
+        std::string none;
+        bool weights = false;
+        const std::string refused = "llama_model_loader: loading model\ngguf_init_from_file_impl: tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)\n"
+                                    "gguf_init_from_file_impl: failed to read tensor info\nllama_model_load: error loading model: llama_model_loader: failed to load model\n";
+        CHECK(load_failure(refused, &none, &weights) == "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again." && weights && none.empty());
+        CHECK(load_failure(refused) == std::string(kCantReadWeights));
+        weights = false;
+        CHECK(load_failure("main: loading\nterminate called after throwing\n", &none, &weights) != kCantReadWeights && !weights);
+        const RuntimeTooOld unreadable("", "/opt/llama-server", kCantReadWeights);
+        CHECK(std::string(unreadable.what()) == kCantReadWeights && unreadable.architecture.empty() && unreadable.runtime == "/opt/llama-server");
+        CHECK(std::string(RuntimeTooOld("qwen9", "x").what()) == "This llama.cpp can't run qwen9 models yet. Update llama.cpp and try again.");
+    }
     CHECK(load_failure("ggml_vulkan: Device memory allocation failed\nErrorOutOfDeviceMemory\n") == "Not enough GPU memory");
     CHECK(load_failure("main: loading\nterminate called after throwing\n\n") == "llama.cpp stopped while loading: terminate called after throwing" && load_failure("").empty());
     CHECK(load_percent("llama_model_load: 62% loaded") == 62 && load_percent("load_tensors: loading") == -1 && load_percent("900%") == -1);
@@ -5354,6 +5471,17 @@ static void test_updates_and_models() {
             said = error.what();
         }
         CHECK(said == "This llama.cpp can't run qwen9 models yet. Update llama.cpp and try again.|qwen9" && stages == std::vector<int>({0, 1}));
+        // A weight type it can't read is the same RuntimeTooOld (so the CLI offers the update), with no architecture named.
+        setenv("MASON_FAKE_SERVER", "weights", 1);
+        said.clear();
+        try {
+            ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr);
+        } catch (const RuntimeTooOld& error) {
+            said = error.what() + std::string("|") + error.architecture + "|" + error.runtime;
+        } catch (const std::exception& error) {
+            said = error.what();
+        }
+        CHECK(said == "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again.||" + fake.string());
         setenv("MASON_FAKE_SERVER", "memory", 1);
         said.clear();
         try { ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr); } catch (const std::exception& error) { said = error.what(); }
@@ -6141,6 +6269,18 @@ static void test_models_page_picks() {
     CHECK(draft_head({"MTP/mtp-Big-Q8_0.gguf", 1, ""}) && draft_head({"eagle3-big-BF16.gguf", 1, ""}) && !draft_head({"Big-Q8_0.gguf", 1, ""}));
     CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q3_K_XL.gguf");
     CHECK(quant_of(split.builds[1]) == "UD-Q3_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
+    // A ternary file is the model at the precision it was trained at: its whole name (never the Q1_S inside TQ1_S), and
+    // never too coarse to pick. IQ1, IQ2, Q2 and the coarse Q3s still are.
+    CHECK(quant_of({"pups-TQ1_S.gguf", 1, ""}) == "TQ1_S" && quant_of({"pups-tq1_0.gguf", 1, ""}) == "TQ1_0" && quant_of({"Pups-TQ2_0.gguf", 1, ""}) == "TQ2_0");
+    CHECK(!too_coarse({"pups-TQ1_0.gguf", 1, ""}) && !too_coarse({"pups-TQ2_0.gguf", 1, ""}) && !too_coarse({"pups-TQ1_S.gguf", 1, ""}));
+    CHECK(too_coarse({"Big-IQ1_S.gguf", 1, ""}) && too_coarse({"Big-IQ3_XXS.gguf", 1, ""}) && too_coarse({"Big-Q2_K.gguf", 1, ""}));
+    // PrismML's ternary types read whole (never TQ1_0, Q1_0 or Q2_0) and can be picks; a plain Q2_0 stays below the floor.
+    CHECK(quant_of({"Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", 1, ""}) == "PTQ1_0" && quant_of({"Ternary-Bonsai-2.5-27B-PQ2_0.gguf", 1, ""}) == "PQ2_0");
+    CHECK(!too_coarse({"Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", 1, ""}) && !too_coarse({"Ternary-Bonsai-2.5-27B-PQ2_0.gguf", 1, ""}) && too_coarse({"Bonsai-Q2_0.gguf", 1, ""}));
+    CHECK(mason::downloads::shown_name(HubRepository{"prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "main", "", false, {}}, {"Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", 1, ""}) == "Ternary-Bonsai-2.5-27B PTQ1_0");
+    const auto ternary_pick = sized_build(HubRepository{"Loyal/Pack-of-Pups-GGUF", "main", "", false, {{"Pack-of-Pups-TQ1_S.gguf", static_cast<int64_t>(4 * kGiB), ""}}}, usable_bytes(machine));
+    CHECK(ternary_pick && ternary_pick->file == "Pack-of-Pups-TQ1_S.gguf");
+    CHECK(mason::downloads::shown_name(HubRepository{"Loyal/Pack-of-Pups-GGUF", "main", "", false, {}}, {"Pack-of-Pups-TQ1_S.gguf", 1, ""}) == "Pack-of-Pups TQ1_S");
     CHECK(best_fit(mid, machine) == std::optional<std::string>("Mid-Q8_0.gguf") && !best_fit(big, card_machine(12)));
     // The variants of a repository shaped like unsloth/Qwen3.8-27B-GGUF: every quantisation at the top level, BF16 split
     // in a folder of its own (one variant), a prediction head in MTP/, two projectors and an importance matrix.
@@ -8215,8 +8355,41 @@ static void test_harness_speed() {
             .u32("qwen2.attention.head_count", 28).u32("qwen2.attention.head_count_kv", 4).u32("qwen2.embedding_length", 3584).write(folder / "tiny-IQ1_S.gguf", 200000000);
         const MemoryProfile low = read_gguf_profile(folder / "tiny-IQ1_S.gguf");
         CHECK(low.file_type == 24 && file_type_name(24) == "IQ1_S" && file_type_name(15) == "Q4_K_M");
+        // TQ1_S, the ternary type of the llama.cpp Mason installs, is named from the header too.
+        CHECK(file_type_name(150) == "TQ1_S" && file_type_name(36) == "TQ1_0" && file_type_name(149).empty());
+        GgufHeader().text("general.architecture", "qwen2").u32("general.file_type", 150).u32("general.parameter_count", 1000000000).u32("qwen2.block_count", 28)
+            .u32("qwen2.attention.head_count", 28).u32("qwen2.attention.head_count_kv", 4).u32("qwen2.embedding_length", 3584).write(folder / "pups-TQ1_S.gguf", 200000000);
+        const MemoryProfile ternary = read_gguf_profile(folder / "pups-TQ1_S.gguf");
+        CHECK(ternary.file_type == 150 && precision_label(ternary, "pups.gguf") == "TQ1_S · 1.6 bits/weight");
         CHECK(precision_label(low, "tiny-IQ1_S.gguf") == "IQ1_S · 1.6 bits/weight");
         CHECK(precision_warning(low) == "Very low precision: coding tool calls are often unreliable.");
+        CHECK(precision_warning(low, "tiny-IQ1_S.gguf") == kLowPrecision);
+        // Ternary weight types (models trained as -1/0/+1) lose nothing at these bits: the label stays, the warning goes.
+        CHECK(is_ternary("TQ1_0") && is_ternary("TQ2_0") && is_ternary("TQ1_S") && !is_ternary("IQ1_S") && !is_ternary(""));
+        CHECK(precision_warning(ternary, "pups.gguf").empty());
+        MemoryProfile ternary_wide = ternary;
+        ternary_wide.weight_bytes = 312500000;
+        CHECK(precision_label(ternary_wide, "pups.gguf") == "TQ1_S · 2.5 bits/weight" && precision_warning(ternary_wide, "pups.gguf").empty() && precision_warning(ternary_wide).empty());
+        MemoryProfile tq2 = low;
+        tq2.file_type = 37;
+        tq2.weight_bytes = 262500000;
+        CHECK(precision_label(tq2, "x.gguf") == "TQ2_0 · 2.1 bits/weight" && precision_warning(tq2).empty());
+        // With no type in the header, the one in the file name decides.
+        MemoryProfile unnamed = low;
+        unnamed.file_type = -1;
+        CHECK(precision_warning(unnamed, "pups-TQ1_0.gguf").empty() && precision_label(unnamed, "pups-TQ1_0.gguf") == "TQ1_0 · 1.6 bits/weight");
+        CHECK(precision_warning(unnamed, "tiny-IQ1_S.gguf") == kLowPrecision && precision_warning(unnamed, "tiny.gguf") == kLowPrecision);
+        // PrismML's types (Ternary Bonsai 2.5, Thor-T) and the newer upstream numbers have names; PTQ1_0 and PQ2_0 are ternary.
+        CHECK(file_type_name(143) == "PTQ1_0" && file_type_name(41) == "Q2_0" && file_type_name(40) == "Q1_0" && file_type_name(39) == "NVFP4" && file_type_name(42) == "F8_E4M3");
+        CHECK(is_ternary("PTQ1_0") && is_ternary("PQ2_0") && !is_ternary("Q2_0") && !is_ternary("Q1_0"));
+        CHECK(quant_in_name("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf") == "PTQ1_0" && quant_in_name("Ternary-Bonsai-2.5-27B-PQ2_0.gguf") == "PQ2_0");
+        MemoryProfile bonsai = low;
+        bonsai.file_type = 143;
+        bonsai.weight_bytes = 225000000;
+        CHECK(precision_label(bonsai, "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf") == "PTQ1_0 · 1.8 bits/weight" && precision_warning(bonsai, "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf").empty());
+        MemoryProfile bonsai_named = bonsai;
+        bonsai_named.file_type = -1;
+        CHECK(precision_warning(bonsai_named, "Ternary-Bonsai-2.5-27B-PQ2_0.gguf").empty() && precision_warning(bonsai_named, "Bonsai-Q2_0.gguf") == kLowPrecision);
         MemoryProfile fine = low;
         fine.file_type = 15;
         fine.weight_bytes = 600000000;

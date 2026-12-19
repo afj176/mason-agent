@@ -244,10 +244,11 @@ public enum ModelReadiness {
         return nil
     }
 
-    /// Why a llama-server that stopped while loading did so, in plain words: an architecture this build does not know,
-    /// not enough memory (with what it needs and what is free when known), or llama.cpp's last line.
+    /// Why a llama-server that stopped while loading did so, in plain words: an architecture or a weight type this build
+    /// does not know, not enough memory (with what it needs and what is free when known), or llama.cpp's last line.
     public static func failure(log: String, managed: Bool, neededBytes: Int64?, freeBytes: Int64?) -> Error {
         if let architecture = RuntimeGate.unknownArchitecture(in: log) { return RuntimeTooOld(architecture: architecture, managed: managed) }
+        if let weightType = RuntimeGate.unknownWeightType(in: log) { return RuntimeTooOld(weightType: weightType, managed: managed) }
         let lower = log.lowercased()
         if ["out of memory", "failed to allocate", "insufficient memory", "outofmemory", "unable to allocate", "cudamalloc failed", "not enough memory"].contains(where: lower.contains) {
             if let neededBytes, let freeBytes, neededBytes > 0, freeBytes > 0 {

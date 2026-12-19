@@ -173,15 +173,31 @@ final class UpdatesModelsTests: XCTestCase {
 
     // MARK: B. llama.cpp builds
 
+    /// Points DataHome, and so `LlamaRuntime.managedFolder`, at this test's folder until the test ends.
+    func useDataHome() {
+        let saved = ProcessInfo.processInfo.environment["MASON_DATA_HOME"]
+        setenv("MASON_DATA_HOME", folder.appendingPathComponent("home").path, 1)
+        addTeardownBlock { if let saved { setenv("MASON_DATA_HOME", saved, 1) } else { unsetenv("MASON_DATA_HOME") } }
+    }
+
+    /// A managed build folder `name` under `root` with an executable build/bin/llama-server; `source` is what its
+    /// mason-source.txt says, nil for none (a build an earlier Mason installed from ggml-org).
+    @discardableResult
+    func makeBuild(_ name: String, in root: URL, source: String? = LlamaRuntime.repository) throws -> String {
+        let top = root.appendingPathComponent(name), bin = top.appendingPathComponent("build/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let server = bin.appendingPathComponent("llama-server")
+        try Data("#!/bin/sh\n".utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
+        if let source { try Data((source + "\n").utf8).write(to: top.appendingPathComponent(LlamaRuntime.sourceFile)) }
+        return server.path
+    }
+
+    func buildNames(_ servers: [String]) -> [String] { servers.map { URL(fileURLWithPath: $0).pathComponents.dropLast(3).last ?? "" } }
+
     func testManagedBuildsSortByBuildNumberNotAsText() throws {
-        for build in ["b9999", "b10000", "b10000-2", "custom"] {
-            let bin = folder.appendingPathComponent(build).appendingPathComponent("build/bin")
-            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-            let server = bin.appendingPathComponent("llama-server")
-            try Data("#!/bin/sh\n".utf8).write(to: server)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
-        }
-        let order = LlamaRuntime.managedServers(in: folder).map { URL(fileURLWithPath: $0).pathComponents.dropLast(3).last ?? "" }
+        for build in ["b9999", "b10000", "b10000-2", "custom"] { try makeBuild(build, in: folder) }
+        let order = buildNames(LlamaRuntime.managedServers(in: folder))
         XCTAssertEqual(order, ["b10000-2", "b10000", "b9999", "custom"])
         func installed(_ tag: String) -> String? {
             LlamaRuntime.installed(for: .init(tag: tag, asset: "", url: folder, size: 0, sha256: nil), in: folder)
@@ -201,39 +217,130 @@ final class UpdatesModelsTests: XCTestCase {
         XCTAssertEqual(LlamaRuntime.find(chosen: own), own)
     }
 
+    func testBuildsFromTheForkComeFirstAndNoOtherCountsAsInstalled() throws {
+        let ggml = try makeBuild("b14000", in: folder, source: nil)
+        let other = try makeBuild("b14001", in: folder, source: "ggml-org/llama.cpp")
+        let fork = try makeBuild("b13530", in: folder)
+        try makeBuild("b13000", in: folder)
+        XCTAssertEqual(buildNames(LlamaRuntime.managedServers(in: folder)), ["b13530", "b13000", "b14001", "b14000"], "the fork's builds first, newest first")
+        XCTAssertTrue(LlamaRuntime.fromReleaseRepository(fork, in: folder))
+        XCTAssertFalse(LlamaRuntime.fromReleaseRepository(ggml, in: folder), "no mason-source.txt")
+        XCTAssertFalse(LlamaRuntime.fromReleaseRepository(other, in: folder), "another repository")
+        XCTAssertFalse(LlamaRuntime.fromReleaseRepository("/opt/homebrew/bin/llama-server", in: folder), "not a managed build")
+        func installed(_ tag: String, in root: URL) -> String? {
+            LlamaRuntime.installed(for: .init(tag: tag, asset: "", url: root, size: 0, sha256: nil), in: root)
+        }
+        XCTAssertEqual(installed("b13530", in: folder), fork)
+        XCTAssertNil(installed("b13531", in: folder), "b14000 and b14001 have higher numbers but came from elsewhere, so the install is not skipped")
+        // With only builds from elsewhere they are still used, but none counts as installed.
+        let older = folder.appendingPathComponent("older")
+        let only = try makeBuild("b14000", in: older, source: nil)
+        XCTAssertEqual(LlamaRuntime.managedServers(in: older), [only])
+        XCTAssertNil(installed("b13530", in: older))
+    }
+
+    func testInstallMarksTheBuildAndIsNotSkippedForABuildFromElsewhere() async throws {
+        let root = folder.appendingPathComponent("runtimes")
+        let ggml = try makeBuild("b14000", in: root, source: nil)
+        // A release archive with build/bin/llama-server inside, served from 127.0.0.1.
+        let pack = folder.appendingPathComponent("pack")
+        try makeBuild("x", in: pack, source: nil)
+        let archive = folder.appendingPathComponent("release.tar.gz")
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-czf", archive.path, "-C", pack.appendingPathComponent("x").path, "build"]
+        try tar.run(); tar.waitUntilExit()
+        XCTAssertEqual(tar.terminationStatus, 0)
+        let bytes = try Data(contentsOf: archive)
+        var hash = Sha256()
+        hash.update(bytes)
+        let server = try RangeFileServer(content: bytes)
+        defer { server.stop() }
+        let name = "llama-b13530-\(LlamaRuntime.assetSuffix)"
+        let release = LlamaRuntime.Release(tag: "b13530", asset: name, url: server.site.appendingPathComponent("b13530/\(name)"), size: Int64(bytes.count), sha256: hash.hex())
+        let path = try await LlamaRuntime.install(release, in: root, allowLoopbackHTTP: true) { _ in }
+        XCTAssertTrue(path.hasSuffix("/b13530/build/bin/llama-server"), path)
+        let marker = root.appendingPathComponent("b13530").appendingPathComponent(LlamaRuntime.sourceFile)
+        XCTAssertEqual(String(decoding: try Data(contentsOf: marker), as: UTF8.self), "afj176/llama.cpp")
+        XCTAssertTrue(LlamaRuntime.fromReleaseRepository(path, in: root))
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: ggml), "the old build stays")
+        XCTAssertEqual(LlamaRuntime.managedServers(in: root).first, path, "the fork's build is the one used")
+        // Installing the same release again reuses it without a download.
+        let again = try await LlamaRuntime.install(release, in: root, allowLoopbackHTTP: true) { _ in }
+        XCTAssertEqual(again, path)
+        XCTAssertEqual(server.seen.count, 1)
+    }
+
     func testLlamaReleasesSkipPrereleasesAndForeignAssets() {
         let suffix = "bin-macos-arm64.tar.gz"
         func entry(_ tag: String, prerelease: Bool = false, path: String? = nil) -> String {
             let name = "llama-\(tag)-\(suffix)"
-            let url = "https://github.com" + (path ?? "/ggml-org/llama.cpp/releases/download/\(tag)/\(name)")
+            let url = "https://github.com" + (path ?? "/\(LlamaRuntime.repository)/releases/download/\(tag)/\(name)")
             return #"{"tag_name": "\#(tag)", "prerelease": \#(prerelease), "assets": [{"name": "\#(name)", "size": 5, "browser_download_url": "\#(url)", "digest": "sha256:\#(Self.sha)"}]}"#
         }
         let json = "[" + [entry("b7300", prerelease: true), entry("b7250", path: "/evil/llama.cpp/releases/download/b7250/llama-b7250-\(suffix)"), entry("b7240"), entry("b10001"), entry("b7102")].joined(separator: ",") + "]"
         let found = LlamaRuntime.releases(from: Data(json.utf8), suffix: suffix)
         XCTAssertEqual(found.map(\.tag), ["b10001", "b7240", "b7102"])
         XCTAssertEqual(found.first?.sha256, Self.sha)
-        XCTAssertEqual(found.first?.page.absoluteString, "https://github.com/ggml-org/llama.cpp/releases/tag/b10001")
+        XCTAssertEqual(found.first?.page.absoluteString, "https://github.com/\(LlamaRuntime.repository)/releases/tag/b10001")
+    }
+
+    func testMasonsLlamaCppComesFromTheTernaryFork() async throws {
+        XCTAssertEqual(LlamaRuntime.repository, "afj176/llama.cpp")
+        XCTAssertEqual(LlamaRuntime.releasesPage.absoluteString, "https://github.com/afj176/llama.cpp/releases")
+        XCTAssertEqual(LlamaRuntime.source, "github.com/afj176/llama.cpp, which is llama.cpp with support for more ternary models")
+        // The fork publishes b-number builds as normal releases, so /releases/latest names the build itself.
+        let suffix = "bin-macos-arm64.tar.gz", name = "llama-b13530-\(suffix)"
+        let link = "https://github.com/afj176/llama.cpp/releases/download/b13530/\(name)"
+        let latest = #"{"tag_name":"b13530","prerelease":false,"draft":false,"assets":[{"name":"\#(name)","size":31457280,"browser_download_url":"\#(link)","digest":"sha256:\#(Self.sha)"}]}"#
+        let asked = Box2<[String]>([])
+        func resolve(_ reply: String) async throws -> LlamaRuntime.Release {
+            try await LlamaRuntime.latest(suffix: suffix) { request in
+                asked.value.append(request.url!.absoluteString)
+                return Data(reply.utf8)
+            }
+        }
+        let release = try await resolve(latest)
+        XCTAssertEqual(asked.value, ["https://api.github.com/repos/afj176/llama.cpp/releases/latest"], "one request, no nightly-tag.txt")
+        XCTAssertEqual(release.tag, "b13530")
+        XCTAssertEqual(release.asset, name)
+        XCTAssertEqual(release.url.absoluteString, link)
+        XCTAssertEqual(release.size, 31457280)
+        XCTAssertEqual(release.sha256, Self.sha)
+        XCTAssertEqual(release.page.absoluteString, "https://github.com/afj176/llama.cpp/releases/tag/b13530")
+        // The same build linked from upstream, a prerelease or a build with no digest is not taken.
+        for reply in [
+            latest.replacingOccurrences(of: "github.com/afj176/llama.cpp", with: "github.com/ggml-org/llama.cpp"),
+            latest.replacingOccurrences(of: #""prerelease":false"#, with: #""prerelease":true"#),
+            latest.replacingOccurrences(of: #","digest":"sha256:\#(Self.sha)""#, with: ""),
+        ] {
+            do {
+                _ = try await resolve(reply)
+                XCTFail("An unverified llama.cpp build was accepted")
+            } catch is MasonError {}
+        }
     }
 
     func testManualRuntimeCheckCachesVerifiedBuildEvenWithDailyChecksOff() async throws {
+        useDataHome()
         UpdateCheck.setEnabled(false, home: folder)
         let name = "llama-b7240-\(LlamaRuntime.assetSuffix)"
-        let asset = asset(name, tag: "b7240", path: "/ggml-org/llama.cpp/releases/download/b7240/\(name)")
+        let asset = asset(name, tag: "b7240", path: "/\(LlamaRuntime.repository)/releases/download/b7240/\(name)")
         let json = #"{"tag_name":"b7240","assets":[\#(asset)]}"#
         let release = try await RuntimeCheck.checkNow(home: folder) { _ in Data(json.utf8) }
         let cache = RuntimeCheck.load(home: folder)
         XCTAssertEqual(cache.latest, release)
         XCTAssertNotNil(cache.checkedAt)
         XCTAssertFalse(UpdateCheck.load(home: folder).enabled)
-        let path = LlamaRuntime.managedFolder.appendingPathComponent("b7240-3/llama-server").path
+        let path = try makeBuild("b7240-3", in: LlamaRuntime.managedFolder)
         XCTAssertEqual(RuntimeCheck.status(.init(), runtime: path), .unknown)
         XCTAssertEqual(RuntimeCheck.status(cache, runtime: path), .current)
         XCTAssertNil(RuntimeCheck.notice(cache, runtime: path))
     }
 
     func testLlamaStableReleaseSelectsOnlyItsVerifiedNightly() async throws {
-        let api = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
-        let downloads = "https://github.com/ggml-org/llama.cpp/releases/download"
+        let api = "https://api.github.com/repos/\(LlamaRuntime.repository)/releases"
+        let downloads = "https://github.com/\(LlamaRuntime.repository)/releases/download"
         let pointer = "\(downloads)/v1.1.1/nightly-tag.txt"
         let stable = #"{"tag_name":"v1.1.1","prerelease":false,"assets":[{"name":"nightly-tag.txt","size":7,"digest":"sha256:309288df91dc128bd9512ef5e754a11c08f2adf3fc2b9dbd5da345f1a666b847","browser_download_url":"\#(pointer)"}]}"#
         let name = "llama-b12977-bin-macos-arm64.tar.gz"
@@ -266,17 +373,60 @@ final class UpdatesModelsTests: XCTestCase {
         }
     }
 
-    func testTheRuntimeNoticeIsOnlyForAKnownManagedBuild() {
-        let managed = LlamaRuntime.managedFolder.appendingPathComponent("b7102/build/bin/llama-server").path
+    func testTheRuntimeNoticeIsOnlyForAKnownManagedBuild() throws {
+        useDataHome()
+        let managed = try makeBuild("b7102", in: LlamaRuntime.managedFolder)
         var cache = RuntimeCheck.Cache()
         cache.latest = LlamaRuntime.Release(tag: "b7240", asset: "a", url: LlamaRuntime.releasesPage, size: 1, sha256: nil)
         XCTAssertEqual(RuntimeCheck.notice(cache, runtime: managed)?.tag, "b7240")
-        XCTAssertNil(RuntimeCheck.notice(cache, runtime: LlamaRuntime.managedFolder.appendingPathComponent("b7240/llama-server").path))
-        XCTAssertNil(RuntimeCheck.notice(cache, runtime: LlamaRuntime.managedFolder.appendingPathComponent("custom/llama-server").path), "an unknown build is never outdated")
+        XCTAssertNil(RuntimeCheck.notice(cache, runtime: try makeBuild("b7240", in: LlamaRuntime.managedFolder)))
+        XCTAssertNil(RuntimeCheck.notice(cache, runtime: try makeBuild("custom", in: LlamaRuntime.managedFolder)), "an unknown build from the fork is never outdated")
         XCTAssertNil(RuntimeCheck.notice(cache, runtime: "/opt/homebrew/bin/llama-server"), "only Mason's own build")
         XCTAssertEqual(RuntimeCheck.title(cache.latest!), "llama.cpp b7240 is out")
         XCTAssertEqual(RuntimeCheck.cliLine(cache.latest!, current: "b7102"), "llama.cpp b7240 is out (you have b7102) · /models runtime")
         XCTAssertEqual(RuntimeCheck.reloadQuestion("Qwen3", tag: "b7240"), "Reload Qwen3 on b7240?")
+    }
+
+    func testAManagedBuildFromElsewhereIsOutOfDateWhateverItsNumber() throws {
+        useDataHome()
+        let root = LlamaRuntime.managedFolder
+        var cache = RuntimeCheck.Cache()
+        let latest = LlamaRuntime.Release(tag: "b13530", asset: "a", url: LlamaRuntime.releasesPage, size: 1, sha256: nil)
+        cache.latest = latest
+        // Installed by an earlier Mason from ggml-org: no mason-source.txt, or another repository in it.
+        let equal = try makeBuild("b13530", in: root, source: nil)
+        let higher = try makeBuild("b14000", in: root, source: nil)
+        let other = try makeBuild("b14001", in: root, source: "ggml-org/llama.cpp")
+        let unknown = try makeBuild("custom", in: root, source: nil)
+        for runtime in [equal, higher, other, unknown] {
+            XCTAssertEqual(RuntimeCheck.status(cache, runtime: runtime), .update(latest), runtime)
+            XCTAssertEqual(RuntimeCheck.notice(cache, runtime: runtime)?.tag, "b13530", runtime)
+        }
+        // From the fork at the same number: up to date.
+        let fork = try makeBuild("b13530-2", in: root)
+        XCTAssertEqual(RuntimeCheck.status(cache, runtime: fork), .current)
+        XCTAssertNil(RuntimeCheck.notice(cache, runtime: fork))
+        // Mason picks the fork's build over the higher-numbered ones from ggml-org; a saved choice still wins.
+        XCTAssertEqual(LlamaRuntime.find(chosen: nil), fork)
+        XCTAssertEqual(LlamaRuntime.find(chosen: higher), higher)
+    }
+
+    func testACachedReleaseFromAnotherRepositoryIsAskedAgain() async throws {
+        UpdateCheck.setEnabled(true, home: folder)
+        let old = "llama-b14000-\(LlamaRuntime.assetSuffix)"
+        var cached = RuntimeCheck.Cache()
+        cached.checkedAt = Date()
+        cached.latest = LlamaRuntime.Release(tag: "b14000", asset: old, url: URL(string: "https://github.com/ggml-org/llama.cpp/releases/download/b14000/\(old)")!, size: 1, sha256: Self.sha)
+        RuntimeCheck.save(cached, home: folder)
+        XCTAssertNil(RuntimeCheck.load(home: folder).latest)
+        XCTAssertNil(RuntimeCheck.load(home: folder).checkedAt, "so the next check asks GitHub")
+        let name = "llama-b13530-\(LlamaRuntime.assetSuffix)"
+        let json = #"{"tag_name":"b13530","assets":[\#(asset(name, tag: "b13530", path: "/\(LlamaRuntime.repository)/releases/download/b13530/\(name)"))]}"#
+        let asked = Box2(0)
+        let fresh = await RuntimeCheck.refresh(home: folder) { _ in asked.value += 1; return Data(json.utf8) }
+        XCTAssertEqual(asked.value, 1, "asked again although the cached check is minutes old")
+        XCTAssertEqual(fresh.latest?.tag, "b13530")
+        XCTAssertEqual(RuntimeCheck.load(home: folder).latest?.tag, "b13530", "a release of the fork is kept")
     }
 
     // MARK: C. architecture gating
@@ -338,6 +488,34 @@ final class UpdatesModelsTests: XCTestCase {
         XCTAssertEqual(ModelReadiness.percent("llama_model_load: loading 62%"), 62)
         XCTAssertEqual(ModelReadiness.percent("load progress = 0.25"), 25)
         XCTAssertNil(ModelReadiness.percent("....."))
+    }
+
+    func testAWeightTypeTheBuildCannotReadOffersAnUpdate() {
+        let log = """
+        llama_model_load_from_file_impl: using device Metal (Apple M3 Max) - 36863 MiB free
+        gguf_init_from_file_impl: tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)
+        gguf_init_from_file_impl: failed to read tensor info
+        llama_model_load: error loading model: llama_model_loader: failed to load model from /models/pack-of-pups-TQ1_S.gguf
+        main: exiting due to model loading error
+        """
+        XCTAssertEqual(RuntimeGate.unknownWeightType(in: log), 150)
+        XCTAssertNil(RuntimeGate.unknownWeightType(in: "llama_model_load: loading 62%"))
+        let managed = ModelReadiness.failure(log: log, managed: true, neededBytes: 21 * 1_073_741_824, freeBytes: 16 * 1_073_741_824)
+        let tooOld = managed as? RuntimeTooOld
+        XCTAssertEqual(tooOld?.weightType, 150)
+        XCTAssertEqual(tooOld?.managed, true, "Mason's own build: Update and load")
+        XCTAssertEqual(tooOld?.description, "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again.")
+        XCTAssertEqual(managed.localizedDescription, RuntimeGate.cannotReadWeights)
+        let own = ModelReadiness.failure(log: log, managed: false, neededBytes: nil, freeBytes: nil) as? RuntimeTooOld
+        XCTAssertEqual(own?.managed, false, "your own llama-server: the release page")
+        XCTAssertEqual(own?.description, RuntimeGate.cannotReadWeights)
+        // An unknown architecture still says the architecture.
+        let both = ModelReadiness.failure(log: log + "\nunknown model architecture: 'pups'", managed: true, neededBytes: nil, freeBytes: nil) as? RuntimeTooOld
+        XCTAssertNil(both?.weightType)
+        XCTAssertEqual(both?.description, "This llama.cpp can't run pups models yet. Update llama.cpp and try again.")
+        // The file's own type reads as TQ1_S.
+        XCTAssertEqual(ModelPrecision.typeNames[150], "TQ1_S")
+        XCTAssertEqual(ModelPrecision.from(fileType: 150, parameters: nil, bytes: 1)?.label, "TQ1_S")
     }
 
     // MARK: D. ready for real

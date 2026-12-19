@@ -355,6 +355,11 @@ bool memory_fits(int64_t weights) { return memory_needed_bytes(weights) <= memor
 
 namespace llama {
 
+std::string releases_api() { return std::string("https://api.github.com/repos/") + kRepository + "/releases/"; }
+std::string download_url(const std::string& tag, const std::string& name) { return std::string("https://github.com/") + kRepository + "/releases/download/" + tag + "/" + name; }
+std::string release_page(const std::string& tag) { return std::string("https://github.com/") + kRepository + "/releases/tag/" + tag; }
+std::string latest_page() { return std::string("https://github.com/") + kRepository + "/releases/latest"; }
+
 fs::path managed_folder() { return data_home() / "runtimes" / "llama.cpp"; }
 
 int build_number(const std::string& tag) {
@@ -364,18 +369,45 @@ int build_number(const std::string& tag) {
     try { return std::stoi(match[1].str()); } catch (const std::exception&) { return 0; }
 }
 
+namespace {
+/// Whether a managed build folder holds kSourceFile naming kRepository.
+bool folder_from_repository(const fs::path& build) {
+    std::error_code failure;
+    const fs::path file = build / kSourceFile;
+    if (!fs::is_regular_file(file, failure)) return false;
+    const auto size = fs::file_size(file, failure);
+    if (failure || size > 256) return false;
+    try {
+        return trim(read_file(file)) == kRepository;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+}  // namespace
+
 std::vector<fs::path> managed_builds() {
-    std::vector<fs::path> builds;
+    struct Build {
+        fs::path path;
+        bool ours = false;
+        int number = 0;
+    };
+    std::vector<Build> builds;
     std::error_code failure;
     for (fs::directory_iterator it(managed_folder(), failure), end; !failure && it != end; it.increment(failure)) {
-        if (it->is_directory(failure) && build_number(it->path().filename().string()) > 0) builds.push_back(it->path());
+        const int number = build_number(it->path().filename().string());
+        if (it->is_directory(failure) && number > 0) builds.push_back({it->path(), folder_from_repository(it->path()), number});
     }
-    // By build number, not as text: b10000 is newer than b9999. Within one number, the later fresh folder first.
-    std::sort(builds.begin(), builds.end(), [](const fs::path& a, const fs::path& b) {
-        const int na = build_number(a.filename().string()), nb = build_number(b.filename().string());
-        return na != nb ? na > nb : a.filename().string().size() != b.filename().string().size() ? a.filename().string().size() > b.filename().string().size() : a.filename() > b.filename();
+    // Builds from kRepository first: a higher-numbered one from ggml-org can't read TQ1_S. Then by build number, not as
+    // text: b10000 is newer than b9999. Within one number, the later fresh folder first.
+    std::sort(builds.begin(), builds.end(), [](const Build& a, const Build& b) {
+        if (a.ours != b.ours) return a.ours;
+        if (a.number != b.number) return a.number > b.number;
+        const std::string na = a.path.filename().string(), nb = b.path.filename().string();
+        return na.size() != nb.size() ? na.size() > nb.size() : na > nb;
     });
-    return builds;
+    std::vector<fs::path> paths;
+    for (const Build& build : builds) paths.push_back(build.path);
+    return paths;
 }
 
 namespace {
@@ -403,6 +435,11 @@ fs::path build_folder_of(const std::string& runtime) {
 
 bool managed(const std::string& runtime) { return !build_folder_of(runtime).empty(); }
 
+bool from_release_repository(const std::string& runtime) {
+    const fs::path folder = build_folder_of(runtime);
+    return !folder.empty() && folder_from_repository(folder);
+}
+
 int build_of(const std::string& runtime) {
     const fs::path folder = build_folder_of(runtime);
     return folder.empty() ? 0 : build_number(folder.filename().string());
@@ -420,7 +457,7 @@ std::string backend_of(const std::string& runtime) {
 std::string find() {
     // The user's own build, chosen in settings, comes first and is never shadowed by a managed one.
     if (const std::string chosen = Preferences::load().runtime; !chosen.empty() && ::access(chosen.c_str(), X_OK) == 0) return chosen;
-    // Then builds Mason installed, newest build number first.
+    // Then builds Mason installed: those from kRepository first, newest build number first.
     for (const fs::path& build : managed_builds()) {
         if (const std::string server = server_in(build); !server.empty()) return server;
     }
@@ -453,7 +490,7 @@ std::string asset_suffix() {
 namespace {
 std::optional<Release> verified_asset(const json& release, const std::string& tag, const std::string& name) {
     if (!release.contains("assets") || !release["assets"].is_array()) return std::nullopt;
-    const std::string url = "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name;
+    const std::string url = download_url(tag, name);
     static const std::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
     for (const auto& asset : release["assets"]) {
         if (!asset.is_object() || asset.value("name", "") != name || asset.value("browser_download_url", "") != url ||
@@ -461,7 +498,7 @@ std::optional<Release> verified_asset(const json& release, const std::string& ta
         const auto size = asset["size"].get<int64_t>();
         const auto digest = asset["digest"].get<std::string>();
         if (size > 0 && std::regex_match(digest, digest_pattern))
-            return Release{tag, name, url, to_lower(digest.substr(7)), size, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
+            return Release{tag, name, url, to_lower(digest.substr(7)), size, release_page(tag)};
     }
     return std::nullopt;
 }
@@ -487,7 +524,8 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
 }
 
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
-    const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
+    const std::string api = releases_api();
+    // The fork's latest release is a numbered build itself; upstream's is a v-tag that points to one.
     const json stable = json::parse(fetch(api + "latest", 0), nullptr, false);
     if (!stable.is_object() || stable.value("draft", false) || stable.value("prerelease", false))
         throw Error("GitHub did not return a stable llama.cpp release.");
@@ -543,13 +581,58 @@ bool folder_in_use(const fs::path& folder) {
 }
 }  // namespace
 
-std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
+namespace {
+void check_tag(const Release& release) {
     if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
-    fs::create_directories(managed_folder());
-    // The build already here is used as it is.
-    if (const fs::path existing = managed_folder() / release.tag; !folder_in_use(existing)) {
-        if (const std::string server = server_in(existing); !server.empty()) return server;
+}
+}  // namespace
+
+std::string installed_build(const Release& release) {
+    check_tag(release);
+    // The release's own folder, or a fresh one beside it ("b13530-2"), from kRepository. A folder of the same tag from
+    // ggml-org (by an older Mason) is not this build, whatever its number: the fork's reads TQ1_S.
+    for (const fs::path& build : managed_builds()) {
+        const std::string name = build.filename().string();
+        if (name != release.tag && !(release.build() > 0 && starts_with(name, release.tag + "-") && build_number(name) == release.build())) continue;
+        if (!folder_from_repository(build) || folder_in_use(build)) continue;
+        if (const std::string server = server_in(build); !server.empty()) return server;
     }
+    return "";
+}
+
+std::string unpack(const Release& release, const fs::path& archive, const std::function<void(const std::string&)>& progress) {
+    check_tag(release);
+    fs::create_directories(managed_folder());
+    // A loaded build is never deleted, and neither is one from another repository (ggml-org's, by an older Mason): the new
+    // build gets a fresh name beside it. Only an unused copy of this same build from kRepository is replaced.
+    const auto taken = [](const fs::path& folder) {
+        std::error_code failure;
+        return fs::exists(folder, failure) && (folder_in_use(folder) || !folder_from_repository(folder));
+    };
+    fs::path target = managed_folder() / release.tag;
+    for (int attempt = 2; taken(target) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
+    if (taken(target)) throw Error("There is no free folder for llama.cpp " + release.tag + ".");
+    std::error_code failure;
+    fs::remove_all(target, failure);
+    fs::create_directories(target);
+    if (progress) progress("Unpacking " + release.asset);
+    try {
+        capture({"tar", "-xzf", archive.string(), "-C", target.string()});
+        if (server_in(target).empty()) throw Error("The llama.cpp release did not unpack to a usable llama-server.");
+        // Where it came from: a managed build without this file is one from ggml-org, which can't read TQ1_S.
+        write_file_atomic(target / kSourceFile, kRepository);
+    } catch (...) {
+        fs::remove_all(target, failure);
+        throw;
+    }
+    return server_in(target);
+}
+
+std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
+    check_tag(release);
+    fs::create_directories(managed_folder());
+    // This build already here from kRepository is used as it is.
+    if (const std::string server = installed_build(release); !server.empty()) return server;
     const fs::path archive = managed_folder() / (release.asset + ".partial");
     struct Cleanup {
         fs::path file;
@@ -558,28 +641,17 @@ std::string install(const Release& release, const std::function<void(const std::
     const std::string digest = http_download(release.url, archive, release.size, {"github.com", "githubusercontent.com"},
         [&](int64_t done, int64_t total) { if (progress) progress("Downloading " + release.asset + " · " + byte_text(done) + " of " + byte_text(total)); }, cancel);
     if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("The download of " + release.asset + " didn't match the published file, so it was discarded.");
-    // A loaded build is never deleted: when its folder is in use, the new one gets a fresh name beside it.
-    fs::path target = managed_folder() / release.tag;
-    std::error_code failure;
-    for (int attempt = 2; fs::exists(target, failure) && folder_in_use(target) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
-    fs::remove_all(target, failure);
-    fs::create_directories(target);
-    if (progress) progress("Unpacking " + release.asset);
-    capture({"tar", "-xzf", archive.string(), "-C", target.string()});
-    const std::string server = server_in(target);
-    if (server.empty()) {
-        fs::remove_all(target, failure);
-        throw Error("The llama.cpp release did not unpack to a usable llama-server.");
-    }
-    return server;
+    return unpack(release, archive, progress);
 }
 
 void prune_older(const std::string& kept) {
     const int build = build_of(kept);
     const fs::path keep = build_folder_of(kept);
-    if (build == 0) return;
+    // Only once a build from kRepository has served a reply, and only builds from kRepository: one from ggml-org (by an
+    // older Mason) is never removed.
+    if (build == 0 || !folder_from_repository(keep)) return;
     for (const fs::path& folder : managed_builds()) {
-        if (folder == keep || build_number(folder.filename().string()) >= build || folder_in_use(folder)) continue;
+        if (folder == keep || build_number(folder.filename().string()) >= build || !folder_from_repository(folder) || folder_in_use(folder)) continue;
         std::error_code ignored;
         fs::remove_all(folder, ignored);
     }
@@ -645,8 +717,12 @@ CheckState load_check(const fs::path& home) {
         if (value.contains("latest") && value["latest"].is_object()) {
             const json& r = value["latest"];
             Release release{r.value("tag", ""), r.value("asset", ""), r.value("url", ""), r.value("sha256", ""), r.value("size", int64_t{0}), r.value("page", "")};
-            const std::string pinned = "https://github.com/ggml-org/llama.cpp/releases/download/" + release.tag + "/" + release.asset;
-            if (release.build() > 0 && release.url == pinned && starts_with(release.page, "https://github.com/ggml-org/llama.cpp/releases/")) state.latest = release;
+            // Only a release of kRepository: one cached from another repository (ggml-org's, before Mason took its builds
+            // from the fork) is not used, and GitHub is asked again.
+            if (release.build() > 0 && release.url == download_url(release.tag, release.asset) && starts_with(release.page, std::string("https://github.com/") + kRepository + "/releases/"))
+                state.latest = release;
+            else
+                state.checked_at = 0;
         }
     } catch (const std::exception&) {
         // A damaged or missing cache is the same as none.
@@ -680,9 +756,14 @@ CheckState check(const fs::path& home, bool force, std::time_t now, const std::f
 }
 
 std::optional<Release> update_for(const std::string& runtime, const CheckState& state) {
+    // Only the build Mason manages: never the user's own.
+    if (!managed(runtime) || !state.latest) return std::nullopt;
+    // A managed build from elsewhere (ggml-org's, by an older Mason) can't read TQ1_S: the release is offered whatever
+    // the numbers.
+    if (!from_release_repository(runtime)) return state.latest;
+    // An unknown build number never counts as outdated.
     const int have = build_of(runtime);
-    // Only the build Mason manages, and an unknown build number never counts as outdated.
-    if (have == 0 || !state.latest || state.latest->build() <= have) return std::nullopt;
+    if (have == 0 || state.latest->build() <= have) return std::nullopt;
     return state.latest;
 }
 
@@ -712,14 +793,21 @@ std::string runtime_too_old_text(const std::string& architecture) {
     return "This llama.cpp can't run " + (architecture.empty() ? std::string("these") : architecture) + " models yet. Update llama.cpp and try again.";
 }
 
-RuntimeTooOld::RuntimeTooOld(const std::string& arch, const std::string& server) : Error(runtime_too_old_text(arch)), architecture(arch), runtime(server) {}
+RuntimeTooOld::RuntimeTooOld(const std::string& arch, const std::string& server, const std::string& text)
+    : Error(text.empty() ? runtime_too_old_text(arch) : text), architecture(arch), runtime(server) {}
 
-std::string load_failure(const std::string& tail, std::string* architecture) {
+std::string load_failure(const std::string& tail, std::string* architecture, bool* weight_type) {
     static const std::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
     std::smatch match;
     if (std::regex_search(tail, match, unknown)) {
         if (architecture) *architecture = match[1].str();
         return runtime_too_old_text(match[1].str());
+    }
+    // gguf_init_from_file_impl: tensor 'blk.0.ffn_down_exps.weight' has invalid ggml type 150. should be in [0, 150)
+    static const std::regex weights(R"(has invalid ggml type \d+)");
+    if (std::regex_search(tail, weights)) {
+        if (weight_type) *weight_type = true;
+        return kCantReadWeights;
     }
     const std::string lower = to_lower(tail);
     if (lower.find("out of memory") != std::string::npos || lower.find("outofdevicememory") != std::string::npos || lower.find("failed to allocate") != std::string::npos) return "Not enough GPU memory";
@@ -937,8 +1025,11 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     // Always throws: why the server stopped, from its log.
     auto stopped = [&]() {
         std::string architecture;
-        const std::string why = load_failure(log_tail(raw->log), &architecture);
+        bool weight_type = false;
+        const std::string why = load_failure(log_tail(raw->log), &architecture, &weight_type);
         if (!architecture.empty()) throw RuntimeTooOld(architecture, runtime);
+        // A weight type this build doesn't know takes the same way on as an architecture: a newer llama.cpp.
+        if (weight_type) throw RuntimeTooOld("", runtime, why);
         throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
