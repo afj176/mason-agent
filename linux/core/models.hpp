@@ -76,11 +76,27 @@ int64_t memory_needed_bytes(int64_t weights);
 bool memory_fits(int64_t weights);
 
 namespace llama {
+/// Where Mason's llama.cpp builds come from: upstream llama.cpp plus the TQ1_S weight type (ternary models), released
+/// with the same tags and file names as ggml-org/llama.cpp, until upstream has TQ1_S. Every runtime address derives from it.
+constexpr const char* kRepository = "afj176/llama.cpp";
+/// GitHub's API for the repository's releases, ending in a slash: append `latest` or `tags/<tag>`.
+std::string releases_api();
+/// The only download address a release file may have: https://github.com/<repository>/releases/download/<tag>/<name>.
+std::string download_url(const std::string& tag, const std::string& name);
+/// The release page of one tag, and of the newest release.
+std::string release_page(const std::string& tag);
+std::string latest_page();
 fs::path managed_folder();
-/// llama-server the user chose in settings, else from the newest build Mason installed (by build number), else from
-/// PATH. A build the user chose is never shadowed by a managed one. Empty when there is none.
+/// The file in a managed build's top folder that names the repository Mason installed it from: kRepository, nothing else.
+constexpr const char* kSourceFile = "mason-source.txt";
+/// Whether the runtime is a managed build from kRepository: its top folder holds kSourceFile naming it. A managed build
+/// without the file, or naming another repository, came from ggml-org through an older Mason and can't read TQ1_S.
+bool from_release_repository(const std::string& runtime);
+/// llama-server the user chose in settings, else from a build Mason installed (managed_builds order), else from PATH.
+/// A build the user chose is never shadowed by a managed one. Empty when there is none.
 std::string find();
-/// The managed build folders, newest build number first.
+/// The managed build folders: those from kRepository first, then the others (from ggml-org, by an older Mason); within
+/// each, the newest build number first.
 std::vector<fs::path> managed_builds();
 /// The build number in a tag or folder name ("b7102", "b7102-2"), or 0 when it has none.
 int build_number(const std::string& tag);
@@ -104,10 +120,17 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
 /// Resolve the stable release. Fetch receives zero for metadata or the exact size of nightly-tag.txt.
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch);
 Release latest(const CancelToken& cancel = nullptr);
-/// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
-/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept.
+/// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it (unpack) and returns the llama-server
+/// path. A build of the release already here is used as it is (installed_build). Older builds are kept.
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr);
-/// Removes managed builds older than `kept` that no running process uses, once the new build has served a reply.
+/// The llama-server of this release's build already here from kRepository, that nothing runs: the install it saves.
+/// Empty when there is none; a folder of the same tag from ggml-org never counts, whatever its number.
+std::string installed_build(const Release& release);
+/// Unpacks a downloaded archive of the release into a folder of its own and writes kSourceFile there. A folder in use,
+/// or one from another repository, is never touched: the build gets a fresh name beside it. Returns llama-server.
+std::string unpack(const Release& release, const fs::path& archive, const std::function<void(const std::string&)>& progress = nullptr);
+/// Removes builds from kRepository older than `kept` (itself from kRepository) that no running process uses, once the
+/// new build has served a reply. A build from another repository (ggml-org's, by an older Mason) is never removed.
 void prune_older(const std::string& kept);
 
 /// The architectures a llama.cpp build can load, read from the bytes of its libllama (or llama-server when it is
@@ -133,20 +156,27 @@ CheckState load_check(const fs::path& home);
 /// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws. Once `cancel` is set
 /// the check gives up and records nothing, so the next start asks again.
 CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get = nullptr, const CancelToken& cancel = nullptr);
-/// The newer release for this runtime: only for a managed build whose number is known.
+/// The release to offer for this runtime. Never for the user's own build. For a managed build from kRepository, only a
+/// higher number than its own (an unknown number never counts as outdated); for a managed build from elsewhere
+/// (ggml-org's, by an older Mason), the latest release whatever the numbers, since it can't read TQ1_S.
 std::optional<Release> update_for(const std::string& runtime, const CheckState& state);
 }  // namespace llama
 
-/// A model's architecture is newer than the llama.cpp build: loading is not tried.
+/// A model's architecture (or one of its weight types) is newer than the llama.cpp build: an update is the way on.
 struct RuntimeTooOld : Error {
-    RuntimeTooOld(const std::string& architecture, const std::string& runtime);
+    /// The message is `runtime_too_old_text(architecture)` unless `text` is given. `architecture` is empty when the
+    /// build refused a weight type rather than the architecture.
+    RuntimeTooOld(const std::string& architecture, const std::string& runtime, const std::string& text = "");
     std::string architecture, runtime;
 };
 /// `This llama.cpp can't run <arch> models yet. Update llama.cpp and try again.`
 std::string runtime_too_old_text(const std::string& architecture);
-/// Reads why llama-server stopped from its log: an architecture it doesn't know, out of GPU memory, or its last line.
-/// Empty when the log says nothing useful. `architecture` receives the unknown architecture when that was the cause.
-std::string load_failure(const std::string& log_tail, std::string* architecture = nullptr);
+/// The words when llama.cpp refused a weight type it doesn't know ("tensor 'x' has invalid ggml type 150").
+constexpr const char* kCantReadWeights = "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again.";
+/// Reads why llama-server stopped from its log: an architecture or weight type it doesn't know, out of GPU memory, or
+/// its last line. Empty when the log says nothing useful. `architecture` receives the unknown architecture when that was
+/// the cause; `weight_type` is set when a weight type it doesn't know was.
+std::string load_failure(const std::string& log_tail, std::string* architecture = nullptr, bool* weight_type = nullptr);
 
 /// After a server lists the model: poll /health until 200 (503 is still loading; 404 is an older build, which goes on),
 /// then send one warm-up reply (`Reply with OK.`, 8 tokens) and retry it on 503 or a timeout, until `deadline`.

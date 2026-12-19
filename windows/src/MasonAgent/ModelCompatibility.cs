@@ -85,6 +85,11 @@ public static partial class ModelCompatibility
     public static string? UnknownArchitecture(string log) => UnknownArchitecturePattern().Match(log) is { Success: true } m ? m.Groups[1].Value : null;
     [GeneratedRegex(@"unknown model architecture:\s*'([^'\r\n]{1,64})'")] private static partial Regex UnknownArchitecturePattern();
 
+    /// <summary>The words when llama.cpp refused a weight type it doesn't know ("tensor 'x' has invalid ggml type 150").</summary>
+    public const string CantReadWeights = "This llama.cpp can't read this model's weight type yet. Update llama.cpp and try again.";
+    public static bool UnknownWeightType(string log) => UnknownWeightTypePattern().IsMatch(log);
+    [GeneratedRegex(@"has invalid ggml type \d+")] private static partial Regex UnknownWeightTypePattern();
+
     static readonly HashSet<string> ChatTasks = ["text-generation", "text2text-generation", "image-text-to-text", "audio-text-to-text", "video-text-to-text", "any-to-any", "conversational"];
     static readonly HashSet<string> VisionTasks = ["image-text-to-text", "video-text-to-text", "any-to-any"];
 

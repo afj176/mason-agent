@@ -3199,12 +3199,14 @@ private:
                precision_column(model);
     }
 
-    /// "  IQ1_S · 1.6 bits/weight", in yellow below 3.0 bits per weight (the very-low-precision line is in /models info).
+    /// "  IQ1_S · 1.6 bits/weight", in yellow below 3.0 bits per weight unless the type is ternary (the very-low-precision
+    /// line is in /models info).
     std::string precision_column(const LocalModel& model) {
         const MemoryProfile& profile = profile_of(model);
-        const std::string precision = precision_label(profile, fs::path(model.path).filename().string());
+        const std::string file = fs::path(model.path).filename().string();
+        const std::string precision = precision_label(profile, file);
         if (precision.empty()) return "";
-        return "  " + paint(precision_warning(profile).empty() ? term::dim : term::yellow, precision);
+        return "  " + paint(precision_warning(profile, file).empty() ? term::dim : term::yellow, precision);
     }
 
     /// What one model declares, its record here, and what each context size did.
@@ -3223,7 +3225,7 @@ private:
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
         term::line();
         term::line("  " + paint(term::bold, model.name) + precision_column(model));
-        if (const std::string warning = precision_warning(profile_of(model)); !warning.empty()) term::line("  " + paint(term::yellow, warning));
+        if (const std::string warning = precision_warning(profile_of(model), fs::path(model.path).filename().string()); !warning.empty()) term::line("  " + paint(term::yellow, warning));
         for (const AbilityGroup& group : abilities::chips(declared)) {
             term::line("  " + paint(term::dim, group.source == "Not declared" ? "Abilities" : group.source) + "  " + join(group.chips, " \u00b7 "));
         }
@@ -3353,7 +3355,7 @@ private:
         facts.push_back("max " + context_label(profile.context_cap()));
         facts.push_back(gib(static_cast<double>(model.bytes)) + " on disk");
         lines.push_back("  " + paint(term::dim, join(facts, " · ")));
-        if (const std::string warning = precision_warning(profile); !warning.empty()) lines.push_back("  " + paint(term::yellow, warning));
+        if (const std::string warning = precision_warning(profile, fs::path(model.path).filename().string()); !warning.empty()) lines.push_back("  " + paint(term::yellow, warning));
         lines.push_back("");
         std::string labels = "  " + paint(term::dim, term::pad("Context", 9)), memory = "  " + paint(term::dim, term::pad("GiB", 9)), fits = "  " + paint(term::dim, term::pad("Fit", 9));
         // A model can have many sizes: the columns on show are the ones around the chosen one.
@@ -3754,7 +3756,7 @@ private:
             throw;
         } catch (const RuntimeTooOld& error) {
             finish(stage_line(stage, false, true, 0, 0));
-            // This llama.cpp can't run the model's architecture: the build Mason manages can be updated first.
+            // This llama.cpp can't run the model's architecture or read its weight type: the build Mason manages can be updated first.
             if (llama::managed(runtime)) {
                 term::line(paint(term::yellow, "  Needs a newer llama.cpp · you have b" + std::to_string(llama::build_of(runtime))) + paint(term::dim, std::string("  (") + error.what() + ")"));
                 if (!confirm("Update llama.cpp and load " + model.name + "?")) return false;
@@ -3762,7 +3764,7 @@ private:
                 return start(model, context, cpu_only, plan, alongside);
             }
             term::line(paint(term::yellow, "  Needs a newer llama.cpp than the one at " + fs::path(runtime).parent_path().string()) +
-                       paint(term::dim, "  https://github.com/ggml-org/llama.cpp/releases/latest"));
+                       paint(term::dim, "  " + llama::latest_page()));
             return false;
         } catch (const Error& error) {
             finish(stage_line(stage, false, true, 0, 0));
@@ -3834,7 +3836,8 @@ private:
         }
         const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [](const auto&, const CancelToken& cancel) { return llama::latest(cancel); });
         term::line("  llama.cpp " + release.tag + " · " + release.asset + " · " + byte_text(release.size));
-        term::line(paint(term::dim, "  From the official ggml-org release on GitHub" + std::string(release.sha256.empty() ? "" : ", checked against the published file") + ", installed under " + llama::managed_folder().string()));
+        term::line(paint(term::dim, "  From github.com/" + std::string(llama::kRepository) + " (llama.cpp with support for more ternary models)" +
+                                        std::string(release.sha256.empty() ? "" : ", checked against the published file") + ", installed under " + llama::managed_folder().string()));
         if (!confirm("Download and install it?")) return "";
         return busy<std::string>("Installing llama.cpp", [&](const auto& progress, const CancelToken& cancel) { return llama::install(release, progress, cancel); });
     }

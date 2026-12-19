@@ -140,9 +140,10 @@ public enum ModelMemory {
     /// A context size as typed (ContextSizes.parse): 16384, 16k or 1m. nil for anything else.
     public static func parseContext(_ text: String) -> Int? { ContextSizes.parse(text) }
 
-    /// The quantisation named in a file name, such as Q4_K_M, IQ4_XS or BF16; empty when there is none.
+    /// The quantisation named in a file name, such as Q4_K_M, IQ4_XS, TQ1_S or BF16; empty when there is none. A ternary
+    /// name (TQ1_0, TQ2_0, TQ1_S, and PrismML's PTQ1_0 and PQ2_0) comes back whole, never as Q1_S, TQ1_0 or Q2_0.
     public static func quantization(_ name: String) -> String {
-        guard let range = name.range(of: #"(?<![A-Za-z0-9])(I?Q[1-8](_[A-Za-z0-9]+)*|BF16|F16|F32)(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) else { return "" }
+        guard let range = name.range(of: #"(?<![A-Za-z0-9])(I?Q[1-8](_[A-Za-z0-9]+)*|P?TQ\d_[A-Za-z0-9]+|PQ\d_[A-Za-z0-9]+|BF16|F16|F32)(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) else { return "" }
         return name[range].uppercased()
     }
 

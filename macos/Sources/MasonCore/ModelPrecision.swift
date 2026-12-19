@@ -11,21 +11,28 @@ public struct ModelPrecision: Equatable {
     public static let lowBits = 3.0
     public static let lowWarning = "Very low precision: coding tool calls are often unreliable."
 
-    /// llama.cpp's file types (enum llama_ftype), by the number general.file_type stores.
+    /// llama.cpp's file types (enum llama_ftype), by the number general.file_type stores. 143 is PTQ1_0, PrismML's
+    /// ternary type; 150 is TQ1_S, the ternary type of the llama.cpp Mason installs (`LlamaRuntime.repository`).
     public static let typeNames: [Int: String] = [
         0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M",
         13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS",
         21: "Q2_K_S", 22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S",
         29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4_MOE",
+        39: "NVFP4", 40: "Q1_0", 41: "Q2_0", 42: "F8_E4M3", 143: "PTQ1_0", 150: "TQ1_S",
     ]
 
     /// "IQ1_S · 1.6 bits/weight", or whichever half is known.
     public var label: String {
         [type, bitsPerWeight.map { String(format: "%.1f bits/weight", $0) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
-    /// The warning line under the label, when the weights are stored below 3 bits.
+    /// The types that hold the weights of models trained as ternary (-1, 0, +1). Stored at about 1.6–2.5 bits a
+    /// weight they lose nothing, so they are never very low precision. PTQ1_0 and PQ2_0 are PrismML's (Ternary Bonsai,
+    /// Thor-T); PQ2_0 has no llama.cpp number and is known from file names only.
+    public static let ternaryTypes: Set<String> = ["TQ1_0", "TQ2_0", "TQ1_S", "PTQ1_0", "PQ2_0"]
+
+    /// The warning line under the label, when the weights are stored below 3 bits and are not ternary.
     public var warning: String? {
-        guard let bits = bitsPerWeight, bits < Self.lowBits else { return nil }
+        guard let bits = bitsPerWeight, bits < Self.lowBits, !Self.ternaryTypes.contains(type) else { return nil }
         return Self.lowWarning
     }
 

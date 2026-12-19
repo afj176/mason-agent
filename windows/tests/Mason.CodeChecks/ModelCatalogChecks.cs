@@ -76,10 +76,10 @@ internal static class ModelCatalogChecks
         var names = LlamaRuntime.Architectures(library);
         check(names.Contains("inkling2_loop") && names.Contains("qwen2") && !names.Contains("inkling3_loop") && !names.Contains("made-up") && names.Count == 1 && LlamaRuntime.Architectures(Encoding.ASCII.GetBytes("\0\0foo\0")).Count == 0,
             "architecture support is read from the llama.cpp library, including names compiled into code as split immediates");
-        string Asset(string name) => $$"""{"name":"{{name}}","size":10,"digest":"sha256:{{new string('a', 64)}}","browser_download_url":"https://github.com/ggml-org/llama.cpp/releases/download/b12716/{{name}}"}""";
+        string Asset(string name) => $$"""{"name":"{{name}}","size":10,"digest":"sha256:{{new string('a', 64)}}","browser_download_url":"https://github.com/{{LlamaRuntime.Repository}}/releases/download/b12716/{{name}}"}""";
         using var releases = JsonDocument.Parse($$"""[{"tag_name":"v1.0.0","assets":[]},{"tag_name":"b12716","published_at":"2026-11-25T04:27:39Z","assets":[{{Asset("llama-b12716-bin-win-cuda-13.5-x64.zip")}},{{Asset("cudart-llama-bin-win-cuda-13.5-x64.zip")}},{{Asset("llama-b12716-bin-win-vulkan-x64.zip")}},{"name":"evil.zip","size":1,"digest":"sha256:{{new string('b', 64)}}","browser_download_url":"https://example.com/evil.zip"}]}]""");
         var release = LlamaRuntime.ParseReleases(releases.RootElement).Single();
         check(release.Build == 12716 && release.For("cuda-13.5")?.Length == 2 && release.For("vulkan")?.Length == 1 && release.For("cpu") == null && release.Assets.All(a => a.Url.Host == "github.com"),
-            "llama.cpp updates come only from ggml-org release assets with published SHA-256 digests, with CUDA runtime libraries paired");
+            "llama.cpp updates come only from Mason's release repository, with published SHA-256 digests and CUDA runtime libraries paired");
     }
 }

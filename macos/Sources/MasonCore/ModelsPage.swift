@@ -332,10 +332,12 @@ public enum ModelPicks {
     /// Best quality first; the largest of these that fits at the coding floor is the one sized for this computer.
     static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M"]
 
-    /// A build below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, IQ3_XXS/XS/S, Q3_K_S): never a pick.
+    /// A build below Q3_K_M / IQ3_M (Q1, IQ1, IQ2, Q2, IQ3_XXS/XS/S, Q3_K_S): never a pick. A ternary build (TQ1_0,
+    /// TQ2_0, TQ1_S, PTQ1_0, PQ2_0) is not below it: it is the model at the precision it was trained at, so it can be a
+    /// pick. The Q1 and Q2 entries skip a T or P before them, so TQ1_0, PTQ1_0 and PQ2_0 do not read as Q1_0 or Q2_0.
     public static func tooLow(_ file: String) -> Bool {
         URL(fileURLWithPath: file).lastPathComponent.uppercased()
-            .range(of: #"(TQ1_|TQ2_|IQ1_|IQ2_|Q2_K|Q2_0|IQ3_XXS|IQ3_XS|IQ3_S\b|Q3_K_S\b)"#, options: .regularExpression) != nil
+            .range(of: #"((?<![TP])Q1_|IQ1_|IQ2_|(?<![TP])Q2_K|(?<![TP])Q2_0|IQ3_XXS|IQ3_XS|IQ3_S\b|Q3_K_S\b)"#, options: .regularExpression) != nil
     }
 
     /// Publishers also put separate prediction heads in an MTP directory. A full model
@@ -347,8 +349,8 @@ public enum ModelPicks {
     }
 
     /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
-    /// or F16 releases) that fits at the chosen context; nil when none does. Never below Q3_K_M / IQ3_M,
-    /// so a model that only fits at IQ1/IQ2/Q2 is left out.
+    /// or F16 releases) that fits at the chosen context; nil when none does. Never below Q3_K_M / IQ3_M (`tooLow`),
+    /// so a model that only fits at IQ1/IQ2/Q2 is left out; a ternary build is not below it.
     public static func sized(_ builds: [HubBuild], graphics: Int64, context: Int = ContextSizes.codingFloor(), extraBytes: Int64 = 0) -> HubBuild? {
         let models = builds.filter { $0.bytes > 0 && !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
         let fitting = models.filter { PickSizing.needed(weights: $0.bytes + extraBytes, context: context) <= graphics }

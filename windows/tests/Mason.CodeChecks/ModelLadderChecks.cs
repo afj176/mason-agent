@@ -122,6 +122,17 @@ internal static class ModelLadderChecks
         var four = Gguf(fourPath) with { FileType = "Q4_K_M", Parameters = (long)Math.Round(new FileInfo(fourPath).Length * 8 / 4.8) };
         check(ModelLadder.QuantLabel(four) == "Q4_K_M · 4.8 bits/weight" && ModelLadder.PrecisionWarning(four) == null && GgufHeader.FileTypeName(15) == "Q4_K_M" && GgufHeader.FileTypeName(99) == null,
             "a 4.8 bits/weight file has no warning; the file name's quant label comes first");
+        var ternaryPath = WriteFull(Path.Combine(folder, "ladder-ternary.gguf"), "qwen2", 150u, (ulong)Math.Round(lowBytes * 8 / 2.5), null, ("block_count", 28u));
+        var ternary = Gguf(ternaryPath);
+        check(ModelLadder.QuantLabel(ternary) == "TQ1_S · 2.5 bits/weight" && ModelLadder.PrecisionWarning(ternary) == null &&
+              ModelLadder.PrecisionWarning(ternary with { FileType = "TQ2_0", Parameters = (long)Math.Round(lowBytes * 8 / 2.5) }) == null && ModelLadder.PrecisionWarning(ternary with { FileType = "Q2_K", Parameters = (long)Math.Round(lowBytes * 8 / 2.5) }) != null && ModelLadder.PrecisionWarning(low) != null,
+            "ternary weights (TQ1_0, TQ2_0, TQ1_S) were trained at that precision, so they get no low precision line: " + ModelLadder.QuantLabel(ternary));
+        check(ModelLadder.Quant(ternary with { Path = Path.Combine(folder, "Pack-of-Pups-TQ1_S.gguf") }) == "TQ1_S" && ModelLadder.Quant(ternary with { Path = Path.Combine(folder, "bonsai-tq2_0.gguf") }) == "TQ2_0" &&
+              QuickSetup.Quant("Pack-of-Pups-TQ1_S.gguf") == "TQ1_S", "a ternary file's name gives its quantisation (TQ1_S, TQ2_0)");
+        check(GgufHeader.FileTypeName(143) == "PTQ1_0" && GgufHeader.FileTypeName(41) == "Q2_0" && QuickSetup.Quant("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf") == "PTQ1_0" &&
+              QuickSetup.Quant("Ternary-Bonsai-2.5-27B-PQ2_0.gguf") == "PQ2_0" && ModelLadder.Quant(ternary with { Path = Path.Combine(folder, "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf") }) == "PTQ1_0" &&
+              ModelLadder.PrecisionWarning(ternary with { Path = Path.Combine(folder, "Ternary-Bonsai-PTQ1_0.gguf"), FileType = "PTQ1_0" }) == null,
+            "PrismML's ternary types (PTQ1_0, file type 143; PQ2_0) are named and get no low precision line");
         var bare = Gguf(WriteFull(Path.Combine(folder, "ladder-bare.gguf"), "qwen2", null, null, null, ("block_count", 28u)));
         check(ModelLadder.QuantLabel(bare) == null && ModelLadder.PrecisionWarning(bare) == null && GgufHeader.BitsPerWeight(100, null) == null,
             "without a file type or parameter count nothing is claimed");

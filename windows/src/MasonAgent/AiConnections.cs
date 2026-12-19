@@ -40,6 +40,7 @@ public static partial class ModelLoadLog
     public static string Plain(string tail, double? freeGiB = null)
     {
         if (ModelCompatibility.UnknownArchitecture(tail) is { } architecture) return ModelCompatibility.CantRun(architecture);
+        if (ModelCompatibility.UnknownWeightType(tail)) return ModelCompatibility.CantReadWeights;
         var lines = tail.Replace("\r", "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
         if (lines.Any(l => OutOfMemory().IsMatch(l)))
         {

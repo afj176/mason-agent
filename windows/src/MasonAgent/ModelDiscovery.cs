@@ -285,10 +285,10 @@ public static class ModelProjector
         var parent = Path.GetDirectoryName(folder);
         var grand = parent == null ? null : Path.GetDirectoryName(parent);
         if (grand != null && Path.GetFileName(grand).Equals("snapshots", StringComparison.OrdinalIgnoreCase)) return true;
-        return Regex.IsMatch(Path.GetFileName(folder), @"^(UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*|BF16|F16|F32|MXFP4\w*)$", RegexOptions.IgnoreCase);
+        return Regex.IsMatch(Path.GetFileName(folder), @"^(UD-)?(IQ\d_[A-Z0-9_]+|P?TQ\d_[A-Z0-9]+|PQ\d_[A-Z0-9]+|Q\d(_[A-Z0-9]+)*|BF16|F16|F32|MXFP4\w*)$", RegexOptions.IgnoreCase);
     }
     static string Stem(string file) => Regex.Replace(Path.GetFileNameWithoutExtension(file), @"(?i)(-\d{5}-of-\d{5})?$", "") is var s
-        ? Regex.Replace(s, @"(?i)[-_.]((UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)$", "") : "";
+        ? Regex.Replace(s, @"(?i)[-_.]((UD-)?(IQ\d_[A-Z0-9_]+|P?TQ\d_[A-Z0-9]+|PQ\d_[A-Z0-9]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)$", "") : "";
     static bool Generic(string p) => Regex.IsMatch(Path.GetFileNameWithoutExtension(p), @"(?i)^mmproj(-model(-.+)?)?(-(BF16|F16|F32|Q\d\w*))?$");
     static string? Beside(string modelPath, string folder, bool parentOnly = false)
     {

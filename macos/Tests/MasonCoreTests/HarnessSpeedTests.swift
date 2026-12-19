@@ -259,6 +259,31 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertNil(ModelPrecision.from(fileType: nil, parameters: nil, bytes: 1))
     }
 
+    func testTernaryWeightTypesAreNotVeryLowPrecision() {
+        XCTAssertEqual(ModelPrecision.ternaryTypes, ["TQ1_0", "TQ2_0", "TQ1_S", "PTQ1_0", "PQ2_0"])
+        XCTAssertEqual(ModelPrecision.typeNames[143], "PTQ1_0")
+        XCTAssertEqual(ModelPrecision.typeNames[41], "Q2_0")
+        XCTAssertEqual([39, 40, 42].map { ModelPrecision.typeNames[$0] }, ["NVFP4", "Q1_0", "F8_E4M3"])
+        // PrismML's ternary types (Ternary Bonsai, Thor-T): PTQ1_0 from the header, PQ2_0 from the file name only.
+        let bonsai = ModelPrecision.from(fileType: 143, parameters: 1_000_000_000, bytes: 225_000_000)
+        XCTAssertEqual(bonsai?.label, "PTQ1_0 · 1.8 bits/weight")
+        XCTAssertNil(bonsai?.warning)
+        XCTAssertNil(ModelPrecision.from(fileType: nil, parameters: 1_000_000_000, bytes: 262_500_000, fallbackType: "PQ2_0")?.warning, "PQ2_0")
+        XCTAssertEqual(ModelPrecision.from(fileType: 41, parameters: 1_000_000_000, bytes: 262_500_000)?.warning, ModelPrecision.lowWarning, "plain Q2_0 is not ternary")
+        // Models trained as ternary lose nothing at these sizes, so no warning, whatever the bits.
+        let pups = ModelPrecision.from(fileType: 150, parameters: 1_000_000_000, bytes: 312_500_000)
+        XCTAssertEqual(pups?.label, "TQ1_S · 2.5 bits/weight")
+        XCTAssertNil(pups?.warning)
+        let tq2 = ModelPrecision.from(fileType: 37, parameters: 1_000_000_000, bytes: 262_500_000)
+        XCTAssertEqual(tq2?.label, "TQ2_0 · 2.1 bits/weight")
+        XCTAssertNil(tq2?.warning)
+        XCTAssertNil(ModelPrecision.from(fileType: 36, parameters: 1_000_000_000, bytes: 212_500_000)?.warning, "TQ1_0")
+        // Other types below 3 bits still warn.
+        let iq1 = ModelPrecision.from(fileType: 24, parameters: 1_000_000_000, bytes: 200_000_000)
+        XCTAssertEqual(iq1?.label, "IQ1_S · 1.6 bits/weight")
+        XCTAssertEqual(iq1?.warning, "Very low precision: coding tool calls are often unreliable.")
+    }
+
     // MARK: §9 the language check runs beside the next step
 
     func testTheLanguageCheckGoesWithTheNextToolResultOrBeforeTheAnswer() async throws {

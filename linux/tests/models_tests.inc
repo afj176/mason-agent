@@ -341,6 +341,12 @@ static void test_model_words() {
     const LocalModel coder{"Qwen3-Coder-30B-UD-Q4_K_M", "/m/Qwen3-Coder-30B-UD-Q4_K_M.gguf", 18'000'000'000, "Test"};
     CHECK(display_name(coder) == "Qwen3-Coder-30B" && quant(coder, nullptr) == "Q4_K_M");
     CHECK(display_name({"Big-Q8_0-00001-of-00003", "/m/Big-Q8_0-00001-of-00003.gguf", 1, "Test"}) == "Big" && display_name({"plain", "/m/plain.gguf", 1, "Test"}) == "plain");
+    // A ternary file is named like a Q4_K_M one: the model, then its whole quantisation.
+    const LocalModel pups{"Pack-of-Pups-TQ1_S", "/m/Pack-of-Pups-TQ1_S.gguf", 4'000'000'000, "Test"};
+    CHECK(display_name(pups) == "Pack-of-Pups" && quant(pups, nullptr) == "TQ1_S" && quant_in_name("Pack-of-Pups-TQ1_S.gguf") == "TQ1_S");
+    const LocalModel bonsai{"Ternary-Bonsai-2.5-27B-PTQ1_0", "/m/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", 6'000'000'000, "Test"};
+    const LocalModel bonsai_two{"Ternary-Bonsai-2.5-27B-PQ2_0", "/m/Ternary-Bonsai-2.5-27B-PQ2_0.gguf", 7'000'000'000, "Test"};
+    CHECK(display_name(bonsai) == "Ternary-Bonsai-2.5-27B" && quant(bonsai, nullptr) == "PTQ1_0" && display_name(bonsai_two) == "Ternary-Bonsai-2.5-27B" && quant(bonsai_two, nullptr) == "PQ2_0");
 
     DeclaredAbilities tools, seer, silent;
     tools.tool_calls = true;

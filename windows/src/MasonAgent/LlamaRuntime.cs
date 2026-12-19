@@ -27,12 +27,21 @@ public sealed record LlamaRelease(int Build, string Tag, DateTimeOffset Publishe
     }
 }
 
-/// <summary>Inspects and installs llama.cpp builds. Installs are pinned to an official ggml-org release and SHA-256 verified.</summary>
+/// <summary>Inspects and installs llama.cpp builds. Installs come from <see cref="Repository"/>'s releases and are SHA-256 verified.</summary>
 public static partial class LlamaRuntime
 {
+    /// <summary>Where Mason's llama.cpp builds come from: upstream llama.cpp plus the TQ1_S weight type (ternary models),
+    /// released with the same tags and file names as ggml-org/llama.cpp, until upstream has TQ1_S.</summary>
+    public const string Repository = "afj176/llama.cpp";
+    public const string Source = "github.com/" + Repository + ", which is llama.cpp with support for more ternary models";
+    public static Uri ReleasePage(string tag) => new("https://github.com/" + Repository + "/releases/tag/" + tag);
+    public static readonly Uri LatestPage = new("https://github.com/" + Repository + "/releases/latest");
     public static readonly string[] Backends = ["cuda-13.5", "cuda-12.4", "vulkan", "cpu"];
     public static string BackendLabel(string backend) => backend switch { "cuda-13.5" => "NVIDIA CUDA 13 (driver 580+)", "cuda-12.4" => "NVIDIA CUDA 12 (older drivers)", "vulkan" => "Vulkan (AMD, Intel, NVIDIA)", _ => "CPU only" };
     public static string ManagedRoot => System.IO.Path.Combine(Store.Root, "runtimes", "llama.cpp");
+    /// <summary>Written into each build Mason installs, holding <see cref="Repository"/>. A managed build without it came
+    /// from ggml-org (an earlier Mason) and can't read every weight type, so it counts as out of date whatever its number.</summary>
+    public const string SourceFile = "mason-source.txt";
     static readonly Dictionary<string, (DateTime Stamp, LlamaBuildInfo Info)> cache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Version from --version and supported architectures from the library's own name table.</summary>
@@ -111,6 +120,17 @@ public static partial class LlamaRuntime
         return System.IO.Path.GetFullPath(server).StartsWith(root, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>A managed build that Mason installed from <see cref="Repository"/> (its folder holds <see cref="SourceFile"/>).</summary>
+    public static bool FromRepository(string? server)
+    {
+        if (!IsManaged(server)) return false;
+        var relative = System.IO.Path.GetRelativePath(System.IO.Path.GetFullPath(ManagedRoot), System.IO.Path.GetFullPath(server!));
+        var top = relative.Split(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar)[0];
+        var marker = System.IO.Path.Combine(ManagedRoot, top, SourceFile);
+        try { return File.Exists(marker) && new FileInfo(marker).Length < 256 && File.ReadAllText(marker).Trim() == Repository; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     /// <summary>The release backend a build was made for, read from the libraries beside it: CUDA 12 or 13, Vulkan or CPU.</summary>
     public static string BackendKey(string? server)
     {
@@ -122,7 +142,7 @@ public static partial class LlamaRuntime
 
     static async Task<JsonDocument> ReleaseMetadata(HttpClient http, string path, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases/" + path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/" + Repository + "/releases/" + path);
         request.Headers.UserAgent.ParseAdd("MasonAgent/1.1"); request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException("GitHub release check failed (HTTP " + (int)response.StatusCode + ").");
@@ -158,7 +178,7 @@ public static partial class LlamaRuntime
         {
             string name = item.GetProperty("name").GetString() ?? "";
             long size = item.GetProperty("size").GetInt64();
-            string url = $"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}";
+            string url = $"https://github.com/{Repository}/releases/download/{tag}/{name}";
             if (size <= 0 || item.GetProperty("browser_download_url").GetString() != url ||
                 !item.TryGetProperty("digest", out var digest) || digest.ValueKind != JsonValueKind.String ||
                 digest.GetString() is not { Length: 71 } hash || !hash.StartsWith("sha256:", StringComparison.Ordinal) ||
@@ -173,7 +193,7 @@ public static partial class LlamaRuntime
         var match = TagPattern().Match(tag);
         if (!match.Success || Flag(release, "draft")) return null;
         var published = release.TryGetProperty("published_at", out var p) && p.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.MinValue;
-        return new(int.Parse(match.Groups[1].Value), tag, published, new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + tag), Assets(release, tag).ToArray(), Flag(release, "prerelease"));
+        return new(int.Parse(match.Groups[1].Value), tag, published, ReleasePage(tag), Assets(release, tag).ToArray(), Flag(release, "prerelease"));
     }
 
     public static IEnumerable<LlamaRelease> ParseReleases(JsonElement releases)
@@ -207,6 +227,7 @@ public static partial class LlamaRuntime
             var serverFolder = System.IO.Path.GetDirectoryName(server)!;
             foreach (var dll in Directory.EnumerateFiles(staging, "cu*.dll", SearchOption.AllDirectories).Where(f => System.IO.Path.GetDirectoryName(f) != serverFolder).ToArray())
                 File.Move(dll, System.IO.Path.Combine(serverFolder, System.IO.Path.GetFileName(dll)), true);
+            File.WriteAllText(System.IO.Path.Combine(staging, SourceFile), Repository);
             // A build already in that folder may be loaded (inside Mason or by a running server): never delete it, use a fresh name.
             for (int n = 2; Directory.Exists(target); n++) target = System.IO.Path.Combine(ManagedRoot, release.Tag + "-" + backend + "-" + n);
             Directory.Move(staging, target);
@@ -269,7 +290,9 @@ public static partial class LlamaRuntime
         {
             var path = CheckFile(root);
             if (!File.Exists(path) || new FileInfo(path).Length > 16384) return new();
-            return JsonSerializer.Deserialize<LlamaRuntimeCheck>(File.ReadAllText(path)) ?? new();
+            var saved = JsonSerializer.Deserialize<LlamaRuntimeCheck>(File.ReadAllText(path)) ?? new();
+            // An answer about another repository's releases (an earlier Mason asked ggml-org) is asked again.
+            return saved.Page is { } page && !page.StartsWith("https://github.com/" + Repository + "/", StringComparison.OrdinalIgnoreCase) ? new() : saved;
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
     }
@@ -318,9 +341,10 @@ public static partial class LlamaRuntime
     /// for its backend.</summary>
     public static LlamaNotice? Notice(LlamaBuildInfo? current, LlamaRuntimeCheck check)
     {
-        if (current is not { Build: { } have } || !IsManaged(current.Path) || check.Build is not { } latest || latest <= have || check.Tag == null) return null;
+        if (current is not { Build: { } have } || !IsManaged(current.Path) || check.Build is not { } latest || check.Tag == null) return null;
+        if (latest <= have && FromRepository(current.Path)) return null;
         if (check.Backend != null && check.Backend != BackendKey(current.Path)) return null;
-        var page = Uri.TryCreate(check.Page, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.Host == "github.com" ? link : new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + check.Tag);
+        var page = Uri.TryCreate(check.Page, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.Host == "github.com" ? link : ReleasePage(check.Tag);
         return new(latest, have, current.Backend, check.Tag, page, check.Backend ?? BackendKey(current.Path));
     }
 
