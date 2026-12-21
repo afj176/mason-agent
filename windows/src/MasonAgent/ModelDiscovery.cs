@@ -154,7 +154,9 @@ public static partial class ModelDiscovery
                 if (shards.Length != int.Parse(split.Groups[2].Value)) { models.TryAdd(resolved, new(stem, path, source, "GGUF", "Inventory only", bytes, $"Needs local files: {shards.Length} of {int.Parse(split.Groups[2].Value)} shards are present.") { Role = AgentRole.Implementer }); return; }
                 bytes = shards.Sum(FileLength); name = stem;
             }
-            stream.Position = 0; GgufHeader? header; try { header = GgufHeader.Read(stream); } catch (InvalidDataException) { header = null; }
+            var header = GgufHeader.TryRead(path);
+            // A download that stopped, or a copy that is still going on, can't be loaded.
+            if (GgufHeader.Incomplete(path) is { } partly) { models.TryAdd(resolved, new(name, path, source, "GGUF", "Inventory only", bytes, partly) { Role = AgentRole.Implementer, Architecture = header?.Architecture ?? "", FileType = header?.FileType, Parameters = header?.Parameters }); return; }
             var role = ModelCompatibility.ClassifyGguf(header, System.IO.Path.GetFileName(path));
             if (role == AgentRole.Implementer && System.IO.Path.GetDirectoryName(path) is { } dir && Directory.EnumerateFiles(dir, "*mmproj*.gguf").Any()) role = AgentRole.Vision;
             string support = role switch

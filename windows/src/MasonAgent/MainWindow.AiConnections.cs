@@ -83,7 +83,16 @@ public sealed partial class MainWindow
         double? Value(NumberBox box)=>double.IsNaN(box.Value)?null:box.Value;
         CodeSampling? SamplingFields(){var s=new CodeSampling(Value(temperature),Value(topP),Value(topK) is {} k?(int)k:null,Value(minP),Value(repeat),Value(seed) is {} sd?(int)sd:null);return s.Empty?null:s;}
         void ShowSampling(CodeSampling? s){temperature.Value=s?.Temperature??double.NaN;topP.Value=s?.TopP??double.NaN;topK.Value=s?.TopK??double.NaN;minP.Value=s?.MinP??double.NaN;repeat.Value=s?.RepeatPenalty??double.NaN;seed.Value=s?.Seed??double.NaN;}
-        list.SelectionChanged+=(_,_)=>ShowSampling(selected?.Sampling);
+        // An empty field shows what is used instead: what the running server says, or what the model's author recommends.
+        async void ShowDefaults(AiEndpointProfile? profile)
+        {
+            void Write(CodeSampling? server,CodeSampling? author){foreach(var (box,name) in new[]{(temperature,"temperature"),(topP,"top_p"),(topK,"top_k"),(minP,"min_p"),(repeat,"repeat_penalty")})box.PlaceholderText=EmptySetting(name,server,author);}
+            Write(null,null); if(profile==null || loadedPreview!=null)return;
+            var said=await AuthorSampling(profile); if(selected!=profile)return; Write(null,said);
+            try { using var client=new LocalAiClient(); var info=await client.ChatServer(profile,KeyOf(profile),default); if(selected==profile)Write(info.Sampling,said); }
+            catch(Exception e) when(e is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or ArgumentException or System.Text.Json.JsonException){}
+        }
+        list.SelectionChanged+=(_,_)=>{ShowSampling(selected?.Sampling);ShowDefaults(selected);};
         AiEndpointProfile SaveFields()
         {
             if(aiOperation!=null) throw new InvalidOperationException("Finish or cancel the active AI request first.");

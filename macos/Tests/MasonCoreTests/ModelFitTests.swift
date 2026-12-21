@@ -32,8 +32,17 @@ final class ModelFitTests: XCTestCase {
     }
     func words(_ card: ModelCard) -> [String] {
         let view = card.sizeView
-        return [view.label, view.headline, view.floorNote, card.barNote ?? "", card.stateLine] + view.lines.map(\.text) + (view.chips + view.all).map(\.line)
-            + (view.question.map { [$0.title] + $0.options.flatMap { [$0.title, $0.detail] } } ?? []) + card.buttons.map(\.title)
+        var said: [String] = [view.label, view.headline, view.floorNote, card.stateLine]
+        if let note = card.barNote { said.append(note) }
+        for line in view.lines { said.append(line.text) }
+        for choice in view.chips { said.append(choice.line) }
+        for choice in view.all { said.append(choice.line) }
+        if let question = view.question {
+            said.append(question.title)
+            for option in question.options { said.append(option.title); said.append(option.detail) }
+        }
+        for button in card.buttons { said.append(button.title) }
+        return said
     }
 
     // MARK: how much memory
@@ -95,8 +104,11 @@ final class ModelFitTests: XCTestCase {
             XCTAssertEqual(best.barNote, "Other apps are using 24.0 GB of system memory.")
             let over = card(profile(weights: 50), context: 131072, memory: memory)
             XCTAssertEqual(over.sizeView.label, "Too big for this Mac"); XCTAssertNil(over.sizeView.question)
-            for word in (words(best) + words(over)).map({ $0.lowercased() }) {
-                XCTAssertFalse(word.contains("graphics") || word.contains("gpu") || word.contains("best fit") || word.contains("apple m3"), word)
+            var all: [String] = words(best)
+            all += words(over)
+            for text in all {
+                let word: String = text.lowercased()
+                for wrong in ["graphics", "gpu", "best fit", "apple m3"] { XCTAssertFalse(word.contains(wrong), word) }
             }
             // What an earlier version remembered about the processor or layers is not a choice here.
             let model = LocalModel(name: "e", path: "/m/e.gguf", bytes: gb, source: "x")
@@ -138,23 +150,25 @@ final class ModelFitTests: XCTestCase {
     func testASizeThatOnlyFitsPackedIsPackedWhenMasonPicks() {
         // One size enough for coding, with free memory between what it takes packed and at full accuracy.
         let model = LocalModel(name: "e", path: "/m/e.gguf", bytes: gb, source: "x"), floor = ContextSizes.codingFloor()
-        let context = Double(floor) * 131072 / ModelMemory.gib
+        let context: Double = Double(floor) * 131072 / ModelMemory.gib
+        let whole: Double = 8.5 + context, packed: Double = 8.5 + context * 0.75
         func chosen(_ free: Double, processor: Bool = false) -> CardSetup {
             let reading = MemoryReading(freeBytes: free * ModelMemory.gib, totalBytes: 64 * ModelMemory.gib, label: "", processor: processor)
             return CardSetup.chosen(for: model, profile: profile(max: floor), memory: reading, preferences: Preferences(), home: home)
         }
-        XCTAssertEqual(chosen(8.5 + context * 0.75), CardSetup(context: floor, cache: CachePlan(kv: "q8_0")))
-        XCTAssertEqual(chosen(8.5 + context * 0.75, processor: true), CardSetup(context: floor / 2), "the processor keeps full accuracy, at the largest size that fits")
-        XCTAssertEqual(chosen(8.5 + context), CardSetup(context: floor), "one that just fits is not packed")
+        XCTAssertEqual(chosen(packed), CardSetup(context: floor, cache: CachePlan(kv: "q8_0")))
+        XCTAssertEqual(chosen(packed, processor: true), CardSetup(context: floor / 2), "the processor keeps full accuracy, at the largest size that fits")
+        XCTAssertEqual(chosen(whole), CardSetup(context: floor), "one that just fits is not packed")
         XCTAssertEqual(chosen(40), CardSetup(context: floor))
     }
 
     // MARK: exact needs
 
     func testTheEnginesFiguresAreRead() {
+        let host: Double = 595 * 1_048_576, graphics: Double = 18742 * 1_048_576
         let text = "llama_params_fit: note\nMTL0 16332 835 1575\nHost 469 0 126\nMTL0 1 2\n"
-        XCTAssertEqual(ModelNeeds.parse(text, processor: false), Double(16332 + 835 + 1575 + 469 + 126) * 1_048_576, "the Host part comes out of the same memory")
-        XCTAssertEqual(ModelNeeds.parse(text, processor: true), Double(469 + 126) * 1_048_576)
+        XCTAssertEqual(ModelNeeds.parse(text, processor: false), graphics + host, "the Host part comes out of the same memory")
+        XCTAssertEqual(ModelNeeds.parse(text, processor: true), host)
         XCTAssertNil(ModelNeeds.parse("error: unknown argument\n", processor: false))
         XCTAssertNil(ModelNeeds.parse("Host 469 0 126\n", processor: false), "nothing said about the graphics")
     }
@@ -194,8 +208,8 @@ final class ModelFitTests: XCTestCase {
     func testFiguresAreMeasuredKeptAndForgottenWithTheirFile() async throws {
         let model = try modelFile(), runtime = try engine("echo \"MTL0 1000 $4 24\"; echo 'Host 1 0 1'")
         let bytes = await ModelNeeds.measure(model, runtime: runtime, name: "f16", tokens: 2048, home: home)
-        XCTAssertEqual(bytes, Double(1000 + 2048 + 24 + 1 + 1) * 1_048_576)
-        XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), ["f16": [2048: Double(3074) * 1_048_576]])
+        XCTAssertEqual(bytes, 3074 * 1_048_576, "1000 + 2048 + 24, and 2 of the Host line")
+        XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), ["f16": [2048: 3074 * 1_048_576]])
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("model-needs.json").path))
         XCTAssertEqual(ModelMemory.read(model, runtime: runtime, home: home).needs["f16"]?[2048], bytes, "every reader of a model gets them")
         // Another engine, or a changed file, has none.
@@ -227,7 +241,8 @@ final class ModelFitTests: XCTestCase {
         while let next = shown.nextNeed() {
             XCTAssertEqual(next.name, "f16")
             asked.append(next.tokens)
-            shown.profile.needs[next.name, default: [:]][next.tokens] = Double(gb) * (8.5 + Double(next.tokens) / 8192)
+            let gigabytes: Double = 8.5 + Double(next.tokens) / 8192
+            shown.profile.needs[next.name, default: [:]][next.tokens] = gigabytes * ModelMemory.gib
             if asked.count > 20 { return XCTFail("it never ends") }
         }
         XCTAssertEqual(asked.first, 32768)
@@ -253,9 +268,9 @@ final class ModelFitTests: XCTestCase {
         // As NemoChonk-Nano's: the tokens and merges come first, and there are more than 16 MiB of them.
         let tokens = (0..<260_000).map { "token-with-some-length-\($0)" }, merges = (0..<530_000).map { "merge \($0) and" }
         let data = GgufHeader(entries: header([("tokenizer.ggml.tokens", .texts(tokens)), ("tokenizer.ggml.token_type", .ints(Array(repeating: 1, count: 260_000))),
-                                               ("tokenizer.ggml.merges", .texts(merges)), ("tokenizer.chat_template", .text("{% if tools %}{{ tools }}{% endif %}<think>"))])).bytes()
+                                               ("tokenizer.ggml.merges", .texts(merges)), ("tokenizer.chat_template", .text("{{ message.tool_calls }}<think>"))])).file()
         XCTAssertGreaterThan(data.count, 17 * 1024 * 1024)
-        let model = try write("nemo.gguf", data + Data(count: 4096))
+        let model = try write("nemo.gguf", data)
         let read = ModelMemory.ggufProfile(at: model.path)
         XCTAssertFalse(read.isUnknown); XCTAssertEqual(read.maxContext, 1_048_576)
         let declared = ModelAbilities.fromFile(model, home: home)
@@ -264,8 +279,9 @@ final class ModelFitTests: XCTestCase {
     }
 
     func testABadValueLateInTheHeaderKeepsWhatWasRead() throws {
-        let whole = GgufHeader(entries: header([("tokenizer.chat_template", .text("{{ tools }}")), ("late.value", .text(String(repeating: "x", count: 500)))])).bytes()
+        let whole = GgufHeader(entries: header([("tokenizer.chat_template", .text("{{ message.tool_calls }}")), ("late.value", .text(String(repeating: "x", count: 500)))]), tensors: []).bytes()
         let model = try write("late.gguf", whole.prefix(whole.count - 300))
+        XCTAssertEqual(model.cannotRun, "This file is incomplete. Download it again.")
         let read = ModelMemory.ggufProfile(at: model.path)
         XCTAssertEqual(read.maxContext, 1_048_576); XCTAssertEqual(read.blocks, 32); XCTAssertFalse(read.isUnknown)
         XCTAssertEqual(ModelAbilities.fromFile(model, home: home).toolCalls, true)
@@ -282,7 +298,7 @@ final class ModelFitTests: XCTestCase {
 
     func testANamedTemplateCounts() throws {
         let model = try write("named.gguf", GgufHeader(entries: header([("tokenizer.chat_template", .text("{{ messages }}")),
-                                                                       ("tokenizer.chat_template.tool_use", .text("{% for tool in tools %}{{ tool }}{% endfor %}"))])).bytes() + Data(count: 4096))
+                                                                       ("tokenizer.chat_template.tool_use", .text("{% for call in message.tool_calls %}{{ call }}{% endfor %}"))])).file())
         XCTAssertEqual(ModelAbilities.fromFile(model, home: home).toolCalls, true)
     }
 
@@ -301,7 +317,7 @@ final class ModelFitTests: XCTestCase {
 
     func testTheCompanionFileSaysWhatItReads() throws {
         func reads(_ entries: [(String, GgufHeader.Value)]) throws -> (vision: Bool, audio: Bool) {
-            let file = try write("mmproj-\(UUID().uuidString).gguf", GgufHeader(entries: [("general.architecture", .text("clip"))] + entries).bytes() + Data(count: 64))
+            let file = try write("mmproj-\(UUID().uuidString).gguf", GgufHeader(entries: [("general.architecture", .text("clip"))] + entries).file())
             return ModelMemory.companion(URL(fileURLWithPath: file.path))
         }
         XCTAssertTrue(try reads([("clip.has_audio_encoder", .bool(true))]) == (false, true), "audio only: no images")

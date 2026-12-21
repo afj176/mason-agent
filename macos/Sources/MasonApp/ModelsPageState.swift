@@ -46,12 +46,27 @@ struct FailedDownload: Identifiable {
     var id: String { download.repository.id + "/" + download.build.file }
 }
 
+/// A model on Hugging Face shown on the card before it is downloaded.
+struct HubPick: Equatable {
+    let row: HubRow
+    let build: HubBuild
+    var repository: HubRepository { row.repository }
+    var key: String { HubFile.key(build, in: repository) }
+}
+
 final class ModelsPage: ObservableObject {
     @Published var place = ModelsPlace.card
 
     // The card
     /// The file chosen in the dropdown; nil shows the model in use.
     @Published var selected: String?
+    /// The model on Hugging Face picked in the dropdown; nil when the card shows one on this Mac.
+    @Published var hubPick: HubPick?
+    /// What was read of files on Hugging Face, and the ones that couldn't be read, by HubPick.key.
+    @Published var hubFiles: [String: HubFile] = [:]
+    @Published var hubFailed: Set<String> = []
+    /// Counts the picks, so that picking one that couldn't be read reads it again.
+    @Published private(set) var hubAttempt = 0
     /// Settings changed on the card and not loaded yet, per file.
     @Published private(set) var drafts: [String: CardSetup] = [:]
     /// What each file last ran with, or what Mason suggests for it.
@@ -116,7 +131,10 @@ final class ModelsPage: ObservableObject {
     func showImageModels() { show(.card); query = ""; imagesOnly = true; picking = true }
 
     /// Picking in the dropdown only selects.
-    func select(_ path: String) { selected = path; picking = false; query = ""; imagesOnly = false; speed = nil }
+    func select(_ path: String) { selected = path; hubPick = nil; picking = false; query = ""; imagesOnly = false; speed = nil }
+
+    /// Picking a model on Hugging Face opens it on the card. Nothing is downloaded.
+    func open(_ pick: HubPick) { hubPick = pick; hubAttempt += 1; hubFailed.remove(pick.key); picking = false; query = ""; imagesOnly = false; speed = nil }
 
     func change(_ path: String, to setup: CardSetup) { drafts[path] = setup }
     func remember(_ path: String, _ setup: CardSetup) { if remembered[path] != setup { remembered[path] = setup } }
@@ -213,6 +231,47 @@ extension AppModel {
         }
     }
 
+    // MARK: a model on Hugging Face
+
+    /// Opens a result of the search on the card; the file on this Mac when it is already here.
+    func openHub(_ row: HubRow) {
+        guard let build = row.build else { return }
+        if let here = localFile(for: build), memoryProfiles[here.path] != nil { modelsPage.select(here.path) }
+        else { modelsPage.open(HubPick(row: row, build: build)) }
+    }
+
+    /// Reads the header of the file picked, once while Mason is open.
+    func readHub(_ pick: HubPick) async {
+        let page = modelsPage
+        guard page.hubFiles[pick.key] == nil else { return }
+        do {
+            let file = try await HubFile.read(pick.build, in: pick.repository)
+            page.hubFiles[pick.key] = file
+        } catch {
+            if !Task.isCancelled { page.hubFailed.insert(pick.key) }
+        }
+    }
+
+    /// The card of a model on Hugging Face, once its file has been read.
+    func hubCard(_ pick: HubPick) -> ModelCard? {
+        let page = modelsPage
+        guard let file = page.hubFiles[pick.key] else { return nil }
+        let stops: [String] = [server?.modelPath].compactMap { $0 }
+        let setup: CardSetup = page.drafts[pick.key] ?? CardSetup.placed(file.profile, memory: page.memory.reading(stopping: stops))
+        let inUse: (name: String, path: String?)? = endpoint == nil ? nil : (name: modelName, path: server?.modelPath)
+        return ModelCard(name: ModelPicks.name(pick.repository.id), path: pick.key, setup: setup, running: nil, inUse: inUse,
+                         memory: page.memory, profile: file.profile, graphics: page.graphics, repository: pick.repository.id)
+    }
+
+    /// The download is in the library: the card shows the file on this Mac, at the size chosen before.
+    func showDownloaded() {
+        let page = modelsPage
+        guard let pick = page.hubPick, let here = localFile(for: pick.build), memoryProfiles[here.path] != nil else { return }
+        if let setup = page.drafts[pick.key] { page.change(here.path, to: setup) }
+        page.selected = here.path
+        page.hubPick = nil
+    }
+
     /// A button under the card.
     func press(_ action: CardAction, _ item: LocalModel) {
         switch action {
@@ -303,7 +362,12 @@ extension AppModel {
     /// The local file of a build, when it is already here.
     func localFile(for build: HubBuild) -> LocalModel? {
         let name = URL(fileURLWithPath: build.file).lastPathComponent
-        return localModels.first { URL(fileURLWithPath: $0.path).lastPathComponent == name }
+        // Another publisher's file can have the same name, so the size has to match too. One that was cut off is
+        // downloaded again.
+        return localModels.first { file in
+            guard file.incomplete == nil, file.bytes == build.bytes else { return false }
+            return URL(fileURLWithPath: file.path).lastPathComponent == name
+        }
     }
 
     // MARK: the coding test
@@ -361,6 +425,7 @@ extension AppModel {
         page.knownPaths = paths
         page.lastScan = Date()
         page.last = Preferences.load().lastModelPath
+        showDownloaded()
         page.places = LibraryPlaces.load(home: dataHome)
         page.folders = LibraryFolder.list(localModels, places: page.places)
         if !page.folders.contains(where: { $0.id == page.folder }) { page.folder = "" }

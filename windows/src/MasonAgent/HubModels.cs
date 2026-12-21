@@ -32,6 +32,8 @@ public sealed record HubVariant(string Name, string Format, HubFile[] Files, str
 {
     public AgentRole Role { get; init; } = AgentRole.Implementer;
     public long Bytes => Files.Sum(f => f.Size);
+    /// <summary>The GGUF weights, without an image reader that comes with them.</summary>
+    public HubFile[] Weights => Files.Where(f => f.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && !System.IO.Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)).ToArray();
     public string Quality => ModelCompatibility.QuantQuality(Name);
     public override string ToString() => Name + " · " + HubFormat.Size(Bytes) + (Quality.Length > 0 ? " · " + Quality : "");
 }
@@ -73,6 +75,52 @@ public static class HubFormat
     }
 }
 
+/// <summary>What the header of a build on Hugging Face says.</summary>
+public sealed record HubHeader(GgufHeader File, GgufTensors? Tensors, double Bytes)
+{
+    /// <summary>The estimate for this build, or for another of the same repository: the context costs the same, and the
+    /// weights follow the size.</summary>
+    public ModelMemoryProfile Profile(HubVariant variant)
+    {
+        var profile = ModelMemory.FromHeader(File, Tensors, Bytes); double size = variant.Weights.Sum(f => (double)f.Size), scale = Bytes > 0 ? size / Bytes : 1;
+        if (scale != 1)
+        {
+            // The tables in system memory may be the same in every build, so they never grow with it: the rest counts on the chip.
+            double host = profile.HostWeightBytes * Math.Min(1, scale), card = Bytes > profile.HostWeightBytes ? (size - host) / (Bytes - profile.HostWeightBytes) : scale;
+            profile = profile with { WeightBytes = profile.WeightBytes * card, HostWeightBytes = host, TiedBytes = profile.TiedBytes * card, LayerBytes = [.. profile.LayerBytes.Select(b => b * card)] };
+        }
+        double reader = variant.Files.Except(variant.Weights).Where(f => f.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)).Sum(f => (double)f.Size);
+        return reader > 0 ? profile with { ProjectorBytes = reader, ReaderSees = true, WorkspaceBytes = profile.WorkspaceBytes + reader } : profile;
+    }
+    public Mason.Code.ModelDeclaration Declared => Mason.Code.ModelDeclaration.FromFiles(File.Architecture, File.ContextLength, File.Parameters, false, File.AllTemplates);
+}
+/// <summary>A file read from the network, front to back: it knows how long the whole file is and stops at a limit.</summary>
+sealed class ForwardStream(Stream source, long length, long limit) : Stream
+{
+    readonly byte[] buffer = new byte[1 << 16]; int start, end; long position;
+    public override bool CanRead => true; public override bool CanSeek => true; public override bool CanWrite => false;
+    public override long Length => length;
+    public override long Position { get => position; set => Seek(value, SeekOrigin.Begin); }
+    bool Fill() { if (start < end) return true; start = 0; end = source.Read(buffer, 0, buffer.Length); return end > 0; }
+    public override int Read(byte[] into, int offset, int count) => Read(into.AsSpan(offset, count));
+    public override int Read(Span<byte> into)
+    {
+        if (into.Length == 0) return 0; if (position >= limit) throw new InvalidDataException("The file's header is too large to read before the download.");
+        if (!Fill()) return 0;
+        int take = Math.Min(into.Length, end - start); buffer.AsSpan(start, take).CopyTo(into); start += take; position += take; return take;
+    }
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        long to = origin switch { SeekOrigin.Begin => offset, SeekOrigin.Current => position + offset, _ => length + offset };
+        if (to < position) throw new NotSupportedException();
+        if (to > limit) throw new InvalidDataException("The file's header is too large to read before the download.");
+        while (position < to) { if (!Fill()) throw new EndOfStreamException(); int skip = (int)Math.Min(to - position, end - start); start += skip; position += skip; }
+        return position;
+    }
+    public override void Flush() { }
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] from, int offset, int count) => throw new NotSupportedException();
+}
 /// <summary>Hub metadata and HTTPS file transport. Endpoint credentials are never used here.</summary>
 public sealed class HubClient : IDisposable
 {
@@ -94,8 +142,8 @@ public sealed class HubClient : IDisposable
     }
     /// <summary>GET over HTTPS to the Hub and its CDN hosts only. <paramref name="offset"/> asks for the rest of a file
     /// (Range); <paramref name="ifRange"/> (a strong ETag from the earlier transfer) makes the server send the whole file
-    /// instead when it has changed since.</summary>
-    public async Task<HttpResponseMessage> Send(Uri uri, long offset, CancellationToken ct, string? ifRange = null)
+    /// instead when it has changed since; <paramref name="upTo"/> asks for no more than up to that byte.</summary>
+    public async Task<HttpResponseMessage> Send(Uri uri, long offset, CancellationToken ct, string? ifRange = null, long? upTo = null)
     {
         for (int redirects = 0; redirects < 6; redirects++)
         {
@@ -103,7 +151,7 @@ public sealed class HubClient : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             // Bearer tokens are only sent to the Hub, never its redirected CDN URLs.
             if (uri.Host == "huggingface.co" && token() is { Length: > 0 } secret) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
-            if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
+            if (offset > 0 || upTo != null) request.Headers.Range = new RangeHeaderValue(offset, upTo);
             if (offset > 0 && ifRange is { Length: > 2 } tag && tag.StartsWith('"') && tag.EndsWith('"')) request.Headers.IfRange = new RangeConditionHeaderValue(new EntityTagHeaderValue(tag));
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
@@ -189,6 +237,39 @@ public sealed class HubClient : IDisposable
         text = Regex.Replace(text, @"\[([^\]]+)\]\([^)]*\)", "$1");
         text = Regex.Replace(text, @"\n{3,}", "\n\n");
         return text.Trim();
+    }
+    /// <summary>The most Mason reads of a file that isn't downloaded.</summary>
+    public const long HeaderLimit = 64 * 1024 * 1024;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, HubHeader> headers = new(StringComparer.Ordinal);
+    /// <summary>The header of a GGUF build that isn't downloaded (docs/design/model-fit.md, section 9), kept while Mason is
+    /// open: a ranged request for each part, stopped as soon as the list of tensors ends.</summary>
+    public async Task<HubHeader> Header(string id, string revision, HubVariant variant, CancellationToken ct)
+    {
+        var weights = variant.Weights; if (variant.Format != "GGUF" || weights.Length is 0 or > 200) throw new InvalidDataException("This build has no GGUF file.");
+        if (weights.Any(f => f.Size <= 0)) throw new InvalidDataException("This build has an empty file.");
+        string key = id + "/" + revision + "/" + weights[0].Path;
+        if (headers.TryGetValue(key, out var known)) return known;
+        using var few = new SemaphoreSlim(4);
+        var parts = await Task.WhenAll(weights.Select(async file =>
+        {
+            await few.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                using var response = await Send(FileUrl(id, revision, file.Path), 0, timeout.Token, upTo: Math.Min(file.Size, HeaderLimit) - 1).ConfigureAwait(false);
+                await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+                using var stop = timeout.Token.Register(response.Dispose);
+                return await Task.Run(() => GgufHeader.Read(new ForwardStream(body, file.Size, HeaderLimit)), timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
+            {
+                // Stopping closes the connection under the reader, so either can come out.
+                ct.ThrowIfCancellationRequested(); throw new IOException("Hugging Face took too long to answer.");
+            }
+            finally { few.Release(); }
+        })).ConfigureAwait(false);
+        var first = parts[0]; if (first.Architecture.Length == 0) throw new InvalidDataException("The file's header couldn't be read.");
+        return headers[key] = new(first, GgufTensors.Sum(parts.Select(p => p.Tensors)), weights.Sum(f => (double)f.Size));
     }
     /// <summary>B1b: the entry's declarations before any download (GET /api/models/ID?expand[]=gguf&amp;expand[]=pipeline_tag&amp;expand[]=tags).</summary>
     public async Task<Mason.Code.ModelDeclaration> Declared(string id, CancellationToken ct)

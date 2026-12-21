@@ -289,10 +289,10 @@ final class UpdatesModelsTests: XCTestCase {
             ("general.architecture", .text("qwen3next")),
         ])
         let file = folder.appendingPathComponent("m.gguf")
-        try (header.bytes() + Data(count: 1024)).write(to: file)
+        try header.file().write(to: file)
         XCTAssertEqual(GgufArchitecture.architecture(at: file.path), "qwen3next")
         let none = folder.appendingPathComponent("none.gguf")
-        try (GgufHeader(entries: [("general.name", .text("x"))]).bytes()).write(to: none)
+        try GgufHeader(entries: [("general.name", .text("x"))]).file().write(to: none)
         XCTAssertNil(GgufArchitecture.architecture(at: none.path))
         let junk = folder.appendingPathComponent("junk.gguf")
         try Data("not a gguf at all".utf8).write(to: junk)

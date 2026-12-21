@@ -140,6 +140,8 @@ public static class ModelsPage
     /// <summary>Picks never go below Q3_K_M / IQ3_M: a model that only fits at IQ1, IQ2, Q2 or a small Q3 is left out.</summary>
     public static bool BelowPickFloor(HubVariant v) => TooSmallQuant.IsMatch(v.Name) || TooSmallQuant.IsMatch(Path.GetFileName(v.Files[0].Path));
     // mtp- files are multi-token prediction heads that ride beside a model, not models of their own.
+    /// <summary>A build that runs on its own: GGUF weights of a chat model, not a file that helps another one.</summary>
+    public static bool RunsAlone(HubVariant v) => Weights(v);
     static bool Weights(HubVariant v) => v.Bytes > 0 && v.Files.Length > 0 && v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name
         && !Companion(name) && !Regex.IsMatch(v.Files[0].Path, @"(?i)(^|/)mtp/|(^|/)(draft|eagle)|-draft");
     // Catalog estimates have no file header yet. A small chat file still needs a

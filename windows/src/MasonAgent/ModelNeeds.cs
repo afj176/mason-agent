@@ -31,7 +31,7 @@ public sealed class ModelNeedTable(IReadOnlyDictionary<string, ModelNeed> figure
     public double HostBytes(CachePlan plan, bool cpu, int tokens) => cpu ? 0 : ((At(plan.Kv, false, tokens) ?? At("f16", false, tokens))?.Host ?? 0) * 1048576;
     /// <summary>The bytes a setup takes where it runs. A packed conversation or a part of the layers that was not measured
     /// itself is worked out from the measured parts of the whole model.</summary>
-    public double? Bytes(CachePlan plan, bool cpu, int tokens, int blocks)
+    public double? Bytes(CachePlan plan, bool cpu, int tokens, int blocks, double weights = -1)
     {
         const double MiB = 1048576;
         if (cpu) return At("f16", true, tokens) is { } host ? (host.Model + host.Context + host.Compute) * MiB
@@ -43,7 +43,7 @@ public sealed class ModelNeedTable(IReadOnlyDictionary<string, ModelNeed> figure
             need = plain; packed = plan.ContextScale;
         }
         double share = plan.Layers > 0 && blocks > 0 ? Math.Min(1, (double)plan.Layers / blocks) : 1;
-        return ((need.Model + need.Context * packed) * share + need.Compute) * MiB;
+        return (need.Model * (weights >= 0 ? weights : share) + need.Context * packed * share + need.Compute) * MiB;
     }
 }
 
@@ -96,7 +96,8 @@ public static class ModelNeeds
         {
             var name = ModelNeedTable.Name(kv, cpu, tokens);
             lock (gate) if (Load(home).GetValueOrDefault(key)?.Figures.ContainsKey(name) == true || !asked.Add(key + name)) continue;
-            await running.WaitAsync(ct).ConfigureAwait(false);
+            try { await running.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { lock (gate) asked.Remove(key + name); throw; }
             try
             {
                 var (exit, text) = await EngineTool.Run(tool, Arguments(model, device, kv, cpu, tokens), EngineDevices.Libraries(server), TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);

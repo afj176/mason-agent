@@ -139,6 +139,7 @@ public sealed partial class MainWindow
     LocalModel? CardModel()
     {
         var files = ListedFiles();
+        if (HubCardModel(files) is { } listed) return listed;
         if (files.FirstOrDefault(m => m.Path.Equals(cardPath, StringComparison.OrdinalIgnoreCase)) is { } chosen) return chosen;
         if (modelServing.Starting is { } starting && ModelInUseNow() == null) return starting.Model;
         if (ModelInUseNow() is { } live) return live.Model;
@@ -195,11 +196,14 @@ public sealed partial class MainWindow
         var reason = live == null && !loading ? CantRun(m) : null;
 
         var card = Down(20);
+        var hub = HubOf(m);
         card.Children.Add(CardTop(m, name, state, others, reason));
+        if (hub is { Profile: null } && reason == null) { card.Children.Add(HubWaiting(hub)); return Panel(card, new Thickness(24, 20, 24, 20)); }
         if (reason != null)
         {
             var actions = Across(8); actions.HorizontalAlignment = HorizontalAlignment.Right;
-            if (m.Launchable && ModelPickState(m).Kind == ModelPickKind.NeedsRuntime) { var update = Act("Update llama.cpp and load", () => _ = LoadModel(m), true, 30); update.FontSize = 13; actions.Children.Add(update); }
+            if (hub != null) { var get = HubGet(hub, false); get.Width = 200; actions.Children.Add(get); }
+            else if (m.Launchable && ModelPickState(m).Kind == ModelPickKind.NeedsRuntime) { var update = Act("Update llama.cpp and load", () => _ = LoadModel(m), true, 30); update.FontSize = 13; actions.Children.Add(update); }
             card.Children.Add(Columns("* auto", 16, Wrapped(reason, 13), actions));
             return Panel(card, new Thickness(24, 20, 24, 20));
         }
@@ -234,7 +238,8 @@ public sealed partial class MainWindow
         var buttons = Down(8); buttons.Width = 200; buttons.VerticalAlignment = VerticalAlignment.Bottom;
         bool busy = modelLoad != null || testRunning != null || live != null && unloading.Contains(live.Id);
         if (loading) { var wait = Act("Loading…", () => { }, true, 34); wait.IsEnabled = false; buttons.Children.Add(Wide(wait)); }
-        foreach (var (text, main) in ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
+        if (hub != null) buttons.Children.Add(HubGet(hub, !tooBig));
+        else foreach (var (text, main) in ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
         {
             // A size that is likely to fail, or a problem to solve first, doesn't get the accent.
             var button = Wide(Act(tooBig && text == "Load model" ? "Load anyway" : text, () => Press(m, live, setup, text), main && !tooBig && problem == null, 34));
@@ -252,7 +257,7 @@ public sealed partial class MainWindow
         {
             // One memory takes all of it when the chip shares the computer's, and nothing takes a size that is too big.
             if ((tooBig || shared && ModelsCard.Shown(system)) && view.WholeGiB is { } whole) needs = whole;
-            var (weights, context) = ModelsCard.Shares(tooBig || shared ? profile : tuned, needs, setup.Context);
+            var (weights, context) = ModelsCard.Shares(tooBig || shared ? profile : tuned, needs, setup.Context, shared);
             var use = (setup.Gpu ? new MemoryUse(total, apps, weights, context, stays) : new MemoryUse(total, apps, weights, context, stays, needs)) with { AtLeast = view.AtLeast };
             var bar = Down(8, MemoryBar(use, name, chosen.Label));
             (string, double)? beside = state == ModelCardState.OtherInUse && setup.Gpu && now is { OnGpu: true } ? (others, HeldGiB(now)) : null;
@@ -278,7 +283,7 @@ public sealed partial class MainWindow
             var links = Across(20, all, custom); links.Margin = new Thickness(0, 2, 0, 0); other.Children.Add(links);
         }
         card.Children.Add(other);
-        MeasureNeeds(m, ContextSizes.Chips(sizes, best, setup.Context), sizes, setup.Context);
+        if (hub == null) MeasureNeeds(m, ContextSizes.Chips(sizes, best, setup.Context), sizes, setup.Context);
 
         // How should it fit? Only when the size in view is too big for graphics memory.
         if (placed is { Asks: true })
@@ -289,7 +294,7 @@ public sealed partial class MainWindow
             card.Children.Add(ask);
         }
 
-        card.Children.Add(Txt(ModelsCard.Remembers(name), 12, Ink.Muted));
+        card.Children.Add(Txt(hub != null ? ModelsCard.NotDownloaded : ModelsCard.Remembers(name), 12, Ink.Muted));
         if (modelNote is { } note && note.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase)) { var said = Wrapped(note.Text, 12, Ink.Warn); said.IsTextSelectionEnabled = true; card.Children.Add(said); }
         return Panel(card, new Thickness(24, 20, 24, 20));
     }
@@ -340,7 +345,7 @@ public sealed partial class MainWindow
     Grid CardTop(LocalModel m, string name, ModelCardState state, string others, string? reason)
     {
         var mark = state switch { ModelCardState.Loading => Ink.Accent, ModelCardState.InUse or ModelCardState.Changed => Ink.Good, _ => Ink.Faint };
-        string line = reason != null ? "Can’t run here" : ModelsCard.StateLine(state, others);
+        string line = HubOf(m) is { } hub ? "On Hugging Face · " + hub.Listed.Publisher : reason != null ? "Can’t run here" : ModelsCard.StateLine(state, others);
         if (state == ModelCardState.Loading && modelServing.Starting?.Percent is { } percent) line += $" · {percent}%";
         if (state is ModelCardState.InUse or ModelCardState.Changed && testingSpeed == m.Path) line += " · testing speed";
         else if (state is ModelCardState.InUse or ModelCardState.Changed && measuredSpeed.TryGetValue(m.Path, out var speed)) line += $" · {speed:0} tokens a second";
@@ -358,7 +363,7 @@ public sealed partial class MainWindow
                 can.Children.Add(Across(6, Sign(yes ? "" : "", yes ? 12 : 10, yes ? Ink.Good : Ink.Warn), Txt(text, 13, Ink.Muted)));
             if (ReadsImages(m) == false && ListedFiles().Any(x => ReadsImages(x) == true)) { var link = Link("Show ones that can", () => { }, 13); link.Click += (_, _) => OpenPicker(pick, imagesOnly: true); can.Children.Add(link); }
         }
-        else if (m.Launchable) can.Children.Add(Txt("Reading the file…", 13, Ink.Faint));
+        else if (m.Launchable && HubOf(m) == null) can.Children.Add(Txt("Reading the file…", 13, Ink.Faint));
         if (can.Children.Count > 0) left.Children.Add(can);
         left.VerticalAlignment = VerticalAlignment.Center;
         var bear = state switch
@@ -558,11 +563,13 @@ public sealed partial class MainWindow
             var name = System.Text.RegularExpressions.Regex.Replace(r.Model.Name, "(?i)-GGUF$", "");
             var words = Down(1, Across(8, Txt(name, 13, strong: true), Txt(r.Variant == null ? "" : QuickSetup.Quant(r.Variant.Name) is { Length: > 0 } q ? q : r.Variant.Name, 12, Ink.Muted, mono: true), Txt(r.Model.Publisher, 12, Ink.Faint)),
                 Across(6, Txt(r.Fit, 12, r.Good ? Ink.Good : Ink.Warn), Txt(r.Why.Length > 0 ? "· " + r.Why : "", 12, Ink.Muted)));
-            var job = r.Variant == null ? null : Queue().LastOrDefault(j => j.Repository.Equals(r.Model.Id, StringComparison.OrdinalIgnoreCase) && j.Files.Length > 0 && j.Files[0].Path == r.Variant.Files[0].Path && j.State != "Cancelled");
-            string label = r.Variant == null ? r.Repository?.Gated == true || r.Model.Gated ? "Needs access" : "" : job == null ? "Get · " + ModelsPage.Size(r.Variant.Bytes) : job.State == "Ready in library" ? "On this PC" : ModelsPage.QueueCell(job) ?? "Downloading";
+            var job = r.Variant == null ? null : JobFor(r.Model.Id, r.Variant);
+            string label = r.Variant == null ? r.Repository?.Gated == true || r.Model.Gated ? "Needs access" : "" : GetLabel(r.Variant, job);
             var get = Act(label, () => { if (label == "Needs access") { menu.Hide(); _ = HubCredentials(); } else if (r.Repository != null && r.Variant != null) GetModel(r.Repository, r.Variant); });
             get.IsEnabled = label == "Needs access" || job == null && r.Variant != null; get.Visibility = label.Length > 0 ? Visibility.Visible : Visibility.Collapsed; Accessible(get, label + ". " + name);
-            list.Children.Add(new Border { Child = Columns("* auto", 10, words, get), Padding = new Thickness(12, 0, 12, 0), Height = 50 });
+            // The row opens the model on the card; Get downloads it straight away.
+            UIElement about = r is { Repository: { } repository, Variant: { } variant } ? RowButton(words, "See " + name + ". " + r.Fit, () => { menu.Hide(); OpenHub(r.Model, repository, variant); }, false, 46, 8, 12) : Padded(words, 12, 0);
+            list.Children.Add(new Border { Child = Columns("* auto", 10, about, get), Padding = new Thickness(0, 0, 12, 0), Height = 50 });
         }
     }
     /// <summary>Searches Hugging Face and picks, for each result, the file that fits this PC best. A quant in the text ("q5_k_m") asks for that file.</summary>

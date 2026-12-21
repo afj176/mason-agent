@@ -29,7 +29,7 @@ final class CardTagTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("tiny.gguf")
-        try DeclaredNowTests.gguf([("general.architecture", "qwen2"), ("tokenizer.chat_template", "{% if tools %}{% endif %}")]).write(to: file)
+        try DeclaredNowTests.gguf([("general.architecture", "qwen2"), ("tokenizer.chat_template", "{{ message.tool_calls }}")]).write(to: file)
         let model = LocalModel(name: "tiny", path: file.path, bytes: 1, source: "test")
         let before = ModelAbilities.headerCount
         XCTAssertEqual(ModelAbilities.fromFile(model, home: folder).toolCalls, true)
@@ -38,6 +38,6 @@ final class CardTagTests: XCTestCase {
         // A changed file is read again.
         try DeclaredNowTests.gguf([("general.architecture", "qwen2"), ("tokenizer.chat_template", "{{ m.content }} plus some more text")]).write(to: file)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: file.path)
-        XCTAssertEqual(ModelAbilities.fromFile(model, home: folder).toolCalls, false)
+        XCTAssertEqual(ModelAbilities.fromFile(model, home: folder).toolCalls, nil, "a template that writes no calls doesn't say")
     }
 }

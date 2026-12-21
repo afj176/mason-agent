@@ -17,7 +17,9 @@ extension AppModel {
             save(current)
             return (said, nil)
         case "/bundle": return (try Bundles.command(rest, home: home), nil)
-        case "/generation": return (try Generation.command(rest, endpoint: endpoint, home: home), nil)
+        case "/generation":
+            let defaults: Generation.Defaults = rest.isEmpty ? await generationDefaults() : Generation.Defaults()
+            return (try Generation.command(rest, endpoint: endpoint, defaults: defaults, home: home), nil)
         case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace(path: $0.workspace) }, home: home), nil)
         default: break
         }
@@ -32,6 +34,11 @@ extension AppModel {
         case "/bg": return (try await BackgroundTasks.command(rest, workspace: (try? Workspace(path: session.listedProject)) ?? workspace, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home), nil)
         default: throw MasonError("Unknown command \(name).")
         }
+    }
+
+    /// What the model in use works with for the settings left alone.
+    func generationDefaults() async -> Generation.Defaults {
+        await Generation.defaults(for: endpoint, path: server?.modelPath)
     }
 
     /// Runs a command from a control. A problem is always shown; what the command says is shown when `show` is set.
@@ -273,6 +280,7 @@ struct LanguagesPane: View {
 struct GenerationSection: View {
     @EnvironmentObject var model: AppModel
     @State private var values: [String: Double] = [:]
+    @State private var defaults = Generation.Defaults()
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
 
@@ -282,7 +290,7 @@ struct GenerationSection: View {
                 Text("Start or choose a model first").foregroundStyle(.secondary)
             } else {
                 ForEach(Generation.fields, id: \.key) { field in
-                    LabeledContent(field.label, value: values[field.key].map { Generation.shown($0, field) } ?? "The server's default")
+                    LabeledContent(field.label, value: used(field))
                     CommandField(prompt: range(field), label: "Set") { run(field.key + " " + $0) }
                 }
                 if !values.isEmpty { Button("Use the Server's Defaults") { run("clear") } }
@@ -293,6 +301,16 @@ struct GenerationSection: View {
             Text("Kept for " + (model.endpoint.map { "\($0.model) at \($0.url)" } ?? "the model in use") + ", and sent whenever it works as the coding agent. A setting you leave alone is the server's. Top K, Min P and repeat penalty are llama.cpp's. Chats have their own options.")
         }
         .onAppear(perform: load)
+        .task(id: model.endpoint) {
+            defaults = Generation.Defaults()
+            defaults = await model.generationDefaults()
+        }
+    }
+
+    /// What was set, else what is used instead.
+    func used(_ field: Generation.Field) -> String {
+        guard let value = values[field.key] else { return defaults.shown(field) }
+        return Generation.shown(value, field)
     }
 
     func range(_ field: Generation.Field) -> String {

@@ -74,6 +74,28 @@ public sealed record CodeSampling(double? Temperature = null, double? TopP = nul
         if (MinP is { } m) options.MinP = m; if (RepeatPenalty is { } r) options.RepeatPenalty = r; if (Seed is { } s) options.Seed = s;
     }
 
+    /// <summary>What an empty setting means (docs/design/model-fit.md, section 8): the value the model's author recommends,
+    /// the one the running engine uses, or null when neither is known. The engine applies both by itself.</summary>
+    /// <param name="server">What the running engine says it uses (/props).</param>
+    /// <param name="author">What the model's file recommends.</param>
+    public static string? InForce(string key, CodeSampling? server, CodeSampling? author)
+    {
+        double? used = key == "seed" ? null : server?.Get(key), said = key == "seed" ? null : author?.Get(key);
+        return said is { } wanted && (used is not { } now || Math.Abs(now - wanted) < 1e-4) ? Shown(wanted) + " · set by the model"
+            : used is { } value ? Shown(value) + " · server default" : null;
+    }
+    /// <summary>A value worth showing. Zero is one: it turns a setting off.</summary>
+    internal static bool Plausible(double value) => value is >= 0 and <= int.MaxValue;
+    /// <summary>The sampling llama.cpp's /props says a request starts from; null when it doesn't say.</summary>
+    public static CodeSampling? FromProps(System.Text.Json.JsonElement props)
+    {
+        if (props.ValueKind != System.Text.Json.JsonValueKind.Object || !props.TryGetProperty("default_generation_settings", out var settings) || settings.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+        if (settings.TryGetProperty("params", out var inner) && inner.ValueKind == System.Text.Json.JsonValueKind.Object) settings = inner;
+        double? N(string name) => settings.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetDouble(out var d) && Plausible(d) ? d : null;
+        var read = new CodeSampling(N("temperature"), N("top_p"), N("top_k") is { } k ? (int)k : null, N("min_p"), N("repeat_penalty"));
+        return read.Empty ? null : read;
+    }
+
     public const string Help =
         "/generation                  The generation settings kept for the model in use\n" +
         "/generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (1–1000), min_p (0–1), repeat_penalty (0–2), seed\n" +
@@ -95,14 +117,14 @@ public sealed record CodeSampling(double? Temperature = null, double? TopP = nul
 
     /// <summary>The CLI's /generation for one connection: show, set or clear the sampling the app's
     /// "Coding generation" fields keep. <paramref name="save"/> receives the new settings (null for the defaults).</summary>
-    public static string Command(string rest, AiEndpointProfile profile, Action<CodeSampling?> save)
+    public static string Command(string rest, AiEndpointProfile profile, Action<CodeSampling?> save, CodeSampling? server = null, CodeSampling? author = null)
     {
         var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length > 0 && words[0].Equals("help", StringComparison.OrdinalIgnoreCase)) return Help;
         var kept = profile.Sampling ?? new CodeSampling();
         if (words.Length == 0)
             return string.Join("\n", new[] { "Generation settings for " + profile.Model + " at " + profile.Endpoint + ":" }
-                .Concat(Fields.Select(f => f.Key + "  ·  " + (kept.Get(f.Key) is { } v ? Shown(v) : "the server's default"))));
+                .Concat(Fields.Select(f => f.Key + "  ·  " + (kept.Get(f.Key) is { } v ? Shown(v) : InForce(f.Key, server, author) ?? "Model default"))));
         if (words.Length == 1 && words[0].Equals("clear", StringComparison.OrdinalIgnoreCase))
         {
             save(null);

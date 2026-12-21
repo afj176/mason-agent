@@ -496,7 +496,7 @@ public enum ContextAdvice {
         if started(previous) { return true }
         if failedAtOrBelow(tokens, record: record) { return false }
         guard profile.isUnknown else { return fit == .likelyFits }
-        return Double(PickSizing.needed(weights: Int64(profile.weightBytes), context: tokens)) <= memory.freeBytes
+        return Double(PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)) <= memory.freeBytes
     }
 
     /// The suggested size: the best fit (ContextSizes.bestFit) among `sizes` when it fits and is enough for coding;

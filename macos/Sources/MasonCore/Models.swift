@@ -18,6 +18,8 @@ public struct LocalModel: Equatable, Identifiable {
     public static let draftExplanation = "This draft model needs a matching main model for speculative decoding. Mason can't run it on its own."
     private let requiresTargetModel: Bool
     private let notChat: Bool
+    /// Why a file that was cut off, or has parts missing, can't be loaded; nil for a whole one.
+    public let incomplete: String?
     public let name: String
     public let path: String
     public let bytes: Int64
@@ -32,6 +34,7 @@ public struct LocalModel: Equatable, Identifiable {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
         let header = transformers ? nil : ModelMemory.ggufProfile(at: path)
         requiresTargetModel = header?.requiresTargetModel == true
+        incomplete = transformers ? nil : GgufFile.incomplete(path)
         // A header that names another kind of network, or a file too small to hold any weights.
         notChat = header?.notChat == true || (!transformers && bytes > 0 && bytes <= 1_000_000)
     }
@@ -57,6 +60,7 @@ public struct LocalModel: Equatable, Identifiable {
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     public var verdict: String {
         if transformers { return "Transformers weights · runs through Python with PyTorch" }
+        if let incomplete { return incomplete }
         switch role {
         case .coding: return "Runs in llama.cpp as a chat model"
         case .vision: return "Runs in llama.cpp and reads \(projector.map { ModelMemory.companion($0).vision } == false ? "audio" : "images") with its companion file"
@@ -70,7 +74,7 @@ public struct LocalModel: Equatable, Identifiable {
     /// Why Mason can't run this file by itself; nil for a model it can.
     public var cannotRun: String? {
         if startable { return nil }
-        return role == .projector ? "Lets the model beside it read images. Mason loads it with that model." : verdict
+        return incomplete ?? (role == .projector ? "Lets the model beside it read images. Mason loads it with that model." : verdict)
     }
     /// The name without its quantisation, which is shown beside it.
     public var displayName: String {
@@ -78,7 +82,7 @@ public struct LocalModel: Equatable, Identifiable {
         let trimmed = (name[..<range.lowerBound] + name[range.upperBound...].drop { "-_. ".contains($0) }).trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
         return trimmed.isEmpty ? name : trimmed
     }
-    public var startable: Bool { role == .coding || role == .vision }
+    public var startable: Bool { incomplete == nil && (role == .coding || role == .vision) }
     public var size: String { ByteText.size(bytes) }
 
     /// The Hugging Face repository the files came from, when that is known: a Mason download (Models/org--name) or
@@ -189,11 +193,18 @@ public enum ModelLibrary {
         if let known = scanned[key] { scanLock.unlock(); return known }
         scanLock.unlock()
         guard let made = make() else { return nil }
-        scanLock.lock(); scanned[key] = made; scanLock.unlock()
+        if made.transformers || GgufFile.settled(made.path) { scanLock.lock(); scanned[key] = made; scanLock.unlock() }
         return made
     }
     static func fileKey(_ path: String, _ attributes: [FileAttributeKey: Any]?) -> String {
         "\(path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+
+    /// The same for a model in several parts, so one that arrives later is seen.
+    static func partsKey(_ file: URL) -> String {
+        ModelMemory.parts(of: file).map { part in
+            fileKey(part.path, try? FileManager.default.attributesOfItem(atPath: part.resolvingSymlinksInPath().path))
+        }.joined(separator: "|")
     }
 
     /// The models in the folders: one walk of each folder finds GGUF files and Transformers folders, and a file seen
@@ -211,7 +222,7 @@ public enum ModelLibrary {
                     let real = file.resolvingSymlinksInPath()
                     let attributes = try? FileManager.default.attributesOfItem(atPath: real.path)
                     guard let size = attributes?[.size] as? NSNumber, size.int64Value > 0 else { continue }
-                    let model = remembered(fileKey(file.path, attributes) + "|" + name) {
+                    let model = remembered(partsKey(file) + "|" + name) {
                         let parts = ModelMemory.parts(of: file)
                         let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
                         var made = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
@@ -568,7 +579,7 @@ public final class ModelServer {
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
                 let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
-                server.measuredBytes = measured.map { Int64($0 * ModelMemory.gib) }
+                server.measuredBytes = measured.map { Int64(bounded: $0 * ModelMemory.gib) }
                 FitObservation.save(history, tokens: server.context, gib: measured)
                 ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measured)
                 if var declared = await ModelAbilities.fromServer(server.endpoint) {
@@ -593,6 +604,7 @@ public final class ModelServer {
 
     static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
+        if let incomplete = model.incomplete { throw MasonError(incomplete) }
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
         if model.transformers {
@@ -645,7 +657,7 @@ public final class ModelServer {
                 // Give the watcher a moment to write the server's last words, then say why it stopped.
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 // The same need and the same free memory as the Models page shows.
-                let need = ModelMemory.assess(cache.configured(ModelMemory.read(model, runtime: runtime)), memory: nil, context: tokens).lowGiB.map { Int64($0 * ModelMemory.gib) }
+                let need = ModelMemory.assess(cache.configured(ModelMemory.read(model, runtime: runtime)), memory: nil, context: tokens).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
                 throw ModelReadiness.failure(log: lastLines(of: log, count: 60), managed: managed,
                                              neededBytes: cpuOnly ? nil : need ?? MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
             }

@@ -59,11 +59,11 @@ public enum ModelAbilities {
 
     // MARK: reading declarations
 
-    /// What a Jinja chat template declares: tool calls when it refers to tools, reasoning when it has a thinking switch.
-    public static func template(_ text: String) -> (tools: Bool, reasoning: Bool) {
-        let tools = text.range(of: #"\btools\b|tool_calls|tool_call"#, options: .regularExpression) != nil
+    /// What a Jinja chat template declares: tool calls when it writes them out (ToolTemplate), reasoning when it has a
+    /// thinking switch. `tools` is nil when it doesn't say.
+    public static func template(_ text: String) -> (tools: Bool?, reasoning: Bool) {
         let reasoning = text.range(of: #"enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\]"#, options: .regularExpression) != nil
-        return (tools, reasoning)
+        return (ToolTemplate.writesTools(text) ? true : nil, reasoning)
     }
 
     /// A Hugging Face model entry with gguf, pipeline_tag and tags expanded, before anything is downloaded.
@@ -71,8 +71,8 @@ public enum ModelAbilities {
         var declared = DeclaredAbilities(source: "Hugging Face")
         let tags = object["tags"] as? [String] ?? []
         if let gguf = object["gguf"] as? [String: Any] {
-            if let total = (gguf["total"] as? NSNumber)?.int64Value, total > 0 { declared.parameters = total }
-            if let context = (gguf["context_length"] as? NSNumber)?.intValue, context > 0 { declared.contextTrain = context }
+            declared.parameters = parameterCount((gguf["total"] as? NSNumber)?.doubleValue)
+            declared.contextTrain = contextLength(gguf["context_length"])
             declared.architecture = gguf["architecture"] as? String
             if let text = gguf["chat_template"] as? String, !text.isEmpty {
                 let said = template(text)
@@ -100,6 +100,17 @@ public enum ModelAbilities {
         return AbilityGroup(source: byHub, chips: chips.isEmpty ? [notDeclared] : chips)
     }
 
+    /// A number of parameters that a model can have; nil for anything else a header or a server says.
+    static func parameterCount(_ value: Double?) -> Int64? {
+        guard let value, value >= 1, value < 1e15 else { return nil }
+        return Int64(value)
+    }
+    /// A context size that a model can have, as large as the one read from a file may be.
+    static func contextLength(_ value: Any?) -> Int? {
+        guard let value = (value as? NSNumber)?.doubleValue, value >= 1 else { return nil }
+        return Int(min(value, Double(Int32.max)))
+    }
+
     /// llama.cpp's `GET /props` and `GET /v1/models`.
     public static func parseLlamaCpp(props: Data, models: Data?) -> DeclaredAbilities? {
         guard let object = try? JSONSerialization.jsonObject(with: props) as? [String: Any] else { return nil }
@@ -116,8 +127,8 @@ public enum ModelAbilities {
         if let text = object["chat_template"] as? String, !text.isEmpty { declared.reasoning = template(text).reasoning }
         if let models, let list = try? JSONSerialization.jsonObject(with: models) as? [String: Any],
            let first = (list["data"] as? [[String: Any]])?.first, let meta = first["meta"] as? [String: Any] {
-            declared.contextTrain = (meta["n_ctx_train"] as? NSNumber)?.intValue
-            declared.parameters = (meta["n_params"] as? NSNumber)?.int64Value
+            declared.contextTrain = contextLength(meta["n_ctx_train"])
+            declared.parameters = parameterCount((meta["n_params"] as? NSNumber)?.doubleValue)
         }
         return declared
     }
@@ -131,9 +142,9 @@ public enum ModelAbilities {
         declared.reasoning = capabilities.contains("thinking")
         if declared.reasoning == true { declared.reasoningLevels = ["on"] }
         if let info = object["model_info"] as? [String: Any] {
-            declared.parameters = (info["general.parameter_count"] as? NSNumber)?.int64Value
+            declared.parameters = parameterCount((info["general.parameter_count"] as? NSNumber)?.doubleValue)
             declared.architecture = info["general.architecture"] as? String
-            if let architecture = declared.architecture { declared.contextTrain = (info[architecture + ".context_length"] as? NSNumber)?.intValue }
+            if let architecture = declared.architecture { declared.contextTrain = contextLength(info[architecture + ".context_length"]) }
         }
         return declared
     }
@@ -145,7 +156,7 @@ public enum ModelAbilities {
         var declared = DeclaredAbilities(source: "LM Studio")
         if let type = item["type"] as? String { declared.vision = type == "vlm" }
         if let capabilities = item["capabilities"] as? [String] { declared.toolCalls = capabilities.contains("tool_use") }
-        declared.contextTrain = (item["max_context_length"] as? NSNumber)?.intValue
+        declared.contextTrain = contextLength(item["max_context_length"])
         declared.architecture = item["arch"] as? String
         return declared
     }
@@ -213,19 +224,23 @@ public enum ModelAbilities {
         headerLock.lock()
         if let known = headers[stamp] { headerLock.unlock(); return known }
         headerLock.unlock()
+        let declared = declared(ModelMemory.read(model))
+        // A file that couldn't be read just now is read again the next time.
+        if model.transformers || GgufFile.settled(model.path) { headerLock.lock(); headers[stamp] = declared; headerLock.unlock() }
+        return declared
+    }
+    /// What a file's own metadata declares, for one on this Mac and one on Hugging Face alike.
+    static func declared(_ profile: ModelMemoryProfile) -> DeclaredAbilities {
         var declared = DeclaredAbilities(source: "file")
-        let profile = ModelMemory.read(model)
         if !profile.architecture.isEmpty { declared.architecture = profile.architecture }
         if profile.contextDeclared { declared.contextTrain = profile.maxContext }
-        if let count = profile.parameterCount, count > 0 { declared.parameters = Int64(count) }
+        if let count = profile.parameterCount, count > 0 { declared.parameters = parameterCount(count) }
         // The template says whether the model takes tools and reasons, before it is ever started.
         if let text = profile.chatTemplate {
             let said = template(text)
             declared.toolCalls = said.tools
             declared.reasoning = said.reasoning
-        }
-        else if profile.unknownReason == ModelMemory.unreadable { declared.unreadable = true }
-        headerLock.lock(); headers[stamp] = declared; headerLock.unlock()
+        } else if profile.unknownReason == ModelMemory.unreadable { declared.unreadable = true }
         return declared
     }
     static let headerLock = NSLock()

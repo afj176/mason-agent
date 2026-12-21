@@ -132,7 +132,7 @@ internal static class ModelFitChecks
         check(Math.Abs(ModelsCard.Shares(beside, 18000 / 1024d, 16384).Context - 2000 / 1024d) < .001, "the bar keeps the conversation's part when the file is larger than what the chip holds");
 
         // ---- a header over 16 MiB ------------------------------------------------------------------------------------
-        const string template = "{% if tools %}[AVAILABLE_TOOLS]{{ tools }}{% endif %}{{ message.reasoning_content }}";
+        const string template = "{% if tools %}[AVAILABLE_TOOLS]{{ tools }}{% endif %}{{ message.tool_calls }}{{ message.reasoning_content }}";
         string Header(string name, Action<BinaryWriter, Action<string>> more, int count)
         {
             var path = Path.Combine(root, name); using var output = new BinaryWriter(File.Create(path)); void Text(string s) { var b = Encoding.UTF8.GetBytes(s); output.Write((ulong)b.Length); output.Write(b); }
@@ -142,13 +142,13 @@ internal static class ModelFitChecks
             more(output, Text); output.Write(new byte[64]); return path;
         }
         var long16 = Header("long-header.gguf", (o, text) => { text("tokenizer.ggml.merges"); o.Write(9u); o.Write(8u); o.Write(1_200_000ul); for (int i = 0; i < 1_200_000; i++) text("merge" + (i % 90000)); text("tokenizer.chat_template"); o.Write(8u); text("plain"); text("tokenizer.chat_template.tool_use"); o.Write(8u); text(template); }, 8);
-        var clock = System.Diagnostics.Stopwatch.StartNew(); var header = GgufHeader.TryRead(long16, template: true); var took = clock.Elapsed;
+        var clock = System.Diagnostics.Stopwatch.StartNew(); var header = GgufHeader.TryRead(long16); var took = clock.Elapsed;
         check(new FileInfo(long16).Length > 17 * 1024 * 1024 && header is { ContextLength: 1048576, ChatTemplate: "plain" } && header.AllTemplates.Contains("AVAILABLE_TOOLS") && ModelDeclaration.FromTemplate(header.AllTemplates) == (true, true) && took < TimeSpan.FromSeconds(5),
             $"a {new FileInfo(long16).Length / 1048576} MiB header is read whole, with every chat template, in {took.TotalMilliseconds:0} ms");
         var memory = ModelMemory.Read(new LocalModel("m", long16, "", "GGUF", "Chat", 1, ""));
         check(memory is { Unknown: null, MaxContext: 1048576, Blocks: 32 }, "and its memory is estimated");
         var broken = Header("broken-header.gguf", (o, text) => { text("tokenizer.ggml.tokens"); o.Write(9u); o.Write(77u); o.Write(5ul); }, 9);
-        check(GgufHeader.TryRead(broken, template: true) is { Architecture: "llama", ContextLength: 1048576 } && ModelMemory.Read(new LocalModel("m", broken, "", "GGUF", "Chat", 1, "")) is { MaxContext: 1048576, Unknown: null }, "a value that can't be read doesn't take back what was read before it");
+        check(GgufHeader.TryRead(broken) is { Architecture: "llama", ContextLength: 1048576 } && ModelMemory.Read(new LocalModel("m", broken, "", "GGUF", "Chat", 1, "")) is { MaxContext: 1048576, Unknown: null }, "a value that can't be read doesn't take back what was read before it");
 
         // ---- what a file and a server declare ------------------------------------------------------------------------
         var empty = ModelDeclaration.FromLlamaCpp("""{"chat_template_caps":{"supports_tool_calls":true,"reasoning_effort_levels":[]}}""", null);
@@ -157,7 +157,7 @@ internal static class ModelFitChecks
         ModelDeclarations.Save(root, "old", new ModelDeclaration { Source = "server", ToolCalls = true, Thinks = false });
         check(ModelDeclarations.Find(root, "old")!.Thinks == null, "an answer saved by an earlier version is read the same way");
         var folder = Directory.CreateDirectory(Path.Combine(root, "transformers")).FullName; File.WriteAllText(Path.Combine(folder, "config.json"), """{"model_type":"nemotron","max_position_embeddings":262144}""");
-        File.WriteAllText(Path.Combine(folder, "tokenizer_config.json"), """{"chat_template":[{"name":"default","template":"x"},{"name":"tool_use","template":"{{ tools }} [THINK]"}]}""");
+        File.WriteAllText(Path.Combine(folder, "tokenizer_config.json"), """{"chat_template":[{"name":"default","template":"x"},{"name":"tool_use","template":"{{ m.tool_calls }} [THINK]"}]}""");
         check(ModelDeclaration.FromFolder(folder) is { ToolCalls: true, Thinks: true, TrainContext: 262144, Architecture: "nemotron" }, "a Transformers folder's templates are read too");
         File.WriteAllText(Path.Combine(folder, "config.json"), "[1]"); check(ModelDeclaration.FromFolder(folder) == null, "a malformed folder says nothing and stops nothing");
         string Companion(string name, bool sees, bool hears)

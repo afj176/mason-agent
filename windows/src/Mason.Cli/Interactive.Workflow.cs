@@ -187,6 +187,14 @@ internal sealed partial class Interactive
         if (rest.Trim().Equals("help", StringComparison.OrdinalIgnoreCase)) { Lines(CodeSampling.Help); return; }
         if (profile == null) throw new ArgumentException("No model is in use. Generation settings are kept for a connection, so start or choose one first.");
         var current = Saved().FirstOrDefault(p => p.Id == profile.Id) ?? profile;
+        // What an empty setting means: the running server's own values, and what the model's author recommends.
+        CodeSampling? server = null, author = null;
+        if (rest.Trim().Length == 0)
+        {
+            if (ModelRecords.LaunchedFile(Store.Root, current.Id) is { } file && file.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) author = GgufHeader.TryRead(file)?.Sampling;
+            try { using var client = new LocalAiClient(); using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(3)); server = Task.Run(() => client.ChatServer(current, key, ct.Token)).GetAwaiter().GetResult().Sampling; }
+            catch (Exception e) when (e is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or JsonException) { }
+        }
         Lines(CodeSampling.Command(rest, current, sampling =>
         {
             var all = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
@@ -195,7 +203,7 @@ internal sealed partial class Interactive
             all[index] = all[index] with { Sampling = sampling };
             Store.Write("ai-connections.json", all);
             profile = profile with { Sampling = sampling };
-        }));
+        }, server, author));
     }
 
     // ---- background tasks --------------------------------------------------------------------------------------

@@ -34,7 +34,11 @@ public struct CardSetup: Equatable {
             return CardSetup(context: saved.context, cpu: saved.cpu && saved.byHand == true, cache: cache == CachePlan() || cache.valid(profile.blocks) ? cache : CachePlan())
         }
         if model.transformers { return CardSetup(context: MemoryFit.transformersContext(profile)) }
-        let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
+        return placed(profile, memory: memory, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home))
+    }
+
+    /// Where Mason puts a model nothing was chosen for: its best fit, packed when only that makes it fit.
+    public static func placed(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord? = nil) -> CardSetup {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record)
         // Too big as it is: packed, when that makes the size fit.
         func over(_ kv: String) -> Bool { ModelMemory.assess(CachePlan(kv: kv).configured(profile), memory: memory, context: best.tokens).state == .tooLarge }
@@ -243,19 +247,22 @@ public struct ModelCard: Equatable {
     public var record: ModelRecord?
     /// The name of this Mac's graphics, for the placement line; empty when it is not known.
     public var graphics: String
+    /// The repository of a model that isn't downloaded; nil for one on this Mac.
+    public var repository: String?
     /// False when the model's engine can't pack the conversation (a Transformers folder).
     public var packs: Bool
 
     public init(name: String, path: String, setup: CardSetup, running: CardSetup?, inUse: (name: String, path: String?)?, loading: Bool = false,
-                memory: CardMemory, profile: ModelMemoryProfile, record: ModelRecord? = nil, graphics: String = "", packs: Bool = true) {
+                memory: CardMemory, profile: ModelMemoryProfile, record: ModelRecord? = nil, graphics: String = "", packs: Bool = true, repository: String? = nil) {
         self.name = name; self.path = path; self.setup = setup; self.running = running; self.inUse = inUse
         self.loading = loading; self.memory = memory; self.profile = profile; self.record = record; self.graphics = graphics; self.packs = packs
+        self.repository = repository
     }
 
     public static func == (a: ModelCard, b: ModelCard) -> Bool {
         a.name == b.name && a.path == b.path && a.setup == b.setup && a.running == b.running && a.inUse?.name == b.inUse?.name
             && a.inUse?.path == b.inUse?.path && a.loading == b.loading && a.memory == b.memory && a.profile == b.profile
-            && a.record == b.record && a.graphics == b.graphics && a.packs == b.packs
+            && a.record == b.record && a.graphics == b.graphics && a.packs == b.packs && a.repository == b.repository
     }
 
     public var state: CardState {
@@ -268,6 +275,7 @@ public struct ModelCard: Equatable {
     }
 
     public var stateLine: String {
+        if let repository { return HubCardWords.place(repository) }
         switch state {
         case .notLoaded(nil): return "Not loaded"
         case .notLoaded(let other?): return "Not loaded · \(other) is running"
@@ -278,8 +286,10 @@ public struct ModelCard: Equatable {
         }
     }
 
-    /// A size that nothing makes fit can still be loaded, but not with the button that invites it.
+    /// A size that nothing makes fit can still be loaded, but not with the button that invites it. A model that isn't
+    /// downloaded has nothing to load.
     public var buttons: [CardButton] {
+        if repository != nil { return [] }
         guard tooBig else { return usualButtons }
         return usualButtons.map { button in
             [.load, .switchTo, .reload].contains(button.action) ? CardButton(action: button.action, title: ModelCard.loadAnyway, primary: false) : button
@@ -297,7 +307,7 @@ public struct ModelCard: Equatable {
         }
     }
 
-    public var remembers: String { "Mason places the model for you and remembers your choice for \(name)." }
+    public var remembers: String { repository != nil ? HubCardWords.foot : "Mason places the model for you and remembers your choice for \(name)." }
 
     // MARK: the numbers
 
@@ -325,12 +335,12 @@ public struct ModelCard: Equatable {
     var viewFree: Int64 { viewMemory.free(stopping: stopping) }
 
     func need(_ context: Int, kv: String = CachePlan().kv) -> Int64? {
-        ModelMemory.assess(plan(kv), memory: nil, context: context).lowGiB.map { Int64($0 * ModelMemory.gib) }
+        ModelMemory.assess(plan(kv), memory: nil, context: context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
     /// What the model takes: measured while it runs as the card says, estimated otherwise.
     var taken: Int64? {
         if let running, running == setup, let use = memory.loaded.first(where: { $0.path == path }) { return use.bytes }
-        return ModelMemory.assess(viewProfile, memory: nil, context: setup.context).lowGiB.map { Int64($0 * ModelMemory.gib) }
+        return ModelMemory.assess(viewProfile, memory: nil, context: setup.context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
 
     // MARK: sizes
@@ -347,7 +357,7 @@ public struct ModelCard: Equatable {
     /// By how many bytes an assessed size is too big for the memory free now; nil when it is not.
     static func over(_ fit: FitAssessment) -> Int64? {
         guard fit.state == .tooLarge else { return nil }
-        return max(1, Int64(((fit.lowGiB ?? fit.weightsGiB) - (fit.freeGiB ?? 0)) * ModelMemory.gib))
+        return max(1, Int64(bounded: ((fit.lowGiB ?? fit.weightsGiB) - (fit.freeGiB ?? 0)) * ModelMemory.gib))
     }
 
     /// The fit choice as the command line prints it for a size that is too big: the packing that makes it fit, or that
@@ -467,7 +477,7 @@ public struct ModelCard: Equatable {
     /// "system memory". A size too big for the graphics says only what it takes: "164.7 GB of shared memory in all".
     var memoryLine: CardLine {
         guard let taken else {
-            return CardLine(.plain, "\(ModelsWords.gb(Int64(profile.weightBytes))) for the model. Its context is measured when it loads.")
+            return CardLine(.plain, "\(ModelsWords.gb(Int64(bounded: profile.weightBytes))) for the model. Its context is measured when it loads.")
         }
         let amount = ModelsWords.gb(taken), all = ModelsWords.gb(viewMemory.ceiling), kind = viewMemory.processor ? "system memory" : "shared memory"
         if case .tooBig = viewVerdict { return CardLine(.caution, "\(amount) of \(kind) in all") }
@@ -477,7 +487,7 @@ public struct ModelCard: Equatable {
 
     /// What a size that is too big needs: its estimate, or at least its weights when it has none.
     var needsLine: String {
-        taken.map { "Needs \(ModelsWords.gb($0))" } ?? "Needs more than \(ModelsWords.gb(Int64(profile.weightBytes)))"
+        taken.map { "Needs \(ModelsWords.gb($0))" } ?? "Needs more than \(ModelsWords.gb(Int64(bounded: profile.weightBytes)))"
     }
 
     func label(_ best: ContextSizes.Best) -> String {
@@ -535,11 +545,11 @@ public struct ModelCard: Equatable {
         if memory.others > 0 { parts.append(BarPart(kind: .others, label: "Other apps", bytes: memory.others, live: false)) }
         let live = running == setup
         if let taken {
-            let context = min(taken, Int64(viewProfile.kvBytesPerToken * Double(setup.context)))
+            let context = min(taken, Int64(bounded: viewProfile.kvBytesPerToken * Double(setup.context)))
             parts.append(BarPart(kind: .model, label: name, bytes: taken - context, live: live))
             if context > 0 { parts.append(BarPart(kind: .context, label: "\(ModelMemory.label(setup.context)) context", bytes: context, live: live)) }
         } else {
-            parts.append(BarPart(kind: .model, label: name, bytes: Int64(profile.weightBytes), live: live))
+            parts.append(BarPart(kind: .model, label: name, bytes: Int64(bounded: profile.weightBytes), live: live))
         }
         parts += others.map { BarPart(kind: .loaded, label: $0.name, bytes: $0.bytes, live: true) }
         return parts

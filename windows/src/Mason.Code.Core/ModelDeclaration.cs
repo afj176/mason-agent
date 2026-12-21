@@ -30,7 +30,7 @@ public sealed record ModelDeclaration
     /// <summary>Which version of the file reader made this; answers of an older one are read again (<see cref="ModelFileDeclarations"/>).</summary>
     public int Reader { get; init; }
     /// <summary>Raised when the reader finds more than it did: 2 reads headers over 16 MiB and every chat template.</summary>
-    public const int FileReader = 2;
+    public const int FileReader = 3;
 
     [JsonIgnore] public bool ReadsImages => Vision ?? (CompanionVision || PipelineTag is "image-text-to-text" or "video-text-to-text" or "any-to-any");
     /// <summary>Whether image input is declared at all (true or false), so "not declared" can be told apart from "text only".</summary>
@@ -232,15 +232,98 @@ public sealed record ModelDeclaration
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return null; }
     }
 
-    /// <summary>The template rule (B1b): a Jinja chat template declares tool calls when it references tools (the tools
-    /// variable, tool_calls, tool_call), and reasoning when it references enable_thinking, reasoning_effort, thinking or
+    /// <summary>The template rule (B1b): a Jinja chat template declares tool calls when it writes out the tools or a message's
+    /// tool_calls (<see cref="WritesTools"/>), and reasoning when it references enable_thinking, reasoning_effort, thinking or
     /// &lt;think&gt;, reasoning_content or [THINK]. A template that does not mention them declares nothing either way (null).</summary>
     public static (bool? Tools, bool? Thinks) FromTemplate(string? template)
     {
         if (string.IsNullOrWhiteSpace(template)) return (null, null);
-        bool tools = System.Text.RegularExpressions.Regex.IsMatch(template, @"\btools\b|\btool_calls?\b");
+        bool tools = WritesTools(template);
         bool thinks = System.Text.RegularExpressions.Regex.IsMatch(template, @"enable_thinking|reasoning_effort|thinking|<think>|reasoning_content|\[THINK\]");
         return (tools ? true : null, thinks ? true : null);
+    }
+
+    /// <summary>Whether a template writes out the tools it is given or the tool calls of a message, as llama.cpp tests by running it
+    /// (docs/design/model-fit.md, section 6). The word alone proves nothing: a template may name tools only to refuse them.</summary>
+    public static bool WritesTools(string template)
+    {
+        foreach (var code in TemplateCode(template))
+        {
+            var tag = code.TrimStart('-', '+', ' ', '\t', '\r', '\n');
+            if (System.Text.RegularExpressions.Regex.IsMatch(tag, @"^(if|elif|macro)\b|\braise_exception\s*\(")) continue;
+            foreach (System.Text.RegularExpressions.Match use in System.Text.RegularExpressions.Regex.Matches(tag, @"\b(tools|tool_calls)\b"))
+            {
+                if (!AskedOrSet(tag, use.Index, use.Index + use.Length) && !Tested(tag, PathStart(tag, use.Index))) return true;
+            }
+        }
+        return false;
+    }
+    /// <summary>The longest expression in front of a name that is looked at: a template comes from strangers.</summary>
+    const int PathLimit = 500;
+    /// <summary>The name is asked about ("is defined") or given a value ("= "), not written out.</summary>
+    static bool AskedOrSet(string code, int start, int at)
+    {
+        void Blank() { while (at < code.Length && char.IsWhiteSpace(code[at])) at++; }
+        Blank();
+        // .get('tool_calls', []): what follows is the default, not the next argument of a call.
+        if (at < code.Length && code[at] == ',' && code.AsSpan(0, start).TrimEnd().EndsWith(".get("))
+        {
+            int close = code.AsSpan(at, Math.Min(PathLimit, code.Length - at)).IndexOf(')'); if (close >= 0) at += close;
+        }
+        while (at < code.Length && code[at] is ']' or ')') at++;
+        Blank(); if (at >= code.Length) return false;
+        return code[at] == '=' ? at + 1 >= code.Length || code[at + 1] != '=' : code.AsSpan(at).StartsWith("is") && (at + 2 >= code.Length || !(char.IsLetterOrDigit(code[at + 2]) || code[at + 2] == '_'));
+    }
+    /// <summary>The expression follows if, not, and or or: it is only tested.</summary>
+    static bool Tested(string code, int at)
+    {
+        while (at > 0 && (char.IsWhiteSpace(code[at - 1]) || code[at - 1] == '(')) at--;
+        int start = at; while (start > 0 && at - start < 4 && (char.IsLetterOrDigit(code[start - 1]) || code[start - 1] == '_')) start--;
+        return code[start..at] is "if" or "not" or "and" or "or";
+    }
+    /// <summary>Where "messages[i - 1].tool_calls", "m[tool_calls" or "m.get(tool_calls" begins.</summary>
+    static int PathStart(string code, int at)
+    {
+        int floor = Math.Max(0, at - PathLimit);
+        while (at > floor)
+        {
+            char c = code[at - 1];
+            if (char.IsLetterOrDigit(c) || c is '_' or '.' or '[' || c == '(' && code.AsSpan(0, at - 1).EndsWith(".get")) { at--; continue; }
+            if (c is not (']' or ')')) break;
+            int depth = 0, open = at - 1;
+            for (; open >= floor; open--) { if (code[open] is ']' or ')') depth++; else if (code[open] is '[' or '(' && --depth == 0) break; }
+            if (open < floor) break;
+            at = open;
+        }
+        return at;
+    }
+    /// <summary>The code of a template's {{ }} and {% %} tags, without the inside of quotes, except a name used to look
+    /// something up: ['tool_calls'] or .get('tool_calls').</summary>
+    static IEnumerable<string> TemplateCode(string template)
+    {
+        for (int at = 0; at < template.Length && (at = template.IndexOf('{', at)) >= 0 && at + 1 < template.Length;)
+        {
+            char kind = template[at + 1];
+            if (kind == '#') { int end = template.IndexOf("#}", at + 2, StringComparison.Ordinal); if (end < 0) yield break; at = end + 2; continue; }
+            if (kind is not ('{' or '%')) { at++; continue; }
+            var code = new System.Text.StringBuilder(); string close = kind == '{' ? "}}" : "%}"; at += 2; int braces = 0, solid = 0;
+            while (at < template.Length)
+            {
+                char c = template[at];
+                if (c is '\'' or '"')
+                {
+                    int end = at + 1; while (end < template.Length && template[end] != c) end += template[end] == '\\' ? 2 : 1;
+                    var text = template[(at + 1)..Math.Min(end, template.Length)];
+                    bool lookup = solid > 0 && code[solid - 1] == '[' || solid > 4 && code.ToString(solid - 5, 5) == ".get(";
+                    code.Append(lookup ? text : " "); if (lookup) solid = code.Length;
+                    at = end + 1; continue;
+                }
+                if (braces == 0 && string.CompareOrdinal(template, at, close, 0, 2) == 0) { at += 2; break; }
+                if (c == '{') braces++; else if (c == '}' && braces > 0) braces--;
+                code.Append(c); at++; if (!char.IsWhiteSpace(c)) solid = code.Length;
+            }
+            yield return code.ToString();
+        }
     }
 
     /// <summary>A Hugging Face entry (GET /api/models/ID?expand[]=gguf&amp;expand[]=pipeline_tag&amp;expand[]=tags, or a list

@@ -42,6 +42,88 @@ struct ModelCardView: View {
     }
 }
 
+/// A model on Hugging Face on the same card, before anything is downloaded: what its file says, and Get. While the
+/// file is read, and when it can't be, there is only the name, Get and why.
+struct HubCardView: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    let pick: HubPick
+
+    var note: String { page.hubFailed.contains(pick.key) ? HubCardWords.failed : HubCardWords.reading }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HubCardHead(page: page, pick: pick)
+            if let card = model.hubCard(pick) {
+                HubCardFacts(page: page, pick: pick, card: card)
+            } else {
+                HStack(spacing: 28) {
+                    Text(note).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HubGetButton(page: page, row: pick.row, large: true)
+                }
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 20)
+        .modelsCard(radius: 12)
+        .task(id: pick.key + "|" + String(page.hubAttempt)) { await model.readHub(pick) }
+    }
+}
+
+struct HubCardHead: View {
+    @ObservedObject var page: ModelsPage
+    let pick: HubPick
+
+    var facts: String {
+        let size = ModelsWords.gb(pick.build.bytes)
+        return pick.build.variant.isEmpty ? size : pick.build.variant + " · " + size
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(HubCardWords.place(pick.repository.id)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.muted).lineLimit(1)
+                CardName(page: page, name: pick.row.name)
+                Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
+                if let file = page.hubFiles[pick.key] {
+                    CardAbilities(page: page, marks: AbilityMarks.of(file.declared)).padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            PoseImage(pose: .chooseModel, height: 93)
+        }
+    }
+}
+
+/// The size in view, the bar, the other sizes and the fit question, as for a model on this Mac.
+struct HubCardFacts: View {
+    @ObservedObject var page: ModelsPage
+    let pick: HubPick
+    let card: ModelCard
+
+    var body: some View {
+        let sizes = card.sizeView
+        HStack(alignment: .bottom, spacing: 28) {
+            CardSizeInView(sizes: sizes)
+            HubGetButton(page: page, row: pick.row, large: true)
+        }
+        CardMemoryBar(card: card)
+        CardOtherSizes(card: card, sizes: sizes, pick: { tokens in page.change(pick.key, to: card.choosing(tokens)) },
+                       custom: { text in useCustom(text) })
+        if let question = sizes.question {
+            CardFitQuestion(question: question) { kv in page.change(pick.key, to: card.answering(kv)) }
+        }
+        CardFoot(page: page, card: card)
+    }
+
+    func useCustom(_ text: String) -> String? {
+        let asked = card.custom(text)
+        guard let setup = asked.setup else { return asked.problem ?? ContextSizes.howToType }
+        page.change(pick.key, to: setup)
+        return nil
+    }
+}
+
 // MARK: the model
 
 /// The state, the name that opens the list, what the model can do, and the bear.
@@ -80,41 +162,9 @@ struct CardHead: View {
         }
     }
 
-    var name: some View {
-        Button { page.imagesOnly = false; page.picking = true } label: {
-            HStack(spacing: 10) {
-                Text(card.name).font(Brand.display(24, weight: .bold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 2)
-            .background(Brand.selected, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.seam))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .disabled(page.testing != nil)
-        .help("Choose another model")
-        .accessibilityLabel("Model: \(card.name). Choose another model")
-        .popover(isPresented: $page.picking, arrowEdge: .bottom) { ModelsPicker(page: page).environmentObject(model) }
-        .padding(.leading, -10)
-    }
+    var name: some View { CardName(page: page, name: card.name) }
 
-    var abilities: some View {
-        let marks = AbilityMarks.of(model.fileDeclarations[item.path])
-        return HStack(spacing: 16) {
-            ForEach(marks, id: \.text) { mark in
-                HStack(spacing: 6) {
-                    Image(systemName: mark.has ? "checkmark" : "xmark").font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(mark.has ? Brand.success : Brand.caution)
-                    Text(mark.text).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
-                    if mark.findsOthers {
-                        Button(AbilityMarks.showOthers) { page.showImageModels() }.buttonStyle(LinkButtonStyle(size: Size.ui))
-                    }
-                }
-                .fixedSize()
-            }
-        }
-    }
+    var abilities: some View { CardAbilities(page: page, marks: AbilityMarks.of(model.fileDeclarations[item.path])) }
 
     /// A model this llama.cpp can't load yet, and the way forward.
     @ViewBuilder var runtimeNeed: some View {
@@ -137,6 +187,54 @@ struct CardHead: View {
         case .loading: PoseImage(pose: .loadingModel, height: 82)
         case .inUse: PoseImage(pose: .running, height: 82)
         case .notLoaded, .loaded: PoseImage(pose: .chooseModel, height: 93)
+        }
+    }
+}
+
+/// The name of the model on the card, which opens the list.
+struct CardName: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    let name: String
+
+    var body: some View {
+        Button { page.imagesOnly = false; page.picking = true } label: {
+            HStack(spacing: 10) {
+                Text(name).font(Brand.display(24, weight: .bold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.muted)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 2)
+            .background(Brand.selected, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.seam))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .disabled(page.testing != nil)
+        .help("Choose another model")
+        .accessibilityLabel("Model: \(name). Choose another model")
+        .popover(isPresented: $page.picking, arrowEdge: .bottom) { ModelsPicker(page: page).environmentObject(model) }
+        .padding(.leading, -10)
+    }
+}
+
+/// What the model can do: a tick or a cross for each.
+struct CardAbilities: View {
+    @ObservedObject var page: ModelsPage
+    let marks: [AbilityMark]
+
+    var body: some View {
+        HStack(spacing: 16) {
+            ForEach(marks, id: \.text) { mark in
+                HStack(spacing: 6) {
+                    Image(systemName: mark.has ? "checkmark" : "xmark").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(mark.has ? Brand.success : Brand.caution)
+                    Text(mark.text).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                    if mark.findsOthers {
+                        Button(AbilityMarks.showOthers) { page.showImageModels() }.buttonStyle(LinkButtonStyle(size: Size.ui))
+                    }
+                }
+                .fixedSize()
+            }
         }
     }
 }

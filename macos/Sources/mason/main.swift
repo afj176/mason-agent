@@ -1137,7 +1137,8 @@ final class CLI: ModelSelection {
             }
             for line in try ProjectNotes.command(arguments, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/generation":
-            for line in try Generation.command(rest, endpoint: endpoint).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            let defaults = rest.isEmpty ? await Generation.defaults(for: endpoint, path: server?.modelPath) : Generation.Defaults()
+            for line in try Generation.command(rest, endpoint: endpoint, defaults: defaults).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/policy":
             for line in try Policies.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/search":
@@ -2326,9 +2327,27 @@ final class CLI: ModelSelection {
                 let group = ModelAbilities.hubGroup(declared)
                 Term.line("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
             }
+            // The header of the suggested build rates every build: the context costs the same for all of them.
+            var read: HubFile?
+            if let suggested = best ?? repository.builds.first(where: { !$0.isProjector && !$0.helpsAnother }) {
+                read = try await busy(HubCardWords.reading) { _ in
+                    do { return try await HubFile.read(suggested, in: repository) } catch is CancellationError { throw CancellationError() } catch { return nil }
+                }
+                if read == nil { Term.line(Term.paint(Term.dim, "  " + HubCardWords.failed)) }
+            }
+            let reading = MemoryReading.now()
+            func rated(_ build: HubBuild) -> String {
+                if build.isProjector { return Term.paint(Term.dim, "vision companion file") }
+                if build.helpsAnother { return Term.paint(Term.dim, "helps another model") }
+                guard let read, !read.profile.isUnknown else {
+                    let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
+                    return Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
+                }
+                let fit = ContextFit.of(read.profile(for: build), memory: reading)
+                return Term.paint(fit.tone == .fits ? Term.green : Term.yellow, fit.text)
+            }
             for (index, build) in repository.builds.prefix(40).enumerated() {
-                let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
-                let fit = build.isProjector ? Term.paint(Term.dim, "vision companion file") : Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
+                let fit = rated(build)
                 Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.clip(build.file, 46).padding(toLength: 46, withPad: " ", startingAt: 0)) \(Term.paint(Term.dim, ByteText.size(build.bytes).padding(toLength: 12, withPad: " ", startingAt: 0))) \(fit)\(build == best ? Term.paint(Term.accent, "  ← suggested") : "")")
             }
             Term.line(Term.paint(Term.dim, "  Download one with /models download \(repository.id) NUMBER."))

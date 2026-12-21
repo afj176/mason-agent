@@ -1210,6 +1210,7 @@ final class AppModel: ObservableObject {
     func pick(_ model: LocalModel) {
         guard modelsPage.testing == nil else { notice = "Cancel the coding test before switching models."; return }
         modelsPage.selected = nil
+        modelsPage.hubPick = nil
         if let running = loaded.file(model.path), running.isRunning {
             use(running.endpoint, name: model.displayName)
             refreshRows()

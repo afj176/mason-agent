@@ -20,7 +20,14 @@ public struct CachePlan: Equatable, Codable, Sendable {
         return p
     }
     public func detail(_ p: ModelMemoryProfile) -> String {
-        var text = "KV \(kv) / " + (layers < 0 ? "all layers" : "\(layers)/\(p.blocks) GPU layers, shared memory")
+        var place = "all layers"
+        if layers >= 0 {
+            place = "\(layers)/\(p.blocks) GPU layers"
+            // Layers aren't all the same size, so the part is what these layers weigh.
+            if let chip = p.chipBytes(layers: layers) { place += " with \(ModelMemory.one(chip / ModelMemory.gib)) of \(ModelMemory.one(p.weightBytes / ModelMemory.gib)) GiB of the weights" }
+            place += ", shared memory"
+        }
+        var text = "KV \(kv) / " + place
         if p.projectorBytes > 0 { text += " / projector \(ModelMemory.one(p.projectorBytes/ModelMemory.gib)) GiB" }
         if p.experts { text += " / all expert weights counted" }
         return text

@@ -134,8 +134,8 @@ public static class ModelsCard
         var after = devices.Where(d => d is { TotalMiB: > 0, UsedMiB: not null }).Select(d =>
         {
             double apps = Math.Max(0, d.UsedMiB!.Value - On(loaded, d) * 1024), used = Math.Min(d.TotalMiB!.Value, apps + On(stays, d) * 1024);
-            // What the BIOS set aside for the chip fills with the models on it first.
-            return d with { AppsMiB = apps, UsedMiB = used, FreeMiB = d.TotalMiB - used, SetAsideMiB = Math.Max(0, d.SetAsideMiB - On(stays, d, true) * 1024) };
+            // What the BIOS set aside for the chip fills first, with other apps and the models on it.
+            return d with { AppsMiB = apps, UsedMiB = used, FreeMiB = d.TotalMiB - used, SetAsideMiB = Math.Max(0, d.SetAsideMiB - apps - On(stays, d, true) * 1024) };
         }).ToArray();
         // Models that leave the processor or a shared chip give system memory back.
         double Shares(IReadOnlyList<HeldMemory> held) => held.Where(h => h.Processor).Sum(h => h.GiB) + devices.Where(d => d.Shared).Sum(d => Math.Max(0, On(held, d, true) - d.SetAsideMiB / 1024));
@@ -310,6 +310,13 @@ public static class ModelsCard
         return tile.OverGiB is not { } over ? (Unchecked, false) : ((over > 0 ? "Spills at " : "Just fits at ") + tile.Label, false);
     }
 
+    /// <summary>The same words for a build that isn't on this PC, from its header.</summary>
+    public static (string Text, bool Good) Rate(ModelMemoryProfile profile, GpuSample? sample)
+    {
+        var room = Room(sample, [], [], profile);
+        return Short(Tiles(profile, Tuned(profile, new(0, true, new())), room, _ => null, systemFreeGiB: room?.SystemFreeGiB));
+    }
+
     /// <summary>The one line under a size, the same on a chip, in All sizes, in the Files page and in the terminal: "Best fit",
     /// "Ran here before", "Short chats only", "Fits", "Slower: 1.3 GB too big" or "Most this model holds" (the last
     /// size, when it is shown as the most and not as the size after the best fit).</summary>
@@ -356,7 +363,7 @@ public static class ModelsCard
         double over = need - free;
         // The lower estimate fits (a size that just fits too): wholly on the card, no question.
         if (over <= 0 || ran) return new(whole, Math.Min(0, over), 0, null);
-        double? Need(CachePlan plan) { try { return ModelMemory.Assess(plan.Apply(profile), null, tokens).LowGiB; } catch (ArgumentException) { return null; } }
+        double? Need(CachePlan plan) { try { return ModelMemory.Assess(plan.Apply(profile), room, tokens).LowGiB; } catch (ArgumentException) { return null; } }
         string? pack = gguf && fit.Estimated ? CachePlan.Formats.Skip(1).FirstOrDefault(kv => Need(new(kv)) <= free) : null;
         // In system memory: the most layers that fit stay on the card. A file Mason can't split stays whole and the
         // driver moves what doesn't fit.
@@ -364,14 +371,16 @@ public static class ModelsCard
         if (gguf && !rough && profile.Blocks > 1)
         {
             // Not even one layer fits beside what the card already holds: it runs on the processor.
-            system = new(whole with { Gpu = false }, over, need, pack) { MoveGiB = need };
-            for (int layers = profile.Blocks - 1; layers >= 1; layers--)
+            double all = ProcessorNeed(profile, tokens) ?? need;
+            system = new(whole with { Gpu = false }, over, all, pack) { MoveGiB = all };
+            for (int layers = profile.Blocks - 1; profile.Splits && layers >= 1; layers--)
                 if (Need(new("f16", layers)) is { } part && part <= free) { system = new(whole with { Cache = new("f16", layers) }, over, need - part, pack) { MoveGiB = need - part }; break; }
         }
         // System memory is checked too: when it can't take the overflow, packing is the only answer, if it helps. A shared
         // chip's memory is system memory, so there the whole model has to fit in it (and in what the BIOS set aside).
-        bool shared = Shared(room);
-        if (systemFreeGiB is { } spare && (shared ? need > spare + Chip(room)!.SetAsideMiB / 1024 : system.MoveGiB > spare))
+        // The tables that always stay in system memory need room beside the layers that go there.
+        bool shared = Shared(room); double beside = system.Setup.Gpu ? system.MoveGiB + profile.HostWeightBytes / ModelsPage.GiB : system.MoveGiB;
+        if (systemFreeGiB is { } spare && (shared ? need > spare + Chip(room)!.SetAsideMiB / 1024 : beside > spare))
             return pack != null ? new(whole with { Cache = new(pack) }, over, 0, pack) { MoveGiB = system.MoveGiB, PackOnly = true } : system with { TooBig = true };
         return choice == FitChoice.Pack && pack != null ? new(whole with { Cache = new(pack) }, over, 0, pack) { MoveGiB = system.MoveGiB } : system;
     }
@@ -502,6 +511,7 @@ public static class ModelsCard
         ("Needs " + ModelsPage.Gb(needGiB), "This computer has " + ModelsPage.Gb(freeGiB) + " free for a model", "It is likely to fail or stop responding if you load it");
     /// <summary>What is free for a model on this computer: the shared memory, or the card's and the system's together.</summary>
     public static double FreeForModel(GpuSample? room) => (room?.SystemFreeGiB ?? 0) + (Chip(room) is { } chip ? chip.Shared ? chip.SetAsideMiB / 1024 : (chip.FreeMiB ?? 0) / 1024 : 0);
+    public const string NotDownloaded = "Worked out from the file on Hugging Face. Nothing is downloaded yet.";
     public static string Remembers(string name) => $"Mason places the model for you and remembers your choice for {name}.";
 
     // ---- the memory bar's sentence ---------------------------------------------------------------------------------
@@ -533,7 +543,7 @@ public static class ModelsCard
     }
 
     /// <summary>The model and context shares of a size, from the profile the settings produce.</summary>
-    public static (double Model, double Context) Shares(ModelMemoryProfile? tuned, double needGiB, int tokens)
+    public static (double Model, double Context) Shares(ModelMemoryProfile? tuned, double needGiB, int tokens, bool shared = false)
     {
         if (tuned is { OnProcessor: false } && (tuned.Exact?.At(tuned.Plan.Kv, false, tokens) ?? tuned.Exact?.At("f16", false, tokens)) is { } parts)
         {
@@ -541,7 +551,7 @@ public static class ModelsCard
             double context = Math.Min(needGiB, (parts.Context * part + parts.Compute) / 1024);
             return (needGiB - context, context);
         }
-        double model = Math.Min(needGiB, (tuned?.WeightBytes ?? 0) / ModelsPage.GiB);
+        double model = Math.Min(needGiB, (tuned == null ? 0 : ModelMemory.WeightsAt(tuned, shared)) / ModelsPage.GiB);
         return (model, needGiB - model);
     }
 

@@ -87,6 +87,27 @@ part from the same memory, so it is added there. Some models keep over 10 GB of 
   starts still come first.
 - Without the tool, or for a model that isn't downloaded, the header estimate stays.
 
+### The estimate, until there is a figure
+
+The estimate adds up the file's own list of tensors (section 6) instead of taking the file's size for all of it:
+
+- **Tables that stay in system memory.** llama.cpp always keeps `token_embd`, `per_layer_token_embd`, `position_embd` and
+  `token_types` on the processor, however many layers go to the chip. They are not counted against a card with its own
+  memory. A chip that shares the computer's memory has them counted, as with `Host` above. On the processor they count.
+  Qwen4 35B A3B has an 11 GB one: the old estimate put it on the card.
+- **A shared output table.** A file without `output.weight` uses `token_embd` for its output too, and llama.cpp puts a copy
+  of it on the chip. That copy is counted.
+- **Layers are not all the same size.** With `-ngl N` the last N-1 layers and the output go to the chip, so a part of the
+  model weighs what those layers weigh, for the estimate and for a figure from llama.cpp alike.
+- **Prediction layers are not loaded.** The last `nextn_predict_layers` blocks are for speculative decoding, which Mason
+  doesn't use. llama.cpp leaves their weights out, so they weigh nothing, though `-ngl` still counts them.
+- **A looped model is never split.** One whose header has `loop.count` above 1 runs some of its layers several times.
+  Splitting it makes the engine's working memory larger than the model (17 GB for Inkling 2 Mini), so it goes wholly on
+  the chip, packed if that helps, or on the processor.
+- The weights are then known, not guessed, so the high estimate adds 2% to them instead of 12%. The context and working
+  memory keep their margins.
+- A file whose list can't be read is estimated from its size, as before.
+
 ## 4. Where it is placed
 
 | The size | Label | Chip | Placement line |
@@ -138,6 +159,22 @@ made the file unreadable, so Mason lost its 1M context, its tool calling and its
   leaves what the file declared. An answer saved by an earlier version is read the same way.
 - **The companion file says what it reads**: `clip.has_vision_encoder` and `clip.has_audio_encoder` in its header. A file
   that has only an audio encoder reads audio, not images. One that says neither reads images, as before.
+- **One reader.** Each platform has one GGUF reader. It reads the whole header once for each version of a file (path, size
+  and time) and every screen takes its facts from that reading: the scan, the estimate, what the model can do, the
+  template and the recommended settings.
+- **The list of tensors** follows the metadata: name, shape, type and offset of each. A tensor's size is the distance to the
+  next offset; the last one's comes from its shape and type. Every part of a split file has its own list, and they are added.
+- **A file that was cut off says so.** The data starts at the first multiple of `general.alignment` (32 when absent) after
+  the list. A file that ends before its last tensor does, or inside the header, is incomplete: "This file is incomplete:
+  12.3 of 17.6 GB is here. Download it again." (without the numbers when the list itself is cut). It is listed and can't be
+  loaded, like a split file with parts missing. A last tensor of an unknown type is only checked by its offset, so a new
+  format is never called incomplete by mistake.
+- **Calling tools** is declared by a template that *writes out* the `tools` it is given or a message's `tool_calls`.
+  llama.cpp tests the same by running the template; the word alone proves nothing, because a template may name tools only to refuse them. Mason reads
+  the code in `{{ }}` and `{% %}` (not comments, not plain text, not the inside of quotes, except a name in `['tool_calls']`
+  or `.get('tool_calls')`). A use counts unless the tag is an `if`, `elif` or `macro`, the tag calls `raise_exception`, the
+  name comes after `if`, `not`, `and` or `or`, or it is followed by `is` or by a single `=`. A template with no such use doesn't say. The
+  running engine's answer still replaces this.
 - What a file declared is saved between runs. A file that was saved without its template by an earlier version is read again.
 - **"Doesn't say" is only for a file that was read and is silent.** A file Mason couldn't read says "Couldn't read what it
   can do", and the running engine's answer (`chat_template_caps`) replaces it after the first load.
@@ -147,3 +184,43 @@ made the file unreadable, so Mason lost its 1M context, its tool calling and its
 1M is an ordinary size. It is offered whenever the model declares it, is the best fit when it fits, and carries no warning
 or question of its own. A load may take five minutes and one more for every 5 GB of the file, so a large model on a slow
 disk is not stopped while it is still loading.
+
+## 8. Recommended settings
+
+Many files carry the settings their authors recommend: `general.sampling.temp`, `top_k`, `top_p`, `min_p` and
+`penalty_repeat`. llama.cpp starts every request from them and changes only what the request sends. Mason sends only what
+the user set, so they already apply. They were never shown.
+
+Wherever the settings can be changed (the chat's options, a connection's coding settings, `/generation`), an empty field
+says what is used instead of "Model default":
+
+| Known | Shown |
+| --- | --- |
+| The file recommends it, and the running engine uses the same or isn't running | `0.005 · set by the model` |
+| The running engine says what it uses (`/props`, `default_generation_settings.params`) | `0.8 · server default` |
+| Neither | Model default |
+
+Mason doesn't copy the values into the settings: a field stays empty until the user types in it, and a new version of the
+file brings its own.
+
+## 9. Models that aren't downloaded
+
+Picking a Hugging Face result (not its Get button) opens it on the same card as a model on this computer, before anything
+is downloaded.
+
+- Mason reads only the header of the file that fits best, or the one the search asked for: a ranged request that stops when the list of tensors ends, at most
+  64 MiB for each part. It goes through the same Hub client as downloads, with the same hosts, token rule and generic
+  client name. Nothing is read for results that are only listed.
+- The same reader and the same estimate give the card its abilities, sizes, bar and answers. A file for its images
+  (`mmproj`) counts by its size.
+- The line above the name is "On Hugging Face · PUBLISHER". The button is "Get · 17.6 GB", then the download's own
+  words. There is nothing to load, so the other buttons are not there. The last line is "Worked out from the file on Hugging Face. Nothing is
+  downloaded yet."
+- While it reads, the card shows the name and "Reading the file on Hugging Face…"; Get already works. If it can't be read:
+  "Mason couldn't read the file on Hugging Face. It checks the model after the download."
+- When the download is in the library, the card shows the file on this computer.
+- What was read is kept while Mason is open.
+- `/models download OWNER/NAME` reads the header of the suggested build and rates every build of that repository with it:
+  the context costs the same for all, and the weights follow each build's size. The tables in system memory
+  don't grow with a larger build, so the difference counts on the chip. Files that only help another model say "helps another
+  model".

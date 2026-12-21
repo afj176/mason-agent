@@ -25,7 +25,7 @@ if (args.Length == 2 && args[0] == "--audit-checks")
     return;
 }
 if(args.Length==2 && args[0]=="--live-run-checks"){var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);int count=0;await LiveRunChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" live run checks passed.");return;}
-if(args.Length==2 && args[0]=="--model-fit-checks"){var area=Directory.CreateDirectory(Path.GetFullPath(args[1])).FullName;int count=0;void Say(bool passed,string name){if(passed)count++;else{Console.WriteLine("FAIL "+name);Environment.ExitCode=1;}}ModelFitChecks.Run(area,Say);ModelsPageChecks.Run(area,Say);ModelAbilityChecks.Run(area,Say);ModelLadderChecks.Run(Directory.CreateDirectory(Path.Combine(area,"ladder")).FullName,Say);Console.WriteLine(count+" model fit checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-fit-checks"){var area=Directory.CreateDirectory(Path.GetFullPath(args[1])).FullName;int count=0;void Say(bool passed,string name){if(passed)count++;else{Console.WriteLine("FAIL "+name);Environment.ExitCode=1;}}ModelFitChecks.Run(area,Say);ModelHeaderChecks.Run(area,Say);ModelsPageChecks.Run(area,Say);ModelAbilityChecks.Run(area,Say);ModelLadderChecks.Run(Directory.CreateDirectory(Path.Combine(area,"ladder")).FullName,Say);Console.WriteLine(count+" model fit checks passed.");return;}
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
@@ -495,7 +495,7 @@ try
     FileMentionChecks.Run(Check);
     ModelAbilityChecks.Run(root, Check);
     ModelsPageChecks.Run(root, Check);
-    ModelFitChecks.Run(root, Check);
+    ModelFitChecks.Run(root, Check);ModelHeaderChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);

@@ -37,7 +37,7 @@ public static class ModelAbilities
         if (model.Format == "GGUF" && File.Exists(model.Path))
         {
             // The header (with its chat template) is read once per file version; never call this on the UI thread.
-            var header = ModelFileDeclarations.Get(Store.Root, model.Path, path => GgufHeader.TryRead(path, template: true) is { } h ? ModelDeclaration.FromFiles(h.Architecture, h.ContextLength, h.Parameters, false, h.AllTemplates) : null);
+            var header = ModelFileDeclarations.Get(Store.Root, model.Path, path => GgufHeader.TryRead(path) is { } h ? ModelDeclaration.FromFiles(h.Architecture, h.ContextLength, h.Parameters, false, h.AllTemplates) : null);
             (bool Images, bool Audio) companion = default;
             try { if (model.Task == "Chat" && ModelServing.Projector(model.Path) is { } projector) companion = ModelProjector.Reads(projector); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             // A header that can't be read is not a model that says nothing.

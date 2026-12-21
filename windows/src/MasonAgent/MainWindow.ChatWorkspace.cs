@@ -164,20 +164,21 @@ public sealed partial class MainWindow
             else budgetStatus.Text = (serverInfo?.DecoderContext is int decoder ? $"Automatic output · up to {decoder:N0} tokens in the separate decoder window" : "Automatic output · uses remaining context at Send") + (serverInfo?.Reasoning == true ? $" · {conversation.Generation.AnswerReservePercent}% answer headroom; unused reasoning space stays available" : "");
         }
         var numeric = new List<(NumberBox Box, Func<ChatGenerationOptions,double?> Read, Action<ChatGenerationOptions,double?> Write, bool Llama)>();
-        NumberBox Sampling(string label, double minimum, double maximum, double step, Func<ChatGenerationOptions,double?> read, Action<ChatGenerationOptions,double?> write, bool llama = false)
+        var defaults = new List<(NumberBox Box, string Key)>();
+        NumberBox Sampling(string label, double minimum, double maximum, double step, Func<ChatGenerationOptions,double?> read, Action<ChatGenerationOptions,double?> write, bool llama = false, string key = "")
         {
             var box = new NumberBox { Header = label, PlaceholderText = "Model default", Minimum = minimum, Maximum = maximum, SmallChange = step, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
-            numeric.Add((box, read, write, llama));
+            numeric.Add((box, read, write, llama)); if (key.Length > 0) defaults.Add((box, key));
             box.ValueChanged += (_, _) => { if (!loading) { write(conversation.Generation, double.IsNaN(box.Value) ? null : box.Value); SaveSoon(); } };
             return box;
         }
-        var sampling = Stack(Text("Blank fields use the model's server defaults.", 12),
-            Sampling("Temperature",0,2,.1,g=>g.Temperature,(g,v)=>g.Temperature=v),
-            Sampling("Top P",0,1,.05,g=>g.TopP,(g,v)=>g.TopP=v),
-            Sampling("Top K",0,int.MaxValue,1,g=>g.TopK,(g,v)=>g.TopK=v.HasValue?(int)v:null,true),
-            Sampling("Min P",0,1,.01,g=>g.MinP,(g,v)=>g.MinP=v,true),
+        var sampling = Stack(Text("An empty field uses the value it shows.", 12),
+            Sampling("Temperature",0,2,.1,g=>g.Temperature,(g,v)=>g.Temperature=v,key:"temperature"),
+            Sampling("Top P",0,1,.05,g=>g.TopP,(g,v)=>g.TopP=v,key:"top_p"),
+            Sampling("Top K",0,int.MaxValue,1,g=>g.TopK,(g,v)=>g.TopK=v.HasValue?(int)v:null,true,"top_k"),
+            Sampling("Min P",0,1,.01,g=>g.MinP,(g,v)=>g.MinP=v,true,"min_p"),
             Sampling("Typical P",0,1,.05,g=>g.TypicalP,(g,v)=>g.TypicalP=v,true),
-            Sampling("Repeat penalty",0,2,.05,g=>g.RepeatPenalty,(g,v)=>g.RepeatPenalty=v,true),
+            Sampling("Repeat penalty",0,2,.05,g=>g.RepeatPenalty,(g,v)=>g.RepeatPenalty=v,true,"repeat_penalty"),
             Sampling("Presence penalty",-2,2,.1,g=>g.PresencePenalty,(g,v)=>g.PresencePenalty=v),
             Sampling("Frequency penalty",-2,2,.1,g=>g.FrequencyPenalty,(g,v)=>g.FrequencyPenalty=v),
             Sampling("Seed · -1 for random",-1,int.MaxValue,1,g=>g.Seed,(g,v)=>g.Seed=v.HasValue?(int)v:null));
@@ -279,12 +280,15 @@ public sealed partial class MainWindow
             usageTimer.Stop(); usageCancellation?.Cancel(); usageGeneration++; contextMeter.Value=0;
             budgetStatus.Text="Token usage is checked before sending. Reasoning and the answer share the output budget.";
             if(CurrentModel() is not AiEndpointProfile profile){contextUsage.Text="Choose a model to inspect context usage.";contextStatus.Text="Choose a model to inspect its loaded context and controls.";return;}
+            var author=await AuthorSampling(profile); if(generation!=serverGeneration)return;
+            void Defaults(CodeSampling? used){foreach(var (box,key) in defaults)box.PlaceholderText=EmptySetting(key,used,author);}
+            Defaults(null);
             contextUsage.Text="Inspecting model context…";
             contextStatus.Text="Inspecting the selected server…";
             try
             {
                 using var client=new LocalAiClient(); var info=await client.ChatServer(profile,KeyOf(profile),default);
-                if(generation!=serverGeneration)return; serverInfo=info;
+                if(generation!=serverGeneration)return; serverInfo=info; Defaults(info.Sampling);
                 ShowServerInfo(info);
             }
             catch(Exception error){if(generation==serverGeneration){serverUnreachable=true;contextStatus.Text=error.Message;modelState.Text="Connection unavailable · check Models";}}

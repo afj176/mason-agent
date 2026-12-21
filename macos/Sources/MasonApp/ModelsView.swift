@@ -61,8 +61,9 @@ struct ModelsHome: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text(ModelsWords.title).font(Brand.display(20, weight: .bold)).foregroundStyle(Brand.ink)
                     .accessibilityAddTraits(.isHeader)
-                ModelsNotices(shown: item?.path)
-                if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
+                ModelsNotices(shown: page.hubPick == nil ? item?.path : nil)
+                if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
+                else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
                 HStack(spacing: 12) {
                     ModelsLink(icon: "folder", title: "Files and folders", line: filesLine) { page.show(.files) }
                     ModelsLink(icon: "cpu", title: "Engine", line: engineLine) { page.show(.engine) }

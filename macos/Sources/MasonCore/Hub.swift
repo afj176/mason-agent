@@ -266,6 +266,8 @@ public struct HubBuild: Equatable {
     /// The quantisation without the `UD-` mark, for comparing with the quality order: "Q4_K_XL", "Q8_0", "BF16".
     public var quant: String { variant.hasPrefix("UD-") ? String(variant.dropFirst(3)) : variant }
     public var isProjector: Bool { file.lowercased().contains("mmproj") }
+    /// A draft model or a prediction head: it only makes another model faster.
+    public var helpsAnother: Bool { ModelPicks.isPredictionHead(file) }
 
     /// A repository's chat template and parameter count describe the main weights. Reject files
     /// far too small for that many weights at their advertised precision. Allow a factor of two
@@ -303,6 +305,17 @@ public struct HubRepository: Equatable {
 }
 
 public enum Hub {
+    static let site = URL(string: "https://huggingface.co")!
+    /// The hosts a file may come from, redirects included.
+    static let hosts = ["huggingface.co", "hf.co"]
+
+    /// Where a file of a repository is, at the commit that was read.
+    static func address(_ file: String, in repository: HubRepository, site: URL) throws -> URL {
+        let path = file.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+        guard let url = URL(string: "\(site.absoluteString)/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
+        return url
+    }
+
     static func checked(_ id: String) throws -> String {
         guard id.range(of: #"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$"#, options: .regularExpression) != nil, !id.contains("..") else { throw MasonError("Use a repository as OWNER/NAME.") }
         return id
@@ -353,7 +366,7 @@ public enum Hub {
         for file in siblings {
             guard let name = file["rfilename"] as? String, name.lowercased().hasSuffix(".gguf"), !name.contains(".."), !name.hasPrefix("/"),
                   let lfs = file["lfs"] as? [String: Any], let hash = lfs["sha256"] as? String, hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-                  let size = (lfs["size"] as? NSNumber ?? file["size"] as? NSNumber)?.int64Value else { continue }
+                  let size = (lfs["size"] as? NSNumber ?? file["size"] as? NSNumber)?.int64Value, size >= 0, size <= GgufTensors.most else { continue }
             let base = (name as NSString).lastPathComponent.lowercased()
             if ModelPicks.isPredictionHead(name) || base.contains("imatrix") { continue }
             let build = HubBuild(file: name, bytes: size, sha256: hash)
@@ -368,7 +381,7 @@ public enum Hub {
         for (_, found) in splits {
             let parts = found.sorted { $0.index < $1.index }
             // Only a split whose parts are all there can be downloaded and loaded.
-            guard let first = parts.first, parts.map(\.index) == Array(1...first.total) else { continue }
+            guard let first = parts.first, first.total >= 1, parts.map(\.index) == Array(1...first.total) else { continue }
             builds.append(HubBuild(file: first.build.file, bytes: parts.reduce(0) { $0 + $1.build.bytes }, sha256: first.build.sha256, parts: parts.map(\.build)))
         }
         return builds.sorted { ($0.bytes, $0.file) < ($1.bytes, $1.file) }
@@ -398,7 +411,7 @@ public enum Hub {
     /// size or hash is dropped and fetched again. Stopping (pause, quit, a network error) keeps the bytes for later;
     /// a file that does not match its hash is deleted.
     public static func download(_ build: HubBuild, from repository: HubRepository, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
-        try await download(build, from: repository, site: URL(string: "https://huggingface.co")!, allowLoopbackHTTP: false, progress: progress)
+        try await download(build, from: repository, site: Hub.site, allowLoopbackHTTP: false, progress: progress)
     }
 
     /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1.
@@ -431,8 +444,7 @@ public enum Hub {
             return target
         }
         let partial = PartialDownloads.partial(target)
-        let path = build.file.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
-        guard let url = URL(string: "\(site.absoluteString)/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
+        let url = try address(build.file, in: repository, site: site)
         // Bytes on disk count only with the state that says what they are, for this very file at this revision.
         var state: PartialDownload
         if let known = PartialDownloads.read(target), known.same(build, of: repository) {
@@ -454,7 +466,7 @@ public enum Hub {
                     progress(have, build.bytes)
                     digest = seed.hex()
                 } else {
-                    let downloader = Downloader(allowedHosts: ["huggingface.co", "hf.co"], allowLoopbackHTTP: allowLoopbackHTTP)
+                    let downloader = Downloader(allowedHosts: hosts, allowLoopbackHTTP: allowLoopbackHTTP)
                     digest = try await downloader.download(url, to: partial, expectedBytes: build.bytes, resumeFrom: have, digest: seed, ifRange: state.etag,
                                                            onResponse: { [state] etag in var seen = state; seen.etag = etag; PartialDownloads.write(seen, target) }, progress: progress)
                     state.etag = downloader.etag

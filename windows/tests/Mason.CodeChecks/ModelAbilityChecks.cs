@@ -73,9 +73,9 @@ static class ModelAbilityChecks
             Text("tokenizer.chat_template"); output.Write(8u); Text(qwenTemplate);
             output.Write(new byte[4096]);
         }
-        var header = GgufHeader.TryRead(gguf, template: true);
-        check(header is { Architecture: "qwen2", ContextLength: 32768, Parameters: 7615616512 } && header.ChatTemplate == qwenTemplate && GgufHeader.TryRead(gguf)!.ChatTemplate.Length == 0,
-            "the GGUF header gives tokenizer.chat_template past the tokenizer arrays when asked, and the fast discovery read skips it");
+        var header = GgufHeader.TryRead(gguf);
+        check(header is { Architecture: "qwen2", ContextLength: 32768, Parameters: 7615616512 } && header.ChatTemplate == qwenTemplate,
+            "the GGUF header gives tokenizer.chat_template past the tokenizer arrays");
         const string hubEntry = """
             {"_id":"x","id":"unsloth/Qwen3.6-27B-GGUF","pipeline_tag":"image-text-to-text","tags":["gguf","qwen3_5","image-text-to-text","conversational","en","license:apache-2.0","base_model:Qwen/Qwen3.6-27B","unsloth","vision"],
              "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- if tools %}{{ tools | tojson }}{%- endif %}{%- if enable_thinking %}<think>{%- endif %}","bos_token":"<|endoftext|>"}}
@@ -216,7 +216,7 @@ static class ModelAbilityChecks
         File.WriteAllBytes(cachedFile, new byte[64]);
         var cacheHome = Path.Combine(root, "abilities-cache-home");
         int opened = 0;
-        ModelDeclaration? ReadOnce(string path) { opened++; using var _ = File.OpenRead(path); return ModelDeclaration.FromFiles("qwen2", 32768, null, false, "{% if tools %}{% endif %}"); }
+        ModelDeclaration? ReadOnce(string path) { opened++; using var _ = File.OpenRead(path); return ModelDeclaration.FromFiles("qwen2", 32768, null, false, "{{ tools }}"); }
         var first = ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
         var again = ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
         ModelFileDeclarations.ForgetMemory();

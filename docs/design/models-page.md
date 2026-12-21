@@ -78,7 +78,8 @@ Below the card, two links: **Files and folders** and **Engine**. Each opens its 
 
 The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
 searches Hugging Face. Results appear under "On Hugging Face" with **Get · N GB**, or **Downloading**. Picking a model
-here only selects it. Nothing loads until you press the button.
+here only selects it. Nothing loads until you press the button. A Hugging Face result opens on the same card before it is
+downloaded (model-fit.md, section 9); only **Get** downloads it.
 
 ## Sizes, best fit and the coding floor
 

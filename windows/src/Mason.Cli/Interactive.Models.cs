@@ -509,13 +509,19 @@ internal sealed partial class Interactive
         var best = ModelsPage.BestFit(variants, pc, declared?.TrainContext);
         if (words.Length < 2)
         {
+            // The header of the suggested build rates every build: the context costs the same for all of them.
+            HubHeader? header = null;
+            if ((best ?? variants.FirstOrDefault(ModelsPage.RunsAlone)) is { Weights.Length: > 0 } sampled)
+                try { header = await Busy("Reading " + sampled.Name, (ct, _) => hub.Header(id, repository.Revision, sampled, ct)); }
+                catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or OperationCanceledException) { }
             Term.Line();
             Term.Line("  " + Term.Paint(Term.Bold, repository.Id) + Term.Paint(Term.Dim, $"  license {(repository.License.Length > 0 ? repository.License : "not stated")}{(repository.Gated ? " · access terms apply" : "")} · {budget:0.0} GiB of memory available for a model"));
             for (int i = 0; i < variants.Length && i < 40; i++)
             {
                 var v = variants[i];
                 var estimate = ModelsPage.Option(id, v, pc, declared);
-                string fit = v.Format != "GGUF" ? Term.Paint(Term.Dim, "runs in the desktop app") : estimate.Room != null
+                (string Text, bool Good)? rated = header != null && ModelsPage.RunsAlone(v) ? ModelsCard.Rate(header.Profile(v), sample) : null;
+                string fit = rated is { } known ? Term.Paint(known.Good ? Term.Green : Term.Yellow, known.Text) : v.Format == "GGUF" && !ModelsPage.RunsAlone(v) ? Term.Paint(Term.Dim, "helps another model") : v.Format != "GGUF" ? Term.Paint(Term.Dim, "runs in the desktop app") : estimate.Room != null
                     ? Term.Paint(estimate.Fit == PcFitKind.OnGraphicsCard ? Term.Green : Term.Yellow, estimate.Estimate)
                     : Term.Paint(Term.Yellow, "Above suggested budget");
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Clip(v.Name, 46).PadRight(46)} {Term.Paint(Term.Dim, (HubFormat.Size(v.Bytes) + (v.Quality.Length > 0 ? " · " + v.Quality : "")).PadRight(40))} {fit}{(v == best ? Term.Paint(Term.Accent, "  ← suggested") : "")}");

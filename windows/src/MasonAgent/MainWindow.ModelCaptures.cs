@@ -99,6 +99,23 @@ public sealed partial class MainWindow
                 Row("bartowski/Qwen2.5-Coder-7B-Instruct", "Q5_K_M", 5.7, "Up to 32K", "Leaves room for other apps"), Row("Qwen/Qwen3.5-4B", "Q8_0", 4.8, "Up to 128K", "Small and quick")];
             Press("Choose a model", b => OpenPicker(b, false, "qwen"));
         }));
+        // A Hugging Face model on the card before it is downloaded: being read, read, and unreadable.
+        void Hub(bool read, bool failed)
+        {
+            Show([], null); var v = new HubVariant("Q4_K_M", "GGUF", [new("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", (long)(17.3 * GiB), "", true)], ""); const string id = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF";
+            hubPreview = []; OpenHub(new(id, "", [], 0, ""), new(id, "0123456789abcdef0123456789abcdef01234567", "", false, [v]), v);
+            if (hubCard is not { } hub) return;
+            hubCard = hub with
+            {
+                Failed = failed, Model = read ? hub.Model with { FileType = "Q4_K_M", Architecture = "qwen3moe" } : hub.Model,
+                Profile = read ? new ModelMemoryProfile(17.1 * GiB, 1.8 * GiB / 16384, .9 * GiB, 262144, "") { Blocks = 48, HostWeightBytes = .2 * GiB, LayerBytes = [.. Enumerable.Repeat(.35 * GiB, 48)] } : null,
+                About = read ? ([], new ModelDeclaration { ToolCalls = true }, null) : null
+            };
+            ModelsChanged?.Invoke();
+        }
+        extraCaptures.Add(("models-hub-reading", () => Hub(false, false)));
+        extraCaptures.Add(("models-hub-card", () => Hub(true, false)));
+        extraCaptures.Add(("models-hub-failed", () => Hub(false, true)));
         extraCaptures.Add(("models-too-big", () => { Show([], null); cardPath = qwen.Path; setupDrafts[qwen.Path] = PlaceFor(qwen, ModelLadder.Steps(ProfileOf(qwen))[^1], FitChoice.SystemMemory).Setup; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-loading", () => { Show([], null); loadingModel = ink.Path; modelLoad = new(); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-running", () => { var s = Served(coder, 16384); Show([s], s); }));

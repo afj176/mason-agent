@@ -78,7 +78,7 @@ public struct HubRow: Equatable, Identifiable {
         // The size the user typed, else the best one that fits, else the smallest worth having.
         build = builds.first { wanted.contains($0.variant) || wanted.contains($0.quant) }
             ?? PickSizing.bestFit(builds, graphics: graphics, maxContext: limit, extraBytes: extra)
-            ?? builds.first { !ModelPicks.tooLow($0.file) } ?? builds.first
+            ?? builds.first { !$0.helpsAnother && !ModelPicks.tooLow($0.file) } ?? builds.first { !$0.helpsAnother } ?? builds.first
         fit = build.map { HubRow.fit($0, extra: extra, limit: limit, graphics: graphics, memory: memory) } ?? .none
         if build == nil { why = "No file here that Mason can run" }
         else if repository.gated { why = "Ask for access on its page first" }

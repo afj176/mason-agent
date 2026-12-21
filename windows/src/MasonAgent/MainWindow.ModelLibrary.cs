@@ -101,6 +101,7 @@ public sealed partial class MainWindow
     /// <summary>What the file's header says it needs, with llama.cpp's own figures where Mason has them.</summary>
     ModelMemoryProfile? ProfileOf(LocalModel m)
     {
+        if (HubOf(m) is { } hub) return hub.Profile;
         if (memoryProfiles.GetValueOrDefault(m.Path) is not { } profile) return null;
         if (m.Format != "GGUF" || loadedPreview != null) return profile;
         var key = (m.Path, librarySettings.LlamaServer, gpuSample?.Adapters.FirstOrDefault()?.Device ?? "");
@@ -124,9 +125,9 @@ public sealed partial class MainWindow
         _ = Task.Run(async () => { try { await ModelNeeds.Measure(Store.Root, m.Path, librarySettings.LlamaServer, device, cpu, sizes, ct.Token); } catch (OperationCanceledException) { } });
     }
     void StopMeasuring() { measure?.Cancel(); measure = null; measuring = null; }
-    (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)? Described(LocalModel m) => declarations.TryGetValue(m.Path, out var about) ? about : null;
+    (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)? Described(LocalModel m) => HubOf(m) is { } hub ? hub.About : declarations.TryGetValue(m.Path, out var about) ? about : null;
     ModelRecord? RecordOf(LocalModel m) => modelRecords.GetValueOrDefault(ModelAbilities.KeyFor(m));
-    bool? ReadsImages(LocalModel m) => ModelsCard.ReadsImages(Described(m)?.Merged, memoryProfiles.GetValueOrDefault(m.Path)?.ReaderSees == true);
+    bool? ReadsImages(LocalModel m) => ModelsCard.ReadsImages(Described(m)?.Merged, (HubOf(m)?.Profile ?? memoryProfiles.GetValueOrDefault(m.Path))?.ReaderSees == true);
     /// <summary>The files a model list shows: everything but the image readers, which belong to the model beside them.</summary>
     LocalModel[] ListedFiles() => libraryFiles.Where(m => m.Role != AgentRole.Projector).OrderBy(ModelsPage.Name, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Bytes).ToArray();
     /// <summary>Why a listed file can't be loaded now, in plain words; null when it can.</summary>

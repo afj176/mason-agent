@@ -16,7 +16,18 @@ public struct ModelMemoryProfile: Equatable {
     public var experts = false
     public var scoped = false
     public var observations: [FitObservation] = []
+    /// The weights in this Mac's memory, the copy of a shared output table (`tiedBytes`) included.
     public var weightBytes: Double
+    /// The weights were added up from the file's list of tensors, not taken from its size.
+    public var weightsKnown = false
+    /// The part of the weights that is a second copy of the token table, which only the graphics need.
+    public var tiedBytes = 0.0
+    /// The tables llama.cpp keeps on the processor. On a Mac they are in the same memory, so the weights include them.
+    public var hostBytes = 0.0
+    /// What each layer weighs; empty when that isn't known.
+    public var layerBytes: [Double] = []
+    /// The settings the author recommends (general.sampling), by the name a request has for them.
+    public var sampling: [String: Double] = [:]
     public var kvBytesPerToken: Double
     public var workspaceBytes: Double
     public var workspacePerToken: Double
@@ -46,7 +57,17 @@ public struct ModelMemoryProfile: Equatable {
     public var needName = "f16"
 
     /// The same model on the processor, for which the engine has its own figures.
-    public var onProcessor: ModelMemoryProfile { var other = self; other.needName = ModelNeeds.processorName; return other }
+    public var onProcessor: ModelMemoryProfile { var other = withoutCopy; other.needName = ModelNeeds.processorName; return other }
+    /// The processor uses the token table itself for the output, so there is no copy of it.
+    var withoutCopy: ModelMemoryProfile { var other = self; other.weightBytes -= tiedBytes; other.tiedBytes = 0; return other }
+
+    /// The weights on the graphics with `-ngl layers`: the output and the last layers but one. nil when the layers' own
+    /// sizes aren't known.
+    func chipBytes(layers: Int) -> Double? {
+        guard layers > 0, layers <= blocks, layerBytes.count == blocks else { return nil }
+        let output = weightBytes - hostBytes - layerBytes.reduce(0, +)
+        return output + layerBytes.suffix(layers - 1).reduce(0, +)
+    }
 
     /// What the engine says a size takes, with the companion file beside it: a measured size, or one on the straight
     /// line between the two measured ones around it. nil outside them.
@@ -66,6 +87,8 @@ public struct ModelMemoryProfile: Equatable {
     }
 
     public var isUnknown: Bool { unknownReason != nil }
+    /// The file that reads images counts by its size.
+    mutating func add(projector bytes: Double) { projectorBytes = bytes; workspaceBytes += bytes }
     /// The context the ladder goes up to: the declared capacity, or 32K when the model declares none.
     public var capacity: Int { contextDeclared ? maxContext : ContextSizes.undeclaredTop }
 }
@@ -143,6 +166,12 @@ public struct FitSummary: Equatable {
     public var symbols: String { marks.map(\.symbol).joined() }
 }
 
+extension Int64 {
+    /// A number of bytes worked out from what a file or a server said, which may be nonsense: kept between nothing and an
+    /// exabyte, so that it can be converted and added to others.
+    init(bounded value: Double) { self = value > 0 ? Int64(Swift.min(value, 1_152_921_504_606_846_976)) : 0 }
+}
+
 public enum ModelMemory {
     public static let gib = 1_073_741_824.0
     /// A GGUF header holds every token and merge of the model, so it can pass 16 MiB (NemoChonk-Nano's is 19.2 MB).
@@ -199,7 +228,9 @@ public enum ModelMemory {
             let cache = profile.kvBytesPerToken * Double(tokens)
             let work = profile.workspaceBytes + profile.workspacePerToken * Double(tokens)
             low = (profile.weightBytes + cache + work) / gib
-            high = (profile.weightBytes * 1.12 + cache * 1.15 + work * 1.5) / gib
+            // Weights added up from the file's list are known; its size alone is a guess at them.
+            let weightsHigh = profile.weightBytes * (profile.weightsKnown ? 1.02 : 1.12)
+            high = (weightsHigh + cache * 1.15 + work * 1.5) / gib
         }
         // The engine's own figure takes the place of the header's estimate and its allowances.
         if let exact = profile.exactBytes(tokens) { low = exact / gib; high = low }
@@ -324,9 +355,9 @@ public enum ModelMemory {
     public static func read(_ model: LocalModel, runtime: String? = nil, home: URL = DataHome.url) -> ModelMemoryProfile {
         if model.transformers { return readSafetensors(URL(fileURLWithPath: model.path)) }
         var profile = ggufProfile(at: model.path)
+        if profile.tiedBytes > 0, MacMemory.read().processor { profile = profile.withoutCopy }
         if model.role == .vision, let projector = model.projector {
-            profile.projectorBytes = Double(size(projector))
-            profile.workspaceBytes += profile.projectorBytes
+            profile.add(projector: Double(size(projector)))
         }
         profile.needs = ModelNeeds.known(model, runtime: runtime, home: home)
         return profile
@@ -339,16 +370,14 @@ public enum ModelMemory {
         return (header.companionVision == true || !audio, audio)
     }
 
+    /// Worked out once for each version of the file, every part of it.
     static func ggufProfile(at path: String) -> ModelMemoryProfile {
-        // Each GGUF header is parsed once per file version (path, size, modified time) and kept (harness-speed.md §9).
-        let url = URL(fileURLWithPath: path)
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
-        let key = ModelLibrary.fileKey(path, attributes)
+        let url = URL(fileURLWithPath: path), key = ModelLibrary.partsKey(url)
         profileLock.lock()
         if let known = profiles[key] { profileLock.unlock(); return known }
         profileLock.unlock()
         let profile = readGguf(url)
-        profileLock.lock(); profiles[key] = profile; profileLock.unlock()
+        if GgufFile.settled(path) { profileLock.lock(); profiles[key] = profile; profileLock.unlock() }
         return profile
     }
     private static let profileLock = NSLock()
@@ -358,78 +387,22 @@ public enum ModelMemory {
         ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: 0, workspaceBytes: 0, maxContext: maxContext, contextDeclared: declared, unknownReason: why, architecture: architecture, sizeLabel: sizeLabel)
     }
 
-    enum Value { case numbers([Double]), number(Double), text(String), flag(Bool) }
+    typealias Value = GgufFile.Value
     struct Invalid: Error {}
 
-    /// Reads a GGUF file's header through a buffer, bounded to `headerLimit`.
-    final class HeaderReader {
-        let handle: FileHandle
-        let length: Int64
-        private var buffer: [UInt8] = []
-        private var bufferStart: Int64 = 0
-        private(set) var position: Int64 = 0
-
-        init(_ url: URL) throws {
-            handle = try FileHandle(forReadingFrom: url)
-            length = Int64(try handle.seekToEnd())
-        }
-        deinit { try? handle.close() }
-
-        func bound() throws { if position > ModelMemory.headerLimit || position > length { throw Invalid() } }
-        func skip(_ count: Int64) { position += count }
-
-        /// Skips an array of texts (a length, then that many bytes, over and over). A tokenizer has hundreds of thousands,
-        /// so they are walked inside the buffer rather than read one by one.
-        func skipTexts(_ count: UInt64) throws {
-            var left = count
-            while left > 0 {
-                if position < bufferStart || position + 8 > bufferStart + Int64(buffer.count) { _ = try u64(); position -= 8 }
-                var at = Int(position - bufferStart), sane = true
-                buffer.withUnsafeBufferPointer { bytes in
-                    while left > 0, at + 8 <= bytes.count {
-                        var size: UInt64 = 0
-                        for shift in 0..<8 { size |= UInt64(bytes[at + shift]) << (8 * UInt64(shift)) }
-                        guard size <= UInt64(ModelMemory.headerLimit) else { sane = false; return }
-                        at += 8 + Int(size); left -= 1
-                    }
-                }
-                guard sane else { throw Invalid() }
-                position = bufferStart + Int64(at)
-                try bound()
-            }
-        }
-
-        private func take(_ count: Int) throws -> ArraySlice<UInt8> {
-            if position < bufferStart || position + Int64(count) > bufferStart + Int64(buffer.count) {
-                guard position + Int64(count) <= length else { throw Invalid() }
-                try handle.seek(toOffset: UInt64(position))
-                buffer = [UInt8](try handle.read(upToCount: max(count, 1 << 20)) ?? Data())
-                bufferStart = position
-                guard buffer.count >= count else { throw Invalid() }
-            }
-            let offset = Int(position - bufferStart)
-            position += Int64(count)
-            return buffer[offset..<(offset + count)]
-        }
-        func unsigned(_ count: Int) throws -> UInt64 {
-            var value: UInt64 = 0
-            for (shift, byte) in try take(count).enumerated() { value |= UInt64(byte) << (8 * UInt64(shift)) }
-            return value
-        }
-        func u32() throws -> UInt32 { UInt32(try unsigned(4)) }
-        func u64() throws -> UInt64 { try unsigned(8) }
-        func text(_ count: Int) throws -> String { String(decoding: try take(count), as: UTF8.self) }
-        func data(_ count: Int) throws -> Data { Data(try take(count)) }
-    }
-
-    /// The parts of a split GGUF (name-00001-of-00003.gguf) that exist, or just the file.
-    public static func parts(of file: URL) -> [URL] {
+    /// The parts a split GGUF has by its name (name-00001-of-00003.gguf), or 1.
+    static func partCount(_ file: URL) -> Int { split(file)?.total ?? 1 }
+    private static func split(_ file: URL) -> (stem: String, total: Int)? {
         let name = file.lastPathComponent
-        guard let range = name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: [.regularExpression, .caseInsensitive]) else { return [file] }
-        let tail = name[range]
-        guard let total = Int(tail.dropFirst(10).prefix(5)), total >= 1, total <= 999 else { return [file] }
-        let stem = name[..<range.lowerBound], folder = file.deletingLastPathComponent()
-        let found = (1...total).map { folder.appendingPathComponent(String(stem) + String(format: "-%05d-of-%05d.gguf", $0, total)) }
+        guard let range = name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: [.regularExpression, .caseInsensitive]),
+              let total = Int(name[range].dropFirst(10).prefix(5)), total >= 1, total <= 999 else { return nil }
+        return (String(name[..<range.lowerBound]), total)
+    }
+    /// The parts of a split GGUF that exist, or just the file.
+    public static func parts(of file: URL) -> [URL] {
+        guard let split = split(file) else { return [file] }
+        let folder = file.deletingLastPathComponent()
+        let found = (1...split.total).map { folder.appendingPathComponent(split.stem + String(format: "-%05d-of-%05d.gguf", $0, split.total)) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
         return found.isEmpty ? [file] : found
     }
@@ -439,113 +412,47 @@ public enum ModelMemory {
     }
 
     public static func readGguf(_ file: URL) -> ModelMemoryProfile {
-        do { return try parseGguf(file) } catch { return unknown(unreadable) }
+        guard let header = GgufFile.at(file.path) else { return unknown(unreadable) }
+        let bytes = parts(of: file).reduce(Int64(0)) { $0 + size($1) }
+        return profile(header, tensors: GgufFile.tensors(file.path), bytes: Double(bytes))
     }
 
-    static func parseGguf(_ file: URL) throws -> ModelMemoryProfile {
-        let reader = try HeaderReader(file.resolvingSymlinksInPath())
-        guard try reader.u32() == 0x4655_4747 else { throw Invalid() }
-        let version = try reader.u32()
-        guard version == 2 || version == 3 else { throw Invalid() }
-        let tensors = try reader.u64(), count = try reader.u64()
-        guard tensors > 0, tensors <= 200_000, count <= 100_000 else { throw Invalid() }
-
-        // The chat template is the one long text worth keeping: it says whether the model takes tools and reasons.
-        var templateNext = false
-        func text(keep: Bool) throws -> String {
-            try reader.bound()
-            let size = try reader.u64()
-            guard size <= UInt64(max(0, min(headerLimit, reader.length - reader.position))) else { throw Invalid() }
-            if keep, size <= 1024 || (templateNext && size <= UInt64(templateLimit)) { return try reader.text(Int(size)) }
-            reader.skip(Int64(size)); try reader.bound()
-            return ""
-        }
-        let widths: [UInt32: Int64] = [0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8]
-        func value(_ type: UInt32, keep: Bool) throws -> Value? {
-            try reader.bound()
-            switch type {
-            case 8: return .text(try text(keep: keep))
-            case 9:
-                let element = try reader.u32(), length = try reader.u64()
-                guard element != 9, length <= arrayLimit else { throw Invalid() }
-                if keep, length <= 4096, widths[element] != nil {
-                    var numbers = [Double]()
-                    for _ in 0..<length {
-                        switch try value(element, keep: false) {
-                        case .number(let n): numbers.append(n)
-                        case .flag(let flag): numbers.append(flag ? 1 : 0)
-                        default: throw Invalid()
-                        }
-                    }
-                    return .numbers(numbers)
-                }
-                if let width = widths[element] { reader.skip(width * Int64(length)); try reader.bound() }
-                else if element == 8 { try reader.skipTexts(length) }
-                else { throw Invalid() }
-                return nil
-            default:
-                guard let width = widths[type] else { throw Invalid() }
-                let bits = try reader.unsigned(Int(width))
-                let result: Value
-                switch type {
-                case 0: result = .number(Double(UInt8(truncatingIfNeeded: bits)))
-                case 1: result = .number(Double(Int8(truncatingIfNeeded: bits)))
-                case 2: result = .number(Double(UInt16(truncatingIfNeeded: bits)))
-                case 3: result = .number(Double(Int16(truncatingIfNeeded: bits)))
-                case 4: result = .number(Double(UInt32(truncatingIfNeeded: bits)))
-                case 5: result = .number(Double(Int32(truncatingIfNeeded: bits)))
-                case 6: result = .number(Double(Float(bitPattern: UInt32(truncatingIfNeeded: bits))))
-                case 7: result = .flag(bits != 0)
-                case 10: result = .number(Double(bits))
-                case 11: result = .number(Double(Int64(bitPattern: bits)))
-                default: result = .number(Double(bitPattern: bits))
-                }
-                try reader.bound()
-                return result
-            }
-        }
-
-        var values: [String: Value] = [:], templates: [String] = []
-        // What was read is kept: when something later can't be read, the architecture, context and layers already found
-        // still count. Only a file whose architecture can't be read is unreadable.
-        var stopped = false
-        do {
-            for _ in 0..<count {
-                let key = try text(keep: true)
-                let type = try reader.u32()
-                templateNext = key == "tokenizer.chat_template" || key.hasPrefix("tokenizer.chat_template.")
-                let keep = templateNext || key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "general.file_type" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
-                    || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
-                    || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
-                    || key.contains(".attention.sliding_window") || key.hasSuffix("_length_swa") || key.contains(".loop.")
-                    || key.hasSuffix(".expert_count") || key.hasSuffix(".attention.shared_kv_layers") || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
-                    || key.hasSuffix(".target_layers") || key == "clip.has_vision_encoder" || key == "clip.has_audio_encoder"
-                let found = try value(type, keep: keep)
-                if templateNext {
-                    if type == 8, case .text(let template)? = found, !template.isEmpty { templates.append(template) }
-                } else if keep { values[key] = found ?? .text("unsupported array") }
-                templateNext = false
-            }
-        } catch { stopped = true }
-        let chatTemplate = templates.isEmpty ? nil : templates.joined(separator: "\n")
-
-        var architecture = "", sizeLabel = ""
-        if case .text(let name)? = values["general.architecture"] { architecture = name }
-        if stopped, architecture.isEmpty { throw Invalid() }
-        if case .text(let name)? = values["general.size_label"] { sizeLabel = name }
+    /// The estimate for a model from its header, its tensors and its size, whether it is on this Mac or not.
+    static func profile(_ header: GgufFile, tensors: GgufTensors?, bytes: Double) -> ModelMemoryProfile {
+        let architecture = header.architecture
+        // Only a file whose architecture can't be read is unreadable.
+        if header.stopped, architecture.isEmpty { return unknown(unreadable) }
         var declared = false, capacity = 4096
-        if case .number(let tokens)? = values[architecture + ".context_length"], tokens.isFinite, tokens >= 64 {
-            declared = true; capacity = Int(min(tokens, Double(Int32.max)))
+        if let tokens = header.number(architecture + ".context_length"), tokens >= 64 {
+            declared = true
+            capacity = Int(min(tokens, Double(Int32.max)))
         }
-        let weights = Double(parts(of: file).reduce(Int64(0)) { $0 + size($1) })
-        var profile = estimate(values, architecture: architecture, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel)
+        var profile = estimate(header.values, architecture: architecture, weights: bytes, capacity: capacity, declared: declared, sizeLabel: header.text("general.size_label"))
+        if var tensors, !tensors.layers.isEmpty {
+            // The last layers can be for speculative decoding, which Mason doesn't use. llama.cpp leaves their weights out
+            // and still counts them in -ngl.
+            // They are the last ones the header counts: a file may have been saved without them.
+            if let count = header.number(architecture + ".block_count"), count >= 1, count <= 1000 {
+                while tensors.layers.count < Int(count) { tensors.layers.append(0) }
+                if let unused = header.number(architecture + ".nextn_predict_layers"), unused >= 1, unused < count {
+                    for layer in (Int(count) - Int(unused))..<Int(count) { tensors.layers[layer] = 0 }
+                }
+            }
+            profile.weightsKnown = true
+            profile.hostBytes = tensors.host
+            profile.tiedBytes = tensors.tied
+            profile.layerBytes = tensors.layers
+            profile.weightBytes = tensors.host + tensors.tied + tensors.rest + tensors.layers.reduce(0, +)
+        }
         // The facts beside the estimate are the same whichever way it was made.
-        if case .number(let kind)? = values["general.file_type"], kind.isFinite, kind >= 0, kind < 1000 { profile.fileType = Int(kind) }
-        if case .number(let parameters)? = values["general.parameter_count"], parameters.isFinite, parameters > 0 { profile.parameterCount = parameters }
-        if case .flag(let reads)? = values["clip.has_vision_encoder"] { profile.companionVision = reads }
-        if case .flag(let reads)? = values["clip.has_audio_encoder"] { profile.companionAudio = reads }
-        profile.chatTemplate = chatTemplate
-        profile.notChat = profile.isUnknown && !profile.requiresTargetModel && !stopped && !architecture.isEmpty && !declared && chatTemplate == nil && values[architecture + ".block_count"] == nil
+        if let kind = header.number("general.file_type"), kind >= 0, kind < 1000 { profile.fileType = Int(kind) }
+        if let parameters = header.number("general.parameter_count"), parameters > 0 { profile.parameterCount = parameters }
+        if case .flag(let reads)? = header.values["clip.has_vision_encoder"] { profile.companionVision = reads }
+        if case .flag(let reads)? = header.values["clip.has_audio_encoder"] { profile.companionAudio = reads }
+        profile.chatTemplate = header.templates.isEmpty ? nil : header.templates.joined(separator: "\n")
+        profile.sampling = header.sampling
+        let bare = !declared && header.templates.isEmpty && header.values[architecture + ".block_count"] == nil
+        profile.notChat = profile.isUnknown && !profile.requiresTargetModel && !header.stopped && !architecture.isEmpty && bare
         return profile
     }
 
@@ -659,7 +566,7 @@ public enum ModelMemory {
         }
         let profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes(),
                                          maxContext: capacity, contextDeclared: declared, architecture: architecture,
-                                         basis: "GGUF file size, FP16 KV cache and prompt batches of 2,048 tokens (1,024 at a time on the GPU)", sizeLabel: sizeLabel)
+                                         basis: "Weights from the GGUF file, FP16 KV cache and prompt batches of 2,048 tokens (1,024 at a time on the GPU)", sizeLabel: sizeLabel)
         return layout(profile)
     }
 

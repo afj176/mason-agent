@@ -125,7 +125,7 @@ final class RunFixesTests: XCTestCase {
 
     func gguf(_ name: String, _ header: GgufHeader) throws -> URL {
         let file = base.appendingPathComponent(name)
-        try (header.bytes() + Data(count: 4096)).write(to: file)
+        try header.file().write(to: file)
         return file
     }
 
@@ -160,7 +160,7 @@ final class RunFixesTests: XCTestCase {
         // The list's own formulas still apply where they are more exact.
         let llama = ModelMemory.readGguf(try gguf("llama.gguf", GgufHeader(entries: [("general.architecture", .text("llama")), ("llama.block_count", .u32(32)), ("llama.attention.head_count", .u32(32)),
                                                                                     ("llama.attention.head_count_kv", .u32(8)), ("llama.embedding_length", .u32(4096)), ("llama.context_length", .u32(32768))])))
-        XCTAssertTrue(llama.basis.hasPrefix("GGUF file size"), llama.basis)
+        XCTAssertTrue(llama.basis.hasPrefix("Weights from the GGUF file"), llama.basis)
     }
 
     func testTheSuggestionForAnArchitectureWithNoEstimateOffersMoreThan32KAndStepsDownAfterAFailure() {
