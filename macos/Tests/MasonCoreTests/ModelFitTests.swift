@@ -209,7 +209,9 @@ final class ModelFitTests: XCTestCase {
         let model = try modelFile(), runtime = try engine("echo \"MTL0 1000 $4 24\"; echo 'Host 1 0 1'")
         let bytes = await ModelNeeds.measure(model, runtime: runtime, name: "f16", tokens: 2048, home: home)
         XCTAssertEqual(bytes, 3074 * 1_048_576, "1000 + 2048 + 24, and 2 of the Host line")
-        XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), ["f16": [2048: 3074 * 1_048_576]])
+        let figure: Double = 3074 * 1_048_576
+        let expected: [String: [Int: Double]] = ["f16": [2048: figure]]
+        XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), expected)
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("model-needs.json").path))
         XCTAssertEqual(ModelMemory.read(model, runtime: runtime, home: home).needs["f16"]?[2048], bytes, "every reader of a model gets them")
         // Another engine, or a changed file, has none.

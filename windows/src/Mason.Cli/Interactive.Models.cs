@@ -530,7 +530,7 @@ internal sealed partial class Interactive
             return;
         }
         var variant = int.TryParse(words[1], out var pick) && pick >= 1 && pick <= variants.Length ? variants[pick - 1]
-            : variants.FirstOrDefault(v => v.Name.Contains(words[1], StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No build of " + id + " matches \"" + words[1] + "\".");
+            : variants.Where(v => v.Name.Contains(words[1], StringComparison.OrdinalIgnoreCase)).OrderByDescending(ModelsPage.RunsAlone).FirstOrDefault() ?? throw new ArgumentException("No build of " + id + " matches \"" + words[1] + "\".");
         await DownloadVariant(hub, repository, variant);
     }
 

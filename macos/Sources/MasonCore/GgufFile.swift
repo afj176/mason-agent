@@ -232,6 +232,8 @@ struct GgufFile {
 
     private static let widths: [UInt32: Int64] = [0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8]
     private static let tensorLimit: UInt64 = 200_000
+    /// The most numbers and template text kept from one header. A real one stays far below; past it a value is skipped.
+    static let numbersLimit = 1_000_000, templatesLimit = 8 * 1024 * 1024
 
     /// Throws when it isn't a GGUF file Mason can read, and when the bytes can't be had, which says nothing about the
     /// file. When something later in the header doesn't make sense, what was found before it is returned.
@@ -254,26 +256,30 @@ struct GgufFile {
     }
 
     private mutating func readValues(_ reader: HeaderReader, _ count: UInt64) throws {
+        var numbers = 0, text = 0
         for _ in 0..<count {
             let key = try reader.text(keep: 1024), type = try reader.u32()
             if type == 8, key == "tokenizer.chat_template" || key.hasPrefix("tokenizer.chat_template.") {
-                let template = try reader.text(keep: ModelMemory.templateLimit)
+                let room = min(ModelMemory.templateLimit, GgufFile.templatesLimit - text)
+                let template = try reader.text(keep: max(0, room))
+                text += template.utf8.count
                 if !template.isEmpty { templates.append(template) }
                 continue
             }
-            let keep = !key.hasPrefix("tokenizer."), found = try GgufFile.value(reader, type, keep: keep)
+            let keep = !key.hasPrefix("tokenizer."), found = try GgufFile.value(reader, type, keep: keep, room: GgufFile.numbersLimit - numbers)
+            if case .numbers(let list)? = found { numbers += list.count }
             if keep { values[key] = found ?? .text("unsupported array") }
         }
     }
 
-    private static func value(_ reader: HeaderReader, _ type: UInt32, keep: Bool) throws -> Value? {
+    private static func value(_ reader: HeaderReader, _ type: UInt32, keep: Bool, room: Int) throws -> Value? {
         if type == 8 { return .text(try reader.text(keep: keep ? 1024 : 0)) }
         guard type == 9 else { return try scalar(reader, type) }
         let element = try reader.u32(), length = try reader.u64()
         guard element != 9, length <= ModelMemory.arrayLimit else { throw ModelMemory.Invalid() }
         if element == 8 { try reader.skipTexts(length); return nil }
         guard let width = widths[element] else { throw ModelMemory.Invalid() }
-        guard keep, length <= 4096 else { try reader.skip(width * Int64(length)); return nil }
+        guard keep, length <= 4096, Int(length) <= room else { try reader.skip(width * Int64(length)); return nil }
         var numbers: [Double] = []
         for _ in 0..<length {
             switch try scalar(reader, element) {

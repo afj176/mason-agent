@@ -17,7 +17,7 @@ static class ModelHeaderChecks
         foreach (var (key, value) in entries)
         {
             Str(key);
-            switch (value) { case string s: w.Write(8u); Str(s); break; case float f: w.Write(6u); w.Write(f); break; case int i: w.Write(5u); w.Write(i); break; case ushort u: w.Write(2u); w.Write(u); break; default: w.Write(4u); w.Write(Convert.ToUInt32(value)); break; }
+            switch (value) { case string s: w.Write(8u); Str(s); break; case float f: w.Write(6u); w.Write(f); break; case int i: w.Write(5u); w.Write(i); break; case float[] list: w.Write(9u); w.Write(6u); w.Write((ulong)list.Length); w.Write(new byte[list.Length * 4]); break; case ushort u: w.Write(2u); w.Write(u); break; default: w.Write(4u); w.Write(Convert.ToUInt32(value)); break; }
         }
         ulong at = 0;
         foreach (var t in tensors) { Str(t.Name); w.Write((uint)t.Shape.Length); foreach (var d in t.Shape) w.Write(d); w.Write(t.Type); w.Write(at); at += (ulong)((size(t) + 31) / 32 * 32); }
@@ -95,6 +95,9 @@ static class ModelHeaderChecks
         var both = GgufHeader.AllTensors(one)!; check(both.Host == 3 * unit && both.Layers.SequenceEqual([unit, 2 * unit, unit]) && GgufHeader.Incomplete(one) == null, "the parts of a split file are added up");
         File.WriteAllBytes(two, second[..^100]); File.SetLastWriteTimeUtc(two, DateTime.UtcNow.AddSeconds(5)); check(GgufHeader.Incomplete(one) != null && !Scanned(one).Launchable, "and one short part makes the model incomplete");
         check(ReferenceEquals(GgufHeader.TryRead(whole), GgufHeader.TryRead(whole)), "a file is read once for each version of it");
+
+        var many = Save("many.gguf", Gguf(Facts([.. Enumerable.Range(0, 300).Select(i => ("llama.list" + i, (object)new float[4096])), .. Enumerable.Range(0, 10).Select(i => ("tokenizer.chat_template.t" + i, (object)new string('x', 1 << 20)))]), Weights(true), Size)); var bounded = GgufHeader.TryRead(many)!;
+        check(bounded.Values.Values.OfType<double[]>().Sum(v => v.Length) is > 900_000 and <= GgufHeader.NumbersLimit && bounded.AllTemplates.Length is > 7 << 20 and <= (8 << 20) + 10 && bounded.Tensors != null && bounded.ContextLength == 65536, "a header made to fill memory is kept to a bound, and the rest of it is still read");
 
         // ---- calling tools --------------------------------------------------------------------------------------------
         foreach (var (template, calls, why) in new[]

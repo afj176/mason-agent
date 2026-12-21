@@ -411,7 +411,7 @@ public static class ModelsCard
         if (!setup.Gpu) return new(ProcessorNeed(profile, setup.Context) ?? fit.LowGiB, room?.SystemFreeGiB ?? 0, fit.LowGiB != null, 0, false) { WholeGiB = ProcessorNeed(profile, setup.Context) ?? fit.LowGiB };
         bool known = fit.LowGiB != null && fit.FreeGiB != null && !Unasked(room);
         double system = setup.Cache is { Layers: > 0 } ? SystemGiB(profile, setup) : known ? Math.Max(0, fit.LowGiB!.Value - fit.FreeGiB!.Value) : 0;
-        return new(fit.LowGiB, fit.FreeGiB ?? 0, known, system, !fit.Estimated) { WholeGiB = fit.LowGiB + (setup.Cache is { Layers: > 0 } ? system : 0) };
+        return new(fit.LowGiB, fit.FreeGiB ?? 0, known, system, !fit.Estimated) { WholeGiB = fit.LowGiB + (setup.Cache is { Layers: > 0 } ? system + (Shared(room) ? 0 : (profile?.HostWeightBytes ?? 0) / ModelsPage.GiB) : 0) };
     }
     /// <summary>For <see cref="MemoryLine"/>: all of a model whose parts share one memory, when part of it is off the chip; else 0.</summary>
     public static double InAll(SizeView view) => Shown(view.SystemGiB) ? view.WholeGiB ?? 0 : 0;

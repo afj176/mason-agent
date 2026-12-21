@@ -51,6 +51,8 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
     internal const long HeaderLimit = 256 * 1024 * 1024;
     internal const ulong ArrayLimit = 16_777_216;
     const int TemplateLimit = 1024 * 1024, TensorLimit = 200_000;
+    /// <summary>The most numbers and template text kept from one header. A real one stays far below; past it a value is skipped.</summary>
+    internal const int NumbersLimit = 1_000_000, TemplatesLimit = 8 * 1024 * 1024;
     /// <summary>What stands in <see cref="Values"/> for a list that isn't kept.</summary>
     const string NotKept = "unsupported array";
 
@@ -101,7 +103,8 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             6 => reader.ReadSingle(), 7 => reader.ReadBoolean(), 10 => reader.ReadUInt64(), 11 => reader.ReadInt64(), 12 => reader.ReadDouble(),
             _ => throw new InvalidDataException("Invalid GGUF value.")
         };
-        long? vocabulary = null;
+        long? vocabulary = null; int numbers = 0, templates = 0;
+        string Template() { var text = Text(true, Math.Min(TemplateLimit, TemplatesLimit - templates)); templates += text.Length; return text; }
         object Value(string key, uint type, bool keep)
         {
             Bound(); if (type == 8) return Text(keep);
@@ -112,9 +115,9 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             if (key == "tokenizer.ggml.tokens" && items is > 0 and <= 10_000_000) vocabulary = (long)items;
             if (element == 8) { for (ulong j = 0; j < items; j++) Text(false); return NotKept; }
             // A short list of numbers or flags (the KV heads of each layer, which layers are recurrent) is kept as numbers.
-            if (keep && items <= 4096)
+            if (keep && items <= 4096 && (int)items <= NumbersLimit - numbers)
             {
-                var kept = new double[items];
+                var kept = new double[items]; numbers += kept.Length;
                 for (int j = 0; j < kept.Length; j++) kept[j] = Number(element) is var item && item is bool flag ? flag ? 1 : 0 : Convert.ToDouble(item, System.Globalization.CultureInfo.InvariantCulture);
                 return kept;
             }
@@ -128,8 +131,8 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             for (ulong i = 0; i < count; i++)
             {
                 var key = Text(true); var type = reader.ReadUInt32();
-                if (type == 8 && key == "tokenizer.chat_template") { chatTemplate = Text(true, TemplateLimit); continue; }
-                if (type == 8 && key.StartsWith("tokenizer.chat_template.", StringComparison.Ordinal)) { named.Add(Text(true, TemplateLimit)); continue; }
+                if (type == 8 && key == "tokenizer.chat_template") { chatTemplate = Template(); continue; }
+                if (type == 8 && key.StartsWith("tokenizer.chat_template.", StringComparison.Ordinal)) { named.Add(Template()); continue; }
                 bool keep = !key.StartsWith("tokenizer.", StringComparison.Ordinal);
                 var value = Value(key, type, keep); if (keep) values[key] = value;
             }
