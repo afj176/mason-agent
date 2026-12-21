@@ -231,8 +231,7 @@ internal sealed partial class Interactive
             : local.FirstOrDefault(m => Startable(m) && m.Name.Contains(wanted, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException("No model on this computer matches \"" + wanted + "\". /models lists them.");
         if (!Startable(model)) throw new ArgumentException(ModelsPage.Name(model) + " can't start here. " + (ModelVerdict.CantChat(model.Role) ?? (model.Launchable ? "Load it in the desktop app." : model.Support)));
-        var reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
-        reading = reading with { Sample = RoomFor(model, reading, alongside) };
+        var reading = await ReadFor(model, alongside, context);
         var raw = reading.Profiles.GetValueOrDefault(model.Path); string name = ModelsPage.Name(model); bool gguf = model.Format == "GGUF";
         if (context is { } typedSize) context = ContextSizes.Typed(typedSize, ModelLadder.Declared(raw));
         if (context is { } asked && ModelLadder.Declared(raw) is { } most && asked > most) throw new ArgumentException(ContextSizes.Refused(name, most));
@@ -243,9 +242,11 @@ internal sealed partial class Interactive
         var record = RecordOf(model); int best = ModelsCard.Best(Tiles(model, reading, record), record).Tokens;
         var start = StartSetup(model, reading, context, fresh: gpu == true);
         if (byHand) start = new LaunchPreset(context ?? start.Context, gpu != false, CachePlan.Parse(kv, layers, null, raw?.Blocks ?? 0)) { ByHand = true };
+        if (gguf && !start.ByHand && ModelsCard.Problem(reading.Sample, raw, start.Context) is { } problem)
+            Term.Line("  " + Term.Paint(Term.Yellow, "▲ " + problem.Title + ". " + problem.Text) + (problem.Backend != null ? Term.Paint(Term.Dim, " /models runtime gets it.") : ""));
         if (setup || preview || advanced)
         {
-            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), FreeSystemGiB())) Term.Line("  " + line);
+            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), reading.Sample?.SystemFreeGiB)) Term.Line("  " + line);
             if (start is { Gpu: true, ByHand: true } && raw != null) Term.Line(Term.Paint(Term.Dim, "  " + (start.Cache ?? new()).Explain(raw)));
             if (preview || (setup && !Term.Interactive)) return;
             var stops = Stops(model, alongside);
@@ -314,8 +315,7 @@ internal sealed partial class Interactive
         }
         if (reading == null)
         {
-            reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
-            reading = reading with { Sample = RoomFor(model, reading, alongside) };
+            reading = await ReadFor(model, alongside, setup?.Context);
         }
         var start = setup ?? StartSetup(model, reading); var cache = start.Cache ?? new();
         var stops = Stops(model, alongside); var name = ModelsPage.Name(model);
@@ -328,16 +328,16 @@ internal sealed partial class Interactive
         {
             Term.Line();
             Term.Line("  " + Term.Paint(Term.Bold, "Starting " + model.Name) + Term.Paint(Term.Dim, $" · {ModelLadder.Label(start.Context)} · {(device ? "GPU" : "CPU")}" + (stops != null && stops.Model.Path != model.Path ? " · stops " + ModelsPage.Name(stops.Model) : "")));
-            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, new ModelLaunchOptions(start.Context) { Cache = cache, ByHand = start.ByHand }, phase, stops));
+            return Stages((ct, progress, phase) => serving.Start(model, settings, device, scripts, ct, progress, new ModelLaunchOptions(start.Context) { Cache = cache, ByHand = start.ByHand, Device = device && model.Format == "GGUF" ? reading.Sample?.Adapters.FirstOrDefault()?.Device ?? "" : "" }, phase, stops));
         }
         ServedModel live;
         try
         {
             try { live = await Launch(start.Gpu); }
-            catch (ModelCudaUnavailableException error) when (start.Gpu)
+            catch (ModelGpuUnavailableException error) when (start.Gpu)
             {
                 Term.Line(Term.Paint(Term.Yellow, "  " + error.Message));
-                if (!Confirm("Start it on the CPU instead? It will be slower.")) { UseAnother(stops); return false; }
+                if (!Confirm("Start it on the processor instead? Replies will be much slower.")) { UseAnother(stops); return false; }
                 live = await Launch(false);
             }
         }
@@ -438,13 +438,15 @@ internal sealed partial class Interactive
         // The build already in use decides the backend; a first install follows the GPU.
         var (backend, release) = await Busy("Finding the current llama.cpp release", async (ct, _) =>
         {
-            string wanted = File.Exists(settings.LlamaServer) ? LlamaRuntime.BackendKey(settings.LlamaServer) : QuickSetup.Backend(await GpuTelemetry.Read(ct));
+            var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct);
+            // A build that can't use the graphics chip there is makes way for one that can.
+            string wanted = File.Exists(settings.LlamaServer) && sample.Engine != EngineGraphics.NoBackend ? LlamaRuntime.BackendKey(settings.LlamaServer) : QuickSetup.Backend(sample);
             var found = await LlamaRuntime.Latest(http, wanted, ct);
             if (found == null && wanted != "cpu") { wanted = "cpu"; found = await LlamaRuntime.Latest(http, wanted, ct); }
             return (wanted, found);
         });
         if (release == null) { Term.Line(Term.Paint(Term.Red, "  No llama.cpp release for Windows was found.")); return null; }
-        if (force && LlamaRuntime.IsManaged(settings.LlamaServer) && await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None) is { Build: { } have } && have >= release.Build)
+        if (force && LlamaRuntime.IsManaged(settings.LlamaServer) && backend == LlamaRuntime.BackendKey(settings.LlamaServer) && await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None) is { Build: { } have } && have >= release.Build)
         {
             Term.Line(Term.Paint(Term.Dim, $"  llama.cpp b{have} is the newest release for {LlamaRuntime.BackendLabel(backend)}."));
             return settings.LlamaServer;
@@ -492,7 +494,7 @@ internal sealed partial class Interactive
         if (words.Length == 0) throw new ArgumentException("Use /models download NUMBER (from a search) or OWNER/NAME, then choose a build.");
         string id = int.TryParse(words[0], out var number) && number >= 1 && number <= hubResults.Length ? hubResults[number - 1].Id : HubFormat.Repo(words[0]);
         using var hub = Hub();
-        var (repository, sample) = await Busy("Reading " + id, async (ct, _) => (await hub.Inspect(id, ct), await GpuTelemetry.Read(ct)));
+        var (repository, sample) = await Busy("Reading " + id, async (ct, _) => (await hub.Inspect(id, ct), await EngineDevices.Read(Library().LlamaServer, Library().Python, ct)));
         var pc = PcMemory.From(sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB);
         double budget = pc.PickBudgetGiB;
         ModelDeclaration? declared = null;
@@ -557,7 +559,7 @@ internal sealed partial class Interactive
     async Task QuickSetupFlow()
     {
         using var hub = Hub();
-        var sample = await GpuTelemetry.Read(CancellationToken.None);
+        var sample = await EngineDevices.Read(Library().LlamaServer, Library().Python, CancellationToken.None);
         var pc = PcMemory.From(sample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB);
         var options = await Busy("Finding models for this PC", (ct, progress) => ModelsPage.Picks(hub, host, pc, _ => false, progress, ct));
         var picks = ModelsPage.Choose(options.Select(item => item.Option).Where(pick => QuickSetup.Suggestible(pick.Repository)));

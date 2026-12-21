@@ -278,6 +278,10 @@ public static class ModelProjector
         if (parent == null || !QuantFolder(folder)) return null;
         return Beside(modelPath, parent, parentOnly: true);
     }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (bool Images, bool Audio)> reads = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>What a companion file reads, from its own header. One that says neither reads images.</summary>
+    public static (bool Images, bool Audio) Reads(string projector) => reads.GetOrAdd(Mason.Code.ModelFileDeclarations.Version(projector) ?? projector, _ =>
+        GgufHeader.TryRead(projector) is { } about ? (about.SeesImages ?? about.HearsAudio != true, about.HearsAudio == true) : (true, false));
     /// <summary>Weights in a subfolder of a Hugging Face snapshot (models--org--name/snapshots/&lt;hash&gt;/X/), or in a
     /// folder named for a quant (UD-IQ1_S, Q4_K_M, BF16).</summary>
     public static bool QuantFolder(string folder)

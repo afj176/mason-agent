@@ -98,10 +98,35 @@ public sealed partial class MainWindow
 
     // ---- files ------------------------------------------------------------------------------------------------------
 
-    ModelMemoryProfile? ProfileOf(LocalModel m) => memoryProfiles.GetValueOrDefault(m.Path);
+    /// <summary>What the file's header says it needs, with llama.cpp's own figures where Mason has them.</summary>
+    ModelMemoryProfile? ProfileOf(LocalModel m)
+    {
+        if (memoryProfiles.GetValueOrDefault(m.Path) is not { } profile) return null;
+        if (m.Format != "GGUF" || loadedPreview != null) return profile;
+        var key = (m.Path, librarySettings.LlamaServer, gpuSample?.Adapters.FirstOrDefault()?.Device ?? "");
+        if (!exactNeeds.TryGetValue(key, out var exact)) exactNeeds[key] = exact = ModelNeeds.For(Store.Root, key.Path, key.LlamaServer, key.Item3);
+        return exact == null ? profile : profile with { Exact = exact };
+    }
+    readonly Dictionary<(string Path, string LlamaServer, string), ModelNeedTable?> exactNeeds = [];
+    (string, string, bool)? measuring; CancellationTokenSource? measure;
+    /// <summary>Asks llama.cpp in the background what the model on the card needs, the sizes on show first. One model at a time:
+    /// another one on the card, or a load, ends it.</summary>
+    void MeasureNeeds(LocalModel m, IEnumerable<int> shown, IEnumerable<int> all, int chosen)
+    {
+        if (loadedPreview != null || m.Format != "GGUF" || gpuSample is not { Error: null, Engine: not EngineGraphics.Unasked } || modelLoad != null) return;
+        var room = RoomFor(m); bool cpu = ModelsCard.OnProcessor(ProfileOf(m), room); var device = room?.Adapters.FirstOrDefault()?.Device ?? "";
+        if (!cpu && device.Length == 0) return;
+        var asked = (m.Path, EngineDevices.Key(librarySettings.LlamaServer) + "|" + device, cpu);
+        if (measuring == asked) return;
+        StopMeasuring(); measuring = asked; var ct = measure = new();
+        var sizes = shown.Prepend(chosen).Concat(all).Distinct().Select(t => ("f16", t)).ToList();
+        if (!cpu) sizes.InsertRange(1, [("q8_0", chosen), ("q4_0", chosen)]);
+        _ = Task.Run(async () => { try { await ModelNeeds.Measure(Store.Root, m.Path, librarySettings.LlamaServer, device, cpu, sizes, ct.Token); } catch (OperationCanceledException) { } });
+    }
+    void StopMeasuring() { measure?.Cancel(); measure = null; measuring = null; }
     (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)? Described(LocalModel m) => declarations.TryGetValue(m.Path, out var about) ? about : null;
     ModelRecord? RecordOf(LocalModel m) => modelRecords.GetValueOrDefault(ModelAbilities.KeyFor(m));
-    bool? ReadsImages(LocalModel m) => ModelsCard.ReadsImages(Described(m)?.Merged, ProfileOf(m)?.ProjectorBytes > 0);
+    bool? ReadsImages(LocalModel m) => ModelsCard.ReadsImages(Described(m)?.Merged, memoryProfiles.GetValueOrDefault(m.Path)?.ReaderSees == true);
     /// <summary>The files a model list shows: everything but the image readers, which belong to the model beside them.</summary>
     LocalModel[] ListedFiles() => libraryFiles.Where(m => m.Role != AgentRole.Projector).OrderBy(ModelsPage.Name, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Bytes).ToArray();
     /// <summary>Why a listed file can't be loaded now, in plain words; null when it can.</summary>
@@ -129,7 +154,7 @@ public sealed partial class MainWindow
         }));
     }
     /// <summary>Forgets what was read about the files, so a model started since shows what its server declared.</summary>
-    void ForgetDeclarations() { if (loadedPreview != null) return; declarations.Clear(); fitHistories.Clear(); describeGeneration++; DescribeAll(); }
+    void ForgetDeclarations() { if (loadedPreview != null) return; declarations.Clear(); fitHistories.Clear(); exactNeeds.Clear(); describeGeneration++; DescribeAll(); }
 
     ModelLocation[] ScanRoots() => (librarySettings.IncludeCommon ? ModelDiscovery.CommonLocations() : []).Concat(librarySettings.Locations)
         .Append(new ModelLocation("Mason's folder", downloadSettings.Folder))
@@ -292,7 +317,8 @@ public sealed partial class MainWindow
     /// in the terminal is kept as it is.</summary>
     LaunchPreset SetupFor(LocalModel m)
     {
-        if (setupDrafts.TryGetValue(m.Path, out var draft)) return draft;
+        if (setupDrafts.TryGetValue(m.Path, out var draft))
+            return draft.ByHand ? draft : PlaceFor(m, draft.Context, AnswerFor(m, draft)).Setup;
         if (LoadedModel(m) is { } live) return SetupOf(live);
         var saved = LaunchPreset.Read(Store.Root, m.Path) is { } kept ? ModelsCard.Valid(kept, ProfileOf(m)) : null;
         if (saved is { ByHand: true }) return saved;
@@ -324,14 +350,17 @@ public sealed partial class MainWindow
         var loaded = Loaded(); var current = CurrentModel(); var ids = loaded.Select(s => s.Profile.Id).ToArray(); var id = ModelServing.ProfileId(m);
         var replacing = ModelInUse.Replaces(id, current?.Id, ids, alongside) is { } stop ? loaded.First(s => s.Profile.Id == stop) : null;
         bool takesOver = ModelInUse.TakesOver(id, current?.Id, ids, alongside, current is { ManagedCapability: null });
+        StopMeasuring();
+        // The device is the one the room says; the start chooses again if it is gone.
+        var device = setup.Gpu && m.Format == "GGUF" ? RoomFor(m)?.Adapters.FirstOrDefault()?.Device ?? "" : "";
         using var ct = new CancellationTokenSource(); modelLoad = ct; loadingModel = m.Path; if (takesOver) cardPath = m.Path; modelServing.ClearFailure(); ModelsChanged?.Invoke();
         try
         {
             Task<ServedModel> Start(bool gpu) => modelServing.Start(m, librarySettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token, null,
-                new ModelLaunchOptions(setup.Context) { Cache = setup.Cache ?? new(), ByHand = setup.ByHand }, null, replacing);
+                new ModelLaunchOptions(setup.Context) { Cache = setup.Cache ?? new(), ByHand = setup.ByHand, Device = device }, null, replacing);
             ServedModel served;
             try { served = await Start(setup.Gpu); }
-            catch (ModelCudaUnavailableException error)
+            catch (ModelGpuUnavailableException error)
             {
                 ct.Token.ThrowIfCancellationRequested();
                 if (!await OfferModelCpuRetry(error.Message)) throw;
@@ -375,58 +404,52 @@ public sealed partial class MainWindow
 
     // ---- memory -----------------------------------------------------------------------------------------------------
 
-    FitHistory? HistoryOf(LocalModel m, LaunchPreset setup)
+    /// <param name="room">The reading of the device it goes on, when that is known.</param>
+    FitHistory? HistoryOf(LocalModel m, LaunchPreset setup, GpuSample? room = null)
     {
         if (!setup.Gpu) return null;
-        var key = (m.Path, setup.Cache ?? new(), FitHistory.Device(gpuSample));
+        var key = (m.Path, setup.Cache ?? new(), FitHistory.Device(room ?? gpuSample));
         if (!fitHistories.TryGetValue(key, out var history)) fitHistories[key] = history = FitHistory.Open(Store.Root, m, librarySettings.LlamaServer, key.Item3, key.Item2);
         return history;
     }
-    ModelMemoryProfile? TunedProfile(LocalModel m, LaunchPreset setup) => ModelsCard.Tuned(ProfileOf(m), setup, HistoryOf(m, setup));
-    /// <summary>The graphics memory a loaded model holds: measured while it loaded, else the estimate for its setup.</summary>
-    double HeldGiB(ServedModel s) => !s.OnGpu ? 0 : s.MemoryGiB ?? ModelMemory.Assess(TunedProfile(s.Model, SetupOf(s)), null, SetupOf(s).Context).LowGiB ?? 0;
+    ModelMemoryProfile? TunedProfile(LocalModel m, LaunchPreset setup, GpuSample? room = null) => ModelsCard.Tuned(ProfileOf(m), setup, HistoryOf(m, setup, room));
+    /// <summary>What a loaded model holds where it runs: measured while it loaded, else the estimate for its setup.</summary>
+    double HeldGiB(ServedModel s) => (s.OnGpu ? s.MemoryGiB : null) ?? ModelMemory.Assess(TunedProfile(s.Model, SetupOf(s)), null, SetupOf(s).Context).LowGiB ?? 0;
+    HeldMemory Held(ServedModel s) => new(HeldGiB(s), s.Options?.Device ?? "", !s.OnGpu);
     /// <summary>The loaded models that stay while this one is used: all others, except the one it would replace.</summary>
     ServedModel[] Staying(LocalModel m)
     {
         var replaced = LoadedModel(m) == null ? ModelInUseNow()?.Id : null;
         return Loaded().Where(s => s.Id != replaced && !s.Model.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
-    double AppsGiB() => ModelsCard.Apps(gpuSample, Loaded().Sum(HeldGiB));
-    /// <summary>The graphics reading as it will be when this file loads: the models that stay and other apps keep theirs.</summary>
-    GpuSample? RoomFor(LocalModel m) => ModelsCard.Room(gpuSample, Staying(m).Sum(HeldGiB), AppsGiB());
+    /// <summary>The reading as it will be when this file loads, with the device it goes on: the models that stay and other
+    /// apps keep theirs.</summary>
+    GpuSample? RoomFor(LocalModel m) => ModelsCard.Room(m.Format == "GGUF" ? gpuSample : EngineDevices.ForTransformers(gpuSample), Loaded().Select(Held).ToArray(), Staying(m).Select(Held).ToArray(), ProfileOf(m));
     /// <summary>The file's sizes (and any other size asked for), each as it would sit wholly on the graphics card.</summary>
     ContextTile[] Tiles(LocalModel m, params int[] also)
     {
         var whole = new LaunchPreset(0, true, new());
-        var tuned = TunedProfile(m, whole); var history = HistoryOf(m, whole); var record = RecordOf(m); var room = RoomFor(m);
-        return ModelsCard.Tiles(ProfileOf(m), tuned, room, t => ModelsCard.Past(record, history, whole, t), m.Format == "GGUF", history, FreeSystemGiB(), also);
+        var room = RoomFor(m); var tuned = TunedProfile(m, whole, room); var history = HistoryOf(m, whole, room); var record = RecordOf(m);
+        return ModelsCard.Tiles(ProfileOf(m), tuned, room, t => ModelsCard.Past(record, history, whole, t), m.Format == "GGUF", history, room?.SystemFreeGiB, also);
     }
     /// <summary>The best fit for this computer among the file's sizes.</summary>
     int BestOf(LocalModel m) => ModelsCard.Best(Tiles(m), RecordOf(m)).Tokens;
     /// <summary>Where Mason puts a size of this file with the memory there is now.</summary>
-    Placement PlaceFor(LocalModel m, int tokens, FitChoice choice) =>
-        ModelsCard.Place(ProfileOf(m), RoomFor(m), tokens, choice, m.Format == "GGUF", HistoryOf(m, new(tokens, true, new())), FreeSystemGiB(),
-            ModelsCard.Past(RecordOf(m), HistoryOf(m, new(tokens, true, new())), new(tokens, true, new()), tokens) == true);
+    Placement PlaceFor(LocalModel m, int tokens, FitChoice choice) => RoomFor(m) is var room ?
+        ModelsCard.Place(ProfileOf(m), room, tokens, choice, m.Format == "GGUF", HistoryOf(m, new(tokens, true, new()), room), room?.SystemFreeGiB,
+            ModelsCard.Past(RecordOf(m), HistoryOf(m, new(tokens, true, new()), room), new(tokens, true, new()), tokens) == true) : null!;
     /// <summary>The fit in a list row: "Up to 64K" or "Spills at 16K".</summary>
     (string Text, bool Good) FitOf(LocalModel m) => ModelsCard.Short(Tiles(m), RecordOf(m));
     /// <summary>The largest context that fits, for choosing between models; 0 when none is known to.</summary>
     int RoomOf(LocalModel m) => Tiles(m).LastOrDefault(t => t.Good)?.Tokens ?? 0;
-    static double FreeSystemGiB()
-    {
-        var info = new MemoryStatus { Length = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatus>() };
-        return (GlobalMemoryStatusEx(ref info) ? info.AvailablePhysical : (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes) / ModelsPage.GiB;
-    }
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    struct MemoryStatus { public uint Length, Load; public ulong TotalPhysical, AvailablePhysical, TotalPage, AvailablePage, TotalVirtual, AvailableVirtual, AvailableExtended; }
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
+    /// <summary>A reading taken after this call: one already under way may have asked the engine that was just replaced.</summary>
+    async Task RefreshGpuNow() { while (gpuRead != null) await Task.Delay(100); await RefreshGpu(); }
     async Task RefreshGpu()
     {
         if (gpuRead != null || loadedPreview != null) return;
-        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10)); gpuRead = ct;
-        try { var sample = await GpuTelemetry.Read(ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(25)); gpuRead = ct;
+        try { var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
         catch (OperationCanceledException) { return; }
         finally { gpuRead = null; }
         ModelsChanged?.Invoke();
@@ -465,10 +488,11 @@ public sealed partial class MainWindow
         root.Loaded += async (_, _) =>
         {
             if (started) return; started = true;
+            ModelNeeds.Changed += () => DispatcherQueue.TryEnqueue(() => { exactNeeds.Clear(); ModelsChanged?.Invoke(); });
             await RefreshRuntimeFacts(); _ = RefreshLlamaNotice(false); await RefreshGpu(); await ScanModels();
         };
         // Every server Mason started stops with it, loaded alongside or not.
-        root.Unloaded += (_, _) => { modelScan?.Cancel(); modelServing.Dispose(); };
+        root.Unloaded += (_, _) => { modelScan?.Cancel(); StopMeasuring(); modelServing.Dispose(); };
         Closed += (_, _) => { readings.Stop(); downloads.Stop(); runtime.Stop(); gpuRead?.Cancel(); hubSearch?.Cancel(); modelHub?.Dispose(); };
         return page;
     }

@@ -101,7 +101,7 @@ struct ModelsEngines: View {
         let old = page.runtimeBuild ?? "the current build"
         let new = model.runtimeUpdate?.tag
         return HStack(spacing: 14) {
-            Text("Build for this Mac: \(LlamaRuntime.backend)" + (page.graphics.isEmpty ? "" : " (\(page.graphics))")).font(.system(size: 12))
+            Text("Build for this Mac: \(LlamaRuntime.backend)" + (page.graphics.isEmpty || LlamaRuntime.runsOnProcessor ? "" : " (\(page.graphics))")).font(.system(size: 12))
             Text("Other choices: none on a Mac").font(.system(size: 12)).foregroundStyle(Brand.muted)
             Spacer()
             if let new { Text("Keeps \(old) until \(new) has answered a test reply").font(.system(size: 12)).foregroundStyle(Brand.muted) }

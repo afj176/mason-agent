@@ -68,21 +68,21 @@ static void test_model_card() {
     CHECK(big.cache.kv == "q8_0" && big.cache.layers == -1 && answer_of(big) == sizes::Answer::Pack);
     card = model_card::card("Coder", "/m/coder.gguf", big, at, std::nullopt, false, tight);
     CHECK(card.question && card.question->options[1].chosen && !card.question->options[0].chosen && card.lines[1].text == "All on your RTX 5090 Laptop, conversation packed tighter");
-    // A file that can't be split or packed (weights run through Python) goes to the processor, and only that is offered.
+    // A file that can't be split or packed (weights run through Python) goes to the processor: one answer, so nothing is asked.
     card = model_card::card("Coder", "/m/coder", placed(131072, sizes::Answer::SystemMemory, under, tight.free_for("/m/coder"), nullptr, false), at, std::nullopt, false, tight, nullptr, false);
-    CHECK(card.question && card.question->options.size() == 1 && card.question->options[0].title == "Run it on the processor" && card.lines[1].text == "Runs on the processor, slowest");
+    CHECK(!card.question && card.lines[1].text == "Runs on the processor, slowest");
 
-    // System memory is checked too. With no room there for what leaves the card, only packing is offered; when
+    // System memory is checked too. With no room there for what leaves the card, only packing is left, and the line says it; when
     // that can't be done either, the size is too big for the computer and nothing is asked. The button stays.
     Room cramped = tight;
     cramped.memory.system_free_bytes = 0.2 * kGiB;
     Settings squeezed = placed(131072, sizes::Answer::SystemMemory, under, cramped.free_for("/m/coder.gguf"), nullptr, true);
     card = model_card::card("Coder", "/m/coder.gguf", squeezed, at, std::nullopt, false, cramped);
-    CHECK(squeezed.cache.kv == "q8_0" && card.question && card.question->options.size() == 1 && card.question->options[0].title == "Pack the conversation tighter" && card.question->options[0].chosen);
+    CHECK(squeezed.cache.kv == "q8_0" && !card.question && card.lines[1].text == "All on your RTX 5090 Laptop, conversation packed tighter");
     cramped.memory.system_free_bytes = 8 * kGiB;
     squeezed = placed(131072, sizes::Answer::SystemMemory, under, cramped.free_for("/m/coder"), nullptr, false);
     card = model_card::card("Coder", "/m/coder", squeezed, at, std::nullopt, false, cramped, nullptr, false);
-    CHECK(!card.question && card.lines[1].text == "Too big for this computer's memory" && card.lines[1].tone == Tone::Over && texts(card) == (Texts{"Load model*"}));
+    CHECK(!card.question && card.label == "Too big for this computer" && card.label_tone == Tone::Over && starts_with(card.headline, "Needs ") && card.lines.size() == 2 && texts(card) == (Texts{"Load anyway"}));
     CHECK(card.chips[2].chosen && card.chips[2].line == "Too big for this computer" && card.chips[3].line == "Too big for this computer" && card.sizes.back().line == "Too big for this computer" && card.chips[1].line == "Best fit");
     // Just fits: on the card whole, with no question.
     const Settings snug = placed(131072, sizes::Answer::SystemMemory, under, room.free_for("/m/coder.gguf"), nullptr, true);
@@ -134,7 +134,7 @@ static void test_model_card() {
     const Room plain{{"System memory", 30 * kGiB, 32 * kGiB, false}, {}, ""};
     const Settings on_processor = placed(65536, sizes::Answer::SystemMemory, under, plain.free_for("/m/coder.gguf"), nullptr, true);
     card = model_card::card("Coder", "/m/coder.gguf", on_processor, at, std::nullopt, false, plain);
-    CHECK(on_processor.cpu && card.lines[1].text == "Runs on the processor" && card.lines[2].text == "16.5 of 32.0 GB system memory" && !card.question && card.sentence.empty());
+    CHECK(on_processor.cpu && card.lines[1].text == "Runs on the processor" && card.lines[2].text == "16.5 of 32.0 GB system memory" && !card.question && card.sentence == "Other apps are using 2.0 GB of system memory.");
 
     // What a model opens with: the best fit; the size and answer of its last load, placed again; or what was set by hand.
     const LocalModel coder{"Coder-Q4_K_M", "/m/coder.gguf", 10'000'000'000, "Test"};
@@ -379,7 +379,7 @@ static void test_model_words() {
     profile.context_declared = true;
     CHECK(fits(profile, {}).text == "Checked when it loads" && fits(profile, {"Card", 24 * kGiB, 24 * kGiB, true}).text == "Up to 128K");
     const std::string least = context_label(sizes::coding_floor());
-    CHECK(fits(profile, {"Card", 6 * kGiB, 24 * kGiB, true}).text == "Spills at " + least && fits(profile, {"System memory", 6 * kGiB, 24 * kGiB, false}).text == "Too large at " + least);
+    CHECK(fits(profile, {"Card", 6 * kGiB, 24 * kGiB, true}).text == "Spills at " + least && fits(profile, {"System memory", 6 * kGiB, 24 * kGiB, false}).text == "Too big for this computer");
     // The lists have no ceiling either: a model that holds a million says so when the memory allows.
     MemoryProfile million = profile;
     million.max_context = 1048576;

@@ -15,10 +15,12 @@ public static partial class QuickSetup
     public sealed record Choice(HubRepository Repository, HubVariant Variant, double NeededGiB, string Reason);
 
     /// <summary>CUDA 13 for NVIDIA (the release notes require driver 580+; the embedded check falls back to CPU),
-    /// Vulkan for other GPUs, CPU otherwise.</summary>
-    public static string Backend(GpuSample? sample) =>
-        sample?.Adapters is not { Length: > 0 } adapters ? "cpu"
-        : adapters.Any(a => a.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) ? "cuda-13.5" : "vulkan";
+    /// Vulkan for any other graphics chip Windows lists, CPU when there is none.</summary>
+    public static string Backend(GpuSample? sample)
+    {
+        var names = (sample?.Adapters.Select(a => a.Name) ?? []).Concat(sample?.Listed ?? []).ToArray();
+        return names.Length == 0 ? "cpu" : names.Any(n => n.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) ? "cuda-13.5" : "vulkan";
+    }
 
     /// <summary>Weights plus KV cache and working memory for an 8K context: about 15% of the weights plus 1.5 GiB.</summary>
     public static double NeededGiB(long bytes) => bytes / 1073741824d * 1.15 + 1.5;

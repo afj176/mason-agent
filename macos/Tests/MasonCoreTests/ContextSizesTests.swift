@@ -276,7 +276,8 @@ final class ContextSizesTests: XCTestCase {
         XCTAssertTrue(amount.allSatisfy { card.pack(for: $0.tokens) != nil }, "packing makes it fit: the amount, as the question says it")
         XCTAssertTrue(view.chips.contains { $0.line == ModelCard.tooBigChip || $0.line == "Most this model holds" })
         XCTAssertNil(view.question, "1M is too big however it is packed: no question")
-        XCTAssertEqual(view.lines.map(\.text).filter { $0.hasPrefix("Too big") }, ["Too big for this Mac's memory"], "the placement line keeps the longer words")
+        XCTAssertEqual(view.lines.map(\.text).filter { $0.hasPrefix("Too big") }, [], "the size in view says what it needs instead")
+        XCTAssertEqual(view.label, "Too big for this Mac"); XCTAssertEqual(view.headline, "Needs 136.5 GB")
     }
 
     // MARK: the chips
@@ -308,17 +309,17 @@ final class ContextSizesTests: XCTestCase {
         let view = card.sizeView
         XCTAssertEqual(view.label, "Best fit for this Mac")
         XCTAssertEqual(view.chips.map(\.label), ["32K", "64K", "128K", "1M"])
-        XCTAssertEqual(view.chips.map(\.line), ["Fits", "Best fit", "512 MB too big", "Most this model holds"])
-        XCTAssertEqual(view.chips.last?.tone, .caution)
+        XCTAssertEqual(view.chips.map(\.line), ["Fits", "Best fit", "512 MB too big", "Too big for this Mac"])
+        XCTAssertEqual(view.chips.last?.tone, .bad)
         XCTAssertEqual(view.allTitle, "All 10 sizes"); XCTAssertTrue(view.hasMore)
         XCTAssertEqual(view.all.last?.memory, "136.5 GB")
         XCTAssertEqual(card.custom("2m").problem, "Example-1M holds up to 1M.")
         var whole = card
         whole.setup = card.choosing(1_048_576)
-        XCTAssertEqual(whole.sizeView.headline, "1M context")
-        XCTAssertEqual(whole.sizeView.label, "Your choice")
-        XCTAssertEqual(whole.buttons.first?.title, "Load model")
+        XCTAssertEqual(whole.sizeView.headline, "Needs 136.5 GB")
+        XCTAssertEqual(whole.sizeView.label, "Too big for this Mac")
+        XCTAssertEqual(whole.buttons.first?.title, "Load anyway")
         XCTAssertNil(whole.sizeView.question, "packing does not make a million fit here")
-        XCTAssertEqual(whole.sizeView.lines[1].text, "Too big for this Mac's memory")
+        XCTAssertEqual(whole.sizeView.lines[1].text, "It is likely to fail or stop responding if you load it")
     }
 }

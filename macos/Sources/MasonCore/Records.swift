@@ -513,7 +513,7 @@ public enum ContextAdvice {
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
         if best.fits {
-            return ContextRecommendation(gpu: true, context: best.tokens, text: "Best fit: \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
+            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(memory.processor ? "Largest that fits in memory" : "Best fit"): \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
         }
         return ContextRecommendation(gpu: false, context: best.tokens, text: "No size fits this Mac's memory now. \(size) is the least for coding sessions.")
     }

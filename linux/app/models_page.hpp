@@ -63,6 +63,9 @@ private:
     Gtk::MenuButton name_button_;
     Gtk::Box can_{Gtk::Orientation::HORIZONTAL, 16};
     PoseView bear_;
+    /// "Your engine can't use your Radeon 8065S", with the button that puts it right.
+    Gtk::Box notice_{Gtk::Orientation::HORIZONTAL, 12};
+    std::string notice_shown_;
     std::string can_shown_, buttons_shown_, lines_shown_, chips_shown_, sizes_shown_, question_shown_, bear_shown_;
     /// The size in view (label, headline and three lines) with the buttons beside it.
     Gtk::Box size_block_{Gtk::Orientation::VERTICAL, 12}, lines_{Gtk::Orientation::VERTICAL, 6};
@@ -88,6 +91,9 @@ private:
     Gtk::Label question_title_;
     Gtk::Label files_line_, engine_line_;
     /// Another size, placed by Mason; `answer` when "How should it fit?" was answered.
+    /// A size placed by Mason in this room, with the answer given to "How should it fit?".
+    model_card::Settings place(const LocalModel& model, const model_card::Room& room, int tokens);
+    sizes::Answer draft_answer_ = sizes::Answer::SystemMemory;
     void choose_size(int tokens, std::optional<sizes::Answer> answer = std::nullopt);
     void use_custom_size();
     void build_card(Gtk::Box& body);

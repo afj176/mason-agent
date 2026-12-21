@@ -26,6 +26,8 @@ bool enough_for_coding(int tokens, const ModelRecord* record);
 
 /// What a size takes where the model runs, in GiB: the lower estimate, or rough_need when the file says too little.
 double need_gib(const MemoryProfile& profile, const MemoryReading& memory, int tokens);
+/// Whether the need at a size comes from the model's header or the engine, and is not the rough one.
+bool known(const MemoryProfile& profile, int tokens);
 /// Mason started the model at this size here: a start kept for these settings, or (for a profile not yet narrowed to
 /// settings) the model's record.
 bool started_here(const MemoryProfile& profile, int tokens, const ModelRecord* record);
@@ -41,16 +43,22 @@ bool sits_wholly(const MemoryProfile& profile, const MemoryReading& memory, int 
 
 struct BestFit {
     int context = 0;
-    /// It sits wholly in the memory read (graphics memory, or system memory on a computer without a card).
+    /// It sits wholly where it runs, with the reserve: on the graphics chip, or in system memory on the processor.
     bool whole = false;
-    /// Without a graphics card Mason can read: it runs on the processor.
+    /// It runs on the processor: there is no graphics chip the engine can use, or not one layer fits on it.
     bool processor = false;
+    /// Only part of it goes to the graphics chip: "Suggested", not "Best fit".
+    bool partly = false;
+    /// Nothing fits on this computer, not even in system memory.
+    bool too_big = false;
     /// "largest that fits the graphics card", "ran here before", "memory is measured when it loads", …
     std::string why;
 };
-/// The one rule for the best fit: the largest size that is enough for coding and sits wholly in the memory; with
-/// none, the largest that sits wholly; with none of those either, the coding floor (or all the model holds when that
-/// is less), with the overflow in system memory. It has no ceiling of its own.
+/// The one rule for the size Mason picks: the largest that is enough for coding and sits wholly on the graphics chip;
+/// with none, the largest that sits wholly. When only part can go to the chip it is the coding floor (or all the model
+/// holds when that is less), since a larger one is slower. On the processor it is the largest that fits free system
+/// memory, by the same rule. When the coding floor is too big for the computer it is the largest smaller size that isn't;
+/// `too_big` only when every size is. It has no ceiling of its own.
 BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
 
 // ---- the chips --------------------------------------------------------------------------------------------------
@@ -91,8 +99,8 @@ struct Placement {
     /// The conversation is packed (cache.kv says how).
     bool packed = false;
     bool just = false;     ///< whole, with no reserve left: "Just fits"
-    bool no_room = false;  ///< the part for system memory is more than is free there
-    bool too_big = false;  ///< "Too big for this computer's memory"
+    bool no_room = false;  ///< the part for system memory (all of it, with shared memory) is more than is free there
+    bool too_big = false;  ///< "Too big for this computer"
     /// How much too big for the memory, 0 when it fits.
     double over_gib = 0;
     /// What "Put N GB in system memory" moves, and what the answer in force moves.
@@ -102,11 +110,14 @@ struct Placement {
     /// "q8_0" or "q4_0" when packing makes the size fit, else empty: the second answer is offered only then.
     std::string pack_kv;
 };
+/// A model's needs on the processor, from its needs on the graphics chip.
+MemoryProfile on_processor(MemoryProfile profile);
 /// The model's profile under a cache and layer choice, with the starts Mason saw at it.
 using Under = std::function<MemoryProfile(const CachePlan&)>;
 /// The one rule for placement. A size that sits wholly goes wholly on the graphics card. One that doesn't keeps the
 /// most layers on the card that fit (by the partial-offload estimate) and puts the rest in system memory, or packs
-/// the conversation (q8_0, then q4_0) when that is the answer and makes it fit. `gguf`: the file can be split and packed.
+/// the conversation (q8_0, then q4_0) when that is the answer and makes it fit. Too big is judged against system memory
+/// once: with a card's own memory the overflow has to fit there, with shared memory the whole model does. `gguf`: the file can be split and packed.
 Placement place(int context, Answer answer, const Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf);
 
 // ---- the lists' marks -------------------------------------------------------------------------------------------

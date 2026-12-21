@@ -19,14 +19,16 @@ public sealed record CachePlan(string Kv = "f16", int Layers = -1)
         plan.Validate(blocks);
         return plan;
     }
-    public string[] Arguments => Kv == "f16" ? [] : ["-ctk", Kv, "-ctv", Kv, "-fa", "on"];
+    /// <summary>What a packed conversation takes of a full one.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public double ContextScale => Kv switch { "q8_0" => 34d/64, "q4_0" => 18d/64, _ => 1 };
+    [System.Text.Json.Serialization.JsonIgnore] public string[] Arguments => Kv == "f16" ? [] : ["-ctk", Kv, "-ctv", Kv, "-fa", "on"];
     public ModelMemoryProfile Apply(ModelMemoryProfile p)
     {
         Validate(p.Blocks);
         // 32 values plus one FP16 scale per quantization block. Keep the compute and projector allocations intact.
-        double scale = Kv switch { "q8_0" => 34d/64, "q4_0" => 18d/64, _ => 1 };
+        double scale = ContextScale;
         double share = Layers < 0 ? 1 : (double)Layers / p.Blocks;
-        return p with { WeightBytes = p.WeightBytes * share, KvBytesPerToken = p.KvBytesPerToken * scale * share,
+        return p with { Plan = this, WeightBytes = p.WeightBytes * share, KvBytesPerToken = p.KvBytesPerToken * scale * share,
             WorkspaceBytes = p.WorkspaceBytes + p.WindowBytes * (share * scale - 1) };
     }
     public string Explain(ModelMemoryProfile p)
@@ -72,8 +74,9 @@ public sealed class FitHistory
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return null; }
     }
-    public static string Device(GpuSample? sample) => sample is {Error:null, Adapters.Length:1} && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES"))
-        ? $"{sample.Adapters[0].Id}|{sample.Adapters[0].Name}|{sample.Adapters[0].TotalMiB}" : "";
+    public static string Device(GpuSample? sample) => sample is {Error:null, Adapters.Length:1}
+        // What a shared chip may use follows the system's free memory, so its total is not part of what it is.
+        ? $"{sample.Adapters[0].Id}|{sample.Adapters[0].Name}|{(sample.Adapters[0].Shared ? 0 : sample.Adapters[0].TotalMiB)}" : "";
     public void Save(int tokens, double? gib)
     {
         try
@@ -102,6 +105,11 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
     public CachePlan Cache { get; init; } = new();
     /// <summary>Placed by hand in the terminal (--kv, --gpu-layers or cpu) instead of by Mason.</summary>
     public bool ByHand { get; init; }
+    /// <summary>The engine's name for the device or devices the model goes on ("Vulkan0", "CUDA0,CUDA1").</summary>
+    public string Device { get; init; } = "";
+    /// <summary>Where llama-server puts the model. Several cards share the layers the engine's own way; one card takes them all.</summary>
+    public string[] Placed(bool gpu) => !gpu ? ["--device", "none", "--split-mode", "none", "-ngl", "0"]
+        : ["--device", Device.Length > 0 ? Device : "CUDA0", .. Device.Contains(',') ? [] : new[] { "--split-mode", "none" }, "-ngl", Cache.Layers > 0 ? Cache.Layers.ToString() : "999"];
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");
@@ -132,6 +140,12 @@ public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToke
     public double ProjectorBytes { get; init; }
     public bool Experts { get; init; }
     public FitHistory? History { get; init; }
+    /// <summary>What llama.cpp itself says the model needs (<see cref="ModelNeeds"/>), and the setup this profile stands for.</summary>
+    public ModelNeedTable? Exact { get; init; }
+    public CachePlan Plan { get; init; } = new();
+    public bool OnProcessor { get; init; }
+    /// <summary>The companion file beside the weights reads images (one with only an audio encoder doesn't).</summary>
+    public bool ReaderSees { get; init; }
 }
 /// <summary>A fit verdict. <see cref="Estimated"/> is false when only the weights are known (a lower bound), and
 /// <see cref="FreeGiB"/>/<see cref="SpareGiB"/> are set whenever a usable memory reading was compared.</summary>
@@ -145,7 +159,7 @@ public sealed record ModelFit(string State,string Detail,double? LowGiB=null,dou
 public static class ModelMemory
 {
     const double GiB=1073741824;
-    const long HeaderLimit=16*1024*1024;
+    const long HeaderLimit=GgufHeader.HeaderLimit;
     /// <summary>llama-server's logical batch (-b) for chat models.</summary>
     public const int BatchTokens=2048;
     /// <summary>llama-server's physical batch (-ub) for chat models: 1024 on the GPU, 512 on the CPU.</summary>
@@ -172,7 +186,7 @@ public static class ModelMemory
                 if (model.Task == "Chat" && ModelProjector.Find(model.Path) is { } projector)
                 {
                     long bytes = FileBytes(projector);
-                    profile = profile with { ProjectorBytes = bytes, WorkspaceBytes = profile.WorkspaceBytes + bytes };
+                    profile = profile with { ProjectorBytes = bytes, ReaderSees = ModelProjector.Reads(projector).Images, WorkspaceBytes = profile.WorkspaceBytes + bytes };
                 }
                 return profile;
             }
@@ -235,7 +249,7 @@ public static class ModelMemory
             Bound();if(type==8)return Text(keep);
             if(type==9)
             {
-                var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>1_000_000)throw new InvalidDataException();
+                var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>GgufHeader.ArrayLimit)throw new InvalidDataException();
                 // A short array of numbers or flags (per-layer KV heads, which layers are recurrent) is kept as numbers.
                 bool numbers=keep&&length<=4096&&element is not 8;var kept=numbers?new double[length]:null;
                 for(ulong j=0;j<length;j++){var item=Value(element,false);if(kept!=null)kept[j]=item is bool flag?(flag?1:0):Convert.ToDouble(item,System.Globalization.CultureInfo.InvariantCulture);}
@@ -243,10 +257,12 @@ public static class ModelMemory
             }
             object v=type switch{0=>reader.ReadByte(),1=>reader.ReadSByte(),2=>reader.ReadUInt16(),3=>reader.ReadInt16(),4=>reader.ReadUInt32(),5=>reader.ReadInt32(),6=>reader.ReadSingle(),7=>reader.ReadBoolean(),10=>reader.ReadUInt64(),11=>reader.ReadInt64(),12=>reader.ReadDouble(),_=>throw new InvalidDataException()};Bound();return v;
         }
-        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size") || key.Contains(".attention.sliding_window") || key.EndsWith("_length_swa") || key.Contains(".loop.") || key.EndsWith(".expert_count") || key.EndsWith(".attention.shared_kv_layers");
+        for(ulong i=0;i<count;i++)try{var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size") || key.Contains(".attention.sliding_window") || key.EndsWith("_length_swa") || key.Contains(".loop.") || key.EndsWith(".expert_count") || key.EndsWith(".attention.shared_kv_layers");
             // The token list is skipped, but its length is the vocabulary (the logits part of the compute buffer).
             if(key=="tokenizer.ggml.tokens"&&type==9){var start=input.Position;reader.ReadUInt32();var tokens=reader.ReadUInt64();input.Position=start;if(tokens is >0 and <=10_000_000)values["vocabulary"]=(double)tokens;}
             var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
+        // Something later in the header can't be read: the architecture, context and layers already found still count.
+        catch(Exception e) when(e is InvalidDataException or EndOfStreamException && values.ContainsKey("general.architecture")){break;}
         var architecture=values.GetValueOrDefault("general.architecture") as string??"";
         bool contextDeclared=values.TryGetValue(architecture+".context_length",out var declared)&&declared is not string and not bool&&double.IsFinite(Convert.ToDouble(declared))&&Convert.ToDouble(declared)>=64;
         int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):0;
@@ -389,11 +405,13 @@ public static class ModelMemory
         var workspace=profile.WorkspaceBytes+profile.WorkspacePerToken*tokens;
         double low=estimated?(profile.WeightBytes+cache+workspace)/GiB:profile.WeightBytes/GiB;
         double high=estimated?(profile.WeightBytes*1.12+cache*1.15+workspace*1.5)/GiB:low;
+        // llama.cpp's own figure replaces the estimate; the image reader is loaded beside it.
+        if (profile.Exact?.Bytes(profile.Plan,profile.OnProcessor,tokens,profile.Blocks) is { } exact) { estimated=true; low=high=(exact+profile.ProjectorBytes+(sample?.Adapters is [{Shared:true}]?profile.Exact.HostBytes(profile.Plan,profile.OnProcessor,tokens):0))/GiB; }
         if (estimated && profile.History?.Range(tokens,low,high) is { } learned)
             (low,high) = learned;
         var range=estimated?$"Estimated {low:0.0}–{high:0.0} GiB at {tokens:N0} context tokens.":$"The weights alone are {low:0.0} GiB.";
         if(sample==null || sample.Error!=null || (now??DateTimeOffset.Now)-sample.At>TimeSpan.FromSeconds(15))return new(ModelFit.Waiting,range+" A fresh driver reading is needed.",low,high,Estimated:estimated);
-        if(sample.Adapters.Length!=1 || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES")))return new("Estimate unavailable",range+" GPU mapping is ambiguous; capacity is never pooled across adapters.",low,high,Estimated:estimated);
+        if(sample.Adapters.Length!=1)return new("Estimate unavailable",range+" There is no one graphics reading to compare with.",low,high,Estimated:estimated);
         var gpu=sample.Adapters[0];
         if(!gpu.FreeMiB.HasValue || !gpu.TotalMiB.HasValue || gpu.TotalMiB<=0 || gpu.FreeMiB<0 || gpu.FreeMiB>gpu.TotalMiB)return new("GPU memory unavailable",range+" The driver did not report usable free memory.",low,high,Estimated:estimated);
         double free=gpu.FreeMiB.Value/1024,reserve=Math.Max(.5,gpu.TotalMiB.Value/1024*.05);
@@ -411,6 +429,8 @@ public enum FitTone{Fits,Tight,TooLarge,Muted}
 /// <summary>The context sizes offered for a model and the words shown for each fit, shared by the Library panel and the CLI.</summary>
 public static class ModelLadder
 {
+    /// <summary>How long a load may take: five minutes, and one more for every 5 GiB, so a large model on a slow disk gets there.</summary>
+    public static TimeSpan LoadLimit(long bytes)=>TimeSpan.FromMinutes(5+Math.Ceiling(Math.Max(0,bytes)/(5*1073741824d)));
     /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to the coding floor:
     /// null at the floor or below.</summary>
     public static int? StepDown(int tokens){int floor=Mason.Code.ContextSizes.CodingFloor();return tokens>floor?Math.Max(floor,tokens/2):null;}
@@ -487,6 +507,6 @@ public static class ModelLadder
         var cache=System.Text.RegularExpressions.Regex.Match(model.Path,@"models--(?<org>[^\\/]+?)--(?<name>[^\\/]+)");
         return cache.Success?cache.Groups["org"].Value+"/"+cache.Groups["name"].Value:null;
     }
-    /// <summary>"NVIDIA GeForce RTX 4070 Laptop GPU" → "RTX 4070 Laptop GPU".</summary>
-    public static string Short(string name)=>System.Text.RegularExpressions.Regex.Replace(name,@"^(NVIDIA\s+)?(GeForce\s+)?","",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+    /// <summary>"NVIDIA GeForce RTX 4070 Laptop GPU" → "RTX 4070 Laptop" (<see cref="EngineDevices.ShortName"/>).</summary>
+    public static string Short(string name)=>EngineDevices.ShortName(name);
 }

@@ -332,7 +332,7 @@ final class UpdatesModelsTests: XCTestCase {
         XCTAssertEqual((unknown as? RuntimeTooOld)?.architecture, "qwen35")
         XCTAssertEqual((unknown as? RuntimeTooOld)?.description, "This llama.cpp can't run qwen35 models yet. Update llama.cpp and try again.")
         let memory = ModelReadiness.failure(log: "ggml_metal: failed to allocate buffer\n", managed: true, neededBytes: 21 * 1_073_741_824, freeBytes: 16 * 1_073_741_824)
-        XCTAssertEqual((memory as? MasonError)?.description, "Not enough GPU memory: needs 21 GB, 16 GB free")
+        XCTAssertEqual((memory as? MasonError)?.description, "Not enough memory: needs 21 GB, 16 GB free")
         let other = ModelReadiness.failure(log: "line one\nsomething broke here\n\n", managed: false, neededBytes: nil, freeBytes: nil)
         XCTAssertEqual((other as? MasonError)?.description, "llama.cpp stopped while loading: something broke here")
         XCTAssertEqual(ModelReadiness.percent("llama_model_load: loading 62%"), 62)

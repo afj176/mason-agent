@@ -15,6 +15,8 @@ public struct CachePlan: Equatable, Codable, Sendable {
         let scale = kv == "q8_0" ? 34.0 / 64 : kv == "q4_0" ? 18.0 / 64 : 1
         p.kvBytesPerToken *= scale
         p.workspaceBytes += p.windowBytes * (scale - 1)
+        // The engine's figures are for a model wholly on the graphics; a number of layers placed by hand has none.
+        p.needName = layers > 0 ? "" : kv
         return p
     }
     public func detail(_ p: ModelMemoryProfile) -> String {
@@ -46,7 +48,7 @@ public struct FitObservation: Equatable, Codable {
         guard !model.transformers, let runtime, !runtime.isEmpty else { return nil }
         let machine = ProcessInfo.processInfo
         var key = ["v1", machine.hostName, String(machine.physicalMemory), machine.operatingSystemVersionString,
-                   cpu ? "cpu" : "metal", cache.kv, String(cache.layers), "1024"]
+                   cpu || MacMemory.read().processor ? "cpu" : "metal", cache.kv, String(cache.layers), "1024"]
         var files = ModelMemory.parts(of: URL(fileURLWithPath: model.path)) + [URL(fileURLWithPath: runtime)]
         if model.role == .vision, let projector = model.projector { files.append(projector) }
         for file in files {

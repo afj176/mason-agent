@@ -38,7 +38,7 @@ struct ModelCardView: View {
         }
         .padding(.horizontal, 24).padding(.vertical, 20)
         .modelsCard(radius: 12)
-        .task(id: key(card)) { await model.readCard(item) }
+        .task(id: key(card)) { await model.readCard(item); await model.measureNeeds(item) }
     }
 }
 
@@ -144,12 +144,13 @@ struct CardHead: View {
 // MARK: the size in view
 
 /// The size the model loads with: a small label, the size as a headline, and three lines (coding, placement, memory).
+/// A size that is too big for this Mac has a red label, what it needs as the headline, and two lines.
 struct CardSizeInView: View {
     let sizes: CardSizes
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(sizes.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.accent)
+            Text(sizes.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(sizes.tooBig ? Brand.fitOver : Brand.accent)
             Text(sizes.headline).font(Brand.display(40, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(sizes.lines, id: \.text) { line in CardLineView(line: line) }
@@ -168,7 +169,7 @@ struct CardLineView: View {
     var symbol: String {
         switch line.tone {
         case .good: return "checkmark"
-        case .caution: return "exclamationmark.triangle"
+        case .caution, .bad: return "exclamationmark.triangle"
         case .plain: return "minus"
         }
     }
@@ -177,6 +178,7 @@ struct CardLineView: View {
         case .good: return Brand.fitGood
         case .caution: return Brand.fitTight
         case .plain: return Brand.muted
+        case .bad: return Brand.fitOver
         }
     }
 
@@ -335,6 +337,7 @@ func sizeTone(_ tone: CardTone) -> Color {
     case .good: return Brand.fitGood
     case .caution: return Brand.fitTight
     case .plain: return Brand.muted
+    case .bad: return Brand.fitOver
     }
 }
 
@@ -388,17 +391,17 @@ struct SizeRowView: View {
 
 // MARK: how should it fit?
 
-/// Shown only when the chosen size is too big. On a Mac the one answer is to pack the conversation; pressing it again
-/// takes the answer back.
+/// Shown only when the chosen size is too big and packing the conversation makes it fit: pack it, or load it at full
+/// accuracy anyway. One of the two is always chosen.
 struct CardFitQuestion: View {
     let question: FitQuestion
-    let answer: (String?) -> Void
+    let answer: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(question.title).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).fixedSize(horizontal: false, vertical: true)
             ForEach(question.options) { option in
-                FitOptionRow(option: option) { answer(option.selected ? nil : option.kv) }
+                FitOptionRow(option: option) { answer(option.kv) }
             }
         }
     }

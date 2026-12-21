@@ -251,9 +251,9 @@ public enum ModelReadiness {
         let lower = log.lowercased()
         if ["out of memory", "failed to allocate", "insufficient memory", "outofmemory", "unable to allocate", "cudamalloc failed", "not enough memory"].contains(where: lower.contains) {
             if let neededBytes, let freeBytes, neededBytes > 0, freeBytes > 0 {
-                return MasonError("Not enough GPU memory: needs \(gigabytes(neededBytes)) GB, \(gigabytes(freeBytes)) GB free")
+                return MasonError("Not enough memory: needs \(gigabytes(neededBytes)) GB, \(gigabytes(freeBytes)) GB free")
             }
-            return MasonError("Not enough GPU memory to load this model.")
+            return MasonError("Not enough memory to load this model.")
         }
         let last = log.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty } ?? "no output"
         return MasonError("llama.cpp stopped while loading: \(last.count > 200 ? String(last.prefix(199)) + "…" : last)")

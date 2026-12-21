@@ -1,4 +1,6 @@
 #include "search_settings.hpp"
+#include "engine_devices.hpp"
+#include "model_needs.hpp"
 #include "web.hpp"
 
 #include <cstdlib>
@@ -97,6 +99,8 @@ Controller::~Controller() {
     }
     if (scan_cancel_) scan_cancel_->store(true);
     if (scan_thread_.joinable()) scan_thread_.join();
+    if (needs_cancel_) needs_cancel_->store(true);
+    if (needs_thread_.joinable()) needs_thread_.join();
     if (chat_thread_.joinable()) chat_thread_.join();
     if (schedule_thread_.joinable()) schedule_thread_.join();
     if (mcp_thread_.joinable()) mcp_thread_.join();
@@ -2065,29 +2069,42 @@ bool Controller::answering(const ModelServer& server) const {
     return (chat_running && chat_endpoint_ == server.endpoint) || (!testing_path.empty() && testing_path == server.model.path);
 }
 
-MemoryProfile Controller::profile_under(const LocalModel& model, const model_card::Settings& settings) const {
-    const auto found = profiles.find(model.path);
+namespace {
+MemoryProfile raw_profile(const std::map<std::string, MemoryProfile>& profiles, const LocalModel& model) {
+    if (const auto found = profiles.find(model.path); found != profiles.end()) return found->second;
     MemoryProfile profile;
-    if (found != profiles.end()) {
-        profile = found->second;
-    } else {
-        profile.unknown = "not read yet";
-        profile.weight_bytes = static_cast<double>(model.bytes);
-    }
-    return model_card::under(model, profile, settings, runtime_path, memory);
+    profile.unknown = "not read yet";
+    profile.weight_bytes = static_cast<double>(model.bytes);
+    return profile;
+}
+}  // namespace
+
+MemoryProfile Controller::profile_under(const LocalModel& model, const model_card::Settings& settings, const MemoryReading& where) const {
+    return model_card::under(model, raw_profile(profiles, model), settings, runtime_path, where);
+}
+
+model_card::Room Controller::room_of(const model_card::Room& all, const LocalModel& model, bool as_it_runs) const {
+    // With the model's record, as a start judges it, so the card and the start agree on where it goes. Only a choice
+    // between cards needs it.
+    const std::optional<ModelRecord> record = all.memory.cards.size() > 1 ? records::find(abilities::key_of_file(model.path), home()) : std::nullopt;
+    return model_card::room_for(all, model, raw_profile(profiles, model), runtime_path, record ? &*record : nullptr, as_it_runs);
 }
 
 model_card::Settings Controller::settings_for(const LocalModel& model) const {
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), home());
-    return model_card::remembered(model, [&](const CachePlan& plan) { return profile_under(model, {0, false, plan}); }, room().free_for(model.path), Preferences::load(), record ? &*record : nullptr);
+    const model_card::Room own = room_of(room(), model, false);
+    return model_card::remembered(model, [&](const CachePlan& plan) { return profile_under(model, {0, false, plan}, own.memory); }, own.free_for(model.path), Preferences::load(), record ? &*record : nullptr);
 }
 
 model_card::Room Controller::room() const {
     model_card::Room room{memory, {}, {}};
     for (const auto& server : loaded_.all()) {
-        const model_card::Settings settings = settings_of(*server);
-        room.loaded.push_back({model_card::display_name(server->model), server->model.path,
-                               model_card::loaded_bytes(profile_under(server->model, settings), settings, memory), loaded_.in_use() == server.get()});
+        // Judged where it runs: on its own card, or where PyTorch does.
+        const MemoryReading where = server->model.transformers && memory.python ? *memory.python : devices::on(memory, server->devices);
+        model_card::Loaded loaded = model_card::loaded(model_card::display_name(server->model), server->model.path,
+                                                       [&](const model_card::Settings& settings) { return profile_under(server->model, settings, where); }, settings_of(*server), where, server->devices,
+                                                       loaded_.in_use() == server.get());
+        room.loaded.push_back(std::move(loaded));
     }
     if (endpoint && !loaded_.in_use()) room.connected = endpoint_name;
     return room;
@@ -2096,19 +2113,64 @@ model_card::Room Controller::room() const {
 void Controller::read_memory_now() {
     if (reading_memory_) return;
     reading_memory_ = true;
+    read_memory_again_ = false;
     const auto alive = alive_;
     std::thread([this, alive] {
         const MemoryReading now = read_memory();
         if (!*alive) return;
         post([this, now] {
             reading_memory_ = false;
+            // The engine changed meanwhile: this is what the one before it could use.
+            if (read_memory_again_) {
+                read_memory_now();
+                return;
+            }
+            memory_read = true;
             // While a model loads it fills the memory: the reading from before says what it will have.
             if (!starting_path.empty() && memory.usable()) return;
-            const bool moved = now.device != memory.device || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB;
+            const bool moved = now.device != memory.device || now.devices != memory.devices || now.engine != memory.engine || std::abs(now.total_bytes - memory.total_bytes) > 0.04 * kGiB ||
+                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB;
             memory = now;
             if (moved) memory_changed.emit();
         }, false);
     }).detach();
+}
+
+void Controller::check_engine() {
+    devices::forget(true);
+    forget_memory_reading();
+    read_memory_again_ = reading_memory_;
+    read_memory_now();
+}
+
+void Controller::measure_needs(const LocalModel& model, const MemoryReading& where, bool cpu, std::vector<int> sizes) {
+    // Not beside a load, which reads the same file and wants the memory.
+    if (model.transformers || runtime_path.empty() || !where.usable() || !starting_path.empty() || (!cpu && where.devices.empty())) return;
+    std::error_code failure;
+    const auto changed_at = fs::last_write_time(runtime_path, failure);
+    const std::string key = model.path + "|" + runtime_path + "|" + std::to_string(failure ? 0 : changed_at.time_since_epoch().count()) + "|" + where.devices + (cpu ? "|cpu" : "");
+    if (key == needs_key_) return;
+    // The model on the card now comes first: the work under way for another stops, and this is asked for again.
+    if (needs_cancel_) {
+        needs_cancel_->store(true);
+        return;
+    }
+    needs_key_ = key;
+    needs_cancel_ = make_cancel();
+    if (needs_thread_.joinable()) needs_thread_.join();
+    needs_thread_ = std::thread([this, alive = alive_, cancel = needs_cancel_, path = model.path, server = runtime_path, ids = where.devices, cpu, sizes = std::move(sizes)] {
+        for (int size : sizes) {
+            if (is_cancelled(cancel)) break;
+            if (needs::measure(path, server, ids, cpu, {size}, cancel) && *alive) post([this] { memory_changed.emit(); }, false);
+        }
+        if (!*alive) return;
+        post([this, cancel] {
+            needs_cancel_.reset();
+            if (!is_cancelled(cancel)) return;
+            needs_key_.clear();
+            memory_changed.emit();
+        }, false);
+    });
 }
 
 const DeclaredAbilities& Controller::declared(const LocalModel& model) const {
@@ -2242,6 +2304,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
             local_models = files;
             profiles = read;
             if (starting_path.empty() || !memory.usable()) memory = free;
+            memory_read = true;
             runtime_path = runtime;
             if (library) {
                 runtime_library_ = library;
@@ -2363,6 +2426,7 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         endpoint.reset();
         endpoint_name.clear();
     }
+    if (needs_cancel_) needs_cancel_->store(true);  // the load reads the same file and wants the memory
     starting_path = model.path;
     starting_stage = kStartStages[0];
     starting = settings;
@@ -2399,11 +2463,15 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
     run_task(load_task_, "Loading " + name, [=, this](const auto&, const CancelToken& cancel) -> std::function<void()> {
         std::shared_ptr<ModelServer> started;
         try {
-            started = ModelServer::start(model, runtime, settings.context, settings.cpu, [&](const std::string& line) {
+            // Every size is placed for this engine and the memory free now, not where it once ran or where the card put it
+            // a while ago. One placed by hand stays as it is.
+            const model_card::Settings chosen = model_card::placed_again(model, runtime, settings);
+            if (*alive) post([this, chosen, path = model.path] { if (starting_path == path) starting = chosen; });
+            started = ModelServer::start(model, runtime, chosen.context, chosen.cpu, [&](const std::string& line) {
                 if (const int percent = mason::load_percent(line); percent >= 0 && *alive) post([this, percent] { load_percent = percent; });
             }, cancel, [this, alive](int stage) {
                 if (*alive) post([this, stage] { if (!starting_path.empty()) starting_stage = kStartStages[std::clamp(stage, 0, 3)]; });
-            }, settings.cache);
+            }, chosen.cache);
         } catch (const Cancelled&) {
             return gave_up;
         } catch (const std::exception& error) {
@@ -2547,7 +2615,10 @@ void Controller::install_runtime() {
 // ---- models on Hugging Face ----------------------------------------------------------------------------------------
 
 double Controller::room_for_download() const {
-    const MemoryReading free = room().free_for("");
+    // A model that fits on none of two cards alone runs on both.
+    model_card::Room all = room();
+    if (all.memory.gpu && !all.memory.shared) all.memory = devices::together(all.memory).value_or(all.memory);
+    const MemoryReading free = all.free_for("");
     return std::max(0.0, free.free_bytes - std::max(0.5 * kGiB, free.total_bytes * 0.06));
 }
 
@@ -2570,7 +2641,7 @@ void Controller::search(const std::string& query) {
     const double usable = room_for_download();
     const bool gpu = memory.gpu;
     const auto alive = alive_;
-    run_task(hub_task_, "Searching Hugging Face", [this, text, usable, gpu, alive](const auto&, const CancelToken& cancel) -> std::function<void()> {
+    run_task(hub_task_, "Searching Hugging Face", [this, text, usable, gpu, shared = memory.shared, alive](const auto&, const CancelToken& cancel) -> std::function<void()> {
         std::string problem;
         try {
             int read = 0;
@@ -2581,7 +2652,7 @@ void Controller::search(const std::string& query) {
                 try {
                     HubRepository repository = hub_inspect(result.id, cancel);
                     if (!repository.entry.is_object()) repository.entry = result.entry;
-                    if (const auto found = models_view::found_on_hub(repository, usable, gpu); found && *alive) post([this, found, text] { if (hub_query == text) hub_found.push_back(*found); });
+                    if (const auto found = models_view::found_on_hub(repository, usable, gpu, shared); found && *alive) post([this, found, text] { if (hub_query == text) hub_found.push_back(*found); });
                 } catch (const Cancelled&) {
                     throw;
                 } catch (const std::exception&) {
@@ -2604,11 +2675,11 @@ void Controller::find_suggestions() {
     suggestions_read_ = true;
     const double usable = room_for_download();
     const bool gpu = memory.gpu;
-    run_task(hub_task_, "Finding models for this computer", [this, usable, gpu](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+    run_task(hub_task_, "Finding models for this computer", [this, usable, gpu, shared = memory.shared](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::vector<models_view::Found> found;
         try {
             for (const models_view::Pick& pick : models_view::choose_picks(models_view::load_candidates(progress, cancel), models_view::read_machine(), {}, {}, {}, "", {})) {
-                if (const auto item = models_view::found_on_hub(pick.repository, usable, gpu)) found.push_back(*item);
+                if (const auto item = models_view::found_on_hub(pick.repository, usable, gpu, shared)) found.push_back(*item);
                 if (found.size() == 5) break;
             }
         } catch (const std::exception&) {

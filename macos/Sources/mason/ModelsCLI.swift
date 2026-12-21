@@ -107,7 +107,7 @@ extension CLI {
         let families = ModelPicks.familyRecords(local, records: ModelRecords.load().models)
         let picks = ModelPicks.choose(candidates, graphics: graphics, memory: memory, families: families)
         Term.line()
-        Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "Unified memory · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · available for a model about \(ModelsWords.gb(graphics))"))
+        Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "\(MacMemory.read().processor ? MemoryReading.system : MemoryReading.shared) · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · available for a model about \(ModelsWords.gb(graphics))"))
         Term.line()
         if picks.isEmpty { Term.line(Term.paint(Term.yellow, "  " + ModelPicks.emptyMessage(candidates) + " /models search TEXT looks on Hugging Face.")) }
         let displayed = smallest ? picks.sorted { $0.bytes < $1.bytes } : picks

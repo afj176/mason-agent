@@ -191,6 +191,28 @@ extension AppModel {
         if modelsPage.records[item.path] != record { modelsPage.records[item.path] = record }
     }
 
+    /// Has the engine work out what the model needs at the sizes on the card, one at a time in the background
+    /// (ModelNeeds). The card shows the estimate from the file's header until a figure arrives.
+    func measureNeeds(_ item: LocalModel) async {
+        guard !item.transformers, let runtime = runtimePath, ModelNeeds.tool(beside: runtime) != nil else { return }
+        let home = dataHome
+        var failed: Set<String> = []
+        // A model that is loading comes first; the card asks again when it has loaded.
+        while !Task.isCancelled, startingPath == nil, let next = card(item).nextNeed(failed: failed) {
+            if ModelNeeds.failed(item, runtime: runtime, name: next.name) { failed.insert(next.name); continue }
+            _ = await ModelNeeds.measure(item, runtime: runtime, name: next.name, tokens: next.tokens, home: home)
+            let needs = await Task.detached { ModelNeeds.known(item, runtime: runtime, home: home) }.value
+            guard !Task.isCancelled else { return }
+            guard needs[next.name]?[next.tokens] != nil else { failed.insert(next.name); continue }
+            var profile = self.profile(of: item)
+            profile.needs = needs
+            memoryProfiles[item.path] = profile
+            // With nothing changed on the card, the size Mason picks follows the better figure.
+            if loaded.file(item.path) == nil { modelsPage.remember(item.path, rememberedSetup(item)) }
+            refreshRows()
+        }
+    }
+
     /// A button under the card.
     func press(_ action: CardAction, _ item: LocalModel) {
         switch action {
@@ -221,7 +243,7 @@ extension AppModel {
         let page = modelsPage, uses = loaded.servers.map(\.use)
         var memory = CardMemory.now(loaded: uses)
         // While a model loads its memory is neither measured nor another app's.
-        if startingPath != nil { memory.others = page.memory.others }
+        if startingPath != nil { memory.others = page.memory.others; memory.systemOthers = page.memory.systemOthers }
         if page.memory != memory { page.memory = memory }
         let models = localModels.filter { $0.role != .projector }, declared = fileDeclarations, profiles = memoryProfiles, inUse = server?.modelPath, home = dataHome, shared = memory
         page.rowsTask?.cancel()

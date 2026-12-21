@@ -9,6 +9,9 @@
     <Compile Include="../../src/MasonAgent/ToolCallRecovery.cs" Link="ToolCallRecovery.cs" />
     <Compile Include="../../src/MasonAgent/QuickSetup.cs" Link="QuickSetup.cs" />
     <Compile Include="../../src/MasonAgent/GpuTelemetry.cs" Link="GpuTelemetry.cs" />
+    <Compile Include="../../src/MasonAgent/EngineDevices.cs" Link="EngineDevices.cs" />
+    <Compile Include="../../src/MasonAgent/RuntimeDiscovery.cs" Link="RuntimeDiscovery.cs" />
+    <Compile Include="../../src/MasonAgent/ModelNeeds.cs" Link="ModelNeeds.cs" />
     <Compile Include="../../src/MasonAgent/CodeLocalModel*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/MasonAgent/AiChat.cs" Link="AiChat.cs" />
     <Compile Include="../../src/MasonAgent/AiConnections.cs" Link="AiConnections.cs" />

@@ -12,6 +12,8 @@
 #include <mutex>
 #include <thread>
 
+#include "engine_devices.hpp"
+#include "model_needs.hpp"
 #include "generation.hpp"
 #include "notes.hpp"
 #include "language.hpp"
@@ -2672,17 +2674,65 @@ private:
         const std::string runtime = llama::find();
         for (const auto& server : loaded_.all()) {
             const model_card::Settings settings{server->context, server->cpu_only, server->cache};
-            const MemoryProfile under = model_card::under(server->model, profile_of(server->model), settings, runtime, memory_);
-            room.loaded.push_back({model_card::display_name(server->model), server->model.path, model_card::loaded_bytes(under, settings, memory_), loaded_.in_use() == server.get()});
+            // Judged where it runs: on its own card, or where PyTorch does.
+            const MemoryReading where = server->model.transformers && memory_.python ? *memory_.python : devices::on(memory_, server->devices);
+            const auto at = [&](const model_card::Settings& asked) { return model_card::under(server->model, profile_of(server->model), asked, runtime, where); };
+            room.loaded.push_back(model_card::loaded(model_card::display_name(server->model), server->model.path, at, settings, where, server->devices, loaded_.in_use() == server.get()));
         }
         if (endpoint && !loaded_.in_use()) room.connected = endpoint_name;
         return room;
     }
 
-    /// Reads the memory a model can have: all that the one it replaces gives back, or only what is free beside it.
-    void read_memory_for(const LocalModel& model, bool alongside) {
+    /// The room for one model: on its own card, on several together, or where PyTorch runs (model_card::room_for).
+    model_card::Room room_of(const model_card::Room& all, const LocalModel& model, bool as_it_runs = true) {
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
+        return model_card::room_for(all, model, profile_of(model), llama::find(), record ? &*record : nullptr, as_it_runs);
+    }
+
+    /// Reads the memory a model can have: all that the one it replaces gives back, or only what is free beside it. The
+    /// sizes on offer, and `size` first, are worked out exactly when the engine does it in a few seconds.
+    void read_memory_for(const LocalModel& model, bool alongside, int size = 0) {
+        const auto place = [&] {
+            model_card::Room all = room();
+            // Loaded beside the others, it gets back nothing of what they hold.
+            if (alongside) for (model_card::Loaded& loaded : all.loaded) loaded.in_use = false;
+            const model_card::Room own = room_of(all, model, false);
+            return own.memory.usable() && !alongside && loaded_.in_use() ? own.free_for(model.path) : own.memory;
+        };
         memory_ = read_memory();
-        if (memory_.usable() && !alongside && loaded_.in_use()) memory_ = room().free_for(model.path);
+        const MemoryReading all = memory_;
+        const std::string runtime = llama::find();
+        const MemoryReading first = place();
+        if (!model.transformers && !needs::tool(runtime).empty() && first.usable()) {
+            const MemoryProfile& profile = profile_of(model);
+            const bool cpu = !first.gpu;
+            const int best = sizes::best_fit(model_card::under(model, profile, {}, runtime, first), first, nullptr).context;
+            std::vector<int> wanted = sizes::chips(ladder_steps(profile), best, size);
+            if (size > 0) wanted.insert(wanted.begin(), size);
+            for (int step : ladder_steps(profile)) wanted.push_back(step);
+            busy<bool>("Working out the memory it needs", [&](const auto&, const CancelToken& cancel) {
+                const auto started = std::chrono::steady_clock::now();
+                for (int tokens : wanted) {
+                    if (is_cancelled(cancel) || std::chrono::steady_clock::now() - started > std::chrono::seconds(6)) break;
+                    needs::measure(model.path, runtime, first.devices, cpu, {tokens}, cancel);
+                }
+                return true;
+            }, "Esc to skip");
+        }
+        memory_ = all;
+        memory_ = place();
+    }
+
+    /// The engine can't use the graphics chip: the card's words, and what to type.
+    std::string notice_line(const std::optional<model_card::Notice>& notice) {
+        if (!notice) return "";
+        const char* next = notice->fix == model_card::Notice::Fix::GetVulkan ? " /models runtime gets it." : "";
+        return "  " + paint(term::yellow, "▲ " + notice->heading + ".") + " " + notice->text + paint(term::dim, next);
+    }
+
+    /// "Best fit", "Suggested", "Largest that fits in memory" or "Too big for this computer": the card's labels.
+    static std::string best_label(const sizes::BestFit& best) {
+        return best.too_big ? "Too big for this computer" : best.processor ? "Largest that fits in memory" : best.partly ? "Suggested" : "Best fit";
     }
 
     /// A model that is already answering: the one used last, else the first local server found. Which one, and why, is
@@ -2882,14 +2932,15 @@ private:
     void overview() {
         loaded_.drop_ended();
         memory_ = read_memory();
-        const model_card::Room now = room();
+        model_card::Room now = room();
         term::line();
         if (const ModelServer* server = loaded_.in_use()) {
             const LocalModel& model = server->model;
+            now = room_of(now, model);
             const std::string name = model_card::display_name(model), runtime = llama::find();
             const model_card::Settings settings{server->context, server->cpu_only, server->cache};
             const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
-            const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, memory_); }, settings, false, now,
+            const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, now.memory); }, settings, false, now,
                                                            record ? &*record : nullptr, !model.transformers);
             term::line("  " + paint(term::green, "● " + card.state_line));
             term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.bytes))}, " · ")));
@@ -2897,8 +2948,12 @@ private:
             for (const model_card::Can& item : model_card::can_do(declared_of(model))) can.push_back((item.yes ? paint(term::green, "✓ ") : paint(term::yellow, "✕ ")) + item.text);
             term::line("  " + join(can, "   "));
             term::line();
+            if (card.notice) {
+                term::line(notice_line(card.notice));
+                term::line();
+            }
             // The size in view and its lines, then the other sizes: the same words as the Models card.
-            term::line("  " + paint(term::accent, card.label) + "  " + paint(term::bold, card.headline));
+            term::line("  " + paint(card.label_tone == Tone::Over ? term::red : term::accent, card.label) + "  " + paint(term::bold, card.headline));
             for (const model_card::Line& line : card.lines) term::line("  " + (line.tone == Tone::Good ? paint(term::green, "✓ ") : paint(tone_style(line.tone), "· ")) + line.text);
             if (!card.sentence.empty()) term::line(paint(term::dim, "  " + card.sentence));
             term::line();
@@ -2957,10 +3012,10 @@ private:
         auto chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded, measured_speeds());
         term::line();
         std::vector<std::string> facts;
-        if (machine.has_gpu()) facts.push_back(gb_number(machine.gpu_total) + " GB graphics memory");
-        if (machine.ram_total > 0) facts.push_back(gb_number(machine.ram_total) + " GB system memory");
-        term::line("  " + paint(term::dim, "THIS PC  ") + paint(term::bold, machine.has_gpu() ? machine.gpu : machine.cpu.empty() ? "This computer" : machine.cpu) + paint(term::dim, "  " + join(facts, " · ")));
-        term::line("  " + paint(term::dim, std::string(machine.has_gpu() ? "Graphics memory models can use" : "Memory models can use") + " · about " + gb_text(usable_bytes(machine))));
+        if (machine.has_gpu()) facts.push_back(gb_number(machine.gpu_total) + (machine.gpu_shared ? " GB shared memory" : " GB graphics memory"));
+        if (machine.ram_total > 0 && !machine.gpu_shared) facts.push_back(gb_number(machine.ram_total) + " GB system memory");
+        term::line("  " + paint(term::dim, "THIS PC  ") + paint(term::bold, machine.has_gpu() ? short_device_name(machine.gpu) : machine.cpu.empty() ? "This computer" : machine.cpu) + paint(term::dim, "  " + join(facts, " · ")));
+        term::line("  " + paint(term::dim, std::string(machine.has_gpu() && !machine.gpu_shared ? "Graphics memory models can use" : "Memory models can use") + " · about " + gb_text(usable_bytes(machine))));
         if (chosen.empty()) term::line(paint(term::yellow, candidates.empty() ? "  Couldn’t load model details from Hugging Face." : "  None of the models checked fit the current budget, even at 4k context. Try /models search TEXT."));
         if (smallest) std::stable_sort(chosen.begin(), chosen.end(), [](const Pick& a, const Pick& b) { return a.download < b.download; });
         picks_ = chosen;
@@ -3038,7 +3093,7 @@ private:
             if (!images || (listed_[i].startable() && declared_of(listed_[i]).reads_images())) rows.push_back(i);
         }
         term::line();
-        term::line("  " + paint(term::dim, "    " + table_cell("MODEL", 44) + table_cell("READS IMAGES", 14) + table_cell("CONTEXT THAT FITS", 20) + table_cell("CODING TEST", 14) + "SIZE"));
+        term::line("  " + paint(term::dim, "    " + table_cell("MODEL", 44) + table_cell("READS IMAGES", 14) + table_cell("CONTEXT THAT FITS", 27) + table_cell("CODING TEST", 14) + "SIZE"));
         const size_t offset = model_offset(rows.size(), page, 6);
         for (size_t j = offset; j < std::min(offset + 6, rows.size()); j++) {
             const size_t i = rows[j];
@@ -3049,14 +3104,15 @@ private:
             std::string fits = "Doesn't run here";
             const char* style = term::dim;
             if (runs) {
-                const model_card::Fits fit = model_card::fits(model_card::under(model, profile_of(model), {}, runtime, memory_), now.free_for(model.path));
+                const model_card::Room own = room_of(now, model);
+                const model_card::Fits fit = model_card::fits(model_card::under(model, profile_of(model), {}, runtime, own.memory), own.free_for(model.path));
                 fits = fit.text;
                 style = tone_style(fit.tone);
             }
             const auto record = all.find(abilities::key_of_file(model.path));
             const std::string test = model_card::coding_test(model, declared, record == all.end() ? std::nullopt : models_view::test_from_json(record->second.test));
             const model_card::Loaded* loaded = now.find(model.path);
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 20)) +
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 27)) +
                        table_cell(test, 14) + term::right_align(models_view::gb_text(static_cast<double>(model.bytes)), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
             if (!runs) term::line("      " + paint(term::yellow, term::clip(model.verdict() + ".", std::max(30, term::width() - 8))));
         }
@@ -3184,7 +3240,8 @@ private:
     /// One row of the list, highlighted when chosen with the arrow keys.
     std::string model_row(size_t i, size_t name_width, bool highlighted) {
         const LocalModel& model = listed_[i];
-        const FitSummary fit = sizes::summarize_fit(model, profile_of(model), memory_);
+        const model_card::Room own = room_of(room(), model);
+        const FitSummary fit = sizes::summarize_fit(model, model_card::under(model, profile_of(model), {}, llama::find(), own.memory), own.free_for(model.path));
         std::string marks, plain_marks;
         for (const FitMark& mark : fit.marks) {
             marks += paint(tone_style(mark.tone), mark.symbol);
@@ -3243,11 +3300,16 @@ private:
         }
         const MemoryProfile& profile = profile_of(model);
         if (model.startable()) {
+            // Read now: what an earlier start left out for the model it replaced is not left out twice.
+            memory_ = recent_memory(std::chrono::seconds(5));
             term::line();
             term::line("  " + paint(term::dim, "Context"));
+            const model_card::Room own = room_of(room(), model);
+            const MemoryProfile here = model_card::under(model, profile, {}, llama::find(), own.memory);
+            const MemoryReading free = own.free_for(model.path);
             for (int step : ladder_steps(profile)) {
-                const FitAssessment fit = assess(profile, memory_, step);
-                const std::string estimate = memory_.usable() && fit.estimated ? "about " + gib_text(fit.low_gib) + "\u2013" + gib_text(fit.high_gib) + " GiB estimated" : "";
+                const FitAssessment fit = assess(here, free, step);
+                const std::string estimate = memory_.usable() && fit.estimated ? "about " + gib_range(fit) + " GiB estimated" : "";
                 term::line("  " + term::pad(context_label(step), 6) + paint(term::dim, records::context_note(step, record ? &*record : nullptr, estimate)));
             }
         }
@@ -3294,11 +3356,12 @@ private:
         const std::string device = !memory_.usable() ? "no memory reading" : memory_.gpu ? short_device_name(memory_.device) : memory_.device;
         term::line("  " + paint(term::bold, "On this computer") + paint(term::dim, " · " + runtime_name(found.runtime) + " · " + device) +
                    (memory_.usable() ? paint(term::dim, " · ") + gib_text(memory_.free_gib()) + paint(term::dim, " of " + gib_text(memory_.total_gib()) + " GiB free") : ""));
+        if (const auto notice = model_card::engine_notice(memory_, false)) term::line(notice_line(notice));
         term::line();
         const size_t shown = std::min<size_t>(listed_.size(), 40);
         size_t name_width = 26;
         for (size_t i = 0; i < shown; i++) name_width = std::max(name_width, std::min<size_t>(utf8_length(listed_[i].name) + 1, 40));
-        term::line(paint(term::dim, "   #  " + term::pad("Model", name_width) + term::right_align("Size", 9) + "  " + term::pad("Reads images", 14) + "GPU fit"));
+        term::line(paint(term::dim, "   #  " + term::pad("Model", name_width) + term::right_align("Size", 9) + "  " + term::pad("Reads images", 14) + "Fit"));
         for (size_t i = 0; i < shown; i++) term::line(model_row(i, name_width, false));
         const int after = (listed_.size() > shown ? 3 : 2) + (hidden > 0 ? 1 : 0);  // lines below the last row
         if (listed_.size() > shown) term::line(paint(term::dim, "      … and " + std::to_string(listed_.size() - shown) + " more files · /models library shows them all"));
@@ -3345,6 +3408,10 @@ private:
     // ---- step 2: the picker ----
 
     std::vector<std::string> picker_lines(const LocalModel& model, const MemoryProfile& profile, const std::vector<int>& steps, size_t chosen, bool cpu, bool explain) {
+        // On the processor the sizes are judged against system memory.
+        const bool processor = cpu || !memory_.gpu;
+        const MemoryReading where = processor ? memory_.processor() : memory_;
+        const MemoryProfile needs = model_card::under(model, profile, {0, cpu, {}}, llama::find(), memory_);
         std::vector<std::string> lines = {"", "  " + paint(term::bold, model.name)};
         std::vector<std::string> facts;
         if (const std::string precision = precision_label(profile, fs::path(model.path).filename().string()); !precision.empty()) facts.push_back(precision);
@@ -3360,16 +3427,16 @@ private:
         constexpr size_t kColumns = 6;
         const size_t first = steps.size() <= kColumns ? 0 : std::min(chosen > kColumns / 2 ? chosen - kColumns / 2 : 0, steps.size() - kColumns);
         for (size_t i = first; i < std::min(steps.size(), first + kColumns); i++) {
-            const FitAssessment fit = assess(profile, memory_, steps[i]);
+            const FitAssessment fit = assess(needs, where, steps[i]);
             std::string gib_cell = "—", mark = "?";
-            if (memory_.usable() && fit.estimated) gib_cell = gib_text(fit.low_gib);
-            else if (memory_.usable() && fit.weight_gib > 0) gib_cell = gib_text(fit.weight_gib) + "+";
+            if (where.usable() && fit.estimated) gib_cell = gib_text(fit.low_gib);
+            else if (where.usable() && fit.weight_gib > 0) gib_cell = gib_text(fit.weight_gib) + "+";
             // The one judge of fit, so a size never reads tighter than a larger one.
-            const sizes::Verdict verdict = sizes::judge(profile, memory_, steps[i], nullptr);
+            const sizes::Verdict verdict = sizes::judge(needs, where, steps[i], nullptr);
             if (verdict == sizes::Verdict::Fits) mark = "●";
             else if (verdict == sizes::Verdict::JustFits) mark = "◐";
             else if (verdict == sizes::Verdict::TooBig) mark = fit.lower_bound ? "✕" : "○";
-            const char* tone = cpu ? term::dim : tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
+            const char* tone = tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
             auto cell = [&](const std::string& text, const char* style) {
                 if (i != chosen) return paint(style, term::right_align(text, 7) + " ");
                 return term::styled ? paint(term::selected, term::right_align(text, 7) + " ") : term::right_align("[" + text + "]", 8);
@@ -3379,36 +3446,35 @@ private:
             fits += cell(mark, tone);
         }
         lines.insert(lines.end(), {labels, memory, fits});
-        const FitAssessment fit = assess(profile, memory_, steps.empty() ? kSmallestContext : steps[chosen]);
+        const FitAssessment fit = assess(needs, where, steps.empty() ? kSmallestContext : steps[chosen]);
         if (!steps.empty()) {
             // What happened at this size before, else a real estimate for it, else that it is measured when started.
             const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
-            const std::string estimate = memory_.usable() && fit.estimated ? "about " + gib_text(fit.low_gib) + "\u2013" + gib_text(fit.high_gib) + " GiB estimated" : "";
+            const std::string estimate = where.usable() && fit.estimated ? "about " + gib_range(fit) + " GiB estimated" : "";
             lines.push_back("  " + paint(term::dim, term::pad("Here", 9) + context_label(steps[chosen]) + " \u00b7 " + records::context_note(steps[chosen], record ? &*record : nullptr, estimate)));
         }
         lines.push_back("");
-        if (cpu) {
-            lines.push_back("  " + term::pad("CPU", 9) + paint(term::dim, "runs from system RAM · not checked here"));
-        } else if (!memory_.usable()) {
-            lines.push_back("  " + term::pad("GPU", 9) + paint(term::dim, "no memory reading yet · fit is checked when it starts"));
+        const std::string place = processor ? "CPU" : "GPU";
+        if (!where.usable()) {
+            lines.push_back("  " + term::pad(place, 9) + paint(term::dim, "no memory reading yet · fit is checked when it starts"));
         } else {
             // 30 cells over all the memory: other apps, the model and its cache, the margin up to the high estimate, free, and the spare kept at the end.
-            const double total = memory_.total_gib(), model_gib = fit.estimated ? fit.low_gib : fit.weight_gib, margin = fit.estimated ? fit.high_gib - fit.low_gib : 0;
+            const double total = where.total_gib(), model_gib = fit.estimated ? fit.low_gib : fit.weight_gib, margin = fit.estimated ? fit.high_gib - fit.low_gib : 0;
             auto cells = [&](double gib_value) { return std::max(0, static_cast<int>(std::lround(gib_value / total * 30))); };
-            const int other = std::min(30, cells(total - memory_.free_gib()));
+            const int other = std::min(30, cells(total - where.free_gib()));
             const int body = std::min(30 - other, cells(model_gib));
             const int extra = std::min(30 - other - body, cells(margin));
             auto repeat = [](const char* glyph, int count) { std::string out; for (int i = 0; i < count; i++) out += glyph; return out; };
             const std::string bar = paint(term::dim, repeat(term::styled ? "█" : "▓", other)) + paint(term::accent, repeat("█", body)) + paint(term::yellow, repeat("▒", extra)) +
                                     paint(term::dim, repeat("░", 30 - other - body - extra) + "│");
             const std::string verdict = to_lower(fit.label());
-            const std::string numbers = fit.estimated ? " · " + gib_text(fit.low_gib) + "–" + gib_text(fit.high_gib) + " of " + gib_text(memory_.free_gib()) + " GiB"
-                                                      : " · weights " + gib_text(fit.weight_gib) + " GiB of " + gib_text(memory_.free_gib()) + " GiB free";
-            lines.push_back("  " + term::pad("GPU", 9) + bar + "  " + paint(std::string(term::bold) + tone_style(tone_of(fit.fit)), verdict) + paint(term::dim, numbers));
+            const std::string numbers = fit.estimated ? " · " + gib_range(fit) + " of " + gib_text(where.free_gib()) + " GiB"
+                                                      : " · weights " + gib_text(fit.weight_gib) + " GiB of " + gib_text(where.free_gib()) + " GiB free";
+            lines.push_back("  " + term::pad(place, 9) + bar + "  " + paint(std::string(term::bold) + tone_style(tone_of(fit.fit)), verdict) + paint(term::dim, numbers));
             lines.push_back("  " + std::string(9, ' ') + paint(term::dim, "other apps  model + cache   margin  spare"));
         }
         lines.push_back("");
-        lines.push_back("  " + paint(term::accent, "←→") + paint(term::dim, " context   ") + paint(term::accent, "g") + paint(term::dim, " GPU  ") + paint(term::accent, "c") + paint(term::dim, " CPU   ") +
+        lines.push_back("  " + paint(term::accent, "←→") + paint(term::dim, " context   ") + (memory_.gpu ? paint(term::accent, "g") + paint(term::dim, " GPU  ") + paint(term::accent, "c") + paint(term::dim, " CPU   ") : std::string()) +
                         paint(term::accent, "?") + paint(term::dim, " how this is estimated   ") + paint(term::accent, "⏎") + paint(term::dim, " start   ") + paint(term::accent, "esc") + paint(term::dim, " back"));
         if (explain) {
             lines.push_back("");
@@ -3430,6 +3496,7 @@ private:
     void picker(const LocalModel& model, bool cpu_asked, bool alongside = false) {
         const MemoryProfile profile = profile_of(model);
         read_memory_for(model, alongside);
+        if (const auto notice = model.transformers ? std::nullopt : model_card::engine_notice(memory_, false)) term::line(notice_line(notice));
         // docs/design/run-fixes.md §3: the record, the estimate, else the largest size not yet seen failing.
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
         const std::string runtime = llama::find();
@@ -3441,7 +3508,7 @@ private:
             start(model, context, cpu || placed.cpu, cpu ? CachePlan{} : placed.cache, alongside);
         };
         if (!term::interactive) {
-            term::line(paint(term::dim, "  Best fit: " + context_label(suggestion.context) + " · " + suggestion.why));
+            term::line(paint(term::dim, "  " + best_label(suggestion) + ": " + context_label(suggestion.context) + " · " + suggestion.why));
             start_placed(suggestion.context, cpu_asked);
             return;
         }
@@ -3482,15 +3549,16 @@ private:
     /// or nothing to cancel.
     std::optional<std::pair<int, bool>> check_typed_size(const LocalModel& model, int context, bool cpu, CachePlan plan, bool alongside) {
         if (cpu) return std::make_pair(context, cpu);
-        auto profile = configured(profile_of(model), plan);
-        read_memory_for(model, alongside);
-        load_fit(profile, fit_file(model, llama::find(), memory_, plan, false));
+        read_memory_for(model, alongside, context);
+        // Asked for the graphics chip where the engine can use none: it runs on the processor, and the start says so.
+        if (!memory_.gpu) return std::make_pair(context, cpu);
+        const MemoryProfile profile = model_card::under(model, profile_of(model), {context, false, plan}, llama::find(), memory_);
         const FitAssessment fit = assess(profile, memory_, context);
         if (fit.fit != Fit::Tight && fit.fit != Fit::TooLarge) return std::make_pair(context, cpu);
         const std::string label = context_label(context);
         const std::string mark = fit.fit == Fit::Tight ? paint(term::yellow, "◐ Just fits at " + label) : paint(term::red, "✕ Too large at " + label);
         const std::string spare = gib_text(fit.free_gib) + " GiB free, " + gib_text(fit.spare_gib) + " kept spare";
-        term::line("  " + mark + paint(term::dim, fit.estimated ? " · " + gib_text(fit.low_gib) + "–" + gib_text(fit.high_gib) + " GiB needed, " + spare
+        term::line("  " + mark + paint(term::dim, fit.estimated ? " · " + gib_range(fit) + " GiB needed, " + spare
                                                                 : " · the weights alone are " + gib_text(fit.weight_gib) + " GiB, " + spare));
         const sizes::BestFit suggestion = sizes::best_fit(profile, memory_, nullptr);
         const bool smaller = suggestion.whole && !suggestion.processor && suggestion.context != context;
@@ -3593,7 +3661,8 @@ private:
         }
         // No size and nothing to preview: the picker, or the best fit without a terminal.
         if (context == 0 && !(setup || preview || advanced)) { picker(chosen, cpu, alongside); return; }
-        read_memory_for(chosen, alongside);
+        read_memory_for(chosen, alongside, context);
+        if (const auto notice = chosen.transformers ? std::nullopt : model_card::engine_notice(memory_, false)) term::line(notice_line(notice));
         const auto prefs = Preferences::load();
         const auto saved = prefs.setups.find(chosen.path);
         const bool remembered = !context && saved != prefs.setups.end() && saved->second.context > 0 && saved->second.context <= base.context_cap();
@@ -3625,21 +3694,24 @@ private:
         if (placed.too_big) {
             choices.push_back("  " + size + " is too big for this computer's memory.");
         } else if (too_big) {
-            choices.push_back("  " + size + " is " + gib_text(placed.over_gib) + " GB too big for this card.");
-            if (!placed.no_room) choices.push_back(placed.split_layers > 0 ? "    Put " + gib_text(placed.split_gib) + " GB in system memory: --gpu-layers " + std::to_string(placed.split_layers) : "    Run it on the processor: cpu");
+            choices.push_back("  " + size + " is " + gib_text(placed.over_gib) + " GB too big for " + (memory_.shared ? "your " + short_device_name(memory_.device) : "this card") + ".");
+            if (!placed.no_room) choices.push_back(placed.split_layers > 0 ? (memory_.shared ? "    Run " + gib_text(placed.split_gib) + " GB on the processor: --gpu-layers " : "    Put " + gib_text(placed.split_gib) + " GB in system memory: --gpu-layers ") + std::to_string(placed.split_layers) : "    Run it on the processor: cpu");
             if (!placed.pack_kv.empty()) choices.push_back("    Pack the conversation tighter: --kv " + placed.pack_kv);
         } else if (placed.just) {
             choices.push_back("  " + size + " just fits.");
         }
         if (setup || preview || advanced) {
-            auto profile = under(plan);
-            term::line("  " + chosen.name + "  " + std::to_string(context) + " tokens  " + (cpu ? "CPU" : "GPU"));
+            // Without a graphics chip the engine can use, it runs on the processor whatever was asked.
+            const bool processor = cpu || !memory_.gpu;
+            const MemoryProfile profile = model_card::under(chosen, base, {0, cpu, plan}, runtime, memory_);
+            term::line("  " + chosen.name + "  " + std::to_string(context) + " tokens  " + (processor ? "CPU" : "GPU"));
             if (!cpu && !chosen.transformers) term::line("  " + plan_detail(plan, base));
             if (!cpu && !profile.evidence(context).empty()) term::line("  " + profile.evidence(context));
-            const auto fit = assess(profile, memory_, context);
-            if (!cpu && fit.fit == Fit::Tight) term::line("  Possible with limited headroom.");
-            term::line("  " + (cpu ? "" : fit.label() + "  ") + fit_detail(fit, profile, cpu));
-            term::line("  Best fit: " + context_label(best.context) + " · " + best.why);
+            const auto fit = assess(profile, processor ? memory_.processor() : memory_, context);
+            if (!processor && fit.fit == Fit::Tight) term::line("  Possible with limited headroom.");
+            // What part of it takes says nothing about a size the computer can't hold.
+            if (!placed.too_big) term::line("  " + fit.label() + "  " + fit_detail(fit, profile, processor));
+            term::line("  " + best_label(best) + ": " + context_label(best.context) + " · " + best.why);
             for (const std::string& line : choices) term::line(line);
             if (preview || (setup && !term::interactive)) return;
             if (setup && !confirm(loaded_.in_use() && !alongside ? "Stop the running model and load this setup?" : "Load this setup?")) return;
@@ -3715,6 +3787,7 @@ private:
         const MemoryProfile profile = profile_of(model);
         if (context <= 0) {
             memory_ = read_memory();
+            memory_ = room_of({memory_, {}, {}}, model).memory;
             const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
             const model_card::Settings settings = model_card::remembered(model, [&](const CachePlan& cache) { return model_card::under(model, profile, {0, false, cache}, runtime, memory_); }, memory_, Preferences::load(), record ? &*record : nullptr);
             context = settings.context;
@@ -3723,7 +3796,7 @@ private:
                 plan = settings.cache;
             }
         }
-        term::line("  " + paint(term::bold, "Starting " + model.name) + paint(term::dim, " · " + context_label(context) + " · " + (cpu_only ? "CPU" : "GPU")));
+        term::line("  " + paint(term::bold, "Starting " + model.name) + paint(term::dim, " · " + context_label(context) + " · " + (cpu_only || !recent_memory(std::chrono::seconds(15)).gpu ? "CPU" : "GPU")));
         const CancelToken cancel = make_cancel();
         std::atomic<int> stage{0};
         std::future<std::unique_ptr<ModelServer>> pending = std::async(std::launch::async, [&] {
@@ -3780,7 +3853,8 @@ private:
             term::line("  " + paint(term::green, "✓ Loaded") + paint(term::dim, " · " + host + " · ") + name + " waits beside " + endpoint_name + paint(term::dim, "  ·  /model " + name + " uses it"));
         } else {
             use(server->endpoint, name);
-            const FitAssessment fit = assess(profile, read_memory(), server->context);
+            const MemoryReading where = devices::on(read_memory(), server->devices);
+            const FitAssessment fit = assess(model_card::under(model, profile, {server->context, server->cpu_only, server->cache}, runtime, where), server->cpu_only ? where.processor() : where, server->context);
             run_gib_ = fit.estimated ? fit.high_gib : 0;
             Preferences preferences = Preferences::load();
             preferences.last_model_path = model.path;
@@ -3832,11 +3906,20 @@ private:
         if (!force) {
             if (const std::string existing = llama::find(); !existing.empty()) return existing;
         }
-        const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [](const auto&, const CancelToken& cancel) { return llama::latest(cancel); });
+        // A build that can't use the graphics chip here makes way for one that can.
+        const bool vulkan = busy<bool>("Looking for a graphics chip", [](const auto&, const CancelToken&) { return recent_memory(std::chrono::seconds(60)).engine == MemoryReading::Engine::NoBackend; });
+        const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [vulkan](const auto&, const CancelToken& cancel) { return llama::latest(cancel, vulkan); });
         term::line("  llama.cpp " + release.tag + " · " + release.asset + " · " + byte_text(release.size));
         term::line(paint(term::dim, "  From the official ggml-org release on GitHub" + std::string(release.sha256.empty() ? "" : ", checked against the published file") + ", installed under " + llama::managed_folder().string()));
         if (!confirm("Download and install it?")) return "";
-        return busy<std::string>("Installing llama.cpp", [&](const auto& progress, const CancelToken& cancel) { return llama::install(release, progress, cancel); });
+        const std::string installed = busy<std::string>("Installing llama.cpp", [&](const auto& progress, const CancelToken& cancel) { return llama::install(release, progress, cancel); });
+        if (Preferences preferences = Preferences::load(); vulkan && !installed.empty() && !preferences.runtime.empty()) {
+            preferences.runtime.clear();
+            preferences.save();
+        }
+        devices::forget(true);
+        forget_memory_reading();
+        return installed;
     }
 
     void search(const std::string& query) {
@@ -4045,7 +4128,11 @@ private:
                 const fs::path file = preferences.last_model_path;
                 const LocalModel model{file.stem().string(), file.string(), static_cast<int64_t>(fs::file_size(fs::canonical(file, failure), failure)), "Last used"};
                 term::line(paint(term::dim, "  Nothing is answering yet, so Mason is starting the model you used last."));
-                if (start(model, preferences.last_context, preferences.last_cpu, preferences.last_cache)) return;
+                // Placed again for the engine and memory here, not where it once ran.
+                const model_card::Settings last = busy<model_card::Settings>("Reading model sizes and memory", [&](const auto&, const CancelToken&) {
+                    return model_card::placed_again(model, llama::find(), {preferences.last_context, preferences.last_cpu, preferences.last_cache});
+                });
+                if (start(model, last.context, last.cpu, last.cache)) return;
             }
             listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return scan_models(); });
             std::vector<LocalModel> choices;

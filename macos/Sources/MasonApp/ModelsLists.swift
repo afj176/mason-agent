@@ -164,7 +164,7 @@ struct PickerRow: View {
             }
             Spacer(minLength: 8)
             if row.runnable { FitLabel(fit: row.fit) }
-            else { Text("Can't run").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 106, alignment: .leading) }
+            else { Text("Can't run").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 130, alignment: .leading) }
             Text(row.size).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 60, alignment: .trailing)
         }
         .padding(.horizontal, 12).frame(height: 46)
@@ -304,7 +304,7 @@ struct TitleModelList: View {
                 ModelRowName(row: row)
                 Spacer(minLength: 8)
                 if ready { FitLabel(fit: row.fit) }
-                else { Text("Needs an update").font(.system(size: 12)).foregroundStyle(Brand.caution).frame(width: 106, alignment: .leading) }
+                else { Text("Needs an update").font(.system(size: 12)).foregroundStyle(Brand.caution).frame(width: 130, alignment: .leading) }
             }
             .titleRow(selected: inUse, pointed: at == row.path)
         }
@@ -326,7 +326,7 @@ struct TitleModelList: View {
                         Text(other.endpoint.model).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
                         if inUse { Text("In use").font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.success) }
                         Spacer(minLength: 8)
-                        Text(other.name).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 106, alignment: .leading)
+                        Text(other.name).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 130, alignment: .leading)
                     }
                     .titleRow(selected: inUse, pointed: at == other.endpoint.url + other.endpoint.model)
                 }

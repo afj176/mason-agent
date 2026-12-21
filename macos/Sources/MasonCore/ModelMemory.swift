@@ -32,10 +32,31 @@ public struct ModelMemoryProfile: Equatable {
     public var sizeLabel: String
     /// The exact parameter count in general.parameter_count, when the file has it.
     public var parameterCount: Double? = nil
-    /// The chat template in tokenizer.chat_template, read up to 256 KiB, when the file has one.
+    /// The chat templates the file has, one after the other: tokenizer.chat_template and the named ones, such as
+    /// tokenizer.chat_template.tool_use, which the engine uses for tools.
     public var chatTemplate: String? = nil
     /// The GGUF general.file_type (llama.cpp's quantisation of the file), when the file has it.
     public var fileType: Int? = nil
+    /// What a companion file's header says it reads; nil when it says nothing.
+    public var companionVision: Bool? = nil
+    public var companionAudio: Bool? = nil
+    /// Exact needs in bytes from the engine's own tool (ModelNeeds), by cache format ("cpu" for the processor) and size.
+    public var needs: [String: [Int: Double]] = [:]
+    /// Which of `needs` counts for the settings this profile stands for (CachePlan.configured).
+    public var needName = "f16"
+
+    /// The same model on the processor, for which the engine has its own figures.
+    public var onProcessor: ModelMemoryProfile { var other = self; other.needName = ModelNeeds.processorName; return other }
+
+    /// What the engine says a size takes, with the companion file beside it: a measured size, or one on the straight
+    /// line between the two measured ones around it. nil outside them.
+    public func exactBytes(_ tokens: Int) -> Double? {
+        guard let figures = needs[needName] else { return nil }
+        if let known = figures[tokens] { return known + projectorBytes }
+        guard let below = figures.keys.filter({ $0 < tokens }).max(), let above = figures.keys.filter({ $0 > tokens }).min(),
+              let low = figures[below], let high = figures[above] else { return nil }
+        return low + (high - low) * Double(tokens - below) / Double(above - below) + projectorBytes
+    }
 
     public init(weightBytes: Double, kvBytesPerToken: Double, workspaceBytes: Double, workspacePerToken: Double = 0, maxContext: Int, contextDeclared: Bool = true,
                 unknownReason: String? = nil, architecture: String = "", basis: String = "", sizeLabel: String = "") {
@@ -49,23 +70,32 @@ public struct ModelMemoryProfile: Equatable {
     public var capacity: Int { contextDeclared ? maxContext : ContextSizes.undeclaredTop }
 }
 
-/// Memory free for a model now. On a Mac the CPU and GPU share memory: free is the budget Mason keeps for a model.
+/// Memory free for a model now. On Apple silicon the processor and the graphics share it; on an Intel Mac the engine
+/// runs on the processor and this is the system's memory.
 public struct MemoryReading: Equatable {
+    public static let shared = "Shared memory", system = "System memory"
     public var freeBytes: Double
+    /// All the memory of this Mac, which the reserve is a share of.
     public var totalBytes: Double
+    /// What models may use with nothing else open.
+    public var ceilingBytes: Double
     public var label: String
-    public init(freeBytes: Double, totalBytes: Double, label: String) { self.freeBytes = freeBytes; self.totalBytes = totalBytes; self.label = label }
+    /// The model runs on the processor, so no line speaks of graphics.
+    public var processor: Bool
+    public init(freeBytes: Double, totalBytes: Double, label: String, ceilingBytes: Double? = nil, processor: Bool = false) {
+        self.freeBytes = freeBytes; self.totalBytes = totalBytes; self.label = label
+        self.ceilingBytes = ceilingBytes ?? totalBytes; self.processor = processor
+    }
 
     public var freeGiB: Double { freeBytes / ModelMemory.gib }
     public var totalGiB: Double { totalBytes / ModelMemory.gib }
+    public var ceilingGiB: Double { ceilingBytes / ModelMemory.gib }
     public var usable: Bool { freeBytes >= 0 && totalBytes > 0 && freeBytes <= totalBytes }
-    /// The device line in the panel, such as "Unified memory · 19.2 GiB free".
-    public var deviceLabel: String { "\(label) · \(ModelMemory.one(freeGiB)) GiB budget" }
+    /// The device line in the command line, such as "Shared memory · 19.2 GiB free".
+    public var deviceLabel: String { "\(label) · \(ModelMemory.one(freeGiB)) GiB free" }
 
-    /// This Mac's reading: the memory budget Mason uses for a model, out of the physical memory.
-    public static func unified() -> MemoryReading {
-        MemoryReading(freeBytes: Double(MemoryFit.budgetBytes), totalBytes: Double(ProcessInfo.processInfo.physicalMemory), label: "Unified memory")
-    }
+    /// This Mac's reading with nothing of Mason's loaded. With models loaded it comes from CardMemory.
+    public static func now() -> MemoryReading { CardMemory.now(loaded: []).reading(stopping: []) }
 }
 
 public enum FitState: String, Equatable {
@@ -115,7 +145,12 @@ public struct FitSummary: Equatable {
 
 public enum ModelMemory {
     public static let gib = 1_073_741_824.0
-    static let headerLimit: Int64 = 16 * 1024 * 1024
+    /// A GGUF header holds every token and merge of the model, so it can pass 16 MiB (NemoChonk-Nano's is 19.2 MB).
+    static let headerLimit: Int64 = 256 * 1024 * 1024
+    static let arrayLimit: UInt64 = 16_777_216
+    static let templateLimit = 1024 * 1024
+    /// All the safetensors headers of one folder together.
+    static let safetensorsLimit: Int64 = 16 * 1024 * 1024
     public static let unreadable = "Model metadata could not be read safely. Check files and compatibility; no fit claim is made."
     public static let unsupportedArchitecture = "This GGUF architecture needs a runtime-specific memory estimate."
     static let architectures: Set<String> = ["qwen35", "llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "phi2", "phi3", "mistral", "gptneox", "gpt2", "qwen2moe", "qwen3moe"]
@@ -166,6 +201,8 @@ public enum ModelMemory {
             low = (profile.weightBytes + cache + work) / gib
             high = (profile.weightBytes * 1.12 + cache * 1.15 + work * 1.5) / gib
         }
+        // The engine's own figure takes the place of the header's estimate and its allowances.
+        if let exact = profile.exactBytes(tokens) { low = exact / gib; high = low }
         if let lower = low, let upper = high, let range = FitObservation.range(profile.observations, tokens, lower, upper) {
             low = range.0
             high = range.1
@@ -226,21 +263,23 @@ public enum ModelMemory {
         let range = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(one(low))–\(one($0)) GiB" } } ?? ""
         switch fit.state {
         case .likelyFits: return (fit.state.rawValue, "\(range) at \(name) · \(one(fit.spareGiB ?? 0)) GiB kept spare. An estimate, not a guarantee.")
-        case .tight: return (fit.state.rawValue, "\(range) at \(name) · other apps could push it over. Try a smaller context or close apps using the GPU.")
+        case .tight: return (fit.state.rawValue, "\(range) at \(name) · other apps could push it over. Try a smaller context or close other apps.")
         case .tooLarge where fit.lowerBound:
-            return (fit.state.rawValue, "The weights alone are \(one(fit.weightsGiB)) GiB and \(one(fit.freeGiB ?? 0)) GiB budgeted. Context memory for \(arch) is not estimated yet.")
-        case .tooLarge: return (fit.state.rawValue, "\(range) at \(name) · more than the \(one(fit.freeGiB ?? 0)) GiB budgeted.")
+            return (fit.state.rawValue, "The weights alone are \(one(fit.weightsGiB)) GiB and \(one(fit.freeGiB ?? 0)) GiB is free. Context memory for \(arch) is not estimated yet.")
+        case .tooLarge: return (fit.state.rawValue, "\(range) at \(name) · more than the \(one(fit.freeGiB ?? 0)) GiB free.")
         case .unverified: return (fit.state.rawValue, "The weights are \(one(fit.weightsGiB)) GiB. Context memory for \(arch) is not estimated, so fit is checked when it starts.")
         case .waiting: return (fit.state.rawValue, range.isEmpty ? "Mason needs a reading of free memory to estimate the fit." : "\(range) at \(name) · Mason needs a reading of free memory to check the fit.")
         }
     }
 
     /// How the estimate works, for the "?" button.
-    public static func explanation(_ profile: ModelMemoryProfile) -> String {
+    public static func explanation(_ profile: ModelMemoryProfile, processor: Bool = false) -> String {
         let capacity = profile.contextDeclared ? "Model capacity: \(grouped(profile.maxContext)) tokens. " : "Model capacity unavailable. "
         var basis = profile.unknownReason ?? (profile.basis.isEmpty ? "Metadata unavailable" : profile.basis)
         while basis.hasSuffix(".") { basis.removeLast() }
-        return capacity + basis + ". Based on metadata from the last scan and the memory Mason keeps for a model on this Mac: 60% of physical memory, which the CPU and GPU share. "
+        return capacity + basis + ". Based on metadata from the last scan and "
+            + (processor ? "the memory free on this Mac now. " : "what macOS lets a model use of this Mac's shared memory. ")
+            + (profile.needs.isEmpty ? "" : "Sizes llama.cpp worked out itself use its figures. ")
             + "Estimates include runtime headroom, not model quality or speed. Other apps can change free memory before Start. One request at a time. "
             + "Context includes prompt, reasoning and output. Restart the model to apply a different loaded window."
     }
@@ -259,12 +298,12 @@ public enum ModelMemory {
         let sizes = allSteps(profile)
         let first = assess(profile, memory: memory, context: sizes[0])
         if first.state == .waiting { return FitSummary(marks: [("?", nil)], note: "waiting for a memory reading") }
-        if profile.isUnknown {
+        if first.lowGiB == nil {
             return first.lowerBound ? FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory") : FitSummary(marks: [("?", .unverified)], note: "fit unverified")
         }
         let fits = sizes.map { (step: $0, fit: assess(profile, memory: memory, context: $0)) }
         if !fits.contains(where: { $0.fit.state == .likelyFits || $0.fit.state == .tight }) {
-            return FitSummary(marks: [("✕", .tooLarge)], note: "needs \(one(first.lowGiB ?? 0))+ GiB · try CPU")
+            return FitSummary(marks: [("✕", .tooLarge)], note: "needs \(one(first.lowGiB ?? 0))+ GiB" + (memory?.processor == true ? "" : " · try CPU"))
         }
         let marks = fits.suffix(summaryMarks).map { item -> (symbol: String, state: FitState?) in
             switch item.fit.state {
@@ -281,14 +320,23 @@ public enum ModelMemory {
     // MARK: reading metadata
 
     /// The memory profile of a model file or folder. Problems become an unknown estimate, never an error.
-    public static func read(_ model: LocalModel) -> ModelMemoryProfile {
+    /// The figures the engine gave for it earlier (ModelNeeds) come with it, so every screen uses the same ones.
+    public static func read(_ model: LocalModel, runtime: String? = nil, home: URL = DataHome.url) -> ModelMemoryProfile {
         if model.transformers { return readSafetensors(URL(fileURLWithPath: model.path)) }
         var profile = ggufProfile(at: model.path)
         if model.role == .vision, let projector = model.projector {
             profile.projectorBytes = Double(size(projector))
             profile.workspaceBytes += profile.projectorBytes
         }
+        profile.needs = ModelNeeds.known(model, runtime: runtime, home: home)
         return profile
+    }
+
+    /// What a companion file lets its model read, from its header. One that has only an audio encoder reads audio, not
+    /// images; one that says neither reads images.
+    static func companion(_ file: URL) -> (vision: Bool, audio: Bool) {
+        let header = ggufProfile(at: file.path), audio = header.companionAudio == true
+        return (header.companionVision == true || !audio, audio)
     }
 
     static func ggufProfile(at path: String) -> ModelMemoryProfile {
@@ -313,7 +361,7 @@ public enum ModelMemory {
     enum Value { case numbers([Double]), number(Double), text(String), flag(Bool) }
     struct Invalid: Error {}
 
-    /// Reads a GGUF file's header in chunks, bounded to 16 MiB.
+    /// Reads a GGUF file's header through a buffer, bounded to `headerLimit`.
     final class HeaderReader {
         let handle: FileHandle
         let length: Int64
@@ -329,6 +377,27 @@ public enum ModelMemory {
 
         func bound() throws { if position > ModelMemory.headerLimit || position > length { throw Invalid() } }
         func skip(_ count: Int64) { position += count }
+
+        /// Skips an array of texts (a length, then that many bytes, over and over). A tokenizer has hundreds of thousands,
+        /// so they are walked inside the buffer rather than read one by one.
+        func skipTexts(_ count: UInt64) throws {
+            var left = count
+            while left > 0 {
+                if position < bufferStart || position + 8 > bufferStart + Int64(buffer.count) { _ = try u64(); position -= 8 }
+                var at = Int(position - bufferStart), sane = true
+                buffer.withUnsafeBufferPointer { bytes in
+                    while left > 0, at + 8 <= bytes.count {
+                        var size: UInt64 = 0
+                        for shift in 0..<8 { size |= UInt64(bytes[at + shift]) << (8 * UInt64(shift)) }
+                        guard size <= UInt64(ModelMemory.headerLimit) else { sane = false; return }
+                        at += 8 + Int(size); left -= 1
+                    }
+                }
+                guard sane else { throw Invalid() }
+                position = bufferStart + Int64(at)
+                try bound()
+            }
+        }
 
         private func take(_ count: Int) throws -> ArraySlice<UInt8> {
             if position < bufferStart || position + Int64(count) > bufferStart + Int64(buffer.count) {
@@ -387,7 +456,7 @@ public enum ModelMemory {
             try reader.bound()
             let size = try reader.u64()
             guard size <= UInt64(max(0, min(headerLimit, reader.length - reader.position))) else { throw Invalid() }
-            if keep, size <= 1024 || (templateNext && size <= 256 * 1024) { return try reader.text(Int(size)) }
+            if keep, size <= 1024 || (templateNext && size <= UInt64(templateLimit)) { return try reader.text(Int(size)) }
             reader.skip(Int64(size)); try reader.bound()
             return ""
         }
@@ -398,7 +467,7 @@ public enum ModelMemory {
             case 8: return .text(try text(keep: keep))
             case 9:
                 let element = try reader.u32(), length = try reader.u64()
-                guard element != 9, length <= 1_000_000 else { throw Invalid() }
+                guard element != 9, length <= arrayLimit else { throw Invalid() }
                 if keep, length <= 4096, widths[element] != nil {
                     var numbers = [Double]()
                     for _ in 0..<length {
@@ -411,7 +480,8 @@ public enum ModelMemory {
                     return .numbers(numbers)
                 }
                 if let width = widths[element] { reader.skip(width * Int64(length)); try reader.bound() }
-                else { for _ in 0..<length { _ = try value(element, keep: false) } }
+                else if element == 8 { try reader.skipTexts(length) }
+                else { throw Invalid() }
                 return nil
             default:
                 guard let width = widths[type] else { throw Invalid() }
@@ -435,43 +505,54 @@ public enum ModelMemory {
             }
         }
 
-        var values: [String: Value] = [:]
-        for _ in 0..<count {
-            let key = try text(keep: true)
-            let type = try reader.u32()
-            templateNext = key == "tokenizer.chat_template"
-            let keep = key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "general.file_type" || key == "tokenizer.chat_template" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
-                || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
-                || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
-                || key.contains(".attention.sliding_window") || key.hasSuffix("_length_swa") || key.contains(".loop.")
-                || key.hasSuffix(".expert_count") || key.hasSuffix(".attention.shared_kv_layers") || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
-                || key.hasSuffix(".target_layers")
-            let found = try value(type, keep: keep)
-            templateNext = false
-            if keep { values[key] = found ?? .text("unsupported array") }
-        }
-        var chatTemplate: String?
-        if case .text(let template)? = values["tokenizer.chat_template"], !template.isEmpty { chatTemplate = template }
+        var values: [String: Value] = [:], templates: [String] = []
+        // What was read is kept: when something later can't be read, the architecture, context and layers already found
+        // still count. Only a file whose architecture can't be read is unreadable.
+        var stopped = false
+        do {
+            for _ in 0..<count {
+                let key = try text(keep: true)
+                let type = try reader.u32()
+                templateNext = key == "tokenizer.chat_template" || key.hasPrefix("tokenizer.chat_template.")
+                let keep = templateNext || key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "general.file_type" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
+                    || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
+                    || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
+                    || key.contains(".attention.sliding_window") || key.hasSuffix("_length_swa") || key.contains(".loop.")
+                    || key.hasSuffix(".expert_count") || key.hasSuffix(".attention.shared_kv_layers") || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
+                    || key.hasSuffix(".target_layers") || key == "clip.has_vision_encoder" || key == "clip.has_audio_encoder"
+                let found = try value(type, keep: keep)
+                if templateNext {
+                    if type == 8, case .text(let template)? = found, !template.isEmpty { templates.append(template) }
+                } else if keep { values[key] = found ?? .text("unsupported array") }
+                templateNext = false
+            }
+        } catch { stopped = true }
+        let chatTemplate = templates.isEmpty ? nil : templates.joined(separator: "\n")
 
         var architecture = "", sizeLabel = ""
-        var parameterCount: Double?
-        var fileType: Int?
-        if case .number(let kind)? = values["general.file_type"], kind.isFinite, kind >= 0, kind < 1000 { fileType = Int(kind) }
-        if case .number(let count)? = values["general.parameter_count"], count.isFinite, count > 0 { parameterCount = count }
         if case .text(let name)? = values["general.architecture"] { architecture = name }
+        if stopped, architecture.isEmpty { throw Invalid() }
         if case .text(let name)? = values["general.size_label"] { sizeLabel = name }
         var declared = false, capacity = 4096
         if case .number(let tokens)? = values[architecture + ".context_length"], tokens.isFinite, tokens >= 64 {
             declared = true; capacity = Int(min(tokens, Double(Int32.max)))
         }
         let weights = Double(parts(of: file).reduce(Int64(0)) { $0 + size($1) })
+        var profile = estimate(values, architecture: architecture, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel)
+        // The facts beside the estimate are the same whichever way it was made.
+        if case .number(let kind)? = values["general.file_type"], kind.isFinite, kind >= 0, kind < 1000 { profile.fileType = Int(kind) }
+        if case .number(let parameters)? = values["general.parameter_count"], parameters.isFinite, parameters > 0 { profile.parameterCount = parameters }
+        if case .flag(let reads)? = values["clip.has_vision_encoder"] { profile.companionVision = reads }
+        if case .flag(let reads)? = values["clip.has_audio_encoder"] { profile.companionAudio = reads }
+        profile.chatTemplate = chatTemplate
+        profile.notChat = profile.isUnknown && !profile.requiresTargetModel && !stopped && !architecture.isEmpty && !declared && chatTemplate == nil && values[architecture + ".block_count"] == nil
+        return profile
+    }
+
+    /// The estimate from what a GGUF header declares, by the architecture's own formula or the general one.
+    private static func estimate(_ values: [String: Value], architecture: String, weights: Double, capacity: Int, declared: Bool, sizeLabel: String) -> ModelMemoryProfile {
         func unavailable(_ why: String) -> ModelMemoryProfile {
-            var profile = unknown(why, weights: weights, maxContext: capacity, declared: declared, architecture: architecture, sizeLabel: sizeLabel)
-            profile.parameterCount = parameterCount
-            profile.chatTemplate = chatTemplate
-            profile.fileType = fileType
-            profile.notChat = !architecture.isEmpty && !declared && chatTemplate == nil && values[architecture + ".block_count"] == nil
-            return profile
+            unknown(why, weights: weights, maxContext: capacity, declared: declared, architecture: architecture, sizeLabel: sizeLabel)
         }
         // Integrated prediction layers can be part of a full model. A list of target layers instead
         // identifies a separate drafter, even if the publisher gave it a chat template.
@@ -544,19 +625,13 @@ public enum ModelMemory {
                 maxContext: capacity, contextDeclared: declared, architecture: architecture,
                 basis: "Per-layer KV caches and fixed state, one slot", sizeLabel: sizeLabel)
             profile.windowBytes = fixed
-            profile.parameterCount = parameterCount
-            profile.chatTemplate = chatTemplate
-            profile.fileType = fileType
             return layout(profile)
         }
         // An architecture without a formula of its own is estimated from the header fields it has (run-fixes.md §3).
         guard architectures.contains(architecture) else {
-            guard !architecture.isEmpty, var generic = headerEstimate(architecture, values: values, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel) else {
+            guard !architecture.isEmpty, let generic = headerEstimate(architecture, values: values, weights: weights, capacity: capacity, declared: declared, sizeLabel: sizeLabel) else {
                 return unavailable(unsupportedArchitecture)
             }
-            generic.parameterCount = parameterCount
-            generic.chatTemplate = chatTemplate
-            generic.fileType = fileType
             return layout(generic)
         }
         let layers = number("block_count"), heads = number("attention.head_count"), kvHeads = number("attention.head_count_kv", heads), hidden = number("embedding_length")
@@ -576,21 +651,15 @@ public enum ModelMemory {
             }
             let attention = (trunk / interval).rounded(.down), recurrent = trunk - attention
             let stateBytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2
-            var hybrid = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes() + stateBytes,
+            let hybrid = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes() + stateBytes,
                                       maxContext: capacity, contextDeclared: declared, architecture: architecture,
                                       basis: "Qwen hybrid: \(Int(attention)) full-attention + \(Int(recurrent)) recurrent layers; \(Int(mtp)) optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",
                                       sizeLabel: sizeLabel)
-            hybrid.parameterCount = parameterCount
-            hybrid.chatTemplate = chatTemplate
-            hybrid.fileType = fileType
             return layout(hybrid)
         }
-        var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes(),
+        let profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes(),
                                          maxContext: capacity, contextDeclared: declared, architecture: architecture,
                                          basis: "GGUF file size, FP16 KV cache and prompt batches of 2,048 tokens (1,024 at a time on the GPU)", sizeLabel: sizeLabel)
-        profile.parameterCount = parameterCount
-        profile.chatTemplate = chatTemplate
-        profile.fileType = fileType
         return layout(profile)
     }
 
@@ -642,7 +711,29 @@ public enum ModelMemory {
 
     /// A Transformers folder: safetensors headers for the weights and config.json for the attention geometry.
     public static func readSafetensors(_ folder: URL) -> ModelMemoryProfile {
-        do { return try parseSafetensors(folder) } catch { return unknown(unreadable) }
+        var profile = (try? parseSafetensors(folder)) ?? unknown(unreadable)
+        profile.chatTemplate = folderTemplates(folder)
+        return profile
+    }
+
+    /// The chat templates of a Transformers folder: chat_template.jinja, chat_template.json, and tokenizer_config.json,
+    /// where chat_template is a text or a list of named ones. One after the other; nil when there are none.
+    static func folderTemplates(_ folder: URL) -> String? {
+        func small(_ name: String, _ limit: Int64) -> URL? {
+            let file = folder.appendingPathComponent(name), bytes = size(file)
+            return bytes > 0 && bytes <= limit ? file : nil
+        }
+        var found: [String] = []
+        func add(_ value: Any?) {
+            if let text = value as? String, !text.isEmpty, text.utf8.count <= templateLimit { found.append(text) }
+            for named in value as? [[String: Any]] ?? [] { add(named["template"] as? String) }
+        }
+        if let file = small("chat_template.jinja", Int64(templateLimit)) { add(try? String(contentsOf: file.resolvingSymlinksInPath(), encoding: .utf8)) }
+        // The tokenizer's own file also lists its added tokens, so it can be larger than a template.
+        for (name, limit) in [("chat_template.json", templateLimit * 2), ("tokenizer_config.json", templateLimit * 32)] {
+            if let file = small(name, Int64(limit)), let object = try? json(file, max: limit) { add(object["chat_template"]) }
+        }
+        return found.isEmpty ? nil : found.joined(separator: "\n")
     }
 
     static func json(_ file: URL, max: Int) throws -> [String: Any] {
@@ -668,7 +759,7 @@ public enum ModelMemory {
             for name in map.values.compactMap({ $0 as? String }).sorted() where seen.insert(name).inserted { files.append(name); if files.count >= 257 { break } }
         } else { files = ["model.safetensors"] }
         guard !files.isEmpty, files.count <= 256 else { throw Invalid() }
-        var weights = 0.0, budget = headerLimit
+        var weights = 0.0, budget = safetensorsLimit
         let floats: Set<String> = ["F16", "BF16", "F32", "F64"], whole: Set<String> = ["I64", "I32", "I16", "I8", "U8", "U16", "U32", "U64", "BOOL"]
         for file in files {
             guard file == (file as NSString).lastPathComponent, !file.isEmpty, file.lowercased().hasSuffix(".safetensors") else { throw Invalid() }

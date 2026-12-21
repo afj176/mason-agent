@@ -6,7 +6,7 @@
 #include <set>
 #include <sstream>
 
-#include "gpu.hpp"
+#include "engine_devices.hpp"
 #include "model_sizes.hpp"
 
 namespace mason::models_view {
@@ -83,23 +83,25 @@ std::pair<std::string, int> parse_cpuinfo(const std::string& text) {
     return {folded, count};
 }
 
-Machine read_machine() {
+Machine machine_of(const MemoryReading& reading) {
     Machine machine;
-    const GpuSample sample = gpu::read();
-    for (const GpuAdapter& adapter : sample.adapters) {
-        if (adapter.total_bytes > 0 && (machine.gpu.empty() || static_cast<double>(adapter.total_bytes - adapter.used_bytes) > machine.gpu_total - machine.gpu_used)) {
-            machine.gpu = adapter.name;
-            machine.gpu_total = static_cast<double>(adapter.total_bytes);
-            machine.gpu_used = static_cast<double>(adapter.used_bytes);
-        }
+    const std::optional<MemoryReading> all = reading.gpu && !reading.shared ? devices::together(reading) : std::nullopt;
+    const MemoryReading& where = all ? *all : reading;
+    if (where.gpu && where.usable()) {
+        machine.gpu = where.device;
+        machine.gpu_total = where.total_bytes;
+        machine.gpu_used = where.total_bytes - where.free_bytes;
+        machine.gpu_shared = where.shared;
+        machine.gpu_aside_free = where.aside_free_bytes;
     }
-    try {
-        if (const auto memory = parse_meminfo(read_file("/proc/meminfo"))) {
-            machine.ram_total = memory->total_bytes;
-            machine.ram_used = memory->total_bytes - memory->free_bytes;
-        }
-    } catch (const std::exception&) {
-    }
+    const MemoryReading system = reading.processor();
+    machine.ram_total = system.total_bytes;
+    machine.ram_used = system.total_bytes - system.free_bytes;
+    return machine;
+}
+
+Machine read_machine() {
+    Machine machine = machine_of(recent_memory(std::chrono::seconds(5)));
     try {
         const auto [name, cores] = parse_cpuinfo(read_file("/proc/cpuinfo"));
         machine.cpu = name;
@@ -123,6 +125,8 @@ double need_at(const MemoryProfile& profile, double weight_bytes, int tokens) {
 Placement place(double need, const Machine& machine) {
     const double usable = usable_bytes(machine);
     if (need <= usable) return Placement::Graphics;
+    // Shared memory is one memory: it is not counted once for the chip and once for the system.
+    if (machine.gpu_shared) return need <= machine.ram_total - machine.ram_used + machine.gpu_aside_free ? Placement::Split : Placement::TooLarge;
     if (machine.has_gpu() && need <= usable + std::min(machine.ram_total * 0.6, std::max(0.0, machine.ram_total - machine.ram_used))) return Placement::Split;
     return Placement::TooLarge;
 }
@@ -349,7 +353,7 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
     return best;
 }
 
-std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu) {
+std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu, bool shared) {
     std::optional<HubBuild> build = sized_build(repository, usable);
     if (!build) {
         for (const HubBuild& item : repository.builds) {
@@ -373,7 +377,7 @@ std::optional<Found> found_on_hub(const HubRepository& repository, double usable
     if (usable <= 0) found.fit = "Checked when it loads";
     else if (sizes::enough_for_coding(room, nullptr)) found.fit = "Up to " + context_label(room), found.tone = Tone::Good;
     else if (room > 0) found.fit = "Tight at " + context_label(room), found.tone = Tone::Tight;
-    else found.fit = gpu ? "Spills out of graphics memory" : "Too large for this computer", found.tone = Tone::Tight;
+    else found.fit = gpu ? shared ? "Spills onto the processor" : "Spills out of graphics memory" : "Too large for this computer", found.tone = Tone::Tight;
     std::vector<std::string> can;
     if (declared.tool_calls.value_or(false)) can.push_back("Calls tools");
     if (declared.thinks()) can.push_back("Thinks");
@@ -694,7 +698,7 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
     const double usable = usable_bytes(machine);
     const int room = catalog_room(bytes + extra, usable, cap);
     const std::string speed = expected_speed(bytes, speeds);
-    const std::string where = machine.has_gpu() ? "All on graphics card" : "All in memory";
+    const std::string where = machine.has_gpu() ? machine.gpu_shared ? "All on graphics chip" : "All on graphics card" : "All in memory";
     if (room > sizes::coding_floor()) {
         fit.text = "● " + where + " · " + k_text(room) + " context" + (speed.empty() ? "" : " · " + speed);
         return fit;

@@ -209,26 +209,35 @@ public sealed partial class MainWindow
         int best = ModelsCard.Best(tiles.Where(t => sizes.Contains(t.Tokens)).ToArray(), record).Tokens;
         var chosen = tiles.First(t => t.Tokens == setup.Context);
         var room = RoomFor(m);
-        double apps = AppsGiB(), total = ModelsCard.TotalGiB(gpuSample);
-        var stays = Staying(m).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s))).Where(s => s.Item2 > 0).ToArray();
+        var stays = Staying(m).Where(s => s.OnGpu == setup.Gpu || ModelsCard.Shared(room)).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s))).Where(s => s.Item2 > 0).ToArray();
+        // The memory it goes in: the graphics chip's, or the system's for a model on the processor.
         // The setup in view, as it sits with the memory there is now.
-        var tuned = TunedProfile(m, setup); var view = ModelsCard.View(profile, room, setup, HistoryOf(m, setup));
+        var tuned = TunedProfile(m, setup, room); var view = ModelsCard.View(profile, room, setup, HistoryOf(m, setup, room));
+        bool shared = setup.Gpu && ModelsCard.Shared(room); string chipName = ModelsCard.CardName(room);
+        double total = setup.Gpu ? ModelsCard.TotalGiB(room) : room?.SystemTotalGiB ?? 0;
+        double apps = setup.Gpu ? ModelsCard.AppsGiB(room) : Math.Max(0, ModelsCard.SystemUsedGiB(room) - stays.Sum(s => s.Item2));
         double? need = view.NeedGiB; double system = view.SystemGiB;
         var placed = setup.ByHand ? null : PlaceFor(m, setup.Context, AnswerFor(m, setup));
 
         // The size in view, with the buttons on the right
-        var label = Txt(setup.Context == best && !setup.ByHand ? "Best fit for this computer" : "Your choice", 12, Ink.Accent, strong: true);
-        var headline = Txt(ModelLadder.Label(setup.Context) + " context", 36, strong: true); headline.FontFamily = DisplayFont; headline.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
+        bool tooBig = placed?.TooBig == true && (live == null || changed);
+        var problem = gguf && live == null && setup is { ByHand: false } ? ModelsCard.Problem(gpuSample, profile, setup.Context) : null;
+        if (problem != null) card.Children.Add(EngineProblem(problem));
+        var label = Txt(tooBig ? ModelsCard.TooBigForComputer : setup.Context == best && !setup.ByHand ? ModelsCard.LabelText(ModelsCard.LabelOf(tiles.First(t => t.Tokens == best))) : "Your choice", 12, tooBig ? Ink.Bad : Ink.Accent, strong: true);
+        var (headlineText, freeLine, riskLine) = ModelsCard.TooBigLines(view.WholeGiB ?? 0, ModelsCard.FreeForModel(room));
+        var headline = Txt(tooBig ? headlineText : ModelLadder.Label(setup.Context) + " context", 36, strong: true); headline.FontFamily = DisplayFont; headline.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         AutomationProperties.SetHeadingLevel(headline, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
-        var lines = Down(6, SizeLine(ModelsCard.CodingLine(setup.Context, record)), SizeLine(ModelsCard.PlacementLine(setup, ModelsCard.CardName(gpuSample), system, profile?.Blocks ?? 0, view.Known, placed?.TooBig == true)),
-            SizeLine(ModelsCard.MemoryLine(setup, need, total, view.FreeGiB, view.AtLeast)));
+        var lines = tooBig ? Down(6, SizeLine((freeLine, SizeTone.Warn)), SizeLine((riskLine, SizeTone.Warn)))
+            : Down(6, SizeLine(ModelsCard.CodingLine(setup.Context, record)), SizeLine(ModelsCard.PlacementLine(setup, chipName, system, profile?.Blocks ?? 0, view.Known, false, shared, placed?.PackOnly == true, ModelsCard.NoGraphics(room))),
+                SizeLine(ModelsCard.MemoryLine(setup, need, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view))));
         lines.Margin = new Thickness(0, 4, 0, 0);
         var buttons = Down(8); buttons.Width = 200; buttons.VerticalAlignment = VerticalAlignment.Bottom;
         bool busy = modelLoad != null || testRunning != null || live != null && unloading.Contains(live.Id);
         if (loading) { var wait = Act("Loading…", () => { }, true, 34); wait.IsEnabled = false; buttons.Children.Add(Wide(wait)); }
         foreach (var (text, main) in ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
         {
-            var button = Wide(Act(text, () => Press(m, live, setup, text), main, 34));
+            // A size that is likely to fail, or a problem to solve first, doesn't get the accent.
+            var button = Wide(Act(tooBig && text == "Load model" ? "Load anyway" : text, () => Press(m, live, setup, text), main && !tooBig && problem == null, 34));
             button.IsEnabled = text == "Cancel" || !busy && !(text == "Test speed" && testingSpeed != null);
             buttons.Children.Add(button);
         }
@@ -237,15 +246,17 @@ public sealed partial class MainWindow
         card.Children.Add(inView);
 
         // One memory bar, and a sentence only when there is something to say
-        if (total <= 0) card.Children.Add(Plain("Mason can’t read this PC’s graphics memory. It checks when the model loads."));
+        if (total <= 0) card.Children.Add(Plain(setup.Gpu ? "Mason can’t read this PC’s graphics memory. It checks when the model loads." : "Mason checks this PC’s memory when the model loads."));
         else if (need is not { } needs) card.Children.Add(Plain("The file doesn’t say what it needs. Mason checks when it loads."));
         else
         {
-            var (weights, context) = ModelsCard.Shares(tuned, needs);
-            var use = (setup.Gpu ? new MemoryUse(total, apps, weights, context, stays) : new MemoryUse(total, apps, 0, 0, stays, needs)) with { AtLeast = view.AtLeast };
+            // One memory takes all of it when the chip shares the computer's, and nothing takes a size that is too big.
+            if ((tooBig || shared && ModelsCard.Shown(system)) && view.WholeGiB is { } whole) needs = whole;
+            var (weights, context) = ModelsCard.Shares(tooBig || shared ? profile : tuned, needs, setup.Context);
+            var use = (setup.Gpu ? new MemoryUse(total, apps, weights, context, stays) : new MemoryUse(total, apps, weights, context, stays, needs)) with { AtLeast = view.AtLeast };
             var bar = Down(8, MemoryBar(use, name, chosen.Label));
             (string, double)? beside = state == ModelCardState.OtherInUse && setup.Gpu && now is { OnGpu: true } ? (others, HeldGiB(now)) : null;
-            if (ModelsCard.Sentence(use, beside, system) is { Length: > 0 } says) bar.Children.Add(Plain(says));
+            if (ModelsCard.Sentence(use, beside, tooBig ? 0 : system, shared ? chipName : "") is { Length: > 0 } says) bar.Children.Add(Plain(says));
             card.Children.Add(bar);
         }
 
@@ -267,11 +278,12 @@ public sealed partial class MainWindow
             var links = Across(20, all, custom); links.Margin = new Thickness(0, 2, 0, 0); other.Children.Add(links);
         }
         card.Children.Add(other);
+        MeasureNeeds(m, ContextSizes.Chips(sizes, best, setup.Context), sizes, setup.Context);
 
         // How should it fit? Only when the size in view is too big for graphics memory.
-        if (placed.Asks)
+        if (placed is { Asks: true })
         {
-            var ask = Down(8, Heading2(ModelsCard.FitQuestion(setup.Context, placed.MoveGiB)));
+            var ask = Down(8, Heading2(ModelsCard.FitQuestion(setup.Context, placed.MoveGiB, shared ? chipName : "")));
             foreach (var (choice, title, hint) in ModelsCard.FitChoices(placed, profile, room, gguf))
                 ask.Children.Add(FitOption(title, hint, choice == placed.Choice, loading, () => { fitAnswers[m.Path] = choice; Draft(m, PlaceFor(m, setup.Context, choice).Setup); }));
             card.Children.Add(ask);
@@ -281,13 +293,28 @@ public sealed partial class MainWindow
         if (modelNote is { } note && note.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase)) { var said = Wrapped(note.Text, 12, Ink.Warn); said.IsTextSelectionEnabled = true; card.Children.Add(said); }
         return Panel(card, new Thickness(24, 20, 24, 20));
     }
+    /// <summary>The engine can't use the graphics chip that is there: what is wrong, and the button that fixes it.</summary>
+    Border EngineProblem(EngineNotice notice)
+    {
+        var words = Down(2, Txt(notice.Title, 13, strong: true), Wrapped(notice.Text, 12));
+        var fix = Act(notice.Button, () =>
+        {
+            if (notice.Backend is { } backend) _ = InstallLatestLlama(true, backend);
+            else { EngineDevices.Forget(); _ = RefreshGpu(); }
+        }, true, 32);
+        fix.IsEnabled = engineWork == null; fix.VerticalAlignment = VerticalAlignment.Center;
+        var mark = Sign("\uE7BA", 14, Ink.Warn); mark.VerticalAlignment = VerticalAlignment.Center;
+        var panel = new Border { Child = Columns("auto * auto", 12, mark, words, fix), Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1) };
+        AutomationProperties.SetLiveSetting(words.Children[0], Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        return Painted(panel, (b, dark) => { b.BorderBrush = Faded(.45); b.Background = Faded(.09); Brush Faded(double by) => new SolidColorBrush(((SolidColorBrush)InkBrush(Ink.Warn, dark)).Color) { Opacity = by }; });
+    }
     TextBlock Heading2(string text) => Txt(text, 13, strong: true);
     TextBlock Plain(string text) { var line = Txt(text, 12, Ink.Muted); line.TextWrapping = TextWrapping.WrapWholeWords; line.TextTrimming = TextTrimming.None; return line; }
     static Button Wide(Button button) { button.HorizontalAlignment = HorizontalAlignment.Stretch; button.FontSize = 13; return button; }
     /// <summary>One of the three lines under the size: a green tick, an amber mark or a plain dot, then the words.</summary>
     StackPanel SizeLine((string Text, SizeTone Tone) line)
     {
-        FrameworkElement mark = line.Tone switch { SizeTone.Good => Sign("", 12, Ink.Good), SizeTone.Warn => Sign("", 12, Ink.Warn), _ => Spot(Ink.Bar, 6) };
+        FrameworkElement mark = line.Tone switch { SizeTone.Good => Sign("", 12, Ink.Good), SizeTone.Warn => Sign("", 12, Ink.Warn), SizeTone.Bad => Sign("", 12, Ink.Bad), _ => Spot(Ink.Bar, 6) };
         mark.Width = 14;
         return Across(10, mark, Txt(line.Text, 13));
     }
@@ -327,7 +354,7 @@ public sealed partial class MainWindow
         var can = Across(16); can.Margin = new Thickness(0, 5, 0, 0);
         if (m.Launchable && Described(m) is { } about)
         {
-            foreach (var (yes, text) in ModelsCard.Abilities(about.Merged, about.Specialty, ProfileOf(m)?.ProjectorBytes > 0))
+            foreach (var (yes, text) in ModelsCard.Abilities(about.Merged, about.Specialty, ProfileOf(m)?.ReaderSees == true))
                 can.Children.Add(Across(6, Sign(yes ? "" : "", yes ? 12 : 10, yes ? Ink.Good : Ink.Warn), Txt(text, 13, Ink.Muted)));
             if (ReadsImages(m) == false && ListedFiles().Any(x => ReadsImages(x) == true)) { var link = Link("Show ones that can", () => { }, 13); link.Click += (_, _) => OpenPicker(pick, imagesOnly: true); can.Children.Add(link); }
         }
@@ -427,7 +454,7 @@ public sealed partial class MainWindow
         foreach (var (other, gib) in use.Others) Part(gib, other, Ink.Other);
         if (use.Free > 0) bar.ColumnDefinitions.Add(new() { Width = new GridLength(use.Free / capacity, GridUnitType.Star) });
         Painted(bar, (b, dark) => b.Background = InkBrush(Ink.Track, dark));
-        Accessible(bar, "How the graphics memory is shared");
+        Accessible(bar, use.SystemGiB != null ? "How the system memory is used" : "How the graphics memory is used");
         return bar;
     }
 

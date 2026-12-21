@@ -47,7 +47,7 @@ public sealed partial class MainWindow
         var news = Down(3);
         if (llamaNotice is { } n) { news.Children.Add(Txt($"b{n.New} is out", 12, Ink.Accent)); news.Children.Add(Link("Release notes", () => _ = Windows.System.Launcher.LaunchUriAsync(n.Page))); }
         else if (llamaCurrent) news.Children.Add(Txt("Up to date", 12, Ink.Good));
-        var build = Columns("auto auto auto auto *", 6, Txt("Build for this PC:", 12, Ink.Muted), Txt(LlamaRuntime.BackendLabel(QuickSetup.Backend(gpuSample)), 12, strong: true), Txt(gpuSample?.Adapters.FirstOrDefault()?.Name is { } card ? "(" + card.Replace("NVIDIA GeForce ", "") + ")" : "", 12, Ink.Muted), Link("Other choices", () => { }));
+        var build = Columns("auto auto auto auto *", 6, Txt("Build for this PC:", 12, Ink.Muted), Txt(LlamaRuntime.BackendLabel(QuickSetup.Backend(gpuSample)), 12, strong: true), Txt((gpuSample?.Adapters.FirstOrDefault() ?? gpuSample?.Chip)?.Name is { } card ? "(" + EngineDevices.ShortName(card) + ")" : "", 12, Ink.Muted), Link("Other choices", () => { }));
         ((HyperlinkButton)build.Children[3]).Click += (sender, e) => OptionMenu(LlamaRuntime.Backends.Select(x => (LlamaRuntime.BackendLabel(x), "Download and use this build")).ToArray(), -1, i => _ = InstallLatestLlama(true, LlamaRuntime.Backends[i]), 300).ShowAt((FrameworkElement)sender);
         var inside = new ToggleSwitch { IsOn = librarySettings.EmbedGguf, OnContent = "", OffContent = "", MinWidth = 0, Width = 44, IsEnabled = libraryReadable && !busy }; Accessible(inside, "Run GGUF models inside Mason");
         inside.Toggled += async (_, _) => { try { SaveLibrary(librarySettings with { EmbedGguf = inside.IsOn }); ModelsChanged?.Invoke(); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { await Notice("Engine", e.Message); } };
@@ -194,7 +194,7 @@ public sealed partial class MainWindow
     async Task<bool> InstallLatestLlama(bool askReload, string? chosen = null)
     {
         if (engineWork != null) return false;
-        var backend = chosen ?? llamaNotice?.Backend ?? (File.Exists(librarySettings.LlamaServer) ? LlamaRuntime.BackendKey(librarySettings.LlamaServer) : QuickSetup.Backend(gpuSample ?? await GpuTelemetry.Read(CancellationToken.None)));
+        var backend = chosen ?? llamaNotice?.Backend ?? (File.Exists(librarySettings.LlamaServer) ? LlamaRuntime.BackendKey(librarySettings.LlamaServer) : QuickSetup.Backend(gpuSample ?? await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, CancellationToken.None)));
         LlamaRelease? release;
         try { using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) }; release = await LlamaRuntime.Latest(http, backend, CancellationToken.None); }
         catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { await Notice("llama.cpp", "Couldn't reach GitHub to find the newest llama.cpp: " + e.Message); return false; }
@@ -209,6 +209,7 @@ public sealed partial class MainWindow
             SaveLibrary(librarySettings with { LlamaServer = path }, 0); await RefreshRuntimeFacts();
             return $"Installed llama.cpp {release.Tag}. It is used from the next load.";
         });
+        if (worked) await RefreshGpuNow();
         await RefreshLlamaNotice(true);
         if (worked && askReload && ModelInUseNow() is { } live && !ModelAdapters.UsesPython(live.Model)) await ReloadOnNewBuild(live, before, label, release.Tag);
         return worked;
@@ -218,11 +219,12 @@ public sealed partial class MainWindow
     {
         var name = ModelsPage.Name(live.Model);
         if (!await AskFirst($"Reload {name} on {tag}?", $"It keeps running on {label} until you reload it. If {tag} can't run it, Mason goes back to {label}.", "Reload")) return;
-        var setup = SetupOf(live);
-        if (await LoadModel(live.Model, setup) != null) { engineNote = $"{name} answered on {tag}."; ModelsChanged?.Invoke(); return; }
+        // The new engine may use the graphics chip where the old one couldn't, so Mason places it again.
+        var setup = SetupOf(live); var placed = setup.ByHand ? setup : PlaceFor(live.Model, setup.Context, AnswerFor(live.Model, setup)).Setup;
+        if (await LoadModel(live.Model, placed) != null) { engineNote = $"{name} answered on {tag}."; ModelsChanged?.Invoke(); return; }
         if (modelNote is not { } failed) return;   // cancelled: it stays stopped
         try { SaveLibrary(librarySettings with { LlamaServer = before }, 0); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return; }
-        await RefreshRuntimeFacts(); await RefreshLlamaNotice(true);
+        await RefreshRuntimeFacts(); await RefreshGpuNow(); await RefreshLlamaNotice(true);
         await LoadModel(live.Model, setup);
         engineNote = $"{tag} couldn’t run {name}, so Mason went back to {label}. {failed.Text}"; ModelsChanged?.Invoke();
     }

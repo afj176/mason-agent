@@ -28,6 +28,10 @@ Available devices:
   memory total); or on Apple silicon, always.
 - For a shared device, free is the least of what the device reports and the system memory that is available, and total
   the least of the device total and physical memory. The two are the same memory and are never added together.
+- **Memory set aside in the BIOS** is the exception. It belongs to the graphics chip and is not in the system's own total
+  (a 128 GB computer with 96 GB set aside reports 32 GB). So both limits above, and "the whole model must fit in system
+  memory" in section 4, are system memory plus what is set aside: `mem_info_vram_total` less used on Linux, the adapter's
+  dedicated memory on Windows. It is 0 on a Mac.
 
 **Names.** `NVIDIA `, `GeForce `, `Quadro `, `AMD `, `Intel `, `(R)`, `(TM)`, `(tm)`, a trailing bracket such as
 `(RADV STRIX_HALO)`, and a trailing ` GPU` go. `AMD Radeon(TM) 8065S Graphics` is `Radeon 8065S`: a trailing ` Graphics`
@@ -71,7 +75,8 @@ Host 469 0 126
 ```
 
 Each line is a device, then the model, context and compute MiB. What the graphics chip needs is every line but `Host`,
-plus the image reader's file size when one is loaded with it. On the processor it is the `Host` line, plus the reader.
+plus the image reader's file size when one is loaded with it. A chip that shares the computer's memory needs the `Host`
+part from the same memory, so it is added there. Some models keep over 10 GB of tables on `Host` by design. On the processor it is the `Host` line, plus the reader.
 
 - It runs in the background for the model on the card, one process at a time, for the sizes on show first and then the
   rest. The card shows the header estimate until a figure arrives. It never delays the page or a start.
@@ -96,7 +101,8 @@ plus the image reader's file size when one is loaded with it. On the processor i
   reserve, not the coding floor. When part goes to the chip it stays the coding floor, since a larger one is slower.
 - **Too big** compares with system memory once. With a card that has its own memory, the overflow must fit in free
   system memory. With shared memory, the whole model must fit in it.
-- **How should it fit?** is asked only when there are two answers or more. With one, the placement line says it.
+- **How should it fit?** is asked only when there are two answers or more. With one, the placement line says it. When that
+  one answer is packing, the line is "All on your NAME, conversation packed tighter".
 - On the processor the bar and the memory line show system memory: "61.9 of 182.4 GB system memory".
 - Shared memory reads "61.9 of 160.0 GB shared memory", and the sentence under the bar "Your NAME shares this computer's
   memory. Other apps are using 9.6 GB of it." When the size is too big for the chip: "Your NAME can use up to 160.0 GB of
@@ -111,7 +117,7 @@ A remembered size is placed again each time, so a model once put on the processo
 
 - What models may use is Metal's `recommendedMaxWorkingSetSize` (it follows `iogpu.wired_limit_mb`), not a share of RAM.
   Without Metal it is 60% of physical memory, as before.
-- Free also counts purgeable and speculative pages, which macOS hands back on request.
+- Free also counts purgeable pages, which macOS hands back on request. (Its free count already includes speculative ones.)
 - On an Intel Mac the engine runs on the processor: the memory is system memory, `-ngl 0`, and no line mentions graphics.
 
 ## 6. Reading the file
@@ -127,7 +133,17 @@ made the file unreadable, so Mason lost its 1M context, its tool calling and its
   the engine uses the tool one when there is one. A Transformers folder declares them in `chat_template.jinja`,
   `chat_template.json` or `tokenizer_config.json` (`chat_template`, a text or a list of named ones).
 - **Thinking** is declared by `enable_thinking`, `reasoning_effort`, `thinking`, `<think>`, `reasoning_content` or `[THINK]`.
+- **An empty list of effort levels is not "doesn't think".** llama.cpp sends `reasoning_effort_levels: []` for a model that
+  thinks but has no levels to choose from (Gemma 4 does). Only a level other than `none` says it thinks; an empty list
+  leaves what the file declared. An answer saved by an earlier version is read the same way.
 - **The companion file says what it reads**: `clip.has_vision_encoder` and `clip.has_audio_encoder` in its header. A file
   that has only an audio encoder reads audio, not images. One that says neither reads images, as before.
+- What a file declared is saved between runs. A file that was saved without its template by an earlier version is read again.
 - **"Doesn't say" is only for a file that was read and is silent.** A file Mason couldn't read says "Couldn't read what it
   can do", and the running engine's answer (`chat_template_caps`) replaces it after the first load.
+
+## 7. Large contexts
+
+1M is an ordinary size. It is offered whenever the model declares it, is the best fit when it fits, and carries no warning
+or question of its own. A load may take five minutes and one more for every 5 GB of the file, so a large model on a slow
+disk is not stopped while it is still loading.

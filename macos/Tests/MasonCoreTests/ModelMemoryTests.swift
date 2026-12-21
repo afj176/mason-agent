@@ -175,10 +175,13 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(bad.weightBytes, 0)
         var wrongVersion = llama(); wrongVersion.version = 1
         XCTAssertEqual(ModelMemory.readGguf(try write("v1.gguf", wrongVersion)).unknownReason, ModelMemory.unreadable)
-        // A header cut short reads as unreadable, not as a crash.
+        // A header cut short keeps what came before the cut; one cut before its architecture is unreadable.
         let whole = llama().bytes()
         let cut = folder.appendingPathComponent("cut.gguf")
         try whole.prefix(whole.count / 2).write(to: cut)
+        XCTAssertEqual(ModelMemory.readGguf(cut).architecture, "llama")
+        XCTAssertTrue(ModelMemory.readGguf(cut).isUnknown)
+        try whole.prefix(40).write(to: cut)
         XCTAssertEqual(ModelMemory.readGguf(cut).unknownReason, ModelMemory.unreadable)
 
         var missing = llama()
@@ -284,14 +287,14 @@ final class ModelMemoryTests: XCTestCase {
         let tight = ModelMemory.assess(profile, memory: memory, context: 16384)
         XCTAssertEqual(tight.state, .tight)
         XCTAssertEqual(ModelMemory.card(tight, step: 16384, architecture: "qwen2", cpu: false, running: false).detail,
-                       "6.8–7.9 GiB at 16K · other apps could push it over. Try a smaller context or close apps using the GPU.")
+                       "6.8–7.9 GiB at 16K · other apps could push it over. Try a smaller context or close other apps.")
 
         let over = ModelMemory.assess(profile, memory: memory, context: 32768)
         XCTAssertEqual(over.state, .tooLarge)
         XCTAssertFalse(over.lowerBound)
         let overCard = ModelMemory.card(over, step: 32768, architecture: "qwen2", cpu: false, running: false)
         XCTAssertEqual(overCard.title, "Too big for this Mac's memory")
-        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB budgeted.")
+        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB free.")
 
         // A context beyond the model's capacity is estimated at the capacity.
         XCTAssertEqual(ModelMemory.assess(profile, memory: memory, context: 65536).tokens, 32768)
@@ -307,7 +310,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertNil(fit.lowGiB)
         XCTAssertEqual(ModelMemory.stepMemory(fit), "10.0+ GiB")
         XCTAssertEqual(ModelMemory.card(fit, step: 4096, architecture: "inkling2_loop", cpu: false, running: false).detail,
-                       "The weights alone are 10.0 GiB and 8.0 GiB budgeted. Context memory for inkling2_loop is not estimated yet.")
+                       "The weights alone are 10.0 GiB and 8.0 GiB is free. Context memory for inkling2_loop is not estimated yet.")
         XCTAssertEqual(ModelMemory.recommend(large, memory: memory), ContextRecommendation(gpu: false, context: 2048, text: "Suggested: CPU · weights exceed free memory"))
         XCTAssertEqual(ModelMemory.summary(large, memory: memory, role: .coding), FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory"))
 

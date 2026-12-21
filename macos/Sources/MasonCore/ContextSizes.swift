@@ -144,9 +144,16 @@ public enum ContextSizes {
     /// Best fit for a model against the memory free now and Mason's record of it.
     public static func bestFit(_ profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Best {
         let sizes = ladder(profile)
-        return bestFit(sizes, floor: codingFloor(sizes, record: record),
-                       fits: { ContextAdvice.fits($0, profile: profile, memory: memory, record: record) },
-                       enough: { enoughForCoding($0, record: record) })
+        let best = bestFit(sizes, floor: codingFloor(sizes, record: record),
+                           fits: { ContextAdvice.fits($0, profile: profile, memory: memory, record: record) },
+                           enough: { enoughForCoding($0, record: record) })
+        // The coding floor is too big for this Mac, even packed, but a smaller size isn't: that one, for short chats.
+        func tooBig(_ tokens: Int, _ kv: String = CachePlan().kv) -> Bool {
+            ModelMemory.assess(CachePlan(kv: kv).configured(profile), memory: memory, context: tokens).state == .tooLarge
+        }
+        guard !best.fits, let memory, tooBig(best.tokens), memory.processor || CachePlan.formats.allSatisfy({ tooBig(best.tokens, $0) }),
+              let smaller = sizes.sorted().last(where: { $0 < best.tokens && !tooBig($0) }) else { return best }
+        return Best(tokens: smaller, fits: false, enough: false)
     }
 
     // MARK: the chips

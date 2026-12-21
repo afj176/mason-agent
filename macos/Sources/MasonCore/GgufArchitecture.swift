@@ -1,7 +1,7 @@
 import Foundation
 
 /// The one GGUF fact a load needs before it starts: `general.architecture`, read from the file's metadata without
-/// touching tensor data, as Windows' GgufHeader does. Bounded to the 16 MiB metadata limit the memory estimate uses.
+/// touching tensor data, as Windows' GgufHeader does. Bounded to the metadata limit the memory estimate uses (ModelMemory.headerLimit).
 public enum GgufArchitecture {
     /// The model's architecture name, such as "qwen3" or "gemma3"; nil when the file is not a readable GGUF or does
     /// not say. Only the first part of a split model carries the metadata, and that is the path models are listed by.
@@ -32,9 +32,10 @@ public enum GgufArchitecture {
             case 8: _ = try text(keep: false)
             case 9:
                 let element = try reader.u32(), length = try reader.u64()
-                guard element != 9, length <= 1_000_000 else { throw ModelMemory.Invalid() }
+                guard element != 9, length <= ModelMemory.arrayLimit else { throw ModelMemory.Invalid() }
                 if let width = widths[element] { reader.skip(width * Int64(length)); try reader.bound() }
-                else { for _ in 0..<length { try skipValue(element) } }
+                else if element == 8 { try reader.skipTexts(length) }
+                else { throw ModelMemory.Invalid() }
             default:
                 guard let width = widths[type] else { throw ModelMemory.Invalid() }
                 reader.skip(width); try reader.bound()

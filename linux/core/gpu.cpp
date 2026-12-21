@@ -84,7 +84,25 @@ std::vector<GpuAdapter> parse_nvidia(const std::string& output) {
     return adapters;
 }
 
-std::vector<GpuAdapter> read_drm(const fs::path& root) {
+namespace {
+/// What the system calls an AMD chip: the card's own product name, else the graphics named in the processor's name
+/// ("AMD RYZEN AI MAX+ 395 w/ Radeon 8060S") when it shares the computer's memory. Empty when neither says.
+std::string product_name(const fs::path& device, bool integrated) {
+    if (const std::string named = first_line(device / "product_name"); !named.empty()) return named;
+    if (!integrated) return "";
+    try {
+        const std::string processors = read_file("/proc/cpuinfo");
+        const size_t at = processors.find("model name");
+        const std::string line = at == std::string::npos ? "" : processors.substr(at, processors.find('\n', at) - at);
+        const size_t with = line.find(" w/ ");
+        return with == std::string::npos ? "" : trim(line.substr(with + 4));
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+}  // namespace
+
+std::vector<GpuAdapter> read_drm(const fs::path& root, bool nvidia) {
     std::vector<GpuAdapter> adapters;
     std::error_code failure;
     std::vector<fs::path> cards;
@@ -97,13 +115,19 @@ std::vector<GpuAdapter> read_drm(const fs::path& root) {
     for (const fs::path& card : cards) {
         const std::string vendor = to_lower(first_line(card / "device" / "vendor"));
         GpuAdapter adapter;
-        if (vendor == "0x1002") adapter.name = "AMD graphics";
-        else if (vendor == "0x8086") adapter.name = "Intel graphics";
+        if (vendor == "0x1002") adapter.vendor = "AMD";
+        else if (vendor == "0x8086") adapter.vendor = "Intel";
+        else if (vendor == "0x10de" && nvidia) adapter.vendor = "NVIDIA";
         else continue;  // NVIDIA is read through its own tool; anything else publishes nothing to read here.
-        adapter.name += " (" + card.filename().string() + ")";
+        adapter.name = adapter.vendor + " graphics (" + card.filename().string() + ")";
         adapter.busy_percent = static_cast<int>(whole(first_line(card / "device" / "gpu_busy_percent")));
         adapter.total_bytes = std::max<int64_t>(0, whole(first_line(card / "device" / "mem_info_vram_total"), 0));
         adapter.used_bytes = std::max<int64_t>(0, whole(first_line(card / "device" / "mem_info_vram_used"), 0));
+        adapter.gtt_total_bytes = std::max<int64_t>(0, whole(first_line(card / "device" / "mem_info_gtt_total"), 0));
+        adapter.gtt_used_bytes = std::max<int64_t>(0, whole(first_line(card / "device" / "mem_info_gtt_used"), 0));
+        if (adapter.vendor == "AMD") {
+            if (const std::string named = product_name(card / "device", adapter.gtt_total_bytes > adapter.total_bytes); !named.empty()) adapter.name = named;
+        }
         adapters.push_back(adapter);
     }
     return adapters;

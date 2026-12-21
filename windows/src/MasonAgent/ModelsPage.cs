@@ -12,6 +12,8 @@ public enum PcFitKind { OnGraphicsCard, JustFits, GraphicsAndMemory, TooLarge, T
 public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName = "", string Backend = "")
 {
     public double? FreeGiB { get; init; }
+    /// <summary>The graphics chip uses the computer's own memory, so there is no more of it in system memory.</summary>
+    public bool Shared { get; init; }
     /// <summary>Use current free graphics memory when available, with a desktop and driver reserve.</summary>
     public double? UsableGiB => GpuGiB is double total && total > 0
         ? Math.Max(0, (FreeGiB ?? total) - Math.Max(.5, total * .06)) : null;
@@ -19,9 +21,10 @@ public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName =
     public static PcMemory From(GpuSample? sample, double systemGiB, string backend = "")
     {
         var gpu = sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0] : null;
+        // The engine can use no graphics chip: models run in system memory.
         var fresh = sample != null && (DateTimeOffset.Now - sample.At).Duration() <= TimeSpan.FromSeconds(15);
         var free = fresh && gpu?.FreeMiB >= 0 && gpu.FreeMiB <= gpu.TotalMiB ? gpu.FreeMiB / 1024 : null;
-        return new(gpu?.TotalMiB is > 0 ? gpu.TotalMiB / 1024 : null, systemGiB, gpu?.Name ?? "", backend) { FreeGiB = free };
+        return new(gpu?.TotalMiB is > 0 ? gpu.TotalMiB / 1024 : null, systemGiB, gpu?.Name ?? "", backend) { FreeGiB = free, Shared = gpu?.Shared == true };
     }
 }
 
@@ -175,7 +178,7 @@ public static class ModelsPage
         {
             { } more when more > floor => PcFitKind.OnGraphicsCard,
             > 0 => PcFitKind.JustFits,
-            _ => pc.UsableGiB is double gpu && needed <= gpu + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge
+            _ => pc.UsableGiB is double gpu && needed <= gpu + (pc.Shared ? 0 : pc.SystemGiB * .5) ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge
         };
         return new(repository, variant, needed, fit, room, declared?.ToolCalls == true, declared?.Thinks == true || declared?.Reasoning.Length > 0);
     }

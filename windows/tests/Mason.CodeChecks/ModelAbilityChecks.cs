@@ -184,7 +184,7 @@ static class ModelAbilityChecks
         var seven = new ModelMemoryProfile(4.36 * 1073741824, 57344, .75 * 1073741824, 32768, "test");
         var busy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "Busy", 10, 12288, 12288, 0)], [], null, null);
         (int Tokens, BestFitKind Kind) BestOf(ModelMemoryProfile p, GpuSample s, ModelRecord? r = null) { var whole = new LaunchPreset(0, true, new()); return ModelsCard.Best(ModelsCard.Tiles(p, p, s, t => ModelsCard.Past(r, null, whole, t)), r); }
-        check(BestOf(seven, busy, worked).Kind == BestFitKind.Overflows && ModelsCard.Place(seven, busy, 32768) is { Asks: true } && PcMemory.From(busy, 32).UsableGiB == 0,
+        check(BestOf(seven, busy, worked).Kind == BestFitKind.Overflows && ModelsCard.Place(seven, busy, 32768) is { OverGiB: > 0, Setup.Gpu: true } && PcMemory.From(busy, 32).UsableGiB == 0,
             "A past run cannot override zero available GPU memory for either picks or context");
         check(BestOf(seven, sample).Tokens == 16384 && BestOf(seven, sample, worked).Tokens == 32768,
             "the record beats the estimate: 32K is the best fit after it worked here, though the estimate calls it tight");

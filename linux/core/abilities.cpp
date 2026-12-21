@@ -111,7 +111,7 @@ TemplateReading read_template(const std::string& chat_template) {
     TemplateReading found;
     if (chat_template.empty()) return found;
     static const std::regex tools(R"(\btools\b|tool_calls?\b)");
-    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>)");
+    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
     found.tools = std::regex_search(chat_template, tools);
     found.reasoning = std::regex_search(chat_template, thinking);
     return found;
@@ -453,40 +453,71 @@ std::string card_specialty(const DeclaredAbilities& declared) {
 
 std::string role_label(const LocalModel& model, const DeclaredAbilities& declared) {
     const std::string specialty = card_specialty(declared);
+    // Its companion file reads audio only: it is not a model for pictures.
+    if (specialty.empty() && model.role() == "vision" && !declared.reads_images()) return "Coding agent";
     if (specialty.empty()) return model.role_label();
     return specialty + (declared.reads_images() ? " \u00b7 reads images" : "");
 }
 
 namespace {
+/// A Transformers folder's chat templates, one after another: chat_template.jinja, chat_template.json and
+/// tokenizer_config.json (one text, or a list of named ones).
+std::string folder_templates(const fs::path& folder) {
+    const auto read = [&](const char* name, uintmax_t limit) -> std::string {
+        std::error_code failure;
+        const auto size = fs::file_size(folder / name, failure);
+        if (failure || size > limit) return "";
+        try {
+            return read_file(folder / name);
+        } catch (const std::exception&) {
+            return "";
+        }
+    };
+    std::string all = read("chat_template.jinja", 1024 * 1024);
+    for (const char* name : {"chat_template.json", "tokenizer_config.json"}) {
+        const json object = json::parse(read(name, 64 * 1024 * 1024), nullptr, false);
+        if (!object.is_object() || !object.contains("chat_template")) continue;
+        const json& given = object["chat_template"];
+        if (given.is_string()) all += "\n" + given.get<std::string>();
+        for (const json& one : given.is_array() ? given : json::array()) {
+            if (one.is_object() && one.contains("template") && one["template"].is_string()) all += "\n" + one["template"].get<std::string>();
+        }
+    }
+    return trim(all);
+}
+
 /// What the file itself declares, read once per path, size and modification time: reading a header is slow on a big
 /// model folder, so a list redrawn on the app's main loop never reads one twice.
 DeclaredAbilities header_reading(const LocalModel& model) {
     static std::mutex lock;
     static std::map<std::string, std::pair<std::string, DeclaredAbilities>> cache;
-    std::error_code failure;
-    const fs::path path(model.path);
-    const auto size = fs::is_regular_file(path, failure) ? fs::file_size(path, failure) : 0;
-    const auto changed = fs::last_write_time(path, failure);
-    const std::string stamp = std::to_string(size) + "|" + std::to_string(failure ? 0 : changed.time_since_epoch().count());
+    // A folder's own time says nothing about the files in it that declare something.
+    std::string stamp;
+    for (const char* name : {"", "config.json", "chat_template.jinja", "chat_template.json", "tokenizer_config.json"}) {
+        if (*name && !model.transformers) break;
+        std::error_code failure;
+        const fs::path path = *name ? fs::path(model.path) / name : fs::path(model.path);
+        const auto size = fs::is_regular_file(path, failure) ? fs::file_size(path, failure) : 0;
+        const auto changed = fs::last_write_time(path, failure);
+        stamp += std::to_string(size) + "|" + std::to_string(failure ? 0 : changed.time_since_epoch().count()) + "|";
+    }
     {
         std::lock_guard<std::mutex> guard(lock);
         const auto found = cache.find(model.path);
         if (found != cache.end() && found->second.first == stamp) return found->second.second;
     }
     DeclaredAbilities declared;
-    if (!model.transformers) {
-        const MemoryProfile profile = read_gguf_profile(model.path);
-        declared.architecture = profile.architecture;
-        if (profile.context_declared) declared.context_train = profile.max_context;
-        declared.parameters = profile.parameters;
-        apply_template(declared, profile.chat_template);
-        if (!profile.architecture.empty() || !profile.chat_template.empty()) declared.source = "file";
-    } else {
-        const MemoryProfile profile = read_transformers_profile(model.path);
-        declared.architecture = profile.architecture;
-        if (profile.context_declared) declared.context_train = profile.max_context;
-        if (!profile.architecture.empty()) declared.source = "file";
-    }
+    const MemoryProfile profile = model.transformers ? read_transformers_profile(model.path) : read_gguf_profile(model.path);
+    declared.architecture = profile.architecture;
+    if (profile.context_declared) declared.context_train = profile.max_context;
+    declared.parameters = profile.parameters;
+    declared.unreadable = profile.unreadable;
+    // A companion file says what it reads.
+    declared.vision = profile.sees_images;
+    declared.audio = profile.hears_audio;
+    const std::string chat_template = model.transformers ? folder_templates(model.path) : profile.chat_template;
+    apply_template(declared, chat_template);
+    if (!profile.architecture.empty() || !chat_template.empty()) declared.source = "file";
     std::lock_guard<std::mutex> guard(lock);
     cache[model.path] = {stamp, declared};
     return declared;
@@ -496,7 +527,13 @@ DeclaredAbilities header_reading(const LocalModel& model) {
 DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
     DeclaredAbilities declared = header_reading(model);
     declared.identity = model.repository().empty() ? model.name : model.repository() + " " + model.name;
-    declared.companion = model.role() == "vision" && !model.projector().empty();
+    if (model.role() == "vision") {
+        // A companion that has only an audio encoder reads audio, not images. One that says neither reads images.
+        const std::string projector = model.projector();
+        const DeclaredAbilities reads = projector.empty() ? DeclaredAbilities{} : header_reading(LocalModel{fs::path(projector).stem().string(), projector});
+        declared.companion = !projector.empty() && reads.vision.value_or(!reads.audio.value_or(false));
+        if (reads.audio.value_or(false)) declared.audio = true;
+    }
     std::optional<std::pair<std::string, std::vector<std::string>>> card = card_of(model.path, home);
     if (!card) card = cached_card(model.repository(), home);
     if (card) {
@@ -512,7 +549,8 @@ DeclaredAbilities known(const LocalModel& model, const fs::path& home) {
     // llama.cpp's answer when the model last ran confirms the files, and replaces their reading where they differ.
     if (std::optional<DeclaredAbilities> server = remembered(key_of_file(model.path), home)) {
         if (!server->tool_calls) server->tool_calls = files.tool_calls;
-        server->reasons = server->reasons || (server->reasoning.empty() && files.reasons);
+        // An empty list of levels is not "doesn't think" (Gemma 4 thinks and has none): the file's word stands.
+        server->reasons = server->reasons || (!server->has_levels() && files.reasons);
         server->companion = files.companion;
         server->pipeline_tag = files.pipeline_tag;
         server->card_tags = files.card_tags;

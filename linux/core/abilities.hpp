@@ -2,6 +2,7 @@
 // real runs with it. No list of model names decides anything here. A declaration says what a model accepts, not
 // how well it does it; how well comes only from the record.
 #pragma once
+#include <algorithm>
 #include <map>
 
 #include "model_memory.hpp"
@@ -20,6 +21,8 @@ struct DeclaredAbilities {
     std::string architecture;
     /// A vision companion file sits beside the model, so it reads images once loaded with it.
     bool companion = false;
+    /// The model file's header can't be read, so silence about an ability means nothing.
+    bool unreadable = false;
     /// What the Hugging Face model card says, saved when Mason downloaded the file.
     std::string pipeline_tag;
     std::vector<std::string> card_tags;
@@ -31,7 +34,9 @@ struct DeclaredAbilities {
     /// The model reads images: declared by its server, or through a companion file beside it.
     bool reads_images() const { return vision.value_or(false) || (companion && !vision.has_value()); }
     /// The model thinks before it answers: its chat template or server says so.
-    bool thinks() const { return reasons || !reasoning.empty(); }
+    bool thinks() const { return reasons || has_levels(); }
+    /// A level other than "none": an empty list is not "doesn't think".
+    bool has_levels() const { return std::any_of(reasoning.begin(), reasoning.end(), [](const std::string& level) { return level != "none"; }); }
     /// Some ability or size was declared by the model or its server.
     bool any() const;
 };

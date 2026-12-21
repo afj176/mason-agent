@@ -39,7 +39,7 @@ public sealed partial class MainWindow
             lastScan = DateTimeOffset.UtcNow.AddMinutes(-2); scanProblem = "";
             memoryProfiles = needs.ToDictionary(n => n.Model.Path, n => new ModelMemoryProfile(n.Model.Bytes, n.Per16 * GiB / 16384, (n.At16 - n.Per16) * GiB - n.Model.Bytes, 131072, "") { Blocks = 48 }, StringComparer.OrdinalIgnoreCase);
             double apps = 1.2, held = loaded.Sum(s => s.MemoryGiB ?? 0);
-            gpuSample = new(DateTimeOffset.Now, [new("0", "NVIDIA GeForce RTX 4090", 4, 24 * 1024, (apps + held) * 1024, (24 - apps - held) * 1024)], [], null, null);
+            gpuSample = new(DateTimeOffset.Now, [new("0", "NVIDIA GeForce RTX 4090", 4, 24 * 1024, (apps + held) * 1024, (24 - apps - held) * 1024)], [], null, null) { SystemTotalGiB = 64, SystemFreeGiB = 40 };
             declarations.Clear();
             foreach (var m in files)
             {
@@ -72,6 +72,22 @@ public sealed partial class MainWindow
             if (modelsPage != null && Controls(modelsPage).OfType<Button>().FirstOrDefault(b => Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(b).StartsWith(name, StringComparison.Ordinal)) is { } button)
                 if (with != null) with(button); else ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button)).Invoke();
         });
+
+        // The boards of docs/design/mockups-shared-memory: a 192 GB computer whose Radeon shares its memory.
+        void Halo(string name, string quant, double gib, double context16, double extra, int most, string backend, int size, bool tools)
+        {
+            Show([], null); var folder2 = Path.Combine(Store.Root, "Models");
+            var m = new LocalModel(name, Path.Combine(folder2, name + "-" + quant + ".gguf"), "", "GGUF", "Chat", (long)(gib * GiB), "") { FileType = quant };
+            libraryFiles = [.. files, m]; memoryProfiles[m.Path] = new ModelMemoryProfile(m.Bytes, context16 * GiB / 16384, extra * GiB, most, "") { Blocks = 60 };
+            var said = new ModelDeclaration { ToolCalls = tools ? true : null, Vision = true }; declarations[m.Path] = ([], said, null);
+            EngineDevice[] found = backend == "cpu" ? [] : [new("Vulkan0", "AMD Radeon 8065S (RADV STRIX_HALO)", 163840, 154010) { Shared = true }];
+            gpuSample = EngineDevices.Combine(found, backend, new(DateTimeOffset.Now, [], [], "", null), [new("AMD Radeon(TM) 8065S Graphics", backend == "cpu" ? 163840 : 0, 0)], (182.4, 172.8));
+            llamaBuild = llamaBuild! with { Backend = backend == "cpu" ? "CPU" : "Vulkan" }; cardPath = m.Path; if (size > 0) setupDrafts[m.Path] = PlaceFor(m, size, FitChoice.SystemMemory).Setup; ModelsChanged?.Invoke();
+        }
+        extraCaptures.Add(("models-shared-fits", () => Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "vulkan", 0, true)));
+        extraCaptures.Add(("models-shared-too-big", () => Halo("Example-Large-230B", "Q6_K", 140, 2.8, 2.1, 262144, "vulkan", 131072, true)));
+        extraCaptures.Add(("models-engine-cannot", () => Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "cpu", 0, true)));
+        extraCaptures.Add(("models-too-big-computer", () => Halo("Example-Huge-240B", "Q8_0", 243, 1, 3.1, 131072, "vulkan", 0, true)));
 
         extraCaptures.Add(("models-start", () => Show([], null)));
         extraCaptures.Add(("models-picker", () => { Show([], null); Press("Choose a model"); }));

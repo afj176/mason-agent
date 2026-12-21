@@ -293,7 +293,7 @@ struct SegmentBar: View {
     }
 }
 
-/// "● Up to 64K" in a list, 106 points wide.
+/// "● Up to 64K" or "● Too big for this Mac" in a list, 130 points wide.
 struct FitLabel: View {
     let fit: ContextFit
 
@@ -310,7 +310,7 @@ struct FitLabel: View {
             if fit.tone != .unknown { Circle().fill(color).frame(width: 7, height: 7) }
             Text(fit.text).font(.system(size: 12)).foregroundStyle(color).lineLimit(1)
         }
-        .frame(width: 106, alignment: .leading)
+        .frame(width: 130, alignment: .leading)
     }
 }
 

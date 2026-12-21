@@ -1120,7 +1120,8 @@ final class AppModel: ObservableObject {
         endpoint = nil; endpointName = ""
         let saved = Preferences.load()
         if startLastIfNeeded, let path = saved.lastModelPath, let model = files.first(where: { $0.path == path && $0.startable }), runtimePath != nil {
-            start(model, setup: saved.lastContext.map { CardSetup(context: $0, cpu: saved.lastCpuOnly ?? false, cache: saved.lastCache ?? CachePlan()) })
+            // With the settings remembered for it, placed again.
+            start(model)
         }
     }
 
@@ -1178,7 +1179,7 @@ final class AppModel: ObservableObject {
                     preferences.lastModelPath = model.path; preferences.lastContext = started.context
                     preferences.lastCpuOnly = started.cpuOnly; preferences.lastCache = started.cache
                 }
-                preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache)
+                preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache, byHand: started.cpuOnly)
                 preferences.save()
                 done()
                 if takesOver { self.use(started.endpoint, name: model.displayName) }

@@ -41,6 +41,8 @@
 #include "delivery.hpp"
 #include "background.hpp"
 #include "model_card.hpp"
+#include "engine_devices.hpp"
+#include "model_needs.hpp"
 #include "preview.hpp"
 #include "network.hpp"
 #include "bundles.hpp"
@@ -667,7 +669,7 @@ static void test_model_memory() {
     const FitAssessment unverified = assess(bert, gpu, 2048);
     CHECK(unverified.fit == Fit::Unverified && unverified.label() == "Fit unverified");
     CHECK(fit_detail(unverified, bert, false) == "The weights are 2.0 GiB. Context memory for nomic-bert is not estimated, so fit is checked when it starts.");
-    CHECK(fit_detail(unverified, bert, true) == "Runs from system RAM. Available RAM is not checked here, and CPU turns are much slower.");
+    CHECK(ends_with(fit_detail(unverified, bert, true), "so fit is checked when it starts. Runs from system memory, and turns on the CPU are much slower."));
 
     // Sizes and labels: they double from 2K up to what the model declares, the declared size is always last, and
     // there is no upper limit (docs/design/models-page.md, "Sizes, best fit and the coding floor").
@@ -733,7 +735,7 @@ static void test_model_memory() {
     for (const FitMark& mark : summary.marks) marks += mark.symbol;
     CHECK(marks == "●●●◐" && summary.note == "up to 16K" && summary.marks.back().tone == Tone::Tight);
     const FitSummary none = sizes::summarize_fit(coder, big, gpu);
-    CHECK(none.marks.size() == 1 && none.marks[0].symbol == "✕" && starts_with(none.note, "needs ") && ends_with(none.note, "+ GiB · try CPU"));
+    CHECK(none.marks.size() == 4 && none.marks[0].symbol == "○" && none.note == "spills at " + context_label(std::min(floor, 32768)));
     CHECK(sizes::summarize_fit(coder, unknown_big, gpu).note == "weights alone exceed free memory");
     CHECK(starts_with(sizes::summarize_fit(coder, bert, gpu).note, "up to "));
     LocalModel embed{"nomic-embed-text", (root / "embed/nomic-embed-text.gguf").string(), 2 * GiB, "Test"};
@@ -5096,6 +5098,10 @@ static fs::path fake_llama_server(const fs::path& base) {
     std::ofstream(fake) << R"py(#!/usr/bin/env python3
 import sys, json, os, http.server
 args = sys.argv
+if '--list-devices' in args:
+    if 'MASON_FAKE_DEVICES' not in os.environ: sys.exit(1)
+    print('Available devices:\n' + os.environ['MASON_FAKE_DEVICES'], flush=True); sys.exit(0)
+if 'MASON_FAKE_ARGS' in os.environ: open(os.environ['MASON_FAKE_ARGS'], 'w').write(' '.join(args[1:]))
 port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
 if mode == 'arch':
@@ -5358,6 +5364,34 @@ static void test_updates_and_models() {
         said.clear();
         try { ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr); } catch (const std::exception& error) { said = error.what(); }
         CHECK(said == "Not enough GPU memory to load Coder-7B-Q4_K_M." || starts_with(said, "Not enough GPU memory: needs "));
+        // An engine that was asked and has no chip to use: a start on the processor, whatever was typed.
+        setenv("MASON_FAKE_SERVER", "ok", 1);
+        setenv("MASON_FAKE_DEVICES", "  (none)", 1);
+        setenv("MASON_FAKE_ARGS", (box.base / "args").c_str(), 1);
+        Preferences preferences = Preferences::load();
+        const std::string runtime_before = preferences.runtime;
+        preferences.runtime = fake.string();
+        preferences.save();
+        devices::forget(true);
+        forget_memory_reading();
+        CHECK(llama::find() == fake.string());
+        started = ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr, nullptr, CachePlan{"q8_0", -1});
+        const std::string typed = read_file(box.base / "args");
+        CHECK(started && started->cpu_only && started->devices.empty() && started->cache.kv == "f16" && started->cache.layers == -1);
+        CHECK(typed.find("--device none") != std::string::npos && typed.find("-ngl 0") != std::string::npos && typed.find("q8_0") == std::string::npos);
+        started.reset();
+        // One that could not be asked is started as it was asked for.
+        unsetenv("MASON_FAKE_DEVICES");
+        devices::forget(true);
+        forget_memory_reading();
+        started = ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr);
+        CHECK(started && !started->cpu_only && read_file(box.base / "args").find("-ngl 999") != std::string::npos);
+        started.reset();
+        preferences.runtime = runtime_before;
+        preferences.save();
+        devices::forget(true);
+        forget_memory_reading();
+        unsetenv("MASON_FAKE_ARGS");
         unsetenv("MASON_FAKE_SERVER");
     }
     // A build whose libllama doesn't name the architecture is not even started.
@@ -10297,6 +10331,7 @@ static void test_small_model_harness() {
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
 #include "models_tests.inc"
+#include "shared_memory_tests.inc"
 #include <cmath>
 #include "design_live_tests.inc"
 
@@ -10310,7 +10345,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
+        {"engine devices", test_engine_devices}, {"shared memory: the card", test_shared_card}, {"several cards", test_several_cards}, {"below the coding floor", test_below_the_floor}, {"the same memory arguments", test_same_memory_arguments}, {"exact needs", test_exact_needs}, {"large headers", test_large_headers}, {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
         {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},

@@ -25,6 +25,7 @@ const char* const kCss = R"css(
 .mp-medium { font-weight: 500; }
 .mp-note, .mp-small-text { font-size: 12px; }
 .mp-note, .mp-muted { color: @mason_muted; }
+.mp-notice { padding: 12px 14px; border: 1px solid alpha(@mason_fit_tight, 0.4); border-radius: 8px; background: alpha(@mason_fit_tight, 0.07); }
 .mp-state { font-size: 12px; font-weight: 600; color: @mason_muted; }
 .mp-mono { font-family: monospace; font-size: 12px; }
 .mp-good { color: @mason_fit_good; }
@@ -39,6 +40,7 @@ menubutton.mp-name > button label { font-size: 24px; font-weight: 700; }
 .mp-tile:hover { background: alpha(@view_fg_color, 0.04); }
 .mp-tile:checked, .mp-tile.mp-picked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.1); }
 .mp-size-label { font-size: 12px; font-weight: 600; color: @accent_color; }
+.mp-size-label.mp-over { color: @mason_fit_over; }
 .mp-headline { font-size: 36px; font-weight: 600; letter-spacing: -0.5px; }
 .mp-model-card button.mp-button { min-height: 34px; }
 menubutton.mp-select > button { min-height: 30px; padding: 0 11px; border: 1px solid @mason_seam; border-radius: 6px; background: mix(@card_bg_color, @view_fg_color, 0.05); box-shadow: none; font-weight: 400; font-size: 13px; }
@@ -337,6 +339,9 @@ void ModelsPage::build_card(Gtk::Box& body) {
     bear_.set_valign(Gtk::Align::CENTER);
     top->append(bear_);
     card_.append(*top);
+    notice_.add_css_class("mp-notice");
+    notice_.set_visible(false);
+    card_.append(notice_);
 
     // The size in view on the left, the buttons on the right.
     auto* fit = row(28);
@@ -555,6 +560,7 @@ void ModelsPage::refresh_card() {
         accessible(name_button_, "Choose a model");
         kind_.set_visible(false);
         can_.set_visible(false);
+        notice_.set_visible(false);
         details_.set_visible(false);
         size_block_.set_visible(false);
         problem_.set_visible(false);
@@ -572,12 +578,30 @@ void ModelsPage::refresh_card() {
         draft_ = loading && c.starting.context > 0 ? c.starting : server ? Controller::settings_of(*server) : c.settings_for(*model);
         draft_set_ = c.memory.usable() || server;
     }
-    const model_card::Room room = c.room();
+    // Seen where it runs, until another size is picked: that one goes where a start would put it.
+    const model_card::Room room = c.room_of(c.room(), *model, !draft_changed_ || (server && draft_.context == server->context));
+    // A size picked here is placed again each time: the memory, the exact figures or the engine may have changed.
+    if (draft_changed_ && !loading) {
+        draft_ = place(*model, room, draft_.context);
+        // Picking what is running already is no change.
+        if (const auto now = server ? std::optional(Controller::settings_of(*server)) : std::nullopt; now && now->context == draft_.context && now->cpu == draft_.cpu && model_card::answer_of(*now) == draft_answer_) draft_ = *now;
+    }
     const std::string name = model_card::display_name(*model);
     const std::optional<model_card::Settings> running = server ? std::optional(Controller::settings_of(*server)) : std::nullopt;
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), c.home());
-    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings); }, running, loading, room,
+    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, room.memory); }, running, loading, room,
                                                    record ? &*record : nullptr, !model->transformers);
+
+    // What it needs exactly, worked out behind the card: the sizes on show first, then the rest.
+    if (!loading) {
+        std::vector<int> sizes;
+        for (const std::vector<model_card::Chip>& group : {card.chips, card.sizes}) {
+            for (const model_card::Chip& chip : group) {
+                if (std::find(sizes.begin(), sizes.end(), chip.tokens) == sizes.end()) sizes.push_back(chip.tokens);
+            }
+        }
+        c.measure_needs(*model, room.memory, draft_.cpu || !room.memory.gpu, std::move(sizes));
+    }
 
     const bool waiting = c.waiting_path() == model->path;
     show_state(waiting ? "Loads when the running request ends" : card.state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
@@ -616,8 +640,41 @@ void ModelsPage::refresh_card() {
     else if (card.state == model_card::State::InUse) set_bear(pose::running, 80, "running");
     else set_bear(pose::choose_model, 92, "not running");
 
-    // The size in view: the label, the headline and its three lines.
+    // An engine that can't use the graphics chip, and what puts it right.
+    notice_.set_visible(card.notice.has_value());
+    const std::string notice_print = card.notice ? card.notice->heading + "|" + card.notice->text + "|" + card.notice->button + (c.engine_busy().empty() ? "" : "|" + c.engine_busy()) : "";
+    if (notice_print != notice_shown_) {
+        notice_shown_ = notice_print;
+        clear(notice_);
+        if (card.notice) {
+            auto* mark = Gtk::make_managed<Gtk::Image>();
+            mark->set_from_icon_name("dialog-warning-symbolic");
+            mark->set_pixel_size(16);
+            mark->add_css_class("mp-tight");
+            notice_.append(*mark);
+            auto* words = column(2);
+            words->set_hexpand(true);
+            words->append(*wrapped(card.notice->heading, {"mp-strong"}));
+            words->append(*wrapped(c.engine_busy().empty() ? card.notice->text : c.engine_busy(), {"mp-small-text", "mp-muted"}));
+            notice_.append(*words);
+            if (!card.notice->button.empty()) {
+                auto* fix = button(card.notice->button, [this, vulkan = card.notice->fix == model_card::Notice::Fix::GetVulkan] {
+                    soon([this, vulkan] {
+                        if (vulkan) controller_.get_vulkan_engine();
+                        else controller_.check_engine();
+                    });
+                }, true, c.engine_busy().empty());
+                fix->set_valign(Gtk::Align::CENTER);
+                notice_.append(*fix);
+            }
+            accessible(notice_, card.notice->heading + ". " + card.notice->text);
+        }
+    }
+
+    // The size in view: the label, the headline and its lines.
     size_label_.set_text(card.label);
+    if (card.label_tone == Tone::Over) size_label_.add_css_class("mp-over"), size_label_.remove_css_class("mp-accent");
+    else size_label_.add_css_class("mp-accent"), size_label_.remove_css_class("mp-over");
     headline_.set_text(card.headline);
     std::string lines_print;
     for (const model_card::Line& line : card.lines) lines_print += line.text + "|" + std::to_string(static_cast<int>(line.tone)) + "|";
@@ -652,8 +709,10 @@ void ModelsPage::refresh_card() {
     }
     memory_bar_.set_parts(parts);
     memory_bar_.set_visible(!parts.empty());
-    sentence_.set_text(card.sentence);
-    sentence_.set_visible(!card.sentence.empty());
+    // Before the first reading comes back there is nothing to say about it yet.
+    const bool said = !card.sentence.empty() && (c.memory_read || c.memory.usable());
+    sentence_.set_text(said ? card.sentence : "");
+    sentence_.set_visible(said);
     accessible(memory_bar_, "How the memory is shared: " + shares + card.sentence);
 
     // The chips stay the same widgets while the sizes do, so the keyboard keeps its place.
@@ -829,7 +888,7 @@ void ModelsPage::refresh_card() {
     std::string print = model->path;
     std::vector<std::tuple<std::string, bool, std::function<void()>>> list;
     for (const model_card::Button& item : card.buttons) {
-        print += "|" + item.text;
+        print += "|" + item.text + (item.accent ? "*" : "");
         list.push_back({item.text, item.accent, [this, action = item.action] { act(action); }});
     }
     set_buttons(print, std::move(list));
@@ -861,19 +920,25 @@ void ModelsPage::act(Action action) {
     refresh();
 }
 
+model_card::Settings ModelsPage::place(const LocalModel& model, const model_card::Room& room, int tokens) {
+    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), controller_.home());
+    return model_card::placed(tokens, draft_answer_, [&](const CachePlan& plan) { return controller_.profile_under(model, {tokens, false, plan}, room.memory); }, room.free_for(model.path), record ? &*record : nullptr,
+                              !model.transformers);
+}
+
 void ModelsPage::choose_size(int tokens, std::optional<sizes::Answer> answer) {
     const LocalModel* model = selected();
     if (!model) return;
     // Mason places the size: wholly on the card when it fits, else by the answer to "How should it fit?".
-    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), controller_.home());
-    change(model_card::placed(tokens, answer.value_or(model_card::answer_of(draft_)), [&](const CachePlan& plan) { return controller_.profile_under(*model, {tokens, false, plan}); },
-                              controller_.room().free_for(model->path), record ? &*record : nullptr, !model->transformers));
+    draft_answer_ = answer.value_or(draft_changed_ ? draft_answer_ : model_card::answer_of(draft_));
+    const ModelServer* server = controller_.loaded().find(model->path);
+    change(place(*model, controller_.room_of(controller_.room(), *model, server && server->context == tokens), tokens));
 }
 
 void ModelsPage::use_custom_size() {
     const LocalModel* model = selected();
     if (!model) return;
-    const sizes::CustomSize typed = sizes::custom_size(custom_entry_.get_text(), controller_.profile_under(*model, {}), model_card::display_name(*model));
+    const sizes::CustomSize typed = sizes::custom_size(custom_entry_.get_text(), controller_.profile_under(*model, {}, controller_.memory), model_card::display_name(*model));
     custom_problem_.set_text(typed.problem);
     custom_problem_.set_visible(!typed.tokens);
     if (!typed.tokens) return;

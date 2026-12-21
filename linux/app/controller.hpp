@@ -415,13 +415,24 @@ public:
     /// What a model's file or server declares, read again when a server has said something new.
     const DeclaredAbilities& declared(const LocalModel& model) const;
     /// The model's memory needs under these settings, with the starts seen at them.
-    MemoryProfile profile_under(const LocalModel& model, const model_card::Settings& settings) const;
+    MemoryProfile profile_under(const LocalModel& model, const model_card::Settings& settings, const MemoryReading& where) const;
+    /// The room for one model (model_card::room_for): on its own card, on several together, or where PyTorch runs.
+    model_card::Room room_of(const model_card::Room& all, const LocalModel& model, bool as_it_runs = true) const;
     /// The settings Mason remembers for a model, or suggests.
     model_card::Settings settings_for(const LocalModel& model) const;
     /// Where memory stands now. `read_memory_now` takes a new reading; `memory_changed` follows when it moved.
     MemoryReading memory;
+    /// A reading has come back: before that, "can't be read" is not true yet.
+    bool memory_read = false;
     model_card::Room room() const;
     void read_memory_now();
+    /// "Check again": the engine is asked again which graphics chips it sees.
+    void check_engine();
+    /// "Get the Vulkan engine": the current build that can use graphics chips, beside the one here.
+    void get_vulkan_engine() { update_runtime(true); }
+    /// Works out exactly what a model needs at these sizes, in the background and in this order (model_needs).
+    /// `memory_changed` follows each figure.
+    void measure_needs(const LocalModel& model, const MemoryReading& where, bool cpu, std::vector<int> sizes);
     sigc::signal<void()> memory_changed;
 
     // ---- Hugging Face and downloads ----
@@ -479,7 +490,7 @@ public:
     /// Checks at start and once a day, cached in runtime-check.json.
     void check_runtime();
     /// Update llama.cpp: installs the newer build beside the old one, then offers to reload a running model on it.
-    void update_runtime();
+    void update_runtime(bool vulkan = false);
     /// The model to reload on the new build, and that build: the window asks `Reload <model> on b<new>?`.
     sigc::signal<void(const std::string& model, const std::string& build)> reload_asked;
     void reload_on_new_runtime();
@@ -588,7 +599,10 @@ private:
     void start_waiting();
     /// The choice made while another model was loading.
     std::function<void()> next_load_;
-    bool reading_memory_ = false;
+    bool reading_memory_ = false, read_memory_again_ = false;
+    std::thread needs_thread_;
+    CancelToken needs_cancel_;
+    std::string needs_key_;
     mutable std::map<std::string, DeclaredAbilities> declared_;
     mutable long long declared_stamp_ = -1;
     /// What the search box says now, and the memory a downloaded model could use.
