@@ -230,14 +230,14 @@ public sealed partial class MainWindow
         }
         finally { dialogOpen = false; }
     }
-    async Task CodingTest(LocalModel m)
+    async Task CodingTest(LocalModel m, bool ask = true)
     {
         if (testRunning != null || modelLoad != null) return;
         var name = ModelsPage.Name(m); var previous = RecordOf(m)?.Jobs.Test; var now = ModelInUseNow();
         string summary = previous == null ? ModelsPage.TestCaption : previous.NeedsRetest ? "The test has changed since the last run." :
             string.Join(" · ", ModelsPage.TestRow(previous).Tests, ModelsPage.TestRow(previous).Tools, ModelsPage.TestRow(previous).Finished) + (previous.FailedScenarios.Length > 0 ? "\nFailed: " + string.Join(", ", previous.FailedScenarios) : "");
         string loads = LoadedModel(m) != null ? "" : now == null ? $"\nThis loads {name} first." : $"\nThis loads {name} and stops {ModelsPage.Name(now.Model)}.";
-        if (!await AskFirst("Coding test · " + name, summary + "\nChecks count, clear, add and empty at two widths." + loads, previous == null ? "Run test" : "Run again")) return;
+        if (ask && !await AskFirst("Coding test · " + name, summary + "\nChecks count, clear, add and empty at two widths." + loads, previous == null ? "Run test" : "Run again")) return;
         using var ct = new CancellationTokenSource(); testCancel = ct; testRunning = m.Path; testProgress = "Loading the model"; ModelsChanged?.Invoke();
         try
         {

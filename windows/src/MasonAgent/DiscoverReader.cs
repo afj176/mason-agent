@@ -98,7 +98,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         bool reader = build?.Variants.Any(v => v.Files.Any(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase))) == true;
         var model = new DiscoverModel
         {
-            Id = entry.Id, Task = entry.Task, Trending = trending + entry.Trending, Downloads = entry.Downloads, License = Text(card, "license"),
+            Id = entry.Id, Task = entry.Task, Trending = trending + entry.Trending, Downloads = entry.Downloads + copies.Where(c => !c.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)).Sum(c => c.Downloads), License = Text(card, "license"),
             Created = DateTimeOffset.TryParse(Text(entry.Json, "createdAt"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : null,
             Parameters = told.Parameters ?? file?.Parameters ?? 0, Builds = (int)Number(children, "quantized"), FineTunes = (int)Number(children, "finetune"), AddOns = (int)Number(children, "adapter"), SpeedHelpers = (int)Number(children, "drafter"),
             Words = Discover.Words(await page.ConfigureAwait(false), entry.Id), Scores = Scores(entry.Json), Tools = file?.ToolCalls ?? told.ToolCalls, Thinks = file?.Thinks ?? told.Thinks,
@@ -214,6 +214,8 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         if (model != null) await Maker(model.Maker, budget, ct).ConfigureAwait(false);
         return model;
     }
+    /// <summary>The files of one repository of builds.</summary>
+    public async Task<HubRepository> Build(string id, CancellationToken ct) { var build = await hub.Inspect(id, ct).ConfigureAwait(false); return build with { Variants = build.Variants.Where(v => v.Format == "GGUF").ToArray() }; }
     /// <summary>What was made from a model: "quantized", "finetune", "adapter" or "drafter", most downloaded first.</summary>
     public async Task<(string Id, long Downloads, bool Gguf)[]> MadeFrom(string id, string kind, CancellationToken ct) =>
         (await List("limit=60&sort=downloads&expand[]=downloads&expand[]=tags&filter=" + Uri.EscapeDataString("base_model:" + kind + ":" + HubFormat.Repo(id)), new Budget(2), ct).ConfigureAwait(false)).Select(e => (e.Id, e.Downloads, e.Tags.Contains("gguf"))).ToArray();

@@ -25,10 +25,13 @@ Hugging Face lists every copy. Mason groups them.
   repository with none or several, and at a fine-tune of a model by the same owner (Qwen3.5-9B is its own model, not a
   copy of Qwen3.5-9B-Base), unless its name only adds a precision (`qat-q4_0-unquantized`). At most six steps; a loop ends it.
 - A search for a name stops earlier: at the first repository whose name has every word that was typed. A fine-tune
-  someone asks for by name is its own card.
+  someone asks for by name is its own card. When the words name the owner (`swarm` finds `smoll-swarm/…`), it stops at that
+  owner's repository unless it is a plain copy of the model above.
 - Chat models only: the task is text, image, audio or any-to-any to text, or isn't given.
 - Speed helpers (draft models) only make another model faster. They are never a model here.
 - **Trending** is the sum of the trending scores of everything grouped under the model.
+- **Downloads** are those of the last month, the model's own and its 20 most downloaded builds' together: most people get a
+  build, not the original.
 - **The name** is the repository's name with `-` and `_` as spaces, without `GGUF`, `it`, `Instruct`, `hf` and the
   active-experts part (`A3B`): "Qwen4 35B". Two different models in one list that would read the same keep their full names.
 - **The maker** is the owner's display name and picture from Hugging Face. Without a picture, its first letter.
@@ -116,6 +119,8 @@ Words become filters. Each shows as a chip that can be removed: "Mason read that
 | new, newest, latest, recent, this month | New this month |
 | fits, fits here, fits this computer, runs here | Fits this computer |
 
+- A quick filter or a kept chip stays while more is typed. Removing a chip leaves only the name in the box, and the other
+  chips stay.
 - Filler words (a, for, with, model, best, good, that, can…) are dropped. A build name such as `q5_k_m` picks that build.
 - When there are only needs and no name, **Fits this computer** is added. It can be removed like the rest.
 - Without a name Mason looks in the day's list, and asks Hugging Face for trending models of that kind and size. With a
@@ -136,10 +141,13 @@ and **Get**. Then:
 - **The fit**: the same words, bar and rules as the card in models-page.md, and **Pick a build**. "From Unsloth. Worked
   out from the file on Hugging Face."
 - **How it scores**: the coding score first, then others, up to four. **On your computer** has your coding test, or
-  **Test when it's ready**, which runs Mason's coding test once the download ends and no request is running.
+  **Test when it's ready**, which runs Mason's coding test once the download ends and no request is running. It
+  says first that this loads the model and stops the one in use.
 - **Made from it**: builds, fine-tunes, add-ons and speed helpers with Hugging Face's counts. Each opens the list, one row
-  per repository, most downloaded first.
-- **If you like this**: up to three from the day's list that fit, each with the one thing that differs: "Scores higher on
+  per repository, most downloaded first. A build opens the model with that build chosen, a fine-tune its own page, an
+  add-on or speed helper its page on Hugging Face.
+- **If you like this**: up to three from the day's list that fit, each with one thing that differs, and never the
+  same thing twice: "Scores higher on
   DeepSWE", "Longer context", "A fifth of the size".
 - **From the maker**: their words and **Read the full card on Hugging Face**.
 

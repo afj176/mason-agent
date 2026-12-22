@@ -141,6 +141,8 @@ public static partial class Discover
     public sealed record Parent(string Relation, string[] Models);
     static string Owner(string id) => id.Contains('/') ? id[..id.IndexOf('/')] : id;
     static bool Named(string id, string[] words) => words.Length > 0 && words.All(w => Repo(id).Contains(w, StringComparison.OrdinalIgnoreCase));
+    /// <summary>The words name it or whoever made it.</summary>
+    static bool Found(string id, string[] words) => words.Length > 0 && words.All(w => id.Contains(w, StringComparison.OrdinalIgnoreCase));
     /// <summary>The model a repository belongs to. <paramref name="parent"/> reads another repository's parent (null when it can't be read).</summary>
     public static async Task<string> Root(string id, Parent? made, Func<string, Task<Parent?>> parent, string[] words)
     {
@@ -150,7 +152,7 @@ public static partial class Discover
             if (made is not { Models: [var up] }) return id;
             bool ownTune = made.Relation == "finetune" && Owner(up).Equals(Owner(id), StringComparison.OrdinalIgnoreCase);
             // The same model saved again in another precision by its maker is no model of its own.
-            if (ownTune && !PlainCopy(id, up) || Named(id, words) && !Named(up, words) || !seen.Add(up)) return id;
+            if (ownTune && !PlainCopy(id, up) || Named(id, words) && !Named(up, words) || Found(id, words) && !Found(up, words) && !PlainCopy(id, up) || !seen.Add(up)) return id;
             made = await parent(up).ConfigureAwait(false); id = up;
         }
         return id;
@@ -178,6 +180,14 @@ public static partial class Discover
         return (all.FirstOrDefault(b => !b.Gated && PlainCopy(b.Id, model)).Id ?? all.FirstOrDefault(b => !b.Gated).Id) ?? all.FirstOrDefault().Id;
     }
     public static HubVariant[] Runnable(HubRepository? build) => build == null ? [] : ModelsPage.DiscoverRows(build.Variants, true).Select(r => r.Variant).Where(ModelsPage.RunsAlone).OrderBy(v => v.Bytes).ToArray();
+    /// <summary>A build in a few letters: its quant, or the last part of its file's name ("NVFP4").</summary>
+    public static string BuildName(HubVariant v)
+    {
+        if (QuickSetup.Quant(v.Name) is { Length: > 0 } quant) return quant;
+        var file = Regex.Replace(Path.GetFileName(v.Weights is { Length: > 0 } w ? w[0].Path : v.Name), @"(-\d+-of-\d+)?\.gguf.*$", "", Any); return file[(file.LastIndexOf('-') + 1)..];
+    }
+    /// <summary>"30B", unless the model's name already says it.</summary>
+    public static string WeightBeside(DiscoverModel m) => Weight(m.Parameters) is { Length: > 0 } weight && !Title(m.Id).Split(' ').Contains(weight, StringComparer.OrdinalIgnoreCase) ? weight : "";
     static bool FullPrecision(HubVariant v) => Regex.IsMatch(v.Name, @"(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", Any);
     /// <summary>Up to five builds from smallest to sharpest around the one that is chosen as best.</summary>
     public static (string Label, HubVariant Variant)[] Ladder(HubVariant[] builds, HubVariant best, bool fits)
@@ -342,6 +352,12 @@ public static partial class Discover
         ask = ask with { Name = string.Join(' ', name) };
         return ask.AnyNeed && ask.Name.Length == 0 && ask.Quant.Length == 0 ? ask with { Fits = true } : ask;
     }
+    /// <summary>What was typed, with the filters that were pressed or kept beside it.</summary>
+    public static DiscoverAsk Join(DiscoverAsk typed, DiscoverAsk kept) => typed with
+    {
+        Maker = typed.Maker.Length > 0 ? typed.Maker : kept.Maker, Quant = typed.Quant.Length > 0 ? typed.Quant : kept.Quant, UnderGb = typed.UnderGb ?? kept.UnderGb, Context = typed.Context ?? kept.Context,
+        Fits = typed.Fits || kept.Fits, Images = typed.Images || kept.Images, Audio = typed.Audio || kept.Audio, Tools = typed.Tools || kept.Tools, Thinks = typed.Thinks || kept.Thinks, Coding = typed.Coding || kept.Coding, New = typed.New || kept.New
+    };
     /// <summary>The filters as chips, each with the ask that is left when it is removed.</summary>
     public static (string Label, DiscoverAsk Without)[] Chips(DiscoverAsk ask, string makerName = "")
     {
@@ -395,7 +411,7 @@ public static partial class Discover
         DiscoverOrder.Newest => all.OrderByDescending(x => x.Model.Created ?? DateTimeOffset.MinValue),
         DiscoverOrder.MostDownloaded => all.OrderByDescending(x => x.Model.Downloads),
         DiscoverOrder.Smallest => all.OrderBy(x => x.Fit.Variant?.Bytes ?? long.MaxValue),
-        _ => all.OrderByDescending(x => Named(x.Model.Id, words)).ThenByDescending(x => x.Fit.Wholly).ThenByDescending(x => x.Fit.Enough)
+        _ => all.OrderByDescending(x => Found(x.Model.Id, words)).ThenByDescending(x => x.Fit.Wholly).ThenByDescending(x => x.Fit.Enough)
             .ThenByDescending(x => Score(x.Model, codingKey)?.Value ?? -1).ThenByDescending(x => x.Model.Trending).ThenByDescending(x => x.Model.Downloads)
     };
     /// <summary>"Reads images, is under 20 GB, runs wholly on your graphics here and has the top DeepSWE score of these results (74.1)."</summary>
@@ -404,7 +420,7 @@ public static partial class Discover
         var why = new List<string>();
         if (order == DiscoverOrder.BestMatch)
         {
-            if (ask.Name.Length > 0 && Named(first.Model.Id, ask.Name.Split(' '))) why.Add("matches the name");
+            if (ask.Name.Length > 0 && Found(first.Model.Id, ask.Name.Split(' '))) why.Add("matches the name");
             if (ask.Images) why.Add("reads images"); if (ask.Audio) why.Add("hears audio"); if (ask.Tools) why.Add("calls tools"); if (ask.Thinks) why.Add("thinks");
             if (ask.UnderGb is { } gb) why.Add("is under " + gb.ToString("0.#", CultureInfo.InvariantCulture) + " GB");
             if (first.Fit.Enough) why.Add("has room for coding sessions here"); else if (first.Fit.Wholly) why.Add("fits here");
@@ -444,10 +460,14 @@ public static partial class Discover
         foreach (var h in day.Where(h => h.Fit.Wholly && h.Model.Id != one.Model.Id).OrderByDescending(h => h.Model.Trending))
         {
             double part = size > 0 ? h.Fit.Variant!.Bytes / size : 1;
-            string differs = Score(h.Model, list.CodingKey) is { } s && s.Value > own ? "Scores higher on " + ScoreName(s, list)
-                : one.Fit.Room is { } room && h.Fit.Room > room ? "Longer context, " + ContextSizes.Label(h.Fit.Room.Value)
-                : one.Model.Images != true && h.Model.Images == true ? "Reads images" : part <= .22 ? "A fifth of the size or less" : part <= .55 ? "Half the size or less" : "";
-            if (differs.Length > 0 && !found.Any(f => f.Item2.Split(',')[0] == differs.Split(',')[0])) found.Add((h, differs));
+            string[] all =
+            [
+                Score(h.Model, list.CodingKey) is { } s && s.Value > own ? "Scores higher on " + ScoreName(s, list) : "",
+                one.Fit.Room is { } room && h.Fit.Room > room ? "Longer context, " + ContextSizes.Label(h.Fit.Room.Value) : "",
+                one.Model.Images != true && h.Model.Images == true ? "Reads images" : "", part <= .22 ? "A fifth of the size or less" : part <= .55 ? "Half the size or less" : ""
+            ];
+            // Each suggestion says something the ones before it don't.
+            if (all.FirstOrDefault(d => d.Length > 0 && !found.Any(f => f.Item2.Split(',')[0] == d.Split(',')[0])) is { } differs) found.Add((h, differs));
             if (found.Count == 3) break;
         }
         return [.. found];
