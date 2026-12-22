@@ -43,6 +43,12 @@ public struct DiscoverSearch: Equatable {
 
     /// Reads the box and the kept filters into an ask. What was found before is no answer to it.
     public mutating func read() { ask = Discover.join(Discover.parse(text), keep); found = nil; chosen = ""; problem = "" }
+    /// What the box holds now. True when a link or owner/name was pasted, which opens that model at once.
+    public mutating func type(_ words: String) -> Bool {
+        let grew = words.count - text.count > 1
+        text = words; read()
+        return grew && !ask.repository.isEmpty
+    }
     /// A quick filter or a maker: it starts a new search.
     public mutating func start(_ filters: DiscoverAsk) { keep = filters; text = ""; read() }
     /// Words from elsewhere: they start a new search.
@@ -57,6 +63,8 @@ public struct DiscoverSearch: Equatable {
         var all = found ?? day?.models ?? []
         if found == nil {
             let words = ask.name.split(separator: " ")
+            // An owner/name that is being typed: the models it can still become.
+            if !ask.repository.isEmpty { all = all.filter { $0.id.lowercased().hasPrefix(ask.repository.lowercased()) } }
             all = all.filter { m in words.allSatisfy { (m.id + " " + Discover.title(m.id)).range(of: $0, options: .caseInsensitive) != nil } }
         }
         // The day's list is there for asks without a maker; a maker's search holds only that maker's.

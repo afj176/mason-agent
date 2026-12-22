@@ -6,8 +6,8 @@ import MasonCore
 // decided in MasonCore (ModelCard.swift, ModelRows.swift, ModelsPage.swift); this file holds what the page remembers
 // while the app is open and starts the work.
 
-/// The page and the two pages its links open.
-enum ModelsPlace { case card, files, engine }
+/// The page's two tabs, In use and Discover, and the two pages the links under the card open.
+enum ModelsPlace { case card, discover, files, engine }
 
 /// A coding test that is running: which model and what it is doing.
 struct RunningTest: Equatable {
@@ -400,6 +400,7 @@ extension AppModel {
             }
             modelsPage.testing = nil
             refreshRows()
+            await readDiscoverRecords()
             guard !here else { return }
             if let before { if loaded.file(before.model.path)?.isRunning != true { start(before.model, setup: before.setup) } }
             else if let connected { use(connected, name: connected.model) }
@@ -430,6 +431,7 @@ extension AppModel {
         page.folders = LibraryFolder.list(localModels, places: page.places)
         if !page.folders.contains(where: { $0.id == page.folder }) { page.folder = "" }
         refreshRows()
+        runWaitingTests()
     }
 
     /// Add folder, Stop looking here, the usual places and where downloads go. Files are never moved or copied.

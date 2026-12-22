@@ -237,6 +237,10 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(search.text, "micro"); XCTAssertEqual(search.ask.underGb, 10); XCTAssertEqual(ids(), ["c/Micro-3B"])
         search.start(DiscoverAsk().with { $0.maker = "A" }); XCTAssertEqual(ids(), ["a/Strong-30B"], "only that maker's")
         search.found = [tiny]; XCTAssertEqual(ids(), [])
+        // Typed by hand, owner/name lists what it can still become; pasted, it opens at once.
+        search.start(""); for text in ["a", "a/", "a/S"] { XCTAssertFalse(search.type(text)) }
+        XCTAssertEqual(ids(), ["a/Strong-30B"]); search.found = [tiny]; XCTAssertFalse(search.type("a/St")); XCTAssertNil(search.found, "the old results don't stay under it")
+        search.start(""); XCTAssertTrue(search.type("https://huggingface.co/a/Strong-30B")); XCTAssertFalse(search.type("https://huggingface.co/a/Strong-30Bx"), "typed on"); search.start(""); XCTAssertFalse(search.type("nova under"))
         search.start("micro"); XCTAssertNil(search.found); XCTAssertEqual(ids(), ["c/Micro-3B"])
         search.showAll(day); XCTAssertTrue(search.ask.isEmpty); XCTAssertEqual(ids(), ["a/Strong-30B", "c/Micro-3B"])
         XCTAssertEqual(Discover.against(tiny, inUse: strong, []), ["c/Micro-3B", "a/Strong-30B"]); XCTAssertEqual(Discover.against(tiny, inUse: tiny, [hit(strong), hit(tiny)]), ["c/Micro-3B", "a/Strong-30B"])

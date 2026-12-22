@@ -188,6 +188,8 @@ final class AppModel: ObservableObject {
     @Published var runtimePath: String? = LlamaRuntime.find()
     /// The Models page's own state (the card, its lists, the coding test, downloads); the code is in ModelsPageState.swift.
     let modelsPage = ModelsPage()
+    /// Discover's state: the day's list, the search and the models that were opened; the code is in DiscoverState.swift.
+    let discover = DiscoverState()
 
     // Updates, llama.cpp notices and model readiness; the code is in AppModel+Models.swift.
     /// The update card at the foot of the sidebar.
