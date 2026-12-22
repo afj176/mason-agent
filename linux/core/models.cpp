@@ -1446,6 +1446,7 @@ json hub_get(const std::string& path, const CancelToken& cancel) {
     const HttpResponse response = http_get("https://huggingface.co/api/" + path, {}, 45, cancel);
     if (response.status == 401 || response.status == 403) throw Error("Hugging Face refused access (HTTP " + std::to_string(response.status) + ").");
     if (response.status == 404) throw Error("Hugging Face has no such repository.");
+    if (response.status == 429) throw HubBusy("Hugging Face asked Mason to wait a few minutes.");
     if (response.status != 200) throw Error("Hugging Face returned HTTP " + std::to_string(response.status) + ".");
     return json::parse(response.body, nullptr, false);
 }
@@ -1566,7 +1567,21 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
 
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
     const json info = hub_get("models/" + checked_repository(id) + "?blobs=true", cancel);
+    // The entry with its gguf block: parameters, context length and chat template, read before any download.
+    json entry = nullptr;
+    try {
+        entry = hub_get("models/" + checked_repository(id) + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", cancel);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception&) {
+        // The page alone still lists the files.
+    }
+    return hub_repository(id, info, entry);
+}
+
+HubRepository hub_repository(const std::string& id, const json& info, const json& entry) {
     HubRepository repository;
+    repository.entry = entry;
     repository.id = id;
     repository.revision = info.is_object() ? info.value("sha", "") : "";
     if (!std::regex_match(repository.revision, std::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
@@ -1574,14 +1589,6 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
         repository.license = info["cardData"]["license"].get<std::string>();
     }
     repository.gated = gated_flag(info);
-    // The entry with its gguf block: parameters, context length and chat template, read before any download.
-    try {
-        repository.entry = hub_get("models/" + checked_repository(id) + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", cancel);
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception&) {
-        repository.entry = nullptr;
-    }
     if (info.is_object()) {
         repository.pipeline_tag = info.value("pipeline_tag", "");
         for (const json& tag : info.value("tags", json::array())) {

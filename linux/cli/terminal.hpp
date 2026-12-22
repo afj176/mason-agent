@@ -7,6 +7,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <ctime>
+#include <glib.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -47,6 +49,64 @@ inline int width() {
 inline std::string clip(const std::string& text, int limit) {
     if (limit < 2 || static_cast<int>(mason::utf8_length(text)) <= limit) return text;
     return mason::utf8_prefix(text, static_cast<size_t>(limit - 1)) + "…";
+}
+/// Someone else's words without anything a terminal would act on: no control, format or line break characters.
+inline std::string plain(const std::string& text) {
+    char* valid = g_utf8_make_valid(text.data(), static_cast<gssize>(text.size()));
+    std::string out;
+    for (const char* at = valid; *at; at = g_utf8_next_char(at)) {
+        const GUnicodeType type = g_unichar_type(g_utf8_get_char(at));
+        if (type == G_UNICODE_CONTROL || type == G_UNICODE_FORMAT || type == G_UNICODE_LINE_SEPARATOR || type == G_UNICODE_PARAGRAPH_SEPARATOR) continue;
+        out.append(at, static_cast<size_t>(g_utf8_next_char(at) - at));
+    }
+    g_free(valid);
+    return out;
+}
+/// Text without its colours.
+inline std::string bare(const std::string& styled_text) {
+    std::string out;
+    for (size_t i = 0; i < styled_text.size(); i++) {
+        if (styled_text[i] == '\x1b' && i + 1 < styled_text.size() && styled_text[i + 1] == '[') {
+            while (i < styled_text.size() && styled_text[i] != 'm') i++;
+        } else {
+            out += styled_text[i];
+        }
+    }
+    return out;
+}
+inline int columns_of(gunichar c) { return g_unichar_iszerowidth(c) ? 0 : g_unichar_iswide(c) ? 2 : 1; }
+/// The width of text, styled or not, in columns of the terminal.
+inline int columns(const std::string& text) {
+    const std::string words = bare(text);
+    int count = 0;
+    for (const char* at = words.c_str(); *at; at = g_utf8_next_char(at)) count += columns_of(g_utf8_get_char(at));
+    return count;
+}
+/// Plain text cut to a width in columns.
+inline std::string cut(const std::string& text, int width) {
+    if (columns(text) <= width) return text;
+    if (width < 1) return "";
+    std::string out;
+    int used = 0;
+    for (const char* at = text.c_str(); *at; at = g_utf8_next_char(at)) {
+        used += columns_of(g_utf8_get_char(at));
+        if (used > width - 1) break;
+        out.append(at, static_cast<size_t>(g_utf8_next_char(at) - at));
+    }
+    return out + "…";
+}
+/// Text, styled or not, filled to a width. Text that is too long loses its colour with its end.
+inline std::string fill(const std::string& text, int width) {
+    const std::string fits = columns(text) > width ? cut(bare(text), width) : text;
+    return fits + std::string(static_cast<size_t>(std::max(0, width - columns(fits))), ' ');
+}
+/// "21 Dec".
+inline std::string short_date(std::time_t when) {
+    std::tm local{};
+    localtime_r(&when, &local);
+    char date[32];
+    std::strftime(date, sizeof date, "%e %b", &local);
+    return mason::trim(date);
 }
 /// Breaks text into lines of at most `columns` characters at spaces; a word longer than a line stays whole.
 inline std::vector<std::string> wrap(const std::string& text, int columns) {
@@ -255,9 +315,10 @@ inline int key_within(int ms) {
 }
 
 /// Keys beyond single bytes, as `read_key` returns them.
-enum Key : int { kNoKey = -1, kEnter = 10, kUp = 1001, kDown, kLeft, kRight, kEscape };
+enum Key : int { kNoKey = -1, kEnter = 10, kUp = 1001, kDown, kLeft, kRight, kEscape, kHome, kEnd, kPageUp, kPageDown };
 /// One key in raw mode, with arrow keys and Esc told apart, or kNoKey after a tenth of a second with none.
-inline int read_key() {
+/// Page up and down, Home and End only when `pages` asks for them.
+inline int read_key(bool pages = false) {
     const int first = key();
     if (first == 13 || first == 10) return kEnter;
     if (first != 27) return first;
@@ -265,6 +326,7 @@ inline int read_key() {
     if (second < 0) return kEscape;
     if (second != '[' && second != 'O') { drain_keys(); return kNoKey; }
     int code = key();
+    const int number = code;
     // Modified arrows send parameters first, such as ESC [ 1 ; 5 C.
     while (code >= '0' && code <= ';') code = key();
     switch (code) {
@@ -272,8 +334,34 @@ inline int read_key() {
         case 'B': return kDown;
         case 'C': return kRight;
         case 'D': return kLeft;
-        default: drain_keys(); return kNoKey;
+        case 'H': if (pages) return kHome; break;
+        case 'F': if (pages) return kEnd; break;
+        case '~':
+            if (!pages) break;
+            if (number == '5') return kPageUp;
+            if (number == '6') return kPageDown;
+            if (number == '1' || number == '7') return kHome;
+            if (number == '4' || number == '8') return kEnd;
+            break;
+        default: break;
     }
+    drain_keys();
+    return kNoKey;
+}
+
+/// Takes the whole window, or gives it back with what was on it.
+inline void full_screen(bool on) {
+    if (!styled) return;
+    std::lock_guard<std::mutex> guard(detail::lock);
+    detail::cursor_hidden = on;
+    detail::put(on ? "\x1b[?1049h\x1b[?25l\x1b[2J" : "\x1b[?25h\x1b[?1049l");
+}
+/// Draws a full screen from its first line, in one write and without scrolling.
+inline void screen(const std::vector<std::string>& lines) {
+    std::lock_guard<std::mutex> guard(detail::lock);
+    std::string frame = "\x1b[H";
+    for (size_t i = 0; i < lines.size(); i++) frame += (i > 0 ? "\r\n" : "") + lines[i] + "\x1b[K";
+    detail::put_frame(frame + "\x1b[J");
 }
 
 /// Draws a block of lines in place: the block drawn before (`drawn` lines, ending where the cursor is) is replaced.

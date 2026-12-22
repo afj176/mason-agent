@@ -305,15 +305,11 @@ bool too_coarse(const HubBuild& build) {
     return quant == "Q3_K_S" || quant == "IQ3_XXS" || quant == "IQ3_XS" || quant == "IQ3_S";
 }
 
-namespace {
-/// What a file not yet downloaded needs at a context: the file, a twentieth more, 0.5 GiB of workspace, and for the
-/// conversation 64 KiB a token, or a tenth of the file for every 16,384 tokens when that is more.
 double catalog_need(double bytes, int context) {
     constexpr double kTokensPerTenth = 16384;
     return bytes * 1.05 + 0.5 * kGiB + std::max<double>(kGiB, bytes * 0.1) * context / kTokensPerTenth;
 }
 
-/// The largest of the model's sizes (ladder_steps of what its entry declares; `cap` 0 is undeclared) that fits, or 0.
 int catalog_room(double bytes, double usable, int64_t cap) {
     int room = 0;
     for (int size : ladder_steps(cap)) {
@@ -322,6 +318,7 @@ int catalog_room(double bytes, double usable, int64_t cap) {
     return room;
 }
 
+namespace {
 int quality(const HubBuild& build) {
     static const std::vector<std::string> order = {"Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M"};
     std::string quant = quant_of(build);

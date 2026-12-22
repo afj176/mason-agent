@@ -5,6 +5,7 @@
 #include <gtkmm.h>
 
 #include "controller.hpp"
+#include "discover_page.hpp"
 #include "model_menu.hpp"
 #include "style.hpp"
 
@@ -23,6 +24,8 @@ public:
     /// `gap` pixels are left between the parts.
     explicit SegmentBar(int height, int gap = 0, double radius = -1);
     void set_parts(std::vector<Part> parts);
+    /// What it shows, in words, to tell whether it changed.
+    std::string print() const;
 
 private:
     std::vector<Part> parts_;
@@ -35,8 +38,10 @@ public:
     explicit ModelsPage(Controller& controller);
     ~ModelsPage() override;
     void refresh();
-    /// Shows "card", "files" or "engine".
+    /// Shows "card", "discover", "files" or "engine".
     void show_page(const std::string& name);
+    /// Ctrl F: Discover's search box.
+    void find_model();
 
 private:
     Controller& controller_;
@@ -44,6 +49,8 @@ private:
     Gtk::Stack stack_;
     std::string page_ = "card";
     sigc::connection timer_;
+    ModelsTabs* tabs_ = nullptr;
+    DiscoverPage* discover_ = nullptr;
     /// "‹ Models / NAME", with room for controls at the right.
     Gtk::Box* breadcrumb(const std::string& name);
     void confirm(const std::string& heading, const std::string& body, const std::string& action, bool destructive, std::function<void()> accepted);

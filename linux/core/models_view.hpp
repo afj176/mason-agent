@@ -146,6 +146,11 @@ bool split_part(const HubBuild& build);
 bool draft_head(const HubBuild& build);
 /// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left out.
 bool too_coarse(const HubBuild& build);
+/// What a file not yet downloaded needs at a context, in bytes: the file, a twentieth more, 0.5 GiB of workspace, and for
+/// the conversation 64 KiB a token, or a tenth of the file for every 16,384 tokens when that is more.
+double catalog_need(double bytes, int context);
+/// The largest of the model's sizes (ladder_steps of what its entry declares; `cap` 0 is undeclared) that fits, or 0.
+int catalog_room(double bytes, double usable, int64_t cap);
 /// Prefer a build with room for the coding floor (sizes::coding_floor), then the next sizes down within the declared limit.
 std::optional<HubBuild> sized_build(const HubRepository& repository, double usable, bool include_reader = false);
 /// Rank all fitting chat models by tool support, context, local record and downloads.

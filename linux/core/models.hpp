@@ -373,6 +373,10 @@ struct HubRepository {
 
 /// A publisher whose GGUF conversions are widely used (Qwen, unsloth, bartowski, ggml-org …), from the repository id.
 bool widely_used_publisher(const std::string& id);
+/// Hugging Face asked Mason to slow down.
+struct HubBusy : Error {
+    using Error::Error;
+};
 /// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
 json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict. "task:<task>"
@@ -380,6 +384,9 @@ json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
 /// The repository's GGUF builds (single files and split models) with sizes and hashes, pinned to its current commit.
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nullptr);
+/// The same from what Hugging Face said about it: its page with every file (`?blobs=true`), and its entry with the gguf
+/// block. It throws when the page names no commit.
+HubRepository hub_repository(const std::string& id, const json& info, const json& entry);
 /// The variants among a repository's files (Hugging Face's "siblings" with their lfs size and SHA-256), as hub_inspect lists them.
 std::vector<HubBuild> hub_builds(const json& siblings);
 /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.

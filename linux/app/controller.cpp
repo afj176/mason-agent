@@ -11,6 +11,7 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "controller.hpp"
+#include "discover_state.hpp"
 #include "documents.hpp"
 #include "background.hpp"
 #include "gpu_lock.hpp"
@@ -66,6 +67,7 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    if (discover_) discover_->stop();
     // The design watchers stop before anything they post to goes.
     design_states_.clear();
     if (review_thread_.joinable()) review_thread_.join();
@@ -97,6 +99,7 @@ Controller::~Controller() {
     for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
         if (task->thread.joinable()) task->thread.join();
     }
+    discover_.reset();
     if (scan_cancel_) scan_cancel_->store(true);
     if (scan_thread_.joinable()) scan_thread_.join();
     if (needs_cancel_) needs_cancel_->store(true);
@@ -1977,6 +1980,11 @@ void Controller::undo(bool redo) {
 }
 
 // ---- the model in use --------------------------------------------------------------------------------------------
+
+DiscoverState& Controller::discover_state() {
+    if (!discover_) discover_ = std::make_unique<DiscoverState>(*this, [this](std::function<void()> work) { post(std::move(work), false); });
+    return *discover_;
+}
 
 void Controller::run_task(Task& task, const std::string& label, TaskWork work) {
     if (task.busy()) return;

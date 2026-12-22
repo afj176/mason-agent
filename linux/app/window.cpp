@@ -1229,7 +1229,14 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     controller_.computer_changed.connect([this](const std::string& app) { show_strip(app); });
     // With no model to run, say so in a dialog that leads to Models, not in a toast where it is easy to miss.
     controller_.no_model.connect([this] { show_no_model(); });
-    controller_.models_requested.connect([this] { show_center("models"); });
+    controller_.models_requested.connect([this] {
+        show_center("models");
+        models_.show_page("card");
+    });
+    controller_.discover_requested.connect([this] {
+        show_center("models");
+        models_.show_page("discover");
+    });
     // The live turn: only its rows, at most once a frame (16 ms), whatever the stream's pace.
     controller_.stream_changed.connect([this] {
         if (frame_pending_) return;
@@ -1294,6 +1301,11 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         const bool shifted = (state & Gdk::ModifierType::SHIFT_MASK) == Gdk::ModifierType::SHIFT_MASK;
         if ((key == GDK_KEY_k || key == GDK_KEY_K) && control) {
             show_palette();
+            return true;
+        }
+        // Ctrl+F on Models: Discover's search box.
+        if ((key == GDK_KEY_f || key == GDK_KEY_F) && control && !shifted && center_ == "models") {
+            models_.find_model();
             return true;
         }
         // Ctrl+N: a new session in the project in view.

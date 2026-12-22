@@ -148,7 +148,7 @@ HttpResponse http_send(const std::string& method, const std::string& url, const 
     handle.set_headers(headers);
     curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(handle.curl, CURLOPT_CUSTOMREQUEST, method.c_str());
-    if (method != "DELETE") {
+    if (method != "DELETE" && !(method == "GET" && body.empty())) {
         curl_easy_setopt(handle.curl, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(handle.curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
     }
