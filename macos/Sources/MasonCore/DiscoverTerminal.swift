@@ -232,7 +232,12 @@ public final class DiscoverLines {
         bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(download.fraction * 100))%, " + ModelsWords.downloadLine(done: download.received, total: download.total, bytesPerSecond: download.bytesPerSecond))
     }
 
-    /// How a build sits here, with the numbers and words of the model card.
+    /// How a build sits here and, with `says`, that it is on this computer, with the numbers and words of the model card.
+    func fitLines(_ m: DiscoverModel, _ fit: DiscoverFit, _ width: Int, says here: Bool) -> [String] {
+        let lines = fitLines(m, fit, width)
+        // Without a header the first line says it already.
+        return !here || fit.here.isEmpty || DiscoverText.bare(lines[0]).hasPrefix(fit.here) ? lines : lines + [ink.paint(ink.green, fit.here)]
+    }
     func fitLines(_ m: DiscoverModel, _ fit: DiscoverFit, _ width: Int) -> [String] {
         let own = fit.build?.file == self.fit(m, best: true).build?.file
         func say(_ text: String, _ tone: CardTone) -> [String] { DiscoverText.wrap(DiscoverText.plain(text), width).map { ink.paint(tone == .good ? ink.dim : self.tone(tone), $0) } }
@@ -334,7 +339,7 @@ public final class DiscoverLines {
         if !m.words.isEmpty { part(nil, DiscoverText.wrap(DiscoverText.plain(m.words), wide)) }
         let can = abilities(m)
         if !can.isEmpty { part(nil, [can.joined(separator: "  ")]) }
-        part(nil, fitLines(m, fit, wide) + (fit.here.isEmpty ? [] : [ink.paint(ink.green, fit.here)]))
+        part(nil, fitLines(m, fit, wide, says: true))
         if !steps.isEmpty { part("Builds", steps.map { buildLine(m, $0.build, $0.label, chosen: false, names: true) } + (builds.count > steps.count ? [ink.faint("  \(builds.count) in all, from \(maker(m.buildMaker))")] : [])) }
         part("How it scores", scores(m))
         let made = self.made(m)

@@ -125,7 +125,7 @@ extension CLI {
             guard (1...shelf.listed.count).contains(number) else { throw MasonError("The last list has 1 to \(shelf.listed.count).") }
             model = shelf.listed[number - 1]
         } else {
-            model = shelf.opened[word.lowercased()]
+            model = shelf.opened[word.lowercased()] ?? (shelf.listed + (shelf.lines.day?.models ?? [])).first { $0.id.lowercased() == word.lowercased() }
             if model == nil {
                 do { model = try await busy("Reading " + DiscoverText.plain(word)) { _ in try await reader.model(word) } }
                 catch {
@@ -198,6 +198,7 @@ extension CLI {
             show(lines.printCompare(models, width: Term.width))
             return true
         case .get(let word, let name):
+            if lines.day == nil { lines.day = reader.saved() }
             guard let model = try await discovered(word) else { return false }
             return try await getDiscovered(model, name, waits: waits)
         }

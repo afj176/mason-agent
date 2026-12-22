@@ -428,8 +428,7 @@ public final class DiscoverBrowser {
         if !said.isEmpty { about += said.prefix(4).enumerated().map { $0 == 3 && said.count > 4 ? DiscoverText.cut($1 + " …", width) : $1 } + [""] }
         let can = lines.abilities(m), row = can.joined(separator: "  ")
         if !can.isEmpty { about += (DiscoverText.columns(row) <= width ? [row] : can) + [""] }
-        about += lines.fitLines(m, fit, width)
-        if !fit.here.isEmpty { about.append(ink.paint(ink.green, fit.here)) }
+        about += lines.fitLines(m, fit, width, says: true)
         let steps = lines.ladder(m, ask: ask)
         if steps.count > 1 { about += ["", ink.heading("Builds")] + steps.map { lines.buildLine(m, $0.build, $0.label, chosen: $0.build.file == fit.build?.file, names: false) } }
         about.append("")
