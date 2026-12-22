@@ -106,7 +106,7 @@ public static partial class Discover
     public static string Title(string id)
     {
         var words = Repo(id).Split(['-', '_', ' '], StringSplitOptions.RemoveEmptyEntries);
-        var kept = words.Where((w, i) => i == 0 || !Regex.IsMatch(w, @"^(gguf|it|instruct|hf|a\d+(\.\d+)?b)$", Any)).ToArray();
+        var kept = words.Where((w, i) => i == 0 || !Regex.IsMatch(w, @"^(gguf|it|instruct|hf|bf16|fp?16|fp?32|fp8|a\d+(\.\d+)?b)$", Any)).ToArray();
         return string.Join(' ', kept);
     }
     /// <summary>The names of one list: models that would read the same keep their full names.</summary>
@@ -180,10 +180,17 @@ public static partial class Discover
         return (all.FirstOrDefault(b => !b.Gated && PlainCopy(b.Id, model)).Id ?? all.FirstOrDefault(b => !b.Gated).Id) ?? all.FirstOrDefault().Id;
     }
     public static HubVariant[] Runnable(HubRepository? build) => build == null ? [] : ModelsPage.DiscoverRows(build.Variants, true).Select(r => r.Variant).Where(ModelsPage.RunsAlone).OrderBy(v => v.Bytes).ToArray();
+    /// <summary>Only files that hold the whole model: less than 0.7 bits for each parameter is a helper or an add-on lying beside it.</summary>
+    public static HubRepository? Whole(HubRepository? build, long parameters)
+    {
+        if (build == null || parameters <= 0) return build;
+        var kept = build.Variants.Where(v => v.Weights is not { Length: > 0 } w || w.Sum(f => f.Size) * 8 >= parameters * .7).ToArray(); return kept.Length == 0 ? build : build with { Variants = kept };
+    }
     /// <summary>A build in a few letters: its quant, or the last part of its file's name ("NVFP4").</summary>
     public static string BuildName(HubVariant v)
     {
         if (QuickSetup.Quant(v.Name) is { Length: > 0 } quant) return quant;
+        if (Regex.Match(v.Name, @"(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", Any) is { Success: true } full) return full.Value.ToUpperInvariant();
         var file = Regex.Replace(Path.GetFileName(v.Weights is { Length: > 0 } w ? w[0].Path : v.Name), @"(-\d+-of-\d+)?\.gguf.*$", "", Any); return file[(file.LastIndexOf('-') + 1)..];
     }
     /// <summary>"30B", unless the model's name already says it.</summary>
@@ -453,13 +460,13 @@ public static partial class Discover
 
     // ---- a model, compare and the title bar (sections 8 to 10) -----------------------------------------------------
 
-    /// <summary>Up to three others that fit, each with the one thing that differs.</summary>
+    /// <summary>Up to three others that fit and aren't of another class (over four times the size), each with one thing that differs.</summary>
     public static (DiscoverHit Hit, string Differs)[] Alike(DiscoverHit one, IEnumerable<DiscoverHit> day, DiscoverDay list)
     {
         var found = new List<(DiscoverHit, string)>(); double size = one.Fit.Variant?.Bytes ?? 0; double own = Score(one.Model, list.CodingKey)?.Value ?? double.MaxValue;
         foreach (var h in day.Where(h => h.Fit.Wholly && h.Model.Id != one.Model.Id).OrderByDescending(h => h.Model.Trending))
         {
-            double part = size > 0 ? h.Fit.Variant!.Bytes / size : 1;
+            double part = size > 0 ? h.Fit.Variant!.Bytes / size : 1; if (part > 4) continue;
             string[] all =
             [
                 Score(h.Model, list.CodingKey) is { } s && s.Value > own ? "Scores higher on " + ScoreName(s, list) : "",
