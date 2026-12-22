@@ -229,7 +229,7 @@ struct PanelState: View {
 
 // MARK: Files
 
-struct FilesPanel: View {
+struct ModelFilesPanel: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     /// The file on the card.
@@ -360,7 +360,7 @@ struct EngineProgress: View {
     var body: some View { PanelProgress(title: work.title, line: installed ? EngineWork.modelsKeepWorking : "", fraction: work.fraction ?? 0) }
 }
 
-struct EnginePanel: View {
+struct ModelEnginePanel: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
 

@@ -69,11 +69,11 @@ struct ModelsHome: View {
                         if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
                         else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
                         SplitRow(shares: [1, 1], spacing: 14, stretches: true, stacks: 700) {
-                            FilesPanel(page: page, card: shown) { path in
+                            ModelFilesPanel(page: page, card: shown) { path in
                                 page.select(path)
                                 withAnimation { scroll.scrollTo("models-top", anchor: .top) }
                             }
-                            EnginePanel(page: page)
+                            ModelEnginePanel(page: page)
                         }
                     }
                     .frame(maxWidth: 880, alignment: .leading)
