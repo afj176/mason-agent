@@ -401,14 +401,20 @@ public enum Discover {
         fit.processor = memory.processor
         return fit
     }
+    private static let flatLock = NSLock()
+    private static var flatNames: [String: String] = [:]
+    /// A name without its build and its part. Every file is asked about for every model, so the answers are kept.
+    private static func flat(_ text: String) -> String {
+        if let known = flatLock.withLock({ flatNames[text] }) { return known }
+        var name = DiscoverRx.replace(text, #"-\d{5}-of-\d{5}$"#, "")
+        let quant = HubBuild(file: name + ".gguf", bytes: 0, sha256: "").variant
+        if !quant.isEmpty { name = DiscoverRx.replace(name, "[-_. ]*" + NSRegularExpression.escapedPattern(for: quant) + "$", "") }
+        name = DiscoverRx.replace(name, "[-_]gguf$", "").replacingOccurrences(of: "_", with: "-").lowercased()
+        flatLock.withLock { if flatNames.count > 4000 { flatNames = [:] }; flatNames[text] = name }
+        return name
+    }
     /// A file on this Mac is this model: the same name, or the very file of its build.
     public static func isFile(_ m: DiscoverModel, name: String, path: String, bytes: Int64) -> Bool {
-        func flat(_ text: String) -> String {
-            var name = DiscoverRx.replace(text, #"-\d{5}-of-\d{5}$"#, "")
-            let quant = HubBuild(file: name + ".gguf", bytes: 0, sha256: "").variant
-            if !quant.isEmpty { name = DiscoverRx.replace(name, "[-_. ]*" + NSRegularExpression.escapedPattern(for: quant) + "$", "") }
-            return DiscoverRx.replace(name, "[-_]gguf$", "").replacingOccurrences(of: "_", with: "-").lowercased()
-        }
         if flat(name) == flat(repo(m.id)) { return true }
         let own = (path as NSString).lastPathComponent
         return m.build?.builds.contains { !$0.isProjector && same(file($0), own) && $0.bytes == bytes } == true
@@ -803,44 +809,5 @@ public struct DiscoverHere {
             if let test = records[ModelRecords.key(file: file.path)]?.jobs.test, !test.needsRetest { return ModelTest.tests(test) }
         }
         return ""
-    }
-}
-
-/// The words of the page and the command line that aren't about one rule.
-public enum DiscoverWords {
-    public static let inUseTab = "In use", tab = "Discover"
-    public static let placeholder = "Search, or say what you need: “small, reads images, under 10 GB”"
-    public static let spotlight = "Trending now, and it fits"
-    public static let trending = "Trending this week", trendingNote = "One card per model. Copies and builds are grouped inside."
-    public static let coding = "Best at coding that fits here"
-    public static let codingNote = "Scores come from each maker, for the full-size model. Smaller builds can score lower. Run Mason’s coding test and your own result shows here."
-    public static let small = "Small and quick", makers = "By maker"
-    public static let readAs = "Mason read that as", close = "Close to what you asked", why = "Why it’s first"
-    public static let noMatch = "Nothing matches all of that. Remove a filter, or use fewer words."
-    public static let compareFoot = "Scores come from the makers. Context is worked out for this computer."
-    public static let ladderNote = "Smaller downloads on the left, sharper answers on the right"
-    public static let testWhenReady = "Test when it’s ready", testWaiting = "The coding test runs when the download ends."
-    public static let silent = "Hugging Face didn’t answer.", busy = "Hugging Face asked Mason to wait a few minutes."
-    public static let newAndFits = "New and fits: ", newWhy = "Scores higher on code than the one in use."
-
-    /// "From 21 Dec. Hugging Face didn’t answer.", over the last list that was read.
-    public static func from(_ at: Date, why: String) -> String { "From \(Discover.day(at)). " + why }
-    /// "Get, 14.6 GB".
-    public static func get(_ fit: DiscoverFit) -> String { "Get, " + ModelsWords.gb(fit.bytes) }
-    /// "Meta, 30B, this week".
-    public static func about(_ m: DiscoverModel, maker: String, now: Date) -> String {
-        [maker, Discover.weight(m.parameters), Discover.age(m.created, now: now)].filter { !$0.isEmpty }.joined(separator: ", ")
-    }
-    /// "41.2M downloads, 1,941 builds".
-    public static func counts(_ m: DiscoverModel) -> String {
-        "\(Discover.count(m.downloads)) downloads" + (m.builds > 0 ? ", \(ModelMemory.grouped(m.builds)) build\(m.builds == 1 ? "" : "s")" : "")
-    }
-    public static func models(_ count: Int) -> String { "\(count) model\(count == 1 ? "" : "s")" }
-    /// "From Unsloth. Worked out from the file on Hugging Face."; before its header is read, from its size.
-    public static func source(_ maker: String, read: Bool) -> String { "From \(maker). " + (read ? HubCardWords.foot : "Worked out from the file’s size.") }
-
-    /// The four ways a model is made into others, with Hugging Face's word for each.
-    public static func made(_ m: DiscoverModel) -> [(kind: String, name: String, count: Int)] {
-        [("quantized", "Builds", m.builds), ("finetune", "Fine-tunes", m.fineTunes), ("adapter", "Add-ons", m.addOns), ("drafter", "Speed helpers", m.speedHelpers)].filter { $0.2 > 0 }
     }
 }

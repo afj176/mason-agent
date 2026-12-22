@@ -208,10 +208,75 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(used.hit(strong).fit.text, "On this computer")
     }
 
+    func testTheWayBackLeadsWhereItCameFrom() {
+        var trail = DiscoverTrail()
+        trail.home(searching: true); trail.go(.model("a/b")); trail.go(.model("a/b")); trail.go(.compare(["a/b", "c/d"])); trail.change(to: .compare(["a/b"]))
+        XCTAssertEqual(trail.behind, [.home, .search, .model("a/b")]); XCTAssertFalse(trail.onPage)
+        trail.back(); XCTAssertEqual(trail.at, .model("a/b")); trail.back(); XCTAssertEqual(trail.at, .search); trail.back(); trail.back()
+        XCTAssertEqual(trail.at, .home); XCTAssertTrue(trail.onPage)
+    }
+
+    func testTheSearchKeepsItsFiltersAndAnswersFromTheDayFirst() {
+        let strong = model("a/Strong-30B", 50, 74.1, 14.6, images: true), tiny = model("c/Micro-3B", 20, 21.2, 2.6)
+        let day = DiscoverDay(at: now, models: [strong, tiny], codingKey: key)
+        var search = DiscoverSearch()
+        func ids() -> [String] { search.hits(day, judge: { m, _ in hit(m) }, now: now).matches.map(\.id) }
+        search.start(Discover.quick[1].ask); XCTAssertEqual(ids(), ["a/Strong-30B"]); XCTAssertEqual(search.text, "")
+        // More is typed, and the pressed filter stays; removing it leaves the name in the box and the rest as chips.
+        search.text = "micro under 10 gb"; search.read()
+        XCTAssertTrue(search.ask.images && search.ask.fits); XCTAssertEqual(ids(), [])
+        search.remove(Discover.chips(search.ask).first { $0.label == "Reads images" }!)
+        XCTAssertEqual(search.text, "micro"); XCTAssertEqual(search.ask.underGb, 10); XCTAssertEqual(ids(), ["c/Micro-3B"])
+        search.start(DiscoverAsk().with { $0.maker = "A" }); XCTAssertEqual(ids(), ["a/Strong-30B"], "only that maker's")
+        search.found = [tiny]; XCTAssertEqual(ids(), [])
+        search.start("micro"); XCTAssertNil(search.found); XCTAssertEqual(ids(), ["c/Micro-3B"])
+        search.showAll(day); XCTAssertTrue(search.ask.isEmpty); XCTAssertEqual(ids(), ["a/Strong-30B", "c/Micro-3B"])
+        XCTAssertEqual(Discover.against(tiny, inUse: strong, []), ["c/Micro-3B", "a/Strong-30B"]); XCTAssertEqual(Discover.against(tiny, inUse: tiny, [hit(strong), hit(tiny)]), ["c/Micro-3B", "a/Strong-30B"])
+        XCTAssertEqual(Discover.against(tiny, inUse: nil, []), ["c/Micro-3B"])
+    }
+
+    func testRowsPutAwayAndWaitingTestsAreKept() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-discover-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        XCTAssertEqual(DiscoverKept.load(home: home), DiscoverKept())
+        var kept = DiscoverKept()
+        for n in 0..<210 { kept.putAway("a/\(n)") }
+        XCTAssertEqual(kept.putAway.count, 200); XCTAssertEqual(kept.putAway.last, "a/209")
+        let small = HubBuild(file: "sub/Nova-Q4_K_M.gguf", bytes: 5_000_000, sha256: "")
+        kept.test(small, true); kept.test(small, true)
+        XCTAssertTrue(kept.waits(small)); XCTAssertEqual(kept.toTest.count, 1)
+        kept.save(home: home)
+        var read = DiscoverKept.load(home: home); XCTAssertEqual(read, kept)
+        XCTAssertNil(read.next([LocalModel(name: "Nova-Q4_K_M", path: "/m/Nova-Q4_K_M.gguf", bytes: 4_000_000, source: "")]), "another file of the same name")
+        XCTAssertEqual(read.next([LocalModel(name: "Nova-Q4_K_M", path: "/m/Nova-Q4_K_M.gguf", bytes: 5_000_000, source: "")])?.path, "/m/Nova-Q4_K_M.gguf")
+        XCTAssertFalse(read.waits(small)); kept.test(small, false); XCTAssertTrue(kept.toTest.isEmpty)
+    }
+
+    func testTheFitIsTheCardsOnceItsHeaderIsRead() throws {
+        let m = model("a/Strong-30B", 1, nil, 14.6), best = hit(m).fit
+        let early = DiscoverFitBlock(m, fit: best, best: best, card: nil)
+        XCTAssertEqual(early.label, "Best fit for this Mac"); XCTAssertEqual(early.headline, best.text); XCTAssertEqual(early.note, DiscoverWords.fromSize); XCTAssertEqual(early.steps.map(\.label), ["Best fit", "Sharpest"])
+        let mac = CardMemory(ceiling: Int64(24 * ModelMemory.gib), physical: Int64(32 * ModelMemory.gib), others: 0, loaded: [])
+        func card(_ build: HubBuild) -> ModelCard {
+            let profile = ModelMemoryProfile(weightBytes: Double(build.bytes), kvBytesPerToken: 2000, workspaceBytes: ModelMemory.gib, maxContext: 262_144)
+            return ModelCard(name: "Strong 30B", path: "x", setup: CardSetup.placed(profile, memory: memory), running: nil, inUse: nil, memory: mac, profile: profile, graphics: "Apple M4 Max", repository: "a/b")
+        }
+        let own = DiscoverFitBlock(m, fit: best, best: best, card: card(best.build!))
+        XCTAssertEqual(own.label, "Best fit for this Mac"); XCTAssertEqual(own.headline, "256K context"); XCTAssertTrue(own.note.hasPrefix("All on your Apple M4 Max, full speed. ")); XCTAssertEqual(own.lines.count, 3)
+        let sharp = m.build!.builds[1], picked = Discover.fit(m, build: sharp, memory: memory)
+        let other = DiscoverFitBlock(m, fit: picked, best: best, card: card(sharp))
+        XCTAssertTrue(other.tooBig); XCTAssertTrue(other.headline.hasPrefix("Needs ")); XCTAssertEqual(picked.short, "Too big"); XCTAssertEqual(other.steps.map(\.build.quant), ["Q4_K_M", "Q8_0"])
+        var none = m; none.build = nil
+        XCTAssertEqual(DiscoverFitBlock(none, fit: hit(none).fit, best: hit(none).fit, card: nil).headline, "No build to run yet")
+    }
+
     func testWords() {
+        XCTAssertEqual(DiscoverWords.tested(nil), "Not tried yet."); XCTAssertTrue(DiscoverWords.untested(waits: true, inUse: "Nova").hasSuffix("It loads this model and stops Nova."))
+        XCTAssertEqual([0.5, 74.1, 1200].map(Discover.meter), [0.5, 0.741, 1]); XCTAssertNil(Discover.page("not a repo")); XCTAssertEqual(DiscoverKind.of("finetune").words(1), "fine-tune")
         XCTAssertEqual(DiscoverWords.models(1), "1 model"); XCTAssertEqual(Discover.quick.count, 6)
         var m = DiscoverModel("a/b"); m.downloads = 41_200_000; m.builds = 1941; m.parameters = 30_000_000_000; m.created = now
-        XCTAssertEqual(DiscoverWords.counts(m), "41.2M downloads, 1,941 builds"); XCTAssertEqual(DiscoverWords.about(m, maker: "Acme", now: now), "Acme, 30B, this week")
+        XCTAssertEqual(DiscoverWords.counts(m), "41.2M downloads, 1,941 builds"); XCTAssertEqual(DiscoverWords.about(m, maker: "Acme", now: now), "Acme, 30B, this week"); XCTAssertEqual(DiscoverWords.about(m, maker: "Acme", now: now, released: true, licence: true), "Acme, 30B, released this week, Not stated")
+        m.fineTunes = 1; XCTAssertEqual(DiscoverWords.copies(m), "1,941 builds, 1 fine-tune")
         XCTAssertTrue(DiscoverWords.from(now, why: DiscoverWords.silent).hasSuffix(" Dec. Hugging Face didn’t answer."))
     }
 
