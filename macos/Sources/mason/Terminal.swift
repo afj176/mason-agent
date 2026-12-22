@@ -195,6 +195,46 @@ enum Term {
         return ioctl(1, UInt(TIOCGWINSZ), &size) == 0 && size.ws_row > 0 ? Int(size.ws_row) : 24
     }
 
+    // MARK: the whole window
+
+    private static var full = false
+    static var fullScreen: Bool { lock.lock(); defer { lock.unlock() }; return full }
+    /// The window as it is, without the limits lines are printed with.
+    static var window: (width: Int, height: Int) {
+        var size = winsize()
+        return ioctl(1, UInt(TIOCGWINSZ), &size) == 0 && size.ws_col > 0 && size.ws_row > 0 ? (Int(size.ws_col), Int(size.ws_row)) : (80, 24)
+    }
+    /// Takes the whole window in raw mode with the cursor hidden.
+    static func enterFullScreen() {
+        guard tty else { return }
+        raw(true)
+        lock.lock(); defer { lock.unlock() }
+        guard !full else { return }
+        full = true
+        atexit { Term.restore() }
+        put(ESC + "[?1049h" + ESC + "[?25l" + ESC + "[2J")
+    }
+    /// Gives the window back with what was on it, the cursor and the way keys are read. Safe to call at any time and twice.
+    static func restore() {
+        lock.lock()
+        if full { full = false; put(ESC + "[?1049l") }
+        lock.unlock()
+        raw(false)
+    }
+    /// Draws the whole window from its first line, in one write and without scrolling. Nothing once it was given back.
+    static func screen(_ lines: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        guard full else { return }
+        put(syncOn + ESC + "[H" + lines.map { $0 + ESC + "[K" }.joined(separator: "\r\n") + ESC + "[J" + syncOff)
+    }
+    /// What was typed within a tenth of a second in raw mode; nil when the terminal is gone.
+    static func typed() -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: 1024)
+        let count = read(0, &bytes, bytes.count)
+        if count < 0 { return errno == EINTR || errno == EAGAIN ? [] : nil }
+        return Array(bytes.prefix(count))
+    }
+
     enum Key: Equatable { case up, down, left, right, enter, escape, interrupt, character(Character), other }
     /// Waits for one key in raw mode and names it; arrows arrive as escape sequences.
     static func readKey() -> Key {

@@ -8,6 +8,7 @@ extension CLI {
     func modelsSummary() async throws {
         loaded.dropStopped()
         Term.line()
+        if let going = getting, going.isRunning { Term.line("  Getting " + going.name + "  " + discover.lines.progress(going.progress, 24) + Term.paint(Term.dim, "  ·  /models pause")); Term.line() }
         guard let endpoint else {
             Term.line("  " + Term.paint(Term.bold, ModelsWords.noModel))
             Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · /models picks suggests downloads for this Mac"))
