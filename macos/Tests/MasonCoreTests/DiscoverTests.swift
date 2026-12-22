@@ -68,6 +68,11 @@ final class DiscoverTests: XCTestCase {
             let best = builds.first { $0.quant == c["best"] as! String }!
             XCTAssertEqual(Discover.ladder(builds, best: best, fits: c["fits"] as! Bool).map { [$0.label, $0.build.quant] }, c["is"] as! [[String]])
         }
+        for c in r["whole"] as! [[String: Any]] {
+            let builds = (c["builds"] as! [[Any]]).map { build($0[0] as! String, ($0[1] as! NSNumber).doubleValue) }
+            let kept = Discover.whole(HubRepository(id: "a/b", revision: "", license: "", gated: false, builds: builds), (c["parameters"] as! NSNumber).int64Value)
+            XCTAssertEqual(kept?.builds.map(Discover.buildName), c["is"] as? [String])
+        }
         for c in r["scores"] as! [[String: Any]] {
             var m = DiscoverModel("a/b")
             m.scores = (c["results"] as! [[Any]]).map { DiscoverScore("b/x", "t", ($0[0] as! NSNumber).doubleValue, verified: $0[1] as! Bool, notes: $0[2] as! String) }
@@ -178,7 +183,10 @@ final class DiscoverTests: XCTestCase {
         // A pressed filter stays while more is typed.
         let joined = Discover.join(Discover.parse("nova under 12 gb"), Discover.quick[1].ask)
         XCTAssertEqual(joined.name, "nova"); XCTAssertEqual(joined.underGb, 12); XCTAssertTrue(joined.images && joined.fits)
-        XCTAssertEqual(Discover.buildName(HubBuild(file: "x/Nova-30B-NVFP4-00001-of-00002.gguf", bytes: 1, sha256: "")), "NVFP4"); XCTAssertEqual(Discover.buildName(build("UD-Q4_K_XL", 1)), "Q4_K_XL")
+        // A link or owner/name is that model, whatever was kept from the last search.
+        let pasted = Discover.join(Discover.parse("https://huggingface.co/acme/Nova-30B"), Discover.quick[1].ask)
+        XCTAssertEqual(pasted.repository, "acme/Nova-30B"); XCTAssertFalse(pasted.anyNeed, "kept filters don't hide it")
+        XCTAssertEqual(Discover.buildName(HubBuild(file: "x/Nova-30B-NVFP4-00001-of-00002.gguf", bytes: 1, sha256: "")), "NVFP4"); XCTAssertEqual(Discover.buildName(build("UD-Q4_K_XL", 1)), "Q4_K_XL"); XCTAssertEqual(Discover.buildName(HubBuild(file: "Nova-30B-bf16.gguf", bytes: 1, sha256: "")), "BF16")
         var heavy = strong; heavy.parameters = 30_000_000_000
         XCTAssertEqual(Discover.weightBeside(heavy), ""); heavy.id = "a/Strong"; XCTAssertEqual(Discover.weightBeside(heavy), "30B")
 
@@ -272,7 +280,7 @@ final class DiscoverTests: XCTestCase {
 
     func testWords() {
         XCTAssertEqual(DiscoverWords.tested(nil), "Not tried yet."); XCTAssertTrue(DiscoverWords.untested(waits: true, inUse: "Nova").hasSuffix("It loads this model and stops Nova."))
-        XCTAssertEqual([0.5, 74.1, 1200].map(Discover.meter), [0.5, 0.741, 1]); XCTAssertNil(Discover.page("not a repo")); XCTAssertEqual(DiscoverKind.of("finetune").words(1), "fine-tune")
+        XCTAssertEqual([0.5, 74.1, 1200].map(Discover.meter), [0.005, 0.741, 1]); XCTAssertNil(Discover.page("not a repo")); XCTAssertEqual(DiscoverKind.of("finetune").words(1), "fine-tune")
         XCTAssertEqual(DiscoverWords.models(1), "1 model"); XCTAssertEqual(Discover.quick.count, 6)
         var m = DiscoverModel("a/b"); m.downloads = 41_200_000; m.builds = 1941; m.parameters = 30_000_000_000; m.created = now
         XCTAssertEqual(DiscoverWords.counts(m), "41.2M downloads, 1,941 builds"); XCTAssertEqual(DiscoverWords.about(m, maker: "Acme", now: now), "Acme, 30B, this week"); XCTAssertEqual(DiscoverWords.about(m, maker: "Acme", now: now, released: true, licence: true), "Acme, 30B, released this week, Not stated")

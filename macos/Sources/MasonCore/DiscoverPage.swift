@@ -148,8 +148,8 @@ extension DiscoverFit {
 }
 
 extension Discover {
-    /// How much of a score's bar is filled: of 100, or of 1 when that is its scale, or full above it.
-    public static func meter(_ value: Double) -> Double { value > 100 ? 1 : max(0, value <= 1 ? value : value / 100) }
+    /// How much of a score's bar is filled: of 100, or full above it.
+    public static func meter(_ value: Double) -> Double { max(0, value) / max(100, value) }
     /// The models to compare one with at first: the one in use, or the next that fits.
     public static func against(_ m: DiscoverModel, inUse: DiscoverModel?, _ day: [DiscoverHit]) -> [String] {
         let other = inUse.flatMap { $0.id == m.id ? nil : $0.id } ?? trending(day.filter { $0.fit.wholly && $0.id != m.id }, most: 1).first?.id

@@ -252,7 +252,7 @@ public final class DiscoverReader: @unchecked Sendable {
         model.audio = told.audio ?? (entry.task == "audio-text-to-text" ? true : nil)
         model.context = file?.contextTrain ?? told.contextTrain
         model.architecture = file?.architecture ?? ""
-        model.build = build
+        model.build = Discover.whole(build, model.parameters)
         if !budget.stopped, build != nil || from == nil { let model = model; locked { models[entry.id.lowercased()] = model } }
         return model
     }

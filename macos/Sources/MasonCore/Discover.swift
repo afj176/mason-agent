@@ -206,7 +206,7 @@ public enum Discover {
     /// "Qwen/Qwen4-35B-A3B" is "Qwen4 35B".
     public static func title(_ id: String) -> String {
         repo(id).split { "-_ ".contains($0) }.enumerated()
-            .filter { $0.offset == 0 || !DiscoverRx.has(String($0.element), #"^(gguf|it|instruct|hf|a\d+(\.\d+)?b)$"#) }.map { String($0.element) }.joined(separator: " ")
+            .filter { $0.offset == 0 || !DiscoverRx.has(String($0.element), #"^(gguf|it|instruct|hf|bf16|fp?16|fp?32|fp8|a\d+(\.\d+)?b)$"#) }.map { String($0.element) }.joined(separator: " ")
     }
     /// The names of one list: models that would read the same keep their full names.
     public static func titles(_ ids: [String]) -> [String: String] {
@@ -326,9 +326,18 @@ public enum Discover {
         if let sharpest = above.last { steps.append(Step(label: "Sharpest", build: sharpest)) }
         return steps
     }
+    /// Only files that hold the whole model: less than 0.7 bits for each parameter is a helper or an add-on lying beside it.
+    public static func whole(_ build: HubRepository?, _ parameters: Int64) -> HubRepository? {
+        guard let build, parameters > 0 else { return build }
+        let kept = build.builds.filter { $0.isProjector || Double($0.bytes) * 8 >= Double(parameters) * 0.7 }
+        if !kept.contains(where: { !$0.isProjector }) { return build }
+        return HubRepository(id: build.id, revision: build.revision, license: build.license, gated: build.gated, builds: kept, task: build.task, tags: build.tags, declared: build.declared)
+    }
     /// A build in a few letters: its quant, or the last part of its file's name ("NVFP4").
     public static func buildName(_ build: HubBuild) -> String {
         if !build.quant.isEmpty { return build.quant }
+        let upper = file(build).uppercased()
+        if let full = upper.range(of: "(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", options: .regularExpression) { return String(upper[full]) }
         let name = DiscoverRx.replace(file(build), #"(-\d+-of-\d+)?\.gguf.*$"#, "")
         return name.split(separator: "-").last.map(String.init) ?? name
     }
@@ -561,9 +570,11 @@ public enum Discover {
         return ask
     }
 
-    /// What was typed, with the filters that were pressed or kept beside it.
+    /// What was typed, with the filters that were pressed or kept beside it. A link or owner/name means that one model, so
+    /// no filter hides it.
     public static func join(_ typed: DiscoverAsk, _ kept: DiscoverAsk) -> DiscoverAsk {
-        typed.with {
+        if !typed.repository.isEmpty { return typed }
+        return typed.with {
             if $0.maker.isEmpty { $0.maker = kept.maker }
             if $0.quant.isEmpty { $0.quant = kept.quant }
             $0.underGb = $0.underGb ?? kept.underGb; $0.context = $0.context ?? kept.context
@@ -699,6 +710,8 @@ public enum Discover {
         let size = Double(one.fit.bytes), own = score(one.model, list.codingKey)?.value ?? .greatestFiniteMagnitude
         for h in trending(day.filter { $0.fit.wholly && $0.id != one.id }, most: day.count) {
             let part = size > 0 ? Double(h.fit.bytes) / size : 1
+            // Over four times the size is another class of model.
+            if part > 4 { continue }
             var all: [String] = []
             if let better = score(h.model, list.codingKey), better.value > own { all.append("Scores higher on " + scoreName(better, list)) }
             if let room = one.fit.room, let other = h.fit.room, other > room { all.append("Longer context, " + ContextSizes.label(other)) }
