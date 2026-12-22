@@ -539,6 +539,8 @@ void SettingsPage::refresh() {
     if (home.empty()) return;
     const Session* session = c.session();
     const std::string workspace = session ? session->workspace : "";
+    // First of all: asking for them can refresh this page.
+    const generation::Defaults unset = c.generation_defaults();
 
     std::vector<McpServer> servers;
     std::string problem;
@@ -601,6 +603,11 @@ void SettingsPage::refresh() {
     print += std::string("cu:") + (computer_use.enabled ? "1" : "0") + (computer_use.show_hidden_after ? "1" : "0");
     for (const auto& entry : computer_use.always_allowed) print += "a:" + entry.id + "|";
     for (const auto& entry : computer_use.denied) print += "d:" + entry.id + "|";
+    if (c.endpoint) {
+        const std::map<std::string, double> kept = generation::values(*c.endpoint, home);
+        print += "g:" + c.endpoint->url + " " + c.endpoint->model + "|";
+        for (const GenerationField& field : generation::fields()) print += (kept.count(field.key) ? generation::shown(kept.at(field.key), field) : generation::unset(field, unset)) + "|";
+    }
     if (print == shown_) return;
     shown_ = print;
     delivery_group_ = task_group_ = computer_group_ = nullptr;
@@ -958,7 +965,7 @@ void SettingsPage::refresh() {
             const auto found = kept.find(field.key);
             const std::string key = field.key;
             const std::string range = key == "seed" ? "A whole number, or off" : generation::shown(field.low, field) + " to " + generation::shown(field.high, field) + ", or off";
-            entry_row(generation_group, field.label + ": " + (found == kept.end() ? "the server's default" : generation::shown(found->second, field)), range, "Set",
+            entry_row(generation_group, field.label + ": " + (found == kept.end() ? generation::unset(field, unset) : generation::shown(found->second, field)), range, "Set",
                       [run, key](const std::string& text) { run("/generation", key + " " + text); });
         }
         if (!kept.empty()) {

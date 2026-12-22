@@ -117,7 +117,7 @@ void ModelsPage::build_engine(Gtk::Box& body) {
             std::string facts;
             if (c.runtime_path.empty()) facts = "not installed";
             else if (managed) facts = (build > 0 ? "b" + std::to_string(build) + " · " : std::string()) + llama::backend_of(c.runtime_path) + " · managed by Mason";
-            else facts = "your own at " + fs::path(c.runtime_path).parent_path().string();
+            else facts = llama::backend_of(c.runtime_path) + " · your own at " + fs::path(c.runtime_path).parent_path().string();
             head->append(*clipped(facts, {"mp-mono", "mp-muted"}));
             about->append(*head);
             // What it can't load in the user's library.
@@ -153,12 +153,14 @@ void ModelsPage::build_engine(Gtk::Box& body) {
         }
         {
             auto* sub = row(16, {"mp-subrow"});
-            const std::string suffix = to_lower(llama::asset_suffix());
+            const std::string suffix = to_lower(llama::asset_suffix(c.memory.chip != nullptr || c.memory.shared));
             const std::string backend = suffix.find("vulkan") != std::string::npos ? "Vulkan" : "CPU";
             auto* built = row(4);
             built->append(*label("Build for this computer:", {"mp-note"}));
             built->append(*label(backend, {"mp-small-text", "mp-strong"}));
-            if (c.memory.gpu) built->append(*label("(" + short_device_name(c.memory.device) + ")", {"mp-note"}));
+            // Also a chip the engine here can't use yet: this build is the one that can.
+            const std::string chip = c.memory.gpu ? c.memory.device : c.memory.chip ? c.memory.chip->device : "";
+            if (!chip.empty()) built->append(*label("(" + short_device_name(chip) + ")", {"mp-note"}));
             sub->append(*built);
             sub->append(*label(std::string("Other choices: ") + (backend == "Vulkan" ? "CPU" : "Vulkan"), {"mp-note"}));
             sub->append(*spacer());

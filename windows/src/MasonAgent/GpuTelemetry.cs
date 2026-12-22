@@ -4,9 +4,35 @@ using System.Text;
 
 namespace Mason;
 
-public sealed record GpuReading(string Id, string Name, double? Load, double? TotalMiB, double? UsedMiB, double? FreeMiB);
+public sealed record GpuReading(string Id, string Name, double? Load, double? TotalMiB, double? UsedMiB, double? FreeMiB)
+{
+    /// <summary>What the engine calls it, for --device: "CUDA0", or "CUDA0,CUDA1" for cards used together.</summary>
+    public string Device { get; init; } = "";
+    /// <summary>It uses the computer's own memory, so free memory here and free system memory are the same memory.</summary>
+    public bool Shared { get; init; }
+    /// <summary>For a shared chip: what the BIOS set aside for it, which Windows does not count as system memory.</summary>
+    /// <remarks>In the room a model loads into, the part of it that is still free.</remarks>
+    public double SetAsideMiB { get; init; }
+    /// <summary>What other apps hold, once the models Mason loaded are taken off (<see cref="ModelsCard.Room"/>).</summary>
+    public double? AppsMiB { get; init; }
+}
+/// <summary>Whether the engine can use a graphics chip: it can; it was not asked; its build has no backend for the chip; the
+/// build has one but sees no chip; or the computer has none.</summary>
+public enum EngineGraphics { Ready, Unasked, NoBackend, NoDevice, None }
 public sealed record GpuComputeProcess(string GpuId, int Pid, string Name, double? MemoryMiB);
-public sealed record GpuSample(DateTimeOffset At, GpuReading[] Adapters, GpuComputeProcess[] Processes, string? Error, string? ProcessError);
+public sealed record GpuSample(DateTimeOffset At, GpuReading[] Adapters, GpuComputeProcess[] Processes, string? Error, string? ProcessError)
+{
+    public EngineGraphics Engine { get; init; }
+    /// <summary>Every device the engine can use. <see cref="Adapters"/> holds the one a model goes on.</summary>
+    public GpuReading[] Devices { get; init; } = [];
+    /// <summary>The graphics chips Windows lists, and the one a model would use if the engine could.</summary>
+    public string[] Listed { get; init; } = [];
+    public GpuReading? Chip { get; init; }
+    /// <summary>The cards nvidia-smi reports: what a Transformers model can use.</summary>
+    public GpuReading[] Driver { get; init; } = [];
+    public double? SystemTotalGiB { get; init; }
+    public double? SystemFreeGiB { get; init; }
+}
 
 /// <summary>Read-only NVIDIA telemetry. Never loads weights or changes driver configuration.</summary>
 public static class GpuTelemetry

@@ -14,18 +14,18 @@ public sealed partial class MainWindow
             {
                 XamlRoot = root.XamlRoot,
                 RequestedTheme = root.RequestedTheme,
-                Title = "CUDA unavailable for this runtime",
+                Title = "The engine can’t use your graphics card",
                 Content = WithPose(PoseAttention, new ScrollViewer
                 {
                     MaxHeight = 340,
                     Content = new TextBlock
                     {
-                        Text = "Try this model on CPU? CPU inference uses system RAM and may be slower.\n\n" + detail,
+                        Text = "Start it on the processor instead? Replies will be much slower.\n\n" + detail,
                         TextWrapping = TextWrapping.Wrap,
                         IsTextSelectionEnabled = true
                     }
                 }),
-                PrimaryButtonText = "Start on CPU",
+                PrimaryButtonText = "Start on the processor",
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close
             };

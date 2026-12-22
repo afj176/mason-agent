@@ -125,7 +125,7 @@ final class RunFixesTests: XCTestCase {
 
     func gguf(_ name: String, _ header: GgufHeader) throws -> URL {
         let file = base.appendingPathComponent(name)
-        try (header.bytes() + Data(count: 4096)).write(to: file)
+        try header.file().write(to: file)
         return file
     }
 
@@ -160,7 +160,7 @@ final class RunFixesTests: XCTestCase {
         // The list's own formulas still apply where they are more exact.
         let llama = ModelMemory.readGguf(try gguf("llama.gguf", GgufHeader(entries: [("general.architecture", .text("llama")), ("llama.block_count", .u32(32)), ("llama.attention.head_count", .u32(32)),
                                                                                     ("llama.attention.head_count_kv", .u32(8)), ("llama.embedding_length", .u32(4096)), ("llama.context_length", .u32(32768))])))
-        XCTAssertTrue(llama.basis.hasPrefix("GGUF file size"), llama.basis)
+        XCTAssertTrue(llama.basis.hasPrefix("Weights from the GGUF file"), llama.basis)
     }
 
     func testTheSuggestionForAnArchitectureWithNoEstimateOffersMoreThan32KAndStepsDownAfterAFailure() {
@@ -192,7 +192,7 @@ final class RunFixesTests: XCTestCase {
         XCTAssertEqual(ContextStart.smaller(than: 1_048_576), 524288)
         XCTAssertEqual(ContextStart.smaller(than: floor * 2), floor)
         XCTAssertNil(ContextStart.smaller(than: floor), "down to the coding floor and no further")
-        XCTAssertEqual(ContextStart.steppedDown(started: 65536, failed: 131072), "Started at 64K: 128K did not fit in the graphics card's memory.")
+        XCTAssertEqual(ContextStart.steppedDown(started: 65536, failed: 131072), "Started at 64K: 128K did not fit in this Mac's memory.")
         XCTAssertTrue(ContextStart.outOfMemory(ModelReadiness.failure(log: "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 12 GiB: cudaMalloc failed: out of memory", managed: true, neededBytes: nil, freeBytes: nil)))
         XCTAssertFalse(ContextStart.outOfMemory(MasonError("llama.cpp stopped while loading: bad file")))
     }

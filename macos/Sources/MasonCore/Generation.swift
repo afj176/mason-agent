@@ -16,11 +16,60 @@ public enum Generation {
     public static let fields: [Field] = [
         Field(key: "temperature", label: "Temperature", low: 0, high: 2, whole: false),
         Field(key: "top_p", label: "Top P", low: 0, high: 1, whole: false),
-        Field(key: "top_k", label: "Top K", low: 1, high: 1000, whole: true),
+        Field(key: "top_k", label: "Top K", low: 0, high: 1000, whole: true),
         Field(key: "min_p", label: "Min P", low: 0, high: 1, whole: false),
         Field(key: "repeat_penalty", label: "Repeat penalty", low: 0, high: 2, whole: false),
         Field(key: "seed", label: "Seed", low: 0, high: 2_147_483_647, whole: true),
     ]
+
+    // MARK: what a setting left alone uses
+
+    /// The settings a model works with when nothing is set: the ones its author recommends, which llama.cpp starts from,
+    /// and the ones the running engine says it uses. Mason shows them and never sends them.
+    public struct Defaults: Equatable {
+        public var file: [String: Double]
+        public var engine: [String: Double]
+        public init(file: [String: Double] = [:], engine: [String: Double] = [:]) { self.file = file; self.engine = engine }
+
+        /// The settings the engine says it uses. Its seed is a new one for every request, so that one isn't told.
+        static let told = ["temperature", "top_k", "top_p", "min_p", "repeat_penalty"]
+
+        /// llama.cpp's `GET /props`.
+        static func engine(_ props: [String: Any]) -> [String: Double] {
+            let settings = props["default_generation_settings"] as? [String: Any]
+            guard let params = settings?["params"] as? [String: Any] else { return [:] }
+            var found: [String: Double] = [:]
+            for key in told { if let value = params[key] as? NSNumber { found[key] = value.doubleValue } }
+            return found
+        }
+
+        /// "0.005 · set by the model", "0.8 · server default" or "Model default", for a field nothing is typed in.
+        public func shown(_ field: Field) -> String {
+            // Only a value that can't be one is left out. One outside what Mason lets you type still is: a top K of 0 turns
+            // it off, and some authors recommend that.
+            func usable(_ value: Double?) -> String? {
+                guard let value, value.isFinite, value >= 0, !field.whole || value <= Double(Int32.max) else { return nil }
+                return Generation.shown(value, field)
+            }
+            let recommended = usable(file[field.key]), used = usable(engine[field.key])
+            if let recommended, used == nil || used == recommended { return recommended + " · set by the model" }
+            if let used { return used + " · server default" }
+            return "Model default"
+        }
+    }
+
+    /// What is used for the settings left alone on a connection. `path` is the model's file when Mason loaded it; else the
+    /// engine names the file, which is only looked at when the engine is on this Mac.
+    public static func defaults(for endpoint: ModelEndpoint?, path: String?) async -> Defaults {
+        guard let endpoint, let base = try? ModelEndpoint.validated(endpoint.url) else { return Defaults() }
+        let answer = await ModelAbilities.fetch(base.appendingPathComponent("props"), key: endpoint.key)
+        let props = answer.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let here = ["127.0.0.1", "localhost", "::1", "[::1]"].contains(base.host?.lowercased() ?? "")
+        var file = path
+        if file == nil, here { file = props["model_path"] as? String }
+        let recommended = await Task.detached { file.flatMap { GgufFile.at($0)?.sampling } ?? [:] }.value
+        return Defaults(file: recommended, engine: Defaults.engine(props))
+    }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("generation.json") }
 
@@ -41,7 +90,8 @@ public enum Generation {
     static func body(for endpoint: ModelEndpoint, home: URL = DataHome.url) -> [String: Any] {
         var body: [String: Any] = [:]
         for (key, value) in values(for: endpoint, home: home) {
-            body[key] = fields.first { $0.key == key }?.whole == true ? Int(value) as Any : value as Any
+            guard fields.first(where: { $0.key == key })?.whole == true else { body[key] = value; continue }
+            if let whole = Int(exactly: value.rounded()) { body[key] = whole }
         }
         return body
     }
@@ -56,18 +106,20 @@ public enum Generation {
     }
 
     public static func shown(_ value: Double, _ field: Field) -> String {
-        field.whole ? String(Int(value)) : String(format: "%g", value)
+        guard field.whole, let whole = Int(exactly: value.rounded()) else { return String(format: "%g", value) }
+        return String(whole)
     }
 
     public static let help = """
         /generation                  The generation settings kept for the model in use
-        /generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (1–1000), min_p (0–1), repeat_penalty (0–2), seed
+        /generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (0–1000), min_p (0–1), repeat_penalty (0–2), seed
         /generation NAME off         Leave one to the server's default
         /generation clear            Leave them all to the server's defaults
         They apply to this server and model whenever it works as the coding agent. Chats have their own options.
         """
 
-    public static func command(_ rest: String, endpoint: ModelEndpoint?, home: URL = DataHome.url) throws -> String {
+    /// `defaults` is only needed to list the settings.
+    public static func command(_ rest: String, endpoint: ModelEndpoint?, defaults: Defaults = Defaults(), home: URL = DataHome.url) throws -> String {
         let words = rest.split(separator: " ").map(String.init)
         if words.first == "help" { return help }
         guard let endpoint else { throw MasonError("No model is in use. Generation settings are kept for a model, so start or choose one first.") }
@@ -75,7 +127,7 @@ public enum Generation {
         if words.isEmpty {
             var lines = ["Generation settings for \(endpoint.model) at \(endpoint.url):"]
             for field in fields {
-                lines.append("\(field.key)  ·  " + (values[field.key].map { shown($0, field) } ?? "the server's default"))
+                lines.append("\(field.key)  ·  " + (values[field.key].map { shown($0, field) } ?? defaults.shown(field)))
             }
             return lines.joined(separator: "\n")
         }

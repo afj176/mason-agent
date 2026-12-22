@@ -19,19 +19,21 @@ public sealed record CachePlan(string Kv = "f16", int Layers = -1)
         plan.Validate(blocks);
         return plan;
     }
-    public string[] Arguments => Kv == "f16" ? [] : ["-ctk", Kv, "-ctv", Kv, "-fa", "on"];
+    /// <summary>What a packed conversation takes of a full one.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public double ContextScale => Kv switch { "q8_0" => 34d/64, "q4_0" => 18d/64, _ => 1 };
+    [System.Text.Json.Serialization.JsonIgnore] public string[] Arguments => Kv == "f16" ? [] : ["-ctk", Kv, "-ctv", Kv, "-fa", "on"];
     public ModelMemoryProfile Apply(ModelMemoryProfile p)
     {
         Validate(p.Blocks);
         // 32 values plus one FP16 scale per quantization block. Keep the compute and projector allocations intact.
-        double scale = Kv switch { "q8_0" => 34d/64, "q4_0" => 18d/64, _ => 1 };
-        double share = Layers < 0 ? 1 : (double)Layers / p.Blocks;
-        return p with { WeightBytes = p.WeightBytes * share, KvBytesPerToken = p.KvBytesPerToken * scale * share,
+        double scale = ContextScale;
+        double share = Layers < 0 ? 1 : (double)Layers / p.Blocks, weights = p.ShareOf(Layers);
+        return p with { Plan = this, WeightShare = weights, WeightBytes = p.WeightBytes * weights, KvBytesPerToken = p.KvBytesPerToken * scale * share,
             WorkspaceBytes = p.WorkspaceBytes + p.WindowBytes * (share * scale - 1) };
     }
     public string Explain(ModelMemoryProfile p)
     {
-        var layers = Layers < 0 ? "all layers" : $"{Layers}/{p.Blocks} layers, about {p.WeightBytes*(1d-(double)Layers/p.Blocks)/(1L<<30):0.0} GiB weights in RAM";
+        var layers = Layers < 0 ? "all layers" : $"{Layers}/{p.Blocks} layers, about {p.WeightBytes*(1d-p.ShareOf(Layers))/(1L<<30):0.0} GiB weights in RAM";
         return $"KV {Kv} / {layers}" + (p.ProjectorBytes > 0 ? $" / projector {p.ProjectorBytes/(1L<<30):0.00} GiB" : "")
             + (p.Experts ? " / all expert weights counted" : "");
     }
@@ -72,8 +74,9 @@ public sealed class FitHistory
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return null; }
     }
-    public static string Device(GpuSample? sample) => sample is {Error:null, Adapters.Length:1} && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES"))
-        ? $"{sample.Adapters[0].Id}|{sample.Adapters[0].Name}|{sample.Adapters[0].TotalMiB}" : "";
+    public static string Device(GpuSample? sample) => sample is {Error:null, Adapters.Length:1}
+        // What a shared chip may use follows the system's free memory, so its total is not part of what it is.
+        ? $"{sample.Adapters[0].Id}|{sample.Adapters[0].Name}|{(sample.Adapters[0].Shared ? 0 : sample.Adapters[0].TotalMiB)}" : "";
     public void Save(int tokens, double? gib)
     {
         try
@@ -102,6 +105,11 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
     public CachePlan Cache { get; init; } = new();
     /// <summary>Placed by hand in the terminal (--kv, --gpu-layers or cpu) instead of by Mason.</summary>
     public bool ByHand { get; init; }
+    /// <summary>The engine's name for the device or devices the model goes on ("Vulkan0", "CUDA0,CUDA1").</summary>
+    public string Device { get; init; } = "";
+    /// <summary>Where llama-server puts the model. Several cards share the layers the engine's own way; one card takes them all.</summary>
+    public string[] Placed(bool gpu) => !gpu ? ["--device", "none", "--split-mode", "none", "-ngl", "0"]
+        : ["--device", Device.Length > 0 ? Device : "CUDA0", .. Device.Contains(',') ? [] : new[] { "--split-mode", "none" }, "-ngl", Cache.Layers > 0 ? Cache.Layers.ToString() : "999"];
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");
@@ -128,10 +136,34 @@ public sealed record LaunchPreset(int Context, bool Gpu, CachePlan? Cache = null
 public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToken,double WorkspaceBytes,int MaxContext,string Basis,string? Unknown=null,double WorkspacePerToken=0,bool ContextDeclared=true)
 {
     public int Blocks { get; init; }
+    /// <summary>False for a model that runs some layers several times: split, its working memory is larger than the model.</summary>
+    public bool Splits { get; init; } = true;
+    /// <summary>Tables llama.cpp keeps in system memory, whatever goes on the chip (<see cref="ModelMemoryProfile.WeightBytes"/>
+    /// leaves them out).</summary>
+    public double HostWeightBytes { get; init; }
+    /// <summary>The part of the weights that is a copy of the token table for the output; the processor needs no copy.</summary>
+    public double TiedBytes { get; init; }
+    /// <summary>What each layer weighs; empty when the file's list of tensors doesn't say.</summary>
+    public double[] LayerBytes { get; init; } = [];
+    /// <summary>The part of the weights on the chip with the plan applied.</summary>
+    public double WeightShare { get; init; } = 1;
+    /// <summary>The part of the weights that goes on the chip with -ngl N: the output and the last N-1 layers.</summary>
+    public double ShareOf(int layers)
+    {
+        if (layers < 0 || layers > Blocks) return 1;
+        double all = LayerBytes.Sum();
+        return LayerBytes.Length != Blocks || WeightBytes < all || WeightBytes <= 0 ? (double)layers / Blocks : (WeightBytes - all + LayerBytes.TakeLast(layers - 1).Sum()) / WeightBytes;
+    }
     public double WindowBytes { get; init; }
     public double ProjectorBytes { get; init; }
     public bool Experts { get; init; }
     public FitHistory? History { get; init; }
+    /// <summary>What llama.cpp itself says the model needs (<see cref="ModelNeeds"/>), and the setup this profile stands for.</summary>
+    public ModelNeedTable? Exact { get; init; }
+    public CachePlan Plan { get; init; } = new();
+    public bool OnProcessor { get; init; }
+    /// <summary>The companion file beside the weights reads images (one with only an audio encoder doesn't).</summary>
+    public bool ReaderSees { get; init; }
 }
 /// <summary>A fit verdict. <see cref="Estimated"/> is false when only the weights are known (a lower bound), and
 /// <see cref="FreeGiB"/>/<see cref="SpareGiB"/> are set whenever a usable memory reading was compared.</summary>
@@ -145,7 +177,7 @@ public sealed record ModelFit(string State,string Detail,double? LowGiB=null,dou
 public static class ModelMemory
 {
     const double GiB=1073741824;
-    const long HeaderLimit=16*1024*1024;
+    const long HeaderLimit=GgufHeader.HeaderLimit;
     /// <summary>llama-server's logical batch (-b) for chat models.</summary>
     public const int BatchTokens=2048;
     /// <summary>llama-server's physical batch (-ub) for chat models: 1024 on the GPU, 512 on the CPU.</summary>
@@ -172,7 +204,7 @@ public static class ModelMemory
                 if (model.Task == "Chat" && ModelProjector.Find(model.Path) is { } projector)
                 {
                     long bytes = FileBytes(projector);
-                    profile = profile with { ProjectorBytes = bytes, WorkspaceBytes = profile.WorkspaceBytes + bytes };
+                    profile = profile with { ProjectorBytes = bytes, ReaderSees = ModelProjector.Reads(projector).Images, WorkspaceBytes = profile.WorkspaceBytes + bytes };
                 }
                 return profile;
             }
@@ -224,49 +256,41 @@ public static class ModelMemory
 
     static ModelMemoryProfile ReadGguf(string file,CancellationToken ct)
     {
-        using var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,1<<16);using var reader=new BinaryReader(input,Encoding.UTF8);long length=input.Length;
-        if(reader.ReadUInt32()!=0x46554747 || reader.ReadUInt32() is not (2 or 3))throw new InvalidDataException();
-        var tensors=reader.ReadUInt64();var count=reader.ReadUInt64();if(tensors==0 || tensors>200_000 || count>100_000)throw new InvalidDataException();
-        var values=new Dictionary<string,object>();
-        void Bound(){ct.ThrowIfCancellationRequested();if(input.Position>HeaderLimit || input.Position>length)throw new InvalidDataException();}
-        string Text(bool keep){Bound();var size=reader.ReadUInt64();if(size>(ulong)Math.Min(HeaderLimit,length-input.Position))throw new InvalidDataException();if(keep&&size<=1024)return Encoding.UTF8.GetString(reader.ReadBytes((int)size));input.Seek((long)size,SeekOrigin.Current);Bound();return "";}
-        object? Value(uint type,bool keep)
-        {
-            Bound();if(type==8)return Text(keep);
-            if(type==9)
-            {
-                var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>1_000_000)throw new InvalidDataException();
-                // A short array of numbers or flags (per-layer KV heads, which layers are recurrent) is kept as numbers.
-                bool numbers=keep&&length<=4096&&element is not 8;var kept=numbers?new double[length]:null;
-                for(ulong j=0;j<length;j++){var item=Value(element,false);if(kept!=null)kept[j]=item is bool flag?(flag?1:0):Convert.ToDouble(item,System.Globalization.CultureInfo.InvariantCulture);}
-                return kept;
-            }
-            object v=type switch{0=>reader.ReadByte(),1=>reader.ReadSByte(),2=>reader.ReadUInt16(),3=>reader.ReadInt16(),4=>reader.ReadUInt32(),5=>reader.ReadInt32(),6=>reader.ReadSingle(),7=>reader.ReadBoolean(),10=>reader.ReadUInt64(),11=>reader.ReadInt64(),12=>reader.ReadDouble(),_=>throw new InvalidDataException()};Bound();return v;
-        }
-        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size") || key.Contains(".attention.sliding_window") || key.EndsWith("_length_swa") || key.Contains(".loop.") || key.EndsWith(".expert_count") || key.EndsWith(".attention.shared_kv_layers");
-            // The token list is skipped, but its length is the vocabulary (the logits part of the compute buffer).
-            if(key=="tokenizer.ggml.tokens"&&type==9){var start=input.Position;reader.ReadUInt32();var tokens=reader.ReadUInt64();input.Position=start;if(tokens is >0 and <=10_000_000)values["vocabulary"]=(double)tokens;}
-            var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
+        ct.ThrowIfCancellationRequested();
+        var header=GgufHeader.TryRead(file)??throw new InvalidDataException();
+        return FromHeader(header,GgufHeader.AllTensors(file),SplitBytes(file,FileBytes(file)));
+    }
+    /// <summary>The estimate for a GGUF from its header, its tensors and its size, whether it is on this PC or not.</summary>
+    public static ModelMemoryProfile FromHeader(GgufHeader header,GgufTensors? tensors,double bytes)
+    {
+        var values=header.Values;
         var architecture=values.GetValueOrDefault("general.architecture") as string??"";
         bool contextDeclared=values.TryGetValue(architecture+".context_length",out var declared)&&declared is not string and not bool&&double.IsFinite(Convert.ToDouble(declared))&&Convert.ToDouble(declared)>=64;
         int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):0;
         // The weights are still known when the context cost is not, so a lower bound can be compared with free memory.
-        ModelMemoryProfile Unavailable(string why)=>Unknown(why) with {MaxContext=capacity,ContextDeclared=contextDeclared,WeightBytes=SplitBytes(file,input.Length)};
+        ModelMemoryProfile Unavailable(string why)=>Unknown(why) with {MaxContext=capacity,ContextDeclared=contextDeclared,WeightBytes=bytes};
         double N(string key,double fallback=0){var v=values.GetValueOrDefault(architecture+"."+key);if(v==null || v is string or bool or double[])return fallback;var n=Convert.ToDouble(v);return double.IsFinite(n)&&n>0?n:fallback;}
         var layers=N("block_count");var heads=N("attention.head_count");var kvHeads=N("attention.head_count_kv",heads);var hidden=N("embedding_length");
         var keyLength=N("attention.key_length",heads>0?hidden/heads:0);var valueLength=N("attention.value_length",keyLength);
         // The fixed allowance plus the larger compute buffer of the GPU micro-batch (ModelServing's -ub).
-        var vocabulary=values.GetValueOrDefault("vocabulary") is double listed?listed:N("vocab_size",AssumedVocabulary);
+        var vocabulary=header.Vocabulary is {} listed?listed:N("vocab_size",AssumedVocabulary);
         var working=GiB*.75+ComputeBufferBytes(vocabulary,hidden);
         // run-fixes.md §3: these architectures keep their own, more exact formulas; any other is estimated from the header
         // fields it has. The list no longer decides whether a model can have more than 32K.
         bool exact=architecture is "qwen35" or "llama" or "qwen2" or "qwen3" or "gemma" or "gemma2" or "gemma3" or "phi2" or "phi3" or "mistral" or "gptneox" or "gpt2" or "qwen2moe" or "qwen3moe";
         var blocks = layers is >0 and <=1000 ? (int)layers : 0;
         bool experts = N("expert_count") > 1;
-        ModelMemoryProfile Layout(ModelMemoryProfile p) => p with { Blocks = blocks, Experts = experts };
+        // The prediction layers are for speculative decoding: llama.cpp doesn't load them.
+        if (tensors != null && N("nextn_predict_layers") is > 0 and var unused && unused < blocks)
+            // A file may leave them out altogether: the list is as long as block_count either way.
+            tensors = tensors with { Layers = [.. Enumerable.Range(0, Math.Max(blocks, tensors.Layers.Length)).Select(i => i >= blocks - (int)unused || i >= tensors.Layers.Length ? 0 : tensors.Layers[i])] };
+        bool splits = N("loop.count") <= 1;
+        // With the list of tensors the weights are known: the tables that stay in system memory apart, and each layer's own.
+        ModelMemoryProfile Layout(ModelMemoryProfile p) => p.Unknown != null || tensors is not { Card: > 0 } ? p with { Blocks = blocks, Experts = experts, Splits = splits }
+            : p with { Blocks = blocks, Experts = experts, Splits = splits, WeightBytes = tensors.Card, HostWeightBytes = tensors.Host, TiedBytes = tensors.Tied, LayerBytes = tensors.Layers.Length == blocks ? tensors.Layers : [] };
         if(!exact || values.ContainsKey(architecture+".attention.sliding_window_pattern") || values.ContainsKey(architecture+".attention.shared_kv_layers") ||
            values.GetValueOrDefault(architecture+".attention.head_count_kv") is double[] || values.ContainsKey(architecture+".attention.recurrent_layers"))
-            return Layout(General(values,architecture,capacity,contextDeclared,SplitBytes(file,input.Length),working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts."));
+            return Layout(General(values,architecture,capacity,contextDeclared,bytes,working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts."));
         if(layers<=0 || layers>1000 || kvHeads<=0 || kvHeads>1024 || keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192)return Unavailable("GGUF attention metadata is insufficient for a fit estimate.");
         if(architecture=="qwen35")
         {
@@ -277,9 +301,9 @@ public static class ModelMemory
             if(geometry.Any(x=>x!=Math.Floor(x)) || mtp>8 || trunk<=0 || interval<1 || interval>trunk || state<=0 || state>4096 || inner<=0 || inner>1_000_000 || groups<=0 || groups>1024 || kernel<1 || kernel>64 || rank<=0 || rank>1024 || inner!=state*rank)return Unavailable("Qwen hybrid metadata is missing or outside the supported estimate.");
             var attention=Math.Floor(trunk/interval);var recurrent=trunk-attention;
             var stateBytes=recurrent*(state*inner+(kernel-1)*(inner+2*groups*state))*4*2;
-            return Layout(new(SplitBytes(file,input.Length),(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared));
+            return Layout(new(bytes,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared));
         }
-        return Layout(new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared));
+        return Layout(new(bytes,layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared));
     }
     /// <summary>run-fixes.md §3: the context memory of any architecture from the header fields it has: the layers, the KV
     /// heads (one number, or one per layer where 0 means no cache), the key and value lengths (or embedding length / heads),
@@ -380,6 +404,8 @@ public static class ModelMemory
         catch(IOException){}
         return info.Length;
     }
+    /// <summary>The weights where the model runs: a chip that shares the computer's memory, and the processor, hold the tables too.</summary>
+    public static double WeightsAt(ModelMemoryProfile p,bool shared)=>p.OnProcessor?p.WeightBytes-p.TiedBytes+p.HostWeightBytes:p.WeightBytes+(shared?p.HostWeightBytes:0);
     public static ModelFit Assess(ModelMemoryProfile? profile,GpuSample? sample,int context,DateTimeOffset? now=null)
     {
         if(profile==null)return new("Estimate unavailable","Scan the library to read model metadata.");
@@ -387,13 +413,18 @@ public static class ModelMemory
         if(!estimated && profile.WeightBytes<=0)return new("Estimate unavailable",profile.Unknown!);
         var tokens=profile is {ContextDeclared:true,MaxContext:>0}?Math.Min(context,profile.MaxContext):context;var cache=profile.KvBytesPerToken*tokens;
         var workspace=profile.WorkspaceBytes+profile.WorkspacePerToken*tokens;
-        double low=estimated?(profile.WeightBytes+cache+workspace)/GiB:profile.WeightBytes/GiB;
-        double high=estimated?(profile.WeightBytes*1.12+cache*1.15+workspace*1.5)/GiB:low;
+        bool shared=sample?.Adapters is [{Shared:true}];
+        var weights=WeightsAt(profile,shared);
+        double low=estimated?(weights+cache+workspace)/GiB:weights/GiB;
+        // Weights added up from the file's list are known; a size taken for all of them is a guess.
+        double high=estimated?(weights*(profile.LayerBytes.Length>0?1.02:1.12)+cache*1.15+workspace*1.5)/GiB:low;
+        // llama.cpp's own figure replaces the estimate; the image reader is loaded beside it.
+        if (profile.Exact?.Bytes(profile.Plan,profile.OnProcessor,tokens,profile.Blocks,profile.WeightShare) is { } exact) { estimated=true; low=high=(exact+profile.ProjectorBytes+(shared?profile.Exact.HostBytes(profile.Plan,profile.OnProcessor,tokens):0))/GiB; }
         if (estimated && profile.History?.Range(tokens,low,high) is { } learned)
             (low,high) = learned;
         var range=estimated?$"Estimated {low:0.0}–{high:0.0} GiB at {tokens:N0} context tokens.":$"The weights alone are {low:0.0} GiB.";
         if(sample==null || sample.Error!=null || (now??DateTimeOffset.Now)-sample.At>TimeSpan.FromSeconds(15))return new(ModelFit.Waiting,range+" A fresh driver reading is needed.",low,high,Estimated:estimated);
-        if(sample.Adapters.Length!=1 || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CUDA_VISIBLE_DEVICES")))return new("Estimate unavailable",range+" GPU mapping is ambiguous; capacity is never pooled across adapters.",low,high,Estimated:estimated);
+        if(sample.Adapters.Length!=1)return new("Estimate unavailable",range+" There is no one graphics reading to compare with.",low,high,Estimated:estimated);
         var gpu=sample.Adapters[0];
         if(!gpu.FreeMiB.HasValue || !gpu.TotalMiB.HasValue || gpu.TotalMiB<=0 || gpu.FreeMiB<0 || gpu.FreeMiB>gpu.TotalMiB)return new("GPU memory unavailable",range+" The driver did not report usable free memory.",low,high,Estimated:estimated);
         double free=gpu.FreeMiB.Value/1024,reserve=Math.Max(.5,gpu.TotalMiB.Value/1024*.05);
@@ -411,6 +442,8 @@ public enum FitTone{Fits,Tight,TooLarge,Muted}
 /// <summary>The context sizes offered for a model and the words shown for each fit, shared by the Library panel and the CLI.</summary>
 public static class ModelLadder
 {
+    /// <summary>How long a load may take: five minutes, and one more for every 5 GiB, so a large model on a slow disk gets there.</summary>
+    public static TimeSpan LoadLimit(long bytes)=>TimeSpan.FromMinutes(5+Math.Ceiling(Math.Max(0,bytes)/(5*1073741824d)));
     /// <summary>run-fixes.md §3: a start that fails for memory starts again at half the size, down to the coding floor:
     /// null at the floor or below.</summary>
     public static int? StepDown(int tokens){int floor=Mason.Code.ContextSizes.CodingFloor();return tokens>floor?Math.Max(floor,tokens/2):null;}
@@ -458,14 +491,13 @@ public static class ModelLadder
         var match=System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(model.Path),@"(?<![A-Za-z0-9])((UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)(?![A-Za-z0-9])",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success?match.Value.ToUpperInvariant():null;
     }
-    static readonly System.Collections.Concurrent.ConcurrentDictionary<string,(string? Type,long? Parameters)> Headers=new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The quant label (from the file name, else general.file_type) and bits per weight (bytes of every shard × 8 /
     /// general.parameter_count). A model scanned before these were kept has its header read once (bounded, cached).</summary>
     public static (string? Quant,double? Bits) Precision(LocalModel model)
     {
         if(model.Format!="GGUF")return (Quant(model),null);
         var (type,parameters)=model.FileType!=null||model.Parameters!=null?(model.FileType,model.Parameters)
-            :Headers.GetOrAdd(model.Path+"|"+model.Bytes,_=>GgufHeader.TryRead(model.Path) is {} h?(h.FileType,h.Parameters):(null,null));
+            :GgufHeader.TryRead(model.Path) is {} h?(h.FileType,h.Parameters):(null,null);
         return (Quant(model)??type,GgufHeader.BitsPerWeight(model.Bytes,parameters));
     }
     /// <summary>Below this many bits per weight the file is very low precision (a property of the file, not the family).</summary>
@@ -487,6 +519,6 @@ public static class ModelLadder
         var cache=System.Text.RegularExpressions.Regex.Match(model.Path,@"models--(?<org>[^\\/]+?)--(?<name>[^\\/]+)");
         return cache.Success?cache.Groups["org"].Value+"/"+cache.Groups["name"].Value:null;
     }
-    /// <summary>"NVIDIA GeForce RTX 4070 Laptop GPU" → "RTX 4070 Laptop GPU".</summary>
-    public static string Short(string name)=>System.Text.RegularExpressions.Regex.Replace(name,@"^(NVIDIA\s+)?(GeForce\s+)?","",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+    /// <summary>"NVIDIA GeForce RTX 4070 Laptop GPU" → "RTX 4070 Laptop" (<see cref="EngineDevices.ShortName"/>).</summary>
+    public static string Short(string name)=>EngineDevices.ShortName(name);
 }

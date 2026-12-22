@@ -3,10 +3,14 @@
 // and Linux, so the numbers a person sees match on every computer.
 #pragma once
 #include <chrono>
+#include "gguf_file.hpp"
 #include "models.hpp"
 #include <map>
+#include <memory>
 
 namespace mason {
+
+namespace needs { struct Table; }
 
 constexpr double kGiB = 1073741824.0;
 /// Where the sizes start: they double from here up to what the model declares (docs/design/models-page.md).
@@ -26,8 +30,13 @@ struct MemoryProfile {
     std::string architecture;
     /// general.parameter_count from the header, or 0 when the file does not say.
     int64_t parameters = 0;
-    /// tokenizer.chat_template from the header, or empty.
+    /// Every chat template in the header, one after another: tokenizer.chat_template and the named ones
+    /// (tokenizer.chat_template.tool_use). What any of them can do, the model can. Empty when there is none.
     std::string chat_template;
+    /// What a companion file (mmproj) reads: clip.has_vision_encoder and clip.has_audio_encoder. Nothing when it doesn't say.
+    std::optional<bool> sees_images, hears_audio;
+    /// The header can't be read at all, not even the architecture: silence about something means nothing.
+    bool unreadable = false;
     std::string basis;
     std::string unknown;
     /// general.file_type from the GGUF header (llama.cpp's quantisation number), or -1 when the file does not say.
@@ -35,7 +44,18 @@ struct MemoryProfile {
     int blocks = 0;
     bool experts = false, scoped = false;
     double window_bytes = 0, projector_bytes = 0;
+    /// The file's own list of tensors, every part together. Without it the weights are taken from the file's size.
+    std::optional<gguf::Tensors> tensors;
+    /// False for a model that runs some of its layers several times: split between the chip and system memory, the
+    /// engine's working memory is larger than the model.
+    bool splits = true;
+    /// What the author recommends for generating (docs/design/model-fit.md, section 8).
+    gguf::Sampling sampling;
     std::map<int, std::vector<double>> observations;
+    /// What llama.cpp itself says the model needs (model_needs), and the setup this profile stands for.
+    std::shared_ptr<const needs::Table> exact;
+    CachePlan plan{};
+    bool on_processor = false;
     std::string evidence(int context) const;
     /// File bytes (all shards) × 8 / general.parameter_count, when both are known.
     std::optional<double> bits_per_weight() const;
@@ -48,13 +68,19 @@ struct MemoryProfile {
 std::vector<fs::path> gguf_parts(const fs::path& file);
 /// The size of a GGUF on disk, all parts together.
 int64_t gguf_total_bytes(const fs::path& file);
-/// Reads a GGUF header (at most 16 MiB of it).
+/// What a GGUF file's header says it needs. What was read before a value that can't be read still counts.
 MemoryProfile read_gguf_profile(const fs::path& file);
+/// The same from a header alone, such as one read on Hugging Face. Its tensors are not filled in: they come from every
+/// part of a file. A null header is one that can't be read.
+MemoryProfile header_profile(const gguf::Header* header, double weight_bytes);
+/// Gives a profile the tensors of all of its parts.
+void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors);
 /// Reads a Transformers folder's config.json and safetensors headers.
 MemoryProfile read_transformers_profile(const fs::path& folder);
 MemoryProfile read_profile(const LocalModel& model);
 
-/// Free memory where the model would run: the NVIDIA GPU with the most free, else the computer's memory.
+/// The one reading of where a model would run and what is free there (docs/design/model-fit.md, sections 1 and 2): the
+/// graphics chip the engine would use, else the computer's memory.
 struct MemoryReading {
     std::string device;  ///< the GPU's name, or "System memory"
     double free_bytes = 0, total_bytes = 0;
@@ -63,6 +89,32 @@ struct MemoryReading {
     /// Beside a graphics card: the system memory that is free, where the part of a model that does not fit goes.
     /// 0 when it was not read.
     double system_free_bytes = 0;
+    /// The chip shares the computer's memory: `free_bytes` and `system_free_bytes` are the same memory, never added.
+    bool shared = false;
+    double system_total_bytes = 0;
+    /// Memory set aside for a shared chip in the BIOS, which is not part of the system's own total, and what is free of it.
+    double aside_total_bytes = 0, aside_free_bytes = 0;
+    /// Free memory left alone on cards used together. No other app uses it.
+    double kept_bytes = 0;
+    /// The engine's name for it, as --device takes it ("Vulkan0", "CUDA0,CUDA1"). Empty for system memory, and when
+    /// the engine could not be asked.
+    std::string devices = {};
+    /// What stands between the engine and the graphics chip.
+    enum class Engine {
+        Ready,      ///< nothing: it was asked and uses what is here, or there is no chip to use
+        Unasked,    ///< there is no engine, or it did not answer, with or without a chip here: checked when a model loads
+        NoBackend,  ///< the build can't use graphics chips
+        NoDevice,   ///< it can, and sees none
+        NoDriver,   ///< the system has no Vulkan loader
+    } engine = Engine::Ready;
+    /// Every chip the engine can use, when it was asked.
+    std::vector<MemoryReading> cards = {};
+    /// The chip the system lists that the engine can't use.
+    std::shared_ptr<const MemoryReading> chip = {};
+    /// Where Transformers models run (PyTorch): an NVIDIA chip, or system memory. Null when it is no different.
+    std::shared_ptr<const MemoryReading> python = {};
+    /// System memory as a reading: where a model on the processor runs.
+    MemoryReading processor() const;
     bool usable() const { return total_bytes > 0 && free_bytes >= 0 && free_bytes <= total_bytes; }
     double free_gib() const { return free_bytes / kGiB; }
     double total_gib() const { return total_bytes / kGiB; }
@@ -79,14 +131,16 @@ void load_fit(MemoryProfile& profile, const fs::path& path);
 std::optional<MemoryReading> parse_nvidia_memory(const std::string& output);
 /// /proc/meminfo as "System memory": MemAvailable of MemTotal.
 std::optional<MemoryReading> parse_meminfo(const std::string& text);
-/// Takes a reading now. An empty device and zero sizes when nothing could be read.
+/// Takes a reading now: the engine Mason would use is asked which devices it has, the system says the rest. An empty
+/// device and zero sizes when nothing could be read. It can take seconds, so never on the app's main loop.
 MemoryReading read_memory();
 /// The last reading when it is at most `max_age` old, else a new one: a model start does not run nvidia-smi again
 /// when the picker just did (docs/design/harness-speed.md §9).
 MemoryReading recent_memory(std::chrono::seconds max_age);
 /// Forgets the last reading: memory was freed or taken (a model stopped or started).
 void forget_memory_reading();
-/// A GPU's name without the vendor's brand words: "NVIDIA GeForce RTX 4070" → "RTX 4070".
+/// A graphics chip's name without the brand words: "NVIDIA GeForce RTX 5090 Laptop GPU" → "RTX 5090 Laptop",
+/// "AMD Radeon(TM) 8065S Graphics" → "Radeon 8065S", "AMD Radeon Graphics" → "Radeon Graphics".
 std::string short_device_name(const std::string& name);
 
 enum class Fit { Likely, Tight, TooLarge, Unverified, Waiting };
@@ -103,6 +157,9 @@ struct FitAssessment {
     double low_gib = 0, high_gib = 0, weight_gib = 0, free_gib = 0, total_gib = 0, spare_gib = 0;
     std::string label() const { return fit_label(fit); }
 };
+/// The weights where a model would run: without the tables llama.cpp keeps in system memory on a card with its own
+/// memory, with them on a shared chip and on the processor.
+double weights_at(const MemoryProfile& profile, const MemoryReading& memory);
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context);
 
 /// The one rule for the sizes a model offers (docs/design/models-page.md, "Sizes come from the model"): they double
@@ -124,6 +181,8 @@ std::string group_digits(int64_t value);
 /// One decimal: 6.04 → "6.0".
 std::string gib_text(double gib);
 
+/// "6.1–7.4", or one number when it is known exactly.
+std::string gib_range(const FitAssessment& fit);
 /// The line under the fit, for the panel. `step` is the context label ("16K").
 std::string fit_detail(const FitAssessment& fit, const MemoryProfile& profile, bool cpu);
 /// How the estimate is made, shown behind the "?" button and the CLI's ? key.

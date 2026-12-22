@@ -24,6 +24,8 @@ public struct DeclaredAbilities: Codable, Equatable {
     public var source: String
     /// True when image input comes from a companion vision file in the model's folder.
     public var companion: Bool?
+    /// True when the file couldn't be read, which is not the same as a file that says nothing.
+    public var unreadable: Bool?
     /// From the Hugging Face card saved when Mason downloaded the model.
     public var cardTask: String?
     public var cardTags: [String]?
@@ -34,7 +36,9 @@ public struct DeclaredAbilities: Codable, Equatable {
 
     /// Whether the model thinks before it answers; nil when nothing says.
     public var thinks: Bool? {
-        if let reasoningLevels { return reasoningLevels.contains { !["none", "off"].contains($0.lowercased()) } }
+        // llama.cpp sends an empty list for a model that thinks but has no levels to choose from (Gemma 4), so only a list
+        // with something in it is an answer.
+        if let reasoningLevels, !reasoningLevels.isEmpty { return reasoningLevels.contains { !["none", "off"].contains($0.lowercased()) } }
         return reasoning
     }
 }
@@ -55,11 +59,11 @@ public enum ModelAbilities {
 
     // MARK: reading declarations
 
-    /// What a Jinja chat template declares: tool calls when it refers to tools, reasoning when it has a thinking switch.
-    public static func template(_ text: String) -> (tools: Bool, reasoning: Bool) {
-        let tools = text.range(of: #"\btools\b|tool_calls|tool_call"#, options: .regularExpression) != nil
-        let reasoning = text.range(of: #"enable_thinking|reasoning_effort|\bthinking\b|<think>"#, options: .regularExpression) != nil
-        return (tools, reasoning)
+    /// What a Jinja chat template declares: tool calls when it writes them out (ToolTemplate), reasoning when it has a
+    /// thinking switch. `tools` is nil when it doesn't say.
+    public static func template(_ text: String) -> (tools: Bool?, reasoning: Bool) {
+        let reasoning = text.range(of: #"enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\]"#, options: .regularExpression) != nil
+        return (ToolTemplate.writesTools(text) ? true : nil, reasoning)
     }
 
     /// A Hugging Face model entry with gguf, pipeline_tag and tags expanded, before anything is downloaded.
@@ -67,8 +71,8 @@ public enum ModelAbilities {
         var declared = DeclaredAbilities(source: "Hugging Face")
         let tags = object["tags"] as? [String] ?? []
         if let gguf = object["gguf"] as? [String: Any] {
-            if let total = (gguf["total"] as? NSNumber)?.int64Value, total > 0 { declared.parameters = total }
-            if let context = (gguf["context_length"] as? NSNumber)?.intValue, context > 0 { declared.contextTrain = context }
+            declared.parameters = parameterCount((gguf["total"] as? NSNumber)?.doubleValue)
+            declared.contextTrain = contextLength(gguf["context_length"])
             declared.architecture = gguf["architecture"] as? String
             if let text = gguf["chat_template"] as? String, !text.isEmpty {
                 let said = template(text)
@@ -96,6 +100,17 @@ public enum ModelAbilities {
         return AbilityGroup(source: byHub, chips: chips.isEmpty ? [notDeclared] : chips)
     }
 
+    /// A number of parameters that a model can have; nil for anything else a header or a server says.
+    static func parameterCount(_ value: Double?) -> Int64? {
+        guard let value, value >= 1, value < 1e15 else { return nil }
+        return Int64(value)
+    }
+    /// A context size that a model can have, as large as the one read from a file may be.
+    static func contextLength(_ value: Any?) -> Int? {
+        guard let value = (value as? NSNumber)?.doubleValue, value >= 1 else { return nil }
+        return Int(min(value, Double(Int32.max)))
+    }
+
     /// llama.cpp's `GET /props` and `GET /v1/models`.
     public static func parseLlamaCpp(props: Data, models: Data?) -> DeclaredAbilities? {
         guard let object = try? JSONSerialization.jsonObject(with: props) as? [String: Any] else { return nil }
@@ -112,8 +127,8 @@ public enum ModelAbilities {
         if let text = object["chat_template"] as? String, !text.isEmpty { declared.reasoning = template(text).reasoning }
         if let models, let list = try? JSONSerialization.jsonObject(with: models) as? [String: Any],
            let first = (list["data"] as? [[String: Any]])?.first, let meta = first["meta"] as? [String: Any] {
-            declared.contextTrain = (meta["n_ctx_train"] as? NSNumber)?.intValue
-            declared.parameters = (meta["n_params"] as? NSNumber)?.int64Value
+            declared.contextTrain = contextLength(meta["n_ctx_train"])
+            declared.parameters = parameterCount((meta["n_params"] as? NSNumber)?.doubleValue)
         }
         return declared
     }
@@ -127,9 +142,9 @@ public enum ModelAbilities {
         declared.reasoning = capabilities.contains("thinking")
         if declared.reasoning == true { declared.reasoningLevels = ["on"] }
         if let info = object["model_info"] as? [String: Any] {
-            declared.parameters = (info["general.parameter_count"] as? NSNumber)?.int64Value
+            declared.parameters = parameterCount((info["general.parameter_count"] as? NSNumber)?.doubleValue)
             declared.architecture = info["general.architecture"] as? String
-            if let architecture = declared.architecture { declared.contextTrain = (info[architecture + ".context_length"] as? NSNumber)?.intValue }
+            if let architecture = declared.architecture { declared.contextTrain = contextLength(info[architecture + ".context_length"]) }
         }
         return declared
     }
@@ -141,7 +156,7 @@ public enum ModelAbilities {
         var declared = DeclaredAbilities(source: "LM Studio")
         if let type = item["type"] as? String { declared.vision = type == "vlm" }
         if let capabilities = item["capabilities"] as? [String] { declared.toolCalls = capabilities.contains("tool_use") }
-        declared.contextTrain = (item["max_context_length"] as? NSNumber)?.intValue
+        declared.contextTrain = contextLength(item["max_context_length"])
         declared.architecture = item["arch"] as? String
         return declared
     }
@@ -182,7 +197,16 @@ public enum ModelAbilities {
         declared.modelName = model.name
         // A projector beside the weights, or one folder up in a Hugging Face snapshot (run-fixes.md §4).
         if !model.transformers, model.role == .vision {
-            declared.vision = true; declared.companion = true
+            let reads = model.projector.map(ModelMemory.companion) ?? (vision: true, audio: false)
+            declared.vision = reads.vision; declared.companion = true
+            if reads.audio { declared.audio = true }
+        }
+        // The engine has read a file Mason couldn't: once it has run, its answer stands in for the file's.
+        if declared.unreadable == true, let said = cached(ModelRecords.key(file: model.path), home: home), said.source != "file", said.toolCalls != nil || said.reasoning != nil {
+            declared.unreadable = nil
+            declared.toolCalls = said.toolCalls; declared.reasoning = said.reasoning; declared.reasoningLevels = said.reasoningLevels
+            declared.contextTrain = said.contextTrain ?? declared.contextTrain
+            declared.vision = declared.vision ?? said.vision; declared.audio = declared.audio ?? said.audio
         }
         // The card saved at download, else the card fetched once for a Hugging Face cache folder (models--org--name).
         if let card = DownloadRecords.card(for: model.path, home: home) ?? model.repository.flatMap({ HubCards.cached($0, home: home) }) {
@@ -200,18 +224,23 @@ public enum ModelAbilities {
         headerLock.lock()
         if let known = headers[stamp] { headerLock.unlock(); return known }
         headerLock.unlock()
+        let declared = declared(ModelMemory.read(model))
+        // A file that couldn't be read just now is read again the next time.
+        if model.transformers || GgufFile.settled(model.path) { headerLock.lock(); headers[stamp] = declared; headerLock.unlock() }
+        return declared
+    }
+    /// What a file's own metadata declares, for one on this Mac and one on Hugging Face alike.
+    static func declared(_ profile: ModelMemoryProfile) -> DeclaredAbilities {
         var declared = DeclaredAbilities(source: "file")
-        let profile = ModelMemory.read(model)
         if !profile.architecture.isEmpty { declared.architecture = profile.architecture }
         if profile.contextDeclared { declared.contextTrain = profile.maxContext }
-        if let count = profile.parameterCount, count > 0 { declared.parameters = Int64(count) }
+        if let count = profile.parameterCount, count > 0 { declared.parameters = parameterCount(count) }
         // The template says whether the model takes tools and reasons, before it is ever started.
         if let text = profile.chatTemplate {
             let said = template(text)
             declared.toolCalls = said.tools
             declared.reasoning = said.reasoning
-        }
-        headerLock.lock(); headers[stamp] = declared; headerLock.unlock()
+        } else if profile.unknownReason == ModelMemory.unreadable { declared.unreadable = true }
         return declared
     }
     static let headerLock = NSLock()
@@ -284,7 +313,7 @@ public enum ModelAbilities {
         else if declared.reasoning == true { chips.append("Reasoning") }
         if let tokens = declared.contextTrain, tokens > 0 { chips.append(contextWords(tokens)) }
         if let count = declared.parameters, count > 0 { chips.append(parameterWords(count)) }
-        return chips.isEmpty ? [notDeclared] : chips
+        return chips.isEmpty ? [declared.unreadable == true ? AbilityMarks.unreadable : notDeclared] : chips
     }
 
     /// Format and housekeeping tags a card carries that say nothing about what the model is for.
@@ -350,8 +379,8 @@ public enum ModelAbilities {
             merged.video = server.video ?? merged.video
             // llama.cpp confirms what the template said, and its answer wins where they differ.
             merged.toolCalls = server.toolCalls ?? merged.toolCalls
-            merged.reasoningLevels = server.reasoningLevels ?? merged.reasoningLevels
-            if let levels = server.reasoningLevels { merged.reasoning = !levels.filter { !["none", "off"].contains($0.lowercased()) }.isEmpty }
+            if server.reasoningLevels?.isEmpty == false { merged.reasoningLevels = server.reasoningLevels }
+            if let levels = server.reasoningLevels, !levels.isEmpty { merged.reasoning = !levels.filter { !["none", "off"].contains($0.lowercased()) }.isEmpty }
             merged.contextTrain = server.contextTrain ?? merged.contextTrain
             merged.parameters = server.parameters ?? merged.parameters
             if server.vision != nil { merged.companion = server.vision == true ? merged.companion : nil }
@@ -366,7 +395,7 @@ public enum ModelAbilities {
     /// True when a model declares image input, by its server, its files or its card.
     public static func readsImages(server: DeclaredAbilities?, file: DeclaredAbilities?) -> Bool {
         if let said = server?.vision { return said }
-        if file?.vision == true { return true }
+        if let said = file?.vision { return said }
         return file.map { !cardChips($0).filter { $0 == "Reads images" }.isEmpty } ?? false
     }
 

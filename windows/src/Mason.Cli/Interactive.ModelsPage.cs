@@ -36,26 +36,26 @@ internal sealed partial class Interactive
     FitHistory? HistoryOf(LocalModel model, LaunchPreset setup, Reading reading) =>
         setup.Gpu ? FitHistory.Open(host, model, Library().LlamaServer, FitHistory.Device(reading.Sample), setup.Cache ?? new()) : null;
     /// <summary>The graphics memory a loaded model holds: measured while it loaded, else the estimate for its setup.</summary>
-    double HeldGiB(ServedModel live, Reading reading) => !live.OnGpu ? 0 : live.MemoryGiB
+    double HeldGiB(ServedModel live, Reading reading) => (live.OnGpu ? live.MemoryGiB : null)
         ?? ModelMemory.Assess(Tuned(live.Model, SetupOf(live), reading), null, SetupOf(live).Context).LowGiB ?? 0;
+    HeldMemory Held(ServedModel live, Reading reading) => new(HeldGiB(live, reading), live.Options?.Device ?? "", !live.OnGpu);
     /// <summary>The graphics reading as it will be when a model loads: the models that stay and other apps keep theirs.</summary>
     GpuSample? RoomFor(LocalModel model, Reading reading, bool alongside = false)
     {
         var loaded = Loaded;
-        if (loaded.Length == 0) return reading.Sample;
         var leaves = LoadedFile(model) ?? (alongside ? null : InUse);
-        return ModelsCard.Room(reading.Sample, loaded.Where(s => s.Id != leaves?.Id).Sum(s => HeldGiB(s, reading)), ModelsCard.Apps(reading.Sample, loaded.Sum(s => HeldGiB(s, reading))));
+        return ModelsCard.Room(model.Format == "GGUF" ? reading.Sample : EngineDevices.ForTransformers(reading.Sample), loaded.Select(s => Held(s, reading)).ToArray(),
+            loaded.Where(s => s.Id != leaves?.Id).Select(s => Held(s, reading)).ToArray(), reading.Profiles.GetValueOrDefault(model.Path));
     }
-    static double FreeSystemGiB() { var memory = GC.GetGCMemoryInfo(); return Math.Max(0, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes) / ModelsPage.GiB; }
     /// <summary>The file's sizes, each as it would sit wholly on the graphics card. The reading's sample is the room it loads into.</summary>
     ContextTile[] Tiles(LocalModel model, Reading reading, ModelRecord? record, params int[] also)
     {
         var whole = new LaunchPreset(0, true, new()); var tuned = Tuned(model, whole, reading); var history = HistoryOf(model, whole, reading);
-        return ModelsCard.Tiles(reading.Profiles.GetValueOrDefault(model.Path), tuned, reading.Sample, t => ModelsCard.Past(record, history, whole, t), model.Format == "GGUF", history, FreeSystemGiB(), also);
+        return ModelsCard.Tiles(reading.Profiles.GetValueOrDefault(model.Path), tuned, reading.Sample, t => ModelsCard.Past(record, history, whole, t), model.Format == "GGUF", history, reading.Sample?.SystemFreeGiB, also);
     }
     /// <summary>Where Mason puts a size of this file in the room the reading's sample describes.</summary>
     Placement PlaceFor(LocalModel model, Reading reading, int tokens, FitChoice choice) =>
-        ModelsCard.Place(reading.Profiles.GetValueOrDefault(model.Path), reading.Sample, tokens, choice, model.Format == "GGUF", HistoryOf(model, new(tokens, true, new()), reading), FreeSystemGiB(),
+        ModelsCard.Place(reading.Profiles.GetValueOrDefault(model.Path), reading.Sample, tokens, choice, model.Format == "GGUF", HistoryOf(model, new(tokens, true, new()), reading), reading.Sample?.SystemFreeGiB,
             ModelsCard.Past(RecordOf(model), HistoryOf(model, new(tokens, true, new()), reading), new(tokens, true, new()), tokens) == true);
 
     async Task<(FileRow[] Rows, Reading Reading)> FileRows()
@@ -72,7 +72,7 @@ internal sealed partial class Interactive
                 : !Startable(m) ? "Load it in the desktop app." : ModelCompatibility.Pick(m, facts, settings.LlamaServer, managed) is { CanPick: false } pick ? pick.Text : null;
             ContextTile[] tiles = m.Launchable ? Tiles(m, room, record) : [];
             var setup = LoadedFile(m) is { } live ? SetupOf(live) : StartSetup(m, room);
-            return new FileRow(m, about.Merged, about.Specialty, record, ModelsCard.ReadsImages(about.Merged, memory?.ProjectorBytes > 0), setup, tiles, cant);
+            return new FileRow(m, about.Merged, about.Specialty, record, ModelsCard.ReadsImages(about.Merged, memory?.ReaderSees == true), setup, tiles, cant);
         }).ToArray());
         return (rows, reading);
     }
@@ -91,16 +91,16 @@ internal sealed partial class Interactive
             var memory = reading.Profiles.GetValueOrDefault(live.Model.Path); var room = RoomFor(live.Model, reading); var view = ModelsCard.View(memory, room, setup, HistoryOf(live.Model, setup, reading));
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
                 + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
-            Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, ModelServing.Projector(live.Model.Path) != null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
+            Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, memory?.ReaderSees == true).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
             if (ModelLadder.PrecisionWarning(live.Model) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
-            double held = HeldGiB(live, reading), total = ModelsCard.TotalGiB(reading.Sample);
-            Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsCard.CodingLine(setup.Context, row.Record).Text, ModelsCard.PlacementLine(setup, ModelsCard.CardName(reading.Sample), view.SystemGiB, memory?.Blocks ?? 0, view.Known).Text,
-                ModelsCard.MemoryLine(setup, live.OnGpu && held > 0 ? held : view.NeedGiB, total, double.MaxValue, view.AtLeast).Text)));
+            double held = HeldGiB(live, reading), total = live.OnGpu ? ModelsCard.TotalGiB(room) : room?.SystemTotalGiB ?? 0; bool shared = live.OnGpu && ModelsCard.Shared(room); var chip = ModelsCard.CardName(room);
+            Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsCard.CodingLine(setup.Context, row.Record).Text, ModelsCard.PlacementLine(setup, chip, view.SystemGiB, memory?.Blocks ?? 0, view.Known, shared: shared, noGraphics: ModelsCard.NoGraphics(room)).Text,
+                ModelsCard.MemoryLine(setup, live.OnGpu && held > 0 ? held : view.NeedGiB, total, double.MaxValue, view.AtLeast, shared, ModelsCard.InAll(view)).Text)));
             if (total > 0 && live.OnGpu)
             {
-                var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held);
+                var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held, setup.Context);
                 var others = Loaded.Where(s => s.Id != live.Id).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s, reading))).ToArray();
-                if (ModelsCard.Sentence(new(total, ModelsCard.Apps(reading.Sample, Loaded.Sum(s => HeldGiB(s, reading))), model, window, others), null, view.SystemGiB) is { Length: > 0 } says) Term.Line(Term.Paint(Term.Dim, "  " + says));
+                if (ModelsCard.Sentence(new(total, ModelsCard.AppsGiB(room), model, window, others), null, view.SystemGiB, shared ? chip : "") is { Length: > 0 } says) Term.Line(Term.Paint(Term.Dim, "  " + says));
             }
         }
         else if (profile is { } connected) Term.Line("  " + Term.Paint(Term.Green, "● In use") + "  " + Term.Paint(Term.Bold, connected.DisplayName) + Term.Paint(Term.Dim, "  connected at " + connected.Endpoint));

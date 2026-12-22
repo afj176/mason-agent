@@ -2517,7 +2517,7 @@ final class GenerationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: home) }
         let coder = ModelEndpoint(url: "http://127.0.0.1:8080/", model: "coder"), other = ModelEndpoint(url: "http://127.0.0.1:8080/", model: "other")
         XCTAssertThrowsError(try Generation.command("", endpoint: nil, home: home))
-        XCTAssertTrue(try Generation.command("", endpoint: coder, home: home).contains("temperature  ·  the server's default"))
+        XCTAssertTrue(try Generation.command("", endpoint: coder, home: home).contains("temperature  ·  Model default"))
         XCTAssertEqual(try Generation.command("temperature 0.2", endpoint: coder, home: home), "Temperature is 0.2 for coder.")
         XCTAssertEqual(try Generation.command("top-k 40", endpoint: coder, home: home), "Top K is 40 for coder.")
         XCTAssertEqual(try Generation.command("seed 7", endpoint: other, home: home), "Seed is 7 for other.")
@@ -2526,7 +2526,7 @@ final class GenerationTests: XCTestCase {
             XCTAssertThrowsError(try Generation.command(wrong, endpoint: coder, home: home), wrong)
         }
         let shown = try Generation.command("", endpoint: coder, home: home)
-        XCTAssertTrue(shown.contains("temperature  ·  0.2") && shown.contains("top_k  ·  40") && shown.contains("seed  ·  the server's default"), shown)
+        XCTAssertTrue(shown.contains("temperature  ·  0.2") && shown.contains("top_k  ·  40") && shown.contains("seed  ·  Model default"), shown)
         // What goes in a request: only what was set, for this connection, with whole numbers as whole numbers.
         let body = Generation.body(for: coder, home: home)
         XCTAssertEqual(body.keys.sorted(), ["temperature", "top_k"])

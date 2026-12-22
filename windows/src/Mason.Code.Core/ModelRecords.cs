@@ -148,7 +148,7 @@ public static class ModelRecords
     public static ModelRecord? Find(string dataRoot, string key) => Load(dataRoot).Models.GetValueOrDefault(key);
     public static string Serialize(ModelRecordFile file) => JsonSerializer.Serialize(file, Options);
 
-    internal static void WriteAtomic(string path, string text)
+    public static void WriteAtomic(string path, string text)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

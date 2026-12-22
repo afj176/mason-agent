@@ -7,15 +7,20 @@
 #include <chrono>
 #include <future>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <thread>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/prctl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "engine_devices.hpp"
+#include "model_card.hpp"
 #include "model_memory.hpp"
 #include "shell.hpp"
 
@@ -248,7 +253,7 @@ bool in_folder(const LocalModel& model, const fs::path& folder) {
 }
 
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
-    static const std::regex part(R"(-(\d{5})-of-\d{5}\.gguf$)", std::regex::icase);
+    static const std::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once
     // The first folder that holds a file names it; a folder inside another doesn't list it again.
     for (const auto& [kind, source, root] : folders) {
@@ -283,6 +288,11 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             const auto size = fs::file_size(real, ignored);
             // A split model counts all its parts.
             model.bytes = ignored ? 0 : std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file));
+            if (std::smatch split; model.problem.empty() && std::regex_search(name, split, part)) {
+                const size_t parts = gguf_parts(file).size(), wanted = static_cast<size_t>(std::stoi(split[2].str()));
+                if (parts < wanted) model.problem = "Needs local files: " + std::to_string(parts) + " of " + std::to_string(wanted) + " shards are present.";
+            }
+            if (model.problem.empty()) model.problem = gguf::incomplete(file);
             if (model.problem.empty() && model.bytes <= 1'000'000) model.problem = "The file is too small to be a model. It may be cut short.";
             found.emplace(real.string(), model);
         }
@@ -298,56 +308,72 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
 
 // ---- memory ----------------------------------------------------------------------------------------------------
 
-std::string program_output(const std::vector<std::string>& arguments) {
+std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit, bool errors, const CancelToken& cancel) {
+    if (arguments.empty()) return "";
+    std::vector<char*> argv;
+    for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+    const bool timed = limit.count() > 0;
     int ends[2];
-    if (pipe(ends) != 0) return "";
+    if (pipe2(ends, O_CLOEXEC) != 0) return "";
     const pid_t child = fork();
     if (child == 0) {
+        if (timed) {
+            // A group of its own, so that whatever it starts is stopped with it; and it never outlives Mason.
+            setpgid(0, 0);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            const int nothing = open("/dev/null", O_RDWR);
+            if (nothing >= 0) { dup2(nothing, 0); if (!errors) dup2(nothing, 2); }
+        }
         dup2(ends[1], 1);
-        close(ends[0]); close(ends[1]);
-        std::vector<char*> argv;
-        for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
-        argv.push_back(nullptr);
+        if (errors) dup2(ends[1], 2);
         execvp(argv[0], argv.data());
         _exit(127);
     }
     close(ends[1]);
     std::string output;
-    char buffer[1024];
-    ssize_t count;
-    while ((count = read(ends[0], buffer, sizeof buffer)) > 0) output.append(buffer, static_cast<size_t>(count));
+    char buffer[4096];
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    bool finished = child >= 0 && !timed;
+    // A timed program is asked for more only while there is time; one without a limit is read to its end.
+    while (child >= 0) {
+        if (timed) {
+            if (std::chrono::steady_clock::now() >= deadline || is_cancelled(cancel)) break;
+            pollfd waiting = {ends[0], POLLIN, 0};
+            if (poll(&waiting, 1, 100) <= 0) continue;
+        }
+        const ssize_t count = read(ends[0], buffer, sizeof buffer);
+        if (count <= 0) { finished = true; break; }
+        if (!timed || output.size() < 1024 * 1024) output.append(buffer, static_cast<size_t>(count));
+    }
     close(ends[0]);
+    if (child < 0) return "";
     int status = 0;
-    if (child < 0 || waitpid(child, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return "";
+    if (timed) {
+        // It has closed its output: it is given the rest of its time to end.
+        pid_t ended = 0;
+        while (finished && (ended = waitpid(child, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (ended == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? output : "";
+        kill(-child, SIGKILL);
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        return "";
+    }
+    if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return "";
     return output;
 }
 
-namespace {
-
-std::string capture(const std::vector<std::string>& arguments) { return program_output(arguments); }
-
-/// Free video memory on the NVIDIA GPU with the most, in bytes, or 0 when there is no such GPU.
-int64_t nvidia_free_bytes() {
-    static const int64_t cached = [] {
-        int64_t best = 0;
-        for (const std::string& line : split(capture({"nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"}), '\n', false)) {
-            try { best = std::max<int64_t>(best, std::stoll(trim(line)) * 1048576LL); } catch (const std::exception&) {}
-        }
-        return best;
-    }();
-    return cached;
-}
-
-}  // namespace
-
 int64_t memory_budget_bytes() {
-    if (const int64_t video = nvidia_free_bytes(); video > 0) return static_cast<int64_t>(video * 0.85);
-    struct sysinfo info {};
-    if (sysinfo(&info) != 0) return 8LL << 30;
-    return static_cast<int64_t>(static_cast<double>(info.totalram) * info.mem_unit * 0.5);
+    // The one reading of where models run (read_memory), so a suggestion agrees with every page.
+    const MemoryReading reading = recent_memory(std::chrono::seconds(60));
+    if (!reading.usable()) return 8LL << 30;
+    return static_cast<int64_t>(reading.gpu ? reading.free_bytes * 0.85 : reading.total_bytes * 0.5);
 }
 
-std::string memory_budget_source() { return nvidia_free_bytes() > 0 ? "free video memory" : "system memory"; }
+std::string memory_budget_source() {
+    const MemoryReading reading = recent_memory(std::chrono::seconds(60));
+    return !reading.gpu ? "system memory" : reading.shared ? "free shared memory" : "free video memory";
+}
 int64_t memory_needed_bytes(int64_t weights) { return static_cast<int64_t>(weights * 1.15) + 1'610'612'736LL; }
 bool memory_fits(int64_t weights) { return memory_needed_bytes(weights) <= memory_budget_bytes(); }
 
@@ -408,13 +434,59 @@ int build_of(const std::string& runtime) {
     return folder.empty() ? 0 : build_number(folder.filename().string());
 }
 
+namespace {
+/// The part of a ggml library's name that says which backend it is ("libggml-vulkan.so.0" → "vulkan"), or empty for
+/// the ones every build has.
+std::string backend_library(const std::string& file) {
+    if (!starts_with(file, "libggml-") || file.find(".so") == std::string::npos) return "";
+    const std::string name = file.substr(8, file.find(".so") - 8);
+    return starts_with(name, "cpu") || name == "base" || name == "blas" || name == "rpc" ? "" : name;
+}
+std::string backend_words(const std::string& library) {
+    if (library.empty()) return "CPU";
+    if (library == "vulkan") return "Vulkan";
+    std::string name = library;
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return name;
+}
+}  // namespace
+
 std::string backend_of(const std::string& runtime) {
-    const fs::path folder = build_folder_of(runtime);
+    if (runtime.empty()) return "CPU";
     std::error_code failure;
-    for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !folder.empty() && !failure && it != end; it.increment(failure)) {
-        if (starts_with(it->path().filename().string(), "libggml-vulkan")) return "Vulkan";
+    if (const fs::path folder = build_folder_of(runtime); !folder.empty()) {
+        for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) {
+            if (const std::string library = backend_library(it->path().filename().string()); !library.empty()) return backend_words(library);
+        }
+        return "CPU";
     }
-    return "CPU";
+    // The user's own build: its libraries lie beside it or in ../lib, or it is linked in one piece and names them inside.
+    const fs::path server = fs::weakly_canonical(runtime, failure);
+    static std::mutex lock;
+    static std::map<std::string, std::string> known;
+    const auto size = fs::file_size(server, failure);
+    const std::string key = server.string() + "|" + std::to_string(failure ? 0 : size);
+    std::lock_guard<std::mutex> guard(lock);
+    if (const auto found = known.find(key); found != known.end()) return found->second;
+    bool libraries = false;
+    for (const fs::path& place : {server.parent_path(), server.parent_path().parent_path() / "lib", server.parent_path().parent_path() / "lib64"}) {
+        std::error_code missing;
+        for (fs::directory_iterator it(place, missing), end; !missing && it != end; it.increment(missing)) {
+            const std::string file = it->path().filename().string();
+            libraries = libraries || starts_with(file, "libggml");
+            if (const std::string library = backend_library(file); !library.empty()) return known[key] = backend_words(library);
+        }
+    }
+    if (!libraries && !failure && size < 512ull * 1024 * 1024) {
+        try {
+            const std::string bytes = read_file(server);
+            for (const char* name : {"vulkan", "cuda", "hip", "sycl"}) {
+                if (bytes.find(std::string("ggml_backend_") + name) != std::string::npos || bytes.find(std::string("ggml_") + name + ":") != std::string::npos) return known[key] = backend_words(name);
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    return known[key] = "CPU";
 }
 
 std::string find() {
@@ -432,22 +504,26 @@ std::string find() {
     return "";
 }
 
-std::string asset_suffix() {
+bool vulkan_loader() {
+    std::error_code failure;
+    for (const char* library : {"/usr/lib/x86_64-linux-gnu/libvulkan.so.1", "/usr/lib/aarch64-linux-gnu/libvulkan.so.1", "/usr/lib64/libvulkan.so.1", "/usr/lib/libvulkan.so.1"}) {
+        if (fs::exists(library, failure)) return true;
+    }
+    return false;
+}
+
+std::string asset_suffix(bool vulkan) {
 #if defined(__aarch64__)
     const std::string arch = "arm64";
 #else
     const std::string arch = "x64";
 #endif
     std::error_code failure;
-    bool vulkan = false;
-    for (const char* library : {"/usr/lib/x86_64-linux-gnu/libvulkan.so.1", "/usr/lib/aarch64-linux-gnu/libvulkan.so.1", "/usr/lib64/libvulkan.so.1", "/usr/lib/libvulkan.so.1"}) {
-        vulkan = vulkan || fs::exists(library, failure);
-    }
-    bool gpu = false;
+    bool gpu = vulkan;
     for (fs::directory_iterator it("/dev/dri", failure), end; !failure && it != end; it.increment(failure)) {
         gpu = gpu || starts_with(it->path().filename().string(), "renderD");
     }
-    return std::string("bin-ubuntu-") + (vulkan && gpu ? "vulkan-" : "") + arch + ".tar.gz";
+    return std::string("bin-ubuntu-") + (gpu && (vulkan || vulkan_loader()) ? "vulkan-" : "") + arch + ".tar.gz";
 }
 
 namespace {
@@ -509,8 +585,8 @@ Release resolve_release(const std::string& suffix, const std::function<std::stri
     throw Error("llama.cpp " + version + " points to " + tag + ", but it has no verified " + suffix + " download.");
 }
 
-Release latest(const CancelToken& cancel) {
-    return resolve_release(asset_suffix(), [&](const std::string& url, int64_t size) {
+Release latest(const CancelToken& cancel, bool vulkan) {
+    return resolve_release(asset_suffix(vulkan), [&](const std::string& url, int64_t size) {
         if (size == 0) {
             const HttpResponse response = http_get(url, {"Accept: application/vnd.github+json"}, 30, cancel);
             if (response.status != 200) throw Error("GitHub did not return the llama.cpp release (HTTP " + std::to_string(response.status) + ").");
@@ -546,9 +622,17 @@ bool folder_in_use(const fs::path& folder) {
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
     if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
     fs::create_directories(managed_folder());
-    // The build already here is used as it is.
-    if (const fs::path existing = managed_folder() / release.tag; !folder_in_use(existing)) {
-        if (const std::string server = server_in(existing); !server.empty()) return server;
+    // The build already here is used as it is. A release has one build for each backend under the same tag: the CPU one
+    // is not the Vulkan one, and keeps its folder while this gets a fresh one.
+    const bool vulkan = release.asset.find("vulkan") != std::string::npos;
+    const auto other_backend = [&](const fs::path& folder) {
+        const std::string server = server_in(folder);
+        return !server.empty() && vulkan && backend_of(server) != "Vulkan";
+    };
+    for (const fs::path& existing : managed_builds()) {
+        if (existing.filename() != release.tag && !(vulkan && starts_with(existing.filename().string(), release.tag + "-"))) continue;
+        if (folder_in_use(existing) && existing.filename() == release.tag) continue;
+        if (const std::string server = server_in(existing); !server.empty() && !other_backend(existing)) return server;
     }
     const fs::path archive = managed_folder() / (release.asset + ".partial");
     struct Cleanup {
@@ -561,11 +645,11 @@ std::string install(const Release& release, const std::function<void(const std::
     // A loaded build is never deleted: when its folder is in use, the new one gets a fresh name beside it.
     fs::path target = managed_folder() / release.tag;
     std::error_code failure;
-    for (int attempt = 2; fs::exists(target, failure) && folder_in_use(target) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
+    for (int attempt = 2; fs::exists(target, failure) && (folder_in_use(target) || other_backend(target)) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
     fs::remove_all(target, failure);
     fs::create_directories(target);
     if (progress) progress("Unpacking " + release.asset);
-    capture({"tar", "-xzf", archive.string(), "-C", target.string()});
+    program_output({"tar", "-xzf", archive.string(), "-C", target.string()});
     const std::string server = server_in(target);
     if (server.empty()) {
         fs::remove_all(target, failure);
@@ -828,22 +912,32 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::optional<ModelRecord> record = records::find(key);
         // The best fit, placed as the Models card places it: wholly on the card when it fits, else as many layers as fit.
         const MemoryProfile profile = read_profile(model);
-        const MemoryReading free = recent_memory(std::chrono::seconds(30));
-        const sizes::BestFit best = sizes::best_fit(profile, free, record ? &*record : nullptr);
+        const MemoryReading free = model_card::room_for({recent_memory(std::chrono::seconds(30)), {}, {}}, model, profile, runtime, record ? &*record : nullptr).memory;
+        const auto under = [&](const CachePlan& plan) { return model_card::under(model, profile, {0, false, plan}, runtime, free); };
+        const sizes::BestFit best = sizes::best_fit(under({}), free, record ? &*record : nullptr);
         context = best.context;
         if (!cpu_only) {
-            const sizes::Placement placed = sizes::place(context, sizes::Answer::SystemMemory, [&](const CachePlan& plan) { return configured(profile, plan); }, free, record ? &*record : nullptr, !model.transformers);
+            const sizes::Placement placed = sizes::place(context, sizes::Answer::SystemMemory, under, free, record ? &*record : nullptr, !model.transformers);
             cpu_only = placed.cpu;
             if (cache.kv == "f16" && cache.layers == -1) cache = placed.cache;
         }
     }
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
-    const MemoryReading before = recent_memory(std::chrono::seconds(2));
+    // The engine is always told which chip: the one the reading chose for this model.
+    MemoryReading before = recent_memory(std::chrono::seconds(2));
+    {
+        const std::optional<ModelRecord> record = records::find(key);
+        before = model_card::room_for({before, {}, {}}, model, read_profile(model), runtime, record ? &*record : nullptr).memory;
+    }
+    // An engine that was asked and has no chip to use runs it on the processor whatever was typed, and the start is
+    // kept as one.
+    if (!model.transformers && !before.gpu && before.engine != MemoryReading::Engine::Unasked) cpu_only = true;
+    const std::string devices = cpu_only || model.transformers ? "" : before.devices;
     if (cpu_only || model.transformers) cache = {};
     std::unique_ptr<ModelServer> server;
     int failed_at = 0;
     while (!server) try {
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache);
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices);
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& error) {
@@ -881,10 +975,11 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     // The memory it took is measured after the model is ready, off the start path: the record is written when
     // nvidia-smi answers, and the model is in use meanwhile.
     const auto history = fit_file(model, runtime, before, cache, server->cpu_only);
-    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !server->cpu_only, before, history] {
+    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !before.shared && !server->cpu_only, before, history] {
         std::optional<double> used;
         if (measure) {
-            const MemoryReading after = read_memory();
+            // On a chip that shares the computer's memory, what every other app does would be counted too.
+            const MemoryReading after = devices::on(read_memory(), before.devices);
             if (after.gpu && after.device == before.device && after.total_bytes == before.total_bytes && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
         }
         try {
@@ -896,13 +991,25 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     return server;
 }
 
-std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only) {
-    return {runtime, "-m", model, "--host", "127.0.0.1", "--port", std::to_string(port), "--alias", alias, "-c", std::to_string(context), "--jinja", "-ngl", cpu_only ? "0" : "999",
+int load_minutes(int64_t bytes) {
+    constexpr int64_t kPerMinute = 5LL << 30;
+    return 5 + static_cast<int>((std::max<int64_t>(0, bytes) + kPerMinute - 1) / kPerMinute);
+}
+
+std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only, const std::string& devices) {
+    std::vector<std::string> arguments = {runtime, "-m", model, "--host", "127.0.0.1", "--port", std::to_string(port), "--alias", alias, "-c", std::to_string(context), "--parallel", "1", "--jinja", "-ngl", cpu_only ? "0" : "999",
             "-b", std::to_string(kPromptBatch), "-ub", std::to_string(cpu_only ? kCpuMicrobatch : kGpuMicrobatch), "--cache-reuse", std::to_string(kCacheReuse)};
+    // One request at a time, as the memory it needs is worked out. The engine runs the model where Mason says it does,
+    // never on another chip it also sees.
+    if (cpu_only) arguments.insert(arguments.end(), {"--device", "none"});
+    else if (!devices.empty()) arguments.insert(arguments.end(), {"--device", devices});
+    if (!cpu_only && !devices.empty() && devices.find(',') == std::string::npos) arguments.insert(arguments.end(), {"--split-mode", "none"});
+    return arguments;
 }
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                        const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache) {
+                                                        const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache,
+                                                        const std::string& devices) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -924,8 +1031,9 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->log = folder / (alias + ".log");
     // Prompt batch 2048 and microbatch 1024 on the GPU (512 on the CPU) read prompts fast; the fit estimate allows for
     // their compute buffer. --cache-reuse lets a prompt that differs only in a moved chunk keep its cache.
-    std::vector<std::string> arguments = launch_arguments(runtime, model.path, port, alias, tokens, cpu_only);
+    std::vector<std::string> arguments = launch_arguments(runtime, model.path, port, alias, tokens, cpu_only, devices);
     server->cache = cache;
+    server->devices = devices;
     cache.apply(arguments);
     if (const std::string projector = model.projector(); model.role() == "vision" && !projector.empty()) arguments.insert(arguments.end(), {"--mmproj", projector});
     server->pid_ = shell::spawn_owned(arguments, server->log);
@@ -941,13 +1049,15 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
         if (!architecture.empty()) throw RuntimeTooOld(architecture, runtime);
         throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
     };
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    const int minutes = load_minutes(gguf_total_bytes(model.path));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(minutes);
+    const std::string late = model.name + " did not finish loading in " + std::to_string(minutes) + " minutes.";
     // 1. The port Mason gave it is listening. The server is Mason's own child with Mason's alias, so there is no model
     // list to wait for: a cheap connect every 75 ms, then /health (docs/design/harness-speed.md §9).
     while (true) {
         if (is_cancelled(cancel)) throw Cancelled();  // the server stops when `server` is destroyed
         if (!raw->running()) stopped();
-        if (std::chrono::steady_clock::now() >= deadline) throw Error(model.name + " did not finish loading in five minutes. Log: " + raw->log.string());
+        if (std::chrono::steady_clock::now() >= deadline) throw Error(late + " Log: " + raw->log.string());
         if (port_listening(port, 50)) break;
         if (progress) progress(last_lines(raw->log, 1));
         std::this_thread::sleep_for(std::chrono::milliseconds(kReadyPollMs));
@@ -962,6 +1072,8 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
         throw;
     } catch (const Error& error) {
         if (!raw->running()) stopped();
+        // The alias it answers to means nothing to a person.
+        if (std::chrono::steady_clock::now() >= deadline) throw Error(late + " Log: " + raw->log.string());
         throw;
     }
     if (stage) stage(3);
@@ -1103,7 +1215,9 @@ std::string python() {
 
 std::string device(bool cpu_only) {
     if (cpu_only) return "cpu";
-    return executable("/usr/bin/nvidia-smi") || executable("/usr/local/bin/nvidia-smi") ? "cuda" : "cpu";
+    // The same reading the pages show for these models.
+    const MemoryReading reading = recent_memory(std::chrono::seconds(30));
+    return (reading.python ? reading.python->gpu : reading.gpu) ? "cuda" : "cpu";
 }
 
 bool is_model_folder(const fs::path& folder) {
@@ -1171,7 +1285,7 @@ std::string check(const LocalModel& model, bool cpu_only, const CancelToken& can
 }  // namespace transformers
 
 /// Serves a folder of Transformers weights with the Python program that ships with Mason. Loading large weights can
-/// take minutes, so this waits up to fifteen.
+/// take minutes, so this waits fifteen, or longer for a large model.
 std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                              const std::function<void(int)>& stage) {
     const fs::path scripts = transformers::script_folder();
@@ -1196,7 +1310,8 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
     server->log = folder / (alias + ".log");
     server->pid_ = shell::spawn_owned(transformers::command(model, program, scripts, alias, transformers::device(cpu_only), port, server->context, manifest), server->log);
     if (stage) stage(1);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+    const int minutes = std::max(15, load_minutes(model.bytes));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(minutes);
     while (std::chrono::steady_clock::now() < deadline) {
         if (is_cancelled(cancel)) throw Cancelled();  // the server stops when `server` is destroyed
         const transformers::Status found = transformers::read_status(manifest);
@@ -1212,7 +1327,7 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
         if (progress) progress(found.text);
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
     }
-    throw Error(model.name + " did not finish loading in fifteen minutes. Log: " + server->log.string());
+    throw Error(model.name + " did not finish loading in " + std::to_string(minutes) + " minutes. Log: " + server->log.string());
 }
 
 ModelServer::~ModelServer() { stop(); }
@@ -1494,8 +1609,11 @@ std::vector<HubBuild> hub_builds(const json& siblings) {
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
         if (!std::regex_match(hash, std::regex("[a-f0-9]{64}"))) continue;
-        const int64_t size = file["lfs"].value("size", file.value("size", int64_t{0}));
-        if (size <= 0) continue;
+        // A size no file has (none, below zero, over 100 TB) is not a file to offer, and would not add up.
+        const json& given = file["lfs"].contains("size") ? file["lfs"]["size"] : file.contains("size") ? file["size"] : file;
+        const double said = given.is_number() ? given.get<double>() : 0;
+        if (!(said >= 1 && said <= 1e14)) continue;
+        const int64_t size = static_cast<int64_t>(said);
         std::smatch part;
         if (std::regex_match(name, part, split_part)) {
             const std::string stem = part[1].str() + "|" + part[3].str();

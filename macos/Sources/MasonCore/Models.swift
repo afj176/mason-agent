@@ -2,6 +2,11 @@ import Foundation
 #if os(macOS)
 import Darwin
 #endif
+#if canImport(Metal)
+import Metal
+// A command line tool gets a default Metal device only when CoreGraphics is linked.
+import CoreGraphics
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -13,6 +18,8 @@ public struct LocalModel: Equatable, Identifiable {
     public static let draftExplanation = "This draft model needs a matching main model for speculative decoding. Mason can't run it on its own."
     private let requiresTargetModel: Bool
     private let notChat: Bool
+    /// Why a file that was cut off, or has parts missing, can't be loaded; nil for a whole one.
+    public let incomplete: String?
     public let name: String
     public let path: String
     public let bytes: Int64
@@ -27,6 +34,7 @@ public struct LocalModel: Equatable, Identifiable {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
         let header = transformers ? nil : ModelMemory.ggufProfile(at: path)
         requiresTargetModel = header?.requiresTargetModel == true
+        incomplete = transformers ? nil : GgufFile.incomplete(path)
         // A header that names another kind of network, or a file too small to hold any weights.
         notChat = header?.notChat == true || (!transformers && bytes > 0 && bytes <= 1_000_000)
     }
@@ -52,9 +60,10 @@ public struct LocalModel: Equatable, Identifiable {
     /// What the agent can do with this file, in plain words. Every file is listed with one of these; none are hidden.
     public var verdict: String {
         if transformers { return "Transformers weights · runs through Python with PyTorch" }
+        if let incomplete { return incomplete }
         switch role {
         case .coding: return "Runs in llama.cpp as a chat model"
-        case .vision: return "Runs in llama.cpp and reads images with its companion file"
+        case .vision: return "Runs in llama.cpp and reads \(projector.map { ModelMemory.companion($0).vision } == false ? "audio" : "images") with its companion file"
         case .projector: return "Vision companion file · loaded with the chat model beside it"
         case .draft: return Self.draftExplanation
         case .embeddings: return "Turns text into numbers for search. It can't chat or write code, so Mason doesn't run it."
@@ -65,7 +74,7 @@ public struct LocalModel: Equatable, Identifiable {
     /// Why Mason can't run this file by itself; nil for a model it can.
     public var cannotRun: String? {
         if startable { return nil }
-        return role == .projector ? "Lets the model beside it read images. Mason loads it with that model." : verdict
+        return incomplete ?? (role == .projector ? "Lets the model beside it read images. Mason loads it with that model." : verdict)
     }
     /// The name without its quantisation, which is shown beside it.
     public var displayName: String {
@@ -73,7 +82,7 @@ public struct LocalModel: Equatable, Identifiable {
         let trimmed = (name[..<range.lowerBound] + name[range.upperBound...].drop { "-_. ".contains($0) }).trimmingCharacters(in: CharacterSet(charactersIn: "-_. "))
         return trimmed.isEmpty ? name : trimmed
     }
-    public var startable: Bool { role == .coding || role == .vision }
+    public var startable: Bool { incomplete == nil && (role == .coding || role == .vision) }
     public var size: String { ByteText.size(bytes) }
 
     /// The Hugging Face repository the files came from, when that is known: a Mason download (Models/org--name) or
@@ -184,11 +193,18 @@ public enum ModelLibrary {
         if let known = scanned[key] { scanLock.unlock(); return known }
         scanLock.unlock()
         guard let made = make() else { return nil }
-        scanLock.lock(); scanned[key] = made; scanLock.unlock()
+        if made.transformers || GgufFile.settled(made.path) { scanLock.lock(); scanned[key] = made; scanLock.unlock() }
         return made
     }
     static func fileKey(_ path: String, _ attributes: [FileAttributeKey: Any]?) -> String {
         "\(path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+
+    /// The same for a model in several parts, so one that arrives later is seen.
+    static func partsKey(_ file: URL) -> String {
+        ModelMemory.parts(of: file).map { part in
+            fileKey(part.path, try? FileManager.default.attributesOfItem(atPath: part.resolvingSymlinksInPath().path))
+        }.joined(separator: "|")
     }
 
     /// The models in the folders: one walk of each folder finds GGUF files and Transformers folders, and a file seen
@@ -206,7 +222,7 @@ public enum ModelLibrary {
                     let real = file.resolvingSymlinksInPath()
                     let attributes = try? FileManager.default.attributesOfItem(atPath: real.path)
                     guard let size = attributes?[.size] as? NSNumber, size.int64Value > 0 else { continue }
-                    let model = remembered(fileKey(file.path, attributes) + "|" + name) {
+                    let model = remembered(partsKey(file) + "|" + name) {
                         let parts = ModelMemory.parts(of: file)
                         let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
                         var made = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
@@ -257,14 +273,58 @@ extension ModelLibrary {
     }
 }
 
+/// This Mac's memory as a model sees it, read in one place so every screen and command uses the same numbers.
+public struct MacMemory: Equatable {
+    public var physical: Int64
+    /// The most Metal lets a model keep in this Mac's shared memory; nil without Metal.
+    public var metalLimit: Int64?
+    /// What macOS can hand out now; nil when that can't be read.
+    public var available: Int64?
+    /// The engine runs on the processor (an Intel Mac), so a model uses system memory and no graphics.
+    public var processor: Bool
+    public init(physical: Int64, metalLimit: Int64? = nil, available: Int64? = nil, processor: Bool = false) {
+        self.physical = physical; self.metalLimit = metalLimit; self.available = available; self.processor = processor
+    }
+
+    /// What models may use with nothing else open.
+    public var ceiling: Int64 { processor ? physical : MemoryFit.budget(physical: UInt64(physical), limit: metalLimit.map { UInt64($0) }, available: nil) }
+    /// What models may use now.
+    public var free: Int64 { min(ceiling, available ?? ceiling) }
+    /// What the processor may use now, which Metal's limit doesn't hold back.
+    public var systemFree: Int64 { min(physical, available ?? physical) }
+
+    /// Reads this Mac. Tests set their own.
+    public static var read: () -> MacMemory = {
+        MacMemory(physical: Int64(ProcessInfo.processInfo.physicalMemory), metalLimit: MacMemory.metal,
+                  available: MemoryFit.availableMemory().map { Int64(clamping: $0) }, processor: LlamaRuntime.runsOnProcessor)
+    }
+
+    /// Metal's recommendedMaxWorkingSetSize, read once. It is about three quarters of a larger Mac's memory, and follows
+    /// iogpu.wired_limit_mb when the user raised that. A graphics card with its own memory doesn't count: the engine
+    /// for those Macs runs on the processor.
+    private static let metal: Int64? = {
+        #if canImport(Metal)
+        guard let device = MTLCreateSystemDefaultDevice() ?? MTLCopyAllDevices().first, device.hasUnifiedMemory, device.recommendedMaxWorkingSetSize > 0 else { return nil }
+        return Int64(clamping: device.recommendedMaxWorkingSetSize)
+        #else
+        return nil
+        #endif
+    }()
+}
+
 public enum MemoryFit {
-    /// Memory a model may use. Apple silicon shares memory between CPU and GPU, so this is a share of physical memory.
-    static func budget(physical: UInt64, available: UInt64?) -> Int64 {
-        let ceiling = UInt64(Double(physical) * 0.6)
+    /// Memory a model may use. Apple silicon shares memory between CPU and GPU: Metal says how much of it a model may
+    /// keep, and without Metal it is 60% of physical memory.
+    static func budget(physical: UInt64, limit: UInt64? = nil, available: UInt64?) -> Int64 {
+        let ceiling = min(physical, limit ?? UInt64(Double(physical) * 0.6))
         return Int64(min(ceiling, available ?? ceiling))
     }
 
-    // Count free and reclaimable inactive pages once. Never add a separate GPU pool on Apple silicon.
+    /// The pages macOS hands out on request: free, inactive and purgeable. free_count already holds the speculative
+    /// ones (vm_stat takes them off again to print them), so adding them would count them twice. Never add a separate
+    /// GPU pool on Apple silicon.
+    static func availableBytes(free: UInt64, inactive: UInt64, purgeable: UInt64, page: UInt64) -> UInt64 { (free + inactive + purgeable) * page }
+
     static func availableMemory() -> UInt64? {
         #if os(macOS)
         var stats = vm_statistics64_data_t()
@@ -278,16 +338,14 @@ public enum MemoryFit {
             }
         }
         guard status == KERN_SUCCESS else { return nil }
-        return (UInt64(stats.free_count) + UInt64(stats.inactive_count)) * UInt64(vm_page_size)
+        return availableBytes(free: UInt64(stats.free_count), inactive: UInt64(stats.inactive_count), purgeable: UInt64(stats.purgeable_count), page: UInt64(vm_page_size))
         #else
         return nil
         #endif
     }
-    public static var budgetBytes: Int64 {
-        budget(physical: ProcessInfo.processInfo.physicalMemory, available: availableMemory())
-    }
+    public static var budgetBytes: Int64 { MacMemory.read().free }
     /// What models may use on this Mac with nothing else open.
-    public static var ceilingBytes: Int64 { budget(physical: ProcessInfo.processInfo.physicalMemory, available: nil) }
+    public static var ceilingBytes: Int64 { MacMemory.read().ceiling }
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
@@ -301,7 +359,7 @@ public enum MemoryFit {
         let profile = ModelMemory.read(model)
         if model.transformers { return transformersContext(profile) }
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
-        let memory = MemoryReading.unified()
+        let memory = MemoryReading.now()
         return ContextAdvice.recommend(profile, memory: memory, record: record).context
     }
 }
@@ -319,17 +377,17 @@ public enum ContextStart {
 
     /// True when a start failed because the runtime ran out of memory (out of memory / failed to allocate in its log).
     public static func outOfMemory(_ error: Error) -> Bool {
-        ((error as? MasonError)?.description ?? "").hasPrefix("Not enough GPU memory")
+        ((error as? MasonError)?.description ?? "").hasPrefix("Not enough memory")
     }
 
-    /// `Started at 64K: 128K did not fit in the graphics card's memory.`
+    /// `Started at 64K: 128K did not fit in this Mac's memory.`
     public static func steppedDown(started: Int, failed: Int) -> String {
-        "Started at \(ModelMemory.label(started)): \(ModelMemory.label(failed)) did not fit in the graphics card's memory."
+        "Started at \(ModelMemory.label(started)): \(ModelMemory.label(failed)) did not fit in this Mac's memory."
     }
 
     /// The progress line while the smaller start loads.
     public static func retrying(_ size: Int, failed: Int) -> String {
-        "\(ModelMemory.label(failed)) did not fit in the graphics card's memory. Starting at \(ModelMemory.label(size))…"
+        "\(ModelMemory.label(failed)) did not fit in this Mac's memory. Starting at \(ModelMemory.label(size))…"
     }
 }
 
@@ -417,7 +475,7 @@ public final class ModelServer {
     public let log: URL
     let runFile: URL
     let process: Process
-    /// What the start has to say, such as `Started at 64K: 128K did not fit in the graphics card's memory.`; nil when
+    /// What the start has to say, such as `Started at 64K: 128K did not fit in this Mac's memory.`; nil when
     /// it started at the size asked for.
     public internal(set) var startNote: String?
 
@@ -493,7 +551,10 @@ public final class ModelServer {
         return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) && ports.contains(port)
     }
 
-    /// Starts the model and waits until it has answered a real reply, up to five minutes (fifteen for Transformers).
+    /// How long a load may take: five minutes, and one more for every 5 GiB, so a large model on a slow disk gets there.
+    static func loadLimit(_ bytes: Int64) -> TimeInterval { 60 * (5 + (Double(max(0, bytes)) / (5 * ModelMemory.gib)).rounded(.up)) }
+
+    /// Starts the model and waits until it has answered a real reply, up to `loadLimit` (fifteen minutes for Transformers).
     /// Progress carries the last log line while it loads. `stage` reports inspect (the file, its architecture against
     /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
     /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
@@ -502,7 +563,10 @@ public final class ModelServer {
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path)
         var size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
-        let cache = cpuOnly || model.transformers ? CachePlan() : requested
+        // On an Intel Mac every model runs on the processor, which keeps the conversation at full accuracy. Nobody placed
+        // it there by hand, so the server doesn't say so.
+        let processor = MacMemory.read().processor, cpuOnly = cpuOnly && !processor
+        let cache = cpuOnly || processor || model.transformers ? CachePlan() : requested
         if cache != CachePlan() && !cache.valid(ModelMemory.read(model).blocks) { throw MasonError("Invalid KV cache or GPU layer count.") }
         let history = FitObservation.file(model, runtime: runtime, cpu: cpuOnly, cache: cache)
         // The size that last ran out of memory, for the words when a smaller one started (run-fixes.md §3).
@@ -515,10 +579,14 @@ public final class ModelServer {
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
                 let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
-                server.measuredBytes = measured.map { Int64($0 * ModelMemory.gib) }
+                server.measuredBytes = measured.map { Int64(bounded: $0 * ModelMemory.gib) }
                 FitObservation.save(history, tokens: server.context, gib: measured)
                 ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measured)
-                if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
+                if var declared = await ModelAbilities.fromServer(server.endpoint) {
+                    // Where the server doesn't say whether the model thinks, its file does.
+                    if declared.thinks == nil { declared.reasoning = ModelAbilities.fromFile(model).thinks }
+                    ModelAbilities.remember(declared, key: key)
+                }
                 if let didNotFit { server.startNote = ContextStart.steppedDown(started: server.context, failed: didNotFit) }
                 return server
             } catch is CancellationError {
@@ -536,6 +604,7 @@ public final class ModelServer {
 
     static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
+        if let incomplete = model.incomplete { throw MasonError(incomplete) }
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
         if model.transformers {
@@ -561,11 +630,10 @@ public final class ModelServer {
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
         let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : cache.layers > 0 ? String(cache.layers) : "999"]
-        arguments += cache.arguments
-        arguments += batchArguments(cpuOnly: cpuOnly)
-        // A started model with a projector reads pictures (run-fixes.md §4).
-        if model.role == .vision, let projector = model.projector { arguments += ["--mmproj", projector.path] }
+        let processor = cpuOnly || MacMemory.read().processor
+        // A started model with a companion file reads pictures or sound (run-fixes.md §4).
+        let arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
+            + engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: model.role == .vision ? model.projector : nil)
         process.arguments = arguments
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
@@ -577,7 +645,7 @@ public final class ModelServer {
             // Readiness is asked every 75 ms, so a loaded model is in use at once; the log's last line (the load
             // percent) is read only about every 0.75 s, and the whole tail only when the server stopped.
             var ticks = 0
-            try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(300), interval: ModelReadiness.pollInterval,
+            try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(loadLimit(model.bytes)), interval: ModelReadiness.pollInterval,
                                           stopped: { process.isRunning ? nil : stoppedWord },
                                           stage: stage, tick: { ticks += 1; if ticks % 10 == 1 { progress(lastLines(of: log, count: 1)) } })
         } catch is CancellationError {
@@ -588,14 +656,28 @@ public final class ModelServer {
             if !process.isRunning || (error as? MasonError)?.description == stoppedWord {
                 // Give the watcher a moment to write the server's last words, then say why it stopped.
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                // The same need and the same free memory as the Models page shows.
+                let need = ModelMemory.assess(cache.configured(ModelMemory.read(model, runtime: runtime)), memory: nil, context: tokens).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
                 throw ModelReadiness.failure(log: lastLines(of: log, count: 60), managed: managed,
-                                             neededBytes: cpuOnly ? nil : MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
+                                             neededBytes: cpuOnly ? nil : need ?? MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
             }
-            if (error as? MasonError)?.description == ModelReadiness.timedOut { throw MasonError("\(model.name) did not get ready in five minutes. Log: \(log.path)") }
+            if (error as? MasonError)?.description == ModelReadiness.timedOut { throw MasonError("\(model.name) did not get ready in \(Int(loadLimit(model.bytes) / 60)) minutes. Log: \(log.path)") }
             throw error
         }
         stage(.ready)
         return server
+    }
+
+    /// llama-server's arguments for a model.
+    static func engineArguments(_ path: String, port: Int, alias: String, tokens: Int, processor: Bool, cache: CachePlan = CachePlan(), projector: URL? = nil) -> [String] {
+        ["-m", path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--parallel", "1", "--jinja"]
+            + placement(processor: processor, layers: cache.layers) + cache.arguments + batchArguments(cpuOnly: processor)
+            + (projector.map { ["--mmproj", $0.path] } ?? [])
+    }
+    /// Where the model goes: every layer on the graphics, the number placed by hand, or all of it on the processor, where
+    /// the engine is told to leave the graphics alone.
+    static func placement(processor: Bool, layers: Int) -> [String] {
+        processor ? ["-ngl", "0", "--device", "none"] : ["-ngl", layers > 0 ? String(layers) : "999"]
     }
 
     /// Prompt batches (docs/design/harness-speed.md §4): 2,048 tokens a batch, 1,024 a micro-batch on the GPU and 512 on
@@ -695,12 +777,14 @@ public struct Preferences: Codable {
         public let context: Int
         public let cpu: Bool
         public let cache: CachePlan?
-        public init(context: Int, cpu: Bool, cache: CachePlan? = nil) { self.context = context; self.cpu = cpu; self.cache = cache }
+        /// The person chose the processor. Without it a model that Mason put there is placed again the next time.
+        public let byHand: Bool?
+        public init(context: Int, cpu: Bool, cache: CachePlan? = nil, byHand: Bool? = nil) { self.context = context; self.cpu = cpu; self.cache = cache; self.byHand = byHand }
     }
     public var modelSetups: [String: Setup]?
-    public mutating func remember(_ path: String, context: Int, cpu: Bool, cache: CachePlan? = nil) {
+    public mutating func remember(_ path: String, context: Int, cpu: Bool, cache: CachePlan? = nil, byHand: Bool = false) {
         if modelSetups == nil { modelSetups = [:] }
-        modelSetups?[path] = Setup(context: context, cpu: cpu, cache: cache)
+        modelSetups?[path] = Setup(context: context, cpu: cpu, cache: cache, byHand: byHand ? true : nil)
     }
     /// The Python that serves Transformers models, when the user chose one.
     public var python: String?

@@ -8,7 +8,8 @@ public sealed record ModelStartState(LocalModel Model, ModelStartupPhase Phase, 
 /// <summary>The last start that failed, kept for the chip's "Couldn't load" and its "Why?".</summary>
 public sealed record ModelStartFailure(LocalModel Model, string Reason, string? Architecture, string? Log);
 
-public sealed class ModelCudaUnavailableException(string message) : InvalidOperationException(message) { }
+/// <summary>The engine can't use the graphics chip the model was placed on.</summary>
+public sealed class ModelGpuUnavailableException(string message) : InvalidOperationException(message) { }
 
 public sealed record ServedModel(Guid Id, LocalModel Model, AiEndpointProfile Profile, IModelHost Owner, string Log, ModelLaunchOptions? Options=null)
 {
@@ -91,7 +92,8 @@ public sealed class ModelServing : IDisposable
             using var input = File.OpenRead(model.Path); Span<byte> header = stackalloc byte[4];
             if (input.Read(header) != 4 || !header.SequenceEqual("GGUF"u8)) throw new InvalidDataException("Model is no longer a GGUF file.");
             var companion=Projector(model.Path);
-            var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", "--device", gpu?"CUDA0":"none", "--split-mode", "none", "-ngl", gpu ? (options.Cache.Layers > 0 ? options.Cache.Layers.ToString() : "99") : "0"};
+            var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", };
+            common.AddRange(options.Placed(gpu));
             if (gpu) common.AddRange(options.Cache.Arguments);
             // Large batches read long prompts much faster; ModelMemory counts the bigger compute buffer.
             common.AddRange(ModelMemory.ChatBatchArguments(gpu)); // Thinking is always available: each message says how much to use (CodeThinking), so changing it never reloads.
@@ -169,6 +171,21 @@ public sealed class ModelServing : IDisposable
             throw new ArgumentException(ModelAdapters.UsesPython(model) ? "Choose an existing Python executable in Setup." : "Choose an existing llama-server.exe in Setup.");
         // Every load path comes through here, so the architecture check here covers them all.
         await CheckArchitecture(model, runtime, ct);
+        // The device is settled before anything is stopped: the one the caller placed it on, or the best there is.
+        bool python = ModelAdapters.UsesPython(model); GpuReading? chip = null;
+        if (gpu && !python)
+        {
+            progress?.Invoke("Checking which graphics chips the engine can use…");
+            var reading = await EngineDevices.Read(runtime, settings.Python, ct);
+            if (reading.Engine != EngineGraphics.Ready || reading.Devices.Length == 0)
+                throw new ModelGpuUnavailableException(ModelsCard.Problem(reading, metadata, options.ContextTokens) is { } problem ? problem.Title + ". " + problem.Text
+                    : reading.Engine == EngineGraphics.None ? "This computer has no graphics chip the engine can use." : "The engine didn’t say which graphics chips it can use.");
+            // A device that is gone since it was placed (another engine, an unplugged card) is placed again.
+            var wanted = options.Device.Split(',', StringSplitOptions.RemoveEmptyEntries);
+            var known = reading.Devices.Where(d => wanted.Contains(d.Device)).ToArray();
+            if (wanted.Length == 0 || known.Length != wanted.Length) { known = [EngineDevices.Order(reading.Devices).First()]; options = options with { Device = known[0].Device }; }
+            chip = known.Length == 1 ? known[0] : null;
+        }
         // Only now is the model it replaces stopped, so one that can't start never costs the one in use.
         if (replacing != null && running.Any(s => s.Id == replacing.Id))
         {
@@ -186,7 +203,7 @@ public sealed class ModelServing : IDisposable
         var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options);
         // GGUF models run inside Mason unless the setting is off or this build cannot be embedded now.
         string? processReason = null;
-        bool embed = !ModelAdapters.UsesPython(model) && settings.EmbedGguf;
+        bool embed = !python && settings.EmbedGguf;
         if (embed)
         {
             try { await EmbeddedLlamaServer.WaitForStopping(TimeSpan.FromSeconds(90), ct); }
@@ -195,12 +212,10 @@ public sealed class ModelServing : IDisposable
             if (processReason != null) { embed = false; progress?.Invoke(processReason + " Starting it as a separate process."); }
         }
         else if (!ModelAdapters.UsesPython(model)) processReason = "Run GGUF models inside Mason is off.";
-        // Memory is measured, not estimated: the GPU's used memory before the load and after the server answers. The
-        // driver reading (nvidia-smi) runs while the CUDA check does; both finish before the server starts.
-        var beforeReading = gpu ? GpuMiB(ct) : Task.FromResult<(double? Used, double? Free, string Device)>((null,null,"CPU"));
-        var cudaLibraries = !gpu || ModelAdapters.UsesPython(model) ? null
-            : embed ? CheckEmbeddedCuda(runtime, settings.Python, progress)
-            : await CheckCuda(runtime, settings.Python, folder, progress, ct);
+        // Memory is measured, not estimated, where the driver says what is used (nvidia-smi): before the load and after the
+        // server answers.
+        var beforeReading = gpu ? GpuMiB(chip, python, ct) : Task.FromResult<(double? Used, double? Free, string Device)>((null,null,"CPU"));
+        var cudaLibraries = !gpu || python ? null : embed ? CheckEmbedded(runtime, settings.Python, options.Device, progress) : EngineDevices.Libraries(runtime);
         File.WriteAllText(Path.Combine(folder,"launch.json"),System.Text.Json.JsonSerializer.Serialize(new { Runtime=runtime, Host=embed?"embedded":"process", ProcessReason=processReason, Arguments=argv, CudaLibraries=cudaLibraries, Python=settings.Python, SettingsRead=SettingsReadDiagnostics(), AppVersion=typeof(ModelServing).Assembly.GetName().Version?.ToString() },new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         ct.ThrowIfCancellationRequested();
         phase(ModelStartupPhase.Loading);
@@ -223,7 +238,7 @@ public sealed class ModelServing : IDisposable
         }
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(5));
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(ModelLadder.LoadLimit(model.Bytes));
             using var client = new LocalAiClient();
             var (listing, inference) = await client.WaitUntilReady(profile, AiCapability.Chat, Stopped, p => { current = p; phase(p); }, deadline.Token);
             profile = profile with { Checks = [listing, inference] };
@@ -231,7 +246,7 @@ public sealed class ModelServing : IDisposable
             running.Add(served);phase(ModelStartupPhase.Ready);
             // The after reading and what llama.cpp declares (image input, tool calls, reasoning, trained context) are
             // asked at the same time.
-            var afterReading = usedBefore != null ? GpuMiB(CancellationToken.None) : null;
+            var afterReading = usedBefore != null ? GpuMiB(chip, python, CancellationToken.None) : null;
             var declaring = Declare(profile.Endpoint, alias, recordKey);
             var afterSample = afterReading != null ? await afterReading : default;
             double? usedAfter = afterSample.Device == before.Device ? afterSample.Used : null;
@@ -243,7 +258,7 @@ public sealed class ModelServing : IDisposable
             await declaring;
             return Update(served with { MemoryGiB = memory });
         }
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();const string slow="Loading took longer than five minutes. Try a smaller model or a shorter context.";Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();string slow=$"Loading took longer than {ModelLadder.LoadLimit(model.Bytes).TotalMinutes:0} minutes. Try a smaller model or a shorter context.";Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
         catch (OperationCanceledException) { owner.Dispose(); throw; }
         catch (ModelLoadException e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
         catch (Exception e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
@@ -264,66 +279,34 @@ public sealed class ModelServing : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
     }
-    /// <summary>Used and free MiB of the one GPU, when there is exactly one to read.</summary>
-    static async Task<(double? Used, double? Free, string Device)> GpuMiB(CancellationToken ct)
+    /// <summary>Used and free MiB of the card the model goes on, when the NVIDIA driver measures it. <paramref name="chip"/> is the
+    /// engine's device; a Transformers model uses the one NVIDIA card there is.</summary>
+    static async Task<(double? Used, double? Free, string Device)> GpuMiB(GpuReading? chip, bool python, CancellationToken ct)
     {
-        try { var sample = await GpuTelemetry.Read(ct); return sample is { Error: null, Adapters.Length: 1 } ? (sample.Adapters[0].UsedMiB, sample.Adapters[0].FreeMiB, FitHistory.Device(sample)) : default; }
-        catch (Exception e) when (e is not OperationCanceledException) { return default; }
-    }
-    static async Task<double?> UsedGpuMiB(CancellationToken ct)
-    {
-        try { var sample = await GpuTelemetry.Read(ct); return sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0].UsedMiB : null; }
-        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+        if (chip == null && !python) return default;
+        try
+        {
+            var sample = await GpuTelemetry.Read(ct); if (sample.Error != null) return Unmeasured(chip);
+            var card = chip != null ? sample.Adapters.FirstOrDefault(a => a.Id == chip.Id) : sample.Adapters.Length == 1 ? sample.Adapters[0] : null;
+            return card == null ? Unmeasured(chip) : (card.UsedMiB, card.FreeMiB, FitHistory.Device(sample with { Adapters = [card] }));
+        }
+        catch (Exception e) when (e is not OperationCanceledException) { return Unmeasured(chip); }
+        // The start still counts as one that worked on this device, without a measured size.
+        static (double?, double?, string) Unmeasured(GpuReading? chip) => chip == null ? default : (null, chip.FreeMiB, FitHistory.Device(new(DateTimeOffset.Now, [chip], [], null, null)));
     }
     static string FirstLine(string text) { var line = text.ReplaceLineEndings(" ").Trim(); return line.Length > 300 ? line[..300] : line; }
-    /// <summary>Loads the build into Mason and confirms it registered CUDA0, without starting a process.</summary>
-    static string? CheckEmbeddedCuda(string runtime, string python, Action<string>? progress)
+    /// <summary>Loads the build into Mason and confirms it registered the devices the model goes on, without starting a process.</summary>
+    static string? CheckEmbedded(string runtime, string python, string device, Action<string>? progress)
     {
-        progress?.Invoke("Loading llama.cpp into Mason and checking for CUDA…");
+        progress?.Invoke("Loading llama.cpp into Mason…");
         var folder = Path.GetDirectoryName(Path.GetFullPath(runtime))!;
         // CUDA runtime libraries beside the build win; otherwise use the selected PyTorch environment's copies.
         var libraries = Directory.EnumerateFiles(folder, "cudart64_*.dll").Any() ? null : RuntimeDiscovery.CudaLibraryCandidates(runtime, python).FirstOrDefault(x => x != null);
         IReadOnlyList<string> devices;
         try { devices = EmbeddedLlamaServer.Load(runtime, libraries); }
-        catch (InvalidOperationException e) { throw new ModelCudaUnavailableException(e.Message); }
-        if (devices.Contains("CUDA0")) return libraries;
-        throw new ModelCudaUnavailableException("The selected GGUF runtime did not register CUDA0 inside Mason. Devices found: " + (devices.Count == 0 ? "none" : string.Join(", ", devices)) + ".");
-    }
-    /// <summary>A passed CUDA device check per runtime file (path, size, write time) and Python, so later starts skip
-    /// the --list-devices run (a few hundred ms each). Failures are not kept: they are checked again.</summary>
-    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> cudaChecked = new(StringComparer.OrdinalIgnoreCase);
-    static string RuntimeKey(string runtime, string python) { var file = new FileInfo(runtime); return file.FullName + "|" + file.Length + "|" + file.LastWriteTimeUtc.Ticks + "|" + python; }
-    static async Task<string?> CheckCuda(string runtime, string python, string folder, Action<string>? progress, CancellationToken ct)
-    {
-        var key = RuntimeKey(runtime, python);
-        if (cudaChecked.TryGetValue(key, out var known)) return known;
-        var libraries = await CheckCudaNow(runtime, python, folder, progress, ct);
-        cudaChecked[key] = libraries;
-        return libraries;
-    }
-    static async Task<string?> CheckCudaNow(string runtime, string python, string folder, Action<string>? progress, CancellationToken ct)
-    {
-        progress?.Invoke("Checking whether the selected GGUF runtime can use CUDA…");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
-        string? detail = null;
-        int attempt = 0;
-        foreach (var libraries in RuntimeDiscovery.CudaLibraryCandidates(runtime, python))
-        {
-            ct.ThrowIfCancellationRequested();
-            if (deadline.IsCancellationRequested) break;
-            var log = Path.Combine(folder, attempt++ == 0 ? "devices.log" : $"devices-retry-{attempt - 1}.log");
-            using var probe = OwnedModelProcess.Start(runtime, new[] { "--list-devices" }, log, libraries);
-            try { await probe.Process.WaitForExitAsync(deadline.Token); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                throw new ModelCudaUnavailableException("The CUDA device check exceeded 30 seconds. Log: " + log);
-            }
-            if (probe.ExitCode == 0 && System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(log), @"(?m)^\s*CUDA0\s*:"))
-                return libraries;
-            detail = RuntimeFailure(log, probe.ExitCode, "CUDA device check");
-        }
-        throw new ModelCudaUnavailableException("The selected GGUF runtime could not use CUDA0. " + detail);
+        catch (InvalidOperationException e) { throw new ModelGpuUnavailableException(e.Message); }
+        if (device.Split(',').All(devices.Contains)) return libraries;
+        throw new ModelGpuUnavailableException("The engine inside Mason can’t use " + device + ". It found: " + (devices.Count == 0 ? "none" : string.Join(", ", devices)) + ".");
     }
 
     static object SettingsReadDiagnostics()

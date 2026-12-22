@@ -103,7 +103,7 @@ struct ModelsPicker: View {
     // MARK: on this Mac
 
     @ViewBuilder var here: some View {
-        let shown = model.cardModel?.path
+        let shown = page.hubPick == nil ? model.cardModel?.path : nil
         if rows.isEmpty {
             Text("Nothing on this Mac matches that.").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 .padding(.horizontal, 12).frame(height: 46)
@@ -164,7 +164,7 @@ struct PickerRow: View {
             }
             Spacer(minLength: 8)
             if row.runnable { FitLabel(fit: row.fit) }
-            else { Text("Can't run").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 106, alignment: .leading) }
+            else { Text("Can't run").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 130, alignment: .leading) }
             Text(row.size).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 60, alignment: .trailing)
         }
         .padding(.horizontal, 12).frame(height: 46)
@@ -181,39 +181,28 @@ struct HubRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            // The name opens the model on the card; only Get downloads it.
+            Button { model.openHub(row) } label: { title }
+                .buttonStyle(.plain)
+                .disabled(row.build == nil)
+                .accessibilityLabel("\(row.name), \(row.line)")
+                .accessibilityHint("Shows it on the card")
+            HubGetButton(page: page, row: row)
+            sizes
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    var title: some View {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
                 Text(row.line).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1)
             }
             .help(row.id)
             Spacer(minLength: 8)
-            action
-            sizes
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-    }
-
-    @ViewBuilder var action: some View {
-        if let build = row.build, let state = model.downloadState(of: build, in: row.id) {
-            Button(words(state)) { page.show(.files) }
-                .buttonStyle(ShellButtonStyle())
-                .help("Show the downloads")
-        } else if let build = row.build, let here = model.localFile(for: build) {
-            Button("On this Mac") { page.select(here.path) }.buttonStyle(ShellButtonStyle()).help("Choose this model")
-        } else if let get = row.get, let build = row.build {
-            Button(get) { model.downloadModel(build, from: row.repository, projector: row.repository.projectorForDownload) }
-                .buttonStyle(ShellButtonStyle())
-                .disabled(model.download != nil)
-                .help(model.download == nil ? "Download \(build.file)" : "One download runs at a time")
-                .accessibilityLabel("\(get), \(row.name)")
-        } else {
-            Button("Open page") { openPage() }.buttonStyle(ShellButtonStyle())
-        }
-    }
-
-    func words(_ state: DownloadJobState) -> String {
-        if case .running = state { return "Downloading" }
-        return DownloadsWords.cell(state)
+        .contentShape(Rectangle())
     }
 
     var sizes: some View {
@@ -225,7 +214,7 @@ struct HubRowView: View {
                 .disabled(model.download != nil || row.repository.gated)
             }
             Divider()
-            Button("View on Hugging Face") { openPage() }
+            Button("View on Hugging Face") { HubGetButton.openPage(row.id) }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 12))
         }
@@ -233,9 +222,43 @@ struct HubRowView: View {
         .help("Other sizes")
         .accessibilityLabel("Other sizes of \(row.name)")
     }
+}
 
-    func openPage() {
-        if let url = URL(string: "https://huggingface.co/" + row.id) { NSWorkspace.shared.open(url) }
+/// Get with its size, then how its download stands; Open page when there is nothing to get.
+struct HubGetButton: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    let row: HubRow
+    /// The main button of the card, rather than one in the list.
+    var large = false
+
+    var style: ShellButtonStyle { large ? ShellButtonStyle(primary: true, height: 30, size: 13, padding: 14) : ShellButtonStyle() }
+
+    @ViewBuilder var body: some View {
+        if let build = row.build, let state = model.downloadState(of: build, in: row.id) {
+            Button(words(state)) { page.show(.files) }
+                .buttonStyle(style)
+                .help("Show the downloads")
+        } else if let build = row.build, let here = model.localFile(for: build) {
+            Button("On this Mac") { page.select(here.path) }.buttonStyle(style).help("Choose this model")
+        } else if let get = row.get, let build = row.build {
+            Button(get) { model.downloadModel(build, from: row.repository, projector: row.repository.projectorForDownload) }
+                .buttonStyle(style)
+                .disabled(model.download != nil)
+                .help(model.download == nil ? "Download \(build.file)" : "One download runs at a time")
+                .accessibilityLabel("\(get), \(row.name)")
+        } else {
+            Button("Open page") { HubGetButton.openPage(row.id) }.buttonStyle(style)
+        }
+    }
+
+    func words(_ state: DownloadJobState) -> String {
+        if case .running = state { return "Downloading" }
+        return DownloadsWords.cell(state)
+    }
+
+    static func openPage(_ repository: String) {
+        if let url = URL(string: "https://huggingface.co/" + repository) { NSWorkspace.shared.open(url) }
     }
 }
 
@@ -304,7 +327,7 @@ struct TitleModelList: View {
                 ModelRowName(row: row)
                 Spacer(minLength: 8)
                 if ready { FitLabel(fit: row.fit) }
-                else { Text("Needs an update").font(.system(size: 12)).foregroundStyle(Brand.caution).frame(width: 106, alignment: .leading) }
+                else { Text("Needs an update").font(.system(size: 12)).foregroundStyle(Brand.caution).frame(width: 130, alignment: .leading) }
             }
             .titleRow(selected: inUse, pointed: at == row.path)
         }
@@ -321,12 +344,12 @@ struct TitleModelList: View {
                 .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
             ForEach(Array(others.enumerated()), id: \.offset) { _, other in
                 let inUse = model.endpoint == other.endpoint
-                Button { done(); model.use(other.endpoint, name: other.endpoint.model) } label: {
+                Button { done(); page.hubPick = nil; model.use(other.endpoint, name: other.endpoint.model) } label: {
                     HStack(spacing: 10) {
                         Text(other.endpoint.model).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
                         if inUse { Text("In use").font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.success) }
                         Spacer(minLength: 8)
-                        Text(other.name).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 106, alignment: .leading)
+                        Text(other.name).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 130, alignment: .leading)
                     }
                     .titleRow(selected: inUse, pointed: at == other.endpoint.url + other.endpoint.model)
                 }
@@ -341,7 +364,7 @@ struct TitleModelList: View {
         guard let item = model.file(row) else { return }
         done()
         guard model.pickState(item).isSelectable else { page.show(.card); page.select(row.path); model.pane = .models; return }
-        if model.server?.modelPath == row.path { page.selected = nil } else { model.pick(item) }
+        if model.server?.modelPath == row.path { page.selected = nil; page.hubPick = nil } else { model.pick(item) }
     }
 
     func move(_ by: Int) {

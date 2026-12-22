@@ -4,18 +4,20 @@
 #include <cmath>
 #include <cstdio>
 
+#include "models.hpp"
+
 namespace mason::generation {
 
 const char* const kHelp =
     "/generation                  The generation settings kept for the model in use\n"
-    "/generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (1–1000), min_p (0–1), repeat_penalty (0–2), seed\n"
+    "/generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (0–1000), min_p (0–1), repeat_penalty (0–2), seed\n"
     "/generation NAME off         Leave one to the server's default\n"
     "/generation clear            Leave them all to the server's defaults\n"
     "They apply to this server and model whenever it works as the coding agent. Chats have their own options.";
 
 const std::vector<GenerationField>& fields() {
     static const std::vector<GenerationField> all = {
-        {"temperature", "Temperature", 0, 2, false}, {"top_p", "Top P", 0, 1, false}, {"top_k", "Top K", 1, 1000, true},
+        {"temperature", "Temperature", 0, 2, false}, {"top_p", "Top P", 0, 1, false}, {"top_k", "Top K", 0, 1000, true},
         {"min_p", "Min P", 0, 1, false},             {"repeat_penalty", "Repeat penalty", 0, 2, false}, {"seed", "Seed", 0, 2147483647, true},
     };
     return all;
@@ -80,7 +82,56 @@ json body(const ModelEndpoint& endpoint, const fs::path& home) {
     return body;
 }
 
-std::string command(const std::string& rest, const std::optional<ModelEndpoint>& endpoint, const fs::path& home) {
+gguf::Sampling parse_props(const json& props) {
+    const auto inside = [](const json& object, const char* key) -> const json& {
+        static const json nothing;
+        return object.is_object() && object.contains(key) ? object[key] : nothing;
+    };
+    const json& used = inside(inside(props, "default_generation_settings"), "params");
+    const auto number = [&](const char* key) {
+        const json& value = inside(used, key);
+        return value.is_number() ? std::optional(value.get<double>()) : std::nullopt;
+    };
+    return {number("temperature"), number("top_p"), number("top_k"), number("min_p"), number("repeat_penalty")};
+}
+
+Defaults defaults(const ModelEndpoint& endpoint, const std::string& path, const CancelToken& cancel) {
+    Defaults found;
+    std::string file = path;
+    try {
+        std::vector<std::string> headers;
+        if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+        const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", headers, 3, cancel);
+        const json props = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
+        found.server = parse_props(props);
+        // The path another computer names means nothing here.
+        if (file.empty() && !is_remote_url(endpoint.url) && props.is_object() && props.contains("model_path") && props["model_path"].is_string()) file = props["model_path"].get<std::string>();
+    } catch (const std::exception&) {
+        // Not running, or not llama.cpp: the file still says what its author recommends.
+    }
+    if (file.empty()) {
+        const Preferences preferences = Preferences::load();
+        if (preferences.last_endpoint && *preferences.last_endpoint == endpoint) file = preferences.last_model_path;
+    }
+    if (ends_with(to_lower(file), ".gguf")) {
+        if (const auto header = gguf::read(fs::path(file))) found.author = header->sampling();
+    }
+    return found;
+}
+
+std::string unset(const GenerationField& field, const Defaults& defaults) {
+    const auto of = [&](const gguf::Sampling& sampling) -> std::optional<std::string> {
+        const std::optional<double> value = field.key == "temperature" ? sampling.temperature : field.key == "top_p" ? sampling.top_p : field.key == "top_k" ? sampling.top_k
+                                            : field.key == "min_p" ? sampling.min_p : field.key == "repeat_penalty" ? sampling.repeat_penalty : std::nullopt;
+        // Not a number a sampler takes. A Top K of 0 is: it means off.
+        return value && std::isfinite(*value) && *value >= 0 && (!field.whole || *value <= 2147483647) ? std::optional(shown(*value, field)) : std::nullopt;
+    };
+    const auto author = of(defaults.author), server = of(defaults.server);
+    if (author && (!server || *server == *author)) return *author + " · set by the model";
+    return server ? *server + " · server default" : "Model default";
+}
+
+std::string command(const std::string& rest, const std::optional<ModelEndpoint>& endpoint, const fs::path& home, const Defaults& defaults) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
     if (!words.empty() && words[0] == "help") return kHelp;
     if (!endpoint) throw Error("No model is in use. Generation settings are kept for a model, so start or choose one first.");
@@ -89,7 +140,7 @@ std::string command(const std::string& rest, const std::optional<ModelEndpoint>&
         std::vector<std::string> lines = {"Generation settings for " + endpoint->model + " at " + endpoint->url + ":"};
         for (const GenerationField& field : fields()) {
             const auto found = kept.find(field.key);
-            lines.push_back(field.key + "  ·  " + (found == kept.end() ? "the server's default" : shown(found->second, field)));
+            lines.push_back(field.key + "  ·  " + (found == kept.end() ? unset(field, defaults) : shown(found->second, field)));
         }
         return join(lines, "\n");
     }

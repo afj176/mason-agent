@@ -496,7 +496,7 @@ public enum ContextAdvice {
         if started(previous) { return true }
         if failedAtOrBelow(tokens, record: record) { return false }
         guard profile.isUnknown else { return fit == .likelyFits }
-        return Double(PickSizing.needed(weights: Int64(profile.weightBytes), context: tokens)) <= memory.freeBytes
+        return Double(PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)) <= memory.freeBytes
     }
 
     /// The suggested size: the best fit (ContextSizes.bestFit) among `sizes` when it fits and is enough for coding;
@@ -513,7 +513,7 @@ public enum ContextAdvice {
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
         if best.fits {
-            return ContextRecommendation(gpu: true, context: best.tokens, text: "Best fit: \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
+            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(memory.processor ? "Largest that fits in memory" : "Best fit"): \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
         }
         return ContextRecommendation(gpu: false, context: best.tokens, text: "No size fits this Mac's memory now. \(size) is the least for coding sessions.")
     }

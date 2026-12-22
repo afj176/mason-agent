@@ -63,7 +63,8 @@ ModelRow row_for(const Controller& controller, const LocalModel& model, const mo
         row.fit = "Needs a newer llama.cpp";
         row.tone = Tone::Tight;
     } else {
-        const model_card::Fits fits = model_card::fits(controller.profile_under(model, {}), room.free_for(model.path));
+        const model_card::Room own = controller.room_of(room, model);
+        const model_card::Fits fits = model_card::fits(controller.profile_under(model, {}, own.memory), own.free_for(model.path));
         row.fit = fits.text;
         row.tone = fits.tone;
     }

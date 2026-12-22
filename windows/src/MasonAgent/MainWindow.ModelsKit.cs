@@ -195,7 +195,7 @@ public sealed partial class MainWindow
         }
         return flyout;
     }
-    static Ink ToneInk(SizeTone tone) => tone switch { SizeTone.Good => Ink.Good, SizeTone.Warn => Ink.Warn, _ => Ink.Muted };
+    static Ink ToneInk(SizeTone tone) => tone switch { SizeTone.Good => Ink.Good, SizeTone.Warn => Ink.Warn, SizeTone.Bad => Ink.Bad, _ => Ink.Muted };
     /// <summary>An icon in one of the page's colours.</summary>
     FontIcon Sign(string glyph, double size, Ink ink) => Painted(Glyph(glyph, size), (g, dark) => g.Foreground = InkBrush(ink, dark));
 

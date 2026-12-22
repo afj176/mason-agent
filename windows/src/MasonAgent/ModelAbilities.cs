@@ -37,11 +37,14 @@ public static class ModelAbilities
         if (model.Format == "GGUF" && File.Exists(model.Path))
         {
             // The header (with its chat template) is read once per file version; never call this on the UI thread.
-            var header = ModelFileDeclarations.Get(Store.Root, model.Path, path => GgufHeader.TryRead(path, template: true) is { } h ? ModelDeclaration.FromFiles(h.Architecture, h.ContextLength, h.Parameters, false, h.ChatTemplate) : null);
-            bool companion = false;
-            try { companion = model.Task == "Chat" && ModelServing.Projector(model.Path) != null; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            if (header != null || companion) file = (header ?? ModelDeclaration.FromFiles(model.Architecture, null, null, false)) with { CompanionVision = companion };
+            var header = ModelFileDeclarations.Get(Store.Root, model.Path, path => GgufHeader.TryRead(path) is { } h ? ModelDeclaration.FromFiles(h.Architecture, h.ContextLength, h.Parameters, false, h.AllTemplates) : null);
+            (bool Images, bool Audio) companion = default;
+            try { if (model.Task == "Chat" && ModelServing.Projector(model.Path) is { } projector) companion = ModelProjector.Reads(projector); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            // A header that can't be read is not a model that says nothing.
+            file = (header ?? ModelDeclaration.FromFiles(model.Architecture, null, null, false) with { Unreadable = true }) with { CompanionVision = companion.Images, Audio = companion.Audio ? true : null };
         }
+        else if (Directory.Exists(model.Path) && File.Exists(Path.Combine(model.Path, "config.json")))
+            file = ModelFileDeclarations.Get(Store.Root, Path.Combine(model.Path, "config.json"), _ => ModelDeclaration.FromFolder(model.Path));
         // The card: saved with a Mason download, else fetched once for the repository (Hugging Face cache folder or an older download).
         var download = ModelDownloadFolders.Owner(ModelDownloadFolders.Completed(Store.Root), model.Path);
         if (download is { } d && (d.PipelineTag.Length > 0 || d.Tags.Length > 0)) card = ModelDeclaration.FromCard(d.PipelineTag, d.Tags, d.Repository);
@@ -53,7 +56,7 @@ public static class ModelAbilities
         // The file's facts are shown only when no server has declared them yet.
         if (server == null && file != null && Chips(file) is { Length: > 0 } f) groups.Add(new(ModelDeclaration.SourceLabel("file"), f));
         if (card != null && Chips(card) is { Length: > 0 } c) groups.Add(new(ModelDeclaration.SourceLabel("card"), c));
-        if (groups.Count == 0 && server == null && file == null && card == null && model.Role is not (AgentRole.Implementer or AgentRole.Unknown or AgentRole.NotUsed))
+        if (groups.Count == 0 && server == null && file is null or { Empty: true } && card == null && model.Role is not (AgentRole.Implementer or AgentRole.Unknown or AgentRole.NotUsed))
             groups.Add(new(ModelDeclaration.SourceLabel("name"), [ModelVerdict.Label(model.Role)]));
         var merged = ModelDeclaration.Merge(server, file, card);
         return (groups.ToArray(), merged, card == null ? null : ModelDeclaration.Specialty(card.PipelineTag, card.CardTags));

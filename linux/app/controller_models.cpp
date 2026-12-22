@@ -240,14 +240,19 @@ void Controller::check_runtime() {
     }).detach();
 }
 
-void Controller::update_runtime() {
-    const std::optional<llama::Release> known = runtime_update;
-    run_task(engine_task_, "Finding the current llama.cpp release…", [this, known](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        const llama::Release release = known ? *known : llama::latest(cancel);
+void Controller::update_runtime(bool vulkan) {
+    const std::optional<llama::Release> known = vulkan ? std::nullopt : runtime_update;
+    run_task(engine_task_, "Finding the current llama.cpp release…", [this, known, vulkan](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        const llama::Release release = known ? *known : llama::latest(cancel, vulkan);
         const std::string path = llama::install(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(path));
-        return [this, release, path, library] {
+        return [this, release, path, library, vulkan] {
             const std::string previous = runtime_path;
+            // Asked for from the card: it is used, also where the user's own build could not use the graphics chip.
+            if (Preferences preferences = Preferences::load(); vulkan && !preferences.runtime.empty()) {
+                preferences.runtime.clear();
+                preferences.save();
+            }
             runtime_path = llama::find();
             if (runtime_path == path) {
                 runtime_library_ = library;
@@ -260,6 +265,7 @@ void Controller::update_runtime() {
                 reload_path_ = now->model.path;
                 reload_asked.emit(model_card::display_name(now->model), release.tag);
             }
+            check_engine();
             changed.emit();
         };
     });

@@ -25,14 +25,25 @@ public struct CardSetup: Equatable {
     public var device: String { cpu ? "CPU" : cache.layers > 0 ? "\(cache.layers) GPU layers" : "GPU" }
 
     /// What the model was last loaded with, else its best fit now.
+    /// Only what the person chose is kept: a model that was once put on the processor for them is placed again.
     public static func chosen(for model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, preferences: Preferences, home: URL = DataHome.url) -> CardSetup {
         if let saved = preferences.modelSetups?[model.path], saved.context >= 64, !profile.contextDeclared || saved.context <= profile.maxContext {
+            // On an Intel Mac there is only one way to run it, so nothing was chosen.
+            if memory.processor { return CardSetup(context: saved.context) }
             let cache = saved.cache ?? CachePlan()
-            return CardSetup(context: saved.context, cpu: saved.cpu, cache: cache == CachePlan() || cache.valid(profile.blocks) ? cache : CachePlan())
+            return CardSetup(context: saved.context, cpu: saved.cpu && saved.byHand == true, cache: cache == CachePlan() || cache.valid(profile.blocks) ? cache : CachePlan())
         }
         if model.transformers { return CardSetup(context: MemoryFit.transformersContext(profile)) }
-        let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
-        return CardSetup(context: ContextAdvice.recommend(profile, memory: memory, record: record).context)
+        return placed(profile, memory: memory, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home))
+    }
+
+    /// Where Mason puts a model nothing was chosen for: its best fit, packed when only that makes it fit.
+    public static func placed(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord? = nil) -> CardSetup {
+        let best = ContextSizes.bestFit(profile, memory: memory, record: record)
+        // Too big as it is: packed, when that makes the size fit.
+        func over(_ kv: String) -> Bool { ModelMemory.assess(CachePlan(kv: kv).configured(profile), memory: memory, context: best.tokens).state == .tooLarge }
+        let packed = best.fits || memory.processor || !over(CachePlan().kv) ? nil : CachePlan.formats.first { !over($0) }
+        return CardSetup(context: best.tokens, cache: CachePlan(kv: packed ?? CachePlan().kv))
     }
 }
 
@@ -46,7 +57,7 @@ public struct LoadedUse: Equatable {
     public init(path: String, name: String, bytes: Int64) { self.path = path; self.name = name; self.bytes = bytes }
 }
 
-/// How the memory the graphics can use is shared now.
+/// How the memory models can use is shared now.
 public struct CardMemory: Equatable {
     /// What models may use on this Mac, with nothing else open.
     public var ceiling: Int64
@@ -54,27 +65,36 @@ public struct CardMemory: Equatable {
     /// What other apps hold of it.
     public var others: Int64
     public var loaded: [LoadedUse]
-    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse]) {
+    /// An Intel Mac: models run on the processor, in the system's memory.
+    public var processor: Bool
+    /// What other apps hold of all the memory, for a model the user puts on the processor.
+    public var systemOthers: Int64
+    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse], processor: Bool = false, systemOthers: Int64? = nil) {
         self.ceiling = ceiling; self.physical = physical; self.others = others; self.loaded = loaded
+        self.processor = processor; self.systemOthers = systemOthers ?? others
     }
 
     /// Other apps hold what is neither available now nor taken by the models Mason loaded.
-    public static func now(loaded: [LoadedUse], ceiling: Int64 = MemoryFit.ceilingBytes, available: Int64 = MemoryFit.budgetBytes,
-                           physical: Int64 = Int64(ProcessInfo.processInfo.physicalMemory)) -> CardMemory {
+    public static func now(loaded: [LoadedUse], mac: MacMemory = MacMemory.read()) -> CardMemory {
         let held = loaded.reduce(Int64(0)) { $0 + $1.bytes }
-        return CardMemory(ceiling: ceiling, physical: physical, others: max(0, ceiling - available - held), loaded: loaded)
+        return CardMemory(ceiling: mac.ceiling, physical: mac.physical, others: max(0, mac.ceiling - mac.free - held), loaded: loaded,
+                          processor: mac.processor, systemOthers: max(0, mac.physical - mac.systemFree - held))
     }
+
+    /// The same memory as the processor sees it, which Metal's limit doesn't hold back.
+    public var system: CardMemory { CardMemory(ceiling: physical, physical: physical, others: systemOthers, loaded: loaded, processor: true) }
 
     /// What is left for a model when the loaded ones at `paths` stop first.
     public func free(stopping paths: [String]) -> Int64 {
         max(0, ceiling - others - loaded.filter { !paths.contains($0.path) }.reduce(Int64(0)) { $0 + $1.bytes })
     }
     public func reading(stopping paths: [String]) -> MemoryReading {
-        MemoryReading(freeBytes: Double(free(stopping: paths)), totalBytes: Double(physical), label: "Unified memory")
+        MemoryReading(freeBytes: Double(free(stopping: paths)), totalBytes: Double(physical), label: processor ? MemoryReading.system : MemoryReading.shared,
+                      ceilingBytes: Double(ceiling), processor: processor)
     }
 }
 
-/// The context that fits, as lists say it: "Up to 64K", "Just fits at 8K" or "Spills at 16K".
+/// The context that fits, as lists say it: "Up to 64K", "Just fits at 8K", "Spills at 16K" or "Too big for this Mac".
 public struct ContextFit: Equatable {
     public enum Tone: Equatable { case fits, spills, unknown }
     /// For a file Mason can't run.
@@ -90,15 +110,20 @@ public struct ContextFit: Equatable {
         return states.last { $0.state == .tight }.map { ($0.tokens, true) }
     }
 
-    /// "Up to 64K" or "Just fits at 8K" (ContextFit.largest); else the size it spills at: the coding floor, or the
-    /// most it holds when that is less.
+    /// "Up to 64K" or "Just fits at 8K" (ContextFit.largest); else the size it spills at, when a packed conversation would
+    /// fit: the coding floor, or the most it holds when that is less. Else it is too big.
     public static func of(_ profile: ModelMemoryProfile, memory: MemoryReading) -> ContextFit {
         if profile.isUnknown { return ContextFit(text: "Not known yet", tone: .unknown) }
         let sizes = ContextSizes.ladder(profile)
         if let most = largest(profile, memory: memory) {
             return ContextFit(text: (most.justFits ? "Just fits at " : "Up to ") + ModelMemory.label(most.tokens), tone: .fits)
         }
-        return ContextFit(text: "Spills at \(ModelMemory.label(min(ContextSizes.codingFloor(), sizes.last ?? ContextSizes.smallest)))", tone: .spills)
+        let floor = min(ContextSizes.codingFloor(), sizes.last ?? ContextSizes.smallest)
+        let packed = CachePlan(kv: CachePlan.formats.last ?? CachePlan().kv).configured(profile)
+        if !memory.processor, ModelMemory.assess(packed, memory: memory, context: floor).state != .tooLarge {
+            return ContextFit(text: "Spills at \(ModelMemory.label(floor))", tone: .spills)
+        }
+        return ContextFit(text: ModelCard.tooBigChip, tone: .spills)
     }
 }
 
@@ -121,10 +146,10 @@ public struct CardButton: Equatable {
     public var primary: Bool
 }
 
-/// How a line on the card reads: a tick, a caution, or neither.
-public enum CardTone: Equatable { case good, caution, plain }
+/// How a line on the card reads: a tick, a caution, neither, or too big for this Mac.
+public enum CardTone: Equatable { case good, caution, plain, bad }
 
-/// One of the three lines under the size in view.
+/// One of the lines under the size in view.
 public struct CardLine: Equatable {
     public var tone: CardTone
     public var text: String
@@ -144,8 +169,8 @@ public struct SizeChoice: Equatable, Identifiable {
     public var label: String { ModelMemory.label(tokens) }
 }
 
-/// "How should it fit?", asked only when the chosen size is too big. On a Mac memory is shared, so the one answer is
-/// to pack the conversation, offered only when that makes the size fit.
+/// "How should it fit?", asked only when the chosen size is too big and packing the conversation makes it fit. On a Mac
+/// memory is shared, so nothing can go elsewhere: the answers are to pack it, or to load it at full accuracy anyway.
 public struct FitQuestion: Equatable {
     public struct Option: Equatable, Identifiable {
         /// The cache format the answer loads with.
@@ -161,10 +186,12 @@ public struct FitQuestion: Equatable {
 
 /// The size block of the card, worked out once for the view to draw.
 public struct CardSizes: Equatable {
-    /// "Best fit for this Mac" or "Your choice".
+    /// "Best fit for this Mac", "Largest that fits in memory", "Your choice" or "Too big for this Mac".
     public var label: String
+    /// Nothing makes this size fit: the label is a warning, and the headline says what it needs.
+    public var tooBig: Bool
     public var isBest: Bool
-    /// "64K context".
+    /// "64K context", or "Needs 247.1 GB".
     public var headline: String
     /// Coding, placement, memory.
     public var lines: [CardLine]
@@ -195,9 +222,14 @@ public struct ModelCard: Equatable {
     public static let customSize = "Custom size"
     public static let otherSizes = "Other sizes"
     public static let packTitle = "Pack the conversation tighter"
-    public static let packDetail = "Fits in this Mac's memory at full speed. Very long sessions can lose a little accuracy."
+    public static let packDetail = "Stays on the graphics chip at full speed. Very long sessions can lose a little accuracy."
+    public static let anywayTitle = "Load it at full accuracy anyway"
+    public static let anywayDetail = "Uses more memory than macOS advises. It may be slow or fail."
     public static let tooBig = "Too big for this Mac's memory"
-    /// The chip and the All sizes row of a size that no packing makes fit.
+    public static let overAdvice = "Uses more memory than macOS advises"
+    public static let likelyToFail = "It is likely to fail or stop responding if you load it"
+    public static let loadAnyway = "Load anyway"
+    /// The label, the chip and the All sizes row of a size that no packing makes fit.
     public static let tooBigChip = "Too big for this Mac"
 
     public var name: String
@@ -215,19 +247,22 @@ public struct ModelCard: Equatable {
     public var record: ModelRecord?
     /// The name of this Mac's graphics, for the placement line; empty when it is not known.
     public var graphics: String
+    /// The repository of a model that isn't downloaded; nil for one on this Mac.
+    public var repository: String?
     /// False when the model's engine can't pack the conversation (a Transformers folder).
     public var packs: Bool
 
     public init(name: String, path: String, setup: CardSetup, running: CardSetup?, inUse: (name: String, path: String?)?, loading: Bool = false,
-                memory: CardMemory, profile: ModelMemoryProfile, record: ModelRecord? = nil, graphics: String = "", packs: Bool = true) {
+                memory: CardMemory, profile: ModelMemoryProfile, record: ModelRecord? = nil, graphics: String = "", packs: Bool = true, repository: String? = nil) {
         self.name = name; self.path = path; self.setup = setup; self.running = running; self.inUse = inUse
         self.loading = loading; self.memory = memory; self.profile = profile; self.record = record; self.graphics = graphics; self.packs = packs
+        self.repository = repository
     }
 
     public static func == (a: ModelCard, b: ModelCard) -> Bool {
         a.name == b.name && a.path == b.path && a.setup == b.setup && a.running == b.running && a.inUse?.name == b.inUse?.name
             && a.inUse?.path == b.inUse?.path && a.loading == b.loading && a.memory == b.memory && a.profile == b.profile
-            && a.record == b.record && a.graphics == b.graphics && a.packs == b.packs
+            && a.record == b.record && a.graphics == b.graphics && a.packs == b.packs && a.repository == b.repository
     }
 
     public var state: CardState {
@@ -240,6 +275,7 @@ public struct ModelCard: Equatable {
     }
 
     public var stateLine: String {
+        if let repository { return HubCardWords.place(repository) }
         switch state {
         case .notLoaded(nil): return "Not loaded"
         case .notLoaded(let other?): return "Not loaded · \(other) is running"
@@ -250,7 +286,16 @@ public struct ModelCard: Equatable {
         }
     }
 
+    /// A size that nothing makes fit can still be loaded, but not with the button that invites it. A model that isn't
+    /// downloaded has nothing to load.
     public var buttons: [CardButton] {
+        if repository != nil { return [] }
+        guard tooBig else { return usualButtons }
+        return usualButtons.map { button in
+            [.load, .switchTo, .reload].contains(button.action) ? CardButton(action: button.action, title: ModelCard.loadAnyway, primary: false) : button
+        }
+    }
+    private var usualButtons: [CardButton] {
         let reload = CardButton(action: .reload, title: "Reload at \(ModelMemory.label(setup.context))", primary: true)
         let unload = CardButton(action: .unload, title: "Unload", primary: false)
         switch state {
@@ -262,7 +307,7 @@ public struct ModelCard: Equatable {
         }
     }
 
-    public var remembers: String { "Mason places the model for you and remembers your choice for \(name)." }
+    public var remembers: String { repository != nil ? HubCardWords.foot : "Mason places the model for you and remembers your choice for \(name)." }
 
     // MARK: the numbers
 
@@ -284,13 +329,18 @@ public struct ModelCard: Equatable {
         return planned
     }
 
+    /// The profile and the memory for the settings on the card, where the model runs.
+    var viewProfile: ModelMemoryProfile { setup.cpu ? profile.onProcessor : plan(setup.cache.kv) }
+    var viewMemory: CardMemory { setup.cpu ? memory.system : memory }
+    var viewFree: Int64 { viewMemory.free(stopping: stopping) }
+
     func need(_ context: Int, kv: String = CachePlan().kv) -> Int64? {
-        ModelMemory.assess(plan(kv), memory: nil, context: context).lowGiB.map { Int64($0 * ModelMemory.gib) }
+        ModelMemory.assess(plan(kv), memory: nil, context: context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
     /// What the model takes: measured while it runs as the card says, estimated otherwise.
     var taken: Int64? {
         if let running, running == setup, let use = memory.loaded.first(where: { $0.path == path }) { return use.bytes }
-        return need(setup.context, kv: setup.cache.kv)
+        return ModelMemory.assess(viewProfile, memory: nil, context: setup.context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
 
     // MARK: sizes
@@ -307,7 +357,7 @@ public struct ModelCard: Equatable {
     /// By how many bytes an assessed size is too big for the memory free now; nil when it is not.
     static func over(_ fit: FitAssessment) -> Int64? {
         guard fit.state == .tooLarge else { return nil }
-        return max(1, Int64(((fit.lowGiB ?? fit.weightsGiB) - (fit.freeGiB ?? 0)) * ModelMemory.gib))
+        return max(1, Int64(bounded: ((fit.lowGiB ?? fit.weightsGiB) - (fit.freeGiB ?? 0)) * ModelMemory.gib))
     }
 
     /// The fit choice as the command line prints it for a size that is too big: the packing that makes it fit, or that
@@ -316,7 +366,7 @@ public struct ModelCard: Equatable {
         func bytes(_ plan: CachePlan) -> Int64? { over(ModelMemory.assess(plan.configured(profile), memory: memory, context: tokens)) }
         guard let over = bytes(cache) else { return nil }
         let size = ModelMemory.label(tokens), amount = ModelsWords.gb(over)
-        if packs, cache.kv == CachePlan().kv, let kv = CachePlan.formats.first(where: { $0 != cache.kv && bytes(CachePlan(kv: $0, layers: cache.layers)) == nil }) {
+        if packs, !memory.processor, cache.kv == CachePlan().kv, let kv = CachePlan.formats.first(where: { $0 != cache.kv && bytes(CachePlan(kv: $0, layers: cache.layers)) == nil }) {
             return "\(size) is \(amount) too big for this Mac's memory. Add --kv \(kv) to pack the conversation tighter, which fits."
         }
         return "\(tooBig): \(size) needs \(amount) more."
@@ -330,8 +380,8 @@ public struct ModelCard: Equatable {
     }
 
     /// One size against the memory free now, with the conversation kept in `kv`.
-    func verdict(_ tokens: Int, kv: String = CachePlan().kv) -> Verdict {
-        let planned = plan(kv)
+    func verdict(_ tokens: Int, kv: String = CachePlan().kv) -> Verdict { verdict(tokens, planned: plan(kv), reading: reading) }
+    func verdict(_ tokens: Int, planned: ModelMemoryProfile, reading: MemoryReading) -> Verdict {
         let fit = ModelMemory.assess(planned, memory: reading, context: tokens)
         // Fit never goes backwards: a size reads as fitting when it, or any larger size, is known or estimated to fit.
         let sits = ContextAdvice.fits(tokens, profile: planned, memory: reading, record: record)
@@ -341,23 +391,35 @@ public struct ModelCard: Equatable {
         return fit.lowGiB == nil ? .unknown : .tight
     }
 
+    /// The size on the card, with its settings. One that is running as the card says is not too big, whatever is free.
+    var viewVerdict: Verdict {
+        let verdict = self.verdict(setup.context, planned: viewProfile, reading: viewMemory.reading(stopping: stopping))
+        if case .tooBig = verdict, let running, running == setup { return .tight }
+        return verdict
+    }
+    /// The size on the card is too big for this Mac, and packing the conversation doesn't help.
+    public var tooBig: Bool {
+        guard case .tooBig = viewVerdict else { return false }
+        return setup.byHand || pack(for: setup.context) == nil
+    }
+
     /// The first way of packing the conversation (q8_0, then q4_0) that makes a size fit; nil when none does or the
     /// engine can't pack.
     func pack(for tokens: Int) -> String? {
-        guard packs else { return nil }
+        guard packs, !memory.processor else { return nil }
         return CachePlan.formats.filter { $0 != CachePlan().kv }.first { verdict(tokens, kv: $0).sits }
     }
 
-    /// The settings after a size is picked on the card: Mason places the model again. A conversation that was packed
-    /// stays packed only when the new size is too big without it.
+    /// The settings after a size is picked on the card: Mason places the model again. The conversation is packed only
+    /// when the size is too big without it, which is the first answer to the fit question.
     public func choosing(_ tokens: Int) -> CardSetup {
         var kv = CachePlan().kv
-        if setup.packed, !setup.byHand, case .tooBig = verdict(tokens), let packed = pack(for: tokens) { kv = packed }
+        if case .tooBig = verdict(tokens), let packed = pack(for: tokens) { kv = packed }
         return CardSetup(context: tokens, cache: CachePlan(kv: kv))
     }
 
-    /// The settings after the fit question is answered: packed as the option says, or not packed when it is cleared.
-    public func answering(_ kv: String?) -> CardSetup { CardSetup(context: setup.context, cache: CachePlan(kv: kv ?? CachePlan().kv)) }
+    /// The settings after the fit question is answered: the conversation packed as the option says, or at full accuracy.
+    public func answering(_ kv: String) -> CardSetup { CardSetup(context: setup.context, cache: CachePlan(kv: kv)) }
 
     /// A typed custom size: the settings it gives, or why not ("Qwen holds up to 128K.").
     public func custom(_ text: String) -> (setup: CardSetup?, problem: String?) {
@@ -367,21 +429,25 @@ public struct ModelCard: Equatable {
         }
     }
 
-    func choice(_ tokens: Int, best: Int) -> SizeChoice {
+    func choice(_ tokens: Int, best: ContextSizes.Best) -> SizeChoice {
         let need = self.need(tokens).map(ModelsWords.gb) ?? "", selected = tokens == setup.context
         let verdict = self.verdict(tokens)
         var over = false
         if case .tooBig = verdict { over = true }
-        if tokens == best { return SizeChoice(tokens: tokens, memory: need, line: "Best fit", tone: .good, selected: selected) }
+        // Nothing makes it fit, whichever size it is.
+        if over, pack(for: tokens) == nil { return SizeChoice(tokens: tokens, memory: need, line: ModelCard.tooBigChip, tone: .bad, selected: selected) }
+        if tokens == best.tokens {
+            if over { return SizeChoice(tokens: tokens, memory: need, line: "Suggested", tone: .caution, selected: selected) }
+            return SizeChoice(tokens: tokens, memory: need, line: memory.processor ? "Largest that fits" : "Best fit", tone: .good, selected: selected)
+        }
         if profile.contextDeclared, tokens == profile.maxContext {
             return SizeChoice(tokens: tokens, memory: need, line: "Most this model holds", tone: over ? .caution : .plain, selected: selected)
         }
         let enough = ContextSizes.enoughForCoding(tokens, record: record)
         switch verdict {
         case .tooBig(let bytes):
-            // Packing makes it fit: the amount, as the question says it. Nothing does: "Too big for this Mac".
-            let line = pack(for: tokens) == nil ? ModelCard.tooBigChip : "\(ModelsWords.gb(bytes)) too big"
-            return SizeChoice(tokens: tokens, memory: need, line: line, tone: .caution, selected: selected)
+            // Packing makes it fit: the amount, as the question says it.
+            return SizeChoice(tokens: tokens, memory: need, line: "\(ModelsWords.gb(bytes)) too big", tone: .caution, selected: selected)
         case .tight: return SizeChoice(tokens: tokens, memory: need, line: "Just fits", tone: .caution, selected: selected)
         case .unknown: return SizeChoice(tokens: tokens, memory: need, line: "Not known yet", tone: .plain, selected: selected)
         case .ran: return SizeChoice(tokens: tokens, memory: need, line: "Ran here before", tone: .plain, selected: selected)
@@ -391,28 +457,44 @@ public struct ModelCard: Equatable {
 
     /// Where the model runs, in the second line. A model placed by hand in the command line says what was chosen.
     var placement: CardLine {
+        // An Intel Mac has nothing faster to compare it with.
+        if memory.processor { return viewVerdict == .unknown ? CardLine(.plain, "Runs on the processor. Its memory is measured when it loads.") : CardLine(.good, "Runs on the processor") }
         if setup.cpu { return CardLine(.caution, "Runs on the processor, slowest") }
         if setup.cache.layers > 0 {
             let layers = profile.blocks > 0 ? "\(setup.cache.layers) of \(profile.blocks) layers" : "\(setup.cache.layers) layers"
             return CardLine(.caution, layers + " on the graphics, placed by hand")
         }
         let place = graphics.isEmpty ? "the graphics" : "your \(graphics)"
-        switch verdict(setup.context, kv: setup.cache.kv) {
-        case .tooBig: return CardLine(.caution, ModelCard.tooBig)
-        case .tight: return CardLine(.caution, "All on \(place), with little room to spare")
+        switch viewVerdict {
+        case .tooBig: return CardLine(.caution, ModelCard.overAdvice)
+        case .tight: return CardLine(.caution, "All on \(place), " + (setup.packed ? "conversation packed tighter" : "with little room to spare"))
         case .unknown: return CardLine(.plain, "All on \(place). Its memory is measured when it loads.")
         case .fits, .ran: return CardLine(.good, "All on \(place), " + (setup.packed ? "conversation packed tighter" : "full speed"))
         }
     }
 
-    /// "12.5 of 24.0 GB memory": what the model takes of what models may use on this Mac.
+    /// "12.5 of 24.0 GB shared memory": what the model takes of what models may use on this Mac. On the processor it is
+    /// "system memory". A size too big for the graphics says only what it takes: "164.7 GB of shared memory in all".
     var memoryLine: CardLine {
         guard let taken else {
-            return CardLine(.plain, "\(ModelsWords.gb(Int64(profile.weightBytes))) for the model. Its context is measured when it loads.")
+            return CardLine(.plain, "\(ModelsWords.gb(Int64(bounded: profile.weightBytes))) for the model. Its context is measured when it loads.")
         }
-        let amount = ModelsWords.gb(taken), all = ModelsWords.gb(memory.ceiling)
-        let text = (amount.hasSuffix(" GB") && all.hasSuffix(" GB") ? String(amount.dropLast(3)) : amount) + " of " + all + " memory"
-        return CardLine(taken <= free ? .good : .caution, text)
+        let amount = ModelsWords.gb(taken), all = ModelsWords.gb(viewMemory.ceiling), kind = viewMemory.processor ? "system memory" : "shared memory"
+        if case .tooBig = viewVerdict { return CardLine(.caution, "\(amount) of \(kind) in all") }
+        let text = (amount.hasSuffix(" GB") && all.hasSuffix(" GB") ? String(amount.dropLast(3)) : amount) + " of " + all + " " + kind
+        return CardLine(taken <= viewFree ? .good : .caution, text)
+    }
+
+    /// What a size that is too big needs: its estimate, or at least its weights when it has none.
+    var needsLine: String {
+        taken.map { "Needs \(ModelsWords.gb($0))" } ?? "Needs more than \(ModelsWords.gb(Int64(bounded: profile.weightBytes)))"
+    }
+
+    func label(_ best: ContextSizes.Best) -> String {
+        if tooBig { return ModelCard.tooBigChip }
+        guard setup.context == best.tokens, !setup.byHand || memory.processor else { return "Your choice" }
+        if !best.fits { return "Suggested for this Mac" }
+        return memory.processor ? "Largest that fits in memory" : "Best fit for this Mac"
     }
 
     /// The size in view, the chips, every size and the fit question.
@@ -422,15 +504,36 @@ public struct ModelCard: Equatable {
         let coding = enough ? CardLine(.good, "Enough for coding sessions") : CardLine(.caution, "Small for coding. Short chats only.")
         let shown = ContextSizes.chips(ContextSizes.ladder(profile), best: best.tokens, chosen: tokens)
         var question: FitQuestion?
-        if !setup.byHand, case .tooBig(let bytes) = verdict(tokens), let packed = pack(for: tokens) {
+        if !setup.byHand, !self.tooBig, case .tooBig(let bytes) = verdict(tokens), let packed = pack(for: tokens) {
             question = FitQuestion(title: "\(ModelMemory.label(tokens)) is \(ModelsWords.gb(bytes)) too big for this Mac's memory. How should it fit?",
-                                   options: [FitQuestion.Option(kv: packed, title: ModelCard.packTitle, detail: ModelCard.packDetail, selected: setup.packed)])
+                                   options: [FitQuestion.Option(kv: packed, title: ModelCard.packTitle, detail: ModelCard.packDetail, selected: setup.packed),
+                                             FitQuestion.Option(kv: CachePlan().kv, title: ModelCard.anywayTitle, detail: ModelCard.anywayDetail, selected: !setup.packed)])
         }
-        return CardSizes(label: tokens == best.tokens ? "Best fit for this Mac" : "Your choice", isBest: tokens == best.tokens,
-                         headline: "\(ModelMemory.label(tokens)) context", lines: [coding, placement, memoryLine],
+        let tooBig = self.tooBig
+        let lines = tooBig ? [CardLine(.caution, "This Mac has \(ModelsWords.gb(viewFree)) free for a model"), CardLine(.caution, ModelCard.likelyToFail)]
+            : [coding, placement, memoryLine]
+        return CardSizes(label: label(best), tooBig: tooBig, isBest: tokens == best.tokens && best.fits && !setup.byHand,
+                         headline: tooBig ? needsLine : "\(ModelMemory.label(tokens)) context", lines: lines,
                          floorNote: "Coding sessions need \(ModelMemory.label(codingFloor)) or more",
-                         chips: shown.map { choice($0, best: best.tokens) }, all: all.map { choice($0, best: best.tokens) },
+                         chips: shown.map { choice($0, best: best) }, all: all.map { choice($0, best: best) },
                          allTitle: "All \(all.count) sizes", hasMore: all.count > shown.count, question: question)
+    }
+
+    // MARK: exact needs
+
+    /// The next size to have the engine work out (ModelNeeds), of those not known yet: the one in view, the other chips,
+    /// both ways the fit question may be answered, then every other size. nil when all are known. `failed` holds the
+    /// formats the engine couldn't answer for.
+    public func nextNeed(failed: Set<String> = []) -> (name: String, tokens: Int)? {
+        let usual = memory.processor ? ModelNeeds.processorName : CachePlan().kv, view = setup.cpu ? ModelNeeds.processorName : usual
+        let chips = ContextSizes.chips(ContextSizes.ladder(profile), best: best.tokens, chosen: setup.context)
+        var wanted = [(view, setup.context), (usual, setup.context)]
+        if packs, !memory.processor {
+            if setup.packed { wanted.insert((setup.cache.kv, setup.context), at: 0) }
+            if case .tooBig = verdict(setup.context) { wanted += CachePlan.formats.map { ($0, setup.context) } }
+        }
+        wanted += (chips + sizes).map { (usual, $0) }
+        return wanted.first { !failed.contains($0.0) && profile.needs[$0.0]?[$0.1] == nil }.map { (name: $0.0, tokens: $0.1) }
     }
 
     // MARK: the memory bar
@@ -438,26 +541,36 @@ public struct ModelCard: Equatable {
     /// The bar, left to right: other apps, the model, its context, then any other loaded model.
     public var bar: [BarPart] {
         var parts: [BarPart] = []
+        let memory = viewMemory
         if memory.others > 0 { parts.append(BarPart(kind: .others, label: "Other apps", bytes: memory.others, live: false)) }
         let live = running == setup
         if let taken {
-            let context = min(taken, Int64(plan(setup.cache.kv).kvBytesPerToken * Double(setup.context)))
+            let context = min(taken, Int64(bounded: viewProfile.kvBytesPerToken * Double(setup.context)))
             parts.append(BarPart(kind: .model, label: name, bytes: taken - context, live: live))
             if context > 0 { parts.append(BarPart(kind: .context, label: "\(ModelMemory.label(setup.context)) context", bytes: context, live: live)) }
         } else {
-            parts.append(BarPart(kind: .model, label: name, bytes: Int64(profile.weightBytes), live: live))
+            parts.append(BarPart(kind: .model, label: name, bytes: Int64(bounded: profile.weightBytes), live: live))
         }
         parts += others.map { BarPart(kind: .loaded, label: $0.name, bytes: $0.bytes, live: true) }
         return parts
     }
     /// What the whole bar stands for: what models may use on this Mac, or everything on it when that is more.
-    public var barTotal: Int64 { max(memory.ceiling, bar.reduce(0) { $0 + $1.bytes }) }
+    public var barTotal: Int64 { max(viewMemory.ceiling, bar.reduce(0) { $0 + $1.bytes }) }
 
-    /// The sentence under the bar, only when there is something to say: other apps are using memory, or another model
-    /// is loaded. It never reports zero of anything.
+    /// The sentence under the bar: that the graphics share this Mac's memory, what other apps are using of it, and what
+    /// another loaded model adds. A size too big for the graphics says how much they can use. It never reports zero of
+    /// anything, and on the processor it says nothing about graphics.
     public var barNote: String? {
         var said: [String] = []
-        if memory.others > 0 { said.append("Other apps are using \(ModelsWords.gb(memory.others)).") }
+        let memory = viewMemory
+        if memory.processor {
+            if memory.others > 0 { said.append("Other apps are using \(ModelsWords.gb(memory.others)) of system memory.") }
+        } else if !tooBig, case .tooBig = viewVerdict {
+            return (graphics.isEmpty ? "The graphics" : "Your \(graphics)") + " can use up to \(ModelsWords.gb(memory.ceiling)) of this Mac's memory."
+        } else {
+            said.append(graphics.isEmpty ? "The graphics share this Mac's memory." : "Your \(graphics) shares this Mac's memory.")
+            if memory.others > 0 { said.append("Other apps are using \(ModelsWords.gb(memory.others)) of it.") }
+        }
         if let taken, !others.isEmpty {
             let together = taken + others.reduce(Int64(0)) { $0 + $1.bytes }
             let lead = others.count == 1 ? "Both together" : "All together"
@@ -479,10 +592,17 @@ public struct AbilityMark: Equatable {
 
 public enum AbilityMarks {
     public static let showOthers = "Show ones that can"
+    public static let unreadable = "Couldn't read what it can do"
 
     /// What the model's file declares. One that declares nothing says so; nothing is guessed from its name.
     public static func of(_ declared: DeclaredAbilities?) -> [AbilityMark] {
         var marks: [AbilityMark] = []
+        // Not the same as a file that was read and says nothing. The engine's own answer takes its place once it has run.
+        if let declared, declared.unreadable == true {
+            marks.append(AbilityMark(has: false, text: unreadable))
+            if ModelAbilities.readsImages(server: nil, file: declared) { marks.append(AbilityMark(has: true, text: "Reads images")) }
+            return marks
+        }
         if declared?.toolCalls == true { marks.append(AbilityMark(has: true, text: "Calls tools")) }
         else if declared?.toolCalls == false { marks.append(AbilityMark(has: false, text: "Doesn't say it calls tools")) }
         else { marks.append(AbilityMark(has: false, text: "Doesn't say it writes code")) }
@@ -494,9 +614,10 @@ public enum AbilityMarks {
 
     /// The Reads images column: Yes, No or Doesn't say.
     public static func images(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
-        if model.role == .projector { return "Yes" }
+        if model.role == .projector { return ModelMemory.companion(URL(fileURLWithPath: model.path)).vision ? "Yes" : "No" }
         guard let declared else { return "Doesn't say" }
         if ModelAbilities.readsImages(server: nil, file: declared) { return "Yes" }
+        if declared.unreadable == true { return "Couldn't read" }
         return declared.vision == false || declared.architecture != nil ? "No" : "Doesn't say"
     }
 }

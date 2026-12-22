@@ -154,7 +154,9 @@ public static partial class ModelDiscovery
                 if (shards.Length != int.Parse(split.Groups[2].Value)) { models.TryAdd(resolved, new(stem, path, source, "GGUF", "Inventory only", bytes, $"Needs local files: {shards.Length} of {int.Parse(split.Groups[2].Value)} shards are present.") { Role = AgentRole.Implementer }); return; }
                 bytes = shards.Sum(FileLength); name = stem;
             }
-            stream.Position = 0; GgufHeader? header; try { header = GgufHeader.Read(stream); } catch (InvalidDataException) { header = null; }
+            var header = GgufHeader.TryRead(path);
+            // A download that stopped, or a copy that is still going on, can't be loaded.
+            if (GgufHeader.Incomplete(path) is { } partly) { models.TryAdd(resolved, new(name, path, source, "GGUF", "Inventory only", bytes, partly) { Role = AgentRole.Implementer, Architecture = header?.Architecture ?? "", FileType = header?.FileType, Parameters = header?.Parameters }); return; }
             var role = ModelCompatibility.ClassifyGguf(header, System.IO.Path.GetFileName(path));
             if (role == AgentRole.Implementer && System.IO.Path.GetDirectoryName(path) is { } dir && Directory.EnumerateFiles(dir, "*mmproj*.gguf").Any()) role = AgentRole.Vision;
             string support = role switch
@@ -278,6 +280,10 @@ public static class ModelProjector
         if (parent == null || !QuantFolder(folder)) return null;
         return Beside(modelPath, parent, parentOnly: true);
     }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (bool Images, bool Audio)> reads = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>What a companion file reads, from its own header. One that says neither reads images.</summary>
+    public static (bool Images, bool Audio) Reads(string projector) => reads.GetOrAdd(Mason.Code.ModelFileDeclarations.Version(projector) ?? projector, _ =>
+        GgufHeader.TryRead(projector) is { } about ? (about.SeesImages ?? about.HearsAudio != true, about.HearsAudio == true) : (true, false));
     /// <summary>Weights in a subfolder of a Hugging Face snapshot (models--org--name/snapshots/&lt;hash&gt;/X/), or in a
     /// folder named for a quant (UD-IQ1_S, Q4_K_M, BF16).</summary>
     public static bool QuantFolder(string folder)

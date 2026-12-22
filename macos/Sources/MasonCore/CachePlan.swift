@@ -15,10 +15,19 @@ public struct CachePlan: Equatable, Codable, Sendable {
         let scale = kv == "q8_0" ? 34.0 / 64 : kv == "q4_0" ? 18.0 / 64 : 1
         p.kvBytesPerToken *= scale
         p.workspaceBytes += p.windowBytes * (scale - 1)
+        // The engine's figures are for a model wholly on the graphics; a number of layers placed by hand has none.
+        p.needName = layers > 0 ? "" : kv
         return p
     }
     public func detail(_ p: ModelMemoryProfile) -> String {
-        var text = "KV \(kv) / " + (layers < 0 ? "all layers" : "\(layers)/\(p.blocks) GPU layers, shared memory")
+        var place = "all layers"
+        if layers >= 0 {
+            place = "\(layers)/\(p.blocks) GPU layers"
+            // Layers aren't all the same size, so the part is what these layers weigh.
+            if let chip = p.chipBytes(layers: layers) { place += " with \(ModelMemory.one(chip / ModelMemory.gib)) of \(ModelMemory.one(p.weightBytes / ModelMemory.gib)) GiB of the weights" }
+            place += ", shared memory"
+        }
+        var text = "KV \(kv) / " + place
         if p.projectorBytes > 0 { text += " / projector \(ModelMemory.one(p.projectorBytes/ModelMemory.gib)) GiB" }
         if p.experts { text += " / all expert weights counted" }
         return text
@@ -46,7 +55,7 @@ public struct FitObservation: Equatable, Codable {
         guard !model.transformers, let runtime, !runtime.isEmpty else { return nil }
         let machine = ProcessInfo.processInfo
         var key = ["v1", machine.hostName, String(machine.physicalMemory), machine.operatingSystemVersionString,
-                   cpu ? "cpu" : "metal", cache.kv, String(cache.layers), "1024"]
+                   cpu || MacMemory.read().processor ? "cpu" : "metal", cache.kv, String(cache.layers), "1024"]
         var files = ModelMemory.parts(of: URL(fileURLWithPath: model.path)) + [URL(fileURLWithPath: runtime)]
         if model.role == .vision, let projector = model.projector { files.append(projector) }
         for file in files {

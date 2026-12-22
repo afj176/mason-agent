@@ -41,6 +41,8 @@
 #include "delivery.hpp"
 #include "background.hpp"
 #include "model_card.hpp"
+#include "engine_devices.hpp"
+#include "model_needs.hpp"
 #include "preview.hpp"
 #include "network.hpp"
 #include "bundles.hpp"
@@ -66,6 +68,7 @@
 #include "models_view.hpp"
 #include "model_test.hpp"
 #include "downloads.hpp"
+#include "hub_header.hpp"
 #include "file_mentions.hpp"
 #include "edits.hpp"
 #include "documents.hpp"
@@ -495,10 +498,11 @@ static void test_sha_and_models() {
     CHECK_THROWS(hub_inspect("../etc"));
 }
 
-/// A GGUF header with chosen metadata, as llama.cpp writes it (little-endian), and no tensor data.
+/// A small real GGUF: chosen metadata as llama.cpp writes it (little-endian), a list of tensors, and a sparse file as
+/// long as the tensors say.
 struct GgufHeader {
-    std::string body;
-    uint64_t count = 0;
+    std::string body, list;
+    uint64_t count = 0, tensors = 0, data = 0;
     template <typename T>
     static void put(std::string& out, T value) { out.append(reinterpret_cast<const char*>(&value), sizeof value); }
     static void put_text(std::string& out, const std::string& text) { put<uint64_t>(out, text.size()); out += text; }
@@ -517,14 +521,35 @@ struct GgufHeader {
         count++;
         return *this;
     }
-    /// Writes the header and makes the file `size` bytes long (sparse), so the weights weigh that much.
-    void write(const fs::path& file, int64_t size, uint32_t magic = 0x46554747) const {
+    /// One tensor of `bytes` bytes, right after the last one. Its type is one byte for each value unless given.
+    GgufHeader& tensor(const std::string& name, uint64_t bytes, uint32_t type = 24, uint64_t elements = 0) {
+        data = (data + 31) / 32 * 32;
+        put_text(list, name); put<uint32_t>(list, 1); put<uint64_t>(list, elements ? elements : bytes); put<uint32_t>(list, type); put<uint64_t>(list, data);
+        data += bytes; tensors++;
+        return *this;
+    }
+    std::string header(uint32_t magic = 0x46554747) const {
         std::string out;
-        put<uint32_t>(out, magic); put<uint32_t>(out, 3); put<uint64_t>(out, 1); put<uint64_t>(out, count);
-        out += body;
+        put<uint32_t>(out, magic); put<uint32_t>(out, 3); put<uint64_t>(out, tensors); put<uint64_t>(out, count);
+        return out + body + list;
+    }
+    /// Where the tensors begin: the first multiple of 32 after the list.
+    uint64_t start() const { return (header().size() + 31) / 32 * 32; }
+    /// The whole file, as long as its tensors need. `shorter` leaves that many bytes off its end.
+    int64_t save(const fs::path& file, uint32_t magic = 0x46554747, int64_t shorter = 0) const {
+        const int64_t size = static_cast<int64_t>(start() + data) - shorter;
         fs::create_directories(file.parent_path());
-        std::ofstream(file, std::ios::binary) << out;
-        fs::resize_file(file, static_cast<uintmax_t>(std::max<int64_t>(size, static_cast<int64_t>(out.size()))));
+        std::ofstream(file, std::ios::binary) << header(magic);
+        fs::resize_file(file, static_cast<uintmax_t>(size));
+        return size;
+    }
+    /// A file of about `size` bytes with one tensor that fills it.
+    void write(const fs::path& file, int64_t size, uint32_t magic = 0x46554747) const {
+        GgufHeader whole = *this;
+        whole.tensor("blk.0.weight", 0);
+        const uint64_t start = whole.start();
+        whole = *this;
+        whole.tensor("blk.0.weight", static_cast<uint64_t>(std::max<int64_t>(0, size - static_cast<int64_t>(start)))).save(file, magic);
     }
 };
 
@@ -566,6 +591,7 @@ static void test_model_memory() {
     alternate.count++;
     alternate.write(root / "alternate.gguf", 4096);
     auto mixed = read_gguf_profile(root / "alternate.gguf");
+    mixed.tensors.reset();  // by the file's size, as for a list that can't be read
     CHECK(mixed.kv_bytes_per_token == 16384 && mixed.window_bytes == 160 * 1048576 && mixed.experts);
     const auto quant = configured(mixed, {"q8_0", 12});
     CHECK(quant.weight_bytes == mixed.weight_bytes / 2 && quant.kv_bytes_per_token == 4352);
@@ -591,6 +617,7 @@ static void test_model_memory() {
     CHECK(qwen.kv_bytes_per_token == 28.0 * 4 * (128 + 128) * 2);
     CHECK(qwen.workspace_bytes == 1.25 * kGiB && qwen.weight_bytes == 4.0 * GiB);
     CHECK(qwen.max_context == 32768 && qwen.context_declared);
+    qwen.tensors.reset();  // the estimate by the file's size; the one by its tensors has its own tests
 
     GgufHeader().text("general.architecture", "llama").u32("llama.block_count", 32).u32("llama.attention.head_count", 32).u32("llama.attention.head_count_kv", 8)
         .u32("llama.embedding_length", 4096).u32("llama.attention.key_length", 256).u32("llama.attention.value_length", 128).write(root / "llama/l.gguf", 100);
@@ -660,6 +687,7 @@ static void test_model_memory() {
     CHECK(fit_detail(over, big, false).find("more than the 8.2 GiB free.") != std::string::npos);
     CHECK(assess(qwen, MemoryReading{}, 2048).fit == Fit::Waiting && assess(qwen, MemoryReading{}, 2048).label() == "Waiting for a memory reading");
     MemoryProfile unknown_big = bert;
+    unknown_big.tensors.reset();
     unknown_big.weight_bytes = 16.4 * kGiB;
     const FitAssessment bound = assess(unknown_big, gpu, 2048);
     CHECK(bound.fit == Fit::TooLarge && bound.lower_bound);
@@ -667,7 +695,7 @@ static void test_model_memory() {
     const FitAssessment unverified = assess(bert, gpu, 2048);
     CHECK(unverified.fit == Fit::Unverified && unverified.label() == "Fit unverified");
     CHECK(fit_detail(unverified, bert, false) == "The weights are 2.0 GiB. Context memory for nomic-bert is not estimated, so fit is checked when it starts.");
-    CHECK(fit_detail(unverified, bert, true) == "Runs from system RAM. Available RAM is not checked here, and CPU turns are much slower.");
+    CHECK(ends_with(fit_detail(unverified, bert, true), "so fit is checked when it starts. Runs from system memory, and turns on the CPU are much slower."));
 
     // Sizes and labels: they double from 2K up to what the model declares, the declared size is always last, and
     // there is no upper limit (docs/design/models-page.md, "Sizes, best fit and the coding floor").
@@ -733,7 +761,7 @@ static void test_model_memory() {
     for (const FitMark& mark : summary.marks) marks += mark.symbol;
     CHECK(marks == "●●●◐" && summary.note == "up to 16K" && summary.marks.back().tone == Tone::Tight);
     const FitSummary none = sizes::summarize_fit(coder, big, gpu);
-    CHECK(none.marks.size() == 1 && none.marks[0].symbol == "✕" && starts_with(none.note, "needs ") && ends_with(none.note, "+ GiB · try CPU"));
+    CHECK(none.marks.size() == 4 && none.marks[0].symbol == "○" && none.note == "spills at " + context_label(std::min(floor, 32768)));
     CHECK(sizes::summarize_fit(coder, unknown_big, gpu).note == "weights alone exceed free memory");
     CHECK(starts_with(sizes::summarize_fit(coder, bert, gpu).note, "up to "));
     LocalModel embed{"nomic-embed-text", (root / "embed/nomic-embed-text.gguf").string(), 2 * GiB, "Test"};
@@ -3244,14 +3272,14 @@ static void test_generation_settings() {
         return false;
     };
     CHECK(refused("", std::nullopt));
-    CHECK(generation::command("", coder, box.home).find("temperature  ·  the server's default") != std::string::npos);
+    CHECK(generation::command("", coder, box.home).find("temperature  ·  Model default") != std::string::npos);
     CHECK(generation::command("temperature 0.2", coder, box.home) == "Temperature is 0.2 for coder.");
     CHECK(generation::command("top-k 40", coder, box.home) == "Top K is 40 for coder.");
     CHECK(generation::command("seed 7", other, box.home) == "Seed is 7 for other.");
     // Out of range, not a number, a fraction where a whole number is meant, and an unknown name are refused.
     for (const char* wrong : {"temperature 3", "top_p lots", "top_k 1.5", "warmth 1", "temperature"}) CHECK(refused(wrong, coder));
     const std::string shown = generation::command("", coder, box.home);
-    CHECK(shown.find("temperature  ·  0.2") != std::string::npos && shown.find("top_k  ·  40") != std::string::npos && shown.find("seed  ·  the server's default") != std::string::npos);
+    CHECK(shown.find("temperature  ·  0.2") != std::string::npos && shown.find("top_k  ·  40") != std::string::npos && shown.find("seed  ·  Model default") != std::string::npos);
     // What goes in a request: only what was set, for this connection, with whole numbers as whole numbers.
     const json body = generation::body(coder, box.home);
     CHECK(body.size() == 2 && body["temperature"] == 0.2 && body["top_k"].is_number_integer() && body["top_k"] == 40);
@@ -5096,6 +5124,10 @@ static fs::path fake_llama_server(const fs::path& base) {
     std::ofstream(fake) << R"py(#!/usr/bin/env python3
 import sys, json, os, http.server
 args = sys.argv
+if '--list-devices' in args:
+    if 'MASON_FAKE_DEVICES' not in os.environ: sys.exit(1)
+    print('Available devices:\n' + os.environ['MASON_FAKE_DEVICES'], flush=True); sys.exit(0)
+if 'MASON_FAKE_ARGS' in os.environ: open(os.environ['MASON_FAKE_ARGS'], 'w').write(' '.join(args[1:]))
 port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
 if mode == 'arch':
@@ -5358,6 +5390,34 @@ static void test_updates_and_models() {
         said.clear();
         try { ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr); } catch (const std::exception& error) { said = error.what(); }
         CHECK(said == "Not enough GPU memory to load Coder-7B-Q4_K_M." || starts_with(said, "Not enough GPU memory: needs "));
+        // An engine that was asked and has no chip to use: a start on the processor, whatever was typed.
+        setenv("MASON_FAKE_SERVER", "ok", 1);
+        setenv("MASON_FAKE_DEVICES", "  (none)", 1);
+        setenv("MASON_FAKE_ARGS", (box.base / "args").c_str(), 1);
+        Preferences preferences = Preferences::load();
+        const std::string runtime_before = preferences.runtime;
+        preferences.runtime = fake.string();
+        preferences.save();
+        devices::forget(true);
+        forget_memory_reading();
+        CHECK(llama::find() == fake.string());
+        started = ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr, nullptr, CachePlan{"q8_0", -1});
+        const std::string typed = read_file(box.base / "args");
+        CHECK(started && started->cpu_only && started->devices.empty() && started->cache.kv == "f16" && started->cache.layers == -1);
+        CHECK(typed.find("--device none") != std::string::npos && typed.find("-ngl 0") != std::string::npos && typed.find("q8_0") == std::string::npos);
+        started.reset();
+        // One that could not be asked is started as it was asked for.
+        unsetenv("MASON_FAKE_DEVICES");
+        devices::forget(true);
+        forget_memory_reading();
+        started = ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr);
+        CHECK(started && !started->cpu_only && read_file(box.base / "args").find("-ngl 999") != std::string::npos);
+        started.reset();
+        preferences.runtime = runtime_before;
+        preferences.save();
+        devices::forget(true);
+        forget_memory_reading();
+        unsetenv("MASON_FAKE_ARGS");
         unsetenv("MASON_FAKE_SERVER");
     }
     // A build whose libllama doesn't name the architecture is not even started.
@@ -5497,13 +5557,13 @@ static void test_model_abilities_and_records() {
     CHECK(abilities::chips(inkling)[0].chips == (std::vector<std::string>{"Reads images", "Reads video", "Calls tools", "Reasoning: minimal, low, medium, high, max", "Up to 1M context", "27.3B parameters"}));
     CHECK(abilities::context_words(262144) == "256K" && abilities::context_words(32768) == "32K" && abilities::context_words(1048576) == "1M" && abilities::parameter_words(27300000000LL) == "27.3B" && abilities::parameter_words(494000000) == "494M");
     // B1b: the chat template declares tool calls and reasoning before a start; levels come only from llama.cpp.
-    CHECK(abilities::read_template("{% if tools %}{{ tools | tojson }}{% endif %}").tools && !abilities::read_template("{% if tools %}{% endif %}").reasoning);
+    CHECK(abilities::read_template("{% for m in messages %}{{ m.tool_calls | tojson }}{% endfor %}").tools && !abilities::read_template("{% if tools %}{% endif %}").reasoning);
     CHECK(abilities::read_template("{%- for call in message.tool_calls %}").tools && abilities::read_template("{{ '<think>' }}").reasoning);
     CHECK(abilities::read_template("{% if enable_thinking %}").reasoning && abilities::read_template("{{ reasoning_effort }}").reasoning);
     CHECK(!abilities::read_template("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}").tools && !abilities::read_template("{{ toolsmith }}").tools);
     // The Hugging Face entry, before any download.
     const json entry = json::parse(R"({"id":"someone/Qwen3.5-27B-GGUF","pipeline_tag":"image-text-to-text","tags":["gguf","vision","license:apache-2.0","base_model:Qwen/Qwen3.5-27B"],
-        "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- if tools %}{{- tools }}{%- endif %}{%- if enable_thinking %}<think>{%- endif %}","bos_token":"<|endoftext|>"}})");
+        "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- if tools %}{{- m.tool_calls }}{%- endif %}{%- if enable_thinking %}<think>{%- endif %}","bos_token":"<|endoftext|>"}})");
     const DeclaredAbilities hub = abilities::parse_hub(entry);
     CHECK(hub.source == "hub" && hub.parameters == 27320697856LL && hub.context_train == 262144 && hub.architecture == "qwen35" && hub.tool_calls == true && hub.reasons && hub.vision == true);
     const std::vector<AbilityGroup> hub_chips = abilities::chips(hub);
@@ -5515,17 +5575,14 @@ static void test_model_abilities_and_records() {
     {
         // A GGUF header's own template, context and parameter count are shown before the model is started.
         Sandbox files;
-        std::string header = "GGUF";
-        const auto u32 = [&](uint32_t value) { header.append(reinterpret_cast<const char*>(&value), 4); };
-        const auto u64 = [&](uint64_t value) { header.append(reinterpret_cast<const char*>(&value), 8); };
-        const auto text = [&](const std::string& value) { u64(value.size()); header += value; };
-        u32(3);
-        u64(1);
-        u64(4);
-        text("general.architecture"); u32(8); text("llama");
-        text("llama.context_length"); u32(4); u32(131072);
-        text("general.parameter_count"); u32(10); u64(8030261248ULL);
-        text("tokenizer.chat_template"); u32(8); text(std::string(3000, ' ') + "{%- if tools %}{{ tools }}{%- endif %}");
+        GgufHeader made;
+        made.text("general.architecture", "llama").u32("llama.context_length", 131072);
+        GgufHeader::put_text(made.body, "general.parameter_count");
+        GgufHeader::put<uint32_t>(made.body, 10);
+        GgufHeader::put<uint64_t>(made.body, 8030261248ULL);
+        made.count++;
+        made.text("tokenizer.chat_template", std::string(3000, ' ') + "{%- for call in message.tool_calls %}{{ call }}{%- endfor %}");
+        const std::string header = made.header();
         const fs::path file = files.project / "Llama-3.1-8B-Q4_K_M.gguf";
         std::ofstream(file, std::ios::binary) << header;
         const DeclaredAbilities read = abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home);
@@ -6230,7 +6287,7 @@ static void test_models_page_picks() {
         CHECK(!cached_candidates(box.home, 1765022400 + 25 * 3600));
     }
     // Small, stable chat models remain eligible even in crowded listings.
-    const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{% if tools %}{{ tools }}{% endif %}"}})");
+    const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{{ messages[0].tool_calls }}"}})");
     const json plain_entry = json::parse(R"({"gguf":{"total":135000000,"chat_template":"{{ bos_token }}"}})");
     for (const bool crowded : {false, true}) {
         std::vector<std::string> asked, inspected;
@@ -10297,6 +10354,8 @@ static void test_small_model_harness() {
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
 #include "models_tests.inc"
+#include "shared_memory_tests.inc"
+#include "hub_model_tests.inc"
 #include <cmath>
 #include "design_live_tests.inc"
 
@@ -10310,7 +10369,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
+        {"engine devices", test_engine_devices}, {"shared memory: the card", test_shared_card}, {"several cards", test_several_cards}, {"below the coding floor", test_below_the_floor}, {"the same memory arguments", test_same_memory_arguments}, {"exact needs", test_exact_needs}, {"large headers", test_large_headers}, {"tensor estimate", test_tensor_estimate}, {"cut-off files", test_cut_off_files}, {"templates that call tools", test_template_tools}, {"recommended settings", test_recommended_sampling}, {"a model on Hugging Face", test_model_on_hugging_face}, {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models},
         {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},

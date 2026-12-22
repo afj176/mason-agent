@@ -25,6 +25,12 @@ public sealed record ModelDeclaration
     public string PipelineTag { get; init; } = "";
     public string[] CardTags { get; init; } = [];
     public DateTimeOffset At { get; init; } = DateTimeOffset.UtcNow;
+    /// <summary>The file is there but its header can't be read, so silence about an ability means nothing.</summary>
+    public bool Unreadable { get; init; }
+    /// <summary>Which version of the file reader made this; answers of an older one are read again (<see cref="ModelFileDeclarations"/>).</summary>
+    public int Reader { get; init; }
+    /// <summary>Raised when the reader finds more than it did: 2 reads headers over 16 MiB and every chat template.</summary>
+    public const int FileReader = 3;
 
     [JsonIgnore] public bool ReadsImages => Vision ?? (CompanionVision || PipelineTag is "image-text-to-text" or "video-text-to-text" or "any-to-any");
     /// <summary>Whether image input is declared at all (true or false), so "not declared" can be told apart from "text only".</summary>
@@ -80,7 +86,8 @@ public sealed record ModelDeclaration
             Source = all[0].Source, Vision = First(d => d.Vision), Audio = First(d => d.Audio), Video = First(d => d.Video), ToolCalls = First(d => d.ToolCalls),
             Reasoning = all.Select(d => d.Reasoning).FirstOrDefault(r => r.Length > 0) ?? [], Thinks = First(d => d.Thinks), TrainContext = First(d => d.TrainContext), Parameters = First(d => d.Parameters),
             CompanionVision = all.Any(d => d.CompanionVision), Architecture = all.Select(d => d.Architecture).FirstOrDefault(a => a.Length > 0) ?? "",
-            PipelineTag = all.Select(d => d.PipelineTag).FirstOrDefault(a => a.Length > 0) ?? "", CardTags = all.Select(d => d.CardTags).FirstOrDefault(t => t.Length > 0) ?? []
+            PipelineTag = all.Select(d => d.PipelineTag).FirstOrDefault(a => a.Length > 0) ?? "", CardTags = all.Select(d => d.CardTags).FirstOrDefault(t => t.Length > 0) ?? [],
+            Unreadable = all.Any(d => d.Unreadable) && all.All(d => d.ToolCalls == null && d.Thinks == null && d.Reasoning.Length == 0)
         };
     }
 
@@ -89,7 +96,7 @@ public sealed record ModelDeclaration
     /// <summary>llama.cpp: GET /props (modalities, chat_template_caps) and GET /v1/models (data[0].meta).</summary>
     public static ModelDeclaration FromLlamaCpp(string? propsJson, string? modelsJson)
     {
-        bool? vision = null, audio = null, video = null, tools = null; string[] reasoning = []; long? context = null, parameters = null; bool reasoningListed = false;
+        bool? vision = null, audio = null, video = null, tools = null; string[] reasoning = []; long? context = null, parameters = null;
         if (!string.IsNullOrWhiteSpace(propsJson))
         {
             using var props = JsonDocument.Parse(propsJson);
@@ -99,7 +106,7 @@ public sealed record ModelDeclaration
             if (root.TryGetProperty("chat_template_caps", out var caps) && caps.ValueKind == JsonValueKind.Object)
             {
                 tools = Flag(caps, "supports_tool_calls") ?? Flag(caps, "supports_tools");
-                if (caps.TryGetProperty("reasoning_effort_levels", out var levels) && levels.ValueKind == JsonValueKind.Array && (reasoningListed = true))
+                if (caps.TryGetProperty("reasoning_effort_levels", out var levels) && levels.ValueKind == JsonValueKind.Array)
                     reasoning = levels.EnumerateArray().Where(l => l.ValueKind == JsonValueKind.String).Select(l => l.GetString()!).Where(l => l.Length is > 0 and < 40).Take(12).ToArray();
             }
         }
@@ -111,9 +118,14 @@ public sealed record ModelDeclaration
             { context = Number(meta, "n_ctx_train"); parameters = Number(meta, "n_params"); }
         }
         // llama.cpp confirms the template reading: what it reports replaces it; what it leaves out stays as the file declared.
-        bool? thinks = reasoningListed ? reasoning.Any(l => !l.Equals("none", StringComparison.OrdinalIgnoreCase)) : null;
+        // An empty list of levels is not "doesn't think": Gemma 4 thinks and has no levels to choose from.
+        bool? thinks = Levels(reasoning) ? true : null;
         return new() { Source = "server", Vision = vision, Audio = audio, Video = video, ToolCalls = tools, Reasoning = reasoning, Thinks = thinks, TrainContext = context, Parameters = parameters };
     }
+
+    static bool Levels(string[] reasoning) => reasoning.Any(l => !l.Equals("none", StringComparison.OrdinalIgnoreCase));
+    /// <summary>An answer saved by an earlier version, which took an empty list of levels as "doesn't think".</summary>
+    internal ModelDeclaration Reread() => Source == "server" && Thinks == false && !Levels(Reasoning) ? this with { Thinks = null } : this;
 
     /// <summary>Ollama: POST /api/show → capabilities ["completion","vision","tools","thinking"] and model_info.</summary>
     public static ModelDeclaration FromOllama(string showJson)
@@ -190,18 +202,128 @@ public sealed record ModelDeclaration
     public static ModelDeclaration FromFiles(string architecture, long? contextLength, long? parameters, bool companionVision, string? chatTemplate = null)
     {
         var (tools, thinks) = FromTemplate(chatTemplate);
-        return new() { Source = "file", Architecture = architecture, TrainContext = contextLength, Parameters = parameters, CompanionVision = companionVision, ToolCalls = tools, Thinks = thinks };
+        return new() { Source = "file", Architecture = architecture, TrainContext = contextLength, Parameters = parameters, CompanionVision = companionVision, ToolCalls = tools, Thinks = thinks, Reader = FileReader };
+    }
+    /// <summary>A Transformers folder: config.json for the architecture and context, and its chat templates from
+    /// chat_template.jinja, chat_template.json or tokenizer_config.json (one text, or a list of named ones).</summary>
+    public static ModelDeclaration? FromFolder(string folder)
+    {
+        string? Read(string name, long limit) { var info = new FileInfo(Path.Combine(folder, name)); return info.Exists && info.Length <= limit ? File.ReadAllText(info.FullName) : null; }
+        static string Templates(JsonElement root) => root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("chat_template", out var t) ? "" : t.ValueKind switch
+        {
+            JsonValueKind.String => t.GetString()!,
+            JsonValueKind.Array => string.Join("\n", t.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object && x.TryGetProperty("template", out var one) && one.ValueKind == JsonValueKind.String).Select(x => x.GetProperty("template").GetString())),
+            _ => ""
+        };
+        try
+        {
+            string architecture = ""; long? context = null;
+            if (Read("config.json", 1 << 20) is { } config)
+            {
+                using var doc = JsonDocument.Parse(config); var root = doc.RootElement; if (root.ValueKind != JsonValueKind.Object) return null;
+                if (root.TryGetProperty("model_type", out var type) && type.ValueKind == JsonValueKind.String) architecture = type.GetString()!;
+                context = Number(root, "max_position_embeddings") ?? Number(root, "n_positions") ?? (root.TryGetProperty("text_config", out var text) && text.ValueKind == JsonValueKind.Object ? Number(text, "max_position_embeddings") : null);
+            }
+            var templates = Read("chat_template.jinja", 1 << 20) ?? "";
+            foreach (var name in new[] { "chat_template.json", "tokenizer_config.json" })
+                if (Read(name, 64 << 20) is { } json) { using var doc = JsonDocument.Parse(json); templates += "\n" + Templates(doc.RootElement); }
+            return FromFiles(architecture, context, null, false, templates);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return null; }
     }
 
-    /// <summary>The template rule (B1b): a Jinja chat template declares tool calls when it references tools (the tools
-    /// variable, tool_calls, tool_call), and reasoning when it references enable_thinking, reasoning_effort, thinking or
-    /// &lt;think&gt;. A template that does not mention them declares nothing either way (null).</summary>
+    /// <summary>The template rule (B1b): a Jinja chat template declares tool calls when it writes out the tools or a message's
+    /// tool_calls (<see cref="WritesTools"/>), and reasoning when it references enable_thinking, reasoning_effort, thinking or
+    /// &lt;think&gt;, reasoning_content or [THINK]. A template that does not mention them declares nothing either way (null).</summary>
     public static (bool? Tools, bool? Thinks) FromTemplate(string? template)
     {
         if (string.IsNullOrWhiteSpace(template)) return (null, null);
-        bool tools = System.Text.RegularExpressions.Regex.IsMatch(template, @"\btools\b|\btool_calls?\b");
-        bool thinks = System.Text.RegularExpressions.Regex.IsMatch(template, @"enable_thinking|reasoning_effort|thinking|<think>");
+        bool tools = WritesTools(template);
+        bool thinks = System.Text.RegularExpressions.Regex.IsMatch(template, @"enable_thinking|reasoning_effort|thinking|<think>|reasoning_content|\[THINK\]");
         return (tools ? true : null, thinks ? true : null);
+    }
+
+    /// <summary>Whether a template writes out the tools it is given or the tool calls of a message, as llama.cpp tests by running it
+    /// (docs/design/model-fit.md, section 6). The word alone proves nothing: a template may name tools only to refuse them.</summary>
+    public static bool WritesTools(string template)
+    {
+        foreach (var code in TemplateCode(template))
+        {
+            var tag = code.TrimStart('-', '+', ' ', '\t', '\r', '\n');
+            if (System.Text.RegularExpressions.Regex.IsMatch(tag, @"^(if|elif|macro)\b|\braise_exception\s*\(")) continue;
+            foreach (System.Text.RegularExpressions.Match use in System.Text.RegularExpressions.Regex.Matches(tag, @"\b(tools|tool_calls)\b"))
+            {
+                if (!AskedOrSet(tag, use.Index, use.Index + use.Length) && !Tested(tag, PathStart(tag, use.Index))) return true;
+            }
+        }
+        return false;
+    }
+    /// <summary>The longest expression in front of a name that is looked at: a template comes from strangers.</summary>
+    const int PathLimit = 500;
+    /// <summary>The name is asked about ("is defined") or given a value ("= "), not written out.</summary>
+    static bool AskedOrSet(string code, int start, int at)
+    {
+        void Blank() { while (at < code.Length && char.IsWhiteSpace(code[at])) at++; }
+        Blank();
+        // .get('tool_calls', []): what follows is the default, not the next argument of a call.
+        if (at < code.Length && code[at] == ',' && code.AsSpan(0, start).TrimEnd().EndsWith(".get("))
+        {
+            int close = code.AsSpan(at, Math.Min(PathLimit, code.Length - at)).IndexOf(')'); if (close >= 0) at += close;
+        }
+        while (at < code.Length && code[at] is ']' or ')') at++;
+        Blank(); if (at >= code.Length) return false;
+        return code[at] == '=' ? at + 1 >= code.Length || code[at + 1] != '=' : code.AsSpan(at).StartsWith("is") && (at + 2 >= code.Length || !(char.IsLetterOrDigit(code[at + 2]) || code[at + 2] == '_'));
+    }
+    /// <summary>The expression follows if, not, and or or: it is only tested.</summary>
+    static bool Tested(string code, int at)
+    {
+        while (at > 0 && (char.IsWhiteSpace(code[at - 1]) || code[at - 1] == '(')) at--;
+        int start = at; while (start > 0 && at - start < 4 && (char.IsLetterOrDigit(code[start - 1]) || code[start - 1] == '_')) start--;
+        return code[start..at] is "if" or "not" or "and" or "or";
+    }
+    /// <summary>Where "messages[i - 1].tool_calls", "m[tool_calls" or "m.get(tool_calls" begins.</summary>
+    static int PathStart(string code, int at)
+    {
+        int floor = Math.Max(0, at - PathLimit);
+        while (at > floor)
+        {
+            char c = code[at - 1];
+            if (char.IsLetterOrDigit(c) || c is '_' or '.' or '[' || c == '(' && code.AsSpan(0, at - 1).EndsWith(".get")) { at--; continue; }
+            if (c is not (']' or ')')) break;
+            int depth = 0, open = at - 1;
+            for (; open >= floor; open--) { if (code[open] is ']' or ')') depth++; else if (code[open] is '[' or '(' && --depth == 0) break; }
+            if (open < floor) break;
+            at = open;
+        }
+        return at;
+    }
+    /// <summary>The code of a template's {{ }} and {% %} tags, without the inside of quotes, except a name used to look
+    /// something up: ['tool_calls'] or .get('tool_calls').</summary>
+    static IEnumerable<string> TemplateCode(string template)
+    {
+        for (int at = 0; at < template.Length && (at = template.IndexOf('{', at)) >= 0 && at + 1 < template.Length;)
+        {
+            char kind = template[at + 1];
+            if (kind == '#') { int end = template.IndexOf("#}", at + 2, StringComparison.Ordinal); if (end < 0) yield break; at = end + 2; continue; }
+            if (kind is not ('{' or '%')) { at++; continue; }
+            var code = new System.Text.StringBuilder(); string close = kind == '{' ? "}}" : "%}"; at += 2; int braces = 0, solid = 0;
+            while (at < template.Length)
+            {
+                char c = template[at];
+                if (c is '\'' or '"')
+                {
+                    int end = at + 1; while (end < template.Length && template[end] != c) end += template[end] == '\\' ? 2 : 1;
+                    var text = template[(at + 1)..Math.Min(end, template.Length)];
+                    bool lookup = solid > 0 && code[solid - 1] == '[' || solid > 4 && code.ToString(solid - 5, 5) == ".get(";
+                    code.Append(lookup ? text : " "); if (lookup) solid = code.Length;
+                    at = end + 1; continue;
+                }
+                if (braces == 0 && string.CompareOrdinal(template, at, close, 0, 2) == 0) { at += 2; break; }
+                if (c == '{') braces++; else if (c == '}' && braces > 0) braces--;
+                code.Append(c); at++; if (!char.IsWhiteSpace(c)) solid = code.Length;
+            }
+            yield return code.ToString();
+        }
     }
 
     /// <summary>A Hugging Face entry (GET /api/models/ID?expand[]=gguf&amp;expand[]=pipeline_tag&amp;expand[]=tags, or a list
@@ -307,7 +429,7 @@ public static class ModelDeclarations
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return []; }
     }
-    public static ModelDeclaration? Find(string dataRoot, string key) => Load(dataRoot).GetValueOrDefault(key);
+    public static ModelDeclaration? Find(string dataRoot, string key) => Load(dataRoot).GetValueOrDefault(key)?.Reread();
     public static void Save(string dataRoot, string key, ModelDeclaration declaration)
     {
         lock (Gate)
@@ -468,7 +590,7 @@ public static class ModelFileDeclarations
             if (disk == null)
                 try { var file = Path.Combine(dataRoot, FileName); disk = File.Exists(file) ? JsonSerializer.Deserialize<Dictionary<string, ModelDeclaration>>(File.ReadAllText(file), Options) ?? [] : []; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { disk = []; }
-            if (disk.TryGetValue(key, out var saved)) { Memory[key] = saved; return saved; }
+            if (disk.TryGetValue(key, out var saved) && saved.Reader >= ModelDeclaration.FileReader) { Memory[key] = saved; return saved; }
         }
         Interlocked.Increment(ref Reads);
         var declared = read(path);

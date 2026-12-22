@@ -105,6 +105,16 @@ public enum LlamaRuntime {
         #endif
     }
 
+    /// True when the build for this Mac has no graphics support, so every model runs on the processor: an Intel Mac.
+    public static var runsOnProcessor: Bool {
+        #if os(macOS)
+        return backend == "CPU"
+        #else
+        // MasonCore is also built and tested on Linux, where it stands in for a Mac without a Metal reading.
+        return false
+        #endif
+    }
+
     public struct Release: Codable, Equatable {
         public let tag: String
         public let asset: String

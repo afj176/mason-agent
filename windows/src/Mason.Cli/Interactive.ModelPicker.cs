@@ -13,11 +13,34 @@ internal sealed partial class Interactive
     async Task<Reading> ReadMemory(IEnumerable<LocalModel> models) =>
         await Busy("Reading model sizes and GPU memory", async (ct, _) =>
         {
-            var sample = await GpuTelemetry.Read(ct);
+            var settings = Library(); var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct); var device = sample.Adapters.FirstOrDefault()?.Device ?? "";
             var profiles = await Task.Run(() => models.Where(m => m.Launchable).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(m => m.Path, m => ModelMemory.Read(m, ct), StringComparer.OrdinalIgnoreCase), ct);
+                .ToDictionary(m => m.Path, m => ModelMemory.Read(m, ct) with { Exact = m.Format == "GGUF" ? ModelNeeds.For(host, m.Path, settings.LlamaServer, device) : null }, StringComparer.OrdinalIgnoreCase), ct);
             return new Reading(sample, profiles);
         });
+
+    /// <summary>The reading for one model that is about to start: the room it loads into, with llama.cpp's own figures for its sizes
+    /// where it gives them in a few seconds. The header estimate stands for the rest.</summary>
+    async Task<Reading> ReadFor(LocalModel model, bool alongside, int? size)
+    {
+        var reading = await ReadMemory(Loaded.Select(s => s.Model).Append(model));
+        var raw = reading; reading = reading with { Sample = RoomFor(model, raw, alongside) };
+        var server = Library().LlamaServer; var profile = reading.Profiles.GetValueOrDefault(model.Path);
+        bool cpu = ModelsCard.OnProcessor(profile, reading.Sample); var device = reading.Sample?.Adapters.FirstOrDefault()?.Device ?? "";
+        if (profile == null || model.Format != "GGUF" || ModelNeeds.Tool(server) == null || !cpu && device.Length == 0) return reading;
+        var record = RecordOf(model); var steps = ModelLadder.Steps(profile);
+        var sizes = ContextSizes.Chips(steps, ModelsCard.Best(Tiles(model, reading, record), record).Tokens).Concat(steps).Distinct().Select(t => ("f16", t)).ToList();
+        if (size is { } typed) sizes.InsertRange(0, [("f16", typed), ("q8_0", typed)]);
+        await Busy("Working out the memory it needs", async (ct, _) =>
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct); limit.CancelAfter(TimeSpan.FromSeconds(6));
+            try { await ModelNeeds.Measure(host, model.Path, server, device, cpu, sizes, limit.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            return true;
+        });
+        reading.Profiles[model.Path] = profile with { Exact = ModelNeeds.For(host, model.Path, server, device) };
+        // Worked out from the reading itself again: a model that leaves gives its memory back once.
+        return raw with { Sample = RoomFor(model, raw, alongside) };
+    }
 
     static string ToneColor(FitTone tone) => tone switch { FitTone.Fits => Term.Green, FitTone.Tight => Term.Yellow, FitTone.TooLarge => Term.Red, _ => Term.Dim };
     static string Symbol(FitTone tone) => tone switch { FitTone.Fits => "●", FitTone.Tight => "◐", FitTone.TooLarge => "○", _ => "?" };
@@ -29,7 +52,8 @@ internal sealed partial class Interactive
     {
         if (sample is { Error: null, Adapters.Length: 1 } && sample.Adapters[0] is { FreeMiB: { } free, TotalMiB: { } total } gpu)
             return $"{ModelLadder.Short(gpu.Name)} · {free / 1024:0.0} of {total / 1024:0.0} GiB free";
-        return sample is { Adapters.Length: > 1 } ? "several GPUs · fit is not estimated" : "no GPU memory reading";
+        if (ModelsCard.Problem(sample, null, ContextSizes.CodingFloor()) is { } problem) return problem.Title;
+        return ModelsCard.NoChip(sample) && sample!.SystemFreeGiB is { } system ? $"no graphics chip · {system:0.0} of {sample.SystemTotalGiB:0.0} GiB system memory free" : "no GPU memory reading";
     }
 
     /// <summary>The GPU fit column: one symbol for each of the sizes the card would show as chips, and a short note.</summary>
@@ -47,7 +71,7 @@ internal sealed partial class Interactive
         if (shown.All(t => ModelsCard.Tone(t) == FitTone.Muted))
             return fits[0].State == ModelFit.Unverified ? (Term.Paint(Term.Dim, "?"), 1, "fit unverified") : (Term.Paint(Term.Dim, "—"), 1, fits[0].State.ToLowerInvariant());
         if (shown.All(t => ModelsCard.Tone(t) == FitTone.TooLarge))
-            return (Term.Paint(Term.Red, "✕"), 1, fits[0].Estimated ? $"needs {fits[0].LowGiB:0.0}+ GiB · try CPU" : "weights alone exceed free memory");
+            return (Term.Paint(Term.Red, "✕"), 1, shown.All(t => t.Verdict == ModelsCard.TooBigForComputer) ? ModelsCard.TooBigForComputer.ToLowerInvariant() : fits[0].Estimated ? $"needs {fits[0].LowGiB:0.0}+ GiB · part in system memory" : "weights alone exceed free memory");
         // The symbols and the note read the settled sizes, so a smaller size never looks tighter than a larger one.
         string symbols = string.Concat(shown.Select(t => Term.Paint(ToneColor(ModelsCard.Tone(t)), Symbol(ModelsCard.Tone(t)))));
         string note = ModelsCard.Short(tiles, record).Text; note = char.ToLowerInvariant(note[0]) + note[1..];
@@ -130,15 +154,17 @@ internal sealed partial class Interactive
         int best = ModelsCard.Best(tiles, record).Tokens;
         var abilities = AbilityLines(model);
         int at = Array.IndexOf(steps, start.Context); if (at < 0) at = Math.Max(0, Array.FindLastIndex(steps, t => t <= start.Context));
-        bool gpu = start.Gpu, explain = false;
+        // A model Mason runs on the processor because no graphics chip can take it is not a choice made by hand.
+        bool processor = ModelsCard.OnProcessor(profile, reading.Sample), gpu = start.Gpu, explain = false;
         if (!Term.Interactive || !Term.Ansi) return start;
-        var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
+        var onCard = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray(); var system = SystemAsCard(reading.Sample);
+        var inMemory = steps.Select(t => ModelMemory.Assess(ModelsCard.Tuned(profile, new(t, false)), system, t)).ToArray();
         // Colours and symbols come from the settled sizes: fit never goes backwards.
         var tones = steps.Select(t => tiles.FirstOrDefault(x => x.Tokens == t) is { } tile ? ModelsCard.Tone(tile) : FitTone.Muted).ToArray();
         List<string> Lines()
         {
             string Cell(string text, int i, string color) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + text + " " : "[" + text + "]").PadLeft(8)) : Term.Paint(color, text.PadLeft(8));
-            var fit = fits[at];
+            var fits = gpu ? onCard : inMemory; var fit = fits[at];
             // A model with many sizes shows the seven around the one in view.
             int from = Math.Clamp(at - 3, 0, Math.Max(0, steps.Length - 7)), shown = Math.Min(7, steps.Length - from);
             IEnumerable<string> Row<T>(T[] of, Func<T, int, string> cell) => Enumerable.Range(from, shown).Select(i => cell(of[i], i));
@@ -155,10 +181,10 @@ internal sealed partial class Interactive
                 Term.Paint(Term.Dim, "  Context ") + string.Concat(Row(steps, (t, i) => Cell(ModelLadder.Label(t), i, ""))) + (from + shown < steps.Length ? Term.Paint(Term.Dim, "  …") : ""),
                 Term.Paint(Term.Dim, "  GiB     ") + string.Concat(Row(fits, (f, i) => Cell(f.LowGiB is { } low ? (f.Estimated ? $"{low:0.0}" : $"{low:0.0}+") : "—", i, gpu ? ToneColor(tones[i]) : Term.Dim))),
                 Term.Paint(Term.Dim, "  Fit     ") + string.Concat(Row(tones, (f, i) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + Symbol(f) + " " : "[" + Symbol(f) + "]").PadLeft(8)) : Term.Paint(gpu ? ToneColor(f) : Term.Dim, Symbol(f).PadLeft(8)))),
-                Term.Paint(Term.Dim, "  At " + ModelLadder.Label(steps[at]) + "  ") + SizeNote(steps[at], record, fit) + (steps[at] == best ? Term.Paint(Term.Dim, " · best fit") : ""),
-                "", BarLine(fit, reading.Sample, gpu)
+                Term.Paint(Term.Dim, "  At " + ModelLadder.Label(steps[at]) + "  ") + SizeNote(steps[at], record, fit) + (steps[at] == best ? Term.Paint(Term.Dim, " · " + ModelsCard.Line(tiles.First(t => t.Tokens == best), best, steps, record).Text.ToLowerInvariant()) : ""),
+                "", BarLine(fit, gpu ? reading.Sample : system, gpu)
             });
-            if (gpu && fit.LowGiB.HasValue && reading.Sample is { Error: null, Adapters.Length: 1 }) lines.Add(Term.Paint(Term.Dim, "           other apps  model + cache   margin  spare"));
+            if (fit.LowGiB.HasValue && (gpu ? reading.Sample : system) is { Error: null, Adapters.Length: 1 }) lines.Add(Term.Paint(Term.Dim, "           other apps  model + cache   margin  spare"));
             if (explain)
             {
                 lines.Add("");
@@ -169,7 +195,7 @@ internal sealed partial class Interactive
             }
             lines.Add("");
             string Key(string key, string what) => Term.Paint(Term.Accent, key) + Term.Paint(Term.Dim, " " + what);
-            lines.Add("  " + string.Join("   ", new[] { Key("←→", "context"), Key("g", "GPU") + "  " + Key("c", "CPU"), Key("?", "how this is estimated"), Key("⏎", "start"), Key("esc", "back") }.Where(x => x.Length > 0)));
+            lines.Add("  " + string.Join("   ", new[] { Key("←→", "context"), processor ? "" : Key("g", "GPU") + "  " + Key("c", "CPU"), Key("?", "how this is estimated"), Key("⏎", "start"), Key("esc", "back") }.Where(x => x.Length > 0)));
             return lines;
         }
         int height = Term.Block(Lines(), 0);
@@ -182,13 +208,13 @@ internal sealed partial class Interactive
                 case ConsoleKey.LeftArrow: at = Math.Max(0, at - 1); break;
                 case ConsoleKey.RightArrow: at = Math.Min(steps.Length - 1, at + 1); break;
                 // On the graphics card Mason places the size; the processor is a choice made by hand.
-                case ConsoleKey.Enter: return gpu ? PlaceFor(model, reading, steps[at], start is { ByHand: false, Cache.Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory).Setup : new LaunchPreset(steps[at], false, new()) { ByHand = true };
+                case ConsoleKey.Enter: return gpu || processor ? PlaceFor(model, reading, steps[at], start is { ByHand: false, Cache.Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory).Setup : new LaunchPreset(steps[at], false, new()) { ByHand = true };
                 case ConsoleKey.Escape: Term.Line(Term.Paint(Term.Dim, "  Not started.")); return null;
                 default:
                     switch (char.ToLowerInvariant(key.KeyChar))
                     {
-                        case 'g': gpu = true; break;
-                        case 'c': gpu = false; break;
+                        case 'g' when !processor: gpu = true; break;
+                        case 'c' when !processor: gpu = false; break;
                         case '?': explain = !explain; break;
                         default: continue;
                     }
@@ -201,16 +227,20 @@ internal sealed partial class Interactive
     /// <summary>A 30-cell bar of the GPU's memory: other apps, the model and its cache (low end), the margin to the high end, what stays free and the spare.</summary>
     static string BarLine(ModelFit fit, GpuSample? sample, bool gpu)
     {
-        if (!gpu) return Term.Paint(Term.Dim, "  CPU      ") + "runs from system RAM" + Term.Paint(Term.Dim, " · not checked here");
+        string label = Term.Paint(Term.Dim, gpu ? "  GPU      " : "  CPU      ");
         if (sample is not { Error: null, Adapters.Length: 1 } || sample.Adapters[0] is not { FreeMiB: { } freeMiB, TotalMiB: { } totalMiB } || fit.LowGiB is not { } low)
-            return Term.Paint(Term.Dim, "  GPU      ") + Paint(fit, fit.State.ToLowerInvariant());
+            return label + Paint(fit, fit.State.ToLowerInvariant());
         double total = totalMiB / 1024, free = freeMiB / 1024, high = fit.HighGiB ?? low, spare = fit.SpareGiB ?? .5;
         int Cell(double gib) => (int)Math.Round(Math.Clamp(gib / total, 0, 1) * 29);
         int other = Cell(total - free), model = Math.Max(other, Cell(total - free + low)), margin = Math.Max(model, Cell(total - free + high));
         var bar = Term.Paint(Term.Dim, new string('█', other)) + Term.Paint(Term.Accent, new string('█', model - other)) + Term.Paint(Term.Yellow, new string('▒', margin - model)) + Term.Paint(Term.Dim, new string('░', 29 - margin) + "│");
         string range = fit.Estimated ? $"{low:0.0}–{high:0.0} of {free:0.0} GiB" : $"{low:0.0}+ of {free:0.0} GiB";
-        return Term.Paint(Term.Dim, "  GPU      ") + bar + "  " + Paint(fit, fit.State.ToLowerInvariant()) + Term.Paint(Term.Dim, " · " + range);
+        return label + bar + "  " + Paint(fit, fit.State.ToLowerInvariant()) + Term.Paint(Term.Dim, " · " + range);
     }
+
+    /// <summary>System memory in the shape of a card, for a model on the processor.</summary>
+    static GpuSample? SystemAsCard(GpuSample? sample) => sample is { SystemTotalGiB: { } total, SystemFreeGiB: { } free }
+        ? new(sample.At, [new("system", "System memory", null, total * 1024, (total - free) * 1024, free * 1024)], [], null, null) : null;
 
     static IEnumerable<string> Wrap(string text, int width)
     {
@@ -234,11 +264,11 @@ internal sealed partial class Interactive
         var placed = PlaceFor(model, reading, start.Context, start.Cache is { Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory);
         if (placed.TooBig) { Term.Line("  " + Term.Paint(Term.Yellow, ModelLadder.Label(start.Context) + ": " + ModelsCard.TooBigForMemory + ".")); return placed.Setup; }
         if (!placed.Asks) return start;
-        Term.Line("  " + Term.Paint(Term.Yellow, ModelsCard.FitQuestion(start.Context, placed.MoveGiB)));
-        if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "    " + ModelsCard.PlacementLine(start, ModelsCard.CardName(reading.Sample), placed.SystemGiB, profile?.Blocks ?? 0).Text)); return start; }
+        Term.Line("  " + Term.Paint(Term.Yellow, ModelsCard.FitQuestion(start.Context, placed.MoveGiB, ModelsCard.Shared(reading.Sample) ? ModelsCard.CardName(reading.Sample) : "")));
+        if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "    " + ModelsCard.PlacementLine(start, ModelsCard.CardName(reading.Sample), placed.SystemGiB, profile?.Blocks ?? 0, shared: ModelsCard.Shared(reading.Sample)).Text)); return start; }
         string Key(string key, string what) => Term.Paint(Term.Accent, key) + " " + what;
         var choices = ModelsCard.FitChoices(placed, profile, reading.Sample, gguf);
-        string system = choices[0].Title, pack = "pack the conversation tighter", smaller = "use " + ModelLadder.Label(best) + ", the best fit";
+        string system = choices[0].Title, pack = "pack the conversation tighter", smaller = "use " + ModelLadder.Label(best) + "";
         bool packs = placed.CanPack, shrinks = best < start.Context, splits = !placed.PackOnly;
         Term.Write("    " + string.Join("   ", new[] { splits ? Key("s", char.ToLowerInvariant(system[0]) + system[1..]) : "", packs ? Key("p", pack) : "", shrinks ? Key("b", smaller) : "", Key("n", "cancel") }.Where(x => x.Length > 0)) + "  " + Term.Paint(Term.Accent, "› "));
         char choice = Choose((splits ? "s" : "") + (packs ? "p" : "") + (shrinks ? "b" : "") + "n\x1b", CancellationToken.None);

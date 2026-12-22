@@ -67,7 +67,7 @@ internal static class ModelLadderChecks
 
         var big = new ModelMemoryProfile(16.4 * GiB, 0, 0, 32768, "", "This GGUF architecture needs a runtime-specific memory estimate.");
         var bound = ModelMemory.Assess(big, sample, 2048);
-        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && BestOf(big, sample).Kind == BestFitKind.Overflows && ModelsCard.Place(big, sample, 16384) is { Asks: true },
+        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && BestOf(big, sample).Kind == BestFitKind.Overflows && ModelsCard.Place(big, sample, 16384) is { Asks: false, OverGiB: > 0, SystemGiB: > 0 },
             "weights larger than free memory are too large even without a context estimate, and the best fit overflows into system memory");
         var small = big with { WeightBytes = 3 * GiB };
         check(ModelMemory.Assess(small, sample, 2048).State == ModelFit.Unverified && BestOf(small, sample) == (32768, BestFitKind.Coding) && ModelsCard.Place(small, sample, 32768) is { Asks: false, Setup.Gpu: true } && BestOf(small, null) == (Math.Min(ContextSizes.CodingFloor(), 32768), BestFitKind.Overflows),

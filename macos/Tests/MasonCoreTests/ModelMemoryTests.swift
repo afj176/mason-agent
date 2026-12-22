@@ -1,25 +1,52 @@
 import XCTest
 @testable import MasonCore
 
-/// Writes GGUF headers the way llama.cpp lays them out, so the reader is tested against real bytes.
+/// A tensor for a small GGUF file: 8-bit whole numbers unless it says otherwise.
+struct GgufTensor {
+    var name: String
+    var type: UInt32 = 24
+    var shape: [UInt64]
+    /// What it takes in the file.
+    var bytes: Int
+    init(_ name: String, _ bytes: Int) { self.name = name; shape = [UInt64(bytes)]; self.bytes = bytes }
+    init(_ name: String, type: UInt32, shape: [UInt64], bytes: Int) { self.name = name; self.type = type; self.shape = shape; self.bytes = bytes }
+}
+
+/// Writes GGUF files the way llama.cpp lays them out, so the reader is tested against real bytes.
 struct GgufHeader {
     enum Value {
-        case u32(UInt32), i32(Int32), f32(Float), f64(Double), bool(Bool), text(String), texts([String]), ints([Int32])
+        case u32(UInt32), u64(UInt64), i32(Int32), f32(Float), f64(Double), bool(Bool), text(String), texts([String]), ints([Int32])
     }
     var entries: [(String, Value)]
     var magic: UInt32 = 0x4655_4747
     var version: UInt32 = 3
+    var tensors = [GgufTensor("blk.0.attn_q.weight", 1024)]
+    var alignment = 32
 
+    func padded(_ size: Int) -> Int { (size + alignment - 1) / alignment * alignment }
+
+    /// The whole file: the header, then every tensor's data, each starting on the alignment.
+    func file() -> Data {
+        var data = bytes()
+        data.append(Data(count: padded(data.count) - data.count))
+        for (index, tensor) in tensors.enumerated() {
+            data.append(Data(count: index + 1 < tensors.count ? padded(tensor.bytes) : tensor.bytes))
+        }
+        return data
+    }
+
+    /// The metadata and the list of tensors, without their data.
     func bytes() -> Data {
         var data = Data()
         func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
         func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
         func text(_ s: String) { u64(UInt64(s.utf8.count)); data.append(contentsOf: Array(s.utf8)) }
-        u32(magic); u32(version); u64(1); u64(UInt64(entries.count))
+        u32(magic); u32(version); u64(UInt64(tensors.count)); u64(UInt64(entries.count))
         for (key, value) in entries {
             text(key)
             switch value {
             case .u32(let v): u32(4); u32(v)
+            case .u64(let v): u32(10); u64(v)
             case .i32(let v): u32(5); u32(UInt32(bitPattern: v))
             case .f32(let v): u32(6); u32(v.bitPattern)
             case .f64(let v): u32(12); u64(v.bitPattern)
@@ -28,6 +55,13 @@ struct GgufHeader {
             case .texts(let list): u32(9); u32(8); u64(UInt64(list.count)); list.forEach(text)
             case .ints(let list): u32(9); u32(5); u64(UInt64(list.count)); list.forEach { u32(UInt32(bitPattern: $0)) }
             }
+        }
+        var offset = 0
+        for tensor in tensors {
+            text(tensor.name); u32(UInt32(tensor.shape.count))
+            tensor.shape.forEach(u64)
+            u32(tensor.type); u64(UInt64(offset))
+            offset += padded(tensor.bytes)
         }
         return data
     }
@@ -43,11 +77,13 @@ final class ModelMemoryTests: XCTestCase {
     }
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder) }
 
-    /// A GGUF file with the header and `padding` bytes standing in for tensor data.
+    /// A GGUF file with the header and one layer of `padding` bytes.
     @discardableResult
     func write(_ name: String, _ header: GgufHeader, padding: Int = 4096) throws -> URL {
         let file = folder.appendingPathComponent(name)
-        try (header.bytes() + Data(count: padding)).write(to: file)
+        var whole = header
+        whole.tensors = [GgufTensor("blk.0.attn_q.weight", padding)]
+        try whole.file().write(to: file)
         return file
     }
     func size(_ file: URL) -> Double { Double((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber ?? 0) }
@@ -116,7 +152,7 @@ final class ModelMemoryTests: XCTestCase {
     func testDraftDependsOnTargetLayersRegardlessOfFileOrArchitectureName() throws {
         let common: [(String, GgufHeader.Value)] = [
             ("general.architecture", .text("example")), ("general.type", .text("model")),
-            ("tokenizer.chat_template", .text("tools tool_calls"))
+            ("tokenizer.chat_template", .text("{{ message.tool_calls }}"))
         ]
         try write("renamed.gguf", GgufHeader(entries: common + [("example.target_layers", .ints([1, 5, 9]))]), padding: 1_100_000)
         try write("main-MTP.gguf", GgufHeader(entries: common + [("example.nextn_predict_layers", .u32(1))]), padding: 1_100_000)
@@ -137,7 +173,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(profile.sizeLabel, "7.6B")
         // 32 layers × 8 KV heads × (128 + 128) × 2 bytes: head size is the embedding over the heads.
         XCTAssertEqual(profile.kvBytesPerToken, 32 * 8 * 256 * 2)
-        XCTAssertEqual(profile.weightBytes, size(file))
+        XCTAssertEqual(profile.weightBytes, 2 * 1024 * 1024, "what its tensors weigh, not the size of the file")
         XCTAssertEqual(profile.workspaceBytes, 0.75 * gib + ModelMemory.batchBytes(), "the compute buffer for 1,024-token micro-batches is counted")
         XCTAssertEqual(ModelMemory.batchBytes(), 0.5 * gib)
         XCTAssertEqual(profile.workspacePerToken, 0)
@@ -156,7 +192,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(profile.unknownReason, "This GGUF architecture needs a runtime-specific memory estimate.")
         XCTAssertEqual(profile.maxContext, 40960)
         XCTAssertTrue(profile.contextDeclared)
-        XCTAssertEqual(profile.weightBytes, size(file))
+        XCTAssertEqual(profile.weightBytes, 1_000_000)
         XCTAssertEqual(profile.architecture, "inkling2_loop")
     }
 
@@ -175,10 +211,13 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertEqual(bad.weightBytes, 0)
         var wrongVersion = llama(); wrongVersion.version = 1
         XCTAssertEqual(ModelMemory.readGguf(try write("v1.gguf", wrongVersion)).unknownReason, ModelMemory.unreadable)
-        // A header cut short reads as unreadable, not as a crash.
+        // A header cut short keeps what came before the cut; one cut before its architecture is unreadable.
         let whole = llama().bytes()
         let cut = folder.appendingPathComponent("cut.gguf")
         try whole.prefix(whole.count / 2).write(to: cut)
+        XCTAssertEqual(ModelMemory.readGguf(cut).architecture, "llama")
+        XCTAssertTrue(ModelMemory.readGguf(cut).isUnknown)
+        try whole.prefix(40).write(to: cut)
         XCTAssertEqual(ModelMemory.readGguf(cut).unknownReason, ModelMemory.unreadable)
 
         var missing = llama()
@@ -233,11 +272,15 @@ final class ModelMemoryTests: XCTestCase {
 
     func testSplitGgufWeighsEveryPart() throws {
         let first = try write("big-00001-of-00003.gguf", llama(), padding: 100_000)
-        let second = folder.appendingPathComponent("big-00002-of-00003.gguf"), third = folder.appendingPathComponent("big-00003-of-00003.gguf")
-        try Data(count: 300_000).write(to: second)
-        try Data(count: 500_000).write(to: third)
+        // The other parts have their own lists and little else.
+        for (part, layer, bytes) in [(2, 1, 300_000), (3, 2, 500_000)] {
+            let tensors = [GgufTensor("blk.\(layer).attn_q.weight", bytes)]
+            let file = folder.appendingPathComponent("big-0000\(part)-of-00003.gguf")
+            try GgufHeader(entries: [("split.no", .u32(UInt32(part - 1)))], tensors: tensors).file().write(to: file)
+        }
         XCTAssertEqual(ModelMemory.parts(of: first).map(\.lastPathComponent), ["big-00001-of-00003.gguf", "big-00002-of-00003.gguf", "big-00003-of-00003.gguf"])
-        XCTAssertEqual(ModelMemory.readGguf(first).weightBytes, size(first) + 300_000 + 500_000)
+        XCTAssertEqual(ModelMemory.readGguf(first).weightBytes, 900_000)
+        XCTAssertEqual(ModelMemory.readGguf(first).layerBytes.filter { $0 > 0 }, [100_000, 300_000, 500_000])
         let model = LocalModel(name: "big-00001-of-00003", path: first.path, bytes: 0, source: "test")
         XCTAssertEqual(model.trashItems.count, 3)
     }
@@ -284,14 +327,14 @@ final class ModelMemoryTests: XCTestCase {
         let tight = ModelMemory.assess(profile, memory: memory, context: 16384)
         XCTAssertEqual(tight.state, .tight)
         XCTAssertEqual(ModelMemory.card(tight, step: 16384, architecture: "qwen2", cpu: false, running: false).detail,
-                       "6.8–7.9 GiB at 16K · other apps could push it over. Try a smaller context or close apps using the GPU.")
+                       "6.8–7.9 GiB at 16K · other apps could push it over. Try a smaller context or close other apps.")
 
         let over = ModelMemory.assess(profile, memory: memory, context: 32768)
         XCTAssertEqual(over.state, .tooLarge)
         XCTAssertFalse(over.lowerBound)
         let overCard = ModelMemory.card(over, step: 32768, architecture: "qwen2", cpu: false, running: false)
         XCTAssertEqual(overCard.title, "Too big for this Mac's memory")
-        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB budgeted.")
+        XCTAssertEqual(overCard.detail, "8.8–10.2 GiB at 32K · more than the 8.0 GiB free.")
 
         // A context beyond the model's capacity is estimated at the capacity.
         XCTAssertEqual(ModelMemory.assess(profile, memory: memory, context: 65536).tokens, 32768)
@@ -307,7 +350,7 @@ final class ModelMemoryTests: XCTestCase {
         XCTAssertNil(fit.lowGiB)
         XCTAssertEqual(ModelMemory.stepMemory(fit), "10.0+ GiB")
         XCTAssertEqual(ModelMemory.card(fit, step: 4096, architecture: "inkling2_loop", cpu: false, running: false).detail,
-                       "The weights alone are 10.0 GiB and 8.0 GiB budgeted. Context memory for inkling2_loop is not estimated yet.")
+                       "The weights alone are 10.0 GiB and 8.0 GiB is free. Context memory for inkling2_loop is not estimated yet.")
         XCTAssertEqual(ModelMemory.recommend(large, memory: memory), ContextRecommendation(gpu: false, context: 2048, text: "Suggested: CPU · weights exceed free memory"))
         XCTAssertEqual(ModelMemory.summary(large, memory: memory, role: .coding), FitSummary(marks: [("✕", .tooLarge)], note: "weights alone exceed free memory"))
 

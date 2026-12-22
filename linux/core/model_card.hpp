@@ -27,18 +27,27 @@ Settings placed(int context, sizes::Answer answer, const sizes::Under& under, co
 /// The settings a model opens with: the size and the answer of the last load, placed again for the memory free now
 /// (a model placed by hand in the terminal keeps what was chosen), else the best fit.
 Settings remembered(const LocalModel& model, const sizes::Under& under, const MemoryReading& memory, const Preferences& preferences, const ModelRecord* record);
+/// What a model is started with: the size asked for, or the one it was used at before, placed again for
+/// the engine and memory here, so one once put on the processor by mistake moves to the graphics chip. A model placed
+/// by hand keeps what was chosen. It takes a memory reading, so never on the app's main loop.
+Settings placed_again(const LocalModel& model, const std::string& runtime, const Settings& last);
 /// The profile under these settings, with the starts Mason saw at them.
 MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const Settings& settings, const std::string& runtime, const MemoryReading& memory);
 
 /// A model Mason has loaded.
 struct Loaded {
     std::string name, path;
-    /// What it takes of the memory on show (nothing when it runs on the processor beside a graphics card).
+    /// What it takes of the memory on show (nothing when it runs on the processor beside a card with its own memory).
     double bytes = 0;
     bool in_use = false;
+    /// What it takes of system memory: its overflow, all of it on the processor or on a chip that shares the memory.
+    double system_bytes = 0;
+    /// The engine's devices it runs on, or empty when that isn't known.
+    std::string devices = {};
 };
-/// What a loaded model takes of the memory on show.
-double loaded_bytes(const MemoryProfile& under, const Settings& settings, const MemoryReading& memory);
+/// A loaded model's entry, with what it takes at these settings. `at` gives its profile under settings (`under`).
+Loaded loaded(const std::string& name, const std::string& path, const std::function<MemoryProfile(const Settings&)>& at, const Settings& settings, const MemoryReading& memory,
+              const std::string& devices, bool in_use);
 
 /// Where memory stands: everything loaded by Mason, and what other apps hold.
 struct Room {
@@ -53,7 +62,18 @@ struct Room {
     std::vector<const Loaded*> beside(const std::string& path) const;
     /// The memory with nothing of `path` in it and what stays beside it taken out: what `assess` compares with.
     MemoryReading free_for(const std::string& path) const;
+    /// The same room seen from the processor: system memory, and what each loaded model takes of it.
+    Room processor() const;
+    /// Whether a loaded model takes the memory on show: one on another card does not.
+    bool here(const Loaded& model) const;
+    /// What a loaded model takes of the memory on show. One on several cards holds an equal part of each.
+    double held(const Loaded& model) const;
 };
+/// The room for one model, with what the models that leave for it give back: on the card with its own memory that has
+/// the most free then, on two or more together only when it is too big for that one at the coding floor, and where
+/// PyTorch runs for a Transformers model. `as_it_runs`: a loaded model is seen on the devices it was started on, and
+/// not where another setup of it would go.
+Room room_for(const Room& room, const LocalModel& model, const MemoryProfile& profile, const std::string& runtime, const ModelRecord* record = nullptr, bool as_it_runs = true);
 
 /// One of the lines under the headline: a tick when it is good news, amber when it costs something.
 struct Line {
@@ -65,13 +85,13 @@ struct Line {
 struct Chip {
     int tokens = 0;
     std::string label;  ///< "64K"
-    std::string line;   ///< "Best fit", "Ran here before", "Short chats only", "Fits", "Slower: 1.3 GB too big", "Most this model holds"
+    std::string line;   ///< "Best fit", "Ran here before", "Short chats only", "Fits", "Slower: 1.3 GB too big", "Fits, slowest", "Most this model holds"
     std::string need;   ///< "23.8 GB"
     Tone tone = Tone::Muted;
     bool chosen = false;
 };
 
-/// "How should it fit?": shown only when the chosen size is too big for graphics memory.
+/// "How should it fit?": shown only when the chosen size is too big for graphics memory and there are two answers.
 struct Option {
     sizes::Answer answer;
     std::string title, hint;
@@ -89,6 +109,15 @@ struct Segment {
     double share = 0;
 };
 
+/// What stands between the engine and the graphics chip, in the card's notice box.
+struct Notice {
+    enum class Fix { None, GetVulkan, CheckAgain };
+    std::string heading, text, button;
+    Fix fix = Fix::None;
+};
+/// The notice for this reading, or nothing. `full_speed`: this model would sit wholly on the chip.
+std::optional<Notice> engine_notice(const MemoryReading& memory, bool full_speed);
+
 enum class State { NotLoaded, Loading, InUse, OtherInUse, Loaded };
 enum class Action { Load, Reload, Switch, Alongside, Use, Unload, TestSpeed };
 struct Button {
@@ -100,9 +129,11 @@ struct Button {
 struct Card {
     State state = State::NotLoaded;
     std::string state_line;
+    std::optional<Notice> notice;
     /// The size in view: "Best fit for this computer" or "Your choice", "64K context", and the coding, placement and
-    /// memory lines.
+    /// memory lines. Too big for the computer: a red label, and "Needs 247.1 GB".
     std::string label, headline;
+    Tone label_tone = Tone::Good;
     bool best = false;
     std::vector<Line> lines;
     /// The memory bar, and the sentence under it: empty when there is nothing to say.

@@ -25,6 +25,7 @@ const char* const kCss = R"css(
 .mp-medium { font-weight: 500; }
 .mp-note, .mp-small-text { font-size: 12px; }
 .mp-note, .mp-muted { color: @mason_muted; }
+.mp-notice { padding: 12px 14px; border: 1px solid alpha(@mason_fit_tight, 0.4); border-radius: 8px; background: alpha(@mason_fit_tight, 0.07); }
 .mp-state { font-size: 12px; font-weight: 600; color: @mason_muted; }
 .mp-mono { font-family: monospace; font-size: 12px; }
 .mp-good { color: @mason_fit_good; }
@@ -39,6 +40,7 @@ menubutton.mp-name > button label { font-size: 24px; font-weight: 700; }
 .mp-tile:hover { background: alpha(@view_fg_color, 0.04); }
 .mp-tile:checked, .mp-tile.mp-picked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.1); }
 .mp-size-label { font-size: 12px; font-weight: 600; color: @accent_color; }
+.mp-size-label.mp-over { color: @mason_fit_over; }
 .mp-headline { font-size: 36px; font-weight: 600; letter-spacing: -0.5px; }
 .mp-model-card button.mp-button { min-height: 34px; }
 menubutton.mp-select > button { min-height: 30px; padding: 0 11px; border: 1px solid @mason_seam; border-radius: 6px; background: mix(@card_bg_color, @view_fg_color, 0.05); box-shadow: none; font-weight: 400; font-size: 13px; }
@@ -54,7 +56,7 @@ menubutton.mp-select popover.mp-menu > contents, menubutton.thinking-chip popove
 .mp-dot.mp-good { background: @mason_fit_good; }
 .mp-dot.mp-tight, .mp-dot.mp-over { background: @mason_fit_tight; }
 entry.mp-find, .mp-find { min-height: 30px; border-radius: 7px; font-size: 13px; }
-.mp-hub-row { padding: 10px 0; border-bottom: 1px solid @mason_seam; }
+.mp-hub-row { padding: 2px 0; border-bottom: 1px solid @mason_seam; }
 button.mp-button { min-height: 28px; padding: 0 13px; font-size: 13px; font-weight: 400; border-radius: 6px; box-shadow: none; }
 button.mp-button:not(.suggested-action):not(.destructive-action) { border: 1px solid @mason_seam; background: mix(@card_bg_color, @view_fg_color, 0.05); }
 button.mp-button:not(.suggested-action):not(.destructive-action):hover { background: mix(@card_bg_color, @view_fg_color, 0.1); }
@@ -287,8 +289,22 @@ void ModelsPage::tell(const std::string& heading, const std::string& body) { con
 // ---- the card ------------------------------------------------------------------------------------------------------
 
 const LocalModel* ModelsPage::selected() const {
+    if (const Controller::HubModelOpen* open = hub_model()) return &open->model;
     const auto found = std::find_if(controller_.local_models.begin(), controller_.local_models.end(), [&](const LocalModel& model) { return model.path == selected_; });
     return found == controller_.local_models.end() ? nullptr : &*found;
+}
+
+const Controller::HubModelOpen* ModelsPage::hub_model() const { return controller_.hub_open && controller_.hub_open->model.path == selected_ ? &*controller_.hub_open : nullptr; }
+
+void ModelsPage::open_found(const models_view::Found& found) {
+    if (const LocalModel* here = controller_.on_this_computer(found)) {
+        select(here->path);
+        return;
+    }
+    selected_ = hub::stand_in(found.repository, found.build).path;
+    draft_set_ = draft_changed_ = false;
+    controller_.open_on_card(found);
+    refresh();
 }
 
 void ModelsPage::select(const std::string& path) {
@@ -337,6 +353,9 @@ void ModelsPage::build_card(Gtk::Box& body) {
     bear_.set_valign(Gtk::Align::CENTER);
     top->append(bear_);
     card_.append(*top);
+    notice_.add_css_class("mp-notice");
+    notice_.set_visible(false);
+    card_.append(notice_);
 
     // The size in view on the left, the buttons on the right.
     auto* fit = row(28);
@@ -500,6 +519,17 @@ void ModelsPage::refresh_card() {
             draft_set_ = draft_changed_ = false;
         }
     }
+    // Downloaded: the card shows the file on this computer.
+    if (const Controller::HubModelOpen* open = hub_model()) {
+        if (const LocalModel* here = c.on_this_computer(open->found)) {
+            // A size chosen before the download stays chosen.
+            selected_ = here->path;
+            if (!draft_changed_) draft_set_ = false;
+            c.hub_open.reset();
+        }
+    } else {
+        c.hub_open.reset();  // another model was picked
+    }
     if (!selected()) {
         draft_set_ = draft_changed_ = false;
         const std::string last = Preferences::load().last_model_path;
@@ -534,7 +564,7 @@ void ModelsPage::refresh_card() {
         if (print == buttons_shown_) return;
         buttons_shown_ = print;
         clear(buttons_);
-        for (auto& [text, accent, action] : list) buttons_.append(*button(text, [action = action] { soon(action); }, accent));
+        for (auto& [text, accent, action] : list) buttons_.append(*button(text, [action = action] { if (action) soon(action); }, accent, static_cast<bool>(action)));
     };
     auto set_bear = [this](const std::string& name, int height, const std::string& meaning) {
         if (bear_shown_ == name) return;
@@ -555,12 +585,34 @@ void ModelsPage::refresh_card() {
         accessible(name_button_, "Choose a model");
         kind_.set_visible(false);
         can_.set_visible(false);
+        notice_.set_visible(false);
         details_.set_visible(false);
         size_block_.set_visible(false);
         problem_.set_visible(false);
         set_bear(pose::choose_model, 92, "choose a model");
         remembers_.set_text("Mason needs a model to chat and write code. Get one that fits this computer, or add a folder that has some.");
         set_buttons("empty", {{"Add folder", false, [this] { choose_folder(false); }}, {"Find a model", true, [this] { open_picker(false); }}});
+        return;
+    }
+
+    // A model on Hugging Face: the same card, with Get in place of what needs the file here.
+    const Controller::HubModelOpen* open = hub_model();
+    const auto set_get = [&](bool accent) {
+        const auto [text, can_get] = c.get_words(open->found);
+        set_buttons("hub|" + open->model.path + "|" + text + (accent ? "*" : ""), {{text, accent && can_get, can_get ? std::function<void()>([this, found = open->found] { controller_.fetch(found); }) : nullptr}});
+    };
+    const std::string publisher = open ? "On Hugging Face · " + open->found.id.substr(0, open->found.id.find('/')) : "";
+    if (open && !open->header) {
+        const std::string shown = model_card::display_name(*model), packed = model_card::quant(*model, nullptr);
+        show_state(publisher, "");
+        name_label_.set_text(shown);
+        accessible(name_button_, shown + ". Choose another model");
+        kind_.set_text((packed.empty() ? "" : packed + " · ") + models_view::gb_text(static_cast<double>(model->bytes)));
+        kind_.set_visible(true);
+        for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&can_, &notice_, &details_, &size_block_, &problem_}) part->set_visible(false);
+        set_bear(pose::choose_model, 92, "not on this computer");
+        remembers_.set_text(open->failed ? "Mason couldn't read the file on Hugging Face. It checks the model after the download." : "Reading the file on Hugging Face…");
+        set_get(true);
         return;
     }
 
@@ -572,15 +624,33 @@ void ModelsPage::refresh_card() {
         draft_ = loading && c.starting.context > 0 ? c.starting : server ? Controller::settings_of(*server) : c.settings_for(*model);
         draft_set_ = c.memory.usable() || server;
     }
-    const model_card::Room room = c.room();
+    // Seen where it runs, until another size is picked: that one goes where a start would put it.
+    const model_card::Room room = c.room_of(c.room(), *model, !draft_changed_ || (server && draft_.context == server->context));
+    // A size picked here is placed again each time: the memory, the exact figures or the engine may have changed.
+    if (draft_changed_ && !loading) {
+        draft_ = place(*model, room, draft_.context);
+        // Picking what is running already is no change.
+        if (const auto now = server ? std::optional(Controller::settings_of(*server)) : std::nullopt; now && now->context == draft_.context && now->cpu == draft_.cpu && model_card::answer_of(*now) == draft_answer_) draft_ = *now;
+    }
     const std::string name = model_card::display_name(*model);
     const std::optional<model_card::Settings> running = server ? std::optional(Controller::settings_of(*server)) : std::nullopt;
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), c.home());
-    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings); }, running, loading, room,
+    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, room.memory); }, running, loading, room,
                                                    record ? &*record : nullptr, !model->transformers);
 
+    // What it needs exactly, worked out behind the card: the sizes on show first, then the rest.
+    if (!loading && !open) {
+        std::vector<int> sizes;
+        for (const std::vector<model_card::Chip>& group : {card.chips, card.sizes}) {
+            for (const model_card::Chip& chip : group) {
+                if (std::find(sizes.begin(), sizes.end(), chip.tokens) == sizes.end()) sizes.push_back(chip.tokens);
+            }
+        }
+        c.measure_needs(*model, room.memory, draft_.cpu || !room.memory.gpu, std::move(sizes));
+    }
+
     const bool waiting = c.waiting_path() == model->path;
-    show_state(waiting ? "Loads when the running request ends" : card.state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
+    show_state(open ? publisher : waiting ? "Loads when the running request ends" : card.state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
     name_label_.set_text(name);
     accessible(name_button_, name + ". Choose another model");
     const std::string quant = model_card::quant(*model, profile == c.profiles.end() ? nullptr : &profile->second);
@@ -590,7 +660,7 @@ void ModelsPage::refresh_card() {
     details_.set_visible(true);
     size_block_.set_visible(true);
 
-    const std::vector<model_card::Can> can = model_card::can_do(c.declared(*model));
+    const std::vector<model_card::Can> can = model_card::can_do(open ? open->header->declared : c.declared(*model));
     std::string can_print;
     for (const model_card::Can& item : can) can_print += item.text + "|";
     if (can_print != can_shown_) {
@@ -616,8 +686,41 @@ void ModelsPage::refresh_card() {
     else if (card.state == model_card::State::InUse) set_bear(pose::running, 80, "running");
     else set_bear(pose::choose_model, 92, "not running");
 
-    // The size in view: the label, the headline and its three lines.
+    // An engine that can't use the graphics chip, and what puts it right.
+    notice_.set_visible(card.notice.has_value());
+    const std::string notice_print = card.notice ? card.notice->heading + "|" + card.notice->text + "|" + card.notice->button + (c.engine_busy().empty() ? "" : "|" + c.engine_busy()) : "";
+    if (notice_print != notice_shown_) {
+        notice_shown_ = notice_print;
+        clear(notice_);
+        if (card.notice) {
+            auto* mark = Gtk::make_managed<Gtk::Image>();
+            mark->set_from_icon_name("dialog-warning-symbolic");
+            mark->set_pixel_size(16);
+            mark->add_css_class("mp-tight");
+            notice_.append(*mark);
+            auto* words = column(2);
+            words->set_hexpand(true);
+            words->append(*wrapped(card.notice->heading, {"mp-strong"}));
+            words->append(*wrapped(c.engine_busy().empty() ? card.notice->text : c.engine_busy(), {"mp-small-text", "mp-muted"}));
+            notice_.append(*words);
+            if (!card.notice->button.empty()) {
+                auto* fix = button(card.notice->button, [this, vulkan = card.notice->fix == model_card::Notice::Fix::GetVulkan] {
+                    soon([this, vulkan] {
+                        if (vulkan) controller_.get_vulkan_engine();
+                        else controller_.check_engine();
+                    });
+                }, true, c.engine_busy().empty());
+                fix->set_valign(Gtk::Align::CENTER);
+                notice_.append(*fix);
+            }
+            accessible(notice_, card.notice->heading + ". " + card.notice->text);
+        }
+    }
+
+    // The size in view: the label, the headline and its lines.
     size_label_.set_text(card.label);
+    if (card.label_tone == Tone::Over) size_label_.add_css_class("mp-over"), size_label_.remove_css_class("mp-accent");
+    else size_label_.add_css_class("mp-accent"), size_label_.remove_css_class("mp-over");
     headline_.set_text(card.headline);
     std::string lines_print;
     for (const model_card::Line& line : card.lines) lines_print += line.text + "|" + std::to_string(static_cast<int>(line.tone)) + "|";
@@ -652,8 +755,10 @@ void ModelsPage::refresh_card() {
     }
     memory_bar_.set_parts(parts);
     memory_bar_.set_visible(!parts.empty());
-    sentence_.set_text(card.sentence);
-    sentence_.set_visible(!card.sentence.empty());
+    // Before the first reading comes back there is nothing to say about it yet.
+    const bool said = !card.sentence.empty() && (c.memory_read || c.memory.usable());
+    sentence_.set_text(said ? card.sentence : "");
+    sentence_.set_visible(said);
     accessible(memory_bar_, "How the memory is shared: " + shares + card.sentence);
 
     // The chips stay the same widgets while the sizes do, so the keyboard keeps its place.
@@ -780,6 +885,12 @@ void ModelsPage::refresh_card() {
         }
     }
 
+    if (open) {
+        problem_.set_visible(false);
+        remembers_.set_text("Worked out from the file on Hugging Face.");
+        set_get(card.label_tone != Tone::Over);
+        return;
+    }
     const Controller::PickState pick = c.pick_state(model->path);
     const bool no_engine = c.runtime_path.empty() && !model->transformers;
     const bool needs_update = pick.kind != Controller::PickState::Kind::Selectable;
@@ -829,7 +940,7 @@ void ModelsPage::refresh_card() {
     std::string print = model->path;
     std::vector<std::tuple<std::string, bool, std::function<void()>>> list;
     for (const model_card::Button& item : card.buttons) {
-        print += "|" + item.text;
+        print += "|" + item.text + (item.accent ? "*" : "");
         list.push_back({item.text, item.accent, [this, action = item.action] { act(action); }});
     }
     set_buttons(print, std::move(list));
@@ -861,19 +972,25 @@ void ModelsPage::act(Action action) {
     refresh();
 }
 
+model_card::Settings ModelsPage::place(const LocalModel& model, const model_card::Room& room, int tokens) {
+    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), controller_.home());
+    return model_card::placed(tokens, draft_answer_, [&](const CachePlan& plan) { return controller_.profile_under(model, {tokens, false, plan}, room.memory); }, room.free_for(model.path), record ? &*record : nullptr,
+                              !model.transformers);
+}
+
 void ModelsPage::choose_size(int tokens, std::optional<sizes::Answer> answer) {
     const LocalModel* model = selected();
     if (!model) return;
     // Mason places the size: wholly on the card when it fits, else by the answer to "How should it fit?".
-    const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), controller_.home());
-    change(model_card::placed(tokens, answer.value_or(model_card::answer_of(draft_)), [&](const CachePlan& plan) { return controller_.profile_under(*model, {tokens, false, plan}); },
-                              controller_.room().free_for(model->path), record ? &*record : nullptr, !model->transformers));
+    draft_answer_ = answer.value_or(draft_changed_ ? draft_answer_ : model_card::answer_of(draft_));
+    const ModelServer* server = controller_.loaded().find(model->path);
+    change(place(*model, controller_.room_of(controller_.room(), *model, server && server->context == tokens), tokens));
 }
 
 void ModelsPage::use_custom_size() {
     const LocalModel* model = selected();
     if (!model) return;
-    const sizes::CustomSize typed = sizes::custom_size(custom_entry_.get_text(), controller_.profile_under(*model, {}), model_card::display_name(*model));
+    const sizes::CustomSize typed = sizes::custom_size(custom_entry_.get_text(), controller_.profile_under(*model, {}, controller_.memory), model_card::display_name(*model));
     custom_problem_.set_text(typed.problem);
     custom_problem_.set_visible(!typed.tokens);
     if (!typed.tokens) return;
@@ -981,11 +1098,18 @@ void ModelsPage::refresh_picker() {
     for (const auto& [row, path] : here) print += "|" + path + row.status + row.fit + (row.chosen ? "*" : "");
     if (searching || suggesting) {
         for (const models_view::Found& item : hub) print += "|" + item.id + item.build.file;
-        print += "|" + (c.download ? c.download->key : "");
-        for (const UnfinishedDownload& item : c.paused_downloads) print += "|" + item.key();
+        print += hub_model() ? "|" + selected_ : "";
     }
-    if (print == found_shown_) return;
+    if (print == found_shown_) {
+        for (const auto& [item, get] : hub_buttons_) {
+            const auto [words, can_get] = c.get_words(item);
+            if (get->get_label().raw() != words) get->set_label(words);
+            get->set_sensitive(can_get);
+        }
+        return;
+    }
     found_shown_ = print;
+    hub_buttons_.clear();
     clear(found_);
     for (const auto& [row, path] : here) {
         found_.append(*model_row(row, 46, 106, [this, path = path] {
@@ -1005,29 +1129,41 @@ void ModelsPage::refresh_picker() {
     if (others > 0 && text.empty() && !images_only_) note(std::to_string(others) + (others == 1 ? " more file can't chat or write code. Files and folders says why." : " more files can't chat or write code. Files and folders says why."));
     if (!searching && !suggesting) return;
     auto* section = column(0);
-    section->set_margin_start(12);
+    section->set_margin_start(2);
     section->set_margin_end(12);
     section->set_margin_top(8);
-    section->append(*label("On Hugging Face", {"mp-note", "mp-strong"}));
-    std::set<std::string> waiting;
-    for (const UnfinishedDownload& item : c.paused_downloads) waiting.insert(item.key());
+    auto* title = label("On Hugging Face", {"mp-note", "mp-strong"});
+    title->set_margin_start(10);
+    section->append(*title);
     for (const models_view::Found& item : hub) {
         auto* line = row(14, {"mp-hub-row"});
         auto* words = column(1);
         words->set_hexpand(true);
         words->append(*clipped(item.name, {"mp-strong"}));
         words->append(*clipped(item.fit + " · " + item.why, {"mp-small-text", "mp-muted"}));
-        line->append(*words);
-        const std::string key = downloads::prepare(item.repository, item.build, item.companion, false).key();
-        const bool on_the_way = (c.download && c.download->key == key) || waiting.count(key);
-        auto* get = button(on_the_way ? "Downloading" : "Get · " + models_view::gb_text(item.bytes), [this, item] { soon([this, item] { controller_.fetch(item); }); }, false, !on_the_way);
+        // The row opens the model on the card; Get downloads it straight away.
+        auto* about = Gtk::make_managed<Gtk::Button>();
+        about->set_child(*words);
+        about->set_hexpand(true);
+        about->add_css_class("mp-menu-row");
+        if (hub::stand_in(item.repository, item.build).path == selected_) about->add_css_class("mp-chosen");
+        accessible(*about, "See " + item.name + ". " + item.fit);
+        about->signal_clicked().connect([this, item] {
+            picker_.popdown();
+            soon([this, item] { open_found(item); });
+        });
+        line->append(*about);
+        const auto [get_text, can_get] = c.get_words(item);
+        auto* get = button(get_text, [this, item] { soon([this, item] { controller_.fetch(item); }); }, false, can_get);
         get->add_css_class("mp-small-button");
+        hub_buttons_.push_back({item, get});
         line->append(*get);
         section->append(*line);
     }
     if (c.hub_busy()) {
         auto* line = row(8);
         line->set_margin_top(10);
+        line->set_margin_start(10);
         auto* spinner = Gtk::make_managed<Gtk::Spinner>();
         spinner->start();
         line->append(*spinner);
@@ -1036,6 +1172,7 @@ void ModelsPage::refresh_picker() {
     } else if (hub.empty()) {
         auto* none = wrapped(!c.hub_problem.empty() ? c.hub_problem : suggesting ? "Type a name to search, such as Qwen coder." : "Nothing Mason can download matches that.", {"mp-muted"});
         none->set_margin_top(8);
+        none->set_margin_start(10);
         section->append(*none);
     }
     found_.append(*section);

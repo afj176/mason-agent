@@ -191,6 +191,8 @@ public sealed record ChatServerInfo(bool Llama, bool IdentityVerified, int? Cont
     /// sends OpenAI tools and reads tool_calls. Decided from the declaration only, never from a model or template name.</summary>
     public bool NativeTools { get; init; }
     public bool Vision {get;init;}
+    /// <summary>The sampling a request starts from when it sends none (/props); null when the server doesn't say.</summary>
+    public CodeSampling? Sampling { get; init; }
     /// <summary>The markers the model's chat template writes around a tool call, read from the template itself (harness-parity §3).</summary>
     public IReadOnlyList<CallMarkers> CallMarkers { get; init; } = [];
     public bool ExactContext => Llama || ManagedTokenCount;
@@ -291,14 +293,14 @@ public sealed partial class LocalAiClient
         { Vision=root.TryGetProperty("modalities",out var modalities) && modalities.ValueKind==JsonValueKind.Object && modalities.TryGetProperty("vision",out var vision) && vision.ValueKind==JsonValueKind.True,
           // agent-loop.md §4: tools[] for every OpenAI-compatible server, unless it declares it has no tool calls.
           NativeTools=!(root.TryGetProperty("chat_template_caps",out var caps)&&caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_tool_calls",out var toolCalls)&&toolCalls.ValueKind==JsonValueKind.False),
-          CallMarkers=ToolCallRecovery.Markers(TemplateOf(root)) };
+          CallMarkers=ToolCallRecovery.Markers(TemplateOf(root)), Sampling=CodeSampling.FromProps(root) };
     }
     /// <summary>The chat template from llama.cpp's /props, else the GGUF's tokenizer.chat_template at its model_path.</summary>
     static string TemplateOf(JsonElement props)
     {
         if (props.TryGetProperty("chat_template", out var written) && written.ValueKind == JsonValueKind.String && written.GetString() is { Length: > 0 } template) return template;
         return props.TryGetProperty("model_path", out var path) && path.ValueKind == JsonValueKind.String && path.GetString() is { Length: > 0 } file && File.Exists(file)
-            ? GgufHeader.TryRead(file, template: true)?.ChatTemplate ?? "" : "";
+            ? GgufHeader.TryRead(file)?.ChatTemplate ?? "" : "";
     }
     /// <summary>Ollama's chat template (/api/show) gives the call markers when the server has no /props (harness-parity §3).</summary>
     async Task<IReadOnlyList<CallMarkers>> OllamaCallMarkers(AiEndpointProfile profile, string key, CancellationToken ct)

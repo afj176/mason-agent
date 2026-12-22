@@ -1137,7 +1137,8 @@ final class CLI: ModelSelection {
             }
             for line in try ProjectNotes.command(arguments, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/generation":
-            for line in try Generation.command(rest, endpoint: endpoint).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            let defaults = rest.isEmpty ? await Generation.defaults(for: endpoint, path: server?.modelPath) : Generation.Defaults()
+            for line in try Generation.command(rest, endpoint: endpoint, defaults: defaults).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/policy":
             for line in try Policies.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/search":
@@ -1822,11 +1823,11 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.dim, "  /models setup suggests one that fits and downloads it · /models search TEXT looks on Hugging Face."))
             return
         }
-        let memory = MemoryReading.unified(), shown = Array(listed.prefix(40))
+        let memory = MemoryReading.now(), shown = Array(listed.prefix(40))
         let runtime = LlamaRuntime.find() == nil ? "llama.cpp not installed" : "llama.cpp " + (found.build ?? "installed")
         Term.line()
         Term.line("  " + Term.paint(Term.bold, "On this computer") + Term.paint(Term.dim, " · \(runtime) · \(memory.label) · ") + ModelMemory.one(memory.freeGiB)
-                  + Term.paint(Term.dim, " of \(ModelMemory.one(memory.totalGiB)) GiB free"))
+                  + Term.paint(Term.dim, " of \(ModelMemory.one(memory.ceilingGiB)) GiB free"))
         Term.line()
         let nameWidth = min(40, max(5, shown.map(\.name.count).max() ?? 5))
         Term.line(Term.paint(Term.dim, "   #  " + "Model".padding(toLength: nameWidth, withPad: " ", startingAt: 0) + "Size".leftPad(9) + "  " + "Reads images".padding(toLength: 14, withPad: " ", startingAt: 0) + "Fit"))
@@ -1924,22 +1925,37 @@ final class CLI: ModelSelection {
         }
         if setup || preview || advanced {
             guard model.startable else { throw MasonError(model.verdict) }
-            let raw = ModelMemory.read(model), memory = room(for: model, alongside: alongside)
+            // On an Intel Mac the engine runs on the processor whatever is asked, so there is nothing to place.
+            let intel = MacMemory.read().processor
+            if intel, advanced { throw MasonError("On this Mac models run on the processor, so there are no cache or layer settings.") }
+            if intel { cpu = nil }
+            var raw = ModelMemory.read(model)
             let saved = Preferences.load().modelSetups?[model.path].flatMap { $0.context >= 64 && (!raw.contextDeclared || $0.context <= raw.maxContext) ? $0 : nil }
             if advanced && (model.transformers || cpu == true) { throw MasonError("Cache and layer settings require GPU compute and GGUF.") }
             if advanced { cpu = false }
-            let plan = advanced ? CachePlan(kv: kv ?? "f16", layers: layers.map { Int($0) ?? 0 } ?? -1) : cpu == true ? CachePlan() : saved?.cache ?? CachePlan()
+            // The person's own choice of the processor is kept; one Mason made is placed again.
+            let processor = !intel && (cpu ?? (context == nil && saved?.cpu == true && saved?.byHand == true))
+            let memory = room(for: model, alongside: alongside, processor: processor)
+            let plan = processor || intel ? CachePlan() : advanced ? CachePlan(kv: kv ?? "f16", layers: layers.map { Int($0) ?? 0 } ?? -1) : saved?.cache ?? CachePlan()
             guard plan.valid(raw.blocks), layers == nil || plan.layers > 0 else { throw MasonError("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.") }
-            var profile = plan.configured(raw)
-            profile.observations = FitObservation.read(FitObservation.file(model, runtime: LlamaRuntime.find(), cpu: false, cache: plan, home: home))
+            let runtime = LlamaRuntime.find()
+            // The engine works out the size asked for in under a second. Without its tool the estimate stays.
+            if !model.transformers, let runtime, let tokens = context ?? saved?.context, ModelNeeds.tool(beside: runtime) != nil {
+                let name = processor || intel ? ModelNeeds.processorName : plan.kv, home = self.home
+                if plan.layers <= 0, raw.needs[name]?[tokens] == nil {
+                    _ = try await busy("Working out the memory \(model.name) needs") { _ in await ModelNeeds.measure(model, runtime: runtime, name: name, tokens: tokens, home: home) }
+                    raw = ModelMemory.read(model, runtime: runtime, home: home)
+                }
+            }
+            var profile = processor ? raw.onProcessor : plan.configured(raw)
+            profile.observations = FitObservation.read(FitObservation.file(model, runtime: runtime, cpu: processor, cache: plan, home: home))
             let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
             let suggested = ContextAdvice.recommend(profile, memory: memory, record: record)
             let size = context ?? saved?.context ?? suggested.context
-            let processor = cpu ?? (context == nil && (saved?.cpu ?? !suggested.gpu))
-            Term.line("  \(model.name)  \(size) tokens  \(processor ? "CPU" : "Metal")")
+            Term.line("  \(model.name)  \(size) tokens  \(processor || intel ? "CPU" : "Metal")")
             let fit = ContextAdvice.assess(size, profile: profile, memory: memory, record: record)
             let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: processor, running: false)
-            if !processor && !model.transformers {
+            if !processor && !intel && !model.transformers {
                 Term.line("  " + plan.detail(profile))
                 if let verified = FitObservation.evidence(profile, size) { Term.line("  " + verified) }
                 if fit.state == .tight { Term.line("  Possible with limited headroom.") }
@@ -1965,9 +1981,11 @@ final class CLI: ModelSelection {
     func choose(_ model: LocalModel, context: Int?, cpu: Bool?, alongside: Bool = false) async throws {
         guard model.startable else { throw MasonError("\(model.name) cannot be started here: \(model.verdict)") }
         let raw = try await busy("Reading \(model.name)") { _ in ModelMemory.read(model) }
+        // On an Intel Mac the engine runs on the processor whatever is asked.
+        let intel = MacMemory.read().processor, cpu = intel ? nil : cpu
         let memory = room(for: model, alongside: alongside), preferences = Preferences.load()
         let last = preferences.modelSetups?[model.path] == nil ? nil : CardSetup.chosen(for: model, profile: raw, memory: memory, preferences: preferences, home: home)
-        let cache = cpu == true ? CachePlan() : last?.cache ?? CachePlan(), profile = cache.configured(raw)
+        let cache = intel || cpu == true ? CachePlan() : last?.cache ?? CachePlan(), profile = cache.configured(raw)
         if let context {
             guard let answer = cpu == true ? (context, true) : askAboutFit(profile, memory: memory, context: context, record: ModelRecords.record(ModelRecords.key(file: model.path), home: home)) else { return }
             _ = try await start(model, context: answer.0, cpuOnly: answer.1, cache: cache, alongside: alongside)
@@ -1977,9 +1995,11 @@ final class CLI: ModelSelection {
         _ = try await start(model, context: picked.context, cpuOnly: picked.cpu, cache: cache, alongside: alongside)
     }
 
-    /// The memory a model would have once the one in use has stopped, or beside it.
-    func room(for model: LocalModel, alongside: Bool) -> MemoryReading {
-        CardMemory.now(loaded: loaded.servers.map(\.use)).reading(stopping: [model.path] + (alongside ? [] : [server?.modelPath].compactMap { $0 }))
+    /// The memory a model would have once the one in use has stopped, or beside it: what macOS lets the graphics use of
+    /// it, or on the processor all of it.
+    func room(for model: LocalModel, alongside: Bool, processor: Bool = false) -> MemoryReading {
+        let memory = CardMemory.now(loaded: loaded.servers.map(\.use))
+        return (processor ? memory.system : memory).reading(stopping: [model.path] + (alongside ? [] : [server?.modelPath].compactMap { $0 }))
     }
 
     /// For a typed size: nothing to ask when it fits, just fits or cannot be judged (ContextAdvice.assess). Too large
@@ -1994,7 +2014,7 @@ final class CLI: ModelSelection {
         let needed = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) GiB needed" } } ?? "\(ModelMemory.one(fit.weightsGiB))+ GiB for the weights alone"
         Term.line("  " + Term.paint(tone(fit.state), title) + Term.paint(Term.dim, " · \(needed), \(free) GiB free, \(spare) kept spare"))
         guard Term.interactive else { Term.line(Term.paint(Term.dim, "  Not started: there is no terminal to ask.")); return nil }
-        let other = gpuStep.map { Term.paint(Term.accent, "s") + " use \(ModelMemory.label($0)) instead   " } ?? Term.paint(Term.accent, "c") + " use CPU   "
+        let other = gpuStep.map { Term.paint(Term.accent, "s") + " use \(ModelMemory.label($0)) instead   " } ?? (memory.processor ? "" : Term.paint(Term.accent, "c") + " use CPU   ")
         let options = "    " + Term.paint(Term.accent, "y") + " start anyway   " + other + Term.paint(Term.accent, "n") + " cancel  " + Term.paint(Term.accent, "›") + " "
         Term.write(options)
         Term.raw(true)
@@ -2003,7 +2023,7 @@ final class CLI: ModelSelection {
             switch Term.readKey() {
             case .character("y"), .character("Y"): Term.finishLine(options + "y"); return (context, false)
             case .character("s"), .character("S"): if let step = gpuStep { Term.finishLine(options + "s"); return (step, false) }
-            case .character("c"), .character("C"): if gpuStep == nil { Term.finishLine(options + "c"); return (context, true) }
+            case .character("c"), .character("C"): if gpuStep == nil, !memory.processor { Term.finishLine(options + "c"); return (context, true) }
             case .character("n"), .character("N"), .escape, .interrupt: Term.finishLine(options + "n"); return nil
             default: break
             }
@@ -2019,7 +2039,7 @@ final class CLI: ModelSelection {
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
         var index = steps.lastIndex(where: { $0 <= (last ?? agentSize ?? suggestion.context) }) ?? 0
         let about = modelLines(model)
-        var cpu = startOnCpu ?? !suggestion.gpu, explained = false
+        var cpu = startOnCpu ?? false, explained = false
         func lines() -> [String] {
             let fits = steps.map { ContextAdvice.assess($0, profile: profile, memory: memory, record: record) }
             var facts = [profile.sizeLabel, ModelPrecision.label(model), model.format, profile.architecture].filter { !$0.isEmpty }
@@ -2054,7 +2074,7 @@ final class CLI: ModelSelection {
             if cpu {
                 out += ["  " + Term.paint(Term.dim, "CPU      ") + "runs from system RAM · not checked here", ""]
             } else {
-                let total = max(memory.totalGiB, 0.001), free = memory.freeGiB
+                let total = max(memory.ceilingGiB, 0.001), free = memory.freeGiB
                 func cells(_ value: Double) -> Int { max(0, Int((value / total * 30).rounded())) }
                 let other = min(29, cells(total - free))
                 let used = min(29 - other, cells(fit.lowGiB ?? fit.weightsGiB))
@@ -2064,13 +2084,14 @@ final class CLI: ModelSelection {
                     + Term.paint(Term.yellow, String(repeating: "▒", count: margin)) + Term.paint(Term.dim, String(repeating: "░", count: rest) + "│")
                 let amount = fit.lowGiB.flatMap { low in fit.highGiB.map { "\(ModelMemory.one(low))–\(ModelMemory.one($0)) of \(ModelMemory.one(free)) GiB" } }
                     ?? "weights \(ModelMemory.one(fit.weightsGiB)) of \(ModelMemory.one(free)) GiB"
-                out += ["  " + Term.paint(Term.dim, "GPU      ") + bar + "  " + Term.paint(tone(fit.state) + Term.bold, fit.state.inline) + Term.paint(Term.dim, " · " + amount),
+                out += ["  " + Term.paint(Term.dim, memory.processor ? "CPU      " : "GPU      ") + bar + "  " + Term.paint(tone(fit.state) + Term.bold, fit.state.inline) + Term.paint(Term.dim, " · " + amount),
                         Term.paint(Term.dim, "           other apps  model + cache   margin  spare")]
             }
-            out += ["", "  " + Term.paint(Term.accent, "←→") + Term.paint(Term.dim, " context   ") + Term.paint(Term.accent, "g") + Term.paint(Term.dim, " GPU  ")
-                    + Term.paint(Term.accent, "c") + Term.paint(Term.dim, " CPU   ") + Term.paint(Term.accent, "?") + Term.paint(Term.dim, " how this is estimated   ")
+            // An Intel Mac has nothing to switch between.
+            let places = memory.processor ? "" : Term.paint(Term.accent, "g") + Term.paint(Term.dim, " GPU  ") + Term.paint(Term.accent, "c") + Term.paint(Term.dim, " CPU   ")
+            out += ["", "  " + Term.paint(Term.accent, "←→") + Term.paint(Term.dim, " context   ") + places + Term.paint(Term.accent, "?") + Term.paint(Term.dim, " how this is estimated   ")
                     + Term.paint(Term.accent, "⏎") + Term.paint(Term.dim, " start   ") + Term.paint(Term.accent, "esc") + Term.paint(Term.dim, " back")]
-            if explained { out += [""] + Term.wrap(ModelMemory.explanation(profile), max(30, Term.width - 6)).map { "  " + Term.paint(Term.dim, $0) } }
+            if explained { out += [""] + Term.wrap(ModelMemory.explanation(profile, processor: memory.processor), max(30, Term.width - 6)).map { "  " + Term.paint(Term.dim, $0) } }
             return out
         }
         Term.line()
@@ -2088,7 +2109,7 @@ final class CLI: ModelSelection {
             case .left: index = max(0, index - 1)
             case .right: index = min(steps.count - 1, index + 1)
             case .character("g"), .character("G"): cpu = false
-            case .character("c"), .character("C"): cpu = true
+            case .character("c"), .character("C"): cpu = !memory.processor
             case .character("?"): explained = true
             case .enter: return (steps[index], cpu)
             case .escape, .interrupt, .character("q"): return nil
@@ -2124,7 +2145,7 @@ final class CLI: ModelSelection {
         Term.line("  " + Term.paint(Term.bold, model.name) + Term.paint(Term.dim, " · \(model.size)"))
         modelLines(model).forEach { Term.line($0) }
         guard model.startable else { return }
-        let profile = ModelMemory.read(model), memory = MemoryReading.unified()
+        let profile = ModelMemory.read(model), memory = MemoryReading.now()
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
         Term.line()
         for row in ContextAdvice.rows(ModelMemory.ladder(profile), profile: profile, memory: memory, record: record) {
@@ -2216,7 +2237,7 @@ final class CLI: ModelSelection {
         let takesOver = loaded.takesOver(model.path, inUse: endpoint, alongside: alongside)
         loaded.makeRoom(for: model.path, inUse: endpoint, alongside: alongside)
         let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
-        Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly ? "CPU" : "GPU")"))
+        Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly || MacMemory.read().processor ? "CPU" : "GPU")"))
         let stage = Box(ModelStartStage.inspect), result = Box<Result<ModelServer, Error>?>(nil), began = Date()
         let task = Task {
             do { result.value = .success(try await ModelServer.start(model, runtime: runtime, context: tokens, cpuOnly: cpuOnly, cache: cache, stage: { stage.value = $0 }, progress: { _ in })) }
@@ -2239,8 +2260,8 @@ final class CLI: ModelSelection {
             loaded.add(started)
             if takesOver { use(started.endpoint, name: model.name) }
             var preferences = Preferences.load()
-            if takesOver { preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = cpuOnly; preferences.lastCache = started.cache }
-            preferences.remember(model.path, context: started.context, cpu: cpuOnly, cache: started.cache); preferences.save()
+            if takesOver { preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = started.cpuOnly; preferences.lastCache = started.cache }
+            preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache, byHand: started.cpuOnly); preferences.save()
             Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + (takesOver ? "this session now uses \(model.name)" : "loaded beside \(endpointName) · /model switches to it"))
             // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
             if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }
@@ -2306,9 +2327,27 @@ final class CLI: ModelSelection {
                 let group = ModelAbilities.hubGroup(declared)
                 Term.line("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
             }
+            // The header of the suggested build rates every build: the context costs the same for all of them.
+            var read: HubFile?
+            if let suggested = best ?? repository.builds.first(where: { !$0.isProjector && !$0.helpsAnother }) {
+                read = try await busy(HubCardWords.reading) { _ in
+                    do { return try await HubFile.read(suggested, in: repository) } catch is CancellationError { throw CancellationError() } catch { return nil }
+                }
+                if read == nil { Term.line(Term.paint(Term.dim, "  " + HubCardWords.failed)) }
+            }
+            let reading = MemoryReading.now()
+            func rated(_ build: HubBuild) -> String {
+                if build.isProjector { return Term.paint(Term.dim, "vision companion file") }
+                if build.helpsAnother { return Term.paint(Term.dim, "helps another model") }
+                guard let read, !read.profile.isUnknown else {
+                    let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
+                    return Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
+                }
+                let fit = ContextFit.of(read.profile(for: build), memory: reading)
+                return Term.paint(fit.tone == .fits ? Term.green : Term.yellow, fit.text)
+            }
             for (index, build) in repository.builds.prefix(40).enumerated() {
-                let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
-                let fit = build.isProjector ? Term.paint(Term.dim, "vision companion file") : Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
+                let fit = rated(build)
                 Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.clip(build.file, 46).padding(toLength: 46, withPad: " ", startingAt: 0)) \(Term.paint(Term.dim, ByteText.size(build.bytes).padding(toLength: 12, withPad: " ", startingAt: 0))) \(fit)\(build == best ? Term.paint(Term.accent, "  ← suggested") : "")")
             }
             Term.line(Term.paint(Term.dim, "  Download one with /models download \(repository.id) NUMBER."))
@@ -2379,7 +2418,9 @@ final class CLI: ModelSelection {
                 if model.startable {
                     Term.line(Term.paint(Term.dim, "  Nothing is answering yet, so Mason is starting the model you used last."))
                     Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(model.name, why: ModelWords.pickRecent)))
-                    if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false, cache: preferences.lastCache ?? CachePlan()) { return }
+                    // The settings remembered for it, placed again: the graphics unless the person chose the processor.
+                    let setup = CardSetup.chosen(for: model, profile: ModelMemory.read(model), memory: room(for: model, alongside: false), preferences: preferences, home: home)
+                    if try await start(model, context: setup.context, cpuOnly: setup.cpu, cache: setup.cache) { return }
                 }
             }
             listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }

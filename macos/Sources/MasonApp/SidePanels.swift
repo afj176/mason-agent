@@ -606,7 +606,7 @@ extension AppModel {
                 case "/notes", "/note":
                     notice = try ProjectNotes.command(ProjectNotes.arguments(name, rest), workspace: workspace, home: home)
                     reloadNotes()
-                case "/generation": notice = try Generation.command(rest, endpoint: endpoint, home: home)
+                case "/generation": notice = try await commandText(name, rest).text
                 case "/languages", "/language":
                     if rest.hasPrefix("install") { notice = "Installing. This can take a few minutes." }
                     notice = try await LanguageServers.command(rest, workspace: workspace, home: home)

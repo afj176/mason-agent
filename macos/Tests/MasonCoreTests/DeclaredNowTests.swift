@@ -7,8 +7,8 @@ final class DeclaredNowTests: XCTestCase {
     func testTheTemplateRuleReadsToolsAndReasoning() {
         XCTAssertEqual(ModelAbilities.template("{% if tools %}{{ tools | tojson }}{% endif %}").tools, true)
         XCTAssertEqual(ModelAbilities.template("{% for call in message.tool_calls %}").tools, true)
-        XCTAssertEqual(ModelAbilities.template("<tool_call>{{ x }}</tool_call>").tools, true)
-        XCTAssertEqual(ModelAbilities.template("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}").tools, false)
+        XCTAssertEqual(ModelAbilities.template("<tool_call>{{ x }}</tool_call>").tools, nil)
+        XCTAssertEqual(ModelAbilities.template("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}").tools, nil)
         XCTAssertEqual(ModelAbilities.template("{% if enable_thinking %}").reasoning, true)
         XCTAssertEqual(ModelAbilities.template("{{ reasoning_effort }}").reasoning, true)
         XCTAssertEqual(ModelAbilities.template("<think>\n</think>").reasoning, true)
@@ -20,7 +20,7 @@ final class DeclaredNowTests: XCTestCase {
 
     static let hubEntry = #"""
     {"id":"Qwen/Qwen3.6-27B-GGUF","pipeline_tag":"image-text-to-text","tags":["gguf","qwen35","ocr","documents","license:apache-2.0","en","conversational"],
-     "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- if tools %}{{- tools | tojson }}{%- endif %}{%- if enable_thinking %}<think>{%- endif %}"}}
+     "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- for call in message.tool_calls %}{{- call | tojson }}{%- endfor %}{%- if enable_thinking %}<think>{%- endif %}"}}
     """#
 
     func testAHubEntryDeclaresBeforeDownload() throws {
@@ -41,24 +41,17 @@ final class DeclaredNowTests: XCTestCase {
         XCTAssertEqual(any.audio, true)
     }
 
-    /// A small GGUF header: the given key-value pairs and one tensor, no tensor data.
+    /// A small GGUF file with the given key-value pairs and one tensor.
     static func gguf(_ pairs: [(String, Any)]) -> Data {
-        var data = Data("GGUF".utf8)
-        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
-        func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
-        func text(_ s: String) { u64(UInt64(s.utf8.count)); data.append(contentsOf: Array(s.utf8)) }
-        u32(3); u64(1); u64(UInt64(pairs.count))
-        for (key, value) in pairs {
-            text(key)
+        let entries: [(String, GgufHeader.Value)] = pairs.map { key, value in
             switch value {
-            case let s as String: u32(8); text(s)
-            case let n as UInt32: u32(4); u32(n)
-            case let n as UInt64: u32(10); u64(n)
-            default: XCTFail("unsupported value")
+            case let text as String: return (key, .text(text))
+            case let number as UInt64: return (key, .u64(number))
+            case let number as UInt32: return (key, .u32(number))
+            default: XCTFail("unsupported value"); return (key, .u32(0))
             }
         }
-        data.append(Data(repeating: 0, count: 4096))
-        return data
+        return GgufHeader(entries: entries).file()
     }
 
     func testAModelFileDeclaresToolsBeforeItStartsAndLlamaCppConfirms() throws {
@@ -66,7 +59,7 @@ final class DeclaredNowTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         // A long template, as real ones are, well past the 1 KiB other texts are kept to.
-        let template = String(repeating: "{# padding #}", count: 400) + "{%- if tools %}<tools>{{ tools | tojson }}</tools>{%- endif %}"
+        let template = String(repeating: "{# padding #}", count: 400) + "{%- for call in message.tool_calls %}{{ call | tojson }}{%- endfor %}"
         let file = folder.appendingPathComponent("qwen2.5-coder-7b-instruct-q4_k_m.gguf")
         try Self.gguf([("general.architecture", "qwen2"), ("qwen2.context_length", UInt32(32768)), ("general.parameter_count", UInt64(7_615_616_512)),
                        ("tokenizer.chat_template", template)]).write(to: file)

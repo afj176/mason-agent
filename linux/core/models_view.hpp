@@ -30,13 +30,19 @@ struct Machine {
     double ram_total = 0, ram_used = 0;
     std::string cpu;
     int cores = 0;
+    /// The graphics chip shares the computer's memory, with this much set aside for it that is still free.
+    bool gpu_shared = false;
+    double gpu_aside_free = 0;
     bool has_gpu() const { return !gpu.empty() && gpu_total > 0; }
 };
 /// The memory models can use: free graphics memory less a reserve, or available RAM without a GPU.
 double usable_bytes(const Machine& machine);
 /// /proc/cpuinfo: the processor's model name ("Intel(R) Core(TM) Ultra 9 275HX" becomes "Core Ultra 9 275HX") and its count.
 std::pair<std::string, int> parse_cpuinfo(const std::string& text);
-/// Reads the graphics card, memory and processor now.
+/// This computer from the one reading every page uses (read_memory). Cards used together count as one: a model that
+/// fits on none of them alone runs on them all.
+Machine machine_of(const MemoryReading& reading);
+/// machine_of a reading taken now, or moments ago.
 Machine read_machine();
 
 // ---- what a model needs -------------------------------------------------------------------------------------------
@@ -158,7 +164,7 @@ struct Found {
     double bytes = 0;                   ///< all of the download
 };
 /// The build that fits best in `usable` bytes, else the smallest one. Nothing when the repository has no model file.
-std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu);
+std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu, bool shared = false);
 /// The line under the picks: what Mason favors, with the coding floor as the context it wants room for.
 std::string picks_note();
 /// "about 35 tok/s" when a coding test measured a model within a quarter of this size here, else empty.

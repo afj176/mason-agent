@@ -42,7 +42,9 @@ struct LocalModel {
 std::string projector_for(const fs::path& weights);
 
 /// Runs a small helper program and returns what it printed, or nothing when it is missing or fails.
-std::string program_output(const std::vector<std::string>& arguments);
+/// Runs a program to its end and returns what it printed, or nothing when it failed. With a limit it is stopped, with
+/// anything it started, when the time is up or `cancel` is set. `errors` adds what it wrote to its error output.
+std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit = std::chrono::milliseconds(0), bool errors = false, const CancelToken& cancel = nullptr);
 
 /// Where new downloads go: Mason's own folder, or the one the user chose.
 fs::path download_folder();
@@ -68,7 +70,7 @@ std::set<std::string> companion_files(const std::vector<LocalModel>& models);
 /// Every model file in the folders. None is left out: one Mason can't run says why.
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders = model_folders());
 
-/// Memory a model may use: 85% of free NVIDIA video memory when there is some, else half of the computer's memory.
+/// Memory a model may use: 85% of what is free where models run on a graphics chip, else half of the computer's memory.
 int64_t memory_budget_bytes();
 std::string memory_budget_source();
 /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
@@ -88,7 +90,7 @@ int build_number(const std::string& tag);
 int build_of(const std::string& runtime);
 /// Whether the runtime is one Mason installed and manages.
 bool managed(const std::string& runtime);
-/// "Vulkan" or "CPU" for a managed build, from the libraries beside it.
+/// "Vulkan", "CUDA" … or "CPU", from the libraries beside the build (or named inside one linked in one piece).
 std::string backend_of(const std::string& runtime);
 struct Release {
     std::string tag, asset, url, sha256;
@@ -98,12 +100,15 @@ struct Release {
     int build() const { return build_number(tag); }
 };
 /// The release asset for this computer: the Vulkan build when a GPU and the Vulkan loader are present, else the CPU build.
-std::string asset_suffix();
+/// `vulkan` asks for the Vulkan build whatever is here.
+std::string asset_suffix(bool vulkan = false);
+/// Whether the system's Vulkan loader (libvulkan.so.1) is installed.
+bool vulkan_loader();
 /// The newest non-draft, non-prerelease release in GitHub's list that has a pinned asset with `suffix`. Nothing when none has.
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix);
 /// Resolve the stable release. Fetch receives zero for metadata or the exact size of nightly-tag.txt.
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch);
-Release latest(const CancelToken& cancel = nullptr);
+Release latest(const CancelToken& cancel = nullptr, bool vulkan = false);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
 /// name when the build's folder is in use) and returns the llama-server path. Older builds are kept.
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr);
@@ -185,13 +190,19 @@ inline const char* const kStartStages[] = {"inspect", "load", "check", "ready"};
 /// llama-server's prompt batch and microbatch (docs/design/harness-speed.md §4): 2048/1024 on the GPU, 2048/512 on
 /// the CPU. The memory estimate allows for the microbatch's compute buffer.
 constexpr int kPromptBatch = 2048, kGpuMicrobatch = 1024, kCpuMicrobatch = 512, kCacheReuse = 256;
-/// The llama-server command line for a model: context, layers on the GPU or none, batch sizes and --cache-reuse.
-std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only);
+/// How long a model of this size may take to load: five minutes, and one more for every 5 GiB, rounded up. A large file
+/// on a slow disk is still loading then, not stuck.
+int load_minutes(int64_t bytes);
+/// The llama-server command line for a model: context, layers on the GPU or none, batch sizes, --cache-reuse and the
+/// devices it runs on ("Vulkan0", "CUDA0,CUDA1"; empty when the engine could not be asked).
+std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only, const std::string& devices = "");
 
 struct CachePlan {
     std::string kv = "f16";
     int layers = -1;
     void validate(int blocks) const;
+    /// What a packed conversation takes of a full one.
+    double scale() const { return kv == "q8_0" ? 34. / 64 : kv == "q4_0" ? 18. / 64 : 1; }
     void apply(std::vector<std::string>& args) const;
 };
 
@@ -214,6 +225,8 @@ public:
     int context = 0;
     bool cpu_only = false;
     CachePlan cache;
+    /// The engine's devices it was started on, or empty (the processor, or an engine that could not be asked).
+    std::string devices;
     fs::path log;
     /// Said once it started, when it started at a smaller size than asked: "Started at 64K: 128K did not fit in the
     /// graphics card's memory." (docs/design/run-fixes.md §3).
@@ -221,7 +234,7 @@ public:
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache);
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;

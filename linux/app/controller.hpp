@@ -27,6 +27,8 @@
 #include "keep.hpp"
 #include "access.hpp"
 #include "downloads.hpp"
+#include "hub_header.hpp"
+#include "generation.hpp"
 #include "live.hpp"
 #include "file_mentions.hpp"
 #include "design.hpp"
@@ -415,13 +417,24 @@ public:
     /// What a model's file or server declares, read again when a server has said something new.
     const DeclaredAbilities& declared(const LocalModel& model) const;
     /// The model's memory needs under these settings, with the starts seen at them.
-    MemoryProfile profile_under(const LocalModel& model, const model_card::Settings& settings) const;
+    MemoryProfile profile_under(const LocalModel& model, const model_card::Settings& settings, const MemoryReading& where) const;
+    /// The room for one model (model_card::room_for): on its own card, on several together, or where PyTorch runs.
+    model_card::Room room_of(const model_card::Room& all, const LocalModel& model, bool as_it_runs = true) const;
     /// The settings Mason remembers for a model, or suggests.
     model_card::Settings settings_for(const LocalModel& model) const;
     /// Where memory stands now. `read_memory_now` takes a new reading; `memory_changed` follows when it moved.
     MemoryReading memory;
+    /// A reading has come back: before that, "can't be read" is not true yet.
+    bool memory_read = false;
     model_card::Room room() const;
     void read_memory_now();
+    /// "Check again": the engine is asked again which graphics chips it sees.
+    void check_engine();
+    /// "Get the Vulkan engine": the current build that can use graphics chips, beside the one here.
+    void get_vulkan_engine() { update_runtime(true); }
+    /// Works out exactly what a model needs at these sizes, in the background and in this order (model_needs).
+    /// `memory_changed` follows each figure.
+    void measure_needs(const LocalModel& model, const MemoryReading& where, bool cpu, std::vector<int> sizes);
     sigc::signal<void()> memory_changed;
 
     // ---- Hugging Face and downloads ----
@@ -433,6 +446,24 @@ public:
     /// Models that fit this computer, offered while it has none. Read once.
     std::vector<models_view::Found> suggestions;
     void find_suggestions();
+    /// What is used for the generation settings nobody set, for the model in use. It is asked for behind the page, again
+    /// when the model changes or after half a minute, and `changed` follows. For the main loop only.
+    const generation::Defaults& generation_defaults();
+    /// The Hugging Face model opened on the Models card, before it is downloaded (docs/design/model-fit.md, section 9).
+    /// `model` stands in for its file; `header` comes when it has been read.
+    struct HubModelOpen {
+        models_view::Found found;
+        LocalModel model;
+        std::optional<hub::Header> header;
+        bool failed = false;
+        int turn = 0;  ///< which opening this is: the answer to an earlier one is not for it
+    };
+    std::optional<HubModelOpen> hub_open;
+    void open_on_card(const models_view::Found& found);
+    /// The file of a build that is on this computer already, or null.
+    const LocalModel* on_this_computer(const models_view::Found& found) const;
+    /// Whether a build can be downloaded now, and what its button says: "Get · 17.6 GB", then how the download stands.
+    std::pair<std::string, bool> get_words(const models_view::Found& found) const;
     /// Downloads a build and its picture reader. Nothing loads by itself.
     void fetch(const models_view::Found& found);
     std::optional<DownloadState> download;
@@ -479,7 +510,7 @@ public:
     /// Checks at start and once a day, cached in runtime-check.json.
     void check_runtime();
     /// Update llama.cpp: installs the newer build beside the old one, then offers to reload a running model on it.
-    void update_runtime();
+    void update_runtime(bool vulkan = false);
     /// The model to reload on the new build, and that build: the window asks `Reload <model> on b<new>?`.
     sigc::signal<void(const std::string& model, const std::string& build)> reload_asked;
     void reload_on_new_runtime();
@@ -564,7 +595,11 @@ private:
         std::string label;
         bool busy() const { return !label.empty(); }
     };
-    Task engine_task_, load_task_, adopt_task_, hub_task_, download_task_;
+    Task engine_task_, load_task_, adopt_task_, hub_task_, header_task_, download_task_;
+    /// A model's memory needs as they were read, without any settings.
+    MemoryProfile raw_profile(const LocalModel& model) const;
+    void read_open_header();
+    int hub_turn_ = 0;
     /// Starts the work. It gets a progress callback and a cancel token; what it returns runs on the main thread.
     using TaskWork = std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)>;
     void run_task(Task& task, const std::string& label, TaskWork work);
@@ -588,12 +623,20 @@ private:
     void start_waiting();
     /// The choice made while another model was loading.
     std::function<void()> next_load_;
-    bool reading_memory_ = false;
+    bool reading_memory_ = false, read_memory_again_ = false;
+    std::thread needs_thread_;
+    CancelToken needs_cancel_;
+    std::string needs_key_;
     mutable std::map<std::string, DeclaredAbilities> declared_;
     mutable long long declared_stamp_ = -1;
     /// What the search box says now, and the memory a downloaded model could use.
     std::string hub_wanted_;
     bool suggestions_read_ = false;
+    generation::Defaults defaults_;
+    std::optional<ModelEndpoint> defaults_of_;
+    std::string defaults_path_;
+    std::chrono::steady_clock::time_point defaults_at_;
+    Task defaults_task_;
     double room_for_download() const;
 
     std::unique_ptr<SessionStore> store_;

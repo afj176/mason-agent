@@ -51,6 +51,7 @@ internal static class ModelCatalogChecks
             w.Write(0x46554747u); w.Write(3u); w.Write(1UL); w.Write((ulong)entries.Length);
             void Str(string s) { var b = Encoding.UTF8.GetBytes(s); w.Write((ulong)b.Length); w.Write(b); }
             foreach (var (key, value) in entries) { Str(key); if (value is string s) { w.Write(8u); Str(s); } else { w.Write(4u); w.Write(Convert.ToUInt32(value)); } }
+            w.Write(new byte[128]);
             return stream.ToArray();
         }
         var folder = Directory.CreateDirectory(Path.Combine(root, "catalog-" + Guid.NewGuid().ToString("N"))).FullName;

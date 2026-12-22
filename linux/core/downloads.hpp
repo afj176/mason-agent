@@ -83,6 +83,8 @@ size_t prune(const fs::path& home = data_home());
 /// partial files, so it is not offered again. A running one is asked to cancel. Returns how many it forgot.
 size_t forget_files(const std::vector<fs::path>& files, const fs::path& home = data_home());
 
+/// Where a file of a repository is downloaded from, at the revision that was read.
+std::string file_url(const HubRepository& repository, const std::string& file, const Source& source = Source());
 /// One file, resuming its partial when the bytes there belong to the same published file (revision, SHA-256, size);
 /// anything else starts again from nothing. Verifies the SHA-256 of the whole file before it takes the file's name.
 /// A mismatch deletes the partial; an interruption or Cancelled keeps it. Returns the file.

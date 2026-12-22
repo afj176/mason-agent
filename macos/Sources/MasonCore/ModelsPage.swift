@@ -213,7 +213,7 @@ public enum PickSizing {
         let w = Double(weights)
         // The cache is counted as a tenth of the weights, and at least 1 GiB, for every 16,384 tokens.
         let perSixteenK = max(1.0 * gib, w * 0.1)
-        return Int64(w * 1.05 + 0.5 * gib + perSixteenK * Double(context) / 16384)
+        return Int64(bounded: w * 1.05 + 0.5 * gib + perSixteenK * Double(context) / 16384)
     }
 
     /// The fit of a file of `weights` bytes against `graphics` bytes models can use and `memory` bytes of the computer.
@@ -338,11 +338,13 @@ public enum ModelPicks {
             .range(of: #"(TQ1_|TQ2_|IQ1_|IQ2_|Q2_K|Q2_0|IQ3_XXS|IQ3_XS|IQ3_S\b|Q3_K_S\b)"#, options: .regularExpression) != nil
     }
 
+    private static let helperWord = #"(^|[-_.])(dspark|draft|eagle3?|dflash)($|[-_.])"#
     /// Publishers also put separate prediction heads in an MTP directory. A full model
     /// with integrated prediction layers can still have MTP elsewhere in its name.
     public static func isPredictionHead(_ file: String) -> Bool {
         let parts = file.lowercased().split(separator: "/")
         let base = parts.last ?? ""
+        if base.range(of: helperWord, options: .regularExpression) != nil { return true }
         return base.hasPrefix("mtp-") || parts.dropLast().contains("mtp") || base.hasPrefix("draft") || base.hasPrefix("eagle") || base.contains("-draft")
     }
 
@@ -372,13 +374,13 @@ public enum ModelPicks {
         return name
     }
 
-    // A chat template can explicitly lack native tools. Missing chat metadata alone
+    // A chat template can lack native tools; `reasoning` is only set when there is one. Missing chat metadata alone
     // isn't enough evidence to recommend a base model or a specialist as an assistant.
     static func chatModel(_ id: String, declared: DeclaredAbilities?) -> Bool {
         guard let declared, LocalModel.nonChatRole(name(id)) == nil, !name(id).lowercased().contains("ocr"), ModelAbilities.specialty(declared) == nil,
               ["", "text-generation", "image-text-to-text", "any-to-any"].contains(declared.cardTask ?? ""),
               declared.contextTrain.map({ $0 >= ContextSizes.smallest * 2 }) ?? true else { return false }
-        return declared.toolCalls != nil || declared.cardTags?.contains("conversational") == true
+        return declared.toolCalls != nil || declared.reasoning != nil || declared.cardTags?.contains("conversational") == true
     }
 
     /// Reserve file checks for popular models below 1B and 3B. Stable releases
@@ -438,6 +440,7 @@ public enum ModelPicks {
 
     // MARK: reading Hugging Face, cached a day
 
+    /// The version changes with how a template is read, so an entry saved with the older answer is read again.
     struct Cache: Codable { var version: Int; var at: Date; var candidates: [PickCandidate] }
     static func cacheFile(_ home: URL) -> URL { home.appendingPathComponent("model-picks.json") }
 
@@ -445,14 +448,14 @@ public enum ModelPicks {
     public static func cached(home: URL = DataHome.url, now: Date = Date()) -> [PickCandidate]? {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: cacheFile(home)), let cache = try? decoder.decode(Cache.self, from: data),
-              cache.version == 2, now >= cache.at, now.timeIntervalSince(cache.at) < cacheHours * 3600 else { return nil }
+              cache.version == 3, now >= cache.at, now.timeIntervalSince(cache.at) < cacheHours * 3600 else { return nil }
         return cache.candidates
     }
 
     public static func store(_ candidates: [PickCandidate], home: URL = DataHome.url, at: Date = Date()) {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? encoder.encode(Cache(version: 2, at: at, candidates: candidates)) { try? data.write(to: cacheFile(home), options: .atomic) }
+        if let data = try? encoder.encode(Cache(version: 3, at: at, candidates: candidates)) { try? data.write(to: cacheFile(home), options: .atomic) }
     }
 
     /// Only the shortlist needs detailed file metadata. No weights are fetched.

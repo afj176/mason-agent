@@ -32,12 +32,19 @@ One column, 880 wide, centred. A single card, top to bottom:
    A missing ability reads "Can't read images" with **Show ones that can**. A file that declares nothing says so.
    The bear on the right follows the state (choosing, loading, running).
 3. **The size in view**, on the left, with the buttons on the right. A small label, a large headline and three lines:
-   - Label: "Best fit for this computer" while the best fit is chosen, "Your choice" for any other size.
+   - Label: "Best fit for this computer" while the best fit is chosen, "Your choice" for any other size, "Suggested for
+     this computer" when nothing fits wholly on the graphics, "Largest that fits in memory" on the processor, and "Too
+     big for this computer" in red.
    - Headline: "64K context".
    - Coding: "Enough for coding sessions", or "Small for coding. Short chats only."
    - Placement: "All on your RTX 5090 Laptop, full speed", "1.3 GB in system memory, slower replies" or
      "Runs on the processor, slowest".
-   - Memory: "23.8 of 23.9 GB graphics memory".
+   - Memory: "23.8 of 23.9 GB graphics memory", "61.9 of 160.0 GB shared memory" when the chip shares the computer's
+     memory, or "61.9 of 182.4 GB system memory" on the processor.
+
+   A size too big for the computer shows "Needs 247.1 GB", what is free, and a quiet **Load anyway**. When the engine
+   can't use the graphics chip, a notice above the size says so with the button that fixes it. What fits, and how
+   Mason knows, is in [model-fit.md](model-fit.md).
 4. **The memory bar**, one slim bar: other apps, the model, its context, then any other loaded model. A sentence
    appears under it only when there is something to say: other apps are using graphics memory, another model is
    loaded ("Both together: N GB, which fits." or "which doesn't fit."), or part of this one goes to system memory.
@@ -47,11 +54,14 @@ One column, 880 wide, centred. A single card, top to bottom:
    "Just fits" (it fits with little room to spare), "Slower: 1.3 GB too big" ("1.3 GB too big" on a Mac) or, on the last chip, "Most this model holds". When the model has more sizes than the
    chips show, two links sit under them: **All N sizes**, a list of every size with its memory and the same line, and
    **Custom size**, a box that takes `48k`, `200000` or `1m`.
-6. **How should it fit?** Only when the chosen size is too big for graphics memory:
+6. **How should it fit?** Only when the chosen size is too big for graphics memory and there are two answers:
    "128K is 1.3 GB too big for this card. How should it fit?"
    - **Put 1.3 GB in system memory** (the default): "Full accuracy. Replies are slower."
    - **Pack the conversation tighter**: "Stays on the graphics card at full speed. Very long sessions can lose a
      little accuracy." Offered only when packing makes the size fit and the engine supports it.
+
+   When the chip shares the computer's memory the first answer is "Run 1.3 GB on the processor", and the question names
+   the chip. On a Mac the second answer is **Load it at full accuracy anyway**.
 
    The answer updates the headline lines and the bar at once. There are no **Run on** or **Context memory** menus.
 7. "Mason places the model for you and remembers your choice for NAME." and the buttons:
@@ -68,7 +78,8 @@ Below the card, two links: **Files and folders** and **Engine**. Each opens its 
 
 The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
 searches Hugging Face. Results appear under "On Hugging Face" with **Get · N GB**, or **Downloading**. Picking a model
-here only selects it. Nothing loads until you press the button.
+here only selects it. Nothing loads until you press the button. A Hugging Face result opens on the same card before it is
+downloaded (model-fit.md, section 9); only **Get** downloads it.
 
 ## Sizes, best fit and the coding floor
 
@@ -96,15 +107,15 @@ call those functions.
   of the neighbour nearest to it.
 - **Placement is automatic.** A size that fits goes wholly on the graphics card. One that doesn't keeps as many layers
   on the card as fit and puts the rest in system memory, or packs the conversation (`q8_0`, then `q4_0`) when the
-  person picks that. On a Mac, where memory is shared, the question offers only packing, and a size that is still too
-  big says "Too big for this Mac's memory".
+  person picks that. On a Mac nothing is split: the question offers packing or loading it as it is, and a size that is
+  still too big says "Too big for this Mac".
 - **One number.** The question, its first answer, the placement line and the sentence under the bar all give the
   amount that will really go to system memory.
 - **System memory is checked too.** When the part that would go to system memory is more than the system memory that
-  is free, the first answer is not offered. If packing makes the size fit on the card, the question offers only
-  **Pack the conversation tighter**. Otherwise the question is not asked, the chip reads "Too big for this computer"
-  ("Too big for this Mac") and the placement line reads "Too big for this computer's memory". The load button stays;
-  Mason says what happened if the load fails.
+  is free, the first answer is not offered. If packing makes the size fit on the card, Mason packs it, says so on the
+  placement line and asks nothing. Otherwise the chip reads "Too big for this computer"
+  ("Too big for this Mac") and the card says what the model needs. **Load anyway** stays; Mason says what happened if the
+  load fails. Memory the chip shares with the computer is counted once.
 - **Just fits.** A size whose lower estimate fits but leaves no reserve reads "Just fits" on every platform. It loads
   wholly on the graphics card with no question, and is never the best fit. If it fails to start, Mason steps down as
   it does today and says so.
@@ -229,7 +240,8 @@ For a known profile, the lower estimate includes weights, token cache and workin
 adds allowances for runtime overhead. A likely fit leaves a reserve beyond that upper estimate. A tight fit
 means the lower estimate fits but the full allowance and reserve may not. Larger manual choices remain possible.
 An unknown cache layout cannot establish a likely fit from file size alone. Catalog sizes before download
-are approximate. On macOS the comparison uses a share of unified memory, which CPU and GPU share.
+are approximate. Once llama.cpp has worked out a size itself, its figures replace this estimate
+([model-fit.md](model-fit.md)). On macOS the comparison uses the memory Metal advises, which CPU and GPU share.
 
 For the tested Inkling 2 Mini GGUF, blocks 6 through 17 repeat three times. Eight global layers retain 128K
 tokens each. Forty local layers retain 2,048 cells each with a 1,024-token window and 1,024-token microbatch.

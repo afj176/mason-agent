@@ -123,10 +123,10 @@ internal static class ModelsCardChecks
         // With 20 GB free packing makes 128K fit; with 17.5 GB free it doesn't.
         var packOnly = ModelsCard.Place(memory, Card(20), 131072, systemFreeGiB: .5); var someRoom = ModelsCard.Place(memory, Card(20), 131072, systemFreeGiB: 8);
         var noRoom = ModelsCard.Place(memory, Card(17.5), 131072, systemFreeGiB: .5);
-        check(packOnly is { PackOnly: true, TooBig: false, Asks: true, SystemGiB: 0, Setup.Cache: { Kv: "q8_0", Layers: -1 } } && packOnly.MoveGiB == ModelsCard.Place(memory, Card(20), 131072).MoveGiB
+        check(packOnly is { PackOnly: true, TooBig: false, Asks: false, SystemGiB: 0, Setup.Cache: { Kv: "q8_0", Layers: -1 } } && packOnly.MoveGiB == ModelsCard.Place(memory, Card(20), 131072).MoveGiB
             && ModelsCard.FitChoices(packOnly, memory, Card(20)) is [(FitChoice.Pack, "Pack the conversation tighter", _)] && ModelsCard.Place(memory, Card(20), 131072, FitChoice.Pack, systemFreeGiB: .5).PackOnly
             && someRoom is { TooBig: false, PackOnly: false, Asks: true } && ModelsCard.FitChoices(someRoom, memory, Card(20)).Length == 2 && ModelsCard.Place(memory, Card(20), 131072) is { TooBig: false, PackOnly: false, Asks: true },
-            "when system memory can't take the overflow but packing makes the size fit, the question offers only packing and Mason places it that way");
+            "when system memory can't take the overflow but packing makes the size fit, there is one answer, so nothing is asked and Mason places it that way");
         check(noRoom is { TooBig: true, PackOnly: false, Asks: false, CanPack: false }
             && ModelsCard.PlacementLine(noRoom.Setup, "RTX 5090 Laptop", noRoom.SystemGiB, 48, true, true) == ("Too big for this computer’s memory", SizeTone.Warn)
             && ModelsCard.Tiles(memory, memory, Card(17.5), _ => null, systemFreeGiB: .5).Last().Verdict == "Too big for this computer" && ModelsCard.Tiles(memory, memory, Card(17.5), _ => null, systemFreeGiB: 30).Last().Verdict.StartsWith("Slower: ")
@@ -135,7 +135,7 @@ internal static class ModelsCardChecks
         var dry = ModelsCard.Plan("Qwen4-35B-A3B", noRoom.Setup, 65536, memory, Card(17.5), systemFreeGiB: .5);
         check(dry.Length == 2 && dry[1].Contains("Too big for this computer’s memory") && !string.Join(" ", dry).Contains("Put ") && !string.Join(" ", dry).Contains("--kv"), "the terminal says the same instead of offering the split: " + string.Join(" | ", dry));
         var dryPack = ModelsCard.Plan("Qwen4-35B-A3B", packOnly.Setup, 65536, memory, Card(20), systemFreeGiB: .5);
-        check(dryPack.Length == 4 && dryPack[3].StartsWith("  Pack the conversation tighter (chosen)") && !string.Join(" ", dryPack).Contains("Put "), "and offers only packing when that is the one way it fits: " + string.Join(" | ", dryPack));
+        check(dryPack.Length == 2 && dryPack[1].Contains("All on your Test card, conversation packed tighter") && !string.Join(" ", dryPack).Contains("Put "), "and says it is packed when that is the one way it fits: " + string.Join(" | ", dryPack));
 
         // ---- just fits ---------------------------------------------------------------------------------------------
         var close = tiles.First(t => t.Tokens == 65536);
@@ -148,7 +148,7 @@ internal static class ModelsCardChecks
         ContextTile[] Blind(GpuSample? room, ModelRecord? record = null) => ModelsCard.Tiles(blind, blind, room, t => ModelsCard.Past(record, null, new LaunchPreset(t, true, new()), t));
         var rough = Blind(Card(8.2));
         check(rough.First(t => t.Tokens == 65536) is { Verdict: "Fits", Good: true } tileRough && Math.Abs(tileRough.NeedGiB!.Value - ModelsPage.CatalogNeed((long)(3 * GiB), 65536)) < .001 && rough.Last() is { Good: false } && rough.Last().Verdict.StartsWith("Slower: ")
-            && ModelsCard.Best(rough) == (65536, BestFitKind.Coding) && ModelsCard.Place(blind, Card(8.2), 65536) is { Asks: false } && ModelsCard.Place(blind, Card(8.2), 262144) is { Asks: true, Setup.Cache.Layers: -1 },
+            && ModelsCard.Best(rough) == (65536, BestFitKind.Coding) && ModelsCard.Place(blind, Card(8.2), 65536) is { Asks: false } && ModelsCard.Place(blind, Card(8.2), 262144) is { Asks: false, OverGiB: > 0, Setup.Cache.Layers: -1 },
             "a file with no estimate of its own is judged by the rough estimate from its size: " + string.Join(" ", rough.Select(t => t.Label + "=" + t.Verdict)));
         var blindRan = new ModelRecord { Contexts = { ["131072"] = new() { Starts = 1, MemoryGiB = 6.5 }, ["32768"] = new() { StartFailures = 1, LastStartError = "cudaMalloc failed: out of memory" } } };
         var blindFailed = new ModelRecord { Contexts = { ["32768"] = new() { StartFailures = 1, LastStartError = "cudaMalloc failed: out of memory" } } };
@@ -183,7 +183,7 @@ internal static class ModelsCardChecks
         check(ModelsCard.FitQuestion(131072, 1.3) == "128K is 1.3 GB too big for this card. How should it fit?" && ModelsCard.FitChoices(tooBig, memory, Card(20))[0] == (FitChoice.SystemMemory, "Put " + ModelsPage.Gb(tooBig.SystemGiB) + " in system memory", "Full accuracy. Replies are slower.")
             && ModelsCard.FitChoices(packed, memory, Card(20))[1] is (FitChoice.Pack, "Pack the conversation tighter", "Stays on the graphics card at full speed. Very long sessions can lose a little accuracy.") && ModelsCard.FitChoices(packed, memory, Card(20))[0].Title == "Put " + ModelsPage.Gb(tooBig.SystemGiB) + " in system memory",
             "the question and its two answers read as designed");
-        check(ModelsCard.Place(memory, Card(.5), 16384) is { Setup.Gpu: false, Asks: true } && ModelsCard.Place(memory, Card(20), 131072, gguf: false) is { Setup.Cache.Layers: -1, PackKv: null } whole && Math.Abs(whole.SystemGiB - 1) < .001
+        check(ModelsCard.Place(memory, Card(.5), 16384) is { Setup.Gpu: false, Asks: false, TooBig: false } && ModelsCard.Place(memory, Card(20), 131072, gguf: false) is { Setup.Cache.Layers: -1, PackKv: null } whole && Math.Abs(whole.SystemGiB - 1) < .001
             && ModelsCard.Place(null, Card(20), 131072) is { Asks: false, Setup.Gpu: true } && ModelsCard.Place(memory, null, 131072) is { Asks: false, OverGiB: null },
             "with no room for one layer it runs on the processor; a file Mason can't split, or one with nothing to compare, stays whole");
 
@@ -195,7 +195,7 @@ internal static class ModelsCardChecks
         check(ModelsCard.PlacementLine(new LaunchPreset(32768, true, new CachePlan("q4_0", 12)) { ByHand = true }, "RTX 5090 Laptop", 0, 48).Text == "Placed by hand: 12 of 48 layers on the graphics card, conversation packed"
             && ModelsCard.PlacementLine(new LaunchPreset(32768, false) { ByHand = true }, "", 0, 48).Text == "Placed by hand: runs on the processor" && ModelsCard.Valid(new LaunchPreset(32768, true, new CachePlan("q8_0")) { ByHand = true }, memory).ByHand,
             "a model placed by hand in the terminal says what was chosen");
-        check(ModelsCard.MemoryLine(setup, 23.8, 23.9, 23.9) == ("23.8 of 23.9 GB graphics memory", SizeTone.Good) && ModelsCard.MemoryLine(setup, 25.2, 23.9, 23.9).Tone == SizeTone.Warn && ModelsCard.MemoryLine(setup with { Gpu = false }, 25.2, 23.9, 0).Text == "25.2 GB of system memory"
+        check(ModelsCard.MemoryLine(setup, 23.8, 23.9, 23.9) == ("23.8 of 23.9 GB graphics memory", SizeTone.Good) && ModelsCard.MemoryLine(setup, 25.2, 23.9, 23.9).Tone == SizeTone.Warn && ModelsCard.MemoryLine(setup with { Gpu = false }, 25.2, 23.9, 0) == ("25.2 of 23.9 GB system memory", SizeTone.Warn)
             && ModelsCard.MemoryLine(setup, null, 23.9, 23.9).Text == "Memory is checked when it loads" && ModelsCard.CodingLine(floor, null) == ("Enough for coding sessions", SizeTone.Good) && ModelsCard.CodingLine(floor / 2, null).Text == "Small for coding. Short chats only."
             && ModelsCard.Remembers("Qwen4-35B-A3B") == "Mason places the model for you and remembers your choice for Qwen4-35B-A3B.", "the coding and memory lines, and the line over the buttons");
         var view = ModelsCard.View(memory, Card(20), tooBig.Setup);

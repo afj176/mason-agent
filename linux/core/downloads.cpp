@@ -318,6 +318,12 @@ size_t forget_files(const std::vector<fs::path>& files, const fs::path& home) {
     return forgotten;
 }
 
+std::string file_url(const HubRepository& repository, const std::string& file, const Source& source) {
+    std::vector<std::string> parts;
+    for (const std::string& part : split(file, '/', false)) parts.push_back(url_part(part));
+    return source.base + repository.id + "/resolve/" + repository.revision + "/" + join(parts, "/");
+}
+
 fs::path fetch_file(const HubRepository& repository, const HubBuild& build, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel,
                     const Source& source, DownloadResult* result) {
     const fs::path target = target_of(repository.id, build);
@@ -345,9 +351,7 @@ fs::path fetch_file(const HubRepository& repository, const HubBuild& build, cons
                                      {"etag", tag}, {"task", repository.pipeline_tag}, {"tags", repository.tags}, {"updated", now_iso()}}.dump(1));
     };
     write_meta(etag);
-    std::vector<std::string> parts;
-    for (const std::string& part : split(build.file, '/', false)) parts.push_back(url_part(part));
-    const std::string url = source.base + repository.id + "/resolve/" + repository.revision + "/" + join(parts, "/");
+    const std::string url = file_url(repository, build.file, source);
     DownloadResult outcome;
     try {
         outcome = http_download_resume(url, partial, build.bytes, source.hosts, etag, [&](const std::string& tag) { write_meta(tag); }, progress, cancel);
