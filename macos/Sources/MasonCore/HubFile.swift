@@ -131,6 +131,7 @@ public struct HubFile: Equatable {
     /// The size of the build that was read, without the file that reads images.
     public var bytes: Int64
 
+    init(profile: ModelMemoryProfile, declared: DeclaredAbilities, bytes: Int64) { self.profile = profile; self.declared = declared; self.bytes = bytes }
     init(header: GgufFile, tensors: GgufTensors?, build: HubBuild, projector: HubBuild?) {
         var profile = ModelMemory.profile(header, tensors: tensors, bytes: Double(build.bytes))
         if MacMemory.read().processor { profile = profile.withoutCopy }
@@ -145,7 +146,8 @@ public struct HubFile: Equatable {
     /// Another build of the same repository: the context costs the same, and the weights follow the build's size. The
     /// tables that stay on the processor can be the same in every build, so they never grow with it and the rest makes
     /// up the difference.
-    public func profile(for build: HubBuild) -> ModelMemoryProfile {
+    public func profile(for build: HubBuild) -> ModelMemoryProfile { HubFile.scale(profile, bytes: bytes, to: build) }
+    static func scale(_ profile: ModelMemoryProfile, bytes: Int64, to build: HubBuild) -> ModelMemoryProfile {
         guard build.bytes != bytes, bytes > 0 else { return profile }
         let size = Double(build.bytes), sample = Double(bytes), scale: Double = size / sample
         let host: Double = profile.hostBytes * min(1, scale)

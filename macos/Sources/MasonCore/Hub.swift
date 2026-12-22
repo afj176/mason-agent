@@ -239,7 +239,7 @@ public struct HubModel: Equatable {
     }
 }
 
-public struct HubBuild: Equatable {
+public struct HubBuild: Equatable, Codable {
     public let file: String
     public let bytes: Int64
     public let sha256: String
@@ -286,7 +286,7 @@ public struct HubBuild: Equatable {
     }
 }
 
-public struct HubRepository: Equatable {
+public struct HubRepository: Equatable, Codable {
     public let id: String
     public let revision: String
     public let license: String
@@ -388,7 +388,10 @@ public enum Hub {
     }
 
     /// The repository's GGUF files with sizes and hashes, pinned to its current commit.
-    public static func inspect(_ id: String) async throws -> HubRepository {
+    public static func inspect(_ id: String) async throws -> HubRepository { try await inspect(id, get: { try await get($0) }) }
+
+    /// `get` is how Hugging Face is asked: Discover counts its requests and stops when it is told to slow down.
+    static func inspect(_ id: String, get: (String) async throws -> Any) async throws -> HubRepository {
         guard let info = try await get("models/\(try checked(id))?blobs=true") as? [String: Any], let revision = info["sha"] as? String,
               revision.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else { throw MasonError("Hugging Face did not return a pinned commit for \(id).") }
         let builds = builds(siblings: info["siblings"] as? [[String: Any]] ?? [])
