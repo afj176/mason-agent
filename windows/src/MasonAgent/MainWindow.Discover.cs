@@ -76,11 +76,13 @@ public sealed partial class MainWindow
         return discoverPc = new(PcMemory.From(room ?? gpuSample, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / ModelsPage.GiB, llamaBuild?.Backend ?? ""), room);
     }
     LocalModel? FileHere(DiscoverModel m) => ListedFiles().Where(f => Discover.IsFile(m, f)).OrderByDescending(f => LoadedModel(f) != null).FirstOrDefault();
-    DiscoverFit FitHere(DiscoverModel m, HubVariant? build = null, DiscoverAsk? ask = null)
+    /// <summary>How a model does here: the build that was named, else the one on this computer, else (or with <paramref name="best"/>) the best fit.</summary>
+    DiscoverFit FitHere(DiscoverModel m, HubVariant? build = null, DiscoverAsk? ask = null, bool best = false)
     {
-        var pc = PcNow(); var key = (m.Id + "@" + m.Build?.Id, build?.Name ?? ask?.Quant ?? "", ask?.UnderGb ?? 0);
+        var pc = PcNow(); var key = (m.Id + "@" + m.Build?.Id + (best ? "|best" : ""), build?.Name ?? ask?.Quant ?? "", ask?.UnderGb ?? 0);
         if (discoverFits.TryGetValue(key, out var known)) return known;
-        var file = build == null ? FileHere(m) : OnThisPc(build, ListedFiles()); var live = file == null ? null : LoadedModel(file);
+        if (build == null && !best && FileHere(m) is { } mine) build = Discover.Mine(m, mine, ask?.Quant ?? "", ask?.UnderGb);
+        var file = build == null ? null : OnThisPc(build, ListedFiles()); var live = file == null ? null : LoadedModel(file);
         string here = file == null ? "" : live != null && live.Id == ModelInUseNow()?.Id ? "In use" : "On this computer";
         bool? Loads(string architecture) => architecture.Length == 0 ? null : runtimeFacts.Loads(architecture);
         // An account's token opens what needs access.
@@ -191,7 +193,7 @@ public sealed partial class MainWindow
     {
         discoverAsk = Discover.Join(Discover.Parse(discoverBox?.Text ?? ""), discoverKeep);
         if (discoverAsk.Empty) { discoverSearch?.Cancel(); discoverSearch = null; discoverFound = null; if (discoverAt.Step == DiscoverStep.Search) { discoverBack.Clear(); Enter(new(DiscoverStep.Home), 0); } return; }
-        if (discoverAsk.Repository.Length > 0) { if (ask) GoTo(new(DiscoverStep.Model, discoverAsk.Repository)); return; }
+        if (ask && discoverAsk.Repository.Length > 0) { GoTo(new(DiscoverStep.Model, discoverAsk.Repository)); return; }
         discoverChosen = "";
         if (discoverAt.Step != DiscoverStep.Search) { discoverBack.Clear(); discoverBack.Push((new(DiscoverStep.Home), 0)); Enter(new(DiscoverStep.Search), 0); }
         discoverFound = null; discoverSearchProblem = ""; if (ask) AskHub(); ModelsChanged?.Invoke();
@@ -214,6 +216,8 @@ public sealed partial class MainWindow
     {
         var all = discoverFound ?? KnownDay()?.Models ?? []; var words = discoverAsk.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (discoverFound == null) all = all.Where(m => words.All(w => (m.Id + " " + Discover.Title(m.Id)).Contains(w, StringComparison.OrdinalIgnoreCase))).ToArray();
+        // An owner/name typed by hand lists that model; pasted or with Enter it opens.
+        if (discoverAsk.Repository.Length > 0) all = all.Where(m => m.Id.StartsWith(discoverAsk.Repository, StringComparison.OrdinalIgnoreCase)).ToArray();
         // The day's list is there for asks without a maker; a maker's search holds only that maker's.
         if (discoverAsk.Maker.Length > 0) all = all.Where(m => m.Maker.Equals(discoverAsk.Maker, StringComparison.OrdinalIgnoreCase)).ToArray();
         return Discover.Find(all.Select(m => (m, FitHere(m, null, discoverAsk))), discoverAsk, discoverOrder, discoverDay?.CodingKey ?? "", DateTimeOffset.UtcNow);

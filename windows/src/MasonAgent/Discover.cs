@@ -259,6 +259,15 @@ public static partial class Discover
         string Flat(string s) => Regex.Replace(s, "(?i)-gguf$", "").Replace('_', '-').ToLowerInvariant();
         return Flat(ModelsPage.Name(file)) == Flat(Repo(m.Id)) || m.Build?.Variants.Any(v => v.Weights is { Length: > 0 } w && Path.GetFileName(w[0].Path).Equals(Path.GetFileName(file.Path), StringComparison.OrdinalIgnoreCase) && w.Sum(f => f.Size) == file.Bytes) == true;
     }
+    /// <summary>The build a file on this computer is, so the size and the fit shown are its own and not those of a build that isn't
+    /// here. Null when it is not what was asked for.</summary>
+    public static HubVariant? Mine(DiscoverModel m, LocalModel file, string quant = "", double? underGb = null)
+    {
+        string name = Path.GetFileName(file.Path);
+        var v = m.Build?.Variants.FirstOrDefault(b => b.Weights is { Length: > 0 } w && Path.GetFileName(w[0].Path).Equals(name, StringComparison.OrdinalIgnoreCase) && w.Sum(f => f.Size) == file.Bytes)
+            ?? new HubVariant(name, "GGUF", [new(name, file.Bytes, "", true)], "");
+        return quant.Length > 0 && !QuickSetup.Quant(v.Name).Equals(quant, StringComparison.OrdinalIgnoreCase) || underGb is { } gb && v.Bytes / ModelsPage.GiB > gb ? null : v;
+    }
     public static string[] CanDo(DiscoverModel m) => new[] { m.Tools == true ? "Calls tools" : "", m.Thinks == true ? "Thinks" : "", m.Images == true ? "Reads images" : "", m.Audio == true ? "Hears audio" : "" }.Where(x => x.Length > 0).ToArray();
     /// <summary>"Reads images, thinks and calls tools"; empty when nothing is declared.</summary>
     public static string Sentence(string[] parts)
@@ -359,8 +368,8 @@ public static partial class Discover
         ask = ask with { Name = string.Join(' ', name) };
         return ask.AnyNeed && ask.Name.Length == 0 && ask.Quant.Length == 0 ? ask with { Fits = true } : ask;
     }
-    /// <summary>What was typed, with the filters that were pressed or kept beside it.</summary>
-    public static DiscoverAsk Join(DiscoverAsk typed, DiscoverAsk kept) => typed with
+    /// <summary>What was typed, with the filters that were pressed or kept beside it. A link or owner/name is that one model, whatever was kept.</summary>
+    public static DiscoverAsk Join(DiscoverAsk typed, DiscoverAsk kept) => typed.Repository.Length > 0 ? typed : typed with
     {
         Maker = typed.Maker.Length > 0 ? typed.Maker : kept.Maker, Quant = typed.Quant.Length > 0 ? typed.Quant : kept.Quant, UnderGb = typed.UnderGb ?? kept.UnderGb, Context = typed.Context ?? kept.Context,
         Fits = typed.Fits || kept.Fits, Images = typed.Images || kept.Images, Audio = typed.Audio || kept.Audio, Tools = typed.Tools || kept.Tools, Thinks = typed.Thinks || kept.Thinks, Coding = typed.Coding || kept.Coding, New = typed.New || kept.New

@@ -56,7 +56,7 @@ public sealed partial class MainWindow
         block.Children.Add(Down(9, Columns("auto * auto", 12, Heading2("Pick a build"), Right(Txt(whole && DiscoverRoom == 2 ? "Smaller downloads on the left, sharper answers on the right" : "", 12, Ink.Muted)), more), all5));
         return block;
     }
-    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m) => FitHere(m) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
+    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m) => FitHere(m, best: true) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
     void PickBuild(DiscoverModel m, HubVariant v) { discoverPicked[m.Id] = v.Name; ModelsChanged?.Invoke(); }
     Button BuildTile(DiscoverModel m, string label, HubVariant v, bool chosen, bool whole)
     {
@@ -112,7 +112,7 @@ public sealed partial class MainWindow
         }
         body.Children.Add(Txt(Discover.ReportedBy(scores, MakerName(m.Maker)), 12, Ink.Muted)); body.Children.Add(Painted(new Border { Height = 1 }, (b, dark) => b.Background = InkBrush(Ink.Line, dark)));
         // Your own result
-        var file = fit.Variant is { } v && OnThisPc(v, ListedFiles()) is { } exact ? exact : FileHere(m); string said; Button? test = null; var record = file == null ? null : RecordOf(file)?.Jobs.Test;
+        var file = fit.Variant is { } v ? OnThisPc(v, ListedFiles()) : null; string said; Button? test = null; var record = file == null ? null : RecordOf(file)?.Jobs.Test;
         if (file != null)
         {
             bool running = testRunning == file.Path; said = running ? testProgress : record == null ? "Not tried yet." : string.Join(", ", new[] { ModelsPage.TestRow(record).Finished, ModelsPage.TestRow(record).Tests, ModelsPage.TestRow(record).Tools }.Where(x => x.Length > 0)) + ".";
@@ -173,12 +173,12 @@ public sealed partial class MainWindow
         var heading = Display("Compare", 24); AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1); var page = Down(20, Columns("* auto", 12, heading, add));
         if (known.Length < ids.Length) page.Children.Add(Txt(ids.Any(id => ModelOf(id) == null && !discoverMissing.Contains(id)) ? "Reading on Hugging Face…" : "Mason couldn’t read one of these.", 13, Ink.Muted)); if (known.Length == 0) return page;
         var hits = known.Select(m => new DiscoverHit(m, PickedFit(m))).ToArray(); var titles = Discover.Titles(known.Select(m => m.Id));
-        double name = DiscoverRoom == 2 ? 190 : 110, each = Math.Max(150, (DiscoverWidth - name - 40) / hits.Length - 14); string columns = name.ToString(System.Globalization.CultureInfo.InvariantCulture) + string.Concat(Enumerable.Repeat(" " + each.ToString("0", System.Globalization.CultureInfo.InvariantCulture), hits.Length));
+        double name = DiscoverRoom == 2 ? 190 : 110, each = Math.Max(DiscoverRoom == 2 ? 150 : 128, (DiscoverWidth - name - 40) / hits.Length - 14); string columns = name.ToString(System.Globalization.CultureInfo.InvariantCulture) + string.Concat(Enumerable.Repeat(" " + each.ToString("0", System.Globalization.CultureInfo.InvariantCulture), hits.Length));
         var table = Down(0);
         var heads = new List<UIElement> { new Grid() };
         foreach (var h in hits)
         {
-            var title = Section(titles[h.Model.Id], DiscoverRoom == 2 ? 16 : 14); title.TextWrapping = TextWrapping.WrapWholeWords; title.MaxLines = 3; ToolTipService.SetToolTip(title, titles[h.Model.Id]); var about = Down(13, Columns(hits.Length > 2 ? "auto * auto" : "auto *", 12, hits.Length > 2 ? [Logo(h.Model.Maker, 40), title, RemoveModel(h.Model, ids)] : [Logo(h.Model.Maker, 40), title]));
+            var title = Section(titles[h.Model.Id], DiscoverRoom == 2 ? 16 : 14); title.TextWrapping = TextWrapping.WrapWholeWords; title.MaxLines = 3; ToolTipService.SetToolTip(title, titles[h.Model.Id]); var about = Down(13, hits.Length <= 2 ? Columns("auto *", 12, Logo(h.Model.Maker, 40), title) : DiscoverRoom == 2 ? Columns("auto * auto", 12, Logo(h.Model.Maker, 40), title, RemoveModel(h.Model, ids)) : Columns("* auto", 4, title, RemoveModel(h.Model, ids)));
             if (GetOrUse(h.Model, h.Fit, h == hits[0], 34) is { } get) { get.HorizontalAlignment = HorizontalAlignment.Left; about.Children.Add(get); } heads.Add(about);
         }
         table.Children.Add(Rule(Columns(columns, 14, [.. heads]), new Thickness(18, 18, 18, 18)));

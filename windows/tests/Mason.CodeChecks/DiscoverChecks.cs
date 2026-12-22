@@ -58,6 +58,8 @@ internal static class DiscoverChecks
             Same(Discover.Parse(c[0].GetString()!), new DiscoverAsk { Name = Text("name"), Repository = Text("repository"), Quant = Text("quant"), UnderGb = w.TryGetProperty("underGb", out var gb) ? gb.GetDouble() : null, Context = w.TryGetProperty("context", out var k) ? k.GetInt32() : null,
                 Fits = On("fits"), Images = On("images"), Audio = On("audio"), Tools = On("tools"), Thinks = On("thinks"), Coding = On("coding"), New = On("new") }, "ask '" + c[0] + "'");
         }
+        Same(Discover.Join(Discover.Parse("n/Nova-30B"), new() { Images = true, Fits = true }).AnyNeed, false, "a link drops the kept filters");
+        Same(Discover.Join(Discover.Parse("nova"), new() { Images = true }).Images, true, "a name keeps them");
         foreach (var c in r.GetProperty("chips").EnumerateArray()) Same(string.Join("|", Discover.Chips(Discover.Parse(c[0].GetString()!)).Select(x => x.Label)), string.Join("|", c[1].EnumerateArray().Select(x => x.GetString())), "chips");
         foreach (var c in r.GetProperty("words").EnumerateArray()) Same(Discover.Words(c.GetProperty("page").GetString()!, c.GetProperty("id").GetString()!), c.GetProperty("is").GetString()!, "words");
         foreach (var c in r.GetProperty("sentences").EnumerateArray()) Same(Discover.Sentence(c[0].EnumerateArray().Select(x => x.GetString()!).ToArray()), c[1].GetString()!, "sentence");
@@ -106,6 +108,10 @@ internal static class DiscoverChecks
         check(Discover.NewAndFits(hits, key, popular, [], Now)?.Model.Id == "a/Strong-30B" && Discover.NewAndFits(hits, key, strong, [], Now) == null && Discover.NewAndFits(hits, key, popular, ["a/Strong-30B"], Now) == null
             && Discover.NewAndFits(hits, key, popular with { Scores = [] }, [], Now) == null && Discover.NewAndFits([Hit(strong with { Created = Now.AddDays(-31) })], key, popular, [], Now) == null, "the title bar's row");
         check(Discover.IsFile(strong, new("Strong", @"C:\m\Strong-30B-Q4_K_M.gguf", "", "GGUF", "Chat", 1, "")) && !Discover.IsFile(strong, new("Other", @"C:\m\Other-Q4_K_M.gguf", "", "GGUF", "Chat", 1, "")), "a file here is matched by name");
+        var two = strong with { Build = strong.Build! with { Variants = [Build("Q2_K", 10), Build("Q4_K_M", 20)] } }; LocalModel Here(string file, double gib) => new("Nova", @"C:\m\" + file, "", "GGUF", "Chat", (long)(gib * ModelsPage.GiB), "");
+        check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10)) == two.Build!.Variants[0], "the build that is here is the one shown");
+        check(Discover.Mine(two, Here("Nova-30B-Q3_K_M.gguf", 14)) is { Name: "Nova-30B-Q3_K_M.gguf" } other && other.Bytes == (long)(14 * ModelsPage.GiB), "a file from elsewhere keeps its own size");
+        check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") == null && Discover.Mine(two, Here("Nova-30B-Q4_K_M.gguf", 20), "", 15) == null && Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15) != null, "a file that isn't what was asked for steps aside");
 
         await Reader(area, check);
     }
