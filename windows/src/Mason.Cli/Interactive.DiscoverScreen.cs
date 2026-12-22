@@ -125,7 +125,7 @@ internal sealed partial class Interactive
             var asked = sight == DiscoverSight.Search ? ask : null; var fit = FitHere(m, null, asked); var lines = new List<string> { Fill(Term.Paint(Term.Bold, Cut(Discover.Title(m.Id), width)), Math.Min(width, Columns(Discover.Title(m.Id)))), Dim(Cut(AboutLine(m), width)), "" };
             if (m.Words.Length > 0) { var said = Wrap(Plain(m.Words), width).ToArray(); lines.AddRange(said.Take(4).Select((l, i) => i == 3 && said.Length > 4 ? Cut(l + " …", width) : l)); lines.Add(""); }
             if (AbilityLine(m) is { Length: > 0 } can) { lines.AddRange(Columns(can) <= width ? [can] : Discover.CanDo(m).Select(c => Term.Paint(Term.Green, "✓") + " " + LowerFirst(c))); lines.Add(""); }
-            lines.AddRange(FitLines(m, fit, true, width)); if (fit.Here.Length > 0) lines.Add(Term.Paint(Term.Green, fit.Here));
+            lines.AddRange(FitLines(m, fit, IsBest(m, fit), width)); if (fit.Here.Length > 0) lines.Add(Term.Paint(Term.Green, fit.Here));
             var steps = Ladder(m, asked); if (steps.Length > 1) { lines.Add(""); lines.Add(Heading("Builds")); lines.AddRange(steps.Select(s => BuildLine(m, s.Variant, s.Label, s.Variant.Name == fit.Variant?.Name, false))); }
             lines.Add(""); if (Discover.Score(m, discoverDay?.CodingKey ?? "") is { } s) lines.AddRange(Wrap($"{Plain(Discover.ScoreName(s, discoverDay))} {Discover.ScoreText(s.Value)}, {(s.Verified ? "checked by Hugging Face" : "reported by " + MakerName(m.Maker))}", width).Select(Dim)); else lines.Add(Dim("No coding score reported yet."));
             if (sight == DiscoverSight.Search && !ask.Empty)
