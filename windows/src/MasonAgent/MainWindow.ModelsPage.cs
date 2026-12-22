@@ -14,7 +14,7 @@ namespace Mason;
 /// </summary>
 public sealed partial class MainWindow
 {
-    enum ModelsView { Card, Files, Engine, Connections }
+    enum ModelsView { Card, Discover, Files, Engine, Connections }
     ModelsView modelsView;
     /// <summary>The model chosen on the card; null follows the one in use.</summary>
     string? cardPath;
@@ -32,15 +32,16 @@ public sealed partial class MainWindow
         connectionsEditor = connections;
         var column = Down(18, modelsHead, modelsBody);
         modelsScroll = new ScrollViewer { Content = column, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        modelsScroll.SizeChanged += (_, _) => FitModels();
+        int room = -1; modelsScroll.SizeChanged += (_, _) => { FitModels(); if (room != DiscoverRoom) { room = DiscoverRoom; if (modelsView == ModelsView.Discover) ModelsChanged?.Invoke(); } };
         var page = new Grid(); page.Children.Add(modelsScroll); page.Children.Add(modelsWhole);
         modelsPage = page;
         AutomationProperties.SetName(page, "Models");
+        page.KeyboardAccelerators.Add(Shortcut(Windows.System.VirtualKey.F, Windows.System.VirtualKeyModifiers.Control, FocusDiscoverSearch)); page.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         // Several changes in a row (a load ending, a new reading) make one redraw.
         ModelsChanged += () =>
         {
             if (modelsQueued) return; modelsQueued = true;
-            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
+            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); RunWaitingTest(); })) modelsQueued = false;
         };
         modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(() => ModelsChanged?.Invoke());
         modelInUse.Changed += () => { cardPath = null; };
@@ -56,10 +57,11 @@ public sealed partial class MainWindow
         if (view != modelsView || modelsHead.Content == null)
         {
             modelsView = view; modelsSeen = "";
-            modelsHead.Content = view switch { ModelsView.Files => FilesHead(), ModelsView.Engine => Crumb("Engine"), _ => CardHead() };
+            modelsHead.Content = view switch { ModelsView.Files => FilesHead(), ModelsView.Engine => Crumb("Engine"), ModelsView.Discover => DiscoverHead(), _ => CardHead() };
             modelsScroll?.ChangeView(null, 0, null, true);
         }
-        bool card = view == ModelsView.Card, whole = view == ModelsView.Connections;
+        if (view == ModelsView.Discover) ReadDay();
+        bool card = view is ModelsView.Card or ModelsView.Discover, whole = view == ModelsView.Connections;
         if (modelsScroll != null)
         {
             modelsScroll.Visibility = whole ? Visibility.Collapsed : Visibility.Visible;
@@ -76,12 +78,14 @@ public sealed partial class MainWindow
         ShowModels();
     }
 
-    /// <summary>The card and the Engine page are a centred 880 px column; Files and folders takes the whole width.</summary>
+    /// <summary>The card and the Engine page are a centred 880 px column, Discover is up to 1116 px; Files and folders takes the whole width.
+    /// The head with the tabs keeps Discover's width on the card, so the tabs stay where they are.</summary>
     void FitModels()
     {
         if (modelsScroll is not { ActualWidth: > 0 } scroll) return;
         double room = scroll.ActualWidth - scroll.Padding.Left - scroll.Padding.Right;
-        ((FrameworkElement)scroll.Content).Width = modelsView == ModelsView.Files ? room : Math.Min(880, room);
+        ((FrameworkElement)scroll.Content).Width = modelsView switch { ModelsView.Files => room, ModelsView.Engine => Math.Min(880, room), _ => Math.Min(1116, room) };
+        modelsBody.MaxWidth = modelsView == ModelsView.Card ? 880 : double.PositiveInfinity;
     }
 
     /// <summary>"‹ Models / Files and folders".</summary>
@@ -100,13 +104,14 @@ public sealed partial class MainWindow
         row.Children.Add(Part(title, Ink.Text));
         return row;
     }
-    FrameworkElement CardHead() { var title = Txt("Models", 20, strong: true); title.FontFamily = DisplayFont; title.FontWeight = Microsoft.UI.Text.FontWeights.Bold; title.HorizontalAlignment = HorizontalAlignment.Left; AutomationProperties.SetHeadingLevel(title, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1); return title; }
+    FrameworkElement CardHead() => ModelsTabs(false);
 
     /// <summary>Draws the open Models page when what it shows has changed. Holds still while one of its menus is open.</summary>
     void ShowModels()
     {
         if (modelsPage == null || openMenus > 0 || modelsView == ModelsView.Connections || currentRoute != "Models and connections") return;
-        var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), _ => CardPage() };
+        var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), ModelsView.Discover => DiscoverPage(), _ => CardPage() };
+        if (modelsView == ModelsView.Card) FreshenHead();
         var seen = modelsView + Seen(next);
         if (seen == modelsSeen) return;
         // A redraw keeps the keyboard where it was.
@@ -171,7 +176,7 @@ public sealed partial class MainWindow
     FrameworkElement NoModelCard()
     {
         bool looking = modelScan != null;
-        var get = Act("Find a model", () => { }, true, 30); get.FontSize = 13; get.Click += (_, _) => OpenPicker(get);
+        var get = Act("Find a model", () => { }, true, 30); get.FontSize = 13; get.Click += (_, _) => OpenDiscover();
         var add = Act("Add folder", () => _ = AddModelFolder(), false, 30); add.FontSize = 13;
         var words = Down(6, Txt(looking ? "Looking for models" : "No models yet", 24, strong: true), Wrapped(looking ? "Mason is checking your folders." : "Get one from Hugging Face, or add the folder your models are in.", 13), Across(8, get, add));
         ((TextBlock)words.Children[0]).FontFamily = DisplayFont; words.Children[2].Visibility = looking ? Visibility.Collapsed : Visibility.Visible; ((FrameworkElement)words.Children[2]).Margin = new Thickness(0, 8, 0, 0);
@@ -522,7 +527,7 @@ public sealed partial class MainWindow
             foreach (var m in rows)
                 next.Children.Add(ModelRow(m, 46, 8, true, m.Path == chosen, () => { cardPath = m.Path; menu.Hide(); OpenModels(ModelsView.Card); }));
             if (rows.Length == 0) next.Children.Add(Padded(Txt(all.Length == 0 && query.Length == 0 ? "No models on this PC yet. Type a name to search Hugging Face." : "Nothing on this PC matches that.", 13, Ink.Muted), 12, 10));
-            if (query.Length > 0) AddHubRows(next, menu);
+            if (query.Length > 0) { AddHubRows(next, menu); next.Children.Add(Padded(Link("See all in Discover", () => { menu.Hide(); OpenDiscover(query); }, 13), 12, 8)); }
             var now = Seen(next); if (now == seen) return;
             seen = now; list.Children.Clear();
             foreach (var row in next.Children.ToArray()) { next.Children.Remove(row); list.Children.Add(row); }

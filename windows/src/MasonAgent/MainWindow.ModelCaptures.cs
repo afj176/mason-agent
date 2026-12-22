@@ -89,6 +89,20 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-engine-cannot", () => Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "cpu", 0, true)));
         extraCaptures.Add(("models-too-big-computer", () => Halo("Example-Huge-240B", "Q8_0", 243, 1, 3.1, 131072, "vulkan", 0, true)));
 
+        // Discover shows the list in this data folder (discover-cache.json); without one it reads today's.
+        void Find(string search = "", Func<DiscoverModel[], DiscoverSpot>? at = null)
+        {
+            var live = Served(ink, 32768); Show([live], live, ModelsView.Discover); discoverBack.Clear(); discoverKeep = new(); discoverOrder = DiscoverOrder.BestMatch; SetSearchText(""); Enter(new(DiscoverStep.Home), 0);
+            if (search.Length > 0) { SetSearchText(search); StartSearch(false); discoverFound = KnownDay()?.Models; ModelsChanged?.Invoke(); }
+            if (at != null && KnownDay() is { Models.Length: > 0 } day) GoTo(at([.. DayHits().Where(h => h.Fit is { Enough: true, Here.Length: 0 }).OrderByDescending(h => h.Model.Trending).Select(h => h.Model).Concat(day.Models)]));
+        }
+        extraCaptures.Add(("models-discover", () => Find()));
+        extraCaptures.Add(("models-discover-lower", () => { Find(); DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () => { await Task.Delay(400); modelsScroll?.ChangeView(null, 9999, null, true); }); }));
+        extraCaptures.Add(("models-discover-search", () => Find("reads images, under 20 GB")));
+        extraCaptures.Add(("models-discover-model", () => Find(at: m => new(DiscoverStep.Model, m[0].Id))));
+        extraCaptures.Add(("models-discover-compare", () => Find(at: m => new(DiscoverStep.Compare, Ids: m.DistinctBy(x => x.Id).Take(3).Select(x => x.Id).ToArray()))));
+        extraCaptures.Add(("models-discover-title", () => { Find(); OpenTitleList(); }));
+
         extraCaptures.Add(("models-start", () => Show([], null)));
         extraCaptures.Add(("models-picker", () => { Show([], null); Press("Choose a model"); }));
         extraCaptures.Add(("models-picker-hub", () =>
