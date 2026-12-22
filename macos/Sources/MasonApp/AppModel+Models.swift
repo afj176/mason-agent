@@ -268,7 +268,10 @@ extension AppModel {
 
     /// The llama.cpp notice from the last check, for the runtime in use.
     func refreshRuntimeNotice() {
-        runtimeStatus = RuntimeCheck.status(RuntimeCheck.load(home: dataHome), runtime: runtimePath)
+        let checked = RuntimeCheck.load(home: dataHome)
+        runtimeStatus = RuntimeCheck.status(checked, runtime: runtimePath)
+        modelsPage.engineChecked = checked.checkedAt
+        modelsPage.ownRuntime = Preferences.load().llamaServer != nil
     }
 
     func checkRuntime() {
@@ -310,9 +313,6 @@ extension AppModel {
         runtimePath = LlamaRuntime.find()
         Task { await refreshModels() }
     }
-
-    /// True when the user chose their own llama-server.
-    var ownRuntimeChosen: Bool { Preferences.load().llamaServer != nil }
 
     // MARK: Mason updates
 

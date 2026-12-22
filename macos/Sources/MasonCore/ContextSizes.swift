@@ -1,7 +1,7 @@
 import Foundation
 
 // Sizes, best fit and the coding floor (docs/design/models-page.md, "Sizes, best fit and the coding floor"). Nothing
-// here is a fixed list: each rule is one function, and the Models page, the title bar, Files and folders, the picks
+// here is a fixed list: each rule is one function, and the Models page, the title bar, Files, the picks
 // and the command line all call these.
 
 public enum ContextSizes {

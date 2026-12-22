@@ -20,8 +20,11 @@ void soon(std::function<void()> work) { Glib::signal_idle().connect_once(std::mo
 const char* const kCss = R"css(
 .dp-title { font-size: 22px; font-weight: 700; }
 .dp-tabs { padding: 3px; border-radius: 8px; border: 1px solid @mason_seam; background: @card_bg_color; }
-button.dp-tab { min-height: 28px; padding: 0 17px; border-radius: 6px; border: 1px solid transparent; background: transparent; box-shadow: none; font-size: 13px; font-weight: 600; color: @mason_muted; }
+button.dp-tab { min-height: 28px; padding: 0 14px; border-radius: 6px; border: 1px solid transparent; background: transparent; box-shadow: none; font-size: 13px; font-weight: 600; color: @mason_muted; }
 button.dp-tab:hover { color: @window_fg_color; }
+.dp-news { font-size: 12px; font-weight: 600; color: @accent_color; }
+.dp-news.mp-tight { color: @mason_fit_tight; }
+.mp-dot.dp-news-dot { background: @accent_color; }
 button.dp-tab.dp-on { background: @window_bg_color; border-color: @mason_seam; color: @window_fg_color; }
 entry.dp-search { min-height: 46px; padding: 0 16px; border-radius: 10px; font-size: 14px; background: @popover_bg_color; border: 1px solid @mason_seam; }
 entry.dp-search > image.left { margin-right: 12px; color: @mason_muted; }
@@ -240,35 +243,68 @@ Gtk::Widget* maker_logo(DiscoverState& state, const std::string& maker, int size
     return logo;
 }
 
-ModelsTabs::ModelsTabs(Controller& controller, bool discover, std::function<void()> other) : Gtk::Box(Gtk::Orientation::HORIZONTAL, 20), controller_(controller) {
+namespace {
+int natural_width(const Gtk::Widget& widget) {
+    int least = 0, own = 0, skip = 0, skip2 = 0;
+    widget.measure(Gtk::Orientation::HORIZONTAL, -1, least, own, skip, skip2);
+    return own;
+}
+}  // namespace
+
+ModelsTabs::ModelsTabs(Controller& controller, const std::string& page, std::function<void(const std::string&)> open, Gtk::Widget* tools)
+    : Gtk::Box(Gtk::Orientation::VERTICAL, 12), controller_(controller), page_(page), tools_(tools) {
     style_once();
-    append(*label("Models", {"dp-title"}));
-    auto* tabs = row(2, {"dp-tabs"});
-    tabs->set_valign(Gtk::Align::CENTER);
-    for (const bool one : {false, true}) {
-        const bool on = one == discover;
-        auto* tab = Gtk::make_managed<Gtk::Button>(one ? "Discover" : "In use");
-        tab->add_css_class("dp-tab");
-        if (on) tab->add_css_class("dp-on");
-        accessible(*tab, std::string(one ? "Discover" : "In use") + (on ? ", chosen" : ""));
-        if (!on) tab->signal_clicked().connect([other] { soon(other); });
-        tabs->append(*tab);
+    title_.append(*label("Models", {"dp-title"}));
+    line_.append(title_);
+    row_.add_css_class("dp-tabs");
+    row_.set_valign(Gtk::Align::CENTER);
+    for (const auto& [to, name] : {std::pair("card", "In use"), std::pair("discover", "Discover"), std::pair("files", "Files"), std::pair("engine", "Engine")}) {
+        Tab tab{to, name, Gtk::make_managed<Gtk::Button>(), label("", {"dp-news"}), column(0, {"mp-dot", "dp-news-dot"})};
+        auto* words = row(7);
+        words->append(*label(name));
+        tab.dot->set_valign(Gtk::Align::CENTER);
+        words->append(*tab.dot);
+        words->append(*tab.news);
+        tab.button->set_child(*words);
+        tab.button->add_css_class("dp-tab");
+        if (to == page) tab.button->add_css_class("dp-on");
+        else tab.button->signal_clicked().connect([open, to = std::string(to)] { soon([open, to] { open(to); }); });
+        row_.append(*tab.button);
+        tabs_.push_back(tab);
     }
-    append(*tabs);
-    append(*spacer());
-    auto* chip = Gtk::make_managed<Gtk::Image>();
-    chip->set_from_icon_name("application-x-executable-symbolic");
-    chip->set_pixel_size(15);
-    chip->add_css_class("mp-muted");
-    graphics_.append(*chip);
-    name_.add_css_class("mp-muted");
-    name_.add_css_class("dp-13");
-    graphics_.append(name_);
-    append(graphics_);
+    line_.append(row_);
+    line_.append(*spacer());
+    if (tools_) {
+        tools_->set_valign(Gtk::Align::CENTER);
+        line_.append(*tools_);
+    } else {
+        auto* chip = Gtk::make_managed<Gtk::Image>();
+        chip->set_from_icon_name("application-x-executable-symbolic");
+        chip->set_pixel_size(15);
+        chip->add_css_class("mp-muted");
+        graphics_.append(*chip);
+        name_.add_css_class("mp-muted");
+        name_.add_css_class("dp-13");
+        graphics_.append(name_);
+        line_.append(graphics_);
+    }
+    append(line_);
     refresh();
 }
 
 void ModelsTabs::refresh() {
+    for (const Tab& tab : tabs_) {
+        const model_panels::News news = tab.page == "files" ? model_panels::files_news(controller_.download_jobs()) : tab.page == "engine" ? model_panels::engine_news(controller_.engine_state()) : model_panels::News{};
+        const std::string said = tab.name + (news.text.empty() ? "" : ", " + news.text) + (tab.page == page_ ? ", chosen" : "");
+        if (tab.button->get_name().raw() == said) continue;
+        tab.button->set_name(said);
+        accessible(*tab.button, said);
+        tab.news->set_text(news.text);
+        tab.news->set_visible(!news.text.empty());
+        tab.dot->set_visible(news.dot);
+        if (news.warn) tab.news->add_css_class("mp-tight");
+        else tab.news->remove_css_class("mp-tight");
+    }
     const MemoryReading& memory = controller_.memory;
     std::string line;
     if (memory.gpu && memory.total_bytes > 0) {
@@ -277,17 +313,33 @@ void ModelsTabs::refresh() {
         line = short_device_name(memory.device) + size;
     }
     name_.set_text(line);
-    graphics_.set_visible(!line.empty() && !narrow_);
+    lay_out();
 }
 
-void ModelsTabs::set_narrow(bool narrow) {
-    narrow_ = narrow;
-    refresh();
+void ModelsTabs::set_room(int width) {
+    if (width == room_) return;
+    room_ = width;
+    lay_out();
+}
+
+void ModelsTabs::lay_out() {
+    const int tabs = natural_width(row_), title = natural_width(*title_.get_first_child()) + line_.get_spacing();
+    title_.set_visible(title + tabs <= room_);
+    if (!tools_) {
+        graphics_.set_visible(!name_.get_text().empty() && title + tabs + natural_width(name_) + 63 <= room_);
+        return;
+    }
+    Gtk::Box& home = title + tabs + natural_width(*tools_) + 40 <= room_ ? line_ : static_cast<Gtk::Box&>(*this);
+    if (auto* now = static_cast<Gtk::Box*>(tools_->get_parent()); now != &home) {
+        now->remove(*tools_);
+        home.append(*tools_);
+        tools_->set_halign(&home == &line_ ? Gtk::Align::END : Gtk::Align::START);
+    }
 }
 
 // ---- the page ------------------------------------------------------------------------------------------------------
 
-DiscoverPage::DiscoverPage(Controller& controller, Links links) : Gtk::Box(Gtk::Orientation::VERTICAL), controller_(controller), state_(controller.discover_state()), links_(std::move(links)), tabs_(controller, true, links_.in_use) {
+DiscoverPage::DiscoverPage(Controller& controller, Links links) : Gtk::Box(Gtk::Orientation::VERTICAL), controller_(controller), state_(controller.discover_state()), links_(std::move(links)), tabs_(controller, "discover", links_.show) {
     style_once();
     auto* all = column(18);
     all->set_margin_top(22);
@@ -378,6 +430,7 @@ void DiscoverPage::measure_room() {
     const int width = static_cast<int>(scroll_.get_hadjustment()->get_page_size());
     if (width <= 1) return;
     width_ = std::min(1116, width - 48);
+    soon([this, alive = alive_] { if (*alive) tabs_.set_room(width_); });
     const int room = width_ >= 900 ? 2 : width_ >= 600 ? 1 : 0;
     if (room == room_) return;
     room_ = room;
@@ -432,7 +485,7 @@ void DiscoverPage::focus_search() {
 }
 
 void DiscoverPage::refresh() {
-    tabs_.set_narrow(room_ == 0);
+    tabs_.refresh();
     if (open_menus_ > 0) return;
     const DiscoverState::Spot spot = state_.at();
     const bool moved = turn_ != state_.turn;
@@ -667,7 +720,7 @@ void DiscoverPage::fill_day(Gtk::Box& page) {
         auto* buttons = row(8);
         buttons->set_margin_top(6);
         buttons->append(*act("Try again", [this] { state_.read_day(true); }, true));
-        buttons->append(*act("Files and folders", links_.files));
+        buttons->append(*act("Files", [this] { links_.show("files"); }));
         sorry->append(*buttons);
         page.append(*sorry);
         return;

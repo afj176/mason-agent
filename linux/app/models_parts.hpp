@@ -53,16 +53,6 @@ inline Gtk::Box* column(int spacing = 8, std::initializer_list<const char*> clas
 /// A card with a hairline and a 12 px radius.
 inline Gtk::Box* card(int spacing = 0) { return column(spacing, {"mp-card"}); }
 
-/// A table row's cells share its full height and sit in the middle of it (the row's min-height is in its CSS).
-inline void center_cells(Gtk::Grid& grid) {
-    for (Gtk::Widget* child = grid.get_first_child(); child; child = child->get_next_sibling()) {
-        child->set_vexpand(true);
-        child->set_valign(Gtk::Align::CENTER);
-    }
-    // The cells' expand stops at the row, so the row keeps its own height in the table.
-    grid.set_vexpand(false);
-}
-
 inline Gtk::Widget* spacer() {
     auto* widget = Gtk::make_managed<Gtk::Box>();
     widget->set_hexpand(true);
@@ -88,18 +78,6 @@ inline Gtk::Button* link(const std::string& text, std::function<void()> action, 
     widget->set_sensitive(enabled);
     widget->signal_clicked().connect(std::move(action));
     return widget;
-}
-
-/// A heading with a muted line beside it: "Jobs  Which model does what while Mason works".
-inline Gtk::Box* section_head(const std::string& title, const std::string& line) {
-    Gtk::Box* head = row(10);
-    head->append(*label(title, {"mp-h2"}));
-    if (!line.empty()) {
-        Gtk::Label* words = clipped(line, {"mp-note"});
-        words->set_valign(Gtk::Align::CENTER);
-        head->append(*words);
-    }
-    return head;
 }
 
 /// Opens a web address in the user's browser.

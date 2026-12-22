@@ -673,7 +673,7 @@ bool folder_in_use(const fs::path& folder) {
 }
 }  // namespace
 
-std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
+std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int64_t, int64_t)>& bytes) {
     if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
     fs::create_directories(managed_folder());
     // The build already here is used as it is. A release has one build for each backend under the same tag: the CPU one
@@ -694,7 +694,10 @@ std::string install(const Release& release, const std::function<void(const std::
         ~Cleanup() { std::error_code ignored; fs::remove(file, ignored); }
     } cleanup{archive};
     const std::string digest = http_download(release.url, archive, release.size, {"github.com", "githubusercontent.com"},
-        [&](int64_t done, int64_t total) { if (progress) progress("Downloading " + release.asset + " · " + byte_text(done) + " of " + byte_text(total)); }, cancel);
+        [&](int64_t done, int64_t total) {
+            if (bytes) bytes(done, total);
+            if (progress) progress("Downloading llama.cpp " + release.tag + " · " + byte_text(done) + " of " + byte_text(total));
+        }, cancel);
     if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("The download of " + release.asset + " didn't match the published file, so it was discarded.");
     // A loaded build is never deleted: when its folder is in use, the new one gets a fresh name beside it.
     fs::path target = managed_folder() / release.tag;
@@ -702,7 +705,7 @@ std::string install(const Release& release, const std::function<void(const std::
     for (int attempt = 2; fs::exists(target, failure) && (folder_in_use(target) || other_backend(target)) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
     fs::remove_all(target, failure);
     fs::create_directories(target);
-    if (progress) progress("Unpacking " + release.asset);
+    if (progress) progress("Unpacking llama.cpp " + release.tag);
     program_output({"tar", "-xzf", archive.string(), "-C", target.string()});
     const std::string server = server_in(target);
     if (server.empty()) {

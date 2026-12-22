@@ -20,6 +20,7 @@
 #include "planning.hpp"
 #include "models.hpp"
 #include "model_card.hpp"
+#include "model_panels.hpp"
 #include "model_memory.hpp"
 #include "background.hpp"
 #include "updates.hpp"
@@ -403,6 +404,9 @@ public:
     // ---- the models on this computer ----
     /// Models served by a server the user runs (and Mason's own, which are in `loaded`).
     std::vector<RunningServer> servers;
+    /// The servers have been looked for since Mason started, and are being looked for now. Only this computer is asked.
+    bool servers_known = false, servers_looking = false;
+    void look_for_servers();
     std::vector<LocalModel> local_models;
     /// The vision companion files among them, which load with the model beside them (companion_files).
     std::set<std::string> companions;
@@ -482,6 +486,9 @@ public:
     void pause_download();
     void resume_download(const std::string& key);
     void cancel_download(const std::string& key);
+    /// Every download that has not finished, as the tabs and panels count them, and what that leaves of the disk.
+    std::vector<model_panels::Job> download_jobs() const;
+    model_panels::Disk download_disk() const;
 
     // ---- trying a model ----
     /// Test speed: one short reply from the model in use, timed.
@@ -509,11 +516,18 @@ public:
 
     /// What Mason is doing with llama.cpp ("Finding the current llama.cpp release…"), or empty.
     const std::string& engine_busy() const { return engine_task_.label; }
+    /// How much of the engine being downloaded is here, from 0 to 1.
+    double engine_fraction = 0;
+    void cancel_engine() { if (engine_task_.busy()) engine_task_.cancel->store(true); }
+    /// How the engine stands: the tab's news, the panel's notice and what is beside its name.
+    model_panels::Engine engine_state() const;
     void install_runtime();
 
     // ---- a newer llama.cpp (§B) ----
     /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
     std::optional<llama::Release> runtime_update;
+    /// When GitHub was last asked, or 0.
+    std::time_t runtime_checked_at = 0;
     /// Checks at start and once a day, cached in runtime-check.json.
     void check_runtime();
     /// Update llama.cpp: installs the newer build beside the old one, then offers to reload a running model on it.
@@ -612,6 +626,8 @@ private:
     /// Starts the work. It gets a progress callback and a cancel token; what it returns runs on the main thread.
     using TaskWork = std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)>;
     void run_task(Task& task, const std::string& label, TaskWork work);
+    /// Installs a llama.cpp release on the engine task, with how far it is.
+    std::string install_engine(const llama::Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel);
 
     LoadedModels loaded_;
     /// Shows the loaded model in use as `endpoint`, or none.

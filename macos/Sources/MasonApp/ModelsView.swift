@@ -1,9 +1,9 @@
 import SwiftUI
 import MasonCore
 
-// The Models page (docs/design/models-page.md): the tab In use, one card for one model, and the two pages its links open,
-// Files and folders and Engine. What it says comes from MasonCore's ModelCard; its state is ModelsPage. The tab Discover is
-// in DiscoverPage.swift.
+// The Models page (docs/design/models-page.md): the tab In use, one card for one model with the Files and Engine panels
+// under it. What it says comes from MasonCore's ModelCard; its state is ModelsPage. The tabs and the panels are in
+// ModelsPanels.swift, the other tabs in DiscoverPage.swift, ModelsFiles.swift and ModelsEngines.swift.
 
 struct ModelsView: View {
     @EnvironmentObject var model: AppModel
@@ -22,6 +22,7 @@ struct ModelsRoot: View {
             .task { await model.refreshModels(); model.refreshPausedDownloads() }
             .task { await model.followMemory() }
             .task { await readGraphics() }
+            .task { await model.readPython() }
             .task(id: model.runtimePath) { await readBuild() }
             // After a llama.cpp install with a model running: Reload <model> on b<new>?
             .alert(model.reloadAsk?.question ?? "", isPresented: Binding(get: { model.reloadAsk != nil }, set: { if !$0 { model.reloadAsk = nil } })) {
@@ -52,72 +53,36 @@ struct ModelsRoot: View {
     }
 }
 
-/// The tab In use: the card and the two links, in one centred column.
+/// The tab In use: the card and the two panels, in one centred column.
 struct ModelsHome: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
 
     var body: some View {
-        let item = model.cardModel
+        let item = model.cardModel, shown = page.hubPick == nil ? item?.path : nil
         VStack(spacing: 0) {
-            // As wide as on Discover, so the tabs stay where they are.
-            ModelsTabs(page: page, discover: false).frame(maxWidth: 1116).padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 4)
-            card(item)
-        }
-    }
-
-    func card(_ item: LocalModel?) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                ModelsNotices(shown: page.hubPick == nil ? item?.path : nil)
-                if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
-                else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
-                HStack(spacing: 12) {
-                    ModelsLink(icon: "folder", title: "Files and folders", line: filesLine) { page.show(.files) }
-                    ModelsLink(icon: "cpu", title: "Engine", line: engineLine) { page.show(.engine) }
+            ModelsTabs(page: page, place: .card).modelsHead()
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ModelsNotices(shown: shown)
+                        if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
+                        else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
+                        SplitRow(shares: [1, 1], spacing: 14, stretches: true, stacks: 700) {
+                            FilesPanel(page: page, card: shown) { path in
+                                page.select(path)
+                                withAnimation { scroll.scrollTo("models-top", anchor: .top) }
+                            }
+                            EnginePanel(page: page)
+                        }
+                    }
+                    .frame(maxWidth: 880, alignment: .leading)
+                    .padding(.horizontal, 24).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity)
+                    .id("models-top")
                 }
             }
-            .frame(maxWidth: 880, alignment: .leading)
-            .padding(.horizontal, 24).padding(.vertical, 22)
-            .frame(maxWidth: .infinity)
         }
-    }
-
-    /// A download in progress, or one that waits, is said here too.
-    var filesLine: String {
-        let running = model.download.map { (name: $0.title, fraction: $0.fraction) }
-        return DownloadsWords.button(running: running, paused: page.paused.count, attention: page.failed.count, ready: nil) ?? LibraryFolder.summary(page.folders)
-    }
-
-    var engineLine: String {
-        EngineWords.line(installed: model.runtimePath != nil, build: page.runtimeBuild, update: model.runtimeUpdate?.tag, current: model.runtimeStatus == .current)
-    }
-}
-
-/// One of the two links under the card.
-struct ModelsLink: View {
-    let icon: String
-    let title: String
-    let line: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 13) {
-                Image(systemName: icon).font(.system(size: 16)).frame(width: 18).foregroundStyle(Brand.muted)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
-                    Text(line).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Brand.seam))
-            .contentShape(RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title + ", " + line)
     }
 }
 
@@ -131,7 +96,7 @@ struct NoModelsCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(page.lastScan == nil ? "Looking for models on this Mac" : "No models on this Mac yet")
                     .font(Brand.display(20, weight: .bold)).foregroundStyle(Brand.ink)
-                Text("Get one from Hugging Face, or add the folder your models are in under Files and folders.")
+                Text("Get one from Hugging Face, or add the folder with your models in Files.")
                     .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 Button("Find a model") { model.openDiscover() }
                     .buttonStyle(ShellButtonStyle(primary: true, height: 30, size: 13, padding: 14))
@@ -160,7 +125,8 @@ struct ModelsNotices: View {
 
     var body: some View {
         if let failure = model.modelFailure, model.startingPath == nil { FailureRow(failure: failure) }
-        if let busy = model.modelBusy, model.startingPath == nil || model.startingPath != shown {
+        // An engine install has its own place: the Engine panel and tab.
+        if let busy = model.modelBusy, model.modelsPage.engineWork == nil, model.startingPath == nil || model.startingPath != shown {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text(starting ?? busy).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
@@ -197,31 +163,6 @@ struct FailureRow: View {
         }
         .padding(12)
         .modelsCard(radius: 12)
-    }
-}
-
-/// "‹ Models / Files and folders" at the top of the two pages.
-struct ModelsBreadcrumb: View {
-    @ObservedObject var page: ModelsPage
-    let title: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button { page.show(.card) } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                    Text(ModelsWords.title).font(Brand.display(20, weight: .medium))
-                }
-                .foregroundStyle(Brand.muted)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut("[", modifiers: .command)
-            .help("Back to Models (⌘[)")
-            .accessibilityLabel("Back to Models")
-            Text("/").font(.system(size: 18)).foregroundStyle(Brand.muted).accessibilityHidden(true)
-            Text(title).font(Brand.display(20, weight: .bold)).foregroundStyle(Brand.ink).accessibilityAddTraits(.isHeader)
-        }
     }
 }
 
@@ -273,18 +214,6 @@ struct QuietButton: View {
     }
 }
 
-/// A title and a one-line note above a part of a page.
-struct ModelsSectionTitle: View {
-    let title: String
-    var note: String = ""
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Brand.ink)
-            if !note.isEmpty { Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(2) }
-        }
-    }
-}
-
 /// A thin bar, filled to a fraction.
 struct SegmentBar: View {
     let fraction: Double
@@ -307,20 +236,22 @@ struct SegmentBar: View {
 struct FitLabel: View {
     let fit: ContextFit
 
+    var body: some View {
+        HStack(spacing: 7) {
+            if fit.tone != .unknown { Circle().fill(fit.color).frame(width: 7, height: 7) }
+            Text(fit.text).font(.system(size: 12)).foregroundStyle(fit.color).lineLimit(1)
+        }
+        .frame(width: 130, alignment: .leading)
+    }
+}
+
+extension ContextFit {
     var color: Color {
-        switch fit.tone {
-        case .fits: return Brand.fitGood
+        switch tone {
+        case .fits: return tight ? Brand.fitTight : Brand.fitGood
         case .spills: return Brand.fitTight
         case .unknown: return Brand.muted
         }
-    }
-
-    var body: some View {
-        HStack(spacing: 7) {
-            if fit.tone != .unknown { Circle().fill(color).frame(width: 7, height: 7) }
-            Text(fit.text).font(.system(size: 12)).foregroundStyle(color).lineLimit(1)
-        }
-        .frame(width: 130, alignment: .leading)
     }
 }
 

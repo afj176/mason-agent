@@ -2248,6 +2248,34 @@ void Controller::start_remembered() {
     start_model(last, {preferences.last_context, preferences.last_cpu, preferences.last_cache});
 }
 
+/// The model servers answering on this computer, with the one used last.
+static std::vector<RunningServer> running_servers() {
+    std::vector<RunningServer> found = detect_servers();
+    // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
+    const Preferences remembered = Preferences::load();
+    if (remembered.last_endpoint && std::none_of(found.begin(), found.end(), [&](const RunningServer& s) { return s.endpoint == *remembered.last_endpoint; })) {
+        const auto listed = OpenAIClient::models(remembered.last_endpoint->url);
+        if (listed && std::find(listed->begin(), listed->end(), remembered.last_endpoint->model) != listed->end()) found.insert(found.begin(), {"Local server", *remembered.last_endpoint});
+    }
+    return found;
+}
+
+void Controller::look_for_servers() {
+    if (servers_looking) return;
+    servers_looking = true;
+    const auto alive = alive_;
+    std::thread([this, alive] {
+        const std::vector<RunningServer> found = running_servers();
+        if (!*alive) return;
+        post([this, found] {
+            servers_looking = false;
+            servers_known = true;
+            servers = found;
+        });
+    }).detach();
+    changed.emit();
+}
+
 void Controller::refresh_models(bool start_last_if_needed) {
     const std::optional<ModelEndpoint> current = endpoint;
     const std::string known_library = runtime_library_path_;
@@ -2284,7 +2312,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
             } catch (const std::exception&) {
             }
         }
-        std::vector<RunningServer> found = detect_servers();
+        std::vector<RunningServer> found = running_servers();
         std::vector<LocalModel> files = look_for_models();
         // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
         try {
@@ -2303,12 +2331,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
         for (const LocalModel& model : files) read[model.path] = read_profile(model);
         const MemoryReading free = read_memory();
         std::string runtime = llama::find();
-        // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
         const Preferences remembered = Preferences::load();
-        if (remembered.last_endpoint && std::none_of(found.begin(), found.end(), [&](const RunningServer& s) { return s.endpoint == *remembered.last_endpoint; })) {
-            const auto listed = OpenAIClient::models(remembered.last_endpoint->url);
-            if (listed && std::find(listed->begin(), listed->end(), remembered.last_endpoint->model) != listed->end()) found.insert(found.begin(), {"Local server", *remembered.last_endpoint});
-        }
         // What this llama.cpp build can load, read once per build.
         std::shared_ptr<const llama::Library> library;
         if (!runtime.empty() && runtime != known_library) library = std::make_shared<const llama::Library>(llama::read_library(runtime));
@@ -2335,6 +2358,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
         }
         return [this, found, files, read, free, runtime, start_last_if_needed, library, adopted] {
             servers = found;
+            servers_known = true;
             models_checked_at = std::time(nullptr);
             companions = companion_files(files);
             local_models = files;
@@ -2349,7 +2373,9 @@ void Controller::refresh_models(bool start_last_if_needed) {
                 runtime_library_.reset();
                 runtime_library_path_.clear();
             }
-            runtime_update = llama::update_for(runtime_path, llama::load_check(data_home()));
+            const llama::CheckState last = llama::load_check(data_home());
+            runtime_update = llama::update_for(runtime_path, last);
+            runtime_checked_at = last.checked_at;
             // A model whose program ended on its own is no longer loaded.
             const bool own = endpoint && loaded_.find(*endpoint);
             if (loaded_.drop_ended() && own && !loaded_.find(*endpoint)) show_in_use();
@@ -2638,7 +2664,7 @@ void Controller::install_runtime() {
     }
     run_task(engine_task_, "Finding the current llama.cpp release…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = llama::latest(cancel);
-        const std::string path = llama::install(release, progress, cancel);
+        const std::string path = install_engine(release, progress, cancel);
         return [this, path] {
             runtime_path = path;
             runtime_update.reset();
@@ -2905,6 +2931,15 @@ void Controller::cancel_download(const std::string& key) {
     downloads::request_stop(key, "cancel", home());
     if (!download || download->key != key) refresh_downloads();
 }
+
+std::vector<model_panels::Job> Controller::download_jobs() const {
+    std::vector<model_panels::Job> jobs;
+    if (download) jobs.push_back({model_panels::Job::State::Downloading, static_cast<double>(download->done), static_cast<double>(download->total)});
+    for (const UnfinishedDownload& item : paused_downloads) jobs.push_back(model_panels::job_of(item));
+    return jobs;
+}
+
+model_panels::Disk Controller::download_disk() const { return model_panels::disk(model_panels::free_bytes(), download_jobs(), model_panels::runnable_sizes(local_models, companions)); }
 
 // ---- trying a model ------------------------------------------------------------------------------------------------
 

@@ -46,11 +46,13 @@ struct WrapRow: Layout {
     }
 }
 
-/// Views side by side, each with its share of the width; `stretches` makes them as tall as the tallest.
+/// Views side by side, each with its share of the width; `stretches` makes them as tall as the tallest. In a row narrower
+/// than `stacks` they stand under one another.
 struct SplitRow: Layout {
     let shares: [CGFloat]
     var spacing: CGFloat = 16
     var stretches = false
+    var stacks: CGFloat = 0
 
     private func widths(_ width: CGFloat) -> [CGFloat] {
         let all = shares.reduce(0, +), room = max(0, width - spacing * CGFloat(max(0, shares.count - 1)))
@@ -58,10 +60,23 @@ struct SplitRow: Layout {
     }
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 900, height: 0)).width, each = widths(width)
+        if width < stacks {
+            let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+            return CGSize(width: width, height: heights.reduce(0, +) + spacing * CGFloat(max(0, heights.count - 1)))
+        }
         let heights = zip(subviews, each).map { $0.sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }
         return CGSize(width: width, height: heights.max() ?? 0)
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        if bounds.width < stacks {
+            var y = bounds.minY
+            for view in subviews {
+                let size = ProposedViewSize(width: bounds.width, height: view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height)
+                view.place(at: CGPoint(x: bounds.minX, y: y), proposal: size)
+                y += (size.height ?? 0) + spacing
+            }
+            return
+        }
         var x = bounds.minX
         for (view, width) in zip(subviews, widths(bounds.width)) {
             view.place(at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: width, height: stretches ? bounds.height : nil))

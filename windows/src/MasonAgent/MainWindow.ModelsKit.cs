@@ -224,4 +224,43 @@ public sealed partial class MainWindow
         Add(element);
         return text.ToString();
     }
+
+    /// <summary>Makes <paramref name="old"/>, which is on screen, show what <paramref name="next"/> shows, and swaps only the
+    /// parts that differ. A download that moves every second then changes its words and its bar, and a switch or a button
+    /// under the pointer stays the same control. False when the two don't match and the caller has to swap them.
+    /// Set <see cref="FrameworkElement.Tag"/> on a row to what its buttons act on: rows for different things never match.</summary>
+    static bool Settle(UIElement? old, UIElement? next)
+    {
+        if (old == null || next == null) return old == next;
+        if (old.GetType() != next.GetType() || old is not FrameworkElement a || next is not FrameworkElement b || !Equals(a.Tag, b.Tag)) return false;
+        static bool Same(Brush? x, Brush? y) => x is SolidColorBrush p && y is SolidColorBrush q ? p.Color == q.Color && p.Opacity == q.Opacity : x == y;
+        switch (a, b)
+        {
+            case (TextBlock x, TextBlock y):
+                if (x.FontSize != y.FontSize || x.FontWeight.Weight != y.FontWeight.Weight || !Same(x.Foreground, y.Foreground)) return false;
+                if (x.Text != y.Text) x.Text = y.Text;
+                if (!Equals(ToolTipService.GetToolTip(x), ToolTipService.GetToolTip(y))) ToolTipService.SetToolTip(x, ToolTipService.GetToolTip(y));
+                return true;
+            case (Border x, Border y):
+                if (!Same(x.Background, y.Background) || !Same(x.BorderBrush, y.BorderBrush)) return false;
+                if (!Settle(x.Child, y.Child)) { var child = y.Child; y.Child = null; x.Child = child; }
+                return true;
+            case (Microsoft.UI.Xaml.Controls.Panel x, Microsoft.UI.Xaml.Controls.Panel y):
+                if (x.Children.Count != y.Children.Count) return false;
+                if (x is Grid g && y is Grid h)
+                {
+                    if (g.ColumnDefinitions.Count != h.ColumnDefinitions.Count) return false;
+                    for (int i = 0; i < g.ColumnDefinitions.Count; i++) if (g.ColumnDefinitions[i].Width != h.ColumnDefinitions[i].Width) g.ColumnDefinitions[i].Width = h.ColumnDefinitions[i].Width;
+                }
+                var parts = y.Children.ToArray();
+                for (int i = 0; i < parts.Length; i++) if (!Settle(x.Children[i], parts[i])) { y.Children.Remove(parts[i]); x.Children[i] = parts[i]; }
+                return true;
+            // A control is kept whole or swapped whole, with what it does.
+            case (Control, Control):
+                return Seen(a) == Seen(b) && Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(a) == Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(b);
+            case (Microsoft.UI.Xaml.Shapes.Shape x, Microsoft.UI.Xaml.Shapes.Shape y): return Same(x.Fill, y.Fill);
+            case (FontIcon x, FontIcon y): return Same(x.Foreground, y.Foreground) && Seen(x) == Seen(y);
+            default: return Seen(a) == Seen(b);
+        }
+    }
 }

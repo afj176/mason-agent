@@ -1,0 +1,25 @@
+{
+  "about": "Rules of the Files and Engine tabs and panels (docs/design/models-page.md, Files and Engine up front). Sizes are in GiB. 'disk' is said on Windows with its letter; elsewhere 'on C:' reads 'on this disk'.",
+  "filesTab": [
+    { "why": "nothing coming", "jobs": [], "text": "", "warn": false },
+    { "why": "one download", "jobs": [{ "state": "downloading", "received": 9.6, "total": 18.4 }], "text": "52%", "warn": false },
+    { "why": "waiting ones count, paused ones don't", "jobs": [{ "state": "downloading", "received": 5, "total": 10 }, { "state": "waiting", "received": 0, "total": 10 }, { "state": "paused", "received": 9, "total": 10 }], "text": "25%", "warn": false },
+    { "why": "never 100% before it is done", "jobs": [{ "state": "downloading", "received": 9.99, "total": 10 }], "text": "99%", "warn": false },
+    { "why": "only paused", "jobs": [{ "state": "paused", "received": 9, "total": 10 }], "text": "Paused", "warn": false },
+    { "why": "one that stopped comes first", "jobs": [{ "state": "downloading", "received": 5, "total": 10 }, { "state": "stopped", "received": 1, "total": 10 }], "text": "Stopped", "warn": true }
+  ],
+  "engineTab": [
+    { "installed": true, "problem": false, "working": false, "update": false, "text": "", "warn": false },
+    { "installed": true, "problem": false, "working": false, "update": true, "text": "Update", "warn": false },
+    { "installed": false, "problem": false, "working": false, "update": false, "text": "Set up", "warn": false },
+    { "installed": false, "problem": false, "working": true, "update": false, "text": "Working…", "warn": false },
+    { "installed": true, "problem": true, "working": true, "update": true, "text": "Fix", "warn": true }
+  ],
+  "disk": [
+    { "why": "room for more", "free": 18.7, "coming": 0, "models": [16.4, 17.6, 18.4, 19.8], "foot": "18.7 GB free on C:", "title": "", "text": "" },
+    { "why": "counted after the download", "free": 27.5, "coming": 8.8, "models": [16.4, 17.6, 19.8], "foot": "18.7 GB free on C: when this is done", "title": "", "text": "" },
+    { "why": "less than the middle model", "free": 3.1, "coming": 0, "models": [16.4, 17.6, 18.4, 19.8], "foot": "3.1 GB free on C:", "title": "3.1 GB left on C:", "text": "Most of your models are bigger than that." },
+    { "why": "the download doesn't fit", "free": 5.0, "coming": 8.2, "models": [16.4], "foot": "5.0 GB free on C:", "title": "Not enough room on C: for this download", "text": "It needs 3.2 GB more." },
+    { "why": "no models, nothing to compare", "free": 3.1, "coming": 0, "models": [], "foot": "3.1 GB free on C:", "title": "", "text": "" }
+  ]
+}

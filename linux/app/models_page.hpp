@@ -1,5 +1,6 @@
-// Models (docs/design/models-page.md): one card for one model, and two pages beside it, Files and folders
-// (models_files.cpp) and Engine (models_engine.cpp). The rules are in core/model_card; this draws them.
+// Models (docs/design/models-page.md): one card for one model with the Files and Engine panels under it
+// (models_panels.cpp), and the tabs beside it: Discover, Files (models_files.cpp) and Engine (models_engine.cpp). The
+// rules are in core/model_card and core/model_panels; this draws them.
 #pragma once
 #include <adwaita.h>
 #include <gtkmm.h>
@@ -33,6 +34,13 @@ private:
     double radius_;
 };
 
+/// "3.2 of 16.4 GB · 38 MB/s · 6 min left"; the panel leaves the speed out.
+std::string progress_text(const DownloadState& state, bool speed = true);
+/// The file a download brings, by its key: its name and quantisation are read as those of a model here.
+inline LocalModel coming_model(const std::string& key) { return {fs::path(key).stem().string(), key, 0, ""}; }
+/// "3.2 of 16.4 GB".
+std::string bytes_of(int64_t done, int64_t total);
+
 class ModelsPage : public Gtk::Box {
 public:
     explicit ModelsPage(Controller& controller);
@@ -49,10 +57,12 @@ private:
     Gtk::Stack stack_;
     std::string page_ = "card";
     sigc::connection timer_;
-    ModelsTabs* tabs_ = nullptr;
+    /// The tabs of the card, Files and Engine; Discover has its own.
+    std::map<std::string, ModelsTabs*> tabs_;
     DiscoverPage* discover_ = nullptr;
-    /// "‹ Models / NAME", with room for controls at the right.
-    Gtk::Box* breadcrumb(const std::string& name);
+    /// The page is this wide now: the tabs' tools and the two panels find their place.
+    int width_ = 1116;
+    void measured(int width);
     void confirm(const std::string& heading, const std::string& body, const std::string& action, bool destructive, std::function<void()> accepted);
     /// Text to read, with Close.
     void tell(const std::string& heading, const std::string& body);
@@ -76,6 +86,12 @@ private:
     /// "Your engine can't use your Radeon 8065S", with the button that puts it right.
     Gtk::Box notice_{Gtk::Orientation::HORIZONTAL, 12};
     std::string notice_shown_;
+    /// The notice on the card now: the Engine page says the same.
+    std::optional<model_card::Notice> notice_now_;
+    std::optional<model_card::Notice> graphics_notice() const;
+    /// Fills a box with the notice. What the engine is doing about it takes the place of its line.
+    void fill_notice(Gtk::Box& box, const model_card::Notice& notice);
+    void update_notice(Gtk::Box& box, const model_card::Notice& notice);
     std::string can_shown_, buttons_shown_, lines_shown_, chips_shown_, sizes_shown_, question_shown_, bear_shown_;
     /// The size in view (label, headline and three lines) with the buttons beside it.
     Gtk::Box size_block_{Gtk::Orientation::VERTICAL, 12}, lines_{Gtk::Orientation::VERTICAL, 6};
@@ -99,7 +115,6 @@ private:
     /// "How should it fit?", only for a size that is too big for graphics memory.
     Gtk::Box question_{Gtk::Orientation::VERTICAL, 8}, options_{Gtk::Orientation::VERTICAL, 8};
     Gtk::Label question_title_;
-    Gtk::Label files_line_, engine_line_;
     /// Another size, placed by Mason; `answer` when "How should it fit?" was answered.
     /// A size placed by Mason in this room, with the answer given to "How should it fit?".
     model_card::Settings place(const LocalModel& model, const model_card::Room& room, int tokens);
@@ -109,6 +124,22 @@ private:
     void build_card(Gtk::Box& body);
     void refresh_card();
     void act(model_card::Action action);
+
+    // ---- the panels under the card (models_panels.cpp) ----
+    Gtk::Box panels_{Gtk::Orientation::HORIZONTAL, 14}, files_part_{Gtk::Orientation::VERTICAL, 14}, engine_part_{Gtk::Orientation::VERTICAL, 14}, engine_beside_;
+    Gtk::Label files_line_, disk_line_, checked_line_;
+    std::string files_part_shown_, engine_part_shown_, engine_beside_shown_;
+    /// What a moving download changes: these words and bars, and nothing else.
+    SegmentBar *panel_bar_ = nullptr, *engine_bar_ = nullptr;
+    Gtk::Label *panel_line_ = nullptr, *disk_title_ = nullptr, *disk_text_ = nullptr, *engine_work_ = nullptr;
+    Gtk::Box* engine_notice_ = nullptr;
+    void build_panels(Gtk::Box& body);
+    void refresh_panels();
+    void refresh_files_panel();
+    void refresh_engine_panel();
+    /// The engine being downloaded: what it is doing and its bar.
+    Gtk::Box* engine_progress(Gtk::Label*& words, SegmentBar*& bar);
+    void update_engine_progress(Gtk::Label* words, SegmentBar* bar);
 
     // ---- the list under the model's name ----
     Gtk::Popover picker_;
@@ -125,16 +156,23 @@ private:
     void refresh_picker();
     void open_picker(bool images_only);
 
-    // ---- Files and folders ----
+    // ---- Files ----
     Gtk::SearchEntry filter_;
+    Gtk::Box files_tools_{Gtk::Orientation::HORIZONTAL, 10};
     Gtk::Box folders_{Gtk::Orientation::VERTICAL, 4}, files_{Gtk::Orientation::VERTICAL, 0}, downloads_{Gtk::Orientation::VERTICAL, 0};
     /// The folder on show, or empty for All models.
     std::string folder_;
-    std::string files_shown_, downloads_shown_;
+    std::string folders_shown_, files_shown_, downloads_shown_;
+    /// Under the folders: where downloads go, the usual places and Check again. Built once; only their words change.
+    Gtk::Box folder_list_{Gtk::Orientation::VERTICAL, 4};
+    Gtk::Label destination_, places_, places_note_, looked_;
+    Gtk::Switch usual_;
+    Gtk::Button* again_ = nullptr;
     SegmentBar* download_bar_ = nullptr;
     Gtk::Label* download_line_ = nullptr;
     void build_files(Gtk::Box& body);
     void refresh_files();
+    void build_folders();
     void fill_folders(const std::vector<ModelFolder>& folders);
     void fill_files(const std::vector<ModelFolder>& folders);
     void fill_downloads();
@@ -147,6 +185,9 @@ private:
 
     // ---- Engine ----
     Gtk::Box* engine_body_ = nullptr;
+    SegmentBar* engine_page_bar_ = nullptr;
+    Gtk::Label* engine_page_work_ = nullptr;
+    Gtk::Box* engine_page_notice_ = nullptr;
     std::string engine_shown_, python_state_;
     bool python_checking_ = false, probing_ = false;
     std::map<std::string, double> answered_;  ///< server address → seconds to answer /v1/models

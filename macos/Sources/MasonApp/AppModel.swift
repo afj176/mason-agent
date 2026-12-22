@@ -25,9 +25,13 @@ struct ChatPendingApproval: Identifiable {
 }
 
 struct DownloadState: Equatable {
-    var title: String
-    var fraction: Double
-    var detail: String
+    var received: Int64
+    var total: Int64
+    var bytesPerSecond: Double?
+    var fraction: Double { total > 0 ? Double(received) / Double(total) : 0 }
+    var detail: String { ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond) }
+    /// Without the speed, for the panel.
+    var brief: String { ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond, speed: false) }
 }
 
 /// Everything the windows show. All changes happen on the main actor; the engine runs in tasks and reports back here.
@@ -1076,7 +1080,7 @@ final class AppModel: ObservableObject {
             }.value
             if let kept, modelsPage.lastScan == nil, localModels.isEmpty {
                 localModels = kept.models; memoryProfiles = kept.profiles; modelsPage.lastScan = kept.at
-                refreshRows()
+                readFolders(); refreshRows()
             }
         }
         var found = await LocalServers.detect()
@@ -1271,15 +1275,19 @@ final class AppModel: ObservableObject {
     /// model running on the old build, it asks `Reload <model> on b<new>?` instead of reloading by itself.
     func installRuntime(then model: LocalModel? = nil) {
         guard modelBusy == nil else { return }
+        modelsPage.engineWork = .finding
         modelBusy = "Finding the current llama.cpp release…"
         let old = runtimePath
         modelTask = Task {
             do {
                 let release = try await RuntimeCheck.checkNow(home: dataHome)
-                let path = try await LlamaRuntime.install(release) { [weak self] text in Task { @MainActor in self?.modelBusy = text } }
+                let path = try await LlamaRuntime.install(release, progress: { [weak self] text in Task { @MainActor in self?.modelBusy = text } }, work: { [weak self] step in
+                    Task { @MainActor in if self?.modelsPage.engineWork != nil { self?.modelsPage.engineWork = step } }
+                })
                 // A llama-server the user chose stays in use; otherwise the new build is the one Mason uses now.
                 self.runtimePath = LlamaRuntime.find()
                 self.refreshRuntimeNotice()
+                self.modelsPage.engineWork = nil
                 self.modelBusy = nil
                 if old == path {
                     self.notice = "llama.cpp is up to date." + (model == nil ? "" : " This build still cannot load that model.")
@@ -1296,6 +1304,7 @@ final class AppModel: ObservableObject {
                 return
             } catch is CancellationError {
             } catch { self.notice = "llama.cpp was not installed. \(self.describe(error))" }
+            self.modelsPage.engineWork = nil
             self.modelBusy = nil
         }
     }

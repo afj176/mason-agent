@@ -24,9 +24,6 @@ public enum ModelsWords {
     public static let notRunning = "○ Not running"
     public static let use = "Use", showModels = "Show models"
 
-    /// "Downloading <name> · <n>%", while a download runs.
-    public static func downloadingChip(_ name: String, fraction: Double) -> String { "Downloading \(name) · \(Int((fraction * 100).rounded()))%" }
-
     public static let pause = "Pause", resume = "Resume", cancel = "Cancel"
 
     /// "19.8 GB", "908 MB": sizes as the boards write them (binary units).
@@ -55,11 +52,11 @@ public enum ModelsWords {
 
     static func number(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
 
-    /// "<a> of <b> GB · <speed> · <time> left" for a download in progress.
-    public static func downloadLine(done: Int64, total: Int64, bytesPerSecond: Double?) -> String {
+    /// "<a> of <b> GB · <speed> · <time> left" for a download in progress. The panel leaves the speed to Files.
+    public static func downloadLine(done: Int64, total: Int64, bytesPerSecond: Double?, speed: Bool = true) -> String {
         var line = "\(number(done)) of \(gb(total))"
         if let rate = bytesPerSecond, rate > 0 {
-            line += " · \(Int((rate / 1_048_576).rounded())) MB/s"
+            if speed { line += " · \(Int((rate / 1_048_576).rounded())) MB/s" }
             let left = Double(max(0, total - done)) / rate
             line += " · " + (left >= 60 ? "\(Int((left / 60).rounded())) min left" : "\(Int(left.rounded())) s left")
         }
@@ -92,6 +89,12 @@ public struct LibraryPlaces: Codable, Equatable {
         includeCommon = c.value(.includeCommon, true)
         destination = try c.decodeIfPresent(String.self, forKey: .destination)
         previousDownloads = c.value(.previousDownloads, [])
+    }
+
+    /// Where new downloads go.
+    public var downloadFolder: URL {
+        if let destination, destination.hasPrefix("/") { return URL(fileURLWithPath: destination) }
+        return DataHome.url.appendingPathComponent("Models")
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("model-places.json") }
@@ -138,7 +141,7 @@ public struct LibraryPlaces: Codable, Equatable {
 
 }
 
-/// One row in the left column of Files and folders.
+/// One row in the left column of Files.
 public struct LibraryFolder: Equatable, Identifiable {
     public enum Kind: Equatable { case all, mason, earlier, usual, added }
     public var kind: Kind
@@ -178,7 +181,13 @@ public struct LibraryFolder: Equatable, Identifiable {
         return files.count == 1 ? "1 vision file loads with its model, \(size)." : "\(files.count) vision files load with their models, \(size) together."
     }
 
-    /// "7 models · 96.2 GB in 2 folders", on the Models page.
+    /// "3 models · 53.8 GB" for all of them, or that Mason is looking or found none.
+    public static func headline(_ rows: [LibraryFolder], looked: Bool) -> String {
+        if let all = rows.first, all.count > 0 { return all.line }
+        return looked ? "No models yet" : "Looking for models…"
+    }
+
+    /// "7 models · 96.2 GB in 2 folders", above the files in the terminal.
     public static func summary(_ rows: [LibraryFolder]) -> String {
         guard let all = rows.first, all.count > 0 else { return "No models yet" }
         let holding = rows.dropFirst().filter { $0.count > 0 }.count
@@ -585,6 +594,20 @@ public struct ConnectionRow: Equatable {
         return url
     }
 
+    /// It answered, or the user added it: the ones worth a row on the Engine page.
+    public var shown: Bool { answered != nil || added }
+    public var added: Bool { ConnectionRow.addedNames.contains(name) }
+    static let addedNames = ["Added", "Remote"]
+    /// The servers on this Mac that answered, by name: "LM Studio, Ollama"; empty when there are none.
+    public static func names(_ rows: [ConnectionRow]) -> String {
+        var names: [String] = []
+        for row in rows where row.answered != nil && !row.remote {
+            let name = row.added ? row.address : row.name
+            if !names.contains(name) { names.append(name) }
+        }
+        return names.joined(separator: ", ")
+    }
+
     /// The common servers and the ones the user added, each asked for its models now.
     public static func read(added: [String] = Connections.load()) async -> [ConnectionRow] {
         var targets = LocalServers.ports.filter { $0.name != "Mason" }.map { (name: $0.name, url: "http://127.0.0.1:\($0.port)") }
@@ -659,7 +682,7 @@ public enum ModelSpeed {
     }
 }
 
-/// Where a model download stands, on Files and folders and in the dropdown's Hugging Face rows.
+/// Where a model download stands, on Files and in the dropdown's Hugging Face rows.
 public enum DownloadJobState: Equatable, Sendable {
     case running(fraction: Double)
     case queued
@@ -673,18 +696,7 @@ public enum DownloadJobState: Equatable, Sendable {
 /// The words of the downloads (docs/design/models-page.md), the same on every platform.
 public enum DownloadsWords {
     public static let title = "Downloads"
-    public static let retry = "Retry", use = "Use", ready = "Ready"
-
-    /// One line for all of them: the running download's chip ("Downloading <name> · <n>%", "· +<k> more" with others
-    /// running or waiting), else "Downloads · 1 needs attention" (or "<n> need attention"), "Downloads · <n> paused" or "Ready · <name>";
-    /// nil when there is no download.
-    public static func button(running: (name: String, fraction: Double)?, more: Int = 0, paused: Int, attention: Int, ready: String?) -> String? {
-        if let running { return ModelsWords.downloadingChip(running.name, fraction: running.fraction) + (more > 0 ? " · +\(more) more" : "") }
-        if attention > 0 { return "Downloads · \(attention) \(attention == 1 ? "needs" : "need") attention" }
-        if paused > 0 { return "Downloads · \(paused) paused" }
-        if let ready { return "Ready · \(ready)" }
-        return nil
-    }
+    public static let retry = "Retry", use = "Use", ready = "Ready", stopped = "Stopped"
 
     /// One file in the downloads: "Downloading · 42%", "Queued", "Paused", "Needs attention".
     public static func cell(_ state: DownloadJobState) -> String {

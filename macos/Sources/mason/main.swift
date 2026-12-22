@@ -1747,6 +1747,7 @@ final class CLI: ModelSelection {
         case "":
             try await modelsSummary()
             try await modelsLibrary(images: false, page: 1)
+            modelsFoot()
         case "list": try await listModels()
         case "all": try await listModels(companions: true)
         case "folders":

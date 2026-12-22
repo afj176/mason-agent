@@ -26,7 +26,8 @@ The model button sits in the title bar on every screen: a state dot, the name an
 
 ## Models page
 
-Two tabs at the top: **In use**, this page, and **Discover**, which finds new ones ([discover.md](discover.md)).
+Four tabs at the top: **In use**, this page; **Discover**, which finds new ones ([discover.md](discover.md)); **Files**; and
+**Engine**. They stay in the same place on all four, and two of them carry news (see [Files and Engine up front](#files-and-engine-up-front)).
 The dropdown's **See all in Discover** and **Find a model** open Discover too.
 
 One column, 880 wide, centred. A single card, top to bottom:
@@ -78,12 +79,76 @@ One column, 880 wide, centred. A single card, top to bottom:
 | Another model in use | Load alongside, **Switch to this model** |
 | Loaded, not in use | Unload, **Use this model** |
 
-Below the card, two links: **Files and folders** and **Engine**. Each opens its own page with "Models / NAME" at the top.
+Below the card, two live panels: **Files** and **Engine**, described next.
 
 The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
 searches Hugging Face. Results appear under "On Hugging Face" with **Get · N GB**, or **Downloading**. Picking a model
 here only selects it. Nothing loads until you press the button. A Hugging Face result opens on the same card before it is
 downloaded (model-fit.md, section 9); only **Get** downloads it.
+
+## Files and Engine up front
+
+The boards are in [mockups-files-engine](mockups-files-engine) (in-use, files, engine, states). They are the spec for layout,
+order and words. The tabs, the panels, the two pages and the terminal read one shared state, so they never disagree.
+
+**News on the tabs**, one short word beside the name, in the accent colour, or amber where marked:
+
+| Tab | Says | When (first that is true) |
+| --- | --- | --- |
+| Files | `Stopped` (amber) | A download needs attention |
+| Files | `52%` | Something is downloading: received of total over all running and waiting downloads |
+| Files | `Paused` | Only paused downloads are left |
+| Engine | `Fix` (amber) | The engine can't use the graphics chip that is there |
+| Engine | `Working…` | An engine is being installed or set up |
+| Engine | `Set up` | llama.cpp isn't installed |
+| Engine | a dot and `Update` | A newer llama.cpp is out |
+
+**The Files panel**, top to bottom:
+
+1. Folder icon, **Files**, "3 models · 53.8 GB", and **Add folder** on the right. While the first look runs with nothing found yet
+   the line is "Looking for models…"; with none it is "No models yet".
+2. The first unfinished download, when there is one: name, "9.6 of 18.4 GB · 3 min left" (no speed) and its bar. One that stopped
+   shows its reason in amber with **Retry**, a paused one **Resume**. Others are counted: "and 2 more".
+3. A disk notice, only when it is true. *Left* is the free space of the download folder's disk minus the bytes still to come.
+   - Left is below zero: "Not enough room on C: for this download" / "It needs 3.2 GB more."
+   - Left is less than the middle size of the runnable models here (of an even number, the smaller of the two): "3.1 GB left on C:" /
+     "Most of your models are bigger than that."
+   The button is **Free up space** and opens the Files tab. On macOS and Linux "on C:" is "on this disk".
+4. Up to two models that run here and aren't on the card, the most context that fits first, then the larger file. Name, dot and
+   "Up to 128K", size and **Choose**, which puts it on the card. It loads nothing. A disk notice takes the place of these rows.
+5. A hairline, then "18.7 GB free on C:" ("… when this is done" while downloading) and the link **All files and folders**.
+
+With no models the panel says "Get one that fits this computer, or add a folder you already have." with **Find a model**.
+
+**The Engine panel**, top to bottom:
+
+1. Chip icon, **Engine**, "What runs your models", and a state on the right: **Working** (green dot) when llama.cpp is installed and
+   nothing is wrong, **Slow** (amber dot) with the graphics problem, **Cancel** while something installs, otherwise nothing.
+2. At most one notice, the first that is true: the graphics problem, "Not using your RTX 5090 Laptop" / "Models run on
+   the processor." with **Fix it**, which does what the card's button does (**Check again** when that is what it says); the install
+   in progress, "Downloading llama.cpp b13368", "Your models keep working" and its bar; "llama.cpp isn't set up" / "It runs GGUF files." with **Set up**; "llama.cpp b13368 is out" / "You have
+   b13034 · CUDA" with **Release notes** and **Update**.
+3. Rows: **llama.cpp**, "b13368 · CUDA · up to date" (left out when a notice already names it), **Graphics**, "RTX 5090 Laptop, in
+   use" or "Processor only"; **Transformers**, "Ready" or "Not set up" with **Set up**; **Other servers on this PC** ("on
+   this Mac", "on this computer"), their names or "None found" with **Look again**. **Set up** opens the Engine tab. The search for servers
+   runs once when the panel is first shown; it only asks this computer.
+4. A hairline, then "Checked today" (nothing for an engine the person chose themselves) and the link **Engines, connections and log**.
+
+The two panels are side by side and equally high, and stack when the column is narrower than 700. A moving download changes its
+words and bar in place: switches, buttons and rows are never made again for it.
+
+**The Files and Engine tabs** are the pages below with the tabs at the top in place of "‹ Models / NAME". Files has **Filter** and
+**Add folder** at the right of the tabs, under them when there is no room. Engine names the graphics there, as In use does, and starts
+with the graphics problem, in the card's words, and the update notice when there are any. Connections, one level down, keeps its way back.
+
+**In the terminal** `/models` ends with the same two lines, in the same words:
+
+```text
+  Files · 3 models · 53.8 GB · 18.7 GB free on C:             /models library
+  Engine · llama.cpp b13034 · CUDA · b13368 is out             /models runtime
+```
+
+A disk notice or a graphics problem replaces the end of its line, in amber.
 
 ## Sizes, best fit and the coding floor
 
@@ -131,7 +196,7 @@ call those functions.
 The terminal's `--kv`, `--gpu-layers` and `cpu` choices stay for people who want to place a model by hand. A model
 loaded that way shows what was chosen in the placement line.
 
-## Files and folders
+## Files
 
 Folders on the left: All models, Mason's folder, then each folder you added, with counts and sizes. Below them, where new
 downloads go, the switch for the usual places and **Check again**. **Add folder** is at the top right. A chosen folder

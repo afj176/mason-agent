@@ -4,48 +4,6 @@ import MasonCore
 // Discover on the Models page (docs/design/discover.md, sections 6 and 7): the page of the day and the search. A model,
 // what was made from it and compare are in DiscoverModelPage.swift; the state is DiscoverState.
 
-/// "Models", its two tabs and this Mac's graphics.
-struct ModelsTabs: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var page: ModelsPage
-    let discover: Bool
-    var showsGraphics = true
-
-    var body: some View {
-        let graphics = DiscoverWords.graphics(page.graphics, page.memory)
-        HStack(spacing: 20) {
-            Text(ModelsWords.title).font(Brand.display(22, weight: .bold)).foregroundStyle(Brand.ink).accessibilityAddTraits(.isHeader)
-            HStack(spacing: 2) {
-                tab(DiscoverWords.inUseTab, !discover) { page.show(.card) }
-                tab(DiscoverWords.tab, discover) { model.openDiscover() }
-            }
-            .padding(3)
-            .background(Brand.surface, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Brand.seam))
-            Spacer(minLength: 0)
-            if showsGraphics, !graphics.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "cpu").font(.system(size: 14)).accessibilityHidden(true)
-                    Text(graphics).font(.system(size: Size.ui)).lineLimit(1)
-                }
-                .foregroundStyle(Brand.muted)
-            }
-        }
-    }
-
-    func tab(_ name: String, _ on: Bool, _ open: @escaping () -> Void) -> some View {
-        Button(action: open) {
-            Text(name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(on ? Brand.ink : Brand.muted)
-                .padding(.horizontal, 17).frame(height: 30)
-                .background(on ? Brand.background : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(on ? Brand.seam : Color.clear))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-}
-
 struct DiscoverRoot: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
@@ -55,7 +13,7 @@ struct DiscoverRoot: View {
         GeometryReader { space in
             let width = min(1116, max(0, space.size.width - 48))
             VStack(spacing: 0) {
-                head(DiscoverRoom(width))
+                head
                     .frame(width: width, alignment: .leading)
                     .padding(.top, 22).padding(.bottom, 14)
                 ZStack(alignment: .top) {
@@ -74,10 +32,10 @@ struct DiscoverRoot: View {
         .task { await model.readDiscoverRecords() }
     }
 
-    @ViewBuilder func head(_ room: DiscoverRoom) -> some View {
+    @ViewBuilder var head: some View {
         if state.trail.onPage {
             VStack(alignment: .leading, spacing: 18) {
-                ModelsTabs(page: page, discover: true, showsGraphics: room > .one)
+                ModelsTabs(page: page, place: .discover)
                 DiscoverSearchBox(state: state)
             }
         } else {
@@ -194,7 +152,7 @@ struct DayPage: View {
             DiscoverProse(text: DiscoverWords.noDay, color: Brand.muted)
             HStack(spacing: 8) {
                 Button("Try again") { model.readDay(again: true) }.buttonStyle(ShellButtonStyle(primary: true, height: 34, size: 13, padding: 16))
-                Button("Files and folders") { page.show(.files) }.buttonStyle(ShellButtonStyle(height: 34, size: 13, padding: 16))
+                Button("Files") { page.show(.files) }.buttonStyle(ShellButtonStyle(height: 34, size: 13, padding: 16))
             }
         }
         .padding(.horizontal, 24).padding(.vertical, 20)

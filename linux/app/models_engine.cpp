@@ -74,146 +74,136 @@ void ModelsPage::probe_servers() {
 
 void ModelsPage::refresh_engine() {
     Controller& c = controller_;
-    std::string print = c.engine_busy() + "|" + c.runtime_path + "|" + (c.runtime_update ? c.runtime_update->tag : "") + "|" + python_state_ + "|" + Preferences::load().runtime + "|" + c.memory.device + "|" +
-                        (c.server() ? c.server()->model.path : "") + "|" + (c.endpoint ? c.endpoint->url + c.endpoint->model : "");
+    // What the engine is doing right now only changes words and a bar, so it isn't part of this.
+    const std::optional<model_card::Notice> problem = graphics_notice();
+    std::string print = std::string(c.engine_busy().empty() ? "" : "busy") + "|" + (problem ? problem->heading + problem->text : "") + "|" + c.runtime_path + "|" + (c.runtime_update ? c.runtime_update->tag : "") + "|" + python_state_ + (python_checking_ ? "…" : "") + "|" +
+                        Preferences::load().runtime + "|" + c.memory.device + "|" + (c.servers_looking ? "looking" : "") + "|" + (c.server() ? c.server()->model.path : "") + "|" + (c.endpoint ? c.endpoint->url + c.endpoint->model : "");
     for (const LocalModel& model : c.local_models) print += "|" + model.path + std::to_string(static_cast<int>(c.pick_state(model.path).kind));
     for (const RunningServer& server : c.servers) print += "|" + server.endpoint.url + server.endpoint.model;
     for (const auto& [address, seconds] : answered_) print += "|" + address + std::to_string(seconds);
-    if (print == engine_shown_) return;
-    engine_shown_ = print;
-    clear(*engine_body_);
-    build_engine(*engine_body_);
+    if (print != engine_shown_) {
+        engine_shown_ = print;
+        engine_page_bar_ = nullptr;
+        engine_page_work_ = nullptr;
+        engine_page_notice_ = nullptr;
+        clear(*engine_body_);
+        build_engine(*engine_body_);
+    }
+    if (engine_page_notice_ && problem) update_notice(*engine_page_notice_, *problem);
+    if (engine_page_work_) update_engine_progress(engine_page_work_, engine_page_bar_);
 }
 
 void ModelsPage::build_engine(Gtk::Box& body) {
     Controller& c = controller_;
     const bool busy = !c.engine_busy().empty();
-    body.append(*breadcrumb("Engine"));
-    const int widths[] = {-1, 260, 260};
-    auto make_row = [&](std::initializer_list<const char*> classes) {
-        auto* grid = Gtk::make_managed<Gtk::Grid>();
-        grid->set_column_spacing(16);
-        for (const char* css : classes) grid->add_css_class(css);
-        return grid;
+    // A card with its name and what it is.
+    auto section = [&](const std::string& title, const std::string& line) {
+        auto* card = parts::card(14);
+        card->add_css_class("mp-model-card");
+        auto* words = column(2);
+        words->append(*label(title, {"mp-h2"}));
+        words->append(*wrapped(line, {"mp-small-text", "mp-muted"}));
+        card->append(*words);
+        body.append(*card);
+        return card;
+    };
+    // An engine: its name and facts, how it stands, and what can be done.
+    auto engine = [&](const std::string& name, const std::string& facts, const std::string& stands, const char* tone, const std::vector<Gtk::Widget*>& actions) {
+        auto* line = row(12);
+        auto* words = column(3);
+        words->set_hexpand(true);
+        words->append(*label(name, {"mp-strong"}));
+        words->append(*wrapped(facts, {"mp-small-text", "mp-muted"}));
+        line->append(*words);
+        if (!stands.empty()) {
+            auto* state = row(7);
+            state->set_valign(Gtk::Align::CENTER);
+            auto* dot = Gtk::make_managed<Gtk::Box>();
+            dot->add_css_class("mp-dot");
+            dot->add_css_class(tone);
+            dot->set_valign(Gtk::Align::CENTER);
+            state->append(*dot);
+            state->append(*label(stands, {"mp-13", tone}));
+            line->append(*state);
+        }
+        for (Gtk::Widget* action : actions) line->append(*action);
+        return line;
     };
 
-    // Engines: llama.cpp, the build for this PC, and Transformers.
+    // What needs the person comes first: the graphics problem, then the newer build or the one on its way.
+    const std::optional<model_card::Notice> problem = graphics_notice();
+    if (problem) {
+        engine_page_notice_ = row(14, {"mp-notice", "mp-wide"});
+        fill_notice(*engine_page_notice_, *problem);
+        body.append(*engine_page_notice_);
+    }
+    if (busy) {
+        auto* line = row(20, {"mp-notice", "mp-new", "mp-wide"});
+        auto* work = engine_progress(engine_page_work_, engine_page_bar_);
+        work->set_hexpand(true);
+        line->append(*work);
+        line->append(*button("Cancel", [this] { controller_.cancel_engine(); }));
+        body.append(*line);
+    } else if (c.runtime_update && !c.runtime_path.empty()) {
+        auto* line = row(20, {"mp-notice", "mp-new", "mp-wide"});
+        auto* words = column(3);
+        words->set_hexpand(true);
+        words->append(*label("llama.cpp " + c.runtime_update->tag + " is out", {"mp-h2"}));
+        auto* under = row(12);
+        under->append(*wrapped("You have b" + std::to_string(llama::build_of(c.runtime_path)) + ". A loaded model keeps using it until you reload.", {"mp-small-text", "mp-muted"}));
+        auto* notes = link("Release notes", [page = c.runtime_update->page] { updates::open(page); });
+        notes->add_css_class("mp-link-13");
+        under->append(*notes);
+        words->append(*under);
+        line->append(*words);
+        line->append(*button("Update llama.cpp", [this] { controller_.update_runtime(); }, true));
+        body.append(*line);
+    }
+
     {
-        auto* section = column(8);
-        section->append(*label("What runs the model files on this computer", {"mp-small-text", "mp-muted"}));
-        auto* card = parts::card();
-        {
-            auto* grid = make_row({"mp-cell-line"});
-            grid->set_margin_start(18);
-            grid->set_margin_end(18);
-            auto* about = column(3);
-            about->set_hexpand(true);
-            about->set_margin_top(16);
-            about->set_margin_bottom(16);
-            auto* head = row(8);
-            head->append(*label("llama.cpp", {"mp-h2"}));
-            const bool managed = llama::managed(c.runtime_path);
-            const int build = llama::build_of(c.runtime_path);
-            std::string facts;
-            if (c.runtime_path.empty()) facts = "not installed";
-            else if (managed) facts = (build > 0 ? "b" + std::to_string(build) + " · " : std::string()) + llama::backend_of(c.runtime_path) + " · managed by Mason";
-            else facts = llama::backend_of(c.runtime_path) + " · your own at " + fs::path(c.runtime_path).parent_path().string();
-            head->append(*clipped(facts, {"mp-mono", "mp-muted"}));
-            about->append(*head);
-            // What it can't load in the user's library.
-            std::vector<std::string> cannot;
-            for (const LocalModel& model : c.local_models) {
-                if (c.pick_state(model.path).kind != Controller::PickState::Kind::Selectable) cannot.push_back(model.name);
-            }
-            std::string line = "Runs GGUF files.";
-            if (!c.runtime_path.empty() && !c.local_models.empty()) line += cannot.empty() ? " Loads every model you have." : " Loads every model you have except " + join(cannot, ", ") + ".";
-            about->append(*wrapped(busy ? c.engine_busy() : line, {"mp-note"}));
-            grid->attach(*about, 0, 0);
-            auto* update = column(2);
-            update->set_valign(Gtk::Align::CENTER);
-            if (c.runtime_update && !c.runtime_path.empty()) {
-                update->set_size_request(widths[1], -1);
-                update->append(*label(c.runtime_update->tag + " is out", {"mp-small-text", "mp-strong", "mp-tight"}));
-                auto* notes = link("Release notes", [page = c.runtime_update->page] { updates::open(page); });
-                notes->set_halign(Gtk::Align::START);
-                update->append(*notes);
-            }
-            grid->attach(*update, 1, 0);
-            auto* actions = row(8);
-            actions->set_size_request(widths[2], -1);
-            actions->set_halign(Gtk::Align::END);
-            actions->set_valign(Gtk::Align::CENTER);
-            // A llama-server the user chose is used instead of Mason's, and never shadowed by it.
-            if (!Preferences::load().runtime.empty()) actions->append(*button("Use Mason's build", [this] { controller_.choose_runtime(""); }, false, !busy));
-            else actions->append(*button("Choose my own…", [this] { choose_own_runtime(); }, false, !busy));
-            if (c.runtime_path.empty()) actions->append(*button("Install llama.cpp", [this] { controller_.install_runtime(); }, true, !busy));
-            else if (managed) actions->append(*button("Update llama.cpp", [this] { controller_.update_runtime(); }, c.runtime_update.has_value(), !busy));
-            grid->attach(*actions, 2, 0);
-            card->append(*grid);
+        auto* card = section("Engines", "What runs the model files on this computer");
+        const bool installed = !c.runtime_path.empty(), managed = llama::managed(c.runtime_path);
+        std::string facts = "Runs GGUF files.";
+        if (installed) facts = model_panels::engine_build(c.runtime_path) + (managed ? " · managed by Mason" : " · your own at " + fs::path(c.runtime_path).parent_path().string()) + " · runs GGUF files";
+        std::vector<Gtk::Widget*> actions;
+        // A llama-server the user chose is used instead of Mason's, and never shadowed by it.
+        if (!Preferences::load().runtime.empty()) actions.push_back(button("Use Mason's build", [this] { controller_.choose_runtime(""); }, false, !busy));
+        else actions.push_back(button("Choose my own…", [this] { choose_own_runtime(); }, false, !busy));
+        if (!installed) actions.push_back(button("Set up", [this] { controller_.install_runtime(); }, true, !busy));
+        card->append(*engine("llama.cpp", facts, problem ? "Slow" : installed ? "Working" : "Not set up", problem ? "mp-tight" : installed ? "mp-good" : "mp-muted", actions));
+        // What it can't load of the models here.
+        std::vector<std::string> cannot;
+        for (const LocalModel& model : c.local_models) {
+            if (c.pick_state(model.path).kind != Controller::PickState::Kind::Selectable) cannot.push_back(model_card::display_name(model));
         }
+        if (!cannot.empty()) card->append(*wrapped("Too old for " + join(cannot, ", ") + ".", {"mp-small-text", "mp-tight"}));
         {
-            auto* sub = row(16, {"mp-subrow"});
             const std::string suffix = to_lower(llama::asset_suffix(c.memory.chip != nullptr || c.memory.shared));
             const std::string backend = suffix.find("vulkan") != std::string::npos ? "Vulkan" : "CPU";
-            auto* built = row(4);
-            built->append(*label("Build for this computer:", {"mp-note"}));
-            built->append(*label(backend, {"mp-small-text", "mp-strong"}));
             // Also a chip the engine here can't use yet: this build is the one that can.
             const std::string chip = c.memory.gpu ? c.memory.device : c.memory.chip ? c.memory.chip->device : "";
-            if (!chip.empty()) built->append(*label("(" + short_device_name(chip) + ")", {"mp-note"}));
-            sub->append(*built);
-            sub->append(*label(std::string("Other choices: ") + (backend == "Vulkan" ? "CPU" : "Vulkan"), {"mp-note"}));
-            sub->append(*spacer());
-            if (c.runtime_update && llama::build_of(c.runtime_path) > 0) sub->append(*label("Keeps b" + std::to_string(llama::build_of(c.runtime_path)) + " until " + c.runtime_update->tag + " has answered a test reply", {"mp-note"}));
-            card->append(*sub);
+            auto* built = row(6);
+            built->append(*label("Build for this computer:", {"mp-note"}));
+            built->append(*label(backend + (chip.empty() ? "" : " (" + short_device_name(chip) + ")"), {"mp-small-text", "mp-strong"}));
+            built->append(*label(std::string("Other choice: ") + (backend == "Vulkan" ? "CPU" : "Vulkan"), {"mp-note"}));
+            card->append(*built);
         }
-        {
-            auto* grid = make_row({});
-            grid->set_margin_start(18);
-            grid->set_margin_end(18);
-            auto* about = column(3);
-            about->set_hexpand(true);
-            about->set_margin_top(14);
-            about->set_margin_bottom(14);
-            about->append(*label("Transformers", {"mp-strong"}));
-            about->append(*wrapped("Runs safetensors models from Hugging Face in Python. Slower to start; for models with no GGUF yet.", {"mp-note"}));
-            grid->attach(*about, 0, 0);
-            const std::string state = python_state_.empty() ? "Checking…" : python_state_;
-            auto* status = wrapped(state, {"mp-small-text", starts_with(state, "●") ? "mp-good" : "mp-muted"});
-            status->set_size_request(widths[1], -1);
-            status->set_valign(Gtk::Align::CENTER);
-            grid->attach(*status, 1, 0);
-            auto* actions = row(0);
-            actions->set_size_request(widths[2], -1);
-            actions->set_halign(Gtk::Align::END);
-            actions->set_valign(Gtk::Align::CENTER);
-            auto* again = button("Check again", [this] {
-                python_state_.clear();
-                check_python();
-                refresh();
-            }, false, !python_checking_);
-            actions->append(*spacer());
-            actions->append(*again);
-            grid->attach(*actions, 2, 0);
-            card->append(*grid);
-        }
-        section->append(*card);
-        body.append(*section);
+        card->append(*column(0, {"mp-rule"}));
+        // "● Ready · Python 3.12 · torch 2.5": how it stands, then the versions.
+        const bool ready = starts_with(python_state_, "●");
+        const size_t dot = python_state_.find(' '), cut = python_state_.find(" · ");
+        const std::string stands = python_state_.empty() ? "Checking…" : ready ? "Ready" : "Not set up";
+        const std::string more = ready ? (cut == std::string::npos ? "" : python_state_.substr(cut)) : dot == std::string::npos ? "" : " · " + python_state_.substr(dot + 1);
+        card->append(*engine("Transformers", "Runs safetensors releases with PyTorch, in your Python" + more, stands, ready ? "mp-good" : "mp-muted", {button("Check again", [this] {
+            python_state_.clear();
+            check_python();
+            refresh();
+        }, false, !python_checking_)}));
     }
 
     // Connections: model servers already running here (loopback only).
     {
-        auto* section = column(8);
-        auto* head = section_head("Connections", "Model servers already running on this computer, and no others");
-        head->append(*spacer());
-        auto* add = Gtk::make_managed<Gtk::MenuButton>();
-        add->set_child(*Gtk::make_managed<Gtk::Label>("Add a server…"));
-        add->add_css_class("mp-button");
-        add->set_always_show_arrow(false);
-        fill_add_server(*add);
-        head->append(*add);
-        section->append(*head);
-        auto* card = parts::card();
+        auto* card = section("Connections", "Model servers Mason can use but doesn't start or stop");
         // One row per server address, with the models it lists.
         std::vector<std::pair<std::string, std::vector<RunningServer>>> grouped;
         for (const RunningServer& server : c.servers) {
@@ -222,52 +212,30 @@ void ModelsPage::build_engine(Gtk::Box& body) {
             if (found == grouped.end()) grouped.push_back({server.endpoint.url, {server}});
             else found->second.push_back(server);
         }
-        if (grouped.empty()) {
-            auto* none = label("No other model server is answering on this computer.", {"mp-note"});
-            none->set_margin(18);
-            card->append(*none);
-        }
-        for (size_t i = 0; i < grouped.size(); i++) {
-            const auto& [address, listed] = grouped[i];
-            auto* grid = make_row({"mp-row"});
-            grid->set_column_spacing(14);
-            if (i + 1 == grouped.size()) grid->add_css_class("mp-row-last");
-            auto* name = clipped(listed.front().name.empty() ? "Local server" : listed.front().name, {"mp-strong"});
-            name->set_size_request(200, -1);
-            grid->attach(*name, 0, 0);
+        for (const auto& [address, listed] : grouped) {
             std::string host = address;
             for (const char* scheme : {"http://", "https://"}) {
                 if (starts_with(host, scheme)) host = host.substr(std::string(scheme).size());
             }
             if (ends_with(host, "/")) host.pop_back();
-            auto* where = clipped(host + " · " + (listed.size() == 1 ? listed.front().endpoint.model : std::to_string(listed.size()) + " models"), {"mp-mono", "mp-muted"});
-            where->set_hexpand(true);
-            grid->attach(*where, 1, 0);
             const auto timed = answered_.find(address);
-            std::string state = "● Answering";
-            const char* tone = "mp-good";
-            if (timed != answered_.end() && timed->second >= 0) {
-                char seconds[16];
-                std::snprintf(seconds, sizeof seconds, "%.1f", timed->second);
-                state = std::string("● Answered in ") + seconds + " s";
-            } else if (timed != answered_.end()) {
-                state = "○ Not running";
-                tone = "mp-muted";
+            const bool answers = timed == answered_.end() || timed->second >= 0;
+            std::string state = answers ? "Answering" : "Not running";
+            if (timed != answered_.end() && answers) {
+                char seconds[32];
+                std::snprintf(seconds, sizeof seconds, "Answered in %.1f s", timed->second);
+                state = seconds;
             }
-            auto* status = label(state, {"mp-small-text", tone});
-            status->set_size_request(200, -1);
-            grid->attach(*status, 2, 0);
-            auto* action = row(0);
-            action->set_size_request(150, -1);
-            action->set_halign(Gtk::Align::END);
+            Gtk::Widget* action = nullptr;
             if (listed.size() == 1) {
                 const RunningServer server = listed.front();
-                if (c.endpoint && *c.endpoint == server.endpoint) action->append(*label("In use", {"mp-small-text", "mp-good", "mp-medium"}));
-                else action->append(*button("Use", [this, server] { controller_.use(server.endpoint, server.endpoint.model); }));
+                if (c.endpoint && *c.endpoint == server.endpoint) action = label("In use", {"mp-small-text", "mp-good", "mp-medium"});
+                else action = button("Use", [this, server] { controller_.use(server.endpoint, server.endpoint.model); });
             } else {
                 auto* show = Gtk::make_managed<Gtk::MenuButton>();
                 show->set_child(*Gtk::make_managed<Gtk::Label>("Show models"));
                 show->add_css_class("mp-link");
+                show->set_valign(Gtk::Align::CENTER);
                 auto* popover = Gtk::make_managed<Gtk::Popover>();
                 auto* list = column(6);
                 list->set_margin(10);
@@ -285,25 +253,37 @@ void ModelsPage::build_engine(Gtk::Box& body) {
                 }
                 popover->set_child(*list);
                 show->set_popover(*popover);
-                action->append(*show);
+                action = show;
             }
-            grid->attach(*action, 3, 0);
-            parts::center_cells(*grid);
-            card->append(*grid);
+            card->append(*engine(listed.front().name.empty() ? "Local server" : listed.front().name, host + " · " + (listed.size() == 1 ? listed.front().endpoint.model : std::to_string(listed.size()) + " models"), state, answers ? "mp-good" : "mp-muted", {action}));
         }
-        section->append(*card);
-        body.append(*section);
+        auto* last = row(8);
+        auto* none = wrapped(!grouped.empty() ? "" : c.servers_looking || !c.servers_known ? "Looking…" : "No other model servers found on this computer.", {"mp-13", "mp-muted"});
+        none->set_hexpand(true);
+        last->append(*none);
+        last->append(*button("Look again", [this] {
+            answered_.clear();
+            controller_.look_for_servers();
+        }, false, !c.servers_looking));
+        auto* add = Gtk::make_managed<Gtk::MenuButton>();
+        add->set_child(*Gtk::make_managed<Gtk::Label>("Add a server…"));
+        add->add_css_class("mp-menu");
+        add->set_always_show_arrow(false);
+        add->set_valign(Gtk::Align::CENTER);
+        fill_add_server(*add);
+        last->append(*add);
+        card->append(*last);
     }
 
-    // Runtime output: today's bounded model log.
+    // Engine output: today's bounded model log.
     {
-        auto* line = row(16, {"mp-card", "mp-pad"});
-        line->append(*label("Runtime output", {"mp-small-text", "mp-strong"}));
-        const std::string model = c.server() ? model_card::display_name(c.server()->model) : "";
-        auto* words = wrapped(model.empty() ? "What the engine printed while loading and running models." : "What the engine printed while loading and running " + model + ".", {"mp-note"});
+        auto* line = row(16, {"mp-card", "mp-model-card"});
+        auto* words = column(2);
         words->set_hexpand(true);
+        words->append(*label("Engine output", {"mp-h2"}));
+        words->append(*wrapped("What the engine printed while loading and running the last model.", {"mp-small-text", "mp-muted"}));
         line->append(*words);
-        line->append(*link("Open log", [this] { open_log(); }));
+        line->append(*button("Open log", [this] { open_log(); }));
         body.append(*line);
     }
 }

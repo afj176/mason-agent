@@ -129,7 +129,7 @@ internal sealed partial class Interactive
             if (verb is "library" or "picks" or "tests") (page, images) = ListOptions(verb, ref argument);
             switch (verb)
             {
-                case "": showCompanions = false; local = []; await InUseSummary(); await LibraryTable(false, 1); break;
+                case "": showCompanions = false; local = []; await InUseSummary(); await LibraryTable(false, 1); await PanelLines(); break;
                 case "list": showCompanions = false; await ListLocal(); break;
                 case "picks": await PicksTable(argument == "smallest", page); break;
                 case "folders": ModelFolders(argument); break;

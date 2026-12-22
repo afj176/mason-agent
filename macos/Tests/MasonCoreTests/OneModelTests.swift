@@ -366,12 +366,6 @@ final class OneModelTests: XCTestCase {
         XCTAssertEqual(HubRow.searchText("Q8_0"), "Q8_0")
     }
 
-    func testTheEngineLine() {
-        XCTAssertEqual(EngineWords.line(installed: false, build: nil, update: nil, current: false), "llama.cpp is not installed yet")
-        XCTAssertEqual(EngineWords.line(installed: true, build: "b1", update: nil, current: true), "llama.cpp b1 · \(LlamaRuntime.backend) · up to date")
-        XCTAssertEqual(EngineWords.line(installed: true, build: "b1", update: "b2", current: false), "llama.cpp b1 · \(LlamaRuntime.backend) · b2 is out")
-    }
-
     func testTheCardOffersALoadedModelFirstThenTheOneWithTheMostContext() {
         func candidate(_ name: String, _ context: Int, fits: Bool = true, loaded: Bool = false) -> ImageCandidate { ImageCandidate(name: name, path: "/" + name, context: context, fits: fits, loaded: loaded) }
         XCTAssertNil(ImageCandidate.best([candidate("big", 16384, fits: false)]))

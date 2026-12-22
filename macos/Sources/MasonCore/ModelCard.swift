@@ -101,6 +101,10 @@ public struct ContextFit: Equatable {
     public static let none = ContextFit(text: "—", tone: .unknown)
     public var text: String
     public var tone: Tone
+    /// The context that fits; 0 when none does or it isn't known.
+    public var tokens = 0
+    /// It fits with little room to spare.
+    public var tight = false
 
     /// The one rule every list of models uses: the largest size that fits with reserve, or, when none does, the
     /// largest that just fits.
@@ -116,7 +120,7 @@ public struct ContextFit: Equatable {
         if profile.isUnknown { return ContextFit(text: "Not known yet", tone: .unknown) }
         let sizes = ContextSizes.ladder(profile)
         if let most = largest(profile, memory: memory) {
-            return ContextFit(text: (most.justFits ? "Just fits at " : "Up to ") + ModelMemory.label(most.tokens), tone: .fits)
+            return ContextFit(text: (most.justFits ? "Just fits at " : "Up to ") + ModelMemory.label(most.tokens), tone: .fits, tokens: most.tokens, tight: most.justFits)
         }
         let floor = min(ContextSizes.codingFloor(), sizes.last ?? ContextSizes.smallest)
         let packed = CachePlan(kv: CachePlan.formats.last ?? CachePlan().kv).configured(profile)
