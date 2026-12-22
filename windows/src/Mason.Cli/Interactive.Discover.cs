@@ -170,7 +170,10 @@ internal sealed partial class Interactive
         return lines;
     }
     string AbilityLine(DiscoverModel m) => string.Join("  ", Discover.CanDo(m).Select(c => Term.Paint(Term.Green, "✓") + " " + LowerFirst(c)));
-    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m, DiscoverAsk? ask = null) => FitHere(m, null, ask, best: true) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
+    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m, DiscoverAsk? ask = null) => FitHere(m, null, ask, best: true) is { Variant: { } best } fit ? WithMine(m, Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly)) : [];
+    /// <summary>The build that is on this computer is always among those shown.</summary>
+    (string Label, HubVariant Variant)[] WithMine(DiscoverModel m, (string Label, HubVariant Variant)[] steps) =>
+        FitHere(m) is { Here.Length: > 0, Variant: { } mine } && steps.All(s => s.Variant.Name != mine.Name) ? [.. steps.Append(("Yours", mine)).OrderBy(s => s.Item2.Bytes)] : steps;
     string BuildLine(DiscoverModel m, HubVariant v, string label, bool chosen, bool names)
     {
         var ink = label == "Best fit" ? Term.Green : "";

@@ -14,8 +14,8 @@ internal sealed partial class Interactive
         await Busy("Reading model sizes and GPU memory", async (ct, _) =>
         {
             var settings = Library(); var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct); var device = sample.Adapters.FirstOrDefault()?.Device ?? "";
-            var profiles = await Task.Run(() => models.Where(m => m.Launchable).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(m => m.Path, m => ModelMemory.Read(m, ct) with { Exact = m.Format == "GGUF" ? ModelNeeds.For(host, m.Path, settings.LlamaServer, device) : null }, StringComparer.OrdinalIgnoreCase), ct);
+            var profiles = await Task.Run(() => { var last = ModelList.Read(Store.Root); return models.Where(m => m.Launchable).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(m => m.Path, m => last.MemoryOf(m, ct) with { Exact = m.Format == "GGUF" ? ModelNeeds.For(host, m.Path, settings.LlamaServer, device) : null }, StringComparer.OrdinalIgnoreCase); }, ct);
             return new Reading(sample, profiles);
         });
 

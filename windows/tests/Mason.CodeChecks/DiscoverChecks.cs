@@ -158,6 +158,14 @@ internal static class DiscoverChecks
         int before = web.Asked.Count; check((await reader.Search(Discover.Parse("nova"), day, default)).Single().Id == "acme/Nova-30B" && web.Asked.Count - before <= 2, "a model read before isn't read again");
         check((await reader.Search(Discover.Parse("nothing"), day, default)).Length == 0, "no match is no error");
         check((await reader.Model("u/Nova-30B-GGUF", default))?.Id == "acme/Nova-30B", "a build's link opens its model");
+        // Searches are kept: the same words again, also after a restart, ask nothing.
+        var searches = Path.Combine(home, DiscoverReader.SearchFile); before = web.Asked.Count; var again = new DiscoverReader(hub, home);
+        check((await again.Search(Discover.Parse("NOVA reads images"), day, default)).Single() is { Id: "acme/Nova-30B", Build.Variants.Length: > 0 } && web.Asked.Count == before && again.MakerOf("acme")?.Name == "Acme", "a search from the last hour is answered from here, whatever filters stand beside it");
+        void Older(double hours) => File.WriteAllText(searches, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(searches), "\"At\":\"[^\"]+\"", "\"At\":\"" + DateTimeOffset.UtcNow.AddHours(-hours).ToString("O") + "\""));
+        Older(2); await new DiscoverReader(hub, home).Search(Discover.Parse("nova"), day, default); check(web.Asked.Count > before, "after an hour it is asked again");
+        Older(2); web.Down = true; check((await new DiscoverReader(hub, home).Search(Discover.Parse("nova"), day, default)).Single().Id == "acme/Nova-30B", "without a network the older answer is shown");
+        bool silent = false; try { await new DiscoverReader(hub, home).Search(Discover.Parse("other words"), day, default); } catch (IOException) { silent = true; } check(silent && !File.ReadAllText(searches).Contains("other words"), "a search that got no answer says so and isn't kept"); web.Down = false;
+        File.WriteAllText(searches, "[ broken"); check((await new DiscoverReader(hub, home).Search(Discover.Parse("nova"), day, default)).Length == 1, "a broken file is asked again");
         web.Busy = true; bool busy = false; try { await new DiscoverReader(hub, home).Day(default); } catch (HubBusyException) { busy = true; } check(busy, "too many requests stops the reading");
         int calls = web.Asked.Count; web.Busy = false; web.Down = true; bool down = false; try { await new DiscoverReader(hub, home).Day(default); } catch (IOException e) when (e is not HubBusyException) { down = true; } check(down && web.Asked.Count - calls <= 2, "no network says so at once");
         check(new DiscoverReader(hub, home).Saved() != null, "the last list stays when Hugging Face doesn't answer");

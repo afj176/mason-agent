@@ -93,6 +93,8 @@
     ["gemma-4-26B-Q4_K_M", { "name": "gemma-4-26B", "quant": "Q4_K_M" }],
     ["Qwen4-35B-UD-IQ1_S.gguf", { "name": "Qwen4-35B", "quant": "IQ1_S" }],
     ["ud-q4_k_m", { "quant": "Q4_K_M" }],
+    ["cloud-Q4_K_M", { "name": "cloud", "quant": "Q4_K_M" }],
+    ["best coding score", { "coding": true, "fits": true }],
     ["gemma that hears audio", { "name": "gemma", "audio": true }],
     ["https://huggingface.co/Qwen/Qwen3.5-9B?library=gguf", { "repository": "Qwen/Qwen3.5-9B" }],
     ["Qwen/Qwen3.5-9B", { "repository": "Qwen/Qwen3.5-9B" }],

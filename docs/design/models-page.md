@@ -137,6 +137,10 @@ Folders on the left: All models, Mason's folder, then each folder you added, wit
 downloads go, the switch for the usual places and **Check again**. **Add folder** is at the top right. A chosen folder
 offers **Show in File Explorer** (or the platform's file manager) and, for folders you added, **Stop looking here**.
 
+**The list is kept** in `model-list.json`: it is shown at once when Mason starts, while the folders are checked again, and
+the check decides what stays. A model whose parts, sizes and times are the same isn't opened again, in the app or the
+terminal; an image reader that was added beside it counts as a change. Folders that are no longer chosen are left out.
+
 On the right, downloads in progress with Pause and Cancel, then every file: Model, Reads images (Yes, No or Doesn't say),
 Context that fits, Coding test and Size. The row menu holds Run coding test, Details, Show in folder and Delete. Files
 Mason can't run stay in the list and say why. Vision files that load with a model are counted in one line

@@ -281,7 +281,7 @@ internal sealed partial class Interactive
         try
         {
             var settings = Library(); var roots = (settings.IncludeCommon ? ModelDiscovery.CommonLocations() : []).Concat(settings.Locations).Append(new ModelLocation("Mason downloads", Downloads().Folder)).Concat(ReadyDownloads()).Where(l => Directory.Exists(l.Path)).DistinctBy(l => l.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-            local = ModelDiscovery.Scan(roots, CancellationToken.None).Models.Where(m => m.Role != AgentRole.Projector).ToArray();
+            local = LookAgain(roots, CancellationToken.None).Models.Where(m => m.Role != AgentRole.Projector).ToArray();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }

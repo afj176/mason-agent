@@ -51,7 +51,7 @@ public static partial class QuickSetup
         .ThenByDescending(c => c.Variant.Bytes)
         .ThenByDescending(c => Trusted(c.Repository.Id));
 
-    public static string Quant(string name) => QuantToken().Match(name.Replace("UD-", "", StringComparison.OrdinalIgnoreCase)) is { Success: true } m ? m.Value.ToUpperInvariant() : "";
+    public static string Quant(string name) => QuantToken().Match(name) is { Success: true } m ? m.Value.ToUpperInvariant() : "";
 
     [GeneratedRegex(@"(?i)uncensored|abliterat|heretic|nsfw|erotic|roleplay|3d-coder")] private static partial Regex Unsuitable();
     [GeneratedRegex(@"(?i)(?<![A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9])")] private static partial Regex QuantToken();

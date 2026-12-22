@@ -52,6 +52,25 @@ static class ModelHeaderChecks
         LocalModel Model(string path) => new("m", path, "", "GGUF", "Chat", new FileInfo(path).Length, "");
         LocalModel Scanned(string path) => ModelDiscovery.Scan([new("Checks", root)], default).Models.Single(m => m.Path == path);
 
+        // ---- the list that is kept ------------------------------------------------------------------------------------
+        {
+            var home = Directory.CreateDirectory(Path.Combine(root, "kept-home")).FullName; var folder = Directory.CreateDirectory(Path.Combine(root, "kept")).FullName; ModelLocation[] places = [new("Kept", folder)];
+            string nova = Path.Combine(folder, "Nova-1B-Q4_K_M.gguf"), other = Path.Combine(folder, "Tiny-1B-Q8_0.gguf"); File.WriteAllBytes(nova, Gguf(Facts(), Weights(true), Size)); File.WriteAllBytes(other, Gguf(Facts(), Weights(false), Size));
+            var found = ModelDiscovery.Scan(places, default); var needs = found.Models.ToDictionary(m => m.Path, m => ModelMemory.Read(m));
+            check(ModelList.Read(home) is { At: null, Models.Length: 0 } && found.Models.Length == 2, "no list is kept before the first check");
+            new ModelList().Save(home, found.Models, found.At, needs); var kept = ModelList.Read(home);
+            check(kept.At == found.At && kept.Models.SequenceEqual(found.Models) && kept.Memory[nova].WeightBytes == needs[nova].WeightBytes && kept.Memory[nova].LayerBytes.SequenceEqual(needs[nova].LayerBytes), "the list comes back as it was");
+            // The same size and time with other bytes: only a file that is opened would show it.
+            var time = File.GetLastWriteTimeUtc(nova); File.WriteAllBytes(nova, new byte[new FileInfo(nova).Length]); File.SetLastWriteTimeUtc(nova, time);
+            check(ModelDiscovery.Scan(places, default, last: kept).Models.SequenceEqual(found.Models) && kept.MemoryOf(found.Models.First(m => m.Path == nova), default).WeightBytes == needs[nova].WeightBytes, "an unchanged file isn't opened again");
+            File.SetLastWriteTimeUtc(nova, time.AddMinutes(1)); check(kept.Same(nova) == null && ModelDiscovery.Scan(places, default, last: kept).Models.Single(m => m.Path == nova).Task == "Inventory only", "a changed file is");
+            File.WriteAllBytes(Path.Combine(folder, "mmproj-F16.gguf"), Gguf([("general.architecture", "clip"), ("clip.has_vision_encoder", true)], [], Size));
+            check(kept.Same(other) == null && ModelDiscovery.Scan(places, default, last: kept).Models.Single(m => m.Path == other).Role == AgentRole.Vision, "an image reader beside a model is a change");
+            kept.Save(home, kept.Models.Where(m => m.Path == other), found.At); check(ModelList.Read(home).Models.Single().Path == other && ModelList.Read(home).Memory.Count == 0, "what is gone leaves the list, and numbers of a file that changed aren't kept");
+            File.WriteAllText(Path.Combine(home, ModelList.FileName), "{ broken"); check(ModelList.Read(home).Models.Length == 0, "a list that can't be read is no list");
+            Directory.Delete(folder, true);
+        }
+
         // ---- what goes where ------------------------------------------------------------------------------------------
         var whole = Save("whole.gguf", Gguf(Facts(("general.sampling.temp", 1f), ("general.sampling.min_p", .005f), ("general.sampling.top_k", 20)), Weights(true), Size));
         var list = GgufHeader.AllTensors(whole)!; var p = ModelMemory.Read(Model(whole));

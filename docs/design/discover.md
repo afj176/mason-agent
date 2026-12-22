@@ -199,6 +199,9 @@ window is smaller than 80 by 20. `/models search` and `/models picks` stay as th
 - One reading of the day's list takes at most 200 requests, six at a time, for the 24 most trending models. The limit
   without an account is 500 in five minutes. When Hugging Face says to slow down, Mason stops and shows what it has.
 - The day's list is kept in `discover-cache.json` in Mason's data folder and read again after 24 hours. **Fit is worked out each time it is shown**, so it follows the memory that is free.
+- **Searches are kept for an hour**, the last 12, in `discover-searches.json`: the same search again is answered from this
+  computer, also after Mason was closed. When Hugging Face doesn't answer, an older one is shown. Searches that differ
+  only in filters Mason judges itself share one answer. An answer with something missing is never kept.
 - Pictures of makers are kept in `discover-makers`, at most 1 MB each. They come only from Hugging Face's own hosts.
 - Requests carry only what was typed or the model's name. The client name stays generic.
 - One state per app: the page, the search, the title bar and the terminal's session read the same list and the same

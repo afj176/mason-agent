@@ -357,7 +357,7 @@ public static partial class Discover
         if (Has(@"audio|speech|voice|hears?")) ask = ask with { Audio = true };
         if (Has(@"(?:tool|function)[ -]calls?|(?:tool|function)[ -]calling|tools?")) ask = ask with { Tools = true };
         if (Has(@"thinks?|thinking|reasoning|reasons")) ask = ask with { Thinks = true };
-        if (Has(@"code|coding|programming")) ask = ask with { Coding = true };
+        if (Has(@"(?:code|coding|programming)(?:\s+scores?)?")) ask = ask with { Coding = true };
         if (Has(@"new|newest|latest|recent|this month")) ask = ask with { New = true };
         var name = new List<string>();
         foreach (var raw in left.Split([' ', ',', ';', '\t', '“', '”', '"', '?', '!'], StringSplitOptions.RemoveEmptyEntries))
@@ -367,7 +367,7 @@ public static partial class Discover
             if (QuickSetup.Quant(word) is { Length: > 0 } quant)
             {
                 // "gemma-4-26B-Q4_K_M" is a build of gemma-4-26B: what comes before the build's name is the model's.
-                ask = ask with { Quant = quant }; var model = Regex.Replace(word, @"[-_.]*(?:UD[-_])?" + Regex.Escape(quant) + "(?![A-Z0-9]).*$", "", Any);
+                ask = ask with { Quant = quant }; var model = Regex.Replace(word, @"[-_.]*(?:(?<![A-Z0-9])UD[-_])?" + Regex.Escape(quant) + "(?![A-Z0-9]).*$", "", Any);
                 if (model.Length > 0 && model.Length < word.Length) name.Add(model); continue;
             }
             name.Add(word);

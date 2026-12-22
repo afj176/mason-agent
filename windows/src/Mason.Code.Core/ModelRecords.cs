@@ -157,7 +157,7 @@ public static class ModelRecords
     }
     /// <summary>Runs <paramref name="work"/> while holding NAME.lock in the data home, retrying for up to five seconds
     /// while another process (the app or the CLI) holds it.</summary>
-    internal static void WithFileLock(string dataRoot, string name, Action work)
+    public static void WithFileLock(string dataRoot, string name, Action work)
     {
         Directory.CreateDirectory(dataRoot);
         var lockPath = Path.Combine(dataRoot, name + ".lock");

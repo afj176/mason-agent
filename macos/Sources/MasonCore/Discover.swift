@@ -541,7 +541,7 @@ public enum Discover {
         """.split(whereSeparator: \.isWhitespace).map(String.init))
     /// "Q5_K_M" from a typed word or a file's name; empty when there is none.
     static func quant(_ name: String) -> String {
-        DiscoverRx.first(DiscoverRx.replace(name, "UD-", ""), #"(?<![A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9])"#).flatMap { $0[0] }?.uppercased() ?? ""
+        DiscoverRx.first(name, #"(?<![A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9])"#).flatMap { $0[0] }?.uppercased() ?? ""
     }
 
     public static func parse(_ text: String) -> DiscoverAsk {
@@ -570,7 +570,7 @@ public enum Discover {
         if has("audio|speech|voice|hears?") { ask.audio = true }
         if has("(?:tool|function)[ -]calls?|(?:tool|function)[ -]calling|tools?") { ask.tools = true }
         if has("thinks?|thinking|reasoning|reasons") { ask.thinks = true }
-        if has("code|coding|programming") { ask.coding = true }
+        if has(#"(?:code|coding|programming)(?:\s+scores?)?"#) { ask.coding = true }
         if has("new|newest|latest|recent|this month") { ask.new = true }
         var name: [String] = []
         for raw in left.split(whereSeparator: { " ,;\t“”\"?!".contains($0) }) {
@@ -580,7 +580,7 @@ public enum Discover {
             if asked.isEmpty { name.append(word); continue }
             // "gemma-4-26B-Q4_K_M" is a build of gemma-4-26B: what comes before the build's name is the model's.
             ask.quant = asked
-            let model = DiscoverRx.replace(word, "[-_.]*(?:UD[-_])?" + NSRegularExpression.escapedPattern(for: asked) + "(?![A-Z0-9]).*$", "")
+            let model = DiscoverRx.replace(word, "[-_.]*(?:(?<![A-Z0-9])UD[-_])?" + NSRegularExpression.escapedPattern(for: asked) + "(?![A-Z0-9]).*$", "")
             if !model.isEmpty, model.count < word.count { name.append(model) }
         }
         ask.name = name.joined(separator: " ")

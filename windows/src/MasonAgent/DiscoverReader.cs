@@ -13,9 +13,10 @@ public sealed class HubBusyException(string message) : IOException(message);
 /// </summary>
 public sealed class DiscoverReader(HubClient hub, string dataRoot)
 {
-    public const string CacheFile = "discover-cache.json", PictureFolder = "discover-makers";
+    public const string CacheFile = "discover-cache.json", SearchFile = "discover-searches.json", PictureFolder = "discover-makers";
     public const int DayModels = 24, DayRequests = 200;
-    public static readonly TimeSpan Fresh = TimeSpan.FromHours(24);
+    public static readonly TimeSpan Fresh = TimeSpan.FromHours(24), SearchFresh = TimeSpan.FromHours(1);
+    public const int SearchesKept = 12;
     const string Fields = "expand[]=pipeline_tag&expand[]=tags&expand[]=trendingScore&expand[]=baseModels&expand[]=downloads&expand[]=gated";
     const string Whole = Fields + "&expand[]=createdAt&expand[]=childrenModelCount&expand[]=evalResults&expand[]=safetensors&expand[]=cardData";
 
@@ -29,14 +30,14 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
     // ---- asking --------------------------------------------------------------------------------------------------
 
     /// <summary>Counts the requests of one reading; past its limit, or once Hugging Face says to slow down, nothing more is asked.</summary>
-    sealed class Budget(int most) { int used; public volatile bool Stopped; public bool Take() => !Stopped && Interlocked.Increment(ref used) <= most; }
+    sealed class Budget(int most) { int used; public volatile bool Stopped, Missed; public bool Take() => !Stopped && Interlocked.Increment(ref used) <= most; }
     async Task<JsonElement?> Ask(string path, Budget budget, CancellationToken ct)
     {
         if (!budget.Take()) return null;
         await few.WaitAsync(ct).ConfigureAwait(false);
         try { return await hub.Api(path, ct).ConfigureAwait(false); }
         catch (HubBusyException) { budget.Stopped = true; return null; }
-        catch (Exception e) when (e is IOException and not HubBusyException or JsonException) { return null; }
+        catch (Exception e) when (e is IOException and not HubBusyException or JsonException) { budget.Missed |= e.InnerException is HttpRequestException or OperationCanceledException; return null; }
         finally { few.Release(); }
     }
     static string Text(JsonElement e, string key) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
@@ -168,11 +169,44 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
 
     // ---- search and one model -------------------------------------------------------------------------------------
 
-    /// <summary>The models to judge for an ask: with a name, what Hugging Face finds; without, the day's list and what is trending of that kind.</summary>
+    /// <summary>What one search found: the answer without the day's list, which is added when it is shown.</summary>
+    sealed record KeptSearch(string Asked, DateTimeOffset At, DiscoverModel[] Models, Dictionary<string, DiscoverMaker> Makers);
+    /// <summary>What Hugging Face is asked for. The other filters are judged here, so searches that differ only in those share an answer.</summary>
+    static string AskedFor(DiscoverAsk a) => (a.Repository.Length > 0 ? "repository " + a.Repository : a.Name.Length > 0 || a.Maker.Length > 0 ? "name " + a.Name + "|" + a.Maker
+        : "kind " + (a.Audio ? "audio" : a.Images ? "images" : "") + "|" + a.UnderGb?.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToLowerInvariant();
+    KeptSearch[] KeptSearches()
+    {
+        try { var path = Path.Combine(dataRoot, SearchFile); return File.Exists(path) ? (JsonSerializer.Deserialize<KeptSearch[]>(File.ReadAllText(path)) ?? []).Where(s => s is { Asked: not null, Models: not null, Makers: not null } && s.Models.All(m => m is { Id: not null, Scores: not null })).ToArray() : []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { return []; }
+    }
+    void Keep(KeptSearch found)
+    {
+        try { ModelRecords.WithFileLock(dataRoot, SearchFile, () => ModelRecords.WriteAtomic(Path.Combine(dataRoot, SearchFile), JsonSerializer.Serialize(KeptSearches().Where(s => s.Asked != found.Asked).Prepend(found).Take(SearchesKept)))); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The models to judge for an ask. A search from the last hour is answered from this computer, and an older one
+    /// when Hugging Face doesn't answer.</summary>
     public async Task<DiscoverModel[]> Search(DiscoverAsk ask, DiscoverDay? day, CancellationToken ct)
     {
+        string asked = AskedFor(ask); var kept = await Task.Run(() => KeptSearches().FirstOrDefault(s => s.Asked == asked), ct).ConfigureAwait(false);
+        var age = kept == null ? TimeSpan.MaxValue : DateTimeOffset.UtcNow - kept.At;
+        // Without a name the answer leaves out what the day's list had, so it goes with that list.
+        bool ofTheDay = ask.Repository.Length == 0 && ask.Name.Length == 0 && ask.Maker.Length == 0;
+        if (kept != null && age >= TimeSpan.Zero && age < SearchFresh && !(ofTheDay && day?.At > kept.At)) return Answer(kept);
+        try { return await AskHub(ask, day, asked, ct).ConfigureAwait(false); }
+        catch (IOException) when (kept != null) { return Answer(kept); }
+        DiscoverModel[] Answer(KeptSearch from)
+        {
+            foreach (var m in from.Models) models.TryAdd(m.Id, m); foreach (var (id, maker) in from.Makers) makers.TryAdd(id, maker);
+            return [.. (ofTheDay ? day?.Models ?? [] : []).Concat(from.Models).DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase)];
+        }
+    }
+    /// <summary>With a name, what Hugging Face finds; without, the day's list and what is trending of that kind.</summary>
+    async Task<DiscoverModel[]> AskHub(DiscoverAsk ask, DiscoverDay? day, string asked, CancellationToken ct)
+    {
         var budget = new Budget(120);
-        if (ask.Repository.Length > 0) return await Model(ask.Repository, ct).ConfigureAwait(false) is { } exact ? [exact] : [];
+        if (ask.Repository.Length > 0) { if (await Model(ask.Repository, ct).ConfigureAwait(false) is not { } exact) return []; KeepWhole([exact], 1); return [exact]; }
         string words = ask.Name; var parts = words.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string query = "&" + Fields + (words.Length > 0 ? "&search=" + Uri.EscapeDataString(words) : "");
         Entry[] found;
@@ -198,10 +232,17 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         var listed = words.Length == 0 && ask.Maker.Length == 0 ? day?.Models ?? [] : [];
         foreach (var m in day?.Models ?? []) models.TryAdd(m.Id, m);
         // The search's own order holds: a group stands where its first repository does.
-        var groups = (await Group(found, parts, budget, ct).ConfigureAwait(false)).Where(g => !listed.Any(m => m.Id.Equals(g.Id, StringComparison.OrdinalIgnoreCase))).Take(words.Length > 0 || ask.Maker.Length > 0 ? 14 : 8);
+        var groups = (await Group(found, parts, budget, ct).ConfigureAwait(false)).Where(g => !listed.Any(m => m.Id.Equals(g.Id, StringComparison.OrdinalIgnoreCase))).Take(words.Length > 0 || ask.Maker.Length > 0 ? 14 : 8).ToArray();
         var filled = await FillAll(groups, budget, ct).ConfigureAwait(false);
         await Task.WhenAll(filled.Select(m => m.Maker).Distinct(StringComparer.OrdinalIgnoreCase).Select(m => Maker(m, budget, ct))).ConfigureAwait(false);
-        return [.. listed, .. filled];
+        if (found.Length > 0) KeepWhole(filled, groups.Length); return [.. listed, .. filled];
+
+        // Only a whole answer is kept: one with something missing is asked for again.
+        void KeepWhole(DiscoverModel[] all, int wanted)
+        {
+            if (all.Length < wanted || budget.Stopped || budget.Missed || !all.All(m => models.ContainsKey(m.Id))) return;
+            Keep(new(asked, DateTimeOffset.UtcNow, all, all.SelectMany(m => new[] { m.Maker, m.BuildMaker }).Distinct(StringComparer.OrdinalIgnoreCase).Where(makers.ContainsKey).ToDictionary(m => m, m => makers[m])));
+        }
     }
     /// <summary>One model by its repository. A build's name gives the model it was made from.</summary>
     public async Task<DiscoverModel?> Model(string id, CancellationToken ct)
