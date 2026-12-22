@@ -146,6 +146,25 @@ internal static class Term
         }
     }
 
+    static bool fullScreen;
+    /// <summary>Takes the whole window, or gives it back with what was on it (also on exit).</summary>
+    public static void FullScreen(bool on)
+    {
+        if (!Ansi || fullScreen == on) return;
+        Cursor(!on);
+        lock (Gate)
+        {
+            if (on && !screenHooked) { screenHooked = true; AppDomain.CurrentDomain.ProcessExit += (_, _) => FullScreen(false); }
+            fullScreen = on; status = ""; Emit(new StringBuilder(on ? "\x1b[?1049h\x1b[2J" : "\x1b[?1049l"));
+        }
+    }
+    static bool screenHooked;
+    /// <summary>Draws a full screen from its first line, in one write and without scrolling.</summary>
+    public static void Screen(IReadOnlyList<string> lines)
+    {
+        lock (Gate) { var frame = new StringBuilder("\x1b[H"); for (int i = 0; i < lines.Count; i++) frame.Append(i > 0 ? "\r\n" : "").Append(lines[i]).Append("\x1b[K"); frame.Append("\x1b[J"); Emit(frame); }
+    }
+
     /// <summary>
     /// The app icon drawn with upper half blocks (two pixel rows per line) in 24-bit colour, one string per line.
     /// Empty when colour is off or the terminal is narrower than 80 columns.

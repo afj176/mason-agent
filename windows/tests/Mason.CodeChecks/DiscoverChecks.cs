@@ -39,6 +39,9 @@ internal static class DiscoverChecks
         foreach (var c in r.GetProperty("helpers").EnumerateArray()) Same(Discover.Helper(c[0].GetString()!, c[1].EnumerateArray().Select(t => t.GetString()!)), c[2].GetBoolean(), "speed helper " + c[0]);
         foreach (var c in r.GetProperty("plainCopies").EnumerateArray()) Same(Discover.PlainCopy(c[0].GetString()!, c[1].GetString()!), c[2].GetBoolean(), "plain copy " + c[0]);
         foreach (var c in r.GetProperty("buildOf").EnumerateArray()) Same(Discover.BuildOf(c.GetProperty("model").GetString()!, c.GetProperty("made").EnumerateArray().Select(m => (m[0].GetString()!, m[1].GetBoolean()))), c.GetProperty("is").GetString(), "build");
+        foreach (var c in r.GetProperty("whole").EnumerateArray())
+            Same(string.Join("|", Discover.Whole(new("a/b", "r", "", false, c.GetProperty("builds").EnumerateArray().Select(b => Build(b[0].GetString()!, b[1].GetDouble())).ToArray()), c.GetProperty("parameters").GetInt64())!.Variants.Select(v => v.Name)),
+                string.Join("|", c.GetProperty("is").EnumerateArray().Select(q => "Nova-30B-" + q.GetString() + ".gguf")), "files that hold the model");
         foreach (var c in r.GetProperty("ladders").EnumerateArray())
         {
             var builds = c.GetProperty("builds").EnumerateArray().Select(b => Build(b[0].GetString()!, b[1].GetDouble())).ToArray(); var best = builds.First(b => b.Name.Contains(c.GetProperty("best").GetString()!));

@@ -178,7 +178,7 @@ public sealed partial class MainWindow
         {
             var build = await Reader().Build(repository, discoverClosing.Token);
             if (Discover.Runnable(build).Length == 0) { await Notice("Discover", "That repository has no file Mason can run."); return; }
-            discoverOpened[m.Id] = m with { Build = build }; discoverPicked.Remove(m.Id); discoverFits.Clear(); GoBack();
+            discoverOpened[m.Id] = m with { Build = Discover.Whole(build, m.Parameters) }; discoverPicked.Remove(m.Id); discoverFits.Clear(); GoBack();
         }
         catch (OperationCanceledException) { }
         catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or System.Text.Json.JsonException) { await Notice("Discover", "Its files couldn’t be read."); }

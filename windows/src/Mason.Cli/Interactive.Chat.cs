@@ -24,6 +24,7 @@ internal sealed partial class Interactive
 
         ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
         ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
+        ("/discover [TEXT]", "Models that are new and fit this computer, or a search in plain words"),
         ("/model [number|name]", "List running and saved connections, or switch model"),
         ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
         ("/search [use PROVIDER|test]", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
@@ -180,6 +181,7 @@ internal sealed partial class Interactive
                 else if (await SelectModel(rest)) Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName));
                 return true;
             case "/models": await ModelsCommand(rest); return true;
+            case "/discover": await DiscoverCommand(rest); return true;
         }
         Term.Line(Term.Paint(Term.Yellow, "  Unknown command " + name + ".") + Term.Paint(Term.Dim, " /help lists them."));
         return true;

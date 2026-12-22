@@ -107,7 +107,7 @@ public sealed partial class MainWindow
         var body = Down(13, Section("How it scores")); var scores = Discover.Shown(m, day?.CodingKey ?? "");
         foreach (var s in scores)
         {
-            var line = Columns("7* 10* 44", 12, Txt(Discover.ScoreName(s, day), 13, strong: true), Meter(s.Value / (s.Value > 100 ? s.Value : s.Value <= 1 ? 1 : 100), Ink.Accent, 11), Right(Txt(Discover.ScoreText(s.Value), 13, strong: true)));
+            var line = Columns("7* 10* 44", 12, Txt(Discover.ScoreName(s, day), 13, strong: true), Meter(s.Value / Math.Max(100, s.Value), Ink.Accent, 11), Right(Txt(Discover.ScoreText(s.Value), 13, strong: true)));
             ToolTipService.SetToolTip(line, Discover.ScoreName(s, day) + (s.Notes.Length > 0 ? ". " + s.Notes : "")); body.Children.Add(line);
         }
         body.Children.Add(Txt(Discover.ReportedBy(scores, MakerName(m.Maker)), 12, Ink.Muted)); body.Children.Add(Painted(new Border { Height = 1 }, (b, dark) => b.Background = InkBrush(Ink.Line, dark)));

@@ -103,7 +103,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
             Parameters = told.Parameters ?? file?.Parameters ?? 0, Builds = (int)Number(children, "quantized"), FineTunes = (int)Number(children, "finetune"), AddOns = (int)Number(children, "adapter"), SpeedHelpers = (int)Number(children, "drafter"),
             Words = Discover.Words(await page.ConfigureAwait(false), entry.Id), Scores = Scores(entry.Json), Tools = file?.ToolCalls ?? told.ToolCalls, Thinks = file?.Thinks ?? told.Thinks,
             // Files with no image reader can't read images here, whatever the maker's page says.
-            Images = build == null ? told.Vision : reader && told.Vision != false ? true : false, Audio = told.Audio, Context = file?.TrainContext ?? told.TrainContext, Architecture = file?.Architecture ?? "", Build = build
+            Images = build == null ? told.Vision : reader && told.Vision != false ? true : false, Audio = told.Audio, Context = file?.TrainContext ?? told.TrainContext, Architecture = file?.Architecture ?? "", Build = Discover.Whole(build, told.Parameters ?? file?.Parameters ?? 0)
         };
         if (!budget.Stopped && (build != null || from == null)) models[entry.Id] = model;
         return model;

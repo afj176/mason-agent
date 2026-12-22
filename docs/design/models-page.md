@@ -19,11 +19,15 @@ The model button sits in the title bar on every screen: a state dot, the name an
 - Heading **Model**, with "Chat and code both use this one".
 - One row per runnable model: name, quant, **In use** or **Loaded**, and the context that fits ("Up to 64K", "Spills at 16K").
 - Footer: "Picking one loads it and stops the other.", or "Loaded models switch instantly." when more than one is loaded.
-  **Open Models** on the right.
+  **Discover models** and **Open Models** on the right.
+- **New and fits**, above the footer, when [Discover](discover.md) has a newer model that fits and scores higher on code.
 - Models served by a connected server (LM Studio, Ollama and others) are in the list too, under **Connected**. Picking
   one uses it and leaves the models Mason loaded alone.
 
 ## Models page
+
+Three tabs at the top: **In use**, this page; **Discover**, which finds new ones ([discover.md](discover.md)); and
+**Files and folders**. The dropdown's **See all in Discover** and **Find a model** open Discover too.
 
 One column, 880 wide, centred. A single card, top to bottom:
 
@@ -177,6 +181,7 @@ model the card offers **Open Models**. It is asked once per session.
 | `/models tests [--page N]` | Coding test results |
 | `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) |
 | `/models search TEXT` | Find other builds |
+| `/discover [TEXT]` or `mason discover` | [Discover](discover.md): what is new and fits, and search in plain words |
 | `/models connections` | Show local servers |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session. `/reasoning` does the same. |
 
