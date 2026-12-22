@@ -24,6 +24,10 @@ struct Header {
     MemoryProfile of(const HubBuild& build, const std::optional<HubBuild>& companion) const;
 };
 
+/// What one build needs, from the figures of another whose file takes `from` bytes: the context costs the same and the
+/// weights follow the size. A file for its images counts by its size.
+MemoryProfile scaled(MemoryProfile profile, double from, const HubBuild& build, const std::optional<HubBuild>& companion);
+
 /// Reads the header of a build: a ranged request for each part, through the download's own hosts, that stops when the
 /// list of tensors ends, up to four parts at once. What was read is kept while Mason is open. It throws when the file can't be read.
 /// `request` stands in for the network in tests.

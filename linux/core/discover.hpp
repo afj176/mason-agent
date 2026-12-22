@@ -153,6 +153,10 @@ std::string quant(const std::string& name);
 std::vector<HubBuild> runnable(const std::optional<HubRepository>& repository);
 /// Everything a download of this build fetches: the build, and the file for its images.
 double bytes_of(const HubRepository& repository, const HubBuild& build);
+/// A build in a few letters: its quant, or the last part of its file's name ("NVFP4").
+std::string build_name(const HubBuild& build);
+/// "30B", unless the model's name already says it.
+std::string weight_beside(const Model& model);
 /// Up to five builds from smallest to sharpest around the one that is chosen as best.
 std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits);
 /// The download as the rest of Mason takes it.
@@ -192,6 +196,8 @@ std::string words(std::string page, const std::string& id, size_t most = 240);
 // ---- search (section 7) ---------------------------------------------------------------------------------------------
 
 Ask parse(std::string text);
+/// What was typed, with the filters that were pressed or kept beside it.
+Ask joined(Ask typed, const Ask& kept);
 /// The filters as chips, each with the ask that is left when it is removed.
 std::vector<std::pair<std::string, Ask>> chips(const Ask& ask, const std::string& maker_name = "");
 /// The quick filters above the page, with the ask each one starts.
@@ -224,7 +230,7 @@ std::string numbers(const Model& model);
 
 // ---- a model, compare and the title bar (sections 8 to 10) ----------------------------------------------------------
 
-/// Up to three others that fit, each with the one thing that differs.
+/// Up to three others that fit, each with one thing that differs, and never the same thing twice.
 std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector<Hit>& day, const Day& list);
 struct CompareRow {
     std::string name;

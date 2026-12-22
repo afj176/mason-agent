@@ -54,7 +54,10 @@ double number_of(const std::string& text) {
 bool named(const std::string& id, const std::vector<std::string>& words) {
     return !words.empty() && std::all_of(words.begin(), words.end(), [&](const std::string& word) { return contains_ci(repo(id), word); });
 }
-/// The file's name without its folder and ending, in capitals: what the words about size are looked for in.
+/// The words name it or whoever made it.
+bool names_it(const std::string& id, const std::vector<std::string>& words) {
+    return !words.empty() && std::all_of(words.begin(), words.end(), [&](const std::string& word) { return contains_ci(id, word); });
+}
 bool full_precision(const HubBuild& build) {
     static const std::regex full("(^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])");
     return std::regex_search(upper(build.file), full);
@@ -186,7 +189,7 @@ std::string root(std::string id, std::optional<Parent> made, const std::function
         const std::string up = made->models.front();
         const bool own_tune = made->relation == "finetune" && to_lower(owner(up)) == to_lower(owner(id));
         // The same model saved again in another precision by its maker is no model of its own.
-        if ((own_tune && !plain_copy(id, up)) || (named(id, words) && !named(up, words)) || !seen.insert(to_lower(up)).second) return id;
+        if ((own_tune && !plain_copy(id, up)) || (named(id, words) && !named(up, words)) || (names_it(id, words) && !names_it(up, words) && !plain_copy(id, up)) || !seen.insert(to_lower(up)).second) return id;
         made = parent(up);
         id = up;
     }
@@ -251,6 +254,19 @@ std::vector<HubBuild> runnable(const std::optional<HubRepository>& repository) {
 double bytes_of(const HubRepository& repository, const HubBuild& build) {
     const std::optional<HubBuild> reader = repository.projector();
     return static_cast<double>(build.bytes) + (reader ? static_cast<double>(reader->bytes) : 0);
+}
+
+std::string build_name(const HubBuild& build) {
+    if (const std::string own = quant(build.file); !own.empty()) return own;
+    static const std::regex ending(R"((-\d+-of-\d+)?\.gguf$)", std::regex::icase);
+    const std::string file = std::regex_replace(fs::path(build.file).filename().string(), ending, "");
+    return file.substr(file.rfind('-') == std::string::npos ? 0 : file.rfind('-') + 1);
+}
+
+std::string weight_beside(const Model& model) {
+    const std::string own = weight(model.parameters);
+    const std::vector<std::string> words = parts_of(to_lower(title(model.id)), " ");
+    return std::find(words.begin(), words.end(), to_lower(own)) == words.end() ? own : "";
 }
 
 std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits) {
@@ -739,6 +755,21 @@ Ask parse(std::string text) {
     return ask;
 }
 
+Ask joined(Ask typed, const Ask& kept) {
+    if (typed.maker.empty()) typed.maker = kept.maker;
+    if (typed.quant.empty()) typed.quant = kept.quant;
+    if (!typed.under_gb) typed.under_gb = kept.under_gb;
+    if (!typed.context) typed.context = kept.context;
+    typed.fits |= kept.fits;
+    typed.images |= kept.images;
+    typed.audio |= kept.audio;
+    typed.tools |= kept.tools;
+    typed.thinks |= kept.thinks;
+    typed.coding |= kept.coding;
+    typed.fresh |= kept.fresh;
+    return typed;
+}
+
 std::vector<std::pair<std::string, Ask>> chips(const Ask& ask, const std::string& maker_name) {
     std::vector<std::pair<std::string, Ask>> list;
     const auto add = [&](const std::string& label, const std::function<void(Ask&)>& remove) {
@@ -796,7 +827,7 @@ std::vector<Hit> ordered(std::vector<Hit> all, Order order, const std::string& k
         case Order::Newest: sort([](const Hit& hit) { return hit.model.created.value_or(std::numeric_limits<std::time_t>::min()); }); break;
         case Order::MostDownloaded: sort([](const Hit& hit) { return hit.model.downloads; }); break;
         case Order::Smallest: sort([](const Hit& hit) { return hit.fit.build ? -hit.fit.bytes : -std::numeric_limits<double>::max(); }); break;
-        case Order::BestMatch: sort([&](const Hit& hit) { return std::tuple(named(hit.model.id, words), hit.fit.wholly(), hit.fit.enough(), coding_score(hit.model, key), hit.model.trending, hit.model.downloads); }); break;
+        case Order::BestMatch: sort([&](const Hit& hit) { return std::tuple(names_it(hit.model.id, words), hit.fit.wholly(), hit.fit.enough(), coding_score(hit.model, key), hit.model.trending, hit.model.downloads); }); break;
     }
     return all;
 }
@@ -829,7 +860,7 @@ std::string why_first(const Hit& first, const std::vector<Hit>& matches, const A
         case Order::MostDownloaded: why.push_back("has the most downloads, " + count(first.model.downloads)); break;
         case Order::Smallest: why.push_back("is the smallest download"); break;
         case Order::BestMatch: {
-            if (!ask.name.empty() && named(first.model.id, parts_of(ask.name, " "))) why.push_back("matches the name");
+            if (!ask.name.empty() && names_it(first.model.id, parts_of(ask.name, " "))) why.push_back("matches the name");
             if (ask.images) why.push_back("reads images");
             if (ask.audio) why.push_back("hears audio");
             if (ask.tools) why.push_back("calls tools");
@@ -914,14 +945,18 @@ std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector
     for (const Hit& hit : by_trending(kept(day, [&](const Hit& other) { return other.fit.wholly() && other.model.id != one.model.id; }))) {
         const double part = one.fit.bytes > 0 ? hit.fit.bytes / one.fit.bytes : 1;
         const Score* own = score(hit.model, list.coding_key);
-        std::string differs;
-        if (own && mine && own->value > mine->value) differs = "Scores higher on " + score_name(*own, &list);
-        else if (one.fit.room > 0 && hit.fit.room > one.fit.room) differs = "Longer context, " + context_label(hit.fit.room);
-        else if (one.model.images != true && hit.model.images == true) differs = "Reads images";
-        else if (part <= 0.22) differs = "A fifth of the size or less";
-        else if (part <= 0.55) differs = "Half the size or less";
-        if (differs.empty() || !kinds.insert(differs.substr(0, differs.find(','))).second) continue;
-        found.push_back({hit, differs});
+        std::vector<std::string> all;
+        if (own && mine && own->value > mine->value) all.push_back("Scores higher on " + score_name(*own, &list));
+        if (one.fit.room > 0 && hit.fit.room > one.fit.room) all.push_back("Longer context, " + context_label(hit.fit.room));
+        if (one.model.images != true && hit.model.images == true) all.push_back("Reads images");
+        if (part <= 0.22) all.push_back("A fifth of the size or less");
+        else if (part <= 0.55) all.push_back("Half the size or less");
+        // Each suggestion says something the ones before it don't.
+        for (const std::string& differs : all) {
+            if (!kinds.insert(differs.substr(0, differs.find(','))).second) continue;
+            found.push_back({hit, differs});
+            break;
+        }
         if (found.size() == 3) break;
     }
     return found;
