@@ -20,6 +20,8 @@ public static class CodeCompactionLine
             using var json = JsonDocument.Parse(activity.Result.Length == 0 ? "{}" : activity.Result);
             var root = json.RootElement;
             if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("BeforeTokens", out var before) && root.TryGetProperty("AfterTokens", out var after)
+                // BeforeTokens is null when the prompt was not measured first, and TryGetInt64 throws on anything but a number.
+                && before.ValueKind == JsonValueKind.Number && after.ValueKind == JsonValueKind.Number
                 && before.TryGetInt64(out long b) && after.TryGetInt64(out long a) && b > 0 && a > 0)
                 return Label + " · " + ModelDeclaration.Tokens(b).ToLowerInvariant() + " → " + ModelDeclaration.Tokens(a).ToLowerInvariant();
         }

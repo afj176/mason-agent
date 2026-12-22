@@ -48,7 +48,7 @@ internal sealed class CodeMcpStdio : IDisposable
                     var text=pending.ToString(0,end).Trim();pending.Remove(0,end+1);
                     if(text.Length==0)continue;
                     using var record=JsonDocument.Parse(text);var root=record.RootElement;
-                    if(!root.TryGetProperty("id",out var found)||!found.TryGetInt32(out var number)||number!=id)continue;
+                    if(!root.TryGetProperty("id",out var found)||found.ValueKind!=JsonValueKind.Number||!found.TryGetInt32(out var number)||number!=id)continue;
                     if(root.TryGetProperty("error",out var error))throw new InvalidDataException("MCP error: "+error);
                     return root.GetProperty("result").Clone();
                 }
