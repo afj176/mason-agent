@@ -36,6 +36,8 @@ struct ShellButtonStyle: ButtonStyle {
     var height: CGFloat = Size.control
     var size: CGFloat = 12
     var padding: CGFloat = 10
+    /// Told when the button goes down and comes up again, for a button that is held.
+    var pressed: ((Bool) -> Void)?
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -50,6 +52,7 @@ struct ShellButtonStyle: ButtonStyle {
             .overlay(shape.stroke(primary ? Color.clear : Brand.seam, lineWidth: 1))
             .contentShape(shape)
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+            .onChange(of: configuration.isPressed) { _, down in pressed?(down) }
             .fixedSize()
     }
 }

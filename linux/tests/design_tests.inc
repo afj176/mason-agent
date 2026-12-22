@@ -38,7 +38,7 @@ static void test_design_state() {
     // The design system: the folder's own, named from DESIGN.md without "design system"; the other one is listed.
     CHECK(snapshot.system && snapshot.system->name == "Acme" && snapshot.system->folder == "design");
     CHECK(snapshot.systems == (std::vector<std::string>{"design", "design/brand"}));
-    CHECK(design::system_name("# Design system: Kiln\n", "x") == "Kiln" && design::system_name("No heading", "folder") == "folder");
+    CHECK(design::system_name("# Design system: Kiln\n", "x") == "Kiln" && design::system_name("# Harbor Play — Design System\n", "x") == "Harbor Play" && design::system_name("No heading", "folder") == "folder");
     CHECK(snapshot.tokens.size() == 6 && snapshot.tokens[0].name == "--color-ink" && snapshot.tokens[0].kind == "color" && snapshot.tokens[1].kind == "color");
     CHECK(snapshot.tokens[2].kind == "other" && snapshot.tokens[3].value == "16px" && snapshot.tokens[3].kind == "length" && snapshot.tokens[5].kind == "number");
     // Picking the other system is saved per project.
@@ -67,8 +67,9 @@ static void test_design_state() {
 
     // The CLI's listing: the system, frames with sizes, a deck as one line.
     const std::string listed = design::listing(snapshot);
-    CHECK(starts_with(listed, "design/ · Acme design system\n  home.html · 1440×900\n"));
-    CHECK(listed.find("\n  pitch/ · 2 slides · 1920×1080") != std::string::npos && listed.find("01-title") == std::string::npos);
+    CHECK(starts_with(listed, "design/ · Acme design system\nDesktop · 2 of 3 pages\n  home.html · 1440×900\n  plain.html · 1440×900\nPhone · 1 of 3 pages\n  phone.html · 390×844\n  pitch/ · 2 slides · 1920×1080\nGraphics · 2 pieces\n"));
+    CHECK(ends_with(listed, "\nVariants\n  home.v2.html · 1440×900"));
+    CHECK(listed.find("01-title") == std::string::npos);
     CHECK(design::tab_label(snapshot.frames.size()) == "Design 8" && design::tab_label(0) == "Design");
 
     // Open Design and doop: their files are read as they are.
@@ -78,6 +79,201 @@ static void test_design_state() {
     const design::Snapshot exported = design::read(doop.project.string());
     CHECK(exported.folder == "designs" && exported.frames.size() == 1 && exported.frames[0].size() == "1280×800");
     CHECK(exported.system && exported.system->tokens_path() == "designs/theme.css" && exported.tokens.size() == 1);
+}
+
+/// design-canvas.md §6 to §8: the cases every platform shares (shared/tests/design-look.json), Keep and Leave it.
+static void test_design_look() {
+    const json shared = json::parse(read_file(fs::path(MASON_SHARED_SOURCE) / "tests" / "design-look.json"));
+    CHECK(shared["looks"].size() >= 6 && shared["matches"].size() >= 15 && shared["titles"].size() >= 5);
+    const auto same = [](const json& got, const json& want, const std::string& name) {
+        CHECK(got == want);
+        if (got != want) std::cerr << "    " << name << ": " << got.dump() << "\n    not " << want.dump() << "\n";
+    };
+    const auto pairs = [](const auto& list) {
+        json out = json::array();
+        for (const auto& [name, value] : list) out.push_back({name, value});
+        return out;
+    };
+    for (const json& c : shared["looks"]) {
+        const std::string name = c["name"];
+        const design::Look look = design::Look::read(c["css"], c["pages"].get<std::vector<std::string>>());
+        json colours = json::array();
+        for (const design::Colours& family : look.colours) colours.push_back({{"base", family.base}, {"label", family.label}, {"names", family.names}});
+        same({{"colours", colours}, {"spaces", look.spaces}, {"corners", look.corners}, {"sizes", look.sizes}, {"corner", look.corner}, {"ownCorners", look.own_corners}, {"fontSizes", pairs(look.font_sizes)}},
+             c["read"], name);
+        for (const json& s : c["states"]) {
+            const json& from = s["state"];
+            design::LookState state;
+            if (from.contains("colours") && from["colours"].is_object()) state.colours = from["colours"].get<std::map<std::string, std::string>>();
+            state.spacing = from.value("spacing", 1.0);
+            state.titles = from.value("titles", 1.0);
+            if (from.contains("corners") && from["corners"].is_number()) state.corners = from["corners"].get<double>();
+            same(pairs(look.changes(state)), s["expected"], name + " " + from.dump());
+        }
+        for (const json& s : c["shuffles"]) {
+            const design::LookState next = look.shuffled({}, s["angle"], s["set"]);
+            json got = json::array();
+            for (const design::Colours& family : look.colours) got.push_back({family.base, next.colours.at(family.base)});
+            same(got, s["expected"], name + " shuffled");
+        }
+    }
+    for (const json& c : shared["matches"]) {
+        std::vector<design::Card> cards;
+        for (const json& card : c["cards"]) cards.push_back({card["path"], 1440, 900, card["group"], 0, "", card["size"].is_string() ? card["size"].get<std::string>() : "", card["title"]});
+        std::map<std::string, design::Parts> parts;
+        for (const auto& [path, report] : c["parts"].items()) parts[path] = design::parts_of(report).value();
+        std::vector<std::pair<std::string, double>> tokens;
+        for (const json& token : c["tokens"]) tokens.emplace_back(token[0], token[1]);
+        json got = json::array();
+        for (const design::Finding& f : design::find_matches(cards, parts, tokens, c["linked"].get<std::set<std::string>>())) {
+            json uses = json::array();
+            for (const design::MatchUse& use : f.uses) uses.push_back({{"label", use.label}, {"token", use.token}, {"px", use.px}, {"paths", use.paths}});
+            got.push_back({{"key", f.key}, {"title", f.title}, {"detail", f.detail}, {"odd", f.odd}, {"uses", uses}, {"request", f.request}});
+        }
+        same(got, c["expected"], c["name"]);
+    }
+    for (const json& c : shared["titles"]) same(design::use_title(c["html"], c["token"]), c["expected"], c["name"]);
+    // A page as large as a frame may be does not exhaust the stack or take long.
+    const std::string large = "<style>h1{font-size:9px}a{" + std::string(2000000, 'a') + "</style><!--" + std::string(2000000, '-');
+    CHECK(design::Look::read(":root{--a:1px}", {large}).spaces.empty() && !design::use_title(large, "--a").empty());
+
+    Sandbox box;
+    const std::string bom = "\xEF\xBB\xBF";
+    box.write("design/tokens.css", bom + "/* --accent: old */\r\n:root { --accent: #2563eb; --accent-2:#1d4ed8 /* hover */; --x--accent: 1px }\r\n@media print { :root { --accent: #000 } }");
+    SessionStore store(box.home / "data");
+    const Workspace workspace(box.project);
+    Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+    CHECK(design::keep_look(workspace, session, "design/tokens.css", {{"--accent", "#112233"}, {"--accent-2", "#445566"}, {"--gone", "1px"}}) == 2);
+    CHECK(read_file(box.project / "design/tokens.css") == bom + "/* --accent: old */\r\n:root { --accent: #112233; --accent-2:#445566 /* hover */; --x--accent: 1px }\r\n@media print { :root { --accent: #000 } }");
+    CHECK(session.pending_note.find("The user changed the look in design/tokens.css: --accent: #112233; --accent-2: #445566.") != std::string::npos);
+    bool refused = false;
+    try {
+        design::keep_look(workspace, session, "design/tokens.css", {{"--accent", "red; } body { color: red"}});
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    CHECK(refused);
+
+    box.write("design/DESIGN.md", "# Test design system");
+    box.write("design/tokens.css", ":root{--big:60px;--small:40px}");
+    for (const auto& [page, token] : std::vector<std::pair<std::string, std::string>>{{"a", "big"}, {"b", "big"}, {"c", "small"}})
+        box.write("design/" + page + ".html", "<meta name=\"mason:frame\" content=\"1440x900\"><link rel=\"stylesheet\" href=\"tokens.css\"><style>h1{font-size:var(--" + token + ")}</style><h1>" + page + "</h1>");
+    const design::Snapshot snapshot = design::read(box.project.string());
+    const std::vector<design::Card> cards = design::cards(snapshot.frames, "design", "");
+    const std::optional<design::Look> look = design::look_of(snapshot, box.project.string(), {});
+    CHECK(look && look->sizes.size() == 2);
+    std::map<std::string, design::Parts> parts;
+    parts["design/a.html"].title = parts["design/b.html"].title = 60;
+    parts["design/c.html"].title = 40;
+    const auto found = [&] { return design::matches_of(snapshot, box.project.string(), cards, parts, look); };
+    std::vector<design::Finding> findings = found();
+    CHECK(findings.size() == 1 && findings[0].uses.size() == 2 && findings[0].uses[0].token == "--big" && findings[0].uses[0].paths == std::vector<std::string>{"design/c.html"});
+    if (findings.size() == 1 && !findings[0].uses.empty()) {
+        design::leave_match(box.project.string(), findings[0].key);
+        CHECK(found().empty());
+        parts["design/c.html"].title = 30;
+        CHECK(found().empty());
+        parts["design/b.html"].title = parts["design/c.html"].title = 40;
+        CHECK(found().size() == 1);
+        CHECK(design::use_match(workspace, session, findings[0].uses[0]) == "Titles use 60 px on 1 more page.");
+        CHECK(read_file(box.project / "design/c.html").find("h1{font-size:var(--big)}") != std::string::npos);
+        CHECK(session.pending_note.find("design/c.html now use --big.") != std::string::npos);
+    }
+    CHECK(design::stretched_width(200, 1440) == 320 && design::stretched_width(400, 1440) == 390 && design::stretched_width(404, 1440) == 404 && design::stretched_width(1600, 1440) == 1440 && design::stretched_width(1700, 1920) == 1700);
+}
+
+/// design-canvas.md: the cases every platform shares (shared/tests/design-board.json), a run's reserved places, what is
+/// missing and the request that draws it.
+static void test_design_board() {
+    const json shared = json::parse(read_file(fs::path(MASON_SHARED_SOURCE) / "tests" / "design-board.json"));
+    CHECK(!shared["groups"].empty() && shared["layouts"].size() > 40);
+    for (const json& c : shared["groups"]) {
+        Sandbox box;
+        for (const json& frame : c["frames"]) {
+            const std::string w = std::to_string(frame["w"].get<int>()), h = std::to_string(frame["h"].get<int>()), kind = frame.value("declared", "");
+            box.write(frame["path"].get<std::string>(), frame.value("kind", "") == "svg" ? "<svg viewBox=\"0 0 " + w + " " + h + "\"></svg>"
+                : "<meta name=\"mason:frame\" content=\"" + w + "x" + h + "\">" + (kind.empty() ? "" : "<meta name=\"mason:kind\" content=\"" + kind + "\">"));
+        }
+        const design::Snapshot snapshot = design::read(box.project.string());
+        std::vector<std::string> got, want;
+        for (const design::Card& card : design::cards(snapshot.frames, "design", c["start"].is_string() ? c["start"].get<std::string>() : ""))
+            got.push_back(join({card.path, card.group, card.page, card.size, card.title, card.unit()}, "|"));
+        for (const json& card : c["expected"]) {
+            std::vector<std::string> parts;
+            for (const char* name : {"path", "group", "page", "size", "title", "unit"}) parts.push_back(card[name].is_string() ? card[name].get<std::string>() : "");
+            want.push_back(join(parts, "|"));
+        }
+        CHECK(got == want);
+        if (got != want) std::cerr << "    " << c["name"] << ": " << join(got, "; ") << "\n";
+    }
+    for (const json& c : shared["layouts"]) {
+        std::vector<design::Card> cards;
+        const auto text = [](const json& value) { return value.is_string() ? value.get<std::string>() : std::string(); };
+        for (const json& card : c["cards"]) {
+            const std::string unit = text(card["unit"]);
+            cards.push_back({text(card["path"]), card["w"], card["h"], text(card["group"]), unit == "slide" ? 3 : 4, text(card["page"]), text(card["size"]), text(card["title"])});
+        }
+        for (size_t i = 0; i < cards.size(); i++) cards[i].waiting = c["cards"][i].value("waiting", false);
+        const design::Board board = design::board(cards, c["view"] == "page", c["width"], c["height"], c["zoom"].is_number() ? c["zoom"].get<double>() : 0);
+        const json& want = c["expected"];
+        const auto near = [](double a, const json& b) { return std::abs(a - b.get<double>()) <= 0.5; };
+        const auto same = [&](const design::BoardBox& box, const json& at, size_t from) { return near(box.x, at[from]) && near(box.y, at[from + 1]) && near(box.width, at[from + 2]) && near(box.height, at[from + 3]); };
+        bool right = near(board.zoom, want["zoom"]) && near(board.height, want["height"]) && board.boxes.size() == want["boxes"].size() && board.heads.size() == want["heads"].size() && board.slots.size() == want["slots"].size();
+        for (size_t i = 0; right && i < board.boxes.size(); i++) right = cards[i].path == text(want["boxes"][i][0]) && same(board.boxes[i], want["boxes"][i], 1);
+        for (size_t i = 0; right && i < board.heads.size(); i++) {
+            const design::BoardHead& head = board.heads[i];
+            const json& at = want["heads"][i];
+            right = head.title == text(at["title"]) && near(head.x, at["x"]) && near(head.y, at["y"]) && head.count == at["count"] && head.unit == text(at["unit"]) && head.of == at["of"] && head.draw == text(at["draw"]);
+        }
+        for (size_t i = 0; right && i < board.slots.size(); i++)
+            right = board.slots[i].page == text(want["slots"][i]["page"]) && board.slots[i].size == text(want["slots"][i]["size"]) && same(board.slots[i].box, want["slots"][i]["box"], 0);
+        CHECK(right);
+        if (!right) std::cerr << "    " << c["name"] << "\n";
+    }
+
+    // §5: what is missing, and the request that draws it.
+    const auto frame = [](const std::string& path, int width = 1440, int height = 900) {
+        design::Frame made;
+        made.path = "design/" + path;
+        made.width = width;
+        made.height = height;
+        return made;
+    };
+    const auto ask = [](const std::string& size, const std::vector<design::Frame>& frames) {
+        const auto cards = design::cards(frames, "design", "");
+        return design::draw_request(cards, size, design::missing(cards, size));
+    };
+    CHECK(ask("Phone", {frame("home.html"), frame("faq.html"), frame("food.html"), frame("mobile-home.html", 390, 844)}) ==
+          "Draw the phone version of these pages: design/faq.html, design/food.html. Save them as design/mobile-faq.html, design/mobile-food.html at 390x844. Match design/mobile-home.html.");
+    CHECK(ask("Phone", {frame("home.html"), frame("faq.html"), frame("home.phone.html", 375, 812)}) ==
+          "Draw the phone version of design/faq.html. Save it as design/faq.phone.html at 375x812. Match design/home.phone.html.");
+    CHECK(ask("Phone", {frame("home.html"), frame("faq.html"), frame("phone/home.html", 390, 844)}) ==
+          "Draw the phone version of design/faq.html. Save it as design/phone/faq.html at 390x844. Match design/phone/home.html.");
+    CHECK(ask("Desktop", {frame("home.html"), frame("phone/home.html", 390, 844), frame("phone/faq.html", 390, 844)}) ==
+          "Draw the desktop version of design/phone/faq.html. Save it as design/desktop-faq.html at 1440x900. Match design/home.html.");
+    CHECK(design::missing(design::cards({frame("a.html"), frame("b.html")}, "design", ""), "Phone").empty());
+    CHECK(design::count_words(2, "page", 9) == "2 of 9 pages" && design::count_words(1, "piece") == "1 piece" && design::count_words(3, "slide") == "3 slides" && design::count_words(9, "page", 9) == "9 pages");
+
+    // mason:kind: attributes in either order, trimmed, at most 24 characters.
+    CHECK(design::declared_kind("<META content='  Menu &amp;  card ' name=\"mason:kind\">") == "Menu & card" && design::declared_kind("<meta name=\"mason:frame\" content=\"1x1\">").empty());
+    CHECK(design::declared_kind("<meta name=\"mason:kind\" content=\"An invitation for a birthday\">") == "An invitation for a birt");
+
+    // §4: a run's links to frames that do not exist yet reserve places at the linking page's size; after it they are missing.
+    Sandbox box;
+    box.write("design/home.html", "<meta name=\"mason:frame\" content=\"390x844\"><a href=\"shop.html\">Shop</a><a href=\"home.html\">Home</a><a href=\"../readme.html\">No</a>");
+    const std::string project = box.project.string();
+    const design::Snapshot snapshot = design::read(project);
+    const std::vector<design::Link> links = design::links(snapshot, project);
+    const auto places = design::places(snapshot, links, {}, true);
+    CHECK(design::places(snapshot, links, {}, false).empty() && design::present(links, {}, {}, false, nullptr).routes.size() == 1);
+    CHECK(places.size() == 1 && places[0].path == "design/shop.html" && places[0].waiting && places[0].size == "Phone" && places[0].width == 390 && places[0].title == "Shop");
+    CHECK(design::places(snapshot, links, {{"design/home.html", "<p>"}}, true).empty() && design::places(snapshot, links, {{"design/shop.html", ""}}, true).empty());
+    // The frame takes its place when it starts, before it says its size; its own size wins once written.
+    CHECK(design::placed_frame("design/shop.html", "<!doctype html>", snapshot, links).width == 390);
+    CHECK(design::placed_frame("design/shop.html", "<meta name=\"mason:frame\" content=\"1440x900\"><h1>", snapshot, links).width == 1440);
+    CHECK(design::placed_frame("design/other.html", "", snapshot, links).width == 1440);
+    const auto with_place = design::cards(snapshot.frames, "design", "design/home.html", places);
+    CHECK(with_place.size() == 2 && with_place[1].waiting && design::cards({frame("shop.html", 390, 844)}, "design", "", places).size() == 1);
 }
 
 static void test_design_watcher() {
@@ -292,6 +488,9 @@ static void test_design_cards_and_skills() {
     const std::string skill = builtin_skills::context({"design"});
     CHECK(skill.find("Design work in this project lives in design/. A frame is one self-contained .html or .svg file; set its size with <meta name=\"mason:frame\" content=\"1440x900\"> (Desktop 1440x900, Tablet 834x1194, Phone 390x844, Slide 1920x1080).") != std::string::npos);
     CHECK(skill.find("Look at every frame you write with view_design before you finish, and fix what it reports.") != std::string::npos);
+    // design-canvas.md §5: what a frame is, how another size of a page is named, and no asking for a refresh.
+    CHECK(skill.find("For anything else, such as a poster, banner or email, also say what it is with <meta name=\"mason:kind\" content=\"Poster\">. Name another size of a page after it: mobile-home.html is home.html on a phone. A deck is") != std::string::npos);
+    CHECK(skill.find("so the flow can be played. The Design tab redraws by itself when a file changes: never ask the user to refresh it.") != std::string::npos);
     CHECK(builtin_skills::context({"design-system"}).find("Use the values the code really uses; name what you inferred as inferred.") != std::string::npos);
     builtin_skills::Facts facts;
     facts.request = "Design a pricing page";

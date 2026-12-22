@@ -19,6 +19,7 @@ struct Frame {
     std::string kind = "page";  ///< page, slide or svg
     std::string deck;          ///< the folder for slides ("design/pitch"), else empty
     std::string variant_of;    ///< for name.vN.html, the original's path, else empty
+    std::string declared;      ///< what the frame says it is (mason:kind, design-canvas.md §1), else empty
     /// The frame's name as people read it: its path under the design folder ("home.html", "pitch/01-title.html").
     std::string name() const;
     /// The file name its rendered picture gets: "home", "pitch-01-title".
@@ -78,6 +79,8 @@ std::optional<std::pair<int, int>> parse_size(const std::string& text);
 /// A frame's size from its text: the mason:frame meta, else the SVG's viewBox / width / height, else 1920×1080 for a
 /// slide and 1440×900 for anything else.
 std::pair<int, int> frame_size(const std::string& text, bool svg, bool slide);
+/// What a frame declares with <meta name="mason:kind" content="Poster">, trimmed and at most 24 characters, or empty.
+std::string declared_kind(const std::string& text);
 /// The custom properties a stylesheet declares, each once (the first wins).
 std::vector<Token> tokens_of(const std::string& css);
 std::string token_kind(const std::string& value);
@@ -354,7 +357,8 @@ fs::path downloads_folder();
 
 // ---- the CLI ---------------------------------------------------------------------------------------------------
 
-/// "/design" (§9.3, board E): "design/ · Acme design system" then each frame with its size, a deck as one line.
+/// "/design" (§9.3, board E): "design/ · Acme design system", then the frames with their sizes under the canvas's headings
+/// ("Desktop · 9 pages", design-canvas.md §1), a deck as one line, and Variants last.
 std::string listing(const Snapshot& snapshot);
 /// "Drew design/home.html · 1440×900 · picture: .mason/out/home.png".
 std::string drew_line(const Frame& frame, const std::string& picture);
@@ -376,7 +380,6 @@ OpenRequest parse_open_arguments(const std::vector<std::string>& arguments);
 
 // ---- words (§9.3) ------------------------------------------------------------------------------------------------
 
-constexpr const char* kCanvasHint = "Frames in design/ · redraws as Mason writes · Ctrl+wheel to zoom · F to fit";
 constexpr const char* kFocusedHint = "Click an element to comment · Edit text: click text and type · Knobs change the frame live";
 constexpr const char* kExportHint = "Build it asks Mason to build this frame into the app with the project's own components";
 constexpr const char* kEmptyTitle = "No designs yet";

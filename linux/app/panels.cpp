@@ -40,9 +40,9 @@ gboolean decide(WebKitWebView*, WebKitPolicyDecision* decision, WebKitPolicyDeci
 }  // namespace
 
 /// A web view for the project's pages: it navigates only on this computer, and a page's own requests to other
-/// hosts are blocked too.
-GtkWidget* project_web_view(WebKitUserContentManager* manager) {
-    GtkWidget* view = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", manager, nullptr));
+/// hosts are blocked too. `beside`: a view whose web process this one shares, or nullptr for a process of its own.
+GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr) {
+    GtkWidget* view = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", manager, "related-view", beside, nullptr));
     g_signal_connect(view, "decide-policy", G_CALLBACK(decide), nullptr);
     const fs::path folder = fs::temp_directory_path() / ("mason-web-filters-" + std::to_string(getuid()));
     WebKitUserContentFilterStore* filters = webkit_user_content_filter_store_new(folder.c_str());

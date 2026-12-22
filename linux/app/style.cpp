@@ -395,6 +395,42 @@ button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_co
 .design-frame-name { font-weight: 500; font-size: 13px; margin-left: 4px; }
 .design-frame { border: 1px solid @mason_seam; border-radius: 4px; background: @view_bg_color; }
 .design-frame-drawing { border: 2px solid @accent_bg_color; }
+/* The aligned canvas (docs/design/design-canvas.md §2): its lines are drawn outside a card, so a card is exactly its page's shape. */
+.design-card { border: none; box-shadow: 0 0 0 1px @mason_seam; }
+.design-card:hover { outline: 2px solid @accent_bg_color; }
+.design-card-drawing { outline: 2px solid @accent_bg_color; outline-offset: 2px; }
+.design-more { min-height: 22px; background: linear-gradient(to bottom, transparent, alpha(black, 0.38)); transition: opacity 200ms; }
+.design-card:hover .design-more { opacity: 0; }
+.design-card-title { font-size: 12px; font-weight: 600; }
+.design-card-row button { min-height: 18px; min-width: 0; padding: 0 4px; border: none; border-radius: 4px; box-shadow: none; font-size: 12px; font-weight: normal; }
+.design-card-row button.header-button { background: none; color: @mason_muted; }
+.design-card-row button.header-button:hover { background: @card_bg_color; color: @accent_color; }
+.design-board-head { font-size: 14.5px; font-weight: 600; }
+.design-board-count { font-size: 12.5px; color: @mason_muted; }
+button.design-board-link { min-height: 0; min-width: 0; padding: 0 4px; border-radius: 4px; font-size: 12.5px; font-weight: normal; color: @accent_color; }
+.design-place, button.design-slot { min-height: 0; min-width: 0; padding: 4px; border: 1.5px dashed @mason_seam; border-radius: 4px; background: none; box-shadow: none; }
+button.design-slot { font-size: 12.5px; font-weight: normal; color: @mason_muted; }
+button.design-slot:hover { border-color: @accent_color; color: @accent_color; }
+scale.design-card-size { padding: 0 6px; }
+/* Look, Match and the open page (design-canvas.md §6 to §8). */
+.design-look { padding: 10px 16px 12px 16px; border: 1px solid @mason_seam; border-radius: 10px; background: @card_bg_color; box-shadow: 0 6px 20px alpha(black, 0.18); outline: none; }
+.design-look-name { font-size: 12px; color: @mason_muted; }
+.design-look-own { font-size: 12px; color: @mason_muted; min-height: 32px; }
+.design-look scale { padding: 0 6px; }
+.design-look button.header-button { min-height: 32px; padding: 0 12px; font-size: 13px; }
+.design-look button.design-look-button { border: 1px solid @mason_seam; }
+menubutton.design-look-well > button { min-width: 0; min-height: 0; padding: 1px; border-radius: 7px; background: none; box-shadow: none; }
+.design-all-match { padding: 0 10px; font-size: 13px; color: @mason_muted; }
+menubutton.design-match > button { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; color: @warning_color; }
+.design-match-title { font-weight: 600; }
+.design-match-detail { color: @mason_muted; }
+.design-card.design-card-odd { outline: 2px solid @warning_color; outline-offset: 2px; }
+.design-grip { border-radius: 6px; background: @accent_bg_color; opacity: 0.55; }
+.design-grip:hover, .design-grip:focus, .design-grip-on { opacity: 1; }
+.design-grip:focus-visible { outline: 2px solid @window_fg_color; outline-offset: 2px; }
+.design-film { padding: 12px 0; }
+button.design-film-page { min-width: 0; min-height: 0; padding: 0; border-radius: 4px; background: @view_bg_color; box-shadow: 0 0 0 1px @mason_seam; }
+button.design-film-page:hover { outline: 2px solid @accent_bg_color; }
 .design-caption { font-size: 12px; color: @mason_muted; }
 .design-caption-drawing { font-size: 12px; color: @accent_color; }
 .design-pin { min-width: 20px; min-height: 20px; border-radius: 10px; background: @accent_bg_color; color: @accent_fg_color; font-size: 11px; font-weight: 600; }

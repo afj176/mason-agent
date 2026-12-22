@@ -137,6 +137,7 @@ Frame drawing_frame(const std::string& path, const std::string& partial) {
         frame.deck = path.substr(0, path.size() - inner.size()) + inner.substr(0, slash);
     }
     std::tie(frame.width, frame.height) = frame_size(partial, svg, frame.kind == "slide");
+    if (!svg) frame.declared = declared_kind(partial);
     return frame;
 }
 

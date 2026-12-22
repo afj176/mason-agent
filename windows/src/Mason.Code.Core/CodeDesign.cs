@@ -15,6 +15,8 @@ public sealed record DesignFrame(string Path, int Width, int Height, string Kind
     public string Stem => CodeDesign.StemOf(Path);
     public string Size => Width + "×" + Height;
     public bool Svg => Kind == "svg";
+    /// <summary>What the frame says it is (mason:kind, design-canvas.md §1), or null.</summary>
+    public string? Declared { get; init; }
 }
 
 /// <summary>A CSS custom property from tokens.css.</summary>
@@ -249,6 +251,9 @@ public static partial class CodeDesign
     static readonly Regex SvgHeight = new(@"<svg\b[^>]*\bheight\s*=\s*[""']([\d.]+)(?:px)?[""']", RegexOptions.IgnoreCase);
     static readonly Regex Variant = new(@"^(?<base>.+)\.v(?<n>\d+)\.(?<ext>html?|svg)$", RegexOptions.IgnoreCase);
 
+    /// <summary>Whether the text already says its size (mason:frame).</summary>
+    public static bool StatesSize(string text) => Meta.IsMatch(text);
+
     /// <summary>A frame's size, kind, deck and variant from its path and text (§9.1).</summary>
     public static DesignFrame Describe(string path, string folder, string text)
     {
@@ -271,7 +276,7 @@ public static partial class CodeDesign
         if (w <= 0 || h <= 0) (w, h) = kind == "slide" ? (SlideWidth, SlideHeight) : (DesktopWidth, DesktopHeight);
         w = Math.Clamp(w, 16, 8192); h = Math.Clamp(h, 16, 8192);
         string? variantOf = Variant.Match(path) is { Success: true } vm ? vm.Groups["base"].Value + "." + vm.Groups["ext"].Value : null;
-        return new(path, w, h, kind, kind == "slide" ? dir : null, variantOf);
+        return new(path, w, h, kind, kind == "slide" ? dir : null, variantOf) { Declared = svg ? null : CodeDesignBoard.Declared(text) };
     }
 
     // ── design systems and tokens ───────────────────────────────────────────────────────────────────
@@ -419,6 +424,30 @@ public static partial class CodeDesign
         Raise(workspace, [knob.File]);
         return knob.File;
     }
+
+    /// <summary>Keep on Look (design-canvas.md §6): writes every value into the tokens file at once. Returns how many it wrote.</summary>
+    public static int KeepLook(string workspace, string file, IReadOnlyList<(string Name, string Value)> values)
+    {
+        var full = Full(workspace, file);
+        var text = File.ReadAllText(full);
+        int kept = 0;
+        foreach (var (name, value) in values)
+        {
+            if (value.IndexOfAny([';', '{', '}']) >= 0 || value.Contains("*/")) throw new ArgumentException("A token value cannot contain ; { } or */.");
+            var seen = Regex.Replace(text, @"/\*.*?\*/", m => new string(' ', m.Length), RegexOptions.Singleline);
+            var at = Regex.Match(seen, "(?<![\\w-])" + Regex.Escape(name) + @"\s*:\s*([^;{}]+?)\s*(?:;|(?=\}))");
+            if (!at.Success) continue;
+            text = text[..at.Groups[1].Index] + value + text[(at.Groups[1].Index + at.Groups[1].Length)..];
+            kept++;
+        }
+        if (kept == 0) return 0;
+        WriteKeepingBytes(full, text);
+        Raise(workspace, [Normalize(file)]);
+        return kept;
+    }
+
+    /// <summary>Writes a frame the user changed (a match), keeping its byte order mark.</summary>
+    public static void WriteFrame(string workspace, string frame, string text) { WriteKeepingBytes(Full(workspace, frame), text); Raise(workspace, [Normalize(frame)]); }
 
     /// <summary>Edit text: replaces that exact text in the source when it appears once. Returns false when it appears
     /// more than once (or not at all), and the change becomes a comment instead (§4.2).</summary>
@@ -738,12 +767,18 @@ public static partial class CodeDesign
     {
         if (!state.Exists) return Words.EmptyTitle + ". " + Words.EmptyBody;
         var lines = new List<string> { Words.SystemLine(state.System) };
-        foreach (var group in state.Frames.GroupBy(f => f.Deck ?? f.Path))
+        // design-canvas.md §1: under the canvas's headings, in its order; a deck stays one line; variants last.
+        var cards = CodeDesignBoard.Cards(state.Frames, state.Folder ?? Folder, DesignLinks.Start(state)?.Path);
+        int pages = cards.Where(c => c.Size != null).Select(c => c.Page).Distinct().Count();
+        foreach (var group in cards.GroupBy(c => c.Group))
         {
             var first = group.First();
-            if (first.Deck != null) lines.Add($"  {first.Deck}/  {group.Count()} slides · {first.Width}×{first.Height}");
-            else lines.Add($"  {first.Path}  {first.Width}×{first.Height}");
+            if (first.Unit == "slide") { lines.Add($"  {first.Path[..first.Path.LastIndexOf('/')]}/  {group.Count()} slides · {first.Width}×{first.Height}"); continue; }
+            lines.Add(group.Key + " · " + CodeDesignBoard.Count(group.Count(), first.Unit, first.Size != null ? pages : 0));
+            lines.AddRange(group.Select(c => $"  {c.Path}  {c.Width}×{c.Height}"));
         }
+        var variants = state.Frames.Where(f => f.VariantOf != null).ToArray();
+        if (variants.Length > 0) { lines.Add(Words.Variants); lines.AddRange(variants.Select(f => $"  {f.Path}  {f.Size}")); }
         if (state.Frames.Count == 0) lines.Add("  " + Words.EmptyBody);
         return string.Join("\n", lines);
     }

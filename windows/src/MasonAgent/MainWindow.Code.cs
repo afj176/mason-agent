@@ -832,7 +832,7 @@ public sealed partial class MainWindow
             request=>{if(session==null||codeOperation!=null)return;draft.Text=request;_=Send();},
             frame=>{variantsAskFor=frame;ShowAsk();},
             (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(IOException){}if(owner==session)RenderTranscript();},
-            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign()});
+            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign(),AddToMessage=text=>{if(session==null)return;draft.Text=draft.Text.Trim().Length==0?text:draft.Text.TrimEnd()+"\n"+text;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
         panelBody.Children.Add(designPanel.View);
         // design-live.md §3 and §6: the adjustment bar and Start a design sit above the message box, as the asks do.
         startPanel=BuildStartPanel(()=>{draft.PlaceholderText=compactComposer?"Ask for a change…":"Ask for a change, or @ a file";ShowStarters(transcript,true);},message=>state.Text=message,
@@ -1197,7 +1197,7 @@ public sealed partial class MainWindow
         extraCaptures.Add(("code-checks", () => { CaptureViewer(null); ShowLatestCard(); }));
         // design-tools.md boards A–D: a session that made the design system and drew two frames, in a capture project
         // that has design/ (MASON_UI_CAPTURE_PROJECT).
-        captureWebView = designPanel.Picture; captureFloating = () => designPanel.Floating;
+        captureWebView = designPanel.Picture; captureFloating = () => designPanel.Floating();
         void CaptureDesign(Action then)
         {
             Navigate("Code"); CaptureProject(); notesTray.Close(); if (session == null || CodeDesign.FolderOf(session.Workspace) == null) return;
@@ -1224,8 +1224,13 @@ public sealed partial class MainWindow
             designPanel.Focus(null); OpenPanel("design");
             then();
         }
-        extraCaptures.Add(("design-tab", () => CaptureDesign(() => designPanel.Flow(false))));
+        extraCaptures.Add(("design-tab", () => CaptureDesign(() => designPanel.Arrange("size"))));
+        extraCaptures.Add(("design-pages", () => CaptureDesign(() => designPanel.Arrange("page"))));
         extraCaptures.Add(("design-flow", () => CaptureDesign(() => designPanel.Flow(true))));
+        // design-canvas.md §6 to §8, once the pages have loaded and been measured.
+        extraCaptures.Add(("design-look", () => CaptureDesign(async () => { designPanel.Arrange("size"); await Task.Delay(1500); designPanel.LookOpen(true); })));
+        extraCaptures.Add(("design-match", () => CaptureDesign(async () => { designPanel.LookOpen(false); designPanel.Arrange("size"); await Task.Delay(1500); if (designPanel.MatchOpen() is { } list) captureFlyout = list; })));
+        extraCaptures.Add(("design-stretch", () => CaptureDesign(async () => { designPanel.Focus("design/home.html"); await Task.Delay(1000); designPanel.Stretch(390); })));
         extraCaptures.Add(("design-card", () => CaptureDesign(() => { ClosePanel(); })));
         extraCaptures.Add(("design-system-card", () => CaptureDesign(() =>
         {
@@ -3298,7 +3303,7 @@ public sealed partial class MainWindow
                 if (CodeFileMentions.Attach(session, input, allFiles).Count > 0) RenderReferences();
             }
             followTail = true; pendingTranscriptTail = true;
-            var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable();
+            var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable(); designPanel.Reload(null);
             // The model stays loaded until this request ends; the session remembers which one answered.
             var answering = modelServing.Hold(profile.Id); active.Model = profile.Id;
             // The model's record (model-records.json) gets this run when it ends, however it ends.
@@ -3356,7 +3361,7 @@ public sealed partial class MainWindow
             catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
             finally { answering.Dispose(); var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
                 // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
-                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (runFailure != null && active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
+                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
                 bool saved = active == session && TrySaveCurrent() && active.SaveWarning == null;
                 if (active == session)
                 {

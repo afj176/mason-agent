@@ -27,7 +27,6 @@ public extension DesignWords {
     static func issues(_ count: Int) -> String { count == 1 ? "1 issue" : "\(count) issues" }
     static func issuesHeader(_ count: Int, frame: String) -> String { issues(count) + " · " + frame }
     static func lastLook(_ time: String) -> String { "From Mason’s last look, \(time)" }
-    static let checkedHint = "Frames in design/ · captions show what Mason checked"
     /// The host's extra step before a run ends (§1).
     static func lookAtFrames(_ names: [String]) -> String {
         "Look at the frames you changed before you finish: \(names.joined(separator: ", ")). Use view_design, compare each with the request and design/DESIGN.md, and fix what does not match."

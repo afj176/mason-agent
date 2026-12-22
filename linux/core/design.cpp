@@ -2,7 +2,9 @@
 
 #include "browser.hpp"
 #include "computer.hpp"
+#include "design_board.hpp"
 #include "transfer.hpp"
+#include "web.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -196,6 +198,20 @@ std::pair<int, int> frame_size(const std::string& text, bool svg, bool slide) {
     return {1440, 900};
 }
 
+std::string declared_kind(const std::string& text) {
+    const std::string low = to_lower(text);
+    for (size_t at = low.find("<meta"); at != std::string::npos; at = low.find("<meta", at + 5)) {
+        const size_t end = text.find('>', at);
+        if (end == std::string::npos) return "";
+        const std::string tag = text.substr(at, end - at + 1);
+        if (to_lower(attribute(tag, "name")) != "mason:kind") continue;
+        std::string value;
+        for (const std::string& word : split(replace_all(replace_all(web::decode_entities(attribute(tag, "content")), "\n", " "), "\t", " "), ' ', false)) value += (value.empty() ? "" : " ") + word;
+        return trim(utf8_prefix(value, 24));
+    }
+    return "";
+}
+
 std::string token_kind(const std::string& raw) {
     const std::string value = to_lower(trim(raw));
     static const std::regex hex("^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$");
@@ -251,9 +267,9 @@ std::string system_name(const std::string& design_md, const std::string& folder_
         const std::string trimmed = trim(line);
         if (!starts_with(trimmed, "# ")) continue;
         std::string name = trim(trimmed.substr(2));
-        static const std::regex repeated("\\s*[-–—:·]?\\s*design system\\s*$", std::regex::icase);
+        static const std::regex repeated("\\s*(?:-|–|—|:|·)?\\s*design system\\s*$", std::regex::icase);
         name = trim(std::regex_replace(name, repeated, ""));
-        static const std::regex leading("^design system\\s*[-–—:·]?\\s*", std::regex::icase);
+        static const std::regex leading("^design system\\s*(?:-|–|—|:|·)?\\s*", std::regex::icase);
         name = trim(std::regex_replace(name, leading, ""));
         if (!name.empty()) return name;
         break;
@@ -325,6 +341,7 @@ Snapshot read(const std::string& project, const std::string& chosen) {
         } catch (const std::exception&) {
         }
         std::tie(frame.width, frame.height) = frame_size(text, svg, frame.kind == "slide");
+        if (!svg) frame.declared = declared_kind(text);
         std::smatch match;
         if (std::regex_match(path, match, variant)) frame.variant_of = match[1].str() + "." + match[3].str();
         snapshot.frames.push_back(frame);
@@ -1478,15 +1495,31 @@ std::vector<Saved> export_frames(const Workspace& workspace, const std::vector<F
 std::string listing(const Snapshot& snapshot) {
     if (!snapshot.exists || snapshot.frames.empty()) return std::string(kEmptyTitle) + "\n" + kEmptyBody;
     std::string out = snapshot.folder + "/" + (snapshot.system ? " · " + snapshot.system->name + " design system" : "");
-    std::set<std::string> decks;
-    for (const Frame& frame : snapshot.frames) {
-        if (!frame.deck.empty()) {
-            if (!decks.insert(frame.deck).second) continue;
-            const std::vector<Frame> slides = snapshot.deck(frame.deck);
-            out += "\n  " + frame.deck.substr(snapshot.folder.size() + 1) + "/ · " + plural(slides.size(), "slide", "slides") + " · " + frame.size();
+    // design-canvas.md §1: under the canvas's headings, in its order; a deck stays one line; variants last.
+    const std::vector<Card> all = cards(snapshot.frames, snapshot.folder, start_frame(snapshot));
+    std::set<std::string> pages;
+    std::map<std::string, size_t> counts;
+    for (const Card& made : all) {
+        counts[made.group]++;
+        if (!made.page.empty()) pages.insert(made.page);
+    }
+    const auto line = [](const std::string& path, int width, int height) { return "\n  " + frame_name(path) + " · " + std::to_string(width) + "×" + std::to_string(height); };
+    std::string group;
+    for (const Card& made : all) {
+        const bool first = made.group != group, slide = made.unit() == "slide";
+        group = made.group;
+        if (slide) {
+            if (first) out += "\n  " + frame_name(fs::path(made.path).parent_path().generic_string()) + "/ · " + count_words(counts[group], "slide") + " · " + std::to_string(made.width) + "×" + std::to_string(made.height);
             continue;
         }
-        out += "\n  " + frame.name() + " · " + frame.size();
+        if (first) out += "\n" + group + " · " + count_words(counts[group], made.unit(), made.size.empty() ? 0 : pages.size());
+        out += line(made.path, made.width, made.height);
+    }
+    bool heading = false;
+    for (const Frame& frame : snapshot.frames) {
+        if (frame.variant_of.empty()) continue;
+        if (!std::exchange(heading, true)) out += "\nVariants";
+        out += line(frame.path, frame.width, frame.height);
     }
     return out;
 }

@@ -7,6 +7,118 @@ using Mason.Code;
 /// the hand-off arguments.</summary>
 static class DesignChecks
 {
+    /// <summary>design-canvas.md §1, §4 and §5: the shared grouping cases, a run's reserved places and the draw request.</summary>
+    static void Board(Action<bool, string> check)
+    {
+        var root = AppContext.BaseDirectory;
+        while (root != null && !File.Exists(Path.Combine(root, "shared", "tests", "design-board.json"))) root = Path.GetDirectoryName(root);
+        check(root != null, "the shared design-board cases are found");
+        using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(root!, "shared", "tests", "design-board.json")));
+        foreach (var c in cases.RootElement.GetProperty("groups").EnumerateArray())
+        {
+            var frames = c.GetProperty("frames").EnumerateArray().Select(f =>
+            {
+                string? Text(string name) => f.TryGetProperty(name, out var p) ? p.GetString() : null;
+                var path = Text("path")!;
+                int w = f.GetProperty("w").GetInt32(), h = f.GetProperty("h").GetInt32();
+                return CodeDesign.Describe(path, "design", Text("kind") == "svg" ? $"<svg viewBox=\"0 0 {w} {h}\"></svg>"
+                    : $"<meta name=\"mason:frame\" content=\"{w}x{h}\">" + (Text("declared") is { } kind ? $"<meta name=\"mason:kind\" content=\"{kind}\">" : ""));
+            }).ToArray();
+            string? start = c.GetProperty("start").GetString();
+            var got = CodeDesignBoard.Cards(frames, "design", start).Select(k => string.Join("|", k.Path, k.Group, k.Page, k.Size, k.Title, k.Unit)).ToArray();
+            var want = c.GetProperty("expected").EnumerateArray().Select(e => string.Join("|", new[] { "path", "group", "page", "size", "title", "unit" }.Select(n => e.GetProperty(n).GetString()))).ToArray();
+            check(got.SequenceEqual(want), "design groups: " + c.GetProperty("name").GetString() + ": " + string.Join("; ", got));
+        }
+        DesignFrame Frame(string path, int w = 1440, int h = 900) => CodeDesign.Describe("design/" + path, "design", $"<meta name=\"mason:frame\" content=\"{w}x{h}\">");
+        string Ask(string size, params DesignFrame[] frames) { var cards = CodeDesignBoard.Cards(frames, "design", null); return CodeDesignBoard.DrawRequest(cards, size, CodeDesignBoard.Missing(cards, size)); }
+        check(Ask("Phone", Frame("home.html"), Frame("faq.html"), Frame("food.html"), Frame("mobile-home.html", 390, 844))
+            == "Draw the phone version of these pages: design/faq.html, design/food.html. Save them as design/mobile-faq.html, design/mobile-food.html at 390x844. Match design/mobile-home.html.", "the draw request names the pages, the new names, the size and the page to match");
+        check(Ask("Phone", Frame("home.html"), Frame("faq.html"), Frame("home.phone.html", 375, 812))
+            == "Draw the phone version of design/faq.html. Save it as design/faq.phone.html at 375x812. Match design/home.phone.html.", "new names follow the project's own pattern");
+        check(Ask("Desktop", Frame("home.html"), Frame("phone/home.html", 390, 844), Frame("phone/faq.html", 390, 844))
+            == "Draw the desktop version of design/phone/faq.html. Save it as design/desktop-faq.html at 1440x900. Match design/home.html.", "a page only drawn for a phone can be asked for on a desktop");
+        check(CodeDesignBoard.Missing(CodeDesignBoard.Cards([Frame("a.html"), Frame("b.html")], "design", null), "Phone").Count == 0, "with one size nothing is missing");
+        check(CodeDesignBoard.Count(2, "page", 9) == "2 of 9 pages" && CodeDesignBoard.Count(1, "piece") == "1 piece" && CodeDesignBoard.Count(3, "slide") == "3 slides", "group counts read as the spec says");
+
+        var work = Path.Combine(Path.GetTempPath(), "mason-board-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(work, "design"));
+        try
+        {
+            File.WriteAllText(Path.Combine(work, "design", "home.html"), "<meta name=\"mason:frame\" content=\"390x844\"><a href=\"shop.html\">Shop</a><a href=\"home.html\">Home</a><a href=\"../readme.html\">No</a>");
+            var idle = DesignState.Load(work);
+            var running = new DesignState { Workspace = work, Folder = "design", Frames = idle.Frames, DeferMissingLinks = true };
+            var places = CodeDesignBoard.Places(running);
+            check(CodeDesignBoard.Places(idle).Count == 0 && places.Single() is { Path: "design/shop.html", Waiting: true, Size: "Phone", Width: 390, Title: "Shop" }, "a run's links to frames that do not exist yet reserve places, at the linking page's size");
+            DesignFrame Drawn(string text) => CodeDesignBoard.Frames(new DesignState { Workspace = work, Folder = "design", Frames = idle.Frames, DeferMissingLinks = true, Drawing = new Dictionary<string, string> { ["design/shop.html"] = text } }).Single(f => f.Path == "design/shop.html");
+            check(Drawn("<!doctype html><html>").Size == "390×844" && Drawn("<meta name=\"mason:frame\" content=\"834x1194\">").Size == "834×1194", "a frame being drawn keeps its place's size until it says its own");
+        }
+        finally { Directory.Delete(work, true); }
+    }
+
+    /// <summary>design-canvas.md §6 and §7: the shared cases for Look and Match, what Keep writes, and Leave it.</summary>
+    static void Look(Action<bool, string> check)
+    {
+        var root = AppContext.BaseDirectory;
+        while (root != null && !File.Exists(Path.Combine(root, "shared", "tests", "design-look.json"))) root = Path.GetDirectoryName(root);
+        check(root != null, "the shared design-look cases are found");
+        using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(root!, "shared", "tests", "design-look.json")));
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        string Json(object value) => JsonSerializer.Serialize(value, web);
+        string Want(JsonElement e) => JsonSerializer.Serialize(e, web);
+        foreach (var c in cases.RootElement.GetProperty("looks").EnumerateArray())
+        {
+            var name = c.GetProperty("name").GetString();
+            var look = DesignLook.Read(c.GetProperty("css").GetString()!, c.GetProperty("pages").EnumerateArray().Select(p => p.GetString()!));
+            var read = Json(new { look.Colours, look.Spaces, look.Corners, look.Sizes, look.Corner, look.OwnCorners, fontSizes = look.FontSizes.Select(f => new object[] { f.Name, f.Px }) });
+            check(read == Want(c.GetProperty("read")), "look: " + name + ": " + read);
+            foreach (var s in c.GetProperty("states").EnumerateArray())
+            {
+                var got = Json(look.Changes(s.GetProperty("state").Deserialize<DesignLookState>(web)!).Select(v => new[] { v.Name, v.Value }));
+                check(got == Want(s.GetProperty("expected")), "look values: " + name + ": " + got);
+            }
+            foreach (var s in c.GetProperty("shuffles").EnumerateArray())
+            {
+                var next = look.Shuffled(DesignLookState.None, s.GetProperty("angle").GetDouble(), s.GetProperty("set").GetInt32());
+                check(Json(look.Colours.Select(f => new[] { f.Base, next.Colours[f.Base] })) == Want(s.GetProperty("expected")), "shuffle: " + name);
+            }
+        }
+        foreach (var c in cases.RootElement.GetProperty("matches").EnumerateArray())
+        {
+            var cards = c.GetProperty("cards").EnumerateArray().Select(k => new DesignCard(k.GetProperty("path").GetString()!, 1440, 900, k.GetProperty("group").GetString()!, 0, null, k.GetProperty("size").GetString(), k.GetProperty("title").GetString()!)).ToArray();
+            var got = Json(DesignMatch.Find(cards, c.GetProperty("parts").Deserialize<Dictionary<string, DesignParts>>(web)!, c.GetProperty("tokens").EnumerateArray().Select(t => (t[0].GetString()!, t[1].GetDouble())).ToArray(),
+                c.GetProperty("linked").Deserialize<HashSet<string>>()!));
+            check(got == Want(c.GetProperty("expected")), "match: " + c.GetProperty("name").GetString() + ": " + got);
+        }
+        foreach (var c in cases.RootElement.GetProperty("titles").EnumerateArray())
+            check(DesignMatch.UseTitle(c.GetProperty("html").GetString()!, c.GetProperty("token").GetString()!) == c.GetProperty("expected").GetString(), "use a title size: " + c.GetProperty("name").GetString());
+
+        var work = Path.Combine(Path.GetTempPath(), "mason-look-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(work, "design"));
+        try
+        {
+            var file = Path.Combine(work, "design", "tokens.css");
+            File.WriteAllText(file, "/* --accent: old */\r\n:root { --accent: #2563eb; --accent-2:#1d4ed8 /* hover */; --x--accent: 1px }\r\n@media print { :root { --accent: #000 } }", new UTF8Encoding(true));
+            int kept = CodeDesign.KeepLook(work, "design/tokens.css", [("--accent", "#112233"), ("--accent-2", "#445566"), ("--gone", "1px")]);
+            var bytes = File.ReadAllBytes(file);
+            check(kept == 2 && bytes is [0xEF, 0xBB, 0xBF, ..] && File.ReadAllText(file) == "/* --accent: old */\r\n:root { --accent: #112233; --accent-2:#445566 /* hover */; --x--accent: 1px }\r\n@media print { :root { --accent: #000 } }", "Keep writes each value where it is declared: " + File.ReadAllText(file));
+            bool refused = false; try { CodeDesign.KeepLook(work, "design/tokens.css", [("--accent", "red; } body { color: red")]); } catch (ArgumentException) { refused = true; }
+            check(refused, "a value cannot leave its declaration");
+            File.WriteAllText(Path.Combine(work, "design", "DESIGN.md"), "# Test design system");
+            foreach (var (page, token) in new[] { ("a", "big"), ("b", "big"), ("c", "small") }) File.WriteAllText(Path.Combine(work, "design", page + ".html"), $"<meta name=\"mason:frame\" content=\"1440x900\"><link rel=\"stylesheet\" href=\"tokens.css\"><style>h1{{font-size:var(--{token})}}</style><h1>{page}</h1>");
+            File.WriteAllText(file, ":root{--big:60px;--small:40px}");
+            var state = DesignState.Load(work); var cards = CodeDesignBoard.Cards(state.Frames, "design", null);
+            DesignParts Part(double title) => new(title, null, 0, null, 0, null);
+            var parts = new Dictionary<string, DesignParts> { ["design/a.html"] = Part(60), ["design/b.html"] = Part(60), ["design/c.html"] = Part(40) };
+            IReadOnlyList<DesignMatchFinding> Found() => DesignMatch.Of(DesignState.Load(work), cards, parts, DesignLook.Of(state));
+            check(Found().Single() is { Uses.Count: 2 } first && first.Uses[0] is { Token: "--big", Paths: ["design/c.html"] }, "findings come from the project's files");
+            DesignMatch.LeaveIt(work, Found().Single().Key);
+            check(Found().Count == 0, "Leave it is remembered");
+            parts["design/c.html"] = Part(30); check(Found().Count == 0, "another size on the same page stays left");
+            parts["design/b.html"] = Part(40); parts["design/c.html"] = Part(40); check(Found().Count == 1, "a different finding is said");
+        }
+        finally { Directory.Delete(work, true); }
+    }
+
     static CodeAction Tool(string name, object args) => new("", name, JsonSerializer.SerializeToElement(args));
     static CodeAction Done(string message) => new(message, null, default);
     sealed class StepModel(Func<IReadOnlyList<CodeMessage>, int, CodeAction> next) : ICodeModel
@@ -161,7 +273,7 @@ static class DesignChecks
         // run-fixes.md §6: the ask-first text comes before design-tools §9.2's.
         check(designSkill.Text.StartsWith(CodeBuiltInSkills.AskFirstText + " Design work in this project lives in design/. A frame is one self-contained .html or .svg file;") && designSkill.Text.Contains("Look at every frame you write with view_design before you finish, and fix what it reports.")
             // design-live.md §1 and §8 add the verdict and real links after it.
-            && designSkill.Text.EndsWith("Give view_design your verdict when you look: ok, or the issues you still see, one per line. Omit if unknown. Never describe what you plan to check. Link screens to each other with real links (<a href=\"shop.html\">) so the flow can be played.")
+            && designSkill.Text.EndsWith("Give view_design your verdict when you look: ok, or the issues you still see, one per line. Omit if unknown. Never describe what you plan to check. Link screens to each other with real links (<a href=\"shop.html\">) so the flow can be played. The Design tab redraws by itself when a file changes: never ask the user to refresh it.")
             && designSkill.Text.Contains("/* knob: Label, min–max */"), "the design skill's text is the spec's");
         check(CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.StartsWith("Make the project's design system from what it already uses.") && CodeBuiltInSkills.All.Single(s => s.Name == "design-system").Text.Contains("name what you inferred as inferred.")
             // design-live.md §4: the proposal read from code goes to .mason/design-proposal/.
@@ -333,9 +445,11 @@ static class DesignChecks
         check(svg.Shown == "icons-logo.svg" && File.ReadAllText(svg.Files[0]).Contains("viewBox") && svgRefused, "SVG exports SVG frames as they are and refuses HTML frames");
         check(CodeDesign.Words.Saved("phone.png") == "Saved phone.png to Downloads", "the saved line's words");
 
+        Board(check);
+        Look(check);
         // ── CLI (board E) ────────────────────────────────────────────────────────────────────
         var listing = CodeDesign.Listing(DesignState.Load(workspace));
-        check(listing.StartsWith("design/ · Acme design system\n") && listing.Contains("design/pitch/  2 slides · 1920×1080") && listing.Contains("design/phone.html  390×844"), "/design lists the system, frames with sizes and decks as slides: " + listing.Replace("\n", " | "));
+        check(listing.StartsWith("design/ · Acme design system\n") && listing.Contains("  design/pitch/  2 slides · 1920×1080") && listing.Contains("\nDesktop · ") && listing.IndexOf("Desktop · ") < listing.IndexOf("design/home.html") && listing.Contains("design/phone.html  390×844"), "/design lists the system, frames with sizes and decks as slides: " + listing.Replace("\n", " | "));
         check(CodeDesign.Words.CliDrew(all.Frame("design/home.html")!) == "Drew design/home.html · 1440×900 · picture: .mason/out/home.png" && CodeDesign.Words.CliOpened("home.html") == "Opened home.html in Mason Agent · this session, Design tab", "the CLI's Drew and Opened lines");
         check(CodeDesign.Words.CliHelp == "/design · /design new · /design open NAME · /design system · /design variants NAME N · /design export NAME png|pdf|svg|html", "the CLI's help row");
         check(CodeDesign.Find(all, "home")?.Path == "design/home.html" && CodeDesign.Find(all, "logo.svg")?.Path == "design/icons/logo.svg" && CodeDesign.Find(all, "nothing") == null, "/design NAME finds a frame by stem, name or path");
@@ -379,7 +493,7 @@ static class DesignChecks
             "Variants runs one helper per variant on the same model, listed as helper steps, and the canvas hears each one: " + string.Join(",", made) + " helpers " + variantSession.Helpers.Count);
         check(variantSession.Turns.First(t => t.Role == "user").Text == "Make 2 variants of design/phone.html: bolder" && variantSession.State == "Completed" && DesignState.Load(workspace).Frames.Count(f => f.VariantOf == "design/phone.html") == 2,
             "the variants request is in the thread and the variants are frames of the original");
-        check(CodeDesignCanvas.Page().Contains("f.variantOf?false:"), "variants are left out of the main canvas grid and shown in the side-by-side view");
+        check(!CodeDesignBoard.Cards(DesignState.Load(workspace).Frames, "design", null).Any(c => c.Path.Contains(".v2.") || c.Path.Contains(".v3.")) && CodeDesignCanvas.Page().Contains(":!f.variantOf)"), "variants are left out of the main canvas grid and shown in the side-by-side view");
         check(CodeDesignCanvas.SvgPage("<svg/>").Contains("background:#fff") && CodeDesignCanvas.Page().Contains(".sheet{position:absolute;left:0;top:0;background:#fff;"),
             "SVG frames sit on a white sheet, so their own colours read the same in dark mode");
         var slow = new SlowModel(messages =>

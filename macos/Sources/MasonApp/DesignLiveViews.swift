@@ -110,7 +110,7 @@ struct DesignLiveThumbnail: View {
         let width = Double(DesignLive.thumbnail.width), height = Double(DesignLive.thumbnail.height)
         let scale = min(width / Double(max(frame.width, 1)), height / Double(max(frame.height, 1)))
         Button { model.openDesign(frame.path) } label: {
-            DesignFrameView(design: design, frame: frame, scale: scale, interactive: false)
+            DesignFrameView(design: design, frame: frame, scale: scale, interactive: false, looks: false)
                 .frame(width: Double(frame.width) * scale, height: Double(frame.height) * scale)
                 .frame(width: width, height: height)
                 .background(Brand.background)
