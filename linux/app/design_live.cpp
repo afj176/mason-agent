@@ -25,7 +25,7 @@
 namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
-GtkWidget* project_web_view(WebKitUserContentManager* manager);
+GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr);
 GtkWidget* scaled_frame_view(GtkWidget* view, int width, int height, double scale);
 void set_frame_scale(GtkWidget* view, int width, int height, double scale);
 #endif
@@ -327,7 +327,7 @@ std::vector<design::Frame> MainWindow::design_frames(const design::Snapshot& sna
         const bool frame = design::is_frame_path(path, snapshot.folder) || design::is_frame_path(path, "design");
         static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
         if (!frame || std::regex_search(path, variant)) continue;
-        frames.push_back(design::drawing_frame(path, partial));
+        frames.push_back(design::placed_frame(path, partial, snapshot, design_graph_));
     }
     return frames;
 }
@@ -368,6 +368,15 @@ void MainWindow::design_drawing_started(const std::string& path) {
 
 void MainWindow::design_keep_in_view(const std::string& path) {
     if (!controller_.running || design_user_scrolled_ == controller_.live_turn_id) return;
+    if (design_board_.shown) {
+        // design-canvas.md §4: a card keeps its size and its page fills in from the top, so only the canvas moves.
+        const auto card = design_board_.items.find("card|" + path);
+        if (card == design_board_.items.end()) return;
+        const auto along = design_scroll_.get_vadjustment();
+        const double top = card->second.to_y, bottom = top + design_board_.cards.at(path).height, shown = along->get_value();
+        if (top - 50 < shown || bottom + 30 > shown + along->get_page_size()) along->set_value(std::max(0.0, top - 60));
+        return;
+    }
     const auto found = design_tiles_.find(path);
     if (found == design_tiles_.end() || !found->second.box) return;
     // The canvas brings the frame into view; inside the frame, the end of what is written so far.
@@ -481,7 +490,7 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
     }
     design::DesignState* state = controller_.design_state();
     const bool overview = design_focus_.empty();
-    std::string text = overview ? frame.name() : frame.name() + " · " + frame.size();
+    std::string text = overview ? frame.name() : design_open_caption(frame);
     if (state && design_tool_ == "draw" && frame.path == design_focus_) {
         const auto marks = state->marks();
         if (const auto found = marks.find(frame.path); found != marks.end() && !found->second.empty())
@@ -496,19 +505,7 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
         words->set_hexpand(true);
         const auto count = std::count_if(design_links_.begin(), design_links_.end(), [&](const auto& link) { return link.from == frame.path; });
         if (count && (!design_flow_ || design_source_ != frame.path)) {
-            auto* routes = Gtk::make_managed<Gtk::Button>(std::to_string(count) + (count == 1 ? " link" : " links"));
-            routes->add_css_class("header-button");
-            routes->set_tooltip_text("Show links from " + frame.name());
-            routes->signal_clicked().connect([this, path = frame.path] {
-                Glib::signal_idle().connect_once([this, path] {
-                    design_source_ = path;
-                    design_flow_ = true;
-                    design_zoom_ = 0;
-                    design_shown_.clear();
-                    refresh_design();
-                });
-            });
-            row->append(*routes);
+            row->append(*design_routes_button(frame, static_cast<size_t>(count)));
         }
     }
     if (label) *label = words;
@@ -521,12 +518,7 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
         row->append(*live_words("·", "design-caption"));
         if (record && !record->issues().empty()) {
             // "2 issues": clicking lists them (board G).
-            auto* issues = Gtk::make_managed<Gtk::Button>(said);
-            issues->add_css_class("design-issues");
-            issues->set_valign(Gtk::Align::CENTER);
-            issues->set_tooltip_text("What Mason found when it last looked");
-            issues->signal_clicked().connect([this, issues, path = frame.path] { show_design_issues(*issues, path); });
-            row->append(*issues);
+            row->append(*design_issues_button(frame.path, said));
         } else {
             row->append(*live_words(said, said == design::kChecked ? "design-check-ok" : "design-check-none"));
         }
@@ -535,6 +527,32 @@ Gtk::Widget* MainWindow::design_caption(const design::Frame& frame, bool drawing
         if (link.from == frame.path && link.missing) column->append(*live_words(design::missing_link_line(design::frame_name(link.to)), "design-missing-link"));
     }
     return column;
+}
+
+Gtk::Widget* MainWindow::design_issues_button(const std::string& path, const std::string& said) {
+    auto* issues = Gtk::make_managed<Gtk::Button>(said);
+    issues->add_css_class("design-issues");
+    issues->set_valign(Gtk::Align::CENTER);
+    issues->set_tooltip_text("What Mason found when it last looked");
+    issues->signal_clicked().connect([this, issues, path] { show_design_issues(*issues, path); });
+    return issues;
+}
+
+/// "3 links": shows the frame and where its links go, in Flow.
+Gtk::Widget* MainWindow::design_routes_button(const design::Frame& frame, size_t count) {
+    auto* routes = Gtk::make_managed<Gtk::Button>(std::to_string(count) + (count == 1 ? " link" : " links"));
+    routes->add_css_class("header-button");
+    routes->set_tooltip_text("Show links from " + frame.name());
+    routes->signal_clicked().connect([this, path = frame.path] {
+        Glib::signal_idle().connect_once([this, path] {
+            design_source_ = path;
+            design_flow_ = true;
+            design_zoom_ = 0;
+            design_shown_.clear();
+            refresh_design();
+        });
+    });
+    return routes;
 }
 
 void MainWindow::show_design_issues(Gtk::Widget& anchor, const std::string& path) {

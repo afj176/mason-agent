@@ -118,20 +118,25 @@ public enum DesignCommand: Equatable {
         }
     }
 
-    /// `/design`: the design system line, then each frame with its size; a deck is one line.
+    /// `/design`: the design system line, then the frames under the canvas's headings and in its order
+    /// (design-canvas.md §5); a deck is one line, and variants come last.
     public static func listing(_ state: DesignState) -> String {
         guard state.exists else { return DesignWords.emptyTitle + ". " + DesignWords.emptyBody }
         var lines = [DesignWords.systemLine(state.system?.name)]
-        var shownDecks: Set<String> = []
-        for frame in state.frames {
-            if let deck = frame.deck {
-                guard shownDecks.insert(deck).inserted else { continue }
-                let slides = state.slides(deck)
-                lines.append("  " + DesignState.name(of: deck) + "/ · \(slides.count) \(slides.count == 1 ? "slide" : "slides") · " + frame.size)
-            } else {
-                lines.append("  " + frame.name + " · " + frame.size)
+        let cards = DesignBoard.cards(state.frames, root: state.root, start: DesignPlay.start(state)?.path)
+        let pages = Set(cards.compactMap(\.page)).count
+        var shown: Set<String> = []
+        for first in cards where shown.insert(first.group).inserted {
+            let group = cards.filter { $0.group == first.group }
+            if first.unit == "slide" {
+                lines.append("  " + DesignState.name(of: (first.path as NSString).deletingLastPathComponent) + "/ · " + DesignWords.count(group.count, "slide") + " · \(first.width)×\(first.height)")
+                continue
             }
+            lines.append(first.group + " · " + DesignWords.count(group.count, first.unit, of: first.size != nil ? pages : 0))
+            lines += group.map { "  " + DesignState.name(of: $0.path) + " · \($0.width)×\($0.height)" }
         }
+        let variants = state.frames.filter { $0.variantOf != nil }
+        if !variants.isEmpty { lines.append(DesignWords.variants); lines += variants.map { "  " + $0.name + " · " + $0.size } }
         if state.frames.isEmpty { lines.append("  " + DesignWords.emptyTitle) }
         return lines.joined(separator: "\n")
     }

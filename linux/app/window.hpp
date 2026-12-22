@@ -19,6 +19,8 @@
 #include "preview.hpp"
 #include "style.hpp"
 #include "models_page.hpp"
+#include "design_board.hpp"
+#include "design_look.hpp"
 #include "keep.hpp"
 #include "live_view.hpp"
 #include "rich_view.hpp"
@@ -575,8 +577,10 @@ private:
     struct DesignTile {
         GtkWidget* view = nullptr;   ///< The frame's web view (WebKit), or a picture without it.
         Gtk::Overlay* overlay = nullptr;
+        Gtk::ScrolledWindow* clip = nullptr;  ///< Keeps the view, as big as its page, to the tile.
         Gtk::Label* caption = nullptr;
         Gtk::Label* note = nullptr;  ///< "Writing the styles · 34 lines" while the streamed part draws nothing yet (§0).
+        Gtk::ProgressBar* progress = nullptr;  ///< Along the top edge while the frame is written.
         Gtk::Box* box = nullptr;
         std::string path;
         int width = 0, height = 0;
@@ -591,6 +595,8 @@ private:
     Gtk::Box design_{Gtk::Orientation::VERTICAL, 0};
     Gtk::Box design_row_{Gtk::Orientation::HORIZONTAL, 4};
     Gtk::ScrolledWindow design_scroll_;
+    /// What the scrolled window holds: the aligned canvas (By size and By page), or everything else the tab shows.
+    Gtk::Box design_stage_{Gtk::Orientation::VERTICAL, 0};
     Gtk::Box design_canvas_{Gtk::Orientation::VERTICAL, 16};
     Gtk::Label design_hint_;
     double design_fit_ = 1;
@@ -605,7 +611,8 @@ private:
     bool design_flow_ = false;
     std::string design_source_, design_canvas_session_;
     void size_design_page(GtkWidget* view, int height);
-    std::string design_filter_ = "all";  ///< all, desktop or phone
+    bool design_by_page_ = false;    ///< By page, else By size
+    double design_card_size_ = 0;    ///< the card size as a percentage; 0 is automatic
     std::string design_tool_;        ///< "", comment, text, knobs or variants
     double design_zoom_ = 0;         ///< 0 is Fit
     std::string design_export_scope_ = "frame";  ///< frame, all or deck
@@ -632,6 +639,160 @@ private:
     void design_run_ended();
     std::string design_mode_script() const;
 
+    /// A frame's web view (or its picture) in a clip of the tile's size.
+    Gtk::Overlay* design_sheet(DesignTile& tile, const design::Frame& frame, bool focused);
+    /// The moving bar and the note on a frame while it is written.
+    void design_drawing_parts(DesignTile& tile, const std::string& so_far);
+    void pulse_design_progress(Gtk::ProgressBar* bar);
+    /// A tile whose file changed, or that has more written: its page, its caption and its note.
+    void redraw_design_tile(DesignTile& tile, const std::map<std::string, std::string>& drawing);
+
+    // ---- the aligned canvas (design_canvas.cpp, docs/design/design-canvas.md, part 1) ----
+    /// Something on the canvas that glides to its place: a card, its title, a heading, an empty slot or a reserved place.
+    struct DesignBoardItem {
+        Gtk::Widget* widget = nullptr;
+        std::string print;  ///< what it was made to say
+        double x = 0, y = 0, scale = 1;
+        double from_x = 0, from_y = 0, from_scale = 1, to_x = 0, to_y = 0;
+        int width = 0;
+        bool placed = false, drawn = false;
+    };
+    struct DesignBoardCard {
+        DesignTile tile;
+        Gtk::Label* warning = nullptr;
+        Gtk::Widget* more = nullptr;
+        Glib::RefPtr<Gtk::Adjustment> page;  ///< how far down its page the card shows
+        std::string title_print;
+        int width = 0, height = 0;
+        int full = 0;  ///< the whole page's height, in the page's own pixels
+        bool drawing = false, stale = false;
+        double glide_from = 0, glide_to = 0;
+        gint64 glide_start = 0, glide_until = 0;
+    };
+    struct DesignBoard {
+        Gtk::Fixed fixed;
+        std::string project;
+        std::vector<design::Card> list;
+        std::map<std::string, DesignBoardCard> cards;
+        std::map<std::string, DesignBoardItem> items;
+        bool shown = false, ticking = false;
+        double zoom = 0;
+        double top = 0, back_to = -1;  ///< where it was scrolled to when a frame was opened
+        gint64 moving_since = 0;
+        sigc::connection resize;
+    } design_board_;
+    Gtk::Scale* design_size_slider_ = nullptr;
+    void build_design_board();
+    void show_design_board(bool on);
+    void clear_design_board();
+    void drop_design_card(const std::string& name);
+    void refresh_design_board(const std::vector<design::Frame>& frames, const std::string& start);
+    void refresh_design_card(const design::Card& made, const design::Frame& frame, const std::map<std::string, std::string>& drawing);
+    void fit_design_card(DesignBoardCard& card);
+    void glide_design_page(const std::string& path, bool on);
+    void add_to_design_board(const std::string& key, Gtk::Widget& widget);
+    void place_on_design_board(const std::string& key, double x, double y, int width, int height, bool glide);
+    void lay_out_design_board(bool glide);
+    bool draw_design_board(gint64 now);
+    void move_design_board();
+    void set_design_card_size(double size);
+    Gtk::Widget* design_size_slider();
+    void draw_missing_designs(const std::string& size, const std::string& page);
+
+    // ---- Look, Match and the open page's width (design_look.cpp, docs/design/design-canvas.md §6 to §8) ----
+    struct DesignLookSlider {
+        Gtk::Box view{Gtk::Orientation::VERTICAL, 4};
+        Gtk::Scale scale{Gtk::Orientation::HORIZONTAL};
+    };
+    /// The Look bar and what it tries: one state for the canvas, Flow and the open page.
+    struct DesignLook {
+        Gtk::Grid card;
+        Gtk::Box left{Gtk::Orientation::HORIZONTAL, 14}, middle{Gtk::Orientation::HORIZONTAL, 18}, right{Gtk::Orientation::HORIZONTAL, 10};
+        Gtk::Box colours{Gtk::Orientation::VERTICAL, 4}, wells{Gtk::Orientation::HORIZONTAL, 6};
+        DesignLookSlider spacing, corners, titles;
+        Gtk::Label own_corners;
+        Gtk::Button shuffle, hold, reset, keep;
+        std::string project;
+        std::shared_ptr<const design::Snapshot> snapshot;  ///< what `look` was read from
+        std::optional<design::Look> look;                  ///< nothing when there is nothing to change
+        design::LookState state;
+        bool open = false, before = false, running = false;
+        int shape = -1;  ///< 0, 1 or 2: one row, two or three
+        int cover = 0;   ///< how much of the canvas the bar covers
+        sigc::connection sending;
+    } design_look_;
+    Gtk::Overlay design_over_;  ///< the canvas or the open page, with the Look bar over it
+    void build_design_look();
+    void arrange_design_look();
+    void read_design_look();
+    void fill_design_look();
+    void ready_design_look();
+    Gtk::Widget* design_look_well(const design::Colours& family);
+    void open_design_look(bool open);
+    void shuffle_design_look();
+    void hold_design_look(bool on);
+    void design_look_changed(bool wave);
+    std::string design_look_script(bool ease) const;
+    void send_design_look(bool wave);
+    void keep_design_look();
+    Gtk::Widget* design_look_toggle();
+    bool design_look_key(guint key);
+    /// §7: what each page on the canvas measured, and where they disagree.
+    std::map<std::string, design::Parts> design_parts_;
+    std::vector<design::Finding> design_findings_;
+    sigc::connection design_matching_;
+    Gtk::MenuButton* design_match_ = nullptr;
+    Gtk::Label* design_all_match_ = nullptr;
+    void design_parts_measured(GtkWidget* view, const std::string& report);
+    void read_design_match();
+    void show_design_match();
+    void add_design_match();
+    void fill_design_match();
+    void mark_design_cards(const std::set<std::string>& odd);
+    void add_to_message(const std::string& request);
+    /// §8: the open page, which may be shown at another width, and the row of its group's pages under it.
+    struct DesignPin {
+        Gtk::Label* label = nullptr;
+        double x = 0, y = 0;
+    };
+    struct DesignOpen {
+        design::Frame frame;  ///< at its own size
+        int width = 0;        ///< the width it is shown at
+        int over = -1;        ///< how far it runs past its right edge; -1 until it is measured
+        int room = 0;
+        bool sized = false, film = false;
+        Gtk::Widget* grip = nullptr;
+        std::vector<DesignPin> pins;
+        double from = 0, from_scale = 0;  ///< where a drag of the handle began
+        gint64 pressed = 0;
+    } design_open_;
+    Gtk::Button* design_zoom_button_ = nullptr;
+    Gtk::Box design_tools_row_{Gtk::Orientation::HORIZONTAL, 4};  ///< the tools, when one row is too narrow for them
+    Gtk::Box design_film_{Gtk::Orientation::HORIZONTAL, 10};
+    std::map<std::string, Gtk::Button*> design_film_pages_;
+    std::map<std::string, Glib::RefPtr<Gdk::Texture>> design_pictures_;
+    DesignTile design_picturing_;  ///< the page whose picture is being taken
+    sigc::connection design_picture_stop_;
+    std::vector<design::Card> design_card_list();
+    std::vector<design::Card> design_group(const std::string& path);
+    void focus_design(const std::string& path);
+    void fit_design_tools(Gtk::Box& tools);
+    Gtk::Widget* design_size_switch(const std::string& path);
+    int design_open_height() const;
+    double design_open_fit(int width, int height) const;
+    std::string design_open_caption(const design::Frame& frame) const;
+    void design_over_measured(GtkWidget* view, int over);
+    void say_design_width();
+    void set_design_width(double width, double largest);
+    Gtk::Widget* design_grip();
+    void build_design_grip();
+    static int film_width(const design::Card& card);
+    std::vector<design::Card> design_film_cards(const std::string& path);
+    void fill_design_film();
+    void show_design_picture(const std::string& path);
+    void next_design_picture();
+    void take_design_picture(GtkWidget* view);
+
     // ---- design round 2 (design_live.cpp, docs/design/design-live.md, boards F–N) ----
     /// §0: the tab opens on a request's first streamed frame, once per request; closed again, it stays closed.
     design::LiveOpen design_live_open_;
@@ -655,6 +816,8 @@ private:
     std::vector<design::Frame> design_frames(const design::Snapshot& snapshot) const;
     /// §1: "home.html · 1440×900 · ✓ Checked", the issues badge opening its list, or the drawing label.
     Gtk::Widget* design_caption(const design::Frame& frame, bool drawing, size_t lines, Gtk::Label** label = nullptr);
+    Gtk::Widget* design_issues_button(const std::string& path, const std::string& said);
+    Gtk::Widget* design_routes_button(const design::Frame& frame, size_t count);
     void show_design_issues(Gtk::Widget& anchor, const std::string& path);
     /// §8: one source and its direct destinations in Flow.
     Gtk::Widget* design_links_layer(Gtk::Widget& grid);

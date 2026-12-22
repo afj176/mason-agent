@@ -12,16 +12,13 @@ public enum DesignWords {
     public static func tab(_ count: Int) -> String { count > 0 ? "Design \(count)" : "Design" }
     public static let export = "Export"
     public static let buildIt = "Build it"
-    public static let allFrames = "All frames", desktop = "Desktop", phone = "Phone"
     public static let comment = "Comment", editText = "Edit text", knobs = "Knobs", variants = "Variants"
     public static let back = "‹ All frames"
     public static func under(_ frame: DesignFrame) -> String { "\(frame.name) · \(frame.size)" }
     public static func drawing(_ frame: DesignFrame) -> String { "\(frame.name) · drawing" }
     #if os(macOS)
-    public static let canvasHint = "Frames in design/ · redraws as Mason writes · ⌘+scroll to zoom · F to fit"
     public static let showInFolder = "Show in Finder"
     #else
-    public static let canvasHint = "Frames in design/ · redraws as Mason writes · Ctrl+wheel to zoom · F to fit"
     public static let showInFolder = "Show in folder"
     #endif
     public static let focusedHint = "Click an element to comment · Edit text: click text and type · Knobs change the frame live"
@@ -98,14 +95,14 @@ public struct DesignFrame: Equatable, Sendable, Identifiable {
     public var deck: String?
     /// The original's path for a variant (design/home.v2.html → design/home.html), else nil.
     public var variantOf: String?
+    /// What the frame says it is (mason:kind, design-canvas.md §1), or nil.
+    public var declared: String?
     public var id: String { path }
     /// The path inside design/: home.html, pitch/01-title.html.
     public var name: String { DesignState.name(of: path) }
     public var size: String { "\(width)×\(height)" }
-    /// The Phone segment shows narrow frames; Desktop the rest.
-    public var isPhone: Bool { width < 600 }
-    public init(path: String, width: Int, height: Int, kind: Kind, deck: String? = nil, variantOf: String? = nil) {
-        self.path = path; self.width = width; self.height = height; self.kind = kind; self.deck = deck; self.variantOf = variantOf
+    public init(path: String, width: Int, height: Int, kind: Kind, deck: String? = nil, variantOf: String? = nil, declared: String? = nil) {
+        self.path = path; self.width = width; self.height = height; self.kind = kind; self.deck = deck; self.variantOf = variantOf; self.declared = declared
     }
 
     public static let presets: [(name: String, width: Int, height: Int)] = [("Desktop", 1440, 900), ("Tablet", 834, 1194), ("Phone", 390, 844), ("Slide", 1920, 1080)]
@@ -253,7 +250,7 @@ public struct DesignState: Equatable, Sendable {
         let deck = kind == .slide ? root + "/" + folder : nil
         var variant: String?
         if let match = Rx.first(#"^(.*)\.v(\d+)\.(html?|svg)$"#, in: clean, options: [.caseInsensitive]), match.count > 3 { variant = match[1] + "." + match[3] }
-        return DesignFrame(path: clean, width: size!.0, height: size!.1, kind: kind, deck: deck, variantOf: variant)
+        return DesignFrame(path: clean, width: size!.0, height: size!.1, kind: kind, deck: deck, variantOf: variant, declared: svg ? nil : DesignBoard.declared(text))
     }
 
     /// `<meta name="mason:frame" content="1440x900">`, with its attributes in either order.

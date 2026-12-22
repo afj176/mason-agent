@@ -5,6 +5,15 @@ import MasonCore
 // Design in the app (docs/design/design-tools.md): one DesignModel holds the design/ state of the shown session's
 // project; the Design tab, the thread's cards, the message-box chip and the hand-off are all views of it.
 
+/// What the Look bar has changed and not kept (design-canvas.md §6). Its own object, so dragging a slider draws only the
+/// bar again; the pages hear the values from their scripts.
+@MainActor
+final class DesignTuning: ObservableObject {
+    @Published var state = DesignLookState()
+    /// Hold for before: the pages show the files' own values.
+    var before = false
+}
+
 /// The design/ state of one project, kept by the app. The watcher and the model's own writes raise one event
 /// (DesignHub); each raises a reload, and the frames that changed draw again.
 @MainActor
@@ -17,7 +26,10 @@ final class DesignModel: ObservableObject {
     @Published var drafts: [String: String] = [:]
     /// The frame shown alone, or nil for the canvas.
     @Published var focus: String?
-    /// All frames · Desktop · Phone.
+    /// By size or By page, unless Flow shows (design-canvas.md §2).
+    @Published var view: DesignBoard.View = .size
+    /// The card size as a percentage; nil fits every group in the panel until the user moves the slider.
+    @Published var cardSize: Double?
     @Published var flow = false
     @Published var flowSource: String?
     @Published var pageHeights: [String: Int] = [:]
@@ -26,11 +38,10 @@ final class DesignModel: ObservableObject {
         frame.kind == .page ? max(frame.height, pageHeights[frame.path] ?? 0) : frame.height
     }
 
-    @Published var segment = DesignWords.allFrames
     /// The focused frame's tool: none, comment or text.
     @Published var tool = "none"
     @Published var knobsShown = false
-    /// 0 fits the frames to the panel; otherwise the scale.
+    /// The zoom of a focused frame and Flow: 0 fits the panel; otherwise the scale.
     @Published var zoom: Double = 0
     /// Knob values changed and not kept, by knob id.
     @Published var knobValues: [String: String] = [:]
@@ -84,6 +95,33 @@ final class DesignModel: ObservableObject {
     /// The picture of each frame with its marks, made when a mark is drawn, sent with the next message (§7).
     var markPictures: [String: String] = [:]
 
+    // Look, Match and Stretch (docs/design/design-canvas.md §6–§8): the one design system every view here reads.
+    /// What the design system offers the Look bar, or nil without a tokens file.
+    @Published private(set) var look: DesignLook?
+    @Published private(set) var lookOpen = false
+    let tuning = DesignTuning()
+    /// The bar's control the keyboard is on, which has its own use for Space.
+    var lookPart: String?
+    /// The project's cards from its files, in canvas order.
+    private(set) var cards: [DesignBoard.Card] = []
+    /// What each page's shared parts measure, by path.
+    private var parts: [String: DesignParts] = [:]
+    @Published private(set) var findings: [DesignMatch.Finding] = []
+    /// Every page that can be compared has been measured.
+    @Published private(set) var matchReady = false
+    @Published var matchShown = false
+    /// The open page shown at another width by its handle, or nil; the file is not changed.
+    @Published private(set) var stretch: Int?
+    /// The scale the page had when its handle was taken: it does not grow under the hand.
+    @Published var heldScale: Double?
+    /// How far the open page runs past its right edge.
+    @Published var pageOver = 0
+    /// The arrow keys move the handle rather than open the next page.
+    @Published var gripFocused = false
+    /// The frames' views now on screen, which a change of look reaches directly.
+    private let hosts = NSHashTable<FrameHost>.weakObjects()
+    private var waves = 0
+
     /// The focused frame's web view, for knobs and tools.
     weak var focusedView: FrameWebView?
     /// The scale last drawn, which ⌘+scroll zooms from when the panel fits.
@@ -115,11 +153,13 @@ final class DesignModel: ObservableObject {
         guard folder != workspace else { return }
         watcher?.stop(); watcher = nil
         pages?.stop(); pages = nil
-        flow = false; flowSource = nil; pageHeights = [:]; segment = DesignWords.allFrames
+        flow = false; flowSource = nil; pageHeights = [:]; view = .size; cardSize = nil
         workspace = folder
         focus = nil; drafts = [:]; revisions = [:]; knobValues = [:]; picking = nil; variantsOf = nil; saved = nil; note = ""
         draftLines = [:]; lastDrafted = nil; selection = []; comparing = false; comparison = nil; reviewing = false
         historyShown = false; historyFile = nil; trail = nil
+        look = nil; lookOpen = false; tuning.state = DesignLookState(); tuning.before = false; waves += 1
+        cards = []; parts = [:]; findings = []; matchReady = false; matchShown = false; unstretch()
         guard let project = try? Workspace(path: folder) else { state = DesignState(); return }
         watcher = DesignWatcher(workspace: project)
         pages = try? PagePreview(workspace: project)
@@ -135,11 +175,16 @@ final class DesignModel: ObservableObject {
         proposalWaiting = DesignProposal.exists(project)
         if let focus, loaded.frame(focus) == nil { self.focus = nil }
         if let shown = variantsOf, loaded.frame(shown) == nil || loaded.frames.allSatisfy({ $0.variantOf != shown }) { variantsOf = nil }
+        readLook(project)
     }
 
     private func heard(_ folder: String, _ paths: [String]) {
         guard URL(fileURLWithPath: folder).standardizedFileURL.path == URL(fileURLWithPath: workspace).standardizedFileURL.path else { return }
-        if paths.contains(where: { $0.hasSuffix(".css") }) { pageHeights = [:] }
+        if paths.contains(where: { $0.hasSuffix(".css") }) {
+            // The pages link the stylesheet, so they are all drawn again.
+            pageHeights = [:]
+            for frame in state.frames where !paths.contains(frame.path) { revisions[frame.path, default: 0] += 1 }
+        }
         for path in paths { pageHeights[path] = nil; revisions[path, default: 0] += 1; drafts[path] = nil; draftLines[path] = nil }
         reload()
     }
@@ -164,7 +209,7 @@ final class DesignModel: ObservableObject {
     }
 
     /// A new request: the canvas follows the growing frame again.
-    func beginRequest() { request = UUID(); userScrolled = false; selection = []; showingBefore = false }
+    func beginRequest() { request = UUID(); userScrolled = false; selection = []; showingBefore = false; matchShown = false }
 
     /// The request now running, for the once-per-request rule.
     private(set) var request = UUID()
@@ -183,13 +228,43 @@ final class DesignModel: ObservableObject {
         return URL(string: pages.address(of: path) + "?v=\(revisions[path] ?? 0)")
     }
 
-    var frames: [DesignFrame] {
-        let visible = state.frames.filter { $0.variantOf == nil }
-        switch segment {
-        case DesignWords.desktop: return visible.filter { !$0.isPhone }
-        case DesignWords.phone: return visible.filter(\.isPhone)
-        default: return visible
-        }
+    var frames: [DesignFrame] { state.frames.filter { $0.variantOf == nil } }
+
+    /// By size and By page show, rather than Flow, a focused frame or variants.
+    var onBoard: Bool { !flow && focus == nil && variantsOf == nil }
+
+    // The canvas reads every frame's links, so its content and layout are kept until what they are made from changes.
+    private struct ContentKey: Equatable {
+        var workspace: String, root: String, frames: [DesignFrame], revisions: [String: Int]
+        var drafting: [DesignBoard.Drafting], drawing: Set<String>, generating: Bool
+    }
+    private struct LayoutKey: Equatable { var cards: [DesignBoard.Card], view: DesignBoard.View, size: CGSize, zoom: Double? }
+    private var keptContent: (key: ContentKey, value: DesignBoard.Content)?
+    private var keptLayout: (key: LayoutKey, value: DesignBoard.Layout)?
+
+    /// The canvas's frames, cards, reserved places and links.
+    func content(generating: Bool) -> DesignBoard.Content {
+        let key = ContentKey(workspace: workspace, root: state.root, frames: state.frames, revisions: revisions,
+                             drafting: DesignBoard.drafting(drafts, state: state), drawing: Set(drafts.keys), generating: generating)
+        if let kept = keptContent, kept.key == key { return kept.value }
+        guard let project = try? Workspace(path: workspace) else { return DesignBoard.Content() }
+        let made = DesignBoard.content(state, workspace: project, drafting: key.drafting, drawing: key.drawing, generating: generating)
+        keptContent = (key, made)
+        return made
+    }
+
+    func layout(_ cards: [DesignBoard.Card], in size: CGSize) -> DesignBoard.Layout {
+        let key = LayoutKey(cards: cards, view: view, size: size, zoom: cardSize)
+        if let kept = keptLayout, kept.key == key { return kept.value }
+        let made = DesignBoard.layout(cards, view: view, width: Double(size.width), height: Double(size.height), zoom: cardSize)
+        keptLayout = (key, made)
+        return made
+    }
+
+    static let cardSizes = 60.0...190.0
+    /// Makes the cards larger or smaller, from the size they show at now.
+    func resizeCards(by factor: Double) {
+        cardSize = min(Self.cardSizes.upperBound, max(Self.cardSizes.lowerBound, (cardSize ?? keptLayout?.value.zoom ?? 100) * factor))
     }
 
     var focused: DesignFrame? { focus.flatMap(state.frame) }
@@ -203,6 +278,7 @@ final class DesignModel: ObservableObject {
         focus = frame.flatMap { state.frame($0)?.path ?? state.find($0)?.path }
         tool = "none"; knobValues = [:]; picking = nil; variantsOf = nil; preset = nil
         selection = []; showingBefore = false; historyFile = nil; historyNow = false; erasing = false
+        unstretch()
     }
 
     /// The frames the drafts are drawing, newest last, and whether any is being drawn (the tab's dot).
@@ -238,6 +314,7 @@ final class DesignModel: ObservableObject {
     func use(tool name: String) {
         tool = tool == name ? "none" : name
         picking = nil
+        unstretch()
         focusedView?.run(DesignFrameScript.use(tool))
     }
 
@@ -249,6 +326,140 @@ final class DesignModel: ObservableObject {
     func resetKnobs() {
         for knob in knobs() where knobValues[knob.id] != nil { focusedView?.run(DesignFrameScript.reset(knob.variable)) }
         knobValues = [:]
+    }
+
+    // MARK: Look (design-canvas.md §6)
+
+    private func readLook(_ project: Workspace) {
+        cards = DesignBoard.cards(state.frames, root: state.root, start: DesignPlay.start(state)?.path)
+        parts = parts.filter { state.frame($0.key) != nil }
+        look = DesignLook.of(state, workspace: project, drafting: Set(drafts.keys))
+        if lookOpen {
+            if look?.any != true { closeLook() } else if tuning.state.changed { showLook(wave: false) }
+        }
+        readMatch()
+    }
+
+    /// The token values the look gives the pages now.
+    private var lookValues: [DesignLook.Value] { tuning.before ? [] : look?.changes(tuning.state) ?? [] }
+
+    func openLook() {
+        guard look?.any == true else { return }
+        if knobsShown { resetKnobs(); knobsShown = false }
+        lookOpen = true
+    }
+
+    /// Without Keep, the pages go back to what the files say.
+    func closeLook() {
+        lookOpen = false; lookPart = nil; tuning.before = false
+        if tuning.state.changed { setLook(DesignLookState(), wave: true) }
+    }
+
+    func setLook(_ next: DesignLookState, wave: Bool) {
+        tuning.state = next
+        showLook(wave: wave)
+    }
+
+    func shuffleLook() {
+        guard let look, !look.colours.isEmpty else { return }
+        setLook(look.shuffled(tuning.state), wave: true)
+    }
+
+    func holdBefore(_ on: Bool) {
+        guard tuning.before != on else { return }
+        tuning.before = on
+        showLook(wave: false)
+    }
+
+    /// Kept: the pages hold the values they show until they load again with the file's own.
+    func lookKept() {
+        waves += 1
+        for host in hosts.allObjects { host.web.look = [] }
+        tuning.state = DesignLookState(); tuning.before = false
+        lookOpen = false; lookPart = nil
+    }
+
+    /// A frame's view that follows the look, from when it is made.
+    func follow(_ host: FrameHost) {
+        host.web.look = lookValues
+        hosts.add(host)
+    }
+
+    /// Gives every page the look's values: at once, or from the middle of the canvas outwards.
+    private func showLook(wave: Bool) {
+        waves += 1
+        let mine = waves, values = lookValues
+        let spread = wave && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for host in hosts.allObjects {
+            host.web.look = values
+            guard spread else { host.web.showLook(ease: false); continue }
+            let delay = DesignLook.waveDelay(host.fromMiddle.x, host.fromMiddle.y)
+            Task { [weak self, weak host] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self, let host, self.waves == mine else { return }
+                host.web.showLook(ease: true)
+            }
+        }
+    }
+
+    // MARK: Match (§7)
+
+    /// A page on the canvas says what its parts measure.
+    func measured(_ path: String, _ found: DesignParts) {
+        guard parts[path] != found, state.frame(path) != nil else { return }
+        parts[path] = found
+        readMatch()
+    }
+
+    private func readMatch() {
+        let ready = DesignMatch.ready(cards, parts: parts)
+        var found: [DesignMatch.Finding] = []
+        if ready, let project = try? Workspace(path: workspace) { found = DesignMatch.of(state, workspace: project, cards: cards, parts: parts, look: look) }
+        if matchReady != ready { matchReady = ready }
+        if findings != found { findings = found }
+        if found.isEmpty, matchShown { matchShown = false }
+    }
+
+    /// The pages in the Match list, outlined on the canvas while it is open.
+    var odd: Set<String> { matchShown ? Set(findings.flatMap(\.odd)) : [] }
+
+    func leave(_ finding: DesignMatch.Finding) throws {
+        try DesignMatch.leaveIt(Workspace(path: workspace), key: finding.key)
+        readMatch()
+    }
+
+    // MARK: Stretch (§8)
+
+    /// The handle: a page of a size, open with no tool, no version and no preview of a run's text over it.
+    func stretches(_ frame: DesignFrame) -> Bool {
+        tool == "none" && !historyShown && variantsOf == nil && trail == nil && drafts[frame.path] == nil
+            && DesignStretch.stretches(cards.first { $0.path == frame.path }, frame)
+    }
+
+    func setStretch(_ wanted: Double) {
+        guard let own = focused?.width else { return }
+        let width = DesignStretch.width(wanted, own: own)
+        if preset != nil { preset = nil }
+        let next: Int? = width == own ? nil : width
+        guard stretch != next else { return }
+        stretch = next
+        pageOver = 0
+    }
+
+    /// The page at its own width again.
+    func unstretch() {
+        if stretch != nil { stretch = nil }
+        if heldScale != nil { heldScale = nil }
+        if gripFocused { gripFocused = false }
+        pageOver = 0
+    }
+
+    /// An open frame as it is shown: at the handle's width, a size from the menu, or its own.
+    func shown(_ own: DesignFrame) -> DesignFrame {
+        var frame = own
+        frame.width = stretch ?? preset?.width ?? own.width
+        frame.height = preset?.height ?? own.height
+        return frame
     }
 
     /// The knobs changed and not kept, with their values.
@@ -339,6 +550,48 @@ extension AppModel {
         } catch { notice = describe(error) }
     }
 
+    /// Keep on Look: every value goes into tokens.css as one change of the user's, and the model is told (design-canvas.md §6).
+    func keepDesignLook() {
+        guard !designBusy(), var current = session, let look = design.look, let file = design.state.system?.tokensFile,
+              let workspace = try? Workspace(path: current.workspace) else { return }
+        let values = look.changes(design.tuning.state)
+        guard !values.isEmpty else { return }
+        do {
+            let kept = try DesignRecord.keepLook(&current, workspace: workspace, file: file, values: values)
+            guard kept > 0 else { design.closeLook(); return }
+            design.lookKept()
+            save(current)
+            reviewRevision += 1
+            design.saved = nil
+            design.note = DesignLook.kept(kept, file: (file as NSString).lastPathComponent)
+        } catch { notice = describe(error) }
+    }
+
+    /// Use 72 px on a finding: the other pages' titles take the token, as the user's change (design-canvas.md §7).
+    func useDesignMatch(_ use: DesignMatch.Use) {
+        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        do {
+            try DesignRecord.useTitle(&current, workspace: workspace, use: use)
+            save(current)
+            reviewRevision += 1
+            design.matchShown = false
+            design.saved = nil
+            design.note = DesignMatch.matched(use.px, pages: use.paths.count)
+        } catch { notice = describe(error) }
+    }
+
+    /// Ask Mason to match: the finding goes into the message box, for the user to send.
+    func askToMatch(_ finding: DesignMatch.Finding) {
+        design.matchShown = false
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = typed.isEmpty ? finding.request : draft.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression) + "\n" + finding.request
+        focusComposer += 1
+    }
+
+    func leaveDesignMatch(_ finding: DesignMatch.Finding) {
+        do { try design.leave(finding) } catch { notice = describe(error) }
+    }
+
     /// Open in Design on a reply's ```html block: written as a new frame, recorded, and focused.
     func openInlineHTML(_ block: DesignInline.Block) {
         guard !designBusy(), var current = session,let workspace = try? Workspace(path: current.workspace) else { return }
@@ -380,6 +633,16 @@ extension AppModel {
     func buildDesign(_ frame: DesignFrame) {
         designBuilding = true
         draft = DesignWords.buildRequest(frame.name)
+        send()
+    }
+
+    /// Draw the other N, or one page's empty place: one request for the pages that lack a size (design-canvas.md §5).
+    func drawMissing(_ size: String, page: String? = nil) {
+        guard !running, let session else { return }
+        let cards = design.content(generating: DesignChecks.generating(session)).cards
+        let lacking = DesignBoard.missing(cards, size: size).filter { page == nil || $0.page == page }
+        guard let request = DesignBoard.drawRequest(cards, size: size, pages: lacking) else { return }
+        draft = request
         send()
     }
 

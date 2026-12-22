@@ -39,7 +39,7 @@ public sealed partial class MainWindow
         public required Func<string, (FrameworkElement, FlyoutBase)?> CommentPopover { get; init; }
         public required Func<Task<(FrameworkElement View, byte[] Png)?>> Picture { get; init; }
         /// <summary>Controls that float over the canvas (the Draw tools): a screen picture draws them after the canvas.</summary>
-        public required FrameworkElement Floating { get; init; }
+        public required Func<FrameworkElement> Floating { get; init; }
         public required Action<bool> OpenKnobs { get; init; }
         public required Action<string> Mode { get; init; }
         /// <summary>design-live.md §8: ▶ Play in the tab row, left of Export.</summary>
@@ -53,6 +53,12 @@ public sealed partial class MainWindow
         /// <summary>§5, §7, §8 for review captures: open History, choose a draw tool, open Play.</summary>
         public required Action<bool> History { get; init; }
         public required Action<bool> Flow { get; init; }
+        /// <summary>Shows By size ("size") or By page ("page").</summary>
+        public required Action<string> Arrange { get; init; }
+        /// <summary>design-canvas.md §6 to §8 for review captures: Look with a shuffle, the Match list, and a page at a width.</summary>
+        public required Action<bool> LookOpen { get; init; }
+        public required Func<(FrameworkElement, FlyoutBase)?> MatchOpen { get; init; }
+        public required Action<int> Stretch { get; init; }
         public required Action<string?> PlayFrom { get; init; }
         /// <summary>§3 for review captures: select an element of the focused frame by tag and index.</summary>
         public required Action<string, int> Pick { get; init; }
@@ -77,6 +83,8 @@ public sealed partial class MainWindow
     {
         /// <summary>run-fixes.md §6: Start a design sets the request box to "Design " with the cursor after it.</summary>
         public Action StartDesign { get; init; } = () => { };
+        /// <summary>design-canvas.md §7: adds a line to the message box, for the user to send.</summary>
+        public Action<string> AddToMessage { get; init; } = _ => { };
     }
 
     DesignPanel BuildDesignPanel(DesignHost host)
@@ -88,16 +96,17 @@ public sealed partial class MainWindow
         view.RowDefinitions.Add(new() { Height = GridLength.Auto });
 
         // ── the second row: filter or back, the tools, the zoom ─────────────────────────────────────────────────
-        var segments = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
-        var track = new Border { Child = segments, Style = Token("MasonSegmentTrack"), Height = 28, Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(track, "Frame size");
         var views = new StackPanel { Orientation = Orientation.Horizontal };
         var viewTrack = new Border { Child = views, Style = Token("MasonSegmentTrack"), Height = 28, Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(viewTrack, "Canvas view");
         var back = new Button { Content = Words.Back, Style = Token("MasonQuietButton"), Height = 28, Padding = new Thickness(8, 0, 8, 0), FontSize = 12.5 };
         AutomationProperties.SetName(back, "Back to all frames");
         var focusName = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        var left = Row(viewTrack, track, back, focusName); left.Spacing = 8; left.VerticalAlignment = VerticalAlignment.Center;
+        // design-canvas.md §8: the sizes of the open page.
+        var sizes = new StackPanel { Orientation = Orientation.Horizontal };
+        var sizeTrack = new Border { Child = sizes, Style = Token("MasonSegmentTrack"), Height = 28, Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(sizeTrack, "Page size");
+        var left = Row(viewTrack, back, focusName, sizeTrack); left.Spacing = 8; left.VerticalAlignment = VerticalAlignment.Center;
         // The tools are buttons with the segmented control's selected look while active (board B).
         Button Tool(string label) { var t = new Button { Content = label, Style = Token("MasonQuietButton"), Height = 28, FontSize = 12.5, Padding = new Thickness(10, 0, 10, 0) }; AutomationProperties.SetName(t, label); return t; }
         // design-live.md (boards I, M, K): Select · Comment · Edit text · Draw · Knobs · Variants, History at the right.
@@ -120,8 +129,27 @@ public sealed partial class MainWindow
         second.Children.Add(left); Grid.SetColumn(tools, 1); second.Children.Add(tools);
         var rightTools = Row(helpers, historyToggle); rightTools.Spacing = 8; rightTools.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(rightTools, 3); second.Children.Add(rightTools); Grid.SetColumn(zoom, 4); second.Children.Add(zoom);
-        var secondRow = new Border { Child = second, Height = 44, Style = Token("MasonCardSection"), BorderThickness = new Thickness(0, 0, 0, 1) };
+        // design-canvas.md §2: By size and By page have a card size instead of a zoom; the canvas says which size it chose.
+        var cardSize = new Slider { Minimum = 60, Maximum = 190, StepFrequency = 2, Width = 96, VerticalAlignment = VerticalAlignment.Center, IsThumbToolTipEnabled = false, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 6, 0) };
+        AutomationProperties.SetName(cardSize, CodeDesignBoard.CardSize); ToolTipService.SetToolTip(cardSize, CodeDesignBoard.CardSize);
+        bool cardSizeShown = false;
+        cardSize.ValueChanged += (_, e) => { if (!cardSizeShown) Post(new { cardSize = e.NewValue }); };
+        Grid.SetColumn(cardSize, 4); second.Children.Add(cardSize);
+        // design-canvas.md §6 and §7: Match beside the card size, and Look at the end of the row.
+        var match = Tool(DesignMatch.AllMatch); match.Visibility = Visibility.Collapsed; rightTools.Children.Insert(1, match);
+        var lookToggle = Tool(DesignLook.Name); lookToggle.Visibility = Visibility.Collapsed;
+        second.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); Grid.SetColumn(lookToggle, 5); second.Children.Add(lookToggle);
+        second.RowDefinitions.Add(new() { Height = new GridLength(43) }); second.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        var secondRow = new Border { Child = second, MinHeight = 44, Style = Token("MasonCardSection"), BorderThickness = new Thickness(0, 0, 0, 1) };
         view.Children.Add(secondRow);
+        // The open page's tools take a line of their own when the tab is too narrow for one.
+        void ArrangeTools()
+        {
+            bool below = tools.Children.OfType<Button>().Count(b => b.Visibility == Visibility.Visible) > 1 && second.ActualWidth > 0 && second.ActualWidth < 960;
+            Grid.SetRow(tools, below ? 1 : 0); Grid.SetColumn(tools, below ? 0 : 1); Grid.SetColumnSpan(tools, below ? 6 : 1);
+            tools.Margin = below ? new Thickness(-8, 0, 0, 8) : new Thickness(0);
+        }
+        second.SizeChanged += (_, _) => ArrangeTools();
 
         // ── the canvas, the knobs column and the empty state ──────────────────────────────────────────────────
         var body = new Grid();
@@ -200,7 +228,9 @@ public sealed partial class MainWindow
         showInFolder.Visibility = Visibility.Collapsed; showInFolder.Padding = new Thickness(0); showInFolder.FontSize = 12;
         // §7, board M: the Draw tools sit above the frame at its left while Draw is on; the hint row explains Draw.
         var drawHost = new ContentControl { VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(16, 12, 16, 0), Visibility = Visibility.Collapsed };
-        Grid.SetRow(drawHost, 1); body.Children.Add(drawHost);
+        // What floats over the canvas. Empty parts let the pointer through to it.
+        var floating = new Grid(); floating.Children.Add(drawHost);
+        Grid.SetRow(floating, 1); body.Children.Add(floating);
         var hintLine = Row(hint, showInFolder); hintLine.Spacing = 10; hintLine.VerticalAlignment = VerticalAlignment.Center;
         var foot = new Border { Child = hintLine, Style = Token("MasonCardSection"), Height = 36, Padding = new Thickness(14, 0, 14, 0) };
         Grid.SetRow(foot, 2); view.Children.Add(foot);
@@ -218,7 +248,7 @@ public sealed partial class MainWindow
         CodeSession? shown = null;
         bool flow = false;
         string? source = null;
-        string filter = "all", mode = "", drawTool = "pen";
+        string canvasView = "size", mode = "", drawTool = "pen";
         // §3 the selected elements of the focused frame; §5 the version History shows (null: now) and Before/After;
         // §8 whether Play is open; §2/§4 the Compare view and the review list over the canvas.
         var selected = new List<DesignSelected>();
@@ -235,6 +265,11 @@ public sealed partial class MainWindow
         var drawingShown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingKnobs = new Dictionary<string, (DesignKnob Knob, string Value)>(StringComparer.Ordinal);
         string? framesKey = null;
+        // design-canvas.md §6 and §7: the look being tried, the system it changes, what each page's parts measure, and the findings.
+        bool lookOpen = false; DesignLook? look = null; string? lookKey = null; LookBar lookBar = null!;
+        var parts = new Dictionary<string, DesignParts>(StringComparer.Ordinal);
+        IReadOnlyList<DesignMatchFinding> findings = [];
+        var matchFlyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
 
         void Post(object message)
         {
@@ -246,16 +281,10 @@ public sealed partial class MainWindow
         int Origin(string path) { if (!origins.TryGetValue(path, out var n)) origins[path] = n = origins.Count + 1; return n; }
 
         // Frames on disk plus any frame still being written for the first time.
-        IReadOnlyList<DesignFrame> Frames()
-        {
-            var state = panel.State;
-            if (state == null) return [];
-            var list = state.Frames.ToList();
-            foreach (var (path, partial) in state.Drawing)
-                if (state.Frame(path) == null && CodeDesign.IsFrame(path, state.Folder ?? CodeDesign.Folder))
-                    list.Add(CodeDesign.Describe(path, state.Folder ?? CodeDesign.Folder, partial));
-            return list;
-        }
+        IReadOnlyList<DesignFrame> Frames() => panel.State is { } state ? CodeDesignBoard.Frames(state) : [];
+        // design-canvas.md §1 and §4: the cards in canvas order, with the places a run has promised.
+        IReadOnlyList<DesignCard> Cards() => panel.State is { } state
+            ? CodeDesignBoard.Cards(Frames(), state.Folder ?? CodeDesign.Folder, DesignLinks.Start(state)?.Path, CodeDesignBoard.Places(state)) : [];
         string? VariantsOf()
         {
             var focus = FocusedFrame()?.Path ?? Focused();
@@ -288,10 +317,12 @@ public sealed partial class MainWindow
         {
             var frames = Frames();
             var list = frames.Select(f => new { path = f.Path, name = f.Name, w = f.Width, h = f.Height, kind = f.Kind, deck = f.Deck, variantOf = f.VariantOf, origin = CodeDesignCanvas.FrameOrigin(Origin(f.Path)) }).ToArray();
-            var key = JsonSerializer.Serialize(list) + "|" + Focused() + "|" + VariantsOf();
+            var cards = Cards().Select(c => new { path = c.Path, w = c.Width, h = c.Height, group = c.Group, unit = c.Unit, page = c.Page, size = c.Size, title = c.Title, waiting = c.Waiting }).ToArray();
+            bool busy = host.Busy();
+            var key = JsonSerializer.Serialize(list) + JsonSerializer.Serialize(cards) + busy + "|" + Focused() + "|" + VariantsOf();
             if (key == framesKey && !fit) return;
             framesKey = key;
-            Post(new { frames = list, flow, source, filter, focus = Focused(), variantsOf = VariantsOf(), fit });
+            Post(new { frames = list, cards, busy, view = canvasView, flow, source, focus = Focused(), variantsOf = VariantsOf(), fit });
         }
         // §0: each frame being drawn with its caption, "Drawing home.html · 212 lines".
         void SendDrawing()
@@ -358,7 +389,7 @@ public sealed partial class MainWindow
             flow = useFlow;
             source = from;
             RenderRows();
-            Post(new { flow, source, filter });
+            Post(new { flow, source, view = canvasView });
         }
         void RenderRows()
         {
@@ -366,26 +397,23 @@ public sealed partial class MainWindow
             var focus = FocusedFrame();
             string? variantsOf = VariantsOf();
             views.Children.Clear();
-            foreach (var name in new[] { "Pages", "Flow" })
+            foreach (var (name, kind) in new[] { (CodeDesignBoard.BySize, "size"), (CodeDesignBoard.ByPage, "page"), (CodeDesignBoard.Flow, "flow") })
             {
-                bool isFlow = name == "Flow", active = flow == isFlow;
+                bool isFlow = kind == "flow", active = isFlow ? flow : !flow && canvasView == kind;
                 var item = new Button { Content = name, Style = Token(active ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, Padding = new Thickness(12, 0, 12, 0), FontSize = 12 };
                 AutomationProperties.SetName(item, name + (active ? ", selected" : ""));
-                item.Click += (_, _) => SetView(isFlow);
+                item.Click += (_, _) => { if (!isFlow) canvasView = kind; SetView(isFlow); };
                 views.Children.Add(item);
             }
-            segments.Children.Clear();
-            foreach (var (label, value) in new[] { ("All", "all"), (Words.Desktop, "desktop"), (Words.Phone, "phone") })
-            {
-                bool on = filter == value;
-                var segment = new Button { Content = label, Style = Token(on ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, FontSize = 12, Padding = new Thickness(10, 0, 10, 0) };
-                AutomationProperties.SetName(segment, label + (on ? ", selected" : ""));
-                var v = value; segment.Click += (_, _) => { filter = v; SetView(flow); };
-                segments.Children.Add(segment);
-            }
             bool focused = Focused() != null;
-            viewTrack.Visibility = track.Visibility = focused ? Visibility.Collapsed : Visibility.Visible;
-            back.Content = flow ? "‹ Flow" : "‹ Pages";
+            viewTrack.Visibility = focused ? Visibility.Collapsed : Visibility.Visible;
+            bool onBoard = !focused && !flow; int frameCount = Frames().Count;
+            zoom.Visibility = onBoard ? Visibility.Collapsed : Visibility.Visible;
+            cardSize.Visibility = onBoard && Frames().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            RenderSizes(); RenderMatch(); ArrangeTools();
+            lookToggle.Visibility = look is { Any: true } && frameCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+            Look(lookToggle, lookOpen); lookBar.Busy(host.Busy());
+            back.Content = "‹ " + (flow ? CodeDesignBoard.Flow : canvasView == "page" ? CodeDesignBoard.ByPage : CodeDesignBoard.BySize);
             foreach (var editTool in new[] { select, comment, editText, draw, variants })
                 editTool.Visibility = focused ? Visibility.Visible : Visibility.Collapsed;
             back.Visibility = focusName.Visibility = focused ? Visibility.Visible : Visibility.Collapsed;
@@ -421,10 +449,121 @@ public sealed partial class MainWindow
                 : historyOpen && Focused() != null ? Words.HistoryHint
                 : Focused() != null ? Words.FocusHint
                 : flow ? (links ? "Flow · Click a link count to trace that page · F to fit" : state?.DeferMissingLinks == true ? "Flow · Links appear as pages finish" : "No links between these pages")
-                : links && DesignLinks.Start(state!) is { } start ? Words.PlayHint(start.Path)
-                : state?.Checks.Count > 0 ? Words.CheckedHint : Words.CanvasHint);
+                : CodeDesignBoard.Hint);
             hint.Visibility = Visibility.Visible;
             showInFolder.Visibility = saved != null ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // ── design-canvas.md §6 Look ─────────────────────────────────────────────────────────────────────────
+        void ReadLook()
+        {
+            if (panel.State is not { } state) { look = null; return; }
+            look = DesignLook.Of(state);
+            if (look == null || !look.Any) { if (lookOpen) OpenLook(false); }
+            else if (lookOpen) { lookBar.Show(look); if (lookBar.State().Changed) SendLook(false); }
+        }
+        void SendLook(bool wave) { if (look != null) Post(new { look = look.Changes(lookBar.State()).ToDictionary(v => v.Name, v => v.Value), wave }); }
+        void OpenLook(bool open)
+        {
+            if (open && look is not { Any: true }) return;
+            lookOpen = open;
+            if (open) { if (knobsOpen) { knobsOpen = false; pendingKnobs.Clear(); Post(new { reset = 1 }); RenderKnobs(); } lookBar.Show(look!); }
+            else { if (lookBar.State().Changed) Post(new { look = new Dictionary<string, string>(), wave = true }); lookBar.Reset(); }
+            lookBar.View.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            SendCover();
+            RenderRows();
+        }
+        void KeepLook()
+        {
+            if (host.Current() is not { } s || look == null || panel.State?.System?.TokensCss is not { } file) return;
+            var values = look.Changes(lookBar.State());
+            if (values.Count == 0) return;
+            try
+            {
+                CodeDesign.EnsureIdle(s);
+                var before = ReadDesignFile(s.Workspace, file);
+                // The pages keep the values they show until they are read again with the file's own.
+                Post(new { look = new Dictionary<string, string>(), kept = 1 });
+                lookBar.Reset();
+                int kept = CodeDesign.KeepLook(s.Workspace, file, values);
+                host.Note(s, DesignLook.Note(values, file));
+                CodeDesign.Record(host.Store, s, file, before, ReadDesignFile(s.Workspace, file), DesignLook.Kept(kept, Path.GetFileName(file)));
+                host.Say(DesignLook.Kept(kept, Path.GetFileName(file)));
+                OpenLook(false); host.Changed();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
+        }
+        lookBar = BuildLookBar(wave => SendLook(wave), on => Post(new { before = on }), () => KeepLook());
+        floating.Children.Add(lookBar.View);
+        // The canvas keeps what it shows clear of the bar.
+        void SendCover() => Post(new { looking = lookOpen ? Math.Round(lookBar.View.ActualHeight + 16) : 0 });
+        lookBar.View.SizeChanged += (_, _) => { if (lookOpen) SendCover(); };
+        lookToggle.Click += (_, _) => OpenLook(!lookOpen);
+
+        // ── §7 Match ─────────────────────────────────────────────────────────────────────────────────────────
+        void ReadMatch()
+        {
+            var cards = Cards();
+            findings = panel.State is { } state && !host.Busy() ? DesignMatch.Of(state, cards, parts, look) : [];
+            RenderMatch();
+        }
+        void RenderMatch()
+        {
+            // Said once every page that can be compared has been measured.
+            var groups = Cards().Where(c => c.Size != null && !c.Waiting).GroupBy(c => c.Group).Where(g => g.Count() > 1).ToArray();
+            bool ready = groups.Length > 0 && groups.All(g => g.All(c => parts.ContainsKey(c.Path)));
+            match.Visibility = ready && Focused() == null && !flow && !host.Busy() ? Visibility.Visible : Visibility.Collapsed;
+            match.Content = findings.Count > 0 ? DesignMatch.Count(findings.Count) : DesignMatch.AllMatch;
+            match.IsHitTestVisible = match.IsTabStop = findings.Count > 0;
+            match.Style = Token("MasonQuietButton");
+            if (findings.Count > 0) match.Foreground = new SolidColorBrush(ThemePalette.Caution(view.ActualTheme == ElementTheme.Dark)); else match.ClearValue(Control.ForegroundProperty);
+            AutomationProperties.SetName(match, (string)match.Content);
+            if (matchFlyout.IsOpen) { if (findings.Count == 0) matchFlyout.Hide(); else FillMatch(); }
+        }
+        void FillMatch()
+        {
+            matchFlyout.Content = MatchList(findings, host.Busy(), UseMatch, f => { matchFlyout.Hide(); host.AddToMessage(f.Request); },
+                f => { if (shown == null) return; try { DesignMatch.LeaveIt(shown.Workspace, f.Key); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); } ReadMatch(); });
+            Post(new { odd = findings.SelectMany(f => f.Odd).Distinct().ToArray() });
+        }
+        void UseMatch(DesignMatchFinding finding, DesignMatchUse use)
+        {
+            if (host.Current() is not { } s) return;
+            try
+            {
+                CodeDesign.EnsureIdle(s);
+                foreach (var path in use.Paths)
+                {
+                    if (ReadDesignFile(s.Workspace, path) is not { } before) continue;
+                    var after = DesignMatch.UseTitle(before, use.Token);
+                    if (after == before) continue;
+                    CodeDesign.WriteFrame(s.Workspace, path, after);
+                    CodeDesign.Record(host.Store, s, path, before, after, "Matched the title size");
+                }
+                host.Note(s, DesignMatch.Matched(use.Px, use.Paths.Count) + " " + string.Join(", ", use.Paths) + " now use " + use.Token + ".");
+                host.Say(DesignMatch.Matched(use.Px, use.Paths.Count));
+                matchFlyout.Hide(); host.Changed();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or InvalidDataException) { host.Say(e.Message); }
+        }
+        match.Click += (_, _) => { if (findings.Count == 0) return; FillMatch(); matchFlyout.ShowAt(match); };
+        matchFlyout.Closed += (_, _) => Post(new { odd = Array.Empty<string>() });
+
+        // ── §8 the sizes of the open page ────────────────────────────────────────────────────────────────────
+        void RenderSizes()
+        {
+            sizes.Children.Clear();
+            var cards = Cards(); var card = cards.FirstOrDefault(c => c.Path == FocusedFrame()?.Path);
+            var same = card?.Page == null || VariantsOf() != null ? [] : cards.Where(c => c.Page == card.Page && c.Size != null && !c.Waiting).ToArray();
+            sizeTrack.Visibility = same.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (same.Length > 1) foreach (var c in same)
+            {
+                bool on = c.Path == card!.Path;
+                var item = new Button { Content = c.Size, Style = Token(on ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, Padding = new Thickness(10, 0, 10, 0), FontSize = 12 };
+                AutomationProperties.SetName(item, c.Size + (on ? ", selected" : ""));
+                item.Click += (_, _) => { if (!on) Focus(c.Path); };
+                sizes.Children.Add(item);
+            }
         }
 
         // ── the knobs column ─────────────────────────────────────────────────────────────────────────────────
@@ -483,7 +622,7 @@ public sealed partial class MainWindow
                 knobRows.Children.Add(row);
             }
         }
-        knobsToggle.Click += (_, _) => { knobsOpen = !knobsOpen; Look(knobsToggle, knobsOpen); RenderKnobs(); };
+        knobsToggle.Click += (_, _) => { if (lookOpen) OpenLook(false); knobsOpen = !knobsOpen; Look(knobsToggle, knobsOpen); RenderKnobs(); };
         knobReset.Click += (_, _) => { pendingKnobs.Clear(); Post(new { reset = 1 }); RenderKnobs(); };
         knobKeep.Click += (_, _) =>
         {
@@ -877,9 +1016,28 @@ public sealed partial class MainWindow
                     string S(string name) => m.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
                     bool Has(string name) => m.TryGetProperty(name, out var present);
                     double D(string name) => m.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : 0;
-                    if (Has("ready")) { ready = true; framesKey = null; SendTheme(); SendFrames(fit: true); SendDrawing(); SendPatches();SendPins(); SendMode(); SendChecks(); SendLinks(); SendMarks(); SendAdjust(); SendHistory(); return; }
+                    if (Has("ready")) { ready = true; framesKey = null; SendTheme(); Post(new { gripWord = DesignMatch.Stretch }); SendFrames(fit: true); SendDrawing(); SendPatches();SendPins(); SendMode(); SendChecks(); SendLinks(); SendMarks(); SendAdjust(); SendHistory(); return; }
                     // design-live.md §1: a caption's issues; §3: the elements Select picked; §7: the marks drawn;
                     // §5: a version chosen in the strip; §8: Play left; S and D from the canvas; Esc from a frame.
+                    // design-canvas.md §6 and §7: Space while Look is open, and what a page's parts measure.
+                    if (Has("shuffle")) { if (lookOpen) lookBar.Shuffle(); return; }
+                    if (Has("closeLook")) { OpenLook(false); return; }
+                    if (Has("parts"))
+                    {
+                        double? N(string name) => m.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : null;
+                        parts[S("parts")] = new(N("title"), N("header"), (int)D("headerLinks"), N("footer"), (int)D("footerLinks"), N("button"));
+                        ReadMatch(); return;
+                    }
+                    if (Has("cardSize")) { cardSizeShown = true; cardSize.Value = D("cardSize"); cardSizeShown = false; return; }
+                    // design-canvas.md §5: draw every page that lacks this size, or the one whose empty slot was clicked.
+                    if (Has("drawMissing"))
+                    {
+                        if (host.Busy()) return;
+                        var cards = Cards(); var size = S("drawMissing"); var lacking = CodeDesignBoard.Missing(cards, size);
+                        if (Has("page")) lacking = lacking.Where(c => c.Page == S("page")).ToArray();
+                        if (lacking.Count > 0) host.SendRequest(CodeDesignBoard.DrawRequest(cards, size, lacking));
+                        return;
+                    }
                     if (Has("flowFrom") && panel.State?.Frame(S("flowFrom")) is { } from) { SetView(true, from.Path); return; }
                     if (Has("issues"))
                     {
@@ -983,6 +1141,10 @@ public sealed partial class MainWindow
             // A token file or anything a frame links (css, pictures) redraws every frame.
             if (reload.Any(p => panel.State.Frame(p) == null)) reload = reload.Concat(panel.State.Frames.Select(f => f.Path)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (reload.Count > 0) Post(new { reload });
+            // Look and Match follow the files; a caption's change does not reread them.
+            var files = string.Join("|", panel.State.Frames.Select(f => f.Path)) + "|" + panel.State.System?.TokensCss;
+            if (reload.Count > 0 || files != lookKey) { lookKey = files; ReadLook(); foreach (var gone in parts.Keys.Where(p => panel.State.Frame(p) == null).ToArray()) parts.Remove(gone); }
+            ReadMatch();
             drawingShown.Clear(); foreach (var p in drawing.Keys) drawingShown.Add(p);
             SendDrawing(); SendPins(); SendChecks(); SendLinks(); SendMarks(); SendAdjust();
             if (historyOpen && (paths == null || paths.Any(p => p.Equals(Focused(), StringComparison.OrdinalIgnoreCase)))) SendHistory();
@@ -995,9 +1157,9 @@ public sealed partial class MainWindow
 
         void Show(CodeSession? next)
         {
-            bool other = !ReferenceEquals(shown, next) || shown?.Workspace != next?.Workspace;
+            bool other = !ReferenceEquals(shown, next) || shown?.Workspace != next?.Workspace, project = shown?.Workspace != next?.Workspace;
             shown = next;
-            if (other) { flow = false; source = null; filter = "all"; origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
+            if (other) { if (lookOpen) OpenLook(false); if (project) { parts.Clear(); Post(new { project = 1 }); } findings = []; look = null; lookKey = null; flow = false; source = null; canvasView = "size"; Post(new { cardSize = (object?)null }); origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
             Reload(null);
             if (other) { framesKey = null; SendFrames(fit: true); }
         }
@@ -1026,7 +1188,7 @@ public sealed partial class MainWindow
             Compare = (frame, page) => _ = OpenCompare(frame, page),
             OpenReview = () => { reviewOpen = panel.State?.Proposal != null; RenderReview(); },
             History = open => { historyOpen = open; shownVersion = null; versionNow = false; if (open && Focused() is { } f && shown != null) shownVersion = DesignVersions.List(shown.Workspace, f).Skip(1).FirstOrDefault()?.File; SendHistory(); RenderRows(); },
-            Flow = enabled => SetView(enabled), PlayFrom = PlayFrom,
+            Flow = enabled => SetView(enabled), Arrange = kind => { canvasView = kind; SetView(false); }, PlayFrom = PlayFrom,
             Pick = (tag, index) => { if (Focused() is { } f) Post(new { pickTag = new { frame = f, tag, index } }); },
             CompareOpen = () => compareView.View.Visibility == Visibility.Visible,
             CommentPopover = description => Focused() is { } f ? Popover(f, "header > h1", "", description, 120, 64, 240, 220) : null,
@@ -1041,7 +1203,10 @@ public sealed partial class MainWindow
                 using (var reader = new Windows.Storage.Streams.DataReader(stream)) { await reader.LoadAsync((uint)stream.Size); reader.ReadBytes(bytes); reader.DetachStream(); }
                 return (canvas, bytes);
             },
-            Floating = drawHost
+            Floating = () => lookOpen ? lookBar.View : drawHost,
+            LookOpen = open => { OpenLook(open); if (open) lookBar.Shuffle(); },
+            MatchOpen = () => { if (findings.Count == 0) return null; FillMatch(); matchFlyout.ShowAt(match); return ((FrameworkElement)matchFlyout.Content, matchFlyout); },
+            Stretch = width => Post(new { stretch = width })
         };
         RenderRows();
         return panel;

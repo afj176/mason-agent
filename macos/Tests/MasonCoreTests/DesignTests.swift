@@ -49,7 +49,6 @@ final class DesignTests: XCTestCase {
                        "old/, assets/ and ds*/ are left out, and the frames are sorted by path")
         XCTAssertEqual(state.frame("design/home.html")?.size, "1440×900")
         XCTAssertEqual(state.frame("design/phone.html")?.size, "390×844", "the meta tag's attributes may come in either order")
-        XCTAssertEqual(state.frame("design/phone.html")?.isPhone, true)
         XCTAssertEqual(state.frame("design/icons/logo.svg")?.size, "64×48", "an SVG's viewBox")
         XCTAssertEqual(state.frame("design/icons/badge.svg")?.size, "32×20", "else its width and height")
         XCTAssertEqual(state.frame("design/icons/logo.svg")?.kind, .svg)
@@ -231,6 +230,9 @@ final class DesignTests: XCTestCase {
         // design-live.md §1, §6, §8: the verdict, real links, and the questions Start a design answered.
         XCTAssertTrue(design.contains("pass verdict to view_design"))
         XCTAssertTrue(design.contains("Link screens with real links"))
+        // design-canvas.md §5: what a frame is, another size of a page, and no refreshing.
+        XCTAssertTrue(design.contains("also say what it is with <meta name=\"mason:kind\" content=\"Poster\">. Name another size of a page after it: mobile-home.html is home.html on a phone."))
+        XCTAssertTrue(design.contains("The Design tab redraws by itself when a file changes: never ask the user to refresh it."))
         XCTAssertTrue(design.contains("Declare a knob by putting /* knob: Label, min–max */ after a CSS variable."))
         let system = BuiltinSkills.all.first { $0.name == "design-system" }!.text
         XCTAssertTrue(system.hasPrefix("Make the project's design system from what it already uses."))
@@ -409,12 +411,16 @@ final class DesignTests: XCTestCase {
         let state = DesignState.load(workspace, home: home)
         XCTAssertEqual(DesignCommand.listing(state), """
             design/ · Kiln design system
+            Desktop · 1 of 2 pages
               home.html · 1440×900
-              home.v2.html · 1440×900
-              icons/badge.svg · 32×20
-              icons/logo.svg · 64×48
+            Phone · 1 of 2 pages
               phone.html · 390×844
               pitch/ · 2 slides · 1920×1080
+            Graphics · 2 pieces
+              icons/badge.svg · 32×20
+              icons/logo.svg · 64×48
+            Variants
+              home.v2.html · 1440×900
             """)
         XCTAssertEqual(DesignCommand.parse(""), .list)
         XCTAssertEqual(DesignCommand.parse("open home"), .open("home"))
