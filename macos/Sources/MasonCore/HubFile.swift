@@ -82,7 +82,8 @@ final class HubBytes: NSObject, HeaderBytes, URLSessionDataDelegate, @unchecked 
             problem = why
             throw why
         }
-        return [UInt8](data[Int(offset)..<min(data.count, Int(offset) + max(count, 1 << 20))])
+        // A server may send more than it was asked for: nothing past the limit is handed on.
+        return [UInt8](data[Int(offset)..<min(data.count, Int(cap), Int(offset) + max(count, 1 << 20))])
     }
 
     // MARK: the request

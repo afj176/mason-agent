@@ -322,6 +322,15 @@ final class GgufFileTests: XCTestCase {
         XCTAssertThrowsError(try HubBytes(try XCTUnwrap(URL(string: "https://example.com/a.gguf"))))
     }
 
+    func testNothingPastTheLimitIsReadWhenItAllComesAtOnce() throws {
+        let url = try XCTUnwrap(URL(string: "https://huggingface.co/a/b/resolve/c/d.gguf"))
+        let source = try HubBytes(url, cap: 1000), session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        source.urlSession(session, dataTask: session.dataTask(with: url), didReceive: Data(repeating: 7, count: 5000))
+        XCTAssertEqual(try source.bytes(at: 0, count: 24).count, 1000)
+        XCTAssertThrowsError(try source.bytes(at: 990, count: 20))
+    }
+
     func testAHeaderThatKeepsComingSlowlyIsGivenUp() async throws {
         let long = model(uneven(output: true), more: [("general.description", .text(String(repeating: "x", count: 4 * mb)))]).file()
         let server = try RangeFileServer(content: long, mode: .slow)
