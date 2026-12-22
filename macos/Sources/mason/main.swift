@@ -83,6 +83,10 @@ final class CLI: ModelSelection {
     let lastInterrupt = Box<Date>(.distantPast)
     /// The files the last "/files TEXT" listed, for "/files show N".
     var fileMatches: [String] = []
+    /// What /discover read and listed (DiscoverCLI.swift).
+    lazy var discover = DiscoverShelf(home: home)
+    /// The download /discover get started; it goes on while you work.
+    var getting: BackgroundDownload?
 
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
 
@@ -98,6 +102,11 @@ final class CLI: ModelSelection {
         mason chat [--resume]
           A conversation with the running model, shared with the app's Chat. It can read the web, your skills and your
           MCP servers, asking first; it cannot read your files or run commands. --resume continues the latest chat.
+        mason discover [TEXT]
+          Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search
+          in plain words, such as: mason discover reads images under 20 GB
+        mason discover OWNER/NAME · get OWNER/NAME [BUILD] · compare OWNER/NAME OWNER/NAME
+          Prints one model, downloads it, or puts up to three side by side.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.
         """
@@ -106,6 +115,7 @@ final class CLI: ModelSelection {
         var values: [String: String] = [:]; var flags = Set<String>()
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "chat" { return await ChatCLI.run(Array(arguments.dropFirst())) }
+        if arguments.first == "discover", !arguments.contains("--help"), !arguments.contains("-h") { return await startDiscover(Array(arguments.dropFirst())) }
         if arguments.contains("--version") { print("mason \(MasonVersion.current)"); return 0 }
         if arguments.contains("--help") || arguments.contains("-h") { print(usage); print(ScriptOperations.usage); return 0 }
         if arguments.first == "theme" { theme(arguments.dropFirst().joined(separator: " ")); return 0 }
@@ -167,6 +177,7 @@ final class CLI: ModelSelection {
                 cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model, pinned: true)
             }
             await cli.loop(resumed: flags.contains("resume"))
+            await cli.stopGetting()
             cli.loaded.stopAll()
             await Mcp.stopAll()
             await KeptLanguageServers.stop()
@@ -329,6 +340,7 @@ final class CLI: ModelSelection {
         signal(SIGINT, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
         source.setEventHandler { [self] in
+            if Term.fullScreen { Term.restore(); loaded.stopAll(); exit(0) }
             if let running = current.value { running.cancel(); return }
             if Date().timeIntervalSince(lastInterrupt.value) < 5 { Term.raw(false); loaded.stopAll(); print(); exit(0) }
             lastInterrupt.value = Date()
@@ -338,10 +350,10 @@ final class CLI: ModelSelection {
         source.resume()
         interruptSource = source
         // Closing the terminal window or a kill request still restores the terminal and stops the model this session started.
-        for number in [SIGHUP, SIGTERM] {
+        for number in [SIGHUP, SIGTERM, SIGQUIT] {
             signal(number, SIG_IGN)
             let ending = DispatchSource.makeSignalSource(signal: number, queue: .global())
-            ending.setEventHandler { [self] in Term.raw(false); loaded.stopAll(); exit(0) }
+            ending.setEventHandler { [self] in Term.restore(); loaded.stopAll(); exit(0) }
             ending.resume()
             endingSources.append(ending)
         }
@@ -438,7 +450,7 @@ final class CLI: ModelSelection {
         guard await resolveModel() else { return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
-            Term.line(Term.paint(Term.dim, "  /models lists the ones on this computer; /models setup finds one to download."))
+            Term.line(Term.paint(Term.dim, "  /models lists the ones on this computer; /models setup finds one to download; /discover shows what is new."))
             return
         }
         // Files named with @path go with the request (FileMentions.attach); the request itself is unchanged.
@@ -864,7 +876,9 @@ final class CLI: ModelSelection {
         Term.raw(true)
         var frame = 0
         while result.value == nil {
-            if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+            // Without a terminal there are no keys, and a pipe that stays open would hold the work up.
+            if isatty(0) == 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
+            else if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
             frame += 1
             Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)")
         }
@@ -1228,6 +1242,7 @@ final class CLI: ModelSelection {
         case "/mcp": try await mcp(rest)
         case "/model": try await chooseModel(rest)
         case "/models": try await models(rest)
+        case "/discover": try await discoverCommand(rest)
         default:
             // A custom command from the project or the data folder runs as a request.
             if Customization.expand(Customization.commands(home: home, workspace: session.workspace), input) != nil { await send(input) }
@@ -1377,7 +1392,9 @@ final class CLI: ModelSelection {
             ("/models stop [NAME]", "Unload the model in use, or the named one"),
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
-            ("/models search TEXT", "Search Hugging Face"),
+            ("/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"),
+            ("/discover N, get N [BUILD], compare N N", "Details of a result, download it, or put up to three side by side"),
+            ("/models search TEXT", "Search Hugging Face for repositories"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
             ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
             ("/models resume [NAME]", "Continue a paused download from where it stopped"),
@@ -1743,11 +1760,11 @@ final class CLI: ModelSelection {
             for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
         case "library": try await modelsLibrary(images: images, page: page)
         case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
-        case "tests": try printTestTable(ModelLibrary.scan(), page: page)
+        case "tests": try printTestTable(ModelLibrary.look(), page: page)
         case "test": try await modelsTest(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
-            if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
+            if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
             describe(listed[number - 1])
         case "setup" where !argument.isEmpty: try await startNamed(argument, setup: true)
@@ -1763,7 +1780,7 @@ final class CLI: ModelSelection {
             }
             Term.line(Term.paint(Term.dim, "  Transformers models run with ") + (TransformersRuntime.python() ?? Term.paint(Term.yellow, "no python3 found")) + Term.paint(Term.dim, "  ·  it needs PyTorch and Transformers installed"))
         case "check":
-            if listed.isEmpty { listed = ModelLibrary.scan() }
+            if listed.isEmpty { listed = ModelLibrary.look() }
             let model: LocalModel
             if let number = Int(argument), number >= 1, number <= listed.count { model = listed[number - 1] } else { model = try TransformersRuntime.model(at: argument) }
             guard model.transformers else { throw MasonError("\(model.name) is a GGUF file; /models check is for Transformers folders.") }
@@ -1809,7 +1826,7 @@ final class CLI: ModelSelection {
     func listModels(companions: Bool = false) async throws {
         let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?, declared: [String: DeclaredAbilities]) in
             // A vision companion file is shown with its model ("+ companion file"); /models all lists it on its own too.
-            let models = ModelLibrary.scan().filter { companions || $0.role != .projector }
+            let models = ModelLibrary.look().filter { companions || $0.role != .projector }
             progress("Reading model metadata")
             let profiles = models.prefix(40).map { $0.role == .projector ? ModelMemoryProfile(weightBytes: Double($0.bytes), kvBytesPerToken: 0, workspaceBytes: 0, maxContext: 4096) : ModelMemory.read($0) }
             let home = DataHome.url
@@ -1910,7 +1927,7 @@ final class CLI: ModelSelection {
         }
         let wanted = words.joined(separator: " ")
         guard !wanted.isEmpty else { throw MasonError("Use /models start NUMBER or NAME. /models lists them.") }
-        if listed.isEmpty { listed = ModelLibrary.scan() }
+        if listed.isEmpty { listed = ModelLibrary.look() }
         let model: LocalModel
         if let number = Int(wanted), number >= 1, number <= listed.count { model = listed[number - 1] }
         else if wanted.hasPrefix("/") || wanted.hasPrefix("~") { model = try TransformersRuntime.model(at: wanted) }
@@ -2165,7 +2182,7 @@ final class CLI: ModelSelection {
 
     /// The "can't read images" question (docs/design/models-page.md): the model to go on with, or nil to keep going without.
     func modelForImages(_ need: ImageNeed) async -> ChatModel? {
-        let files = ModelLibrary.scan(), memory = CardMemory.now(loaded: loaded.servers.map(\.use))
+        let files = ModelLibrary.look(), memory = CardMemory.now(loaded: loaded.servers.map(\.use))
         let best = ImageCandidate.best(ImageCandidate.find(files, inUse: server?.modelPath, memory: memory, home: home))
         let card = ImageCard(model: server?.model.displayName ?? endpointName, need: need, suggestion: best)
         guard let best, let model = files.first(where: { $0.path == best.path }) else {
@@ -2423,13 +2440,13 @@ final class CLI: ModelSelection {
                     if try await start(model, context: setup.context, cpuOnly: setup.cpu, cache: setup.cache) { return }
                 }
             }
-            listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }
+            listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.look() }
             let choices = Array(listed.filter(\.startable).prefix(12))
             Term.line()
             guard !choices.isEmpty else {
                 Term.line("  Nothing is answering and no model was found on this Mac.")
                 if confirm("Find one that fits this Mac and download it?") { try await setup() }
-                else { Term.line(Term.paint(Term.dim, "  Later: /models setup, /models search TEXT, or start your own server and type /model.")) }
+                else { Term.line(Term.paint(Term.dim, "  Later: /models setup, /discover for what is new and fits, or start your own server and type /model.")) }
                 return
             }
             Term.line("  Nothing is answering yet. Models on this Mac:")

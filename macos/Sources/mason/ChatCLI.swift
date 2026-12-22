@@ -35,6 +35,8 @@ final class ChatCLI: ModelSelection {
     var pinned = false
     var needsModelChoice = false
     var attachments: [ChatAttachment] = []
+    /// Reads and lists for /discover, made when it is first asked.
+    private var discovers: CLI?
     var home: URL { store.folder.deletingLastPathComponent() }
 
     init(store: ChatStore, conversation: ChatConversation) { self.store = store; self.conversation = conversation }
@@ -177,6 +179,12 @@ final class ChatCLI: ModelSelection {
             } else if !words.isEmpty { throw MasonError("Use /tools, or /tools on|off web|skills|mcp.") }
             showTools()
         case "/model": try await chooseModel(rest)
+        case "/discover":
+            let cli = try discovers ?? CLI.forDiscover()
+            discovers = cli
+            // A chat has no /models, so a download is waited for here.
+            try await cli.discoverCommand(rest, waits: true)
+            if rest.lowercased().hasPrefix("get ") { Term.line(Term.paint(Term.dim, "  The /models commands are in plain mason.")) }
         case "/search":
             // The same choice as the coding mason and the apps; the test search runs in place, Ctrl+C stops it.
             try await SearchCLI.run(rest, home: home) { label, work in
@@ -199,6 +207,7 @@ final class ChatCLI: ModelSelection {
             ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
             ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
             ("/model [NUMBER|NAME]", "List the models that are running, or use one"),
+            ("/discover [TEXT]", "Models that are new and fit this computer, or a search in plain words"),
             ("/search", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
             ("/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the search provider; Brave and Tavily ask for the key"),
             ("/search test [query]", "Run one search with the chosen provider"),

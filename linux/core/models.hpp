@@ -70,6 +70,18 @@ std::set<std::string> companion_files(const std::vector<LocalModel>& models);
 /// Every model file in the folders. None is left out: one Mason can't run says why.
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders = model_folders());
 
+/// The models that were on this computer last time (docs/design/models-page.md, "The list is kept"), shown at once when
+/// Mason starts while the folders are checked again.
+constexpr const char* kModelListFile = "model-list.json";
+struct ModelList {
+    std::time_t at = 0;
+    std::vector<LocalModel> models;
+};
+/// The list as it was kept, for the folders that are still chosen; nothing when there is none or it can't be read.
+std::optional<ModelList> last_models(const fs::path& home = data_home(), const std::vector<ModelFolder>& folders = model_folders());
+/// Checks the folders and keeps the list. A file that didn't change since the last check isn't opened again.
+std::vector<LocalModel> look_for_models(const fs::path& home = data_home(), const std::vector<ModelFolder>& folders = model_folders());
+
 /// Memory a model may use: 85% of what is free where models run on a graphics chip, else half of the computer's memory.
 int64_t memory_budget_bytes();
 std::string memory_budget_source();
@@ -373,6 +385,10 @@ struct HubRepository {
 
 /// A publisher whose GGUF conversions are widely used (Qwen, unsloth, bartowski, ggml-org …), from the repository id.
 bool widely_used_publisher(const std::string& id);
+/// Hugging Face asked Mason to slow down.
+struct HubBusy : Error {
+    using Error::Error;
+};
 /// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
 json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict. "task:<task>"
@@ -380,6 +396,9 @@ json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
 /// The repository's GGUF builds (single files and split models) with sizes and hashes, pinned to its current commit.
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nullptr);
+/// The same from what Hugging Face said about it: its page with every file (`?blobs=true`), and its entry with the gguf
+/// block. It throws when the page names no commit.
+HubRepository hub_repository(const std::string& id, const json& info, const json& entry);
 /// The variants among a repository's files (Hugging Face's "siblings" with their lfs size and SHA-256), as hub_inspect lists them.
 std::vector<HubBuild> hub_builds(const json& siblings);
 /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.

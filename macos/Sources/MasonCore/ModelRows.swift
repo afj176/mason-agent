@@ -124,12 +124,6 @@ public struct HubRow: Equatable, Identifiable {
         let names = words.filter { HubBuild(file: $0 + ".gguf", bytes: 0, sha256: "").variant != $0.uppercased() }
         return (names.isEmpty ? words : names).joined(separator: " ")
     }
-    /// The same search on Hugging Face's own page, for everything not shown here.
-    public static func page(_ text: String) -> URL? {
-        var parts = URLComponents(string: "https://huggingface.co/models")
-        parts?.queryItems = [URLQueryItem(name: "library", value: "gguf"), URLQueryItem(name: "search", value: searchText(text))]
-        return parts?.url
-    }
 }
 
 /// Where the runtime stands, in one line: "llama.cpp b13019 · Metal · up to date".

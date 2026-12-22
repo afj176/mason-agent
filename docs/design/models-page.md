@@ -19,11 +19,15 @@ The model button sits in the title bar on every screen: a state dot, the name an
 - Heading **Model**, with "Chat and code both use this one".
 - One row per runnable model: name, quant, **In use** or **Loaded**, and the context that fits ("Up to 64K", "Spills at 16K").
 - Footer: "Picking one loads it and stops the other.", or "Loaded models switch instantly." when more than one is loaded.
-  **Open Models** on the right.
+  **Discover models** and **Open Models** on the right.
+- **New and fits**, above the footer, when [Discover](discover.md) has a newer model that fits and scores higher on code.
 - Models served by a connected server (LM Studio, Ollama and others) are in the list too, under **Connected**. Picking
   one uses it and leaves the models Mason loaded alone.
 
 ## Models page
+
+Two tabs at the top: **In use**, this page, and **Discover**, which finds new ones ([discover.md](discover.md)).
+The dropdown's **See all in Discover** and **Find a model** open Discover too.
 
 One column, 880 wide, centred. A single card, top to bottom:
 
@@ -133,6 +137,10 @@ Folders on the left: All models, Mason's folder, then each folder you added, wit
 downloads go, the switch for the usual places and **Check again**. **Add folder** is at the top right. A chosen folder
 offers **Show in File Explorer** (or the platform's file manager) and, for folders you added, **Stop looking here**.
 
+**The list is kept** in `model-list.json`: it is shown at once when Mason starts, while the folders are checked again, and
+the check decides what stays. A model whose parts, sizes and times are the same isn't opened again, in the app or the
+terminal; an image reader that was added beside it counts as a change. Folders that are no longer chosen are left out.
+
 On the right, downloads in progress with Pause and Cancel, then every file: Model, Reads images (Yes, No or Doesn't say),
 Context that fits, Coding test and Size. The row menu holds Run coding test, Details, Show in folder and Delete. Files
 Mason can't run stay in the list and say why. Vision files that load with a model are counted in one line
@@ -177,6 +185,7 @@ model the card offers **Open Models**. It is asked once per session.
 | `/models tests [--page N]` | Coding test results |
 | `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) |
 | `/models search TEXT` | Find other builds |
+| `/discover [TEXT]` or `mason discover` | [Discover](discover.md): what is new and fits, and search in plain words |
 | `/models connections` | Show local servers |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session. `/reasoning` does the same. |
 

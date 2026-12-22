@@ -306,6 +306,60 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
     return models;
 }
 
+namespace {
+/// Raise it when Mason reads something else from a file, so every file is read again.
+constexpr int kModelListFormat = 1;
+std::mutex recall_lock;
+std::set<std::string> recalled;  // the homes whose list was read
+}  // namespace
+
+std::optional<ModelList> last_models(const fs::path& home, const std::vector<ModelFolder>& folders) {
+    {
+        std::lock_guard<std::mutex> guard(recall_lock);
+        recalled.insert(home.string());
+    }
+    std::error_code problem;
+    if (!fs::exists(home / kModelListFile, problem)) return std::nullopt;
+    try {
+        const json saved = json::parse(read_file(home / kModelListFile));
+        if (saved.at("format") != kModelListFormat) return std::nullopt;
+        ModelList list{saved.at("at").get<std::time_t>(), {}};
+        for (const json& one : saved.at("models")) {
+            LocalModel model{one.at("name").get<std::string>(), one.at("path").get<std::string>(), one.at("bytes").get<int64_t>(), one.at("source").get<std::string>(), one.at("transformers").get<bool>(), one.at("problem").get<std::string>()};
+            if (std::any_of(folders.begin(), folders.end(), [&](const ModelFolder& folder) { return in_folder(model, folder.path); })) list.models.push_back(std::move(model));
+        }
+        gguf::recall(saved.at("headers"));
+        return list;
+    } catch (const std::exception&) {
+    } catch (const gguf::Invalid&) {
+    }
+    return std::nullopt;
+}
+
+std::vector<LocalModel> look_for_models(const fs::path& home, const std::vector<ModelFolder>& folders) {
+    bool read = false;
+    {
+        std::lock_guard<std::mutex> guard(recall_lock);
+        read = recalled.count(home.string()) > 0;
+    }
+    if (!read) last_models(home, folders);
+    std::vector<LocalModel> found = scan_models(folders);
+    json models = json::array();
+    std::set<std::string> files;
+    for (const LocalModel& model : found) {
+        models.push_back({{"name", model.name}, {"path", model.path}, {"bytes", model.bytes}, {"source", model.source}, {"transformers", model.transformers}, {"problem", model.problem}});
+        if (model.transformers) continue;
+        for (const fs::path& part : gguf_parts(model.path)) files.insert(part.string());
+    }
+    try {
+        fs::create_directories(home);
+        write_file_atomic(home / kModelListFile, json{{"format", kModelListFormat}, {"at", std::time(nullptr)}, {"models", models}, {"headers", gguf::remembered(files)}}.dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+        // Without the file every model is read again next time.
+    }
+    return found;
+}
+
 // ---- memory ----------------------------------------------------------------------------------------------------
 
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit, bool errors, const CancelToken& cancel) {
@@ -1446,6 +1500,7 @@ json hub_get(const std::string& path, const CancelToken& cancel) {
     const HttpResponse response = http_get("https://huggingface.co/api/" + path, {}, 45, cancel);
     if (response.status == 401 || response.status == 403) throw Error("Hugging Face refused access (HTTP " + std::to_string(response.status) + ").");
     if (response.status == 404) throw Error("Hugging Face has no such repository.");
+    if (response.status == 429) throw HubBusy("Hugging Face asked Mason to wait a few minutes.");
     if (response.status != 200) throw Error("Hugging Face returned HTTP " + std::to_string(response.status) + ".");
     return json::parse(response.body, nullptr, false);
 }
@@ -1566,7 +1621,21 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
 
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
     const json info = hub_get("models/" + checked_repository(id) + "?blobs=true", cancel);
+    // The entry with its gguf block: parameters, context length and chat template, read before any download.
+    json entry = nullptr;
+    try {
+        entry = hub_get("models/" + checked_repository(id) + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", cancel);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception&) {
+        // The page alone still lists the files.
+    }
+    return hub_repository(id, info, entry);
+}
+
+HubRepository hub_repository(const std::string& id, const json& info, const json& entry) {
     HubRepository repository;
+    repository.entry = entry;
     repository.id = id;
     repository.revision = info.is_object() ? info.value("sha", "") : "";
     if (!std::regex_match(repository.revision, std::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
@@ -1574,14 +1643,6 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
         repository.license = info["cardData"]["license"].get<std::string>();
     }
     repository.gated = gated_flag(info);
-    // The entry with its gguf block: parameters, context length and chat template, read before any download.
-    try {
-        repository.entry = hub_get("models/" + checked_repository(id) + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", cancel);
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception&) {
-        repository.entry = nullptr;
-    }
     if (info.is_object()) {
         repository.pipeline_tag = info.value("pipeline_tag", "");
         for (const json& tag : info.value("tags", json::array())) {

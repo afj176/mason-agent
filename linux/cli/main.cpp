@@ -47,6 +47,7 @@
 #include "step_out.hpp"
 #include "sandbox.hpp"
 #include "scenes.hpp"
+#include "discover.hpp"
 #include "terminal.hpp"
 #include "live.hpp"
 #include "models_view.hpp"
@@ -616,12 +617,52 @@ public:
         term::raw(false);
         // The daily checks may still be talking to GitHub: stop them and wait, before exit tears libcurl down.
         checks_.stop();
+        // A download keeps its partial file, for /models resume.
+        if (discover_) discover_->stop();
         loaded_.clear();
         // Every save is on disk before the program ends; one that could not be written is said.
         if (const std::string failed = SessionStore::write_errors(); !failed.empty()) std::cerr << "Mason could not save: " << failed << "\n";
     }
 
+    /// `mason discover [TEXT]`: the full-screen browser, or printed lists for text, a pipe or a small window.
+    int discover(const std::string& text) {
+        if (text.empty() && term::interactive && term::styled && term::width() >= 80 && term::height() >= 20) {
+            discover_terminal().browse();
+            return 0;
+        }
+        return discover_terminal().command(text, true) ? 0 : 1;
+    }
+
 private:
+    std::unique_ptr<DiscoverTerminal> discover_;
+    DiscoverTerminal& discover_terminal() {
+        if (discover_) return *discover_;
+        DiscoverTerminal::Host host;
+        host.files = [this](bool again) {
+            if (again || listed_.empty()) listed_ = look_for_models();
+            return listed_;
+        };
+        host.room = [this] {
+            memory_ = recent_memory(std::chrono::seconds(5));
+            return room();
+        };
+        host.loaded = [this](const std::string& path) -> std::optional<int> {
+            const ModelServer* server = loaded_.find(path);
+            return server ? std::optional<int>(server->context) : std::nullopt;
+        };
+        host.in_use = [this] { return loaded_.in_use() ? std::string(loaded_.in_use()->model.path) : std::string(); };
+        host.busy = [this](const std::string& label, const std::function<void(const CancelToken&)>& work) {
+            busy<bool>(label, [&](const auto&, const CancelToken& cancel) {
+                work(cancel);
+                return true;
+            });
+        };
+        host.download = [this](const UnfinishedDownload& download) { return run_download(download, false); };
+        host.ending = [] { return g_ending != 0 || g_interrupts != 0; };
+        host.open = [](const std::string& uri) { updates::open(uri); };
+        host.home = store_.home();
+        return *(discover_ = std::make_unique<DiscoverTerminal>(std::move(host)));
+    }
     /// The daily update checks started with the prompt. Stopped and joined on the way out, also when an error
     /// leaves the loop, so none is still inside libcurl when the process exits.
     StoppableThreads checks_;
@@ -824,7 +865,7 @@ private:
         const auto started = std::chrono::steady_clock::now();
         int frame = 0;
         while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            const int pressed = term::key();
+            const int pressed = term::key_within(100);
             if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
             std::string shown;
             { std::lock_guard<std::mutex> guard(lock); shown = detail; }
@@ -843,6 +884,7 @@ private:
 
     /// Says which background runs finished or need an OK since the last prompt, once each.
     void announce_background() {
+        if (discover_) discover_->announce();
         try {
             watcher_.poll(store_.home(), [&](const std::string& id, const std::string& title, const std::string& body) {
                 const auto mine = background::all(&workspace_, store_.home());
@@ -1411,7 +1453,7 @@ private:
     /// "NAME can't read images": keep going without, or switch to a model here that can. The request waits and carries on.
     bool choose_images(const ApprovalRequest& request, const CancelToken& cancel) {
         const std::string bar = paint(term::yellow, "  ▌ ");
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         for (const LocalModel& model : listed_) profile_of(model);
         memory_ = read_memory();
         const std::optional<model_card::ImageModel> found = model_card::image_model(listed_, profiles_, room(), store_.home());
@@ -1873,6 +1915,7 @@ private:
         if (name == "/mcp") { mcp_command(rest); return true; }
         if (name == "/model") { choose_model(rest); return true; }
         if (name == "/models") { models(rest); return true; }
+        if (name == "/discover") { discover_terminal().command(rest); return true; }
         // A custom command from the project or the data folder runs as a request.
         if (customization::expand(customization::commands(store_.home(), session_.workspace), input)) { send(input); return true; }
         term::line(paint(term::yellow, "  Unknown command " + name + ".") + paint(term::dim, " /help lists them; /commands lists your own."));
@@ -2256,7 +2299,9 @@ private:
             {"/models connections [add URL]", "The model servers running on this computer; add one and use it"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
-            {"/models search TEXT", "Search Hugging Face"},
+            {"/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"},
+            {"/discover N, get N [BUILD], compare N N", "Details of a result, download it, or put up to three side by side"},
+            {"/models search TEXT", "Search Hugging Face for repositories"},
             {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
             {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
             {"/models resume [NAME]", "Continue a paused download from where it stopped"},
@@ -2859,7 +2904,7 @@ private:
             term::line(paint(term::dim, "  Transformers models run with ") + (found.empty() ? paint(term::yellow, "no python3 found") : found) + paint(term::dim, "  ·  it needs PyTorch and Transformers installed"));
         }
         else if (verb == "check") {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             const int number = std::atoi(argument.c_str());
             const LocalModel model = number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size() ? listed_[static_cast<size_t>(number) - 1] : transformers::model_at(argument);
             if (!model.transformers) throw Error(model.name + " is a GGUF file; /models check is for Transformers folders.");
@@ -2986,7 +3031,7 @@ private:
 
     /// Measured coding-test speeds by weight size, for "about <n> tok/s".
     std::vector<std::pair<double, double>> measured_speeds() {
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
         std::vector<std::pair<double, double>> speeds;
         for (const LocalModel& model : listed_) {
@@ -3001,7 +3046,7 @@ private:
     void picks(bool smallest, size_t page) {
         using namespace models_view;
         const Machine machine = read_machine();
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const auto candidates = busy<std::vector<Candidate>>("Finding picks for this PC", [this](const auto& progress, const CancelToken& cancel) { return load_candidates(progress, cancel, false, store_.home()); });
         std::map<std::string, std::string> architectures;
         for (const LocalModel& model : listed_) {
@@ -3039,7 +3084,7 @@ private:
     void test_table(size_t page) {
         using namespace models_view;
         const auto all = records::load(store_.home());
-        listed_ = scan_models();
+        listed_ = look_for_models();
         std::vector<size_t> candidates;
         for (size_t i = 0; i < listed_.size(); ++i) {
             const auto& model = listed_[i];
@@ -3073,7 +3118,7 @@ private:
         if (picks_.empty() || number < 1 || number > picks_.size()) throw Error("Use /models picks first, then /models picks NUMBER.");
         const models_view::Pick pick = picks_[number - 1];
         if (!pick.local_path.empty()) {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             for (const LocalModel& model : listed_) {
                 if (model.path == pick.local_path) { start(model); return; }
             }
@@ -3086,7 +3131,7 @@ private:
     void library(const std::string& argument, size_t page) {
         const bool images = argument == "--images";
         if (!argument.empty() && !images) throw Error("Use /models library [--images] [--page NUMBER].");
-        listed_ = scan_models();
+        listed_ = look_for_models();
         memory_ = recent_memory(std::chrono::seconds(5));
         const model_card::Room now = room();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
@@ -3171,7 +3216,7 @@ private:
     void coding_test(const std::string& argument) {
         std::optional<LocalModel> model = model_in_use();
         if (!argument.empty()) {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             const LocalModel* found = nullptr;
             if (argument.find_first_not_of("0123456789") == std::string::npos) {
                 const size_t number = argument.size() <= 9 ? std::stoul(argument) : 0;
@@ -3269,7 +3314,7 @@ private:
 
     /// What one model declares, its record here, and what each context size did.
     void model_info(const std::string& argument) {
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const int number = std::atoi(argument.c_str());
         const LocalModel* found = nullptr;
         if (number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size()) found = &listed_[static_cast<size_t>(number) - 1];
@@ -3327,7 +3372,7 @@ private:
         };
         Found found = busy<Found>("Looking for models on this computer", [](const auto&, const CancelToken& cancel) {
             Found result;
-            result.models = scan_models();
+            result.models = look_for_models();
             // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
             try {
                 abilities::fetch_cards(result.models);
@@ -3637,7 +3682,7 @@ private:
         }
         const std::string wanted = join(words, " ");
         if (wanted.empty()) throw Error("Use /models start NUMBER or NAME. /models list shows them.");
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const LocalModel* model = nullptr;
         const int number = std::atoi(wanted.c_str());
         if (number >= 1 && std::to_string(number) == wanted && static_cast<size_t>(number) <= listed_.size()) model = &listed_[static_cast<size_t>(number) - 1];
@@ -3931,7 +3976,7 @@ private:
         found_.assign(results.begin(), results.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(results.size(), 20)));
         if (found_.empty()) { term::line(paint(term::dim, "  Nothing on Hugging Face matches \"" + query + "\".")); return; }
         term::line();
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const std::time_t now = std::time(nullptr);
         for (size_t i = 0; i < found_.size(); i++) {
             const std::string when = models_view::date_text(found_[i].modified, now);
@@ -4030,7 +4075,8 @@ private:
     }
 
     /// Runs or resumes a download in this terminal. Esc pauses it and keeps what it has; /models resume continues it.
-    bool run_download(const UnfinishedDownload& download) {
+    /// `offer` asks to start it afterwards.
+    bool run_download(const UnfinishedDownload& download, bool offer = true) {
         fs::path file;
         try {
             file = busy<fs::path>("Downloading " + download.name, [&](const auto& progress, const CancelToken& cancel) {
@@ -4053,7 +4099,7 @@ private:
         if (std::any_of(download.files.begin(), download.files.end(), [](const HubBuild& part) { return part.is_projector(); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));
         listed_.clear();
         const LocalModel model{file.stem().string(), file.string(), download.files.front().bytes, "Mason downloads"};
-        if (!model.startable() || !confirm("Start it now?")) return true;
+        if (!offer || !model.startable() || !confirm("Start it now?")) return true;
         return start(model);
     }
 
@@ -4140,7 +4186,7 @@ private:
     /// Runs when nothing is answering at startup: restart the model used last, else offer the coding models here, else offer a download.
     void first_run() {
         if (!term::interactive) {
-            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the models on this computer; /models setup finds one to download."));
+            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the models on this computer; /models setup finds one to download; /discover shows what is new and fits."));
             return;
         }
         try {
@@ -4156,7 +4202,7 @@ private:
                 });
                 if (start(model, last.context, last.cpu, last.cache)) return;
             }
-            listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return scan_models(); });
+            listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return look_for_models(); });
             std::vector<LocalModel> choices;
             for (const LocalModel& model : listed_) {
                 if (model.startable() && choices.size() < 12) choices.push_back(model);
@@ -4566,6 +4612,10 @@ const char* const kUsage =
     "mason chat [--resume] [--endpoint URL --model ID]\n"
     "  Chat with the model, not tied to a project: the same saved chats as Mason Agent's Chat. It can read the web,\n"
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
+    "mason discover [TEXT]\n"
+    "  Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search in plain\n"
+    "  words, such as: mason discover reads images under 20 GB. An OWNER/NAME or a link shows that model, and\n"
+    "  mason discover get OWNER/NAME [BUILD] downloads it.\n"
     "mason --run-due\n"
     "  Starts the scheduled requests that are due as background runs, and exits. For cron or a systemd timer; the app does this itself while open.\n"
     "mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]\n"
@@ -4623,6 +4673,43 @@ int main(int argc, char** argv) {
             chat.loop(resume_chat);
             term::raw(false);
             return 0;
+        } catch (const std::exception& error) {
+            term::raw(false);
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+    }
+    if (!arguments.empty() && arguments[0] == "discover") {
+        std::vector<std::string> words(arguments.begin() + 1, arguments.end());
+        if (std::any_of(words.begin(), words.end(), [](const std::string& word) { return word == "--help" || word == "-h"; })) { std::cout << kUsage; return 0; }
+        try {
+            if (std::any_of(words.begin(), words.end(), [](const std::string& word) { return starts_with(word, "--"); })) throw Error("Use mason discover, or mason discover TEXT.");
+            struct sigaction interrupt {};
+            interrupt.sa_handler = on_interrupt;
+            sigaction(SIGINT, &interrupt, nullptr);
+            struct sigaction ending {};
+            ending.sa_handler = on_ending;
+            for (const int stop : {SIGTERM, SIGHUP, SIGQUIT}) sigaction(stop, &ending, nullptr);
+            std::signal(SIGPIPE, SIG_IGN);
+            SessionStore store;
+            // It belongs to no project: a session in a folder of its own that is never saved.
+            const fs::path place = store.home() / "cli" / "discover";
+            fs::create_directories(place);
+            Workspace workspace(place.string());
+            Session session;
+            session.workspace = workspace.root();
+            Cli cli(store, workspace, session);
+            int result = 1;
+            try {
+                result = cli.discover(trim(join(words, " ")));
+            } catch (const Cancelled&) {
+                result = 0;
+            } catch (const std::exception& error) {
+                term::raw(false);
+                std::cerr << error.what() << "\n";
+            }
+            cli.shutdown();
+            return result;
         } catch (const std::exception& error) {
             term::raw(false);
             std::cerr << error.what() << "\n";

@@ -44,12 +44,13 @@ gguf::Header read_part(const std::string& url, int64_t bytes, const CancelToken&
 
 }  // namespace
 
-MemoryProfile Header::of(const HubBuild& build, const std::optional<HubBuild>& companion) const {
-    MemoryProfile other = profile;
-    if (build.file != file && bytes > 0) {
+MemoryProfile Header::of(const HubBuild& build, const std::optional<HubBuild>& companion) const { return scaled(profile, build.file == file ? 0 : bytes, build, companion); }
+
+MemoryProfile scaled(MemoryProfile other, double from, const HubBuild& build, const std::optional<HubBuild>& companion) {
+    if (from > 0) {
         other.weight_bytes = static_cast<double>(build.bytes);
         other.file_type = -1;
-        if (other.tensors) other.tensors = other.tensors->resized(bytes, other.weight_bytes);
+        if (other.tensors) other.tensors = other.tensors->resized(from, other.weight_bytes);
     }
     if (companion) {
         other.projector_bytes = static_cast<double>(companion->bytes);

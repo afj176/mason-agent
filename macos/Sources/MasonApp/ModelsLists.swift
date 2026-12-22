@@ -141,8 +141,9 @@ struct ModelsPicker: View {
             HubRowView(page: page, row: row)
             Rectangle().fill(Brand.seam).frame(height: 1).padding(.horizontal, 12)
         }
-        if let url = HubRow.page(page.query), page.query.trimmingCharacters(in: .whitespaces).count >= 2 {
-            Button("See everything on Hugging Face") { NSWorkspace.shared.open(url) }
+        let typed = page.query.trimmingCharacters(in: .whitespaces)
+        if !typed.isEmpty {
+            Button("See all in Discover") { page.picking = false; page.query = ""; model.openDiscover(search: typed) }
                 .buttonStyle(LinkButtonStyle()).padding(.horizontal, 12).padding(.vertical, 8)
         }
     }
@@ -295,6 +296,7 @@ struct TitleModelList: View {
             }
             .frame(maxHeight: 420)
             .fixedSize(horizontal: false, vertical: rows.count + model.connectedModels.count < 9)
+            NewAndFitsRow(state: model.discover, done: done)
             foot
         }
         .padding(.horizontal, 8).padding(.vertical, 12)
@@ -307,13 +309,18 @@ struct TitleModelList: View {
         .onKeyPress(.upArrow) { move(-1); return .handled }
         .onKeyPress(.return) { pickChosen() }
         .task { await model.followMemory() }
+        // The list read before; nothing is asked of Hugging Face from here.
+        .task { model.readSavedDay(); await model.readDiscoverLoads() }
     }
 
     var foot: some View {
-        HStack {
+        VStack(alignment: .leading, spacing: 8) {
             Text(footnote).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            Spacer()
-            Button("Open Models") { done(); page.show(.card); model.pane = .models }.buttonStyle(LinkButtonStyle())
+            HStack {
+                Button("Discover models") { done(); model.openDiscover() }.buttonStyle(LinkButtonStyle())
+                Spacer()
+                Button("Open Models") { done(); page.show(.card); model.pane = .models }.buttonStyle(LinkButtonStyle())
+            }
         }
         .padding(.horizontal, 8).padding(.top, 10)
         .overlay(alignment: .top) { Rectangle().fill(Brand.seam).frame(height: 1) }

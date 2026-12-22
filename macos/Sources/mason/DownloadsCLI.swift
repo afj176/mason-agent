@@ -7,6 +7,7 @@ import MasonCore
 extension CLI {
     /// /models pause [NAME]: what is paused. A download that is running is paused with Esc.
     func modelsPaused(_ argument: String) {
+        if let going = getting, going.isRunning, argument.isEmpty || going.matches(argument) { stopGettingNow(going); return }
         let paused = PartialDownloads.list()
         guard !paused.isEmpty else {
             Term.line(Term.paint(Term.dim, "  No download is paused. Press Esc while a download runs to pause it."))
@@ -34,6 +35,7 @@ extension CLI {
 
     /// /models cancel [NAME]: deletes a paused download.
     func modelsCancelDownload(_ argument: String) throws {
+        if let going = getting, going.isRunning { throw MasonError("\(going.name) is still downloading. /models pause stops it, then /models cancel deletes it.") }
         let paused = PartialDownloads.list()
         guard !paused.isEmpty else { Term.line(Term.paint(Term.dim, "  No download is paused.")); return }
         guard let item = PartialDownloads.find(argument, in: paused) else {
@@ -46,6 +48,7 @@ extension CLI {
 
     /// Downloads (or resumes) one build in the foreground. Esc pauses it; returns the file, or nil when paused.
     func runDownload(_ build: HubBuild, from repository: HubRepository) async throws -> URL? {
+        if let going = getting, going.isRunning { throw MasonError("\(going.name) is still downloading, and one download runs at a time. /models pause stops it.") }
         do {
             return try await busy("Downloading \(build.file)", stop: "Esc to pause") { progress in
                 try await Hub.download(build, from: repository) { done, total in

@@ -46,6 +46,9 @@ internal sealed partial class Interactive
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
           Chat with a model, with web, skills and MCP tools. Shares its conversations with Mason Agent's Chat;
           --resume continues the latest one.
+        mason discover [TEXT]
+          Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search
+          in plain words, such as: mason discover reads images under 20 GB
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one (or light, dark or system) for the CLI and Mason Agent.
         mason --run-due
@@ -166,6 +169,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line(Term.Paint(Term.Yellow, "  No local model is answering."));
         Term.Line("  /models lists the models on this computer and starts one · /models setup finds and downloads one that fits.");
+        Term.Line("  /discover shows what is new and fits this computer.");
         Term.Line("  Or start a model in Mason Agent or your own OpenAI-compatible server on localhost, then type /model.");
     }
     // docs/design/access.md: the CLI shows the same level name as the app's access chip.
@@ -787,6 +791,7 @@ internal sealed partial class Interactive
                 else if (await SelectModel(rest)) Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName));
                 return true;
             case "/models": await ModelsCommand(rest); return true;
+            case "/discover": await DiscoverCommand(rest); return true;
             case "/ask": session.Mode = "ask"; store.Save(session); Term.Line(Term.Paint(Term.Dim, "  " + ModeName() + ": " + CodeAccess.Level(session).Detail)); return true;
             case "/build":
                 if (session.Permission == CodePermission.ReadOnly) session.Permission = CodePermission.ReviewEdits;
@@ -962,7 +967,9 @@ internal sealed partial class Interactive
             ("/models tests [--page N]", "Coding test results"),
             ("/models test [NUMBER|NAME]", "Run the coding test on a model"),
             ("/models setup NUMBER|NAME [SIZE] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
-            ("/models search TEXT", "Search Hugging Face"),
+            ("/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"),
+            ("/discover N, get N [BUILD], compare N N", "Details of a result, download it, or put up to three side by side"),
+            ("/models search TEXT", "Search Hugging Face for repositories"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
             ("/models pause|resume|cancel [NAME]", "Pause a download, resume it from its partial file, or cancel it"),
             ("/thinking auto|off|low|medium|high", "How much the model thinks in this session (/reasoning does the same)"),

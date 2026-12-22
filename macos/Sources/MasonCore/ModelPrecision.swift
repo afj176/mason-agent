@@ -3,7 +3,7 @@ import Foundation
 /// How finely a GGUF model's weights are stored (docs/design/harness-speed.md §7): the file's own quantisation
 /// (general.file_type) and the bits each weight takes, file bytes × 8 / general.parameter_count over every part.
 /// Shown as "IQ1_S · 1.6 bits/weight" in the Library, the picker, the model page and the CLI.
-public struct ModelPrecision: Equatable {
+public struct ModelPrecision: Equatable, Codable {
     public var type: String
     public var bitsPerWeight: Double?
 

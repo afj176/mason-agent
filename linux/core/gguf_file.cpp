@@ -327,9 +327,67 @@ Header read(Source& source) {
     return header;
 }
 
+namespace {
+/// By the file's path: its size and time, and what its header said.
+struct Headers {
+    std::mutex lock;
+    std::map<std::string, std::pair<std::string, std::shared_ptr<const Header>>> kept;
+};
+Headers& headers() {
+    static Headers all;
+    return all;
+}
+}  // namespace
+
+json remembered(const std::set<std::string>& files) {
+    json saved = json::object();
+    auto& [lock, kept] = headers();
+    std::lock_guard<std::mutex> guard(lock);
+    for (const auto& [path, entry] : kept) {
+        if (!files.count(path)) continue;
+        json one = {{"version", entry.first}};
+        if (const Header* header = entry.second.get()) {
+            json values = json::object();
+            for (const auto& [key, value] : header->values) values[key] = {{"kind", static_cast<int>(value.kind)}, {"number", value.number}, {"text", value.text}, {"numbers", value.numbers}};
+            one["values"] = std::move(values);
+            one["cutOff"] = header->cut_off;
+            if (const auto& own = header->tensors) {
+                one["tensors"] = {{"host", own->host}, {"embedding", own->embedding}, {"rest", own->rest}, {"hasOutput", own->has_output}, {"even", own->even}, {"layers", own->layers}, {"needed", own->needed_bytes}};
+            }
+        }
+        saved[path] = std::move(one);
+    }
+    return saved;
+}
+
+void recall(const json& kept) {
+    std::map<std::string, std::pair<std::string, std::shared_ptr<const Header>>> read;
+    for (const auto& [path, one] : kept.items()) {
+        std::shared_ptr<Header> header;
+        if (one.contains("values")) {
+            header = std::make_shared<Header>();
+            header->cut_off = one.at("cutOff").get<bool>();
+            for (const auto& [key, value] : one.at("values").items()) {
+                const int kind = value.at("kind").get<int>();
+                if (kind < 0 || kind > static_cast<int>(Value::Kind::Numbers)) throw Invalid{};
+                // A number that isn't one is saved as null.
+                header->values[key] = {static_cast<Value::Kind>(kind), value.at("number").is_number() ? value["number"].get<double>() : 0, value.at("text").get<std::string>(), value.at("numbers").get<std::vector<double>>()};
+            }
+            if (one.contains("tensors")) {
+                const json& own = one["tensors"];
+                header->tensors = Tensors{own.at("host").get<double>(), own.at("embedding").get<double>(), own.at("rest").get<double>(), own.at("hasOutput").get<bool>(), own.at("even").get<bool>(),
+                                          own.at("layers").get<std::vector<double>>(), own.at("needed").get<int64_t>()};
+            }
+        }
+        read[path] = {one.at("version").get<std::string>(), std::move(header)};
+    }
+    auto& [lock, all] = headers();
+    std::lock_guard<std::mutex> guard(lock);
+    all.merge(read);
+}
+
 std::shared_ptr<const Header> read(const fs::path& file) {
-    static std::mutex lock;
-    static std::map<std::string, std::pair<std::string, std::shared_ptr<const Header>>> kept;
+    auto& [lock, kept] = headers();
     std::error_code failure;
     const auto size = fs::file_size(file, failure);
     if (failure) return nullptr;

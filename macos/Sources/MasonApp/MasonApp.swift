@@ -57,6 +57,8 @@ struct MasonAgentApp: App {
                 Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(model.pane != .code || model.session == nil)
+                // On the Models page ⌘F looks for a model on Discover.
+                Button("Find a Model") { model.findModel() }.keyboardShortcut("f").disabled(model.pane != .models)
                 Button("Search Mason…") { model.showPalette() }.keyboardShortcut("k")
             }
             CommandMenu("Agent") {

@@ -435,6 +435,35 @@ static void test_model_folders() {
     // Every file is listed; one Mason can't run says why.
     const std::vector<LocalModel> files = scan_models();
     CHECK(files.size() == 2 && files[0].name == "Good-Q4_K_M" && files[0].startable() && !files[1].startable() && !files[1].problem.empty());
+    // The list is kept: it comes back whole, and an unchanged file isn't opened again.
+    {
+        const fs::path list = data_home() / kModelListFile, other = box.base / "other-home";
+        CHECK(!last_models());
+        CHECK(look_for_models().size() == 2);
+        const auto same = [&](const std::vector<LocalModel>& now) { return now.size() == 2 && now[0].path == files[0].path && now[0].name == files[0].name && now[0].bytes == files[0].bytes && now[1].problem == files[1].problem; };
+        CHECK(last_models() && same(last_models()->models) && last_models(data_home(), {})->models.empty());
+        // What the kept header says is taken for a file seen for the first time in this run.
+        const fs::path late = mine / "Late-Q4_K_M.gguf";
+        GgufHeader().text("general.architecture", "llama").write(late, 5'000'000);
+        json saved = json::parse(read_file(list));
+        const std::string version = std::to_string(fs::file_size(late)) + "|" + std::to_string(fs::last_write_time(late).time_since_epoch().count());
+        saved["headers"][late.string()] = {{"version", version}, {"cutOff", true}, {"values", json::object()}};
+        fs::create_directories(other);
+        write_file_atomic(other / kModelListFile, saved.dump());
+        const auto cut = [&] {
+            for (const LocalModel& model : look_for_models(other)) {
+                if (model.path == late.string()) return !model.problem.empty();
+            }
+            return false;
+        };
+        CHECK(cut());
+        fs::last_write_time(late, fs::last_write_time(late) + std::chrono::minutes(1));
+        CHECK(!cut());  // A changed file is read.
+        fs::remove(late);
+        CHECK(look_for_models(other).size() == 2 && last_models(other)->models.size() == 2);
+        write_file_atomic(list, "{ broken");
+        CHECK(!last_models());
+    }
     // The usual places can be left out, and looked in again.
     const fs::path usual = box.base / "user" / "models";
     GgufHeader().text("general.architecture", "llama").write(usual / "Usual-Q4_K_M.gguf", 5'000'000);

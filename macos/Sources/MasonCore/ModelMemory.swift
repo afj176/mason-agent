@@ -5,7 +5,7 @@ import Foundation
 // it, so the numbers and words are the same in both. The maths follows Mason for Windows (ModelMemory.cs).
 
 /// What a model needs: its weights, the KV cache per token of context and the runtime's working memory.
-public struct ModelMemoryProfile: Equatable {
+public struct ModelMemoryProfile: Equatable, Codable {
     /// The file consumes hidden states from layers of a separate target model.
     public var requiresTargetModel = false
     /// The header names an architecture but none of a language model's sizes, as image-model files do.
@@ -89,6 +89,8 @@ public struct ModelMemoryProfile: Equatable {
     public var isUnknown: Bool { unknownReason != nil }
     /// The file that reads images counts by its size.
     mutating func add(projector bytes: Double) { projectorBytes = bytes; workspaceBytes += bytes }
+    /// The same model without the file that reads images.
+    var withoutProjector: ModelMemoryProfile { var other = self; other.workspaceBytes -= projectorBytes; other.projectorBytes = 0; return other }
     /// The context the ladder goes up to: the declared capacity, or 32K when the model declares none.
     public var capacity: Int { contextDeclared ? maxContext : ContextSizes.undeclaredTop }
 }
@@ -379,6 +381,15 @@ public enum ModelMemory {
         let profile = readGguf(url)
         if GgufFile.settled(path) { profileLock.lock(); profiles[key] = profile; profileLock.unlock() }
         return profile
+    }
+    /// The headers' figures of these models, for the list Mason keeps; `recall` puts them back.
+    static func remembered(_ models: [LocalModel]) -> [String: ModelMemoryProfile] {
+        let keys = Set(models.filter { !$0.transformers }.map { ModelLibrary.partsKey(URL(fileURLWithPath: $0.path)) })
+        profileLock.lock(); defer { profileLock.unlock() }
+        return profiles.filter { keys.contains($0.key) }
+    }
+    static func recall(_ kept: [String: ModelMemoryProfile]) {
+        profileLock.lock(); profiles.merge(kept) { known, _ in known }; profileLock.unlock()
     }
     private static let profileLock = NSLock()
     private static var profiles: [String: ModelMemoryProfile] = [:]

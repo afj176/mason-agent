@@ -246,6 +246,7 @@ DeclaredAbilities parse_hub(const json& entry) {
     const std::string task = declared.pipeline_tag;
     if (task == "image-text-to-text" || task == "video-text-to-text" || task == "any-to-any") declared.vision = true;
     if (task == "video-text-to-text") declared.video = true;
+    if (task == "audio-text-to-text") declared.audio = true;
     if (task == "any-to-any" && std::any_of(declared.card_tags.begin(), declared.card_tags.end(), [](const std::string& tag) { return to_lower(tag).find("audio") != std::string::npos; })) declared.audio = true;
     return declared;
 }

@@ -1,8 +1,9 @@
 import SwiftUI
 import MasonCore
 
-// The Models page (docs/design/models-page.md): one card for one model, and the two pages its links open, Files and
-// folders and Engine. What it says comes from MasonCore's ModelCard; its state is ModelsPage.
+// The Models page (docs/design/models-page.md): the tab In use, one card for one model, and the two pages its links open,
+// Files and folders and Engine. What it says comes from MasonCore's ModelCard; its state is ModelsPage. The tab Discover is
+// in DiscoverPage.swift.
 
 struct ModelsView: View {
     @EnvironmentObject var model: AppModel
@@ -34,6 +35,7 @@ struct ModelsRoot: View {
     @ViewBuilder var place: some View {
         switch page.place {
         case .card: ModelsHome(page: page)
+        case .discover: DiscoverRoot(page: page, state: model.discover)
         case .files: ModelsFiles(page: page)
         case .engine: ModelsEngines(page: page)
         }
@@ -50,17 +52,23 @@ struct ModelsRoot: View {
     }
 }
 
-/// The page itself: the title, the card and the two links, in one centred column.
+/// The tab In use: the card and the two links, in one centred column.
 struct ModelsHome: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
 
     var body: some View {
         let item = model.cardModel
+        VStack(spacing: 0) {
+            // As wide as on Discover, so the tabs stay where they are.
+            ModelsTabs(page: page, discover: false).frame(maxWidth: 1116).padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 4)
+            card(item)
+        }
+    }
+
+    func card(_ item: LocalModel?) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text(ModelsWords.title).font(Brand.display(20, weight: .bold)).foregroundStyle(Brand.ink)
-                    .accessibilityAddTraits(.isHeader)
                 ModelsNotices(shown: page.hubPick == nil ? item?.path : nil)
                 if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
                 else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
@@ -113,7 +121,7 @@ struct ModelsLink: View {
     }
 }
 
-/// With no model on this Mac: the same card, with the list to find one.
+/// With no model on this Mac: the same card, and the way to Discover.
 struct NoModelsCard: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
@@ -125,8 +133,9 @@ struct NoModelsCard: View {
                     .font(Brand.display(20, weight: .bold)).foregroundStyle(Brand.ink)
                 Text("Get one from Hugging Face, or add the folder your models are in under Files and folders.")
                     .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-                Button("Find a model") { page.picking = true }
+                Button("Find a model") { model.openDiscover() }
                     .buttonStyle(ShellButtonStyle(primary: true, height: 30, size: 13, padding: 14))
+                    // /model NAME still opens the list with what was typed.
                     .popover(isPresented: $page.picking, arrowEdge: .bottom) { ModelsPicker(page: page).environmentObject(model) }
             }
             Spacer(minLength: 0)

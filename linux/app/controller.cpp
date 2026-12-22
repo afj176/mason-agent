@@ -11,6 +11,7 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "controller.hpp"
+#include "discover_state.hpp"
 #include "documents.hpp"
 #include "background.hpp"
 #include "gpu_lock.hpp"
@@ -66,6 +67,7 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    if (discover_) discover_->stop();
     // The design watchers stop before anything they post to goes.
     design_states_.clear();
     if (review_thread_.joinable()) review_thread_.join();
@@ -97,6 +99,7 @@ Controller::~Controller() {
     for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
         if (task->thread.joinable()) task->thread.join();
     }
+    discover_.reset();
     if (scan_cancel_) scan_cancel_->store(true);
     if (scan_thread_.joinable()) scan_thread_.join();
     if (needs_cancel_) needs_cancel_->store(true);
@@ -1978,6 +1981,11 @@ void Controller::undo(bool redo) {
 
 // ---- the model in use --------------------------------------------------------------------------------------------
 
+DiscoverState& Controller::discover_state() {
+    if (!discover_) discover_ = std::make_unique<DiscoverState>(*this, [this](std::function<void()> work) { post(std::move(work), false); });
+    return *discover_;
+}
+
 void Controller::run_task(Task& task, const std::string& label, TaskWork work) {
     if (task.busy()) return;
     if (task.thread.joinable()) task.thread.join();
@@ -2251,9 +2259,33 @@ void Controller::refresh_models(bool start_last_if_needed) {
     scanning_ = true;
     if (scan_thread_.joinable()) scan_thread_.join();
     scan_cancel_ = make_cancel();
-    auto work = [this, start_last_if_needed, current, known_library](const CancelToken& cancel) -> std::function<void()> {
+    const bool show_last = models_checked_at == 0;
+    const auto alive = alive_;
+    auto work = [this, start_last_if_needed, current, known_library, show_last, alive](const CancelToken& cancel) -> std::function<void()> {
+        // The models from last time are there at once; the check below decides what stays.
+        if (show_last) {
+            try {
+                if (const auto last = last_models(); last && !last->models.empty()) {
+                    std::map<std::string, MemoryProfile> kept;
+                    for (const LocalModel& model : last->models) {
+                        abilities::known(model);
+                        kept[model.path] = read_profile(model);
+                    }
+                    if (*alive) {
+                        post([this, last = *last, kept] {
+                            if (models_checked_at != 0) return;
+                            companions = companion_files(last.models);
+                            local_models = last.models;
+                            profiles = kept;
+                            models_checked_at = last.at;
+                        });
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
         std::vector<RunningServer> found = detect_servers();
-        std::vector<LocalModel> files = scan_models();
+        std::vector<LocalModel> files = look_for_models();
         // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
         try {
             abilities::fetch_cards(files);
@@ -2353,7 +2385,6 @@ void Controller::refresh_models(bool start_last_if_needed) {
         };
     };
     const CancelToken cancel = scan_cancel_;
-    const auto alive = alive_;
     scan_thread_ = std::thread([this, work, cancel, alive] {
         std::function<void()> done;
         try {

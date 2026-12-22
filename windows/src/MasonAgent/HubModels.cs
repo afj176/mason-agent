@@ -80,9 +80,11 @@ public sealed record HubHeader(GgufHeader File, GgufTensors? Tensors, double Byt
 {
     /// <summary>The estimate for this build, or for another of the same repository: the context costs the same, and the
     /// weights follow the size.</summary>
-    public ModelMemoryProfile Profile(HubVariant variant)
+    public ModelMemoryProfile Profile(HubVariant variant) => Scale(ModelMemory.FromHeader(File, Tensors, Bytes), Bytes, variant);
+    /// <summary>What one build of a model needs, from the figures of another whose weights take <paramref name="Bytes"/>.</summary>
+    public static ModelMemoryProfile Scale(ModelMemoryProfile profile, double Bytes, HubVariant variant)
     {
-        var profile = ModelMemory.FromHeader(File, Tensors, Bytes); double size = variant.Weights.Sum(f => (double)f.Size), scale = Bytes > 0 ? size / Bytes : 1;
+        double size = variant.Weights.Sum(f => (double)f.Size), scale = Bytes > 0 ? size / Bytes : 1;
         if (scale != 1)
         {
             // The tables in system memory may be the same in every build, so they never grow with it: the rest counts on the chip.
@@ -159,7 +161,9 @@ public sealed class HubClient : IDisposable
             if (!response.IsSuccessStatusCode)
             {
                 var code = response.StatusCode; response.Dispose();
-                throw new IOException(code switch { HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "Access required. Open the model page to accept its access terms, then add a Hugging Face read token.", HttpStatusCode.NotFound => "Repository, revision or file was not found, or your account cannot access it.", HttpStatusCode.TooManyRequests => "Hugging Face rate limit reached. Wait before retrying.", _ => "Hugging Face request failed (HTTP " + (int)code + "). Retry when the connection is available." });
+                if (code == HttpStatusCode.TooManyRequests) throw new HubBusyException("Hugging Face rate limit reached. Wait before retrying.");
+                if (code is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound) throw new HubMissingException(code == HttpStatusCode.NotFound ? "Repository, revision or file was not found, or your account cannot access it." : "Access required. Open the model page to accept its access terms, then add a Hugging Face read token.");
+                throw new IOException(code switch {HttpStatusCode.TooManyRequests => "Hugging Face rate limit reached. Wait before retrying.", _ => "Hugging Face request failed (HTTP " + (int)code + "). Retry when the connection is available." });
             }
             return response;
         }
@@ -175,6 +179,26 @@ public sealed class HubClient : IDisposable
         string? next = null;
         if (response.Headers.TryGetValues("Link", out var links)) foreach (var link in links.SelectMany(l => l.Split(','))) { var match = Regex.Match(link, "<([^>]+)>;\\s*rel=\"next\""); if (match.Success) next = match.Groups[1].Value; }
         return (JsonDocument.Parse(buffer.ToArray()), next);
+    }
+    /// <summary>One answer of the Hub's API ("models/ID?..."), for Discover.</summary>
+    public async Task<JsonElement> Api(string path, CancellationToken ct)
+    {
+        try { var result = await Json(new Uri("https://huggingface.co/api/" + path), ct).ConfigureAwait(false); using var doc = result.Document; return doc.RootElement.Clone(); }
+        catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException && !ct.IsCancellationRequested) { throw new IOException("Hugging Face didn’t answer.", e); }
+    }
+    /// <summary>The words of a model's own page (its README), at most 400 KB of it.</summary>
+    public async Task<string> PageText(string id, CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            using var response = await Send(new Uri("https://huggingface.co/" + HubFormat.Repo(id) + "/raw/main/README.md"), 0, timeout.Token).ConfigureAwait(false);
+            await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            using var kept = new MemoryStream(); var part = new byte[32768]; int read;
+            while (kept.Length < 400_000 && (read = await body.ReadAsync(part, timeout.Token).ConfigureAwait(false)) > 0) kept.Write(part, 0, read);
+            return Encoding.UTF8.GetString(kept.ToArray());
+        }
+        catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException && !ct.IsCancellationRequested) { throw new IOException("Hugging Face didn’t answer.", e); }
     }
     public static readonly string[] Publishers = ["unsloth", "ggml-org", "bartowski", "lmstudio-community", "Qwen", "google", "mistralai", "microsoft", "nomic-ai", "BAAI"];
     const string Fields = "&expand[]=pipeline_tag&expand[]=tags&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=library_name&expand[]=gguf&expand[]=safetensors&expand[]=config&expand[]=gated";

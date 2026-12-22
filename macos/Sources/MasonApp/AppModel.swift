@@ -188,6 +188,8 @@ final class AppModel: ObservableObject {
     @Published var runtimePath: String? = LlamaRuntime.find()
     /// The Models page's own state (the card, its lists, the coding test, downloads); the code is in ModelsPageState.swift.
     let modelsPage = ModelsPage()
+    /// Discover's state: the day's list, the search and the models that were opened; the code is in DiscoverState.swift.
+    let discover = DiscoverState()
 
     // Updates, llama.cpp notices and model readiness; the code is in AppModel+Models.swift.
     /// The update card at the foot of the sidebar.
@@ -1066,6 +1068,17 @@ final class AppModel: ObservableObject {
 
     /// Finds running servers and local files. On launch, with nothing answering, it restarts the model used last.
     func refreshModels(startLastIfNeeded: Bool = false) async {
+        // The models from last time are there at once; the check below decides what stays.
+        if modelsPage.lastScan == nil, localModels.isEmpty {
+            let kept = await Task.detached { () -> (at: Date, models: [LocalModel], profiles: [String: ModelMemoryProfile])? in
+                guard let last = ModelLibrary.last(), !last.models.isEmpty else { return nil }
+                return (last.at, last.models, Dictionary(last.models.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first }))
+            }.value
+            if let kept, modelsPage.lastScan == nil, localModels.isEmpty {
+                localModels = kept.models; memoryProfiles = kept.profiles; modelsPage.lastScan = kept.at
+                refreshRows()
+            }
+        }
         var found = await LocalServers.detect()
         // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
         if let last = Preferences.load().lastEndpoint, !found.contains(where: { $0.endpoint == last }),
@@ -1076,7 +1089,7 @@ final class AppModel: ObservableObject {
         if let gone = justStopped { found.removeAll { $0.endpoint == gone }; justStopped = nil }
         // A loaded model that went away by itself leaves the list; another loaded one takes over.
         if !loaded.dropStopped().isEmpty, let current = endpoint, ModelServer.isOwn(current), server == nil { useNextLoaded() }
-        let files = await Task.detached { ModelLibrary.scan() }.value
+        let files = await Task.detached { ModelLibrary.look() }.value
         let profiles = await Task.detached {
             Dictionary(files.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first })
         }.value

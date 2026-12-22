@@ -86,7 +86,7 @@ public static partial class ModelDiscovery
         return roots.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    public static ModelInventory Scan(IEnumerable<ModelLocation> locations, CancellationToken ct, int maxEntries = 60000)
+    public static ModelInventory Scan(IEnumerable<ModelLocation> locations, CancellationToken ct, int maxEntries = 60000, ModelList? last = null)
     {
         if (maxEntries is < 1 or > 100000) throw new ArgumentException("Invalid scan budget.");
         var models = new Dictionary<string, LocalModel>(StringComparer.OrdinalIgnoreCase);
@@ -143,6 +143,12 @@ public static partial class ModelDiscovery
             var split = SplitPattern().Match(name);
             // llama.cpp loads every shard from the first one; later shards are part of that entry.
             if (split.Success && split.Groups[1].Value != "00001" && File.Exists(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path)!, name[..split.Index] + "-00001-of-" + split.Groups[2].Value + ".gguf"))) return;
+            // A model that was here last time and hasn't changed is not opened again.
+            if (last?.Same(path) is { } same)
+            {
+                models.TryAdd(new FileInfo(path).ResolveLinkTarget(true)?.FullName ?? path, same with { Name = split.Success ? name[..^split.Length] : name, Path = path, Source = source });
+                return;
+            }
             using var stream = File.OpenRead(path); Span<byte> magic = stackalloc byte[4];
             if (stream.Read(magic) != 4 || !magic.SequenceEqual("GGUF"u8)) { models.TryAdd(path, new(name, path, source, "GGUF", "Inventory only", stream.Length, "Not a readable model file · the download may be incomplete.")); return; }
             var resolved = new FileInfo(path).ResolveLinkTarget(true)?.FullName ?? path;
@@ -247,7 +253,7 @@ public static partial class ModelDiscovery
                             AddGguf(blob, "Ollama", name);
                             var resolved = new FileInfo(blob).ResolveLinkTarget(true)?.FullName ?? blob;
                             if (models.TryGetValue(resolved, out var found)) models[resolved] = found with {
-                                Support = found.Support + " · uses GGUF settings, not Ollama template/parameter overrides" };
+                                Support = found.Support.Replace(OllamaNote, "") + OllamaNote };
                         }
                     }
                 }
@@ -257,12 +263,82 @@ public static partial class ModelDiscovery
     }
     // ERROR_UNTRUSTED_MOUNT_POINT (448); classify by code, independent of OS language.
     public static bool IsRedirectionBlocked(Exception error) => error is IOException && error.HResult == unchecked((int)0x800701C0);
+    const string OllamaNote = " · uses GGUF settings, not Ollama template/parameter overrides";
     static long FileLength(string path)
     {
         var file = new FileInfo(path); return (file.ResolveLinkTarget(true) as FileInfo ?? file).Length;
     }
     [GeneratedRegex(@"-(\d{5})-of-(\d{5})$")] private static partial Regex SplitPattern();
     [GeneratedRegex(@"^sha256:[0-9a-f]{64}$")] private static partial Regex DigestPattern();
+}
+
+/// <summary>
+/// The models that were on this computer last time, kept in model-list.json (docs/design/models-page.md, "The list is kept"):
+/// shown at once when Mason starts, while the folders are checked again. A file with the same parts, sizes and times is not
+/// opened again. It is only ever a shortcut: the check of the folders decides what is listed.
+/// </summary>
+public sealed class ModelList
+{
+    public const string FileName = "model-list.json";
+    /// <summary>Raise it when Mason reads something else from a file, so every file is read again.</summary>
+    const int Format = 1;
+    sealed record Entry(LocalModel Model, string Stamp, ModelMemoryProfile? Memory);
+    sealed record Kept(int Format, int Reader, DateTimeOffset At, Entry[] Models);
+
+    readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset? At { get; private init; }
+    public LocalModel[] Models => entries.Values.Select(e => e.Model).ToArray();
+    public Dictionary<string, ModelMemoryProfile> Memory => entries.Values.Where(e => e.Memory != null).ToDictionary(e => e.Model.Path, e => e.Memory!, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The list as it was kept; empty when there is none or it can't be read.</summary>
+    public static ModelList Read(string dataRoot)
+    {
+        try
+        {
+            var path = Path.Combine(dataRoot, FileName);
+            if (File.Exists(path) && JsonSerializer.Deserialize<Kept>(File.ReadAllText(path)) is { Format: Format, Models: not null } kept && kept.Reader == Mason.Code.ModelDeclaration.FileReader)
+            {
+                var list = new ModelList { At = kept.At };
+                foreach (var e in kept.Models) if (e?.Model is { Path.Length: > 0, Name: not null, Source: not null, Task: not null, Format: not null, Support: not null }) list.entries.TryAdd(e.Model.Path, e);
+                return list;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { }
+        return new();
+    }
+    /// <summary>Keeps the list. What a model needs in memory comes from <paramref name="memory"/>, else from this list while the file is the same.</summary>
+    public void Save(string dataRoot, IEnumerable<LocalModel> models, DateTimeOffset at, IReadOnlyDictionary<string, ModelMemoryProfile>? memory = null)
+    {
+        var next = models.DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).Select(m =>
+        {
+            string stamp = m.Format == "GGUF" && m.Task != "Inventory only" ? Stamp(m.Path) : "";
+            var needs = stamp.Length == 0 ? null : memory?.GetValueOrDefault(m.Path) ?? (entries.GetValueOrDefault(m.Path) is { } e && e.Stamp == stamp ? e.Memory : null);
+            return new Entry(m, stamp, needs is { Unknown: null } ? needs : null);
+        }).ToArray();
+        try { Mason.Code.ModelRecords.WithFileLock(dataRoot, FileName, () => Mason.Code.ModelRecords.WriteAtomic(Path.Combine(dataRoot, FileName), JsonSerializer.Serialize(new Kept(Format, Mason.Code.ModelDeclaration.FileReader, at, next)))); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+    }
+    /// <summary>The model as it was read before, when none of its files changed.</summary>
+    public LocalModel? Same(string path) => Unchanged(path)?.Model;
+    /// <summary>What a model needs in memory: as it was read before when none of its files changed, else read now.</summary>
+    public ModelMemoryProfile MemoryOf(LocalModel model, CancellationToken ct) => Unchanged(model.Path)?.Memory ?? ModelMemory.Read(model, ct);
+    Entry? Unchanged(string path) => entries.TryGetValue(path, out var e) && e.Stamp.Length > 0 && e.Stamp == Stamp(path) ? e : null;
+
+    /// <summary>The parts of a model and the image readers it could use, each with its size and time. Empty when one can't be read.</summary>
+    static string Stamp(string path)
+    {
+        try
+        {
+            if (GgufHeader.Parts(path) is not { } parts || Path.GetDirectoryName(path) is not { } folder) return "";
+            var readers = new[] { folder, Path.GetDirectoryName(folder) }.OfType<string>().SelectMany(f => Directory.EnumerateFiles(f, "*mmproj*.gguf")).Order(StringComparer.OrdinalIgnoreCase);
+            return string.Join("|", parts.Concat(readers).Select(f =>
+            {
+                var file = new FileInfo(f); if (file.LinkTarget != null && file.ResolveLinkTarget(true) is FileInfo real) file = real;
+                return Path.GetFileName(f) + ":" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;
+            }));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return ""; }
+    }
 }
 
 /// <summary>The vision projector (mmproj) that goes with a GGUF's weights (run-fixes.md §4).</summary>

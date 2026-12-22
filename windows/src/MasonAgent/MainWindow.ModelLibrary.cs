@@ -162,18 +162,39 @@ public sealed partial class MainWindow
         .Concat(CompletedDownloads().Select(j => new ModelLocation("Downloaded · " + j.Repository, j.Folder)))
         .DistinctBy(x => Path.TrimEndingDirectorySeparator(x.Path), StringComparer.OrdinalIgnoreCase).ToArray();
 
+    Task listKept = Task.CompletedTask;
+    /// <summary>Keeps the list of models for the next start, one write after another.</summary>
+    void KeepModelList()
+    {
+        if (loadedPreview != null || lastScan is not { } at) return;
+        var files = libraryFiles.ToArray(); var needs = new Dictionary<string, ModelMemoryProfile>(memoryProfiles, StringComparer.OrdinalIgnoreCase); var home = Store.Root;
+        listKept = listKept.ContinueWith(_ => ModelList.Read(home).Save(home, files, at, needs), TaskScheduler.Default);
+    }
+    /// <summary>The models from last time, shown until the folders are checked. Only those in folders that are still chosen.</summary>
+    async Task ShowLastModels()
+    {
+        if (loadedPreview != null || lastScan != null) return;
+        var roots = ScanRoots().Select(r => Path.TrimEndingDirectorySeparator(r.Path) + Path.DirectorySeparatorChar).ToArray(); var home = Store.Root; var downloads = CompletedDownloads();
+        var (at, models, needs) = await Task.Run(() =>
+        {
+            var last = ModelList.Read(home); var models = last.Models.Where(m => roots.Any(r => m.Path.StartsWith(r, StringComparison.OrdinalIgnoreCase))).Select(m => DownloadIdentity(m, downloads)).ToArray();
+            return (last.At, models, last.Memory);
+        });
+        if (at == null || models.Length == 0 || lastScan != null || modelScan != null) return;
+        libraryFiles = models; memoryProfiles = needs; lastScan = at; ForgetDeclarations(); ModelsChanged?.Invoke();
+    }
     async Task ScanModels()
     {
         if (modelScan != null || loadedPreview != null) return;
         using var ct = new CancellationTokenSource(); modelScan = ct; ModelsChanged?.Invoke();
         try
         {
-            var roots = ScanRoots(); var downloads = CompletedDownloads();
+            var roots = ScanRoots(); var downloads = CompletedDownloads(); var home = Store.Root;
             var (result, models, profiles) = await Task.Run(() =>
             {
-                var found = ModelDiscovery.Scan(roots, ct.Token);
+                var last = ModelList.Read(home); var found = ModelDiscovery.Scan(roots, ct.Token, last: last);
                 var named = found.Models.Select(m => DownloadIdentity(m, downloads)).ToArray();
-                return (found, named, named.Where(x => x.Launchable).DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Path, x => ModelMemory.Read(x, ct.Token), StringComparer.OrdinalIgnoreCase));
+                return (found, named, named.Where(x => x.Launchable).DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Path, x => last.MemoryOf(x, ct.Token), StringComparer.OrdinalIgnoreCase));
             }, ct.Token);
             foreach (var m in registeredDownloads.Values.SelectMany(m => m)) if (memoryProfiles.TryGetValue(m.Path, out var known)) profiles.TryAdd(m.Path, known);
             memoryProfiles = profiles; lastScan = result.At;
@@ -182,7 +203,7 @@ public sealed partial class MainWindow
                 : result.Limited ? "There was too much to check. Add a folder closer to your models to find the rest."
                 : result.Notes.Length > 0 ? $"{result.Notes.Length} {(result.Notes.Length == 1 ? "place" : "places")} couldn't be read." : "";
             scanDetails = string.Join("\n", result.Notes);
-            ForgetDeclarations();
+            ForgetDeclarations(); KeepModelList();
             // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept, so what
             // their card declares shows like a Mason download's.
             var cards = ModelAbilities.ReposWithoutCards(libraryFiles.Where(m => m.Launchable));
@@ -214,7 +235,7 @@ public sealed partial class MainWindow
             registeredDownloads[job.Id] = models;
             foreach (var (path, profile) in profiles) memoryProfiles[path] = profile;
             libraryFiles = models.Concat(libraryFiles).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-            DescribeAll(); ModelsChanged?.Invoke();
+            DescribeAll(); KeepModelList(); ModelsChanged?.Invoke();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { status.Text = "The download finished but couldn't be listed: " + e.Message; }
         finally { registeringDownloads.Remove(job.Id); }
@@ -272,7 +293,7 @@ public sealed partial class MainWindow
         bool Same(LocalModel x) => x.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase);
         libraryFiles = libraryFiles.Where(x => !Same(x)).ToArray(); memoryProfiles.Remove(m.Path); setupDrafts.Remove(m.Path); fitAnswers.Remove(m.Path);
         foreach (var key in registeredDownloads.Keys.ToArray()) registeredDownloads[key] = registeredDownloads[key].Where(x => !Same(x)).ToArray();
-        ModelsChanged?.Invoke();
+        KeepModelList(); ModelsChanged?.Invoke();
     }
 
     // ---- loaded models and the one in use ---------------------------------------------------------------------------
@@ -490,11 +511,11 @@ public sealed partial class MainWindow
         {
             if (started) return; started = true;
             ModelNeeds.Changed += () => DispatcherQueue.TryEnqueue(() => { exactNeeds.Clear(); ModelsChanged?.Invoke(); });
-            await RefreshRuntimeFacts(); _ = RefreshLlamaNotice(false); await RefreshGpu(); await ScanModels();
+            await ShowLastModels(); await RefreshRuntimeFacts(); _ = RefreshLlamaNotice(false); await RefreshGpu(); await ScanModels();
         };
         // Every server Mason started stops with it, loaded alongside or not.
         root.Unloaded += (_, _) => { modelScan?.Cancel(); StopMeasuring(); modelServing.Dispose(); };
-        Closed += (_, _) => { readings.Stop(); downloads.Stop(); runtime.Stop(); gpuRead?.Cancel(); hubSearch?.Cancel(); modelHub?.Dispose(); };
+        Closed += (_, _) => { readings.Stop(); downloads.Stop(); runtime.Stop(); gpuRead?.Cancel(); hubSearch?.Cancel(); CloseDiscover(); modelHub?.Dispose(); };
         return page;
     }
 }
