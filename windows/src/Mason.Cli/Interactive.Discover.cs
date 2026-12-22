@@ -77,11 +77,13 @@ internal sealed partial class Interactive
 
     LocalModel? FileOf(HubVariant v) => v.Weights is { Length: > 0 } w ? local.FirstOrDefault(f => Path.GetFileName(f.Path).Equals(Path.GetFileName(w[0].Path), StringComparison.OrdinalIgnoreCase) && f.Bytes == w.Sum(x => x.Size)) : null;
     LocalModel? FileHere(DiscoverModel m) => local.Where(f => Discover.IsFile(m, f)).OrderByDescending(f => LoadedFile(f) != null).FirstOrDefault();
-    DiscoverFit FitHere(DiscoverModel m, HubVariant? build = null, DiscoverAsk? ask = null)
+    /// <summary>How a model does here: the build that was named, else the one on this computer, else (or with <paramref name="best"/>) the best fit.</summary>
+    DiscoverFit FitHere(DiscoverModel m, HubVariant? build = null, DiscoverAsk? ask = null, bool best = false)
     {
-        var key = (m.Id + "@" + m.Build?.Id, build?.Name ?? ask?.Quant ?? "", ask?.UnderGb ?? 0);
+        var key = (m.Id + "@" + m.Build?.Id + (best ? "|best" : ""), build?.Name ?? ask?.Quant ?? "", ask?.UnderGb ?? 0);
         if (discoverFits.TryGetValue(key, out var known)) return known;
-        var file = build == null ? FileHere(m) : FileOf(build); var live = file == null ? null : LoadedFile(file);
+        if (build == null && !best && FileHere(m) is { } mine) build = Discover.Mine(m, mine, ask?.Quant ?? "", ask?.UnderGb);
+        var file = build == null ? null : FileOf(build); var live = file == null ? null : LoadedFile(file);
         string here = file == null ? "" : live != null && live.Id == InUse?.Id ? "In use" : "On this computer";
         bool? Loads(string architecture) => architecture.Length == 0 ? null : discoverFacts.Loads(architecture);
         var judged = m.Build is { Gated: true } gated && discoverToken ? m with { Build = gated with { Gated = false } } : m;
@@ -132,6 +134,7 @@ internal sealed partial class Interactive
         return bar + Dim(new string('─', width - at));
     }
 
+    bool IsBest(DiscoverModel m, DiscoverFit fit) => FitHere(m, best: true).Variant?.Name == fit.Variant?.Name;
     /// <summary>How a build sits here, with the numbers and words of the model card.</summary>
     List<string> FitLines(DiscoverModel m, DiscoverFit fit, bool own, int width)
     {
@@ -163,7 +166,7 @@ internal sealed partial class Interactive
         return lines;
     }
     string AbilityLine(DiscoverModel m) => string.Join("  ", Discover.CanDo(m).Select(c => Term.Paint(Term.Green, "✓") + " " + LowerFirst(c)));
-    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m, DiscoverAsk? ask = null) => FitHere(m, null, ask) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
+    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m, DiscoverAsk? ask = null) => FitHere(m, null, ask, best: true) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
     string BuildLine(DiscoverModel m, HubVariant v, string label, bool chosen, bool names)
     {
         var ink = label == "Best fit" ? Term.Green : "";
@@ -189,7 +192,7 @@ internal sealed partial class Interactive
             {
                 if (words.Length is < 3 or > 4) throw new ArgumentException("Use /discover compare NUMBER NUMBER, with up to three.");
                 await ReadDiscoverPc(); if (discoverDay == null) await ReadDiscoverDay(); var models = new List<DiscoverModel>(); foreach (var word in words[1..]) if (await Listed(word) is { } m && models.All(x => x.Id != m.Id)) models.Add(m);
-                if (models.Count > 1) PrintCompare(models); return;
+                if (models.Count > 1) PrintCompare(models); else Term.Line(Term.Paint(Term.Yellow, "  Name two different models to compare.")); return;
             }
             await ReadDiscoverPc();
             if (words.Length == 1 && int.TryParse(words[0], out _)) { if (await Listed(words[0]) is { } one) PrintDetails(one); return; }
@@ -297,7 +300,7 @@ internal sealed partial class Interactive
         Term.Line("  " + Term.Paint(Term.Bold, Discover.Title(m.Id)) + "   " + Dim(AboutLine(m, licence: true)));
         if (m.Words.Length > 0) { Term.Line(); foreach (var line in Wrap(Plain(m.Words), width)) Term.Line("  " + line); }
         if (AbilityLine(m) is { Length: > 0 } can) { Term.Line(); Term.Line("  " + can); }
-        Term.Line(); foreach (var line in FitLines(m, fit, true, width)) Term.Line("  " + line); if (fit.Here.Length > 0) Term.Line("  " + Term.Paint(Term.Green, fit.Here));
+        Term.Line(); foreach (var line in FitLines(m, fit, IsBest(m, fit), width)) Term.Line("  " + line); if (fit.Here.Length > 0) Term.Line("  " + Term.Paint(Term.Green, fit.Here));
         var steps = Ladder(m);
         if (steps.Length > 0) { Term.Line(); Term.Line("  " + Heading("Builds")); foreach (var (label, v) in steps) Term.Line("  " + BuildLine(m, v, label, false, true)); if (Discover.Runnable(m.Build).Length is var many && many > steps.Length) Term.Line("  " + Dim($"  {many} in all, from {MakerName(m.BuildMaker)}")); }
         Term.Line(); Term.Line("  " + Heading("How it scores")); foreach (var line in ScoreLines(m)) Term.Line("  " + line);
@@ -319,7 +322,7 @@ internal sealed partial class Interactive
             lines.Add(Fill(Dim(Cut(Plain(row.Name), 16)), 18) + string.Concat(row.Cells.Select((c, i) => Fill(Term.Paint(i == row.Best ? Term.Green + Term.Bold : "", Cut(Plain(c), each - 2)), each))));
         return lines;
     }
-    void PrintCompare(IReadOnlyList<DiscoverModel> models) { Term.Line(); foreach (var line in CompareLines(models, Term.Width - 4)) Term.Line("  " + line); }
+    void PrintCompare(IReadOnlyList<DiscoverModel> models) { Term.Line(); foreach (var line in CompareLines(models, Term.Width - 4)) Term.Line(("  " + line).TrimEnd()); }
 
     // ---- getting one ---------------------------------------------------------------------------------------------------------
 
@@ -350,6 +353,7 @@ internal sealed partial class Interactive
         }
         var (text, good, id) = GetBuild(m, chosen, false); if (text.Length == 0) return;
         if (id is not { } job || downloadQueue is not { } queue) { Term.Line("  " + (good ? text : Term.Paint(Term.Yellow, text))); return; }
+        if (discoverPrints) { Term.Line("  " + Term.Paint(Term.Bold, text)); await Finish(await FollowDownload(queue, job)); return; }
         Term.Line("  " + Term.Paint(Term.Bold, text) + Dim(" Keep working, Mason says when it’s ready."));
         if (queue.Snapshot().FirstOrDefault(j => j.Id == job) is { Received: > 0 } going) Term.Line("  " + JobBar(going, 40));
         Term.Line(Dim("  /models shows how far it is and pauses it."));
@@ -383,7 +387,7 @@ internal sealed partial class Interactive
         {
             bool screen = text.Length == 0 && Term.Interactive && Term.Ansi && Console.WindowWidth >= 80 && Console.WindowHeight >= 20;
             if (screen) { await app.ReadDiscoverPc(); await app.DiscoverScreen(); }
-            else { app.discoverPrints = true; await app.DiscoverCommand(text); if (app.discoverListed.Length == 0 && text.Length == 0) return 1; }
+            else { app.discoverPrints = true; await app.DiscoverCommand(text); if (app.discoverListed.Length == 0 && text.Length == 0 || app.SavedDownloads().Any(j => j.State == "Needs attention") && text.StartsWith("get ", StringComparison.OrdinalIgnoreCase)) return 1; }
             return 0;
         }
         catch (OperationCanceledException) { return 0; }

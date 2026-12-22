@@ -26,8 +26,8 @@ The model button sits in the title bar on every screen: a state dot, the name an
 
 ## Models page
 
-Three tabs at the top: **In use**, this page; **Discover**, which finds new ones ([discover.md](discover.md)); and
-**Files and folders**. The dropdown's **See all in Discover** and **Find a model** open Discover too.
+Two tabs at the top: **In use**, this page, and **Discover**, which finds new ones ([discover.md](discover.md)).
+The dropdown's **See all in Discover** and **Find a model** open Discover too.
 
 One column, 880 wide, centred. A single card, top to bottom:
 

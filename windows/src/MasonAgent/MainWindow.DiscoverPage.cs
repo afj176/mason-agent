@@ -53,7 +53,9 @@ public sealed partial class MainWindow
     FrameworkElement SearchBox()
     {
         var box = discoverBox = new TextBox { PlaceholderText = "Search, or say what you need: “small, reads images, under 10 GB”", Height = 48, MinHeight = 48, FontSize = 14, CornerRadius = new CornerRadius(10), Padding = new Thickness(48, 13, 90, 0) };
-        Painted(box, (b, dark) => b.BorderBrush = InkBrush(Ink.Line, dark)); Accessible(box, "Search models, or say what you need");
+        // Windows' own box turns grey when it is typed in; this one keeps the theme's colour.
+        var typing = new SolidColorBrush(); box.Resources["TextControlBackgroundFocused"] = typing;
+        Painted(box, (b, dark) => { b.BorderBrush = InkBrush(Ink.Line, dark); if (InkBrush(Ink.Card, dark) is SolidColorBrush card) typing.Color = card.Color; }); Accessible(box, "Search models, or say what you need");
         var glass = Sign("\uE721", 15, Ink.Muted); glass.HorizontalAlignment = HorizontalAlignment.Left; glass.Margin = new Thickness(18, 0, 0, 0); glass.IsHitTestVisible = false;
         var hint = Panel(Txt("Ctrl F", 11, Ink.Muted), new Thickness(7, 2, 7, 3), 5); hint.HorizontalAlignment = HorizontalAlignment.Right; hint.VerticalAlignment = VerticalAlignment.Center; hint.Margin = new Thickness(0, 0, 16, 0); hint.IsHitTestVisible = false;
         AutomationProperties.SetAccessibilityView(hint.Child, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
@@ -61,7 +63,14 @@ public sealed partial class MainWindow
         // The day's list answers while typing; Hugging Face is asked after a pause or with Enter.
         var wait = discoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
         wait.Tick += (_, _) => { wait.Stop(); if (discoverAt.Step == DiscoverStep.Search && discoverFound == null && !discoverAsk.Empty) { AskHub(); ModelsChanged?.Invoke(); } };
-        box.TextChanged += (_, _) => { if (!discoverTyping) return; wait.Stop(); StartSearch(false); if (box.Text.Trim().Length > 1) wait.Start(); };
+        var before = 0;
+        box.TextChanged += (_, _) =>
+        {
+            // Several letters at once are a paste: a pasted link opens its model.
+            bool pasted = box.Text.Length > before + 1; before = box.Text.Length; if (!discoverTyping) return;
+            wait.Stop(); if (pasted && Discover.Parse(box.Text).Repository.Length > 0) { StartSearch(true); return; }
+            StartSearch(false); if (box.Text.Trim().Length > 1) wait.Start();
+        };
         box.KeyDown += (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Enter) { wait.Stop(); StartSearch(true); e.Handled = true; }

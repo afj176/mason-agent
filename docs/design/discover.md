@@ -133,13 +133,16 @@ Words become filters. Each shows as a chip that can be removed: "Mason read that
   "Can't read images"). With a name, every match is listed there whatever it misses.
 - The first result is chosen, and its preview is beside the list: what fits, the bar, the builds, and **Why it's first**, made only of
   facts used to order it. In a narrow window the preview is left out and a row opens the model.
-- A pasted Hugging Face link or `owner/name` opens that model.
+- A pasted Hugging Face link or `owner/name` opens that model, whatever filters were kept. Typed by hand it lists the model, and Enter opens it.
 
 ## 8. A model
 
 **‹ Discover** goes back to where you were. The name, maker, size, release month and licence; what it can do; **Compare**
 and **Get**. Then:
 
+- **What is here comes first**: when a file of the model is on this computer, its own build is the one shown, with its size and
+  fit, in lists, Compare and on this page; the best fit keeps its mark in **Pick a build**. Picking a build that isn't here offers
+  its download and its test. A search that asks for a size or a precision the file doesn't have shows the build that does.
 - **The fit**: the same words, bar and rules as the card in models-page.md, and **Pick a build**. "From Unsloth. Worked
   out from the file on Hugging Face."
 - **How it scores**: the coding score first, then others, up to four. **On your computer** has your coding test, or
@@ -180,6 +183,7 @@ model in use has on the same benchmark. Opening it, or closing it with its ×, p
 | `/discover get N` | Download its best build. `/discover get N q5_k_m` picks a build |
 | `/discover compare N N` | Side by side, up to three |
 | `mason discover OWNER/NAME` | Details of one model. A Hugging Face link works too |
+| `mason discover get OWNER/NAME [BUILD]` | Downloads it and waits until it is here |
 
 In the browser, `c` picks a model and a second `c` opens the comparison; a third model joins it. `s` changes the order
 of a search, `o` opens the model's page on Hugging Face, page down reads on, and a number opens one of "If you like this".
