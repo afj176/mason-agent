@@ -128,20 +128,11 @@ public final class DiscoverLines {
 
     // MARK: how a model sits here
 
-    /// The file of a build, when it is here.
-    public func file(_ build: HubBuild) -> LocalModel? {
-        let name = (build.file as NSString).lastPathComponent
-        return here.files.first { $0.incomplete == nil && $0.bytes == build.bytes && ($0.path as NSString).lastPathComponent == name }
-    }
-    public func fit(_ m: DiscoverModel, _ build: HubBuild? = nil, ask: DiscoverAsk = DiscoverAsk()) -> DiscoverFit {
-        let key = [m.id, m.build?.id ?? "", build.map { "file " + $0.file } ?? ask.quant, build == nil ? ask.underGb.map { String($0) } ?? "" : ""].joined(separator: "|")
+    /// The build that was named, else the one on this Mac, else (or with `best`) the best fit.
+    public func fit(_ m: DiscoverModel, _ build: HubBuild? = nil, ask: DiscoverAsk = DiscoverAsk(), best: Bool = false) -> DiscoverFit {
+        let key = [best ? "best" : "", m.id, m.build?.id ?? "", build.map { "file " + $0.file } ?? ask.quant, build == nil ? ask.underGb.map { String($0) } ?? "" : ""].joined(separator: "|")
         if let known = fits[key] { return known }
-        var fit: DiscoverFit
-        if let build {
-            let file = self.file(build), used = file != nil && file?.path == here.inUse
-            fit = Discover.fit(m, build: build, memory: here.memory, loads: here.loads, here: file == nil ? "" : used ? DiscoverFit.inUse : DiscoverFit.onThisComputer, known: here.known)
-            if used, let context = here.context { fit.room = context }
-        } else { fit = here.hit(m, ask: ask).fit }
+        let fit = (build.map { here.hit(m, build: $0) } ?? here.hit(m, ask: ask, best: best)).fit
         fits[key] = fit
         return fit
     }
@@ -149,7 +140,7 @@ public final class DiscoverLines {
     func dayHits() -> [DiscoverHit] { day?.models.map { hit($0) } ?? [] }
     func hits(_ search: DiscoverSearch) -> (matches: [DiscoverHit], close: [DiscoverHit]) { search.hits(day, judge: { self.hit($0, ask: $1) }, now: now()) }
     func ladder(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> [Discover.Step] {
-        let fit = self.fit(m, ask: ask)
+        let fit = self.fit(m, ask: ask, best: true)
         return fit.build.map { Discover.ladder(Discover.runnable(m.build), best: $0, fits: fit.wholly) } ?? []
     }
     /// The build someone named: its quant, its place among the builds ("smallest"), or a part of its file's name.
@@ -165,7 +156,7 @@ public final class DiscoverLines {
     /// Why a build can't be downloaded, or that it is here; nil when it can.
     public func refused(_ m: DiscoverModel, _ build: HubBuild?) -> (text: String, good: Bool)? {
         let name = title(m.id), fit = self.fit(m, build)
-        if let file = build.map({ self.file($0) }) ?? fit.build.flatMap({ self.file($0) }) ?? here.file(m) { return ("\(name) is on this computer. /models start \(DiscoverText.plain(file.name)) loads it.", true) }
+        if let file = build.map({ here.file($0) }) ?? here.file(m) { return ("\(name) is on this computer. /models start \(DiscoverText.plain(file.name)) loads it.", true) }
         guard let repository = m.build, fit.build != nil else { return ("Nobody has made a build of \(name) that Mason can run yet.", false) }
         if fit.place == .needsAccess { return ("\(name) needs access. Accept its terms at https://huggingface.co/\(DiscoverText.plain(repository.id)) first.", false) }
         return nil
@@ -173,7 +164,7 @@ public final class DiscoverLines {
 
     private func card(_ m: DiscoverModel, _ fit: DiscoverFit) -> ModelCard? {
         guard let build = fit.build, fit.place != .needsAccess, let profile = here.known?(m, build) else { return nil }
-        let file = self.file(build), setup = file.flatMap { running($0.path) }
+        let file = here.file(build), setup = file.flatMap { running($0.path) }
         return ModelCard(name: title(m.id), path: file?.path ?? build.file, setup: setup ?? CardSetup.placed(profile, memory: here.memory), running: setup,
                          inUse: here.inUse.map { (name: ($0 as NSString).lastPathComponent, path: $0) }, memory: memory, profile: profile, graphics: graphics, repository: file == nil ? m.build?.id : nil)
     }
@@ -242,9 +233,10 @@ public final class DiscoverLines {
     }
 
     /// How a build sits here, with the numbers and words of the model card.
-    func fitLines(_ m: DiscoverModel, _ fit: DiscoverFit, own: Bool, _ width: Int) -> [String] {
+    func fitLines(_ m: DiscoverModel, _ fit: DiscoverFit, _ width: Int) -> [String] {
+        let own = fit.build?.file == self.fit(m, best: true).build?.file
         func say(_ text: String, _ tone: CardTone) -> [String] { DiscoverText.wrap(DiscoverText.plain(text), width).map { ink.paint(tone == .good ? ink.dim : self.tone(tone), $0) } }
-        let block = DiscoverFitBlock(m, fit: fit, best: self.fit(m), card: card(m, fit))
+        let block = DiscoverFitBlock(m, fit: fit, best: self.fit(m, best: true), card: card(m, fit))
         guard fit.build != nil else { return [ink.paint(ink.bold, block.headline)] + say(block.note, .plain) }
         var lines = fit.place == .needsEngine ? say("Your llama.cpp doesn’t know this model yet. /models runtime updates it.", .caution) : []
         lines.append(ink.paint(ink.bold, block.headline) + (block.tooBig ? block.card == nil ? "" : "   " + ink.paint(ink.red, "too big") : own && fit.wholly ? "   " + ink.paint(ink.green, "best fit") : ""))
@@ -342,7 +334,7 @@ public final class DiscoverLines {
         if !m.words.isEmpty { part(nil, DiscoverText.wrap(DiscoverText.plain(m.words), wide)) }
         let can = abilities(m)
         if !can.isEmpty { part(nil, [can.joined(separator: "  ")]) }
-        part(nil, fitLines(m, fit, own: true, wide) + (fit.here.isEmpty ? [] : [ink.paint(ink.green, fit.here)]))
+        part(nil, fitLines(m, fit, wide) + (fit.here.isEmpty ? [] : [ink.paint(ink.green, fit.here)]))
         if !steps.isEmpty { part("Builds", steps.map { buildLine(m, $0.build, $0.label, chosen: false, names: true) } + (builds.count > steps.count ? [ink.faint("  \(builds.count) in all, from \(maker(m.buildMaker))")] : [])) }
         part("How it scores", scores(m))
         let made = self.made(m)

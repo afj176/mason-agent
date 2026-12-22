@@ -221,7 +221,8 @@ struct DiscoverScores: View {
     let m: DiscoverModel
     let fit: DiscoverFit
 
-    var file: LocalModel? { fit.build.flatMap { model.localFile(for: $0) } ?? model.discoverHere().file(m) }
+    /// The file of the build that is shown; another build's file has its own result.
+    var file: LocalModel? { fit.build.flatMap { model.localFile(for: $0) } }
 
     var body: some View {
         let scores = Discover.shown(m, coding: state.day?.codingKey ?? "")

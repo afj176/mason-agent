@@ -110,11 +110,12 @@ extension AppModel {
         return state.here
     }
 
-    func discoverHit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> DiscoverHit {
+    /// How a model does here: the build on this Mac, else (or with `best`) the best fit.
+    func discoverHit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk(), best: Bool = false) -> DiscoverHit {
         let here = discoverHere(), under = ask.underGb.map { String($0) } ?? ""
-        let key = [m.id, m.build?.id ?? "", ask.quant, under].joined(separator: "|")
+        let key = [m.id, m.build?.id ?? "", ask.quant, under, best ? "best" : ""].joined(separator: "|")
         if let known = discover.fits[key] { return DiscoverHit(m, known) }
-        let hit = here.hit(m, ask: ask)
+        let hit = here.hit(m, ask: ask, best: best)
         discover.fits[key] = hit.fit
         return hit
     }
@@ -123,16 +124,12 @@ extension AppModel {
     func discoverFit(_ m: DiscoverModel, build: HubBuild) -> DiscoverFit {
         let here = discoverHere(), key = [m.id, m.build?.id ?? "", "file", build.file].joined(separator: "|")
         if let known = discover.fits[key] { return known }
-        var fit = here.hit(m, build: build).fit
-        if let file = localFile(for: build) {
-            fit = Discover.fit(m, build: build, memory: here.memory, loads: here.loads, here: file.path == here.inUse ? DiscoverFit.inUse : DiscoverFit.onThisComputer, known: here.known)
-            if file.path == here.inUse, let context = here.context { fit.room = context }
-        }
+        let fit = here.hit(m, build: build).fit
         discover.fits[key] = fit
         return fit
     }
 
-    /// The fit of the build that was picked for a model, or of the one Mason chose.
+    /// The fit of the build that was picked for a model, else of the one here or the one Mason chose.
     func pickedFit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> DiscoverFit {
         if let name = discover.picked[m.id], let build = m.build?.builds.first(where: { $0.file == name }) { return discoverFit(m, build: build) }
         return discoverHit(m, ask: ask).fit
@@ -147,7 +144,7 @@ extension AppModel {
     /// What the model's part about fit says and draws, with the rules and the words of the card.
     func fitBlock(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> DiscoverFitBlock {
         let fit = pickedFit(m, ask: ask)
-        return DiscoverFitBlock(m, fit: fit, best: discoverHit(m).fit, card: discoverCard(m, fit))
+        return DiscoverFitBlock(m, fit: fit, best: discoverHit(m, best: true).fit, card: discoverCard(m, fit))
     }
 
     private func discoverCard(_ m: DiscoverModel, _ fit: DiscoverFit) -> ModelCard? {

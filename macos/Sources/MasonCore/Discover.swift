@@ -45,8 +45,12 @@ public struct DiscoverModel: Codable, Equatable, Identifiable {
 
     public var maker: String { Discover.owner(id) }
     public var buildMaker: String { build.map { Discover.owner($0.id) } ?? "" }
-    /// What a build downloads: its weights and, when the model reads images, the file that lets it.
-    public func bytes(_ build: HubBuild) -> Int64 { build.bytes + (self.build?.projectorForDownload?.bytes ?? 0) }
+    /// What a build downloads: its weights and, when the model reads images, the file that lets it. A file from elsewhere is
+    /// its own size.
+    public func bytes(_ build: HubBuild) -> Int64 {
+        guard let own = self.build, own.builds.contains(where: { $0.file == build.file && $0.bytes == build.bytes }) else { return build.bytes }
+        return build.bytes + (own.projectorForDownload?.bytes ?? 0)
+    }
 }
 
 public struct DiscoverMaker: Codable, Equatable {
@@ -430,6 +434,16 @@ public enum Discover {
     }
     public static func isFile(_ m: DiscoverModel, _ model: LocalModel) -> Bool { isFile(m, name: model.name, path: model.path, bytes: model.bytes) }
 
+    /// The build a file on this Mac is, so the size and the fit shown are its own and not those of a build that isn't here.
+    /// Nil when it is not what was asked for.
+    public static func mine(_ m: DiscoverModel, _ model: LocalModel, quant: String = "", underGb: Double? = nil) -> HubBuild? {
+        let own = (model.path as NSString).lastPathComponent
+        let build = m.build?.builds.first { !$0.isProjector && same(file($0), own) && $0.bytes == model.bytes } ?? HubBuild(file: own, bytes: model.bytes, sha256: "")
+        if !quant.isEmpty, !same(build.variant, quant), !same(build.quant, quant) { return nil }
+        if let underGb, gigabytes(m.bytes(build)) > underGb { return nil }
+        return build
+    }
+
     public static func canDo(_ m: DiscoverModel) -> [String] {
         [m.tools == true ? "Calls tools" : nil, m.thinks == true ? "Thinks" : nil, m.images == true ? "Reads images" : nil, m.audio == true ? "Hears audio" : nil].compactMap { $0 }
     }
@@ -802,14 +816,24 @@ public struct DiscoverHere {
         let own = files.filter { $0.startable && Discover.isFile(m, $0) }
         return own.first { $0.path == inUse } ?? own.first
     }
-    public func hit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> DiscoverHit {
-        let file = self.file(m), used = file != nil && file?.path == inUse
-        var fit = Discover.fit(m, memory: memory, quant: ask.quant, loads: loads, here: file == nil ? "" : used ? DiscoverFit.inUse : DiscoverFit.onThisComputer, known: known, underGb: ask.underGb)
-        if used, let context { fit.room = context }
-        return DiscoverHit(m, fit)
+    /// The file of a build, when it is here. Another publisher's file can have the same name, so the size has to match too;
+    /// one that was cut off is downloaded again.
+    public func file(_ build: HubBuild) -> LocalModel? {
+        let name = (build.file as NSString).lastPathComponent
+        return files.first { $0.incomplete == nil && $0.bytes == build.bytes && ($0.path as NSString).lastPathComponent == name }
+    }
+    /// How a model does here: the build on this Mac, else (or with `best`) the best fit.
+    public func hit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk(), best: Bool = false) -> DiscoverHit {
+        let own = best ? [] : files.filter { $0.startable && Discover.isFile(m, $0) }
+        let mine = (own.filter { $0.path == inUse } + own).lazy.compactMap { Discover.mine(m, $0, quant: ask.quant, underGb: ask.underGb) }.first
+        if let build = mine ?? Discover.fit(m, memory: memory, quant: ask.quant, known: known, underGb: ask.underGb).build { return hit(m, build: build) }
+        return DiscoverHit(m, Discover.fit(m, memory: memory))
     }
     public func hit(_ m: DiscoverModel, build: HubBuild) -> DiscoverHit {
-        DiscoverHit(m, Discover.fit(m, build: build, memory: memory, loads: loads, known: known))
+        let file = self.file(build), used = file != nil && file?.path == inUse
+        var fit = Discover.fit(m, build: build, memory: memory, loads: loads, here: file == nil ? "" : used ? DiscoverFit.inUse : DiscoverFit.onThisComputer, known: known)
+        if used, let context { fit.room = context }
+        return DiscoverHit(m, fit)
     }
     /// The model of the day's list that is in use.
     public func inUse(_ models: [DiscoverModel]) -> DiscoverModel? {

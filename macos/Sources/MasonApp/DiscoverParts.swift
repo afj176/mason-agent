@@ -203,8 +203,8 @@ struct DiscoverGetButton: View {
     var height: CGFloat = 34
 
     var name: String { Discover.title(m.id) }
-    /// The file on this Mac: the very build, else another of the same model.
-    var file: LocalModel? { fit.here.isEmpty ? nil : fit.build.flatMap { model.localFile(for: $0) } ?? model.discoverHere().file(m) }
+    /// The file of the build that is shown, when it is on this Mac.
+    var file: LocalModel? { fit.here.isEmpty ? nil : fit.build.flatMap { model.localFile(for: $0) } }
 
     func style(_ primary: Bool) -> ShellButtonStyle { ShellButtonStyle(primary: primary, height: height, size: 13, padding: 16) }
 

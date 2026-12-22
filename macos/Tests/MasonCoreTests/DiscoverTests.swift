@@ -216,6 +216,29 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(used.hit(strong).fit.text, "On this computer")
     }
 
+    func testTheBuildThatIsHereIsTheOneShown() {
+        let m = model("n/Nova-30B", 1, nil, 10, images: true), small = m.build!.builds[0], large = m.build!.builds[1]
+        func file(_ name: String, _ bytes: Int64) -> LocalModel { LocalModel(name: name, path: "/m/\(name).gguf", bytes: bytes, source: "") }
+        let own = file("Nova-30B-Q4_K_M", small.bytes), other = file("Nova-30B-Q3_K_M", 7_000_000_000), sharp = file("Nova-30B-Q8_0", large.bytes)
+        XCTAssertEqual(Discover.mine(m, own), small)
+        XCTAssertEqual(Discover.mine(m, other)?.file, "Nova-30B-Q3_K_M.gguf"); XCTAssertEqual(m.bytes(Discover.mine(m, other)!), 7_000_000_000, "a file from elsewhere keeps its own size")
+        XCTAssertNil(Discover.mine(m, own, quant: "Q8_0")); XCTAssertNil(Discover.mine(m, sharp, underGb: 15)); XCTAssertNotNil(Discover.mine(m, own, quant: "q4_k_m", underGb: 15))
+
+        let best = DiscoverHere(memory: memory).hit(m).fit.build!
+        for one in [other, best == small ? sharp : own] {
+            let here = DiscoverHere(memory: memory, files: [one]), hit = here.hit(m)
+            XCTAssertEqual(hit.fit.here, "On this computer"); XCTAssertEqual(hit.fit.bytes, one.bytes); XCTAssertEqual(here.hit(m, best: true).fit.build, best); XCTAssertEqual(here.hit(m, best: true).fit.here, "")
+            let block = DiscoverFitBlock(m, fit: hit.fit, best: here.hit(m, best: true).fit, card: nil)
+            XCTAssertNotEqual(block.label, DiscoverWords.bestFit); XCTAssertEqual(block.steps.first { $0.label == "Best fit" }?.build, best)
+            XCTAssertEqual(here.hit(m, build: best).fit.here, "", "another build that is picked can still be had")
+        }
+        // A size or a precision the file doesn't have shows the build that does; of two files, the one that was asked for.
+        XCTAssertEqual(DiscoverHere(memory: memory, files: [own]).hit(m, ask: DiscoverAsk().with { $0.quant = "Q8_0" }).fit.build, large)
+        let both = DiscoverHere(memory: memory, files: [own, sharp]).hit(m, ask: DiscoverAsk().with { $0.quant = "Q8_0" }).fit
+        XCTAssertEqual(both.build, large); XCTAssertEqual(both.here, "On this computer")
+        XCTAssertEqual(DiscoverHere(memory: memory, files: [own, sharp], inUse: sharp.path).hit(m).fit.build, large, "the one in use first")
+    }
+
     func testTheWayBackLeadsWhereItCameFrom() {
         var trail = DiscoverTrail()
         trail.home(searching: true); trail.go(.model("a/b")); trail.go(.model("a/b")); trail.go(.compare(["a/b", "c/d"])); trail.change(to: .compare(["a/b"]))

@@ -398,15 +398,18 @@ public final class DiscoverBrowser {
             guard missing.contains(openId.lowercased()) else { return [spinner + " Reading " + DiscoverText.cut(openId, width - 12)] }
             return [DiscoverWords.missing + "."] + DiscoverText.wrap(openId + " isn’t on Hugging Face, or it didn’t answer.", width).map(ink.faint)
         }
-        let best = lines.fit(m).build
+        let first = lines.fit(m).build
         builds = Discover.runnable(m.build)
-        if !builds.indices.contains(build) { build = max(0, builds.firstIndex { $0.file == best?.file } ?? 0) }
+        let count = builds.count
+        // A file from elsewhere is among them: it is the one that is here.
+        if let first, !builds.contains(where: { $0.file == first.file }) { builds = (builds + [first]).sorted { $0.bytes < $1.bytes } }
+        if !builds.indices.contains(build) { build = builds.firstIndex { $0.file == first?.file } ?? 0 }
         let shown = builds.isEmpty ? nil : builds[build], can = lines.abilities(m)
         var left = [ink.paint(ink.bold, DiscoverText.cut(lines.title(m.id), width))] + DiscoverText.wrap(lines.about(m, licence: true), width).map(ink.faint)
         if !can.isEmpty { left.append(can.joined(separator: "  ")) }
-        left += [""] + lines.fitLines(m, shown.map { lines.fit(m, $0) } ?? lines.fit(m), own: shown?.file == best?.file, width)
-        guard shown != nil else { return left }
-        left += ["", ink.heading(builds.count == 1 ? "Its build" : "All \(builds.count) builds") + ink.faint(" from " + DiscoverText.cut(lines.maker(m.buildMaker), 20))]
+        left += [""] + lines.fitLines(m, shown.map { lines.fit(m, $0) } ?? lines.fit(m), width)
+        guard count > 0 else { return left }
+        left += ["", ink.heading(count == 1 ? "Its build" : "All \(count) builds") + ink.faint(" from " + DiscoverText.cut(lines.maker(m.buildMaker), 20))]
         let steps = lines.ladder(m), room = max(3, height - left.count), from = min(max(0, builds.count - room), max(0, build - room / 2))
         for index in from..<min(builds.count, from + room) {
             let line = lines.buildLine(m, builds[index], steps.first { $0.build.file == builds[index].file }?.label ?? "", chosen: index == build, names: true)
@@ -425,7 +428,7 @@ public final class DiscoverBrowser {
         if !said.isEmpty { about += said.prefix(4).enumerated().map { $0 == 3 && said.count > 4 ? DiscoverText.cut($1 + " …", width) : $1 } + [""] }
         let can = lines.abilities(m), row = can.joined(separator: "  ")
         if !can.isEmpty { about += (DiscoverText.columns(row) <= width ? [row] : can) + [""] }
-        about += lines.fitLines(m, fit, own: true, width)
+        about += lines.fitLines(m, fit, width)
         if !fit.here.isEmpty { about.append(ink.paint(ink.green, fit.here)) }
         let steps = lines.ladder(m, ask: ask)
         if steps.count > 1 { about += ["", ink.heading("Builds")] + steps.map { lines.buildLine(m, $0.build, $0.label, chosen: $0.build.file == fit.build?.file, names: false) } }
