@@ -269,8 +269,15 @@ extension ModelLibrary {
         guard let data = try? Data(contentsOf: home.appendingPathComponent(listFile)), let kept = try? JSONDecoder().decode(Kept.self, from: data), kept.format == listFormat else { return nil }
         scanLock.lock(); scanned.merge(kept.models) { known, _ in known }; scanLock.unlock()
         ModelMemory.recall(kept.profiles)
-        let roots = folders.map { $0.url.standardizedFileURL.path + "/" }
-        return (kept.at, sorted(Discover.distinct(kept.models.values.filter { model in roots.contains { model.path.hasPrefix($0) } }) { $0.path }))
+        // A folder reached through a link lists its files where the link leads, so both sides are compared there. A file in
+        // the Hugging Face cache is a link itself: the folder it stands in counts, not where it leads.
+        func place(_ url: URL) -> String { url.resolvingSymlinksInPath().path + "/" }
+        let roots = folders.map { place($0.url) }
+        let here = kept.models.values.filter { model in
+            let file = URL(fileURLWithPath: model.path), own = place(file), above = place(file.deletingLastPathComponent())
+            return roots.contains { above.hasPrefix($0) || model.transformers && own.hasPrefix($0) }
+        }
+        return (kept.at, sorted(Discover.distinct(here) { $0.path }))
     }
     /// Checks the folders and keeps the list. A file that didn't change since the last check isn't opened again.
     public static func look(home: URL = DataHome.url, folders: [(name: String, url: URL)] = commonFolders()) -> [LocalModel] {

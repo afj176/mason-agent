@@ -353,6 +353,9 @@ final class HarnessSpeedTests: XCTestCase {
         let found = ModelLibrary.look(home: home, folders: places)
         XCTAssertEqual(ModelLibrary.last(home: home, folders: places)?.models, found)
         XCTAssertEqual(ModelLibrary.last(home: home, folders: [])?.models, [], "a folder that is no longer chosen is left out")
+        let link = folder.appendingPathComponent("kept-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: models)
+        XCTAssertEqual(ModelLibrary.last(home: home, folders: [(name: "Test", url: link)])?.models, found, "a folder reached through a link is the same folder")
         // Another start: what the list says about an unchanged file is taken as it is, and a changed one is read.
         let other = folder.appendingPathComponent("kept-other")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
