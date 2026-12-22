@@ -89,8 +89,10 @@ private:
     void read_day();
     std::vector<Model> by_trend() const;
     const mason::LocalModel* file_of(const Model& model, const mason::HubBuild& build) const;
-    const mason::LocalModel* file_here(const Model& model) const;
-    Fit fit_here(const Model& model, const mason::HubBuild* build = nullptr, const mason::discover::Ask* ask = nullptr);
+    std::vector<const mason::LocalModel*> files_here(const Model& model) const;
+    const mason::LocalModel* file_here(const Model& model, const Fit& fit) const;
+    Fit fit_here(const Model& model, const mason::HubBuild* build = nullptr, const mason::discover::Ask* ask = nullptr, bool best = false);
+    bool is_best(const Model& model, const Fit& fit);
     std::vector<Hit> day_hits();
     std::string maker_name(const std::string& maker);
     mason::discover::Results hits(const mason::discover::Ask& ask, mason::discover::Order order, const std::vector<Model>* found);

@@ -68,7 +68,8 @@ void test_discover_examples() {
         HubRepository repository;
         std::vector<std::string> got, want;
         for (const json& one : c["builds"]) repository.builds.push_back(discover_build(one[0], one[1]));
-        for (const HubBuild& build : discover::whole_model(repository, c["parameters"])->builds) got.push_back(build.file);
+        const auto whole = discover::whole_model(repository, c["parameters"]);
+        for (const HubBuild& build : whole->builds) got.push_back(build.file);
         for (const json& one : c["is"]) want.push_back("Nova-30B-" + one.get<std::string>() + ".gguf");
         same(joined_with(got, "|"), joined_with(want, "|"), "files that hold the model");
     }
@@ -147,7 +148,9 @@ void test_discover_rules() {
     auto gated = strong;
     gated.build->gated = true;
     same(discover::fit(gated, pc).line().text, "Needs access", "access");
-    same(discover::fit(strong, pc, "", [](const std::string&) { return std::optional(false); }).line().text, "Needs a newer llama.cpp", "engine");
+    auto newer = strong;
+    newer.architecture = "nova2";
+    same(discover::fit(newer, pc, "", [](const std::string&) { return std::optional(false); }).line().text, "Needs a newer llama.cpp", "engine");
     CHECK(discover::fit(discover_model("g/Big-30B", 1, std::nullopt, 11.5), pc, "", nullptr, "", nullptr, 12.0).build->file.find("Q4_K_M") != std::string::npos);
     CHECK(discover::fit(strong, pc, "", nullptr, "", nullptr, 5.0).build->bytes > 5 * kGiB);
     same(discover::quant(discover::fit(strong, pc, "Q8_0").build->file), "Q8_0", "a build asked for by name");
@@ -220,6 +223,20 @@ void test_discover_rules() {
     const auto alike = discover::alike(hit(popular), hits, day);
     CHECK(alike.size() >= 2 && alike[0].second == "Scores higher on SWE" && (alike[1].second == "Longer context, 256K" || alike[1].second == "A fifth of the size or less"));
 
+    // A name finds the original before its copies, also when the model itself is made with little context.
+    auto mini = tiny;
+    mini.id = "o/Mini-1B";
+    mini.context = 8192;
+    mini.trending = 9;
+    mini.scores.clear();
+    auto copy = mini;
+    copy.id = "q/Mini-1B-GGUF";
+    copy.context = 0;
+    copy.trending = 1;
+    auto tuned = copy;
+    tuned.id = "r/Mini-1B-Wild";
+    same(ids_of(discover::find({hit(copy), hit(tuned), hit(mini)}, discover::parse("mini 1b"), discover::Order::BestMatch, key, now).matches), "o/Mini-1B,r/Mini-1B-Wild,q/Mini-1B-GGUF", "a name finds the original first");
+
     // Compare and the title bar.
     const auto rows = discover::compare({hit(strong), hit(tiny), hit(huge)}, &day, [](const discover::Model& model) { return std::string(model.id == "c/Tiny-3B" ? "4 of 4 pass" : ""); });
     const auto row = [&](const std::string& name) { return *std::find_if(rows.begin(), rows.end(), [&](const auto& one) { return one.name == name; }); };
@@ -234,13 +251,28 @@ void test_discover_rules() {
     old.created = now - 31 * 24 * 3600;
     CHECK(!discover::new_and_fits(hits, key, &unscored, {}, now) && !discover::new_and_fits({hit(old)}, key, &popular, {}, now));
     LocalModel file;
-    file.name = "Strong-30B-Q4_K_M.gguf";
+    file.name = "Strong-30B-Q4_K_M";
     file.path = "/m/Strong-30B-Q4_K_M.gguf";
     file.bytes = 1;
     CHECK(discover::is_file(strong, file));
-    file.name = "Other-Q4_K_M.gguf";
+    file.name = "Other-Q4_K_M";
     file.path = "/m/Other-Q4_K_M.gguf";
     CHECK(!discover::is_file(strong, file));
+    // The build that is here is the one shown; a file from elsewhere keeps its own size, and one that isn't what was asked
+    // for steps aside.
+    discover::Model two = strong;
+    const auto gib = [](double size) { return static_cast<int64_t>(size * kGiB); };
+    two.build->builds = {{"Nova-30B-Q2_K.gguf", gib(10), ""}, {"Nova-30B-Q4_K_M.gguf", gib(20), ""}};
+    const auto here = [&](const std::string& name, double size) {
+        LocalModel one;
+        one.name = name;
+        one.path = "/m/" + name;
+        one.bytes = gib(size);
+        return one;
+    };
+    const auto small = discover::mine(two, here("Nova-30B-Q2_K.gguf", 10)), other = discover::mine(two, here("Nova-30B-Q3_K_M.gguf", 14));
+    CHECK(small && small->file == two.build->builds[0].file && other && other->file == "Nova-30B-Q3_K_M.gguf" && discover::bytes_of(*two.build, *other) == static_cast<double>(gib(14)));
+    CHECK(!discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") && !discover::mine(two, here("Nova-30B-Q4_K_M.gguf", 20), "", 15.0) && discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15.0));
 }
 
 /// A stand-in for Hugging Face: one model with two copies, a page, scores, a benchmark and a maker.

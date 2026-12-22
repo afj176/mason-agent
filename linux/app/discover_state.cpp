@@ -138,34 +138,56 @@ const discover::Pc& DiscoverState::pc() {
     return pc_;
 }
 
-const LocalModel* DiscoverState::file_here(const discover::Model& model) const {
-    const LocalModel* found = nullptr;
+std::vector<const LocalModel*> DiscoverState::files_here(const discover::Model& model) const {
+    std::vector<const LocalModel*> found;
     for (const LocalModel& file : controller_.local_models) {
-        if (!file.startable() || !discover::is_file(model, file)) continue;
-        // A loaded one first.
-        if (!found || controller_.loaded().find(file.path)) found = &file;
+        if (file.startable() && discover::is_file(model, file)) found.push_back(&file);
     }
+    // The one in use first, then a loaded one.
+    const auto rank = [this](const LocalModel* file) {
+        const ModelServer* live = controller_.loaded().find(file->path);
+        return !live ? 2 : live == controller_.server() ? 0 : 1;
+    };
+    std::stable_sort(found.begin(), found.end(), [&](const auto* one, const auto* two) { return rank(one) < rank(two); });
     return found;
 }
 
 const LocalModel* DiscoverState::file_here(const discover::Model& model, const discover::Fit& fit) const {
     if (fit.build && model.build) {
-        if (const LocalModel* exact = controller_.on_this_computer(discover::found_of(model, *fit.build))) return exact;
+        // Another build of it is not this one.
+        return controller_.on_this_computer(discover::found_of(model, *fit.build));
     }
-    return file_here(model);
+    const auto files = files_here(model);
+    return files.empty() ? nullptr : files.front();
 }
 
-discover::Fit DiscoverState::fit(const discover::Model& model, const HubBuild* build, const discover::Ask* ask) {
+discover::Fit DiscoverState::fit(const discover::Model& model, const HubBuild* build, const discover::Ask* ask, bool best) {
     const discover::Pc& now = pc();
-    const std::string key = model.id + "@" + (model.build ? model.build->id : "") + "|" + (build ? build->file : ask ? ask->quant : "") + "|" + (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
+    const std::string key = model.id + "@" + (model.build ? model.build->id : "") + (best ? "|best|" : "|") + (build ? build->file : ask ? ask->quant : "") + "|" + (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
     if (const auto found = fits_.find(key); found != fits_.end()) return found->second;
-    const LocalModel* file = build ? controller_.on_this_computer(discover::found_of(model, *build)) : file_here(model);
+    const discover::Loads loads = [this](const std::string& architecture) { return controller_.engine_loads(architecture); };
+    const discover::Known known = [this](const discover::Model& of, const HubBuild& one) { return reader_.known(of, one); };
+    const std::string quant = ask ? ask->quant : "";
+    const std::optional<double> under_gb = ask ? ask->under_gb : std::nullopt;
+    // The build that is here is the one shown, unless another was asked for.
+    std::optional<HubBuild> own;
+    if (!build && !best) {
+        for (const LocalModel* one : files_here(model)) {
+            if ((own = discover::mine(model, *one, quant, under_gb))) break;
+        }
+    }
+    discover::Fit fit;
+    if (build) own = *build;
+    else if (!own) {
+        fit = discover::fit(model, now, quant, loads, "", known, under_gb);
+        own = fit.build;
+    }
+    fit.build = own;
+    const LocalModel* file = file_here(model, fit);
     const ModelServer* live = file ? controller_.loaded().find(file->path) : nullptr;
     const bool used = live && live == controller_.server();
     const std::string here = !file ? "" : used ? "In use" : "On this computer";
-    const discover::Loads loads = [this](const std::string& architecture) { return controller_.engine_loads(architecture); };
-    const discover::Known known = [this](const discover::Model& of, const HubBuild& one) { return reader_.known(of, one); };
-    discover::Fit fit = build ? discover::fit_of(model, *build, now, loads, here, known) : discover::fit(model, now, ask ? ask->quant : "", loads, here, known, ask ? ask->under_gb : std::nullopt);
+    fit = own ? discover::fit_of(model, *own, now, loads, here, known) : discover::fit(model, now, quant, loads, here, known, under_gb);
     if (used) fit.room = live->context;
     return fits_[key] = fit;
 }

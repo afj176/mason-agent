@@ -43,9 +43,10 @@ public:
     // ---- how models sit here ----
     /// This computer as a newcomer would find it: the model in use has made room, others that are loaded stay.
     const discover::Pc& pc();
-    const LocalModel* file_here(const discover::Model& model) const;
+    std::vector<const LocalModel*> files_here(const discover::Model& model) const;
     const LocalModel* file_here(const discover::Model& model, const discover::Fit& fit) const;
-    discover::Fit fit(const discover::Model& model, const HubBuild* build = nullptr, const discover::Ask* ask = nullptr);
+    discover::Fit fit(const discover::Model& model, const HubBuild* build = nullptr, const discover::Ask* ask = nullptr, bool best = false);
+    discover::Fit best_fit(const discover::Model& model) { return fit(model, nullptr, nullptr, true); }
     /// The fit of the build that was picked for a model, or of the one Mason chose.
     discover::Fit picked_fit(const discover::Model& model, const discover::Ask* ask = nullptr);
     void pick(const discover::Model& model, const HubBuild& build);

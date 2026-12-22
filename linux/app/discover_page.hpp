@@ -21,6 +21,7 @@ protected:
     void size_allocate_vfunc(int width, int height, int baseline) override;
 
 private:
+    void let_go();
     /// Goes through the rows for a width; `place` gets each child with its place. Returns the height.
     int lay_out(int width, const std::function<void(Gtk::Widget&, int x, int y, int width, int height)>& place) const;
     const int spacing_, line_spacing_;

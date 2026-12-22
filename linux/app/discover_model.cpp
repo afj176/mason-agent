@@ -57,7 +57,7 @@ void DiscoverPage::fill_fit(Gtk::Box& block, const discover::Model& model, const
         block.append(*prose("Nobody has made a GGUF build of this model that Mason can run. Check again in a few days.", 0, {"mp-muted", "dp-13"}));
         return;
     }
-    const discover::Fit chosen = state_.fit(model);
+    const discover::Fit chosen = state_.best_fit(model);
     const std::vector<HubBuild> builds = discover::runnable(model.build);
     auto steps = chosen.build ? discover::ladder(builds, *chosen.build, chosen.wholly()) : std::vector<std::pair<std::string, HubBuild>>{};
     const auto best = std::find_if(steps.begin(), steps.end(), [](const auto& step) { return step.first == "Best fit" || step.first == "Closest fit"; });
@@ -362,7 +362,8 @@ Gtk::Widget* DiscoverPage::made_card(const discover::Model& model) {
         const std::string number = discover::whole(kind.count), what = kind.count == 1 ? kind.one : kind.many;
         auto* line = row(12);
         line->append(*label(number, {"dp-16"}));
-        auto* words = text(what, {"dp-13"});
+        auto* words = prose(what, 2, {"dp-13"});
+        words->set_valign(Gtk::Align::CENTER);
         words->set_hexpand(true);
         line->append(*words);
         auto* next = Gtk::make_managed<Gtk::Image>();
@@ -427,7 +428,7 @@ void DiscoverPage::fill_made(Gtk::Box& page, const DiscoverState::Spot& spot) {
         return;
     }
     auto* list = column(0, {"mp-card"});
-    list->set_margin_top(-4);
+    list->add_css_class("dp-up");
     for (const discover::Reader::Made& made : *state_.made()) {
         const size_t slash = made.id.find('/');
         const std::string owner = made.id.substr(0, slash), repo = made.id.substr(slash + 1), downloads = discover::count(made.downloads) + " downloads";
@@ -518,7 +519,7 @@ void DiscoverPage::fill_compare(Gtk::Box& page, const std::vector<std::string>& 
     std::vector<std::string> names;
     for (const Hit& hit : hits) names.push_back(hit.model.id);
     const auto titles = discover::titles(names);
-    const int first = room_ == 2 ? 190 : 110, most = 150;
+    const int first = room_ == 2 ? 190 : 110, most = room_ == 2 ? 150 : 128;
     // Every row has the same width, so its columns line up.
     const auto table_row = [&](Gtk::Widget& name, const std::vector<Gtk::Widget*>& cells, int pad) {
         auto* line = row(14);
@@ -528,6 +529,7 @@ void DiscoverPage::fill_compare(Gtk::Box& page, const std::vector<std::string>& 
         auto* rest = even(static_cast<int>(cells.size()), 14, cells);
         for (Gtk::Widget* cell : cells) cell->set_size_request(most, -1);
         rest->set_hexpand(true);
+        rest->set_vexpand(false);  // The buttons line up in their row; the row doesn't take the window's spare height.
         rest->set_margin_end(18);
         rest->set_margin_top(pad);
         rest->set_margin_bottom(pad);
@@ -546,7 +548,7 @@ void DiscoverPage::fill_compare(Gtk::Box& page, const std::vector<std::string>& 
         Gtk::Label* name = heading(titles.at(hit.model.id), room_ == 2 ? "dp-16" : "dp-14b");
         name->set_wrap(true);
         name->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
-        name->set_lines(3);
+        name->set_lines(2);
         name->set_width_chars(1);
         name->set_hexpand(true);
         top->append(*name);
@@ -574,7 +576,7 @@ void DiscoverPage::fill_compare(Gtk::Box& page, const std::vector<std::string>& 
     }
     table->append(*table_row(*label(""), heads, 18));
     const auto rows = discover::compare(hits, state_.known_day(), [this](const discover::Model& model) -> std::string {
-        const LocalModel* file = state_.file_here(model);
+        const LocalModel* file = state_.file_here(model, state_.fit(model));
         const auto test = file ? models_view::load_test(abilities::key_of_file(file->path), controller_.home()) : std::nullopt;
         return !test ? "" : test->needs_retest() ? "Test again" : models_view::test_tests(*test);
     });

@@ -57,26 +57,55 @@ const LocalModel* DiscoverTerminal::file_of(const Model& model, const HubBuild& 
     return nullptr;
 }
 
-const LocalModel* DiscoverTerminal::file_here(const Model& model) const {
-    const LocalModel* found = nullptr;
+std::vector<const LocalModel*> DiscoverTerminal::files_here(const Model& model) const {
+    std::vector<const LocalModel*> found;
     for (const LocalModel& file : files_) {
-        if (!file.startable() || !discover::is_file(model, file)) continue;
-        // A loaded one first.
-        if (!found || host_.loaded(file.path)) found = &file;
+        if (file.startable() && discover::is_file(model, file)) found.push_back(&file);
     }
+    // The one in use first, then a loaded one.
+    const auto rank = [this](const LocalModel* file) { return file->path == host_.in_use() ? 0 : host_.loaded(file->path) ? 1 : 2; };
+    std::stable_sort(found.begin(), found.end(), [&](const auto* one, const auto* two) { return rank(one) < rank(two); });
     return found;
 }
 
-discover::Fit DiscoverTerminal::fit_here(const Model& model, const HubBuild* build, const discover::Ask* ask) {
-    const std::string key = model.id + "@" + (model.build ? model.build->id : "") + "|" + (build ? build->file : ask ? ask->quant : "") + "|" + (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
+const LocalModel* DiscoverTerminal::file_here(const Model& model, const Fit& fit) const {
+    // Another build of it is not this one.
+    if (fit.build && model.build) return file_of(model, *fit.build);
+    const auto files = files_here(model);
+    return files.empty() ? nullptr : files.front();
+}
+
+discover::Fit DiscoverTerminal::fit_here(const Model& model, const HubBuild* build, const discover::Ask* ask, bool best) {
+    const std::string key = model.id + "@" + (model.build ? model.build->id : "") + (best ? "|best|" : "|") + (build ? build->file : ask ? ask->quant : "") + "|" + (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
     if (const auto known = fits_.find(key); known != fits_.end()) return known->second;
-    const LocalModel* file = build ? file_of(model, *build) : file_here(model);
-    const std::string here = !file ? "" : file->path == host_.in_use() ? "In use" : "On this computer";
     const discover::Loads loads = [this](const std::string& architecture) -> std::optional<bool> { return library_ ? llama::loads(*library_, architecture) : std::nullopt; };
     const discover::Known known = [this](const Model& of, const HubBuild& one) { return reader_.known(of, one); };
-    Fit fit = build ? discover::fit_of(model, *build, pc_, loads, here, known) : discover::fit(model, pc_, ask ? ask->quant : "", loads, here, known, ask ? ask->under_gb : std::nullopt);
+    const std::string quant = ask ? ask->quant : "";
+    const std::optional<double> under_gb = ask ? ask->under_gb : std::nullopt;
+    // The build that is here is the one shown, unless another was asked for.
+    std::optional<HubBuild> own;
+    if (!build && !best) {
+        for (const LocalModel* one : files_here(model)) {
+            if ((own = discover::mine(model, *one, quant, under_gb))) break;
+        }
+    }
+    Fit fit;
+    if (build) own = *build;
+    else if (!own) {
+        fit = discover::fit(model, pc_, quant, loads, "", known, under_gb);
+        own = fit.build;
+    }
+    fit.build = own;
+    const LocalModel* file = file_here(model, fit);
+    const std::string here = !file ? "" : file->path == host_.in_use() ? "In use" : "On this computer";
+    fit = own ? discover::fit_of(model, *own, pc_, loads, here, known) : discover::fit(model, pc_, quant, loads, here, known, under_gb);
     if (here == "In use") fit.room = host_.loaded(file->path).value_or(fit.room);
     return fits_[key] = fit;
+}
+
+bool DiscoverTerminal::is_best(const Model& model, const Fit& fit) {
+    const Fit best = fit_here(model, nullptr, nullptr, true);
+    return best.build && fit.build && best.build->file == fit.build->file;
 }
 
 std::vector<discover::Hit> DiscoverTerminal::day_hits() {
@@ -127,6 +156,14 @@ std::optional<discover::Model> DiscoverTerminal::listed(const std::string& word)
             term::line("  " + warn(busy.what()));
             return std::nullopt;
         } catch (const std::exception&) {
+        }
+        // Without an answer, what the last list knows of it still helps.
+        if (!model) {
+            if (const auto saved = reader_.saved()) {
+                for (const Model& one : saved->models) {
+                    if (to_lower(one.id) == to_lower(word)) model = one;
+                }
+            }
         }
         if (!model) {
             term::line("  " + warn("Mason couldn’t find that model. ") + dim(plain(word) + " isn’t on Hugging Face, or it didn’t answer."));
@@ -227,7 +264,8 @@ std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const F
         for (const model_card::Line& line : card->lines) say(line.text, line.tone);
         return lines;
     }
-    lines.push_back(bold(card->headline) + "   " + (!best.empty() ? best : fit.wholly() ? "" : warn("slower")));
+    const std::string mark = !best.empty() ? best : fit.wholly() ? "" : warn("slower");
+    lines.push_back(bold(card->headline) + (mark.empty() ? "" : "   " + mark));
     std::vector<std::pair<double, const char*>> parts;
     for (const model_card::Segment& segment : card->segments) {
         using Kind = model_card::Segment::Kind;
@@ -246,7 +284,7 @@ std::vector<std::string> DiscoverTerminal::abilities(const Model& model) {
 }
 
 std::vector<std::pair<std::string, HubBuild>> DiscoverTerminal::ladder(const Model& model, const discover::Ask* ask) {
-    const Fit fit = fit_here(model, nullptr, ask);
+    const Fit fit = fit_here(model, nullptr, ask, true);
     if (!fit.build) return {};
     return discover::ladder(discover::runnable(model.build), *fit.build, fit.wholly());
 }
@@ -320,7 +358,7 @@ std::vector<std::string> DiscoverTerminal::compare_lines(const std::vector<Model
     }
     std::vector<std::string> lines{top, under, ""};
     const auto tested = [&](const Model& model) -> std::string {
-        const LocalModel* file = file_here(model);
+        const LocalModel* file = file_here(model, fit_here(model));
         const auto test = file ? models_view::load_test(mason::abilities::key_of_file(file->path), host_.home) : std::nullopt;
         return !test ? "" : test->needs_retest() ? "Test again" : models_view::test_tests(*test);
     };
@@ -497,7 +535,7 @@ void DiscoverTerminal::print_details(const Model& model) {
         term::line("  " + join(can, "  "));
     }
     term::line();
-    for (const std::string& line : fit_lines(model, fit, true, width)) term::line("  " + line);
+    for (const std::string& line : fit_lines(model, fit, is_best(model, fit), width)) term::line("  " + line);
     if (!fit.here.empty()) term::line("  " + paint(term::green, fit.here));
     const auto steps = ladder(model);
     if (!steps.empty()) {
@@ -536,8 +574,7 @@ void DiscoverTerminal::print_compare(const std::vector<Model>& models) {
 DiscoverTerminal::Got DiscoverTerminal::get_build(const Model& model, const HubBuild* chosen) {
     const std::string name = title(model.id);
     const Fit fit = fit_here(model, chosen);
-    const LocalModel* file = chosen ? file_of(model, *chosen) : fit.build ? file_of(model, *fit.build) : nullptr;
-    if (!file && !chosen) file = file_here(model);
+    const LocalModel* file = file_here(model, fit);
     if (file) return {name + " is on this computer. /models start " + model_card::display_name(*file) + " loads it.", true};
     if (!model.build || !fit.build) return {"Nobody has made a build of " + name + " that Mason can run yet."};
     if (fit.place == discover::Place::NeedsAccess) return {name + " needs access. Accept its terms at https://huggingface.co/" + plain(model.build->id) + ", then download it there."};
@@ -1064,7 +1101,7 @@ std::vector<std::string> DiscoverTerminal::Browser::about(const Model& model, co
         else add(can);
         lines.push_back("");
     }
-    add(all_.fit_lines(model, fit, true, width));
+    add(all_.fit_lines(model, fit, all_.is_best(model, fit), width));
     if (!fit.here.empty()) lines.push_back(paint(term::green, fit.here));
     if (const auto steps = all_.ladder(model, asked); steps.size() > 1) {
         lines.push_back("");
@@ -1149,7 +1186,9 @@ std::vector<std::string> DiscoverTerminal::Browser::left(int width, int height) 
         dimmed(all_.about_line(*model, true));
         if (const auto can = abilities(*model); !can.empty()) lines.push_back(join(can, "  "));
         lines.push_back("");
-        for (const std::string& line : all_.fit_lines(*model, all_.fit_here(*model, chosen), !chosen || (best && chosen->file == best->file), width)) lines.push_back(line);
+        const Fit fit = all_.fit_here(*model, chosen);
+        for (const std::string& line : all_.fit_lines(*model, fit, all_.is_best(*model, fit), width)) lines.push_back(line);
+        if (!fit.here.empty()) lines.push_back(paint(term::green, fit.here));
         if (!chosen) return lines;
         lines.push_back("");
         lines.push_back(heading(many == 1 ? "Its build" : "All " + std::to_string(many) + " builds") + dim(" from " + cut(all_.maker_name(model->build_maker()), 20)));

@@ -252,7 +252,9 @@ std::vector<HubBuild> runnable(const std::optional<HubRepository>& repository) {
 }
 
 double bytes_of(const HubRepository& repository, const HubBuild& build) {
-    const std::optional<HubBuild> reader = repository.projector();
+    // A file from elsewhere is counted as it is.
+    const bool own = std::any_of(repository.builds.begin(), repository.builds.end(), [&](const HubBuild& one) { return one.file == build.file; });
+    const std::optional<HubBuild> reader = own ? repository.projector() : std::nullopt;
     return static_cast<double>(build.bytes) + (reader ? static_cast<double>(reader->bytes) : 0);
 }
 
@@ -445,6 +447,18 @@ bool is_file(const Model& model, const LocalModel& file) {
     if (!model.build) return false;
     const std::string name = to_lower(fs::path(file.path).filename().string());
     return std::any_of(model.build->builds.begin(), model.build->builds.end(), [&](const HubBuild& build) { return build.bytes == file.bytes && to_lower(fs::path(build.files().front().file).filename().string()) == name; });
+}
+
+std::optional<HubBuild> mine(const Model& model, const LocalModel& file, const std::string& quant, const std::optional<double>& under_gb) {
+    if (!model.build) return std::nullopt;
+    const std::string name = fs::path(file.path).filename().string();
+    HubBuild own{name, file.bytes, ""};
+    for (const HubBuild& build : model.build->builds) {
+        if (build.bytes == file.bytes && to_lower(fs::path(build.files().front().file).filename().string()) == to_lower(name)) own = build;
+    }
+    if (!quant.empty() && to_lower(discover::quant(own.file)) != to_lower(quant)) return std::nullopt;
+    if (under_gb && bytes_of(*model.build, own) / kGiB > *under_gb) return std::nullopt;
+    return own;
 }
 
 std::vector<std::string> can_do(const Model& model) {
@@ -772,8 +786,15 @@ Ask parse(std::string text) {
         if (from == std::string::npos) continue;
         word = word.substr(from, word.find_last_not_of(".:()'") - from + 1);
         if (filler().count(to_lower(word))) continue;
-        if (const std::string build = quant(word); !build.empty()) ask.quant = build;
-        else name.push_back(word);
+        if (const std::string build = quant(word); !build.empty()) {
+            ask.quant = build;
+            // What comes before the build is the model's own name.
+            static const std::regex maker_mark(R"((^|[-_.])ud$)", std::regex::icase);
+            std::string before = word.substr(0, upper(word).find(build));
+            const auto trimmed = [](std::string text) { while (!text.empty() && std::string("-_.").find(text.back()) != std::string::npos) text.pop_back(); return text; };
+            before = trimmed(std::regex_replace(trimmed(before), maker_mark, ""));
+            if (!before.empty()) name.push_back(before);
+        } else name.push_back(word);
     }
     ask.name = join(name, " ");
     if (ask.any_need() && ask.name.empty() && ask.quant.empty()) ask.fits = true;
@@ -847,6 +868,12 @@ std::vector<std::string> misses(const Model& model, const Fit& fit, const Ask& a
     return list;
 }
 
+/// A repository of builds that names no original stands after the originals when a name was typed.
+bool build_name(const std::string& id) {
+    const std::string name = to_lower(id);
+    return ends_with(name, "-gguf") || ends_with(name, "_gguf") || ends_with(name, ".gguf");
+}
+
 std::vector<Hit> ordered(std::vector<Hit> all, Order order, const std::string& key, const std::vector<std::string>& words) {
     const auto sort = [&](auto rank) { std::stable_sort(all.begin(), all.end(), [&](const Hit& a, const Hit& b) { return rank(a) > rank(b); }); };
     switch (order) {
@@ -854,7 +881,7 @@ std::vector<Hit> ordered(std::vector<Hit> all, Order order, const std::string& k
         case Order::Newest: sort([](const Hit& hit) { return hit.model.created.value_or(std::numeric_limits<std::time_t>::min()); }); break;
         case Order::MostDownloaded: sort([](const Hit& hit) { return hit.model.downloads; }); break;
         case Order::Smallest: sort([](const Hit& hit) { return hit.fit.build ? -hit.fit.bytes : -std::numeric_limits<double>::max(); }); break;
-        case Order::BestMatch: sort([&](const Hit& hit) { return std::tuple(names_it(hit.model.id, words), hit.fit.wholly(), hit.fit.enough(), coding_score(hit.model, key), hit.model.trending, hit.model.downloads); }); break;
+        case Order::BestMatch: sort([&](const Hit& hit) { return std::tuple(names_it(hit.model.id, words), hit.fit.wholly(), words.empty() || !build_name(hit.model.id), hit.fit.enough() || (!words.empty() && hit.model.context > 0 && hit.model.context < sizes::coding_floor()), coding_score(hit.model, key), hit.model.trending, hit.model.downloads); }); break;
     }
     return all;
 }
@@ -1139,7 +1166,8 @@ std::optional<Day> day_from(const json& saved) {
             }
             day.models.push_back(std::move(model));
         }
-        for (const auto& [id, maker] : saved.value("makers", json::object()).items()) day.makers[to_lower(id)] = {maker.value("name", ""), maker.value("picture", "")};
+        const json makers = saved.value("makers", json::object());
+        for (const auto& [id, maker] : makers.items()) day.makers[to_lower(id)] = {maker.value("name", ""), maker.value("picture", "")};
         return day;
     } catch (const std::exception&) {
         return std::nullopt;

@@ -38,6 +38,7 @@ inline Gtk::Grid* shares(int spacing, const std::vector<std::pair<Gtk::Widget*, 
 inline SegmentBar* meter(double fraction) {
     auto* bar = Gtk::make_managed<SegmentBar>(11);
     bar->set_parts({{fraction, "accent_bg_color", 1.0}});
+    bar->set_valign(Gtk::Align::CENTER);
     return bar;
 }
 

@@ -177,6 +177,9 @@ Fit fit_of(const Model& model, const HubBuild& build, const Pc& pc, const Loads&
 std::optional<model_card::Card> card_of(const Model& model, const Fit& fit, const Pc& pc, const std::optional<MemoryProfile>& known, const std::string& runtime);
 /// A file on this computer is this model: the same name, or the very file of its build.
 bool is_file(const Model& model, const LocalModel& file);
+/// The build a file on this computer is, so the size and the fit shown are its own and not those of a build that isn't here.
+/// Nothing when it is not what was asked for.
+std::optional<HubBuild> mine(const Model& model, const LocalModel& file, const std::string& quant = "", const std::optional<double>& under_gb = std::nullopt);
 std::vector<std::string> can_do(const Model& model);
 /// "Reads images, thinks and calls tools"; empty when nothing is declared.
 std::string sentence(const std::vector<std::string>& parts);

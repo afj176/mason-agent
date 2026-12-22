@@ -23,7 +23,7 @@ const char* const kCss = R"css(
 button.dp-tab { min-height: 28px; padding: 0 17px; border-radius: 6px; border: 1px solid transparent; background: transparent; box-shadow: none; font-size: 13px; font-weight: 600; color: @mason_muted; }
 button.dp-tab:hover { color: @window_fg_color; }
 button.dp-tab.dp-on { background: @window_bg_color; border-color: @mason_seam; color: @window_fg_color; }
-entry.dp-search { min-height: 46px; padding: 0 16px; border-radius: 10px; font-size: 14px; }
+entry.dp-search { min-height: 46px; padding: 0 16px; border-radius: 10px; font-size: 14px; background: @popover_bg_color; border: 1px solid @mason_seam; }
 entry.dp-search > image.left { margin-right: 12px; color: @mason_muted; }
 .dp-key { margin-right: 16px; padding: 2px 7px; border-radius: 5px; border: 1px solid @mason_seam; font-size: 11px; color: @mason_muted; background: @card_bg_color; }
 .dp-40 { font-size: 38px; font-weight: 600; letter-spacing: -0.5px; }
@@ -50,6 +50,7 @@ button.dp-result:hover { background: alpha(@view_fg_color, 0.04); }
 button.dp-build { background: @window_bg_color; border: 1px solid @mason_seam; border-radius: 8px; padding: 9px 8px 10px 11px; box-shadow: none; font-weight: 400; font-size: 13px; }
 button.dp-build:hover { background: mix(@window_bg_color, @view_fg_color, 0.04); }
 button.dp-tile.dp-chosen, button.dp-result.dp-chosen, button.dp-build.dp-chosen { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.12); }
+.dp-up { margin-top: -6px; }
 button.dp-row { background: transparent; box-shadow: none; border-radius: 8px; padding: 0 10px; margin: 0 -10px; font-weight: 400; font-size: 13px; min-height: 0; }
 button.dp-row:hover { background: alpha(@view_fg_color, 0.05); }
 button.dp-act { min-height: 34px; padding: 0 16px; border-radius: 8px; font-size: 13px; font-weight: 600; box-shadow: none; }
@@ -140,9 +141,16 @@ Glib::RefPtr<Gdk::Texture> read_picture(const std::string& file) {
 
 // ---- widgets -------------------------------------------------------------------------------------------------------
 
-WrapRow::WrapRow(int spacing, int line_spacing) : spacing_(spacing), line_spacing_(line_spacing) { set_hexpand(true); }
+WrapRow::WrapRow(int spacing, int line_spacing) : spacing_(spacing), line_spacing_(line_spacing) {
+    set_hexpand(true);
+    // A managed widget is taken apart by GTK before this object goes.
+    signal_destroy().connect([this] { let_go(); });
+}
 
-WrapRow::~WrapRow() {
+WrapRow::~WrapRow() { let_go(); }
+
+void WrapRow::let_go() {
+    if (!gobj()) return;
     while (Gtk::Widget* child = get_first_child()) child->unparent();
 }
 
@@ -202,6 +210,7 @@ Gtk::Widget* maker_logo(DiscoverState& state, const std::string& maker, int size
     const std::string file = state.picture(maker), name = state.maker_name(maker);
     auto* logo = Gtk::make_managed<Gtk::Box>();
     logo->set_size_request(size, size);
+    logo->set_hexpand(false);
     logo->set_halign(Gtk::Align::START);
     logo->set_valign(Gtk::Align::CENTER);
     logo->set_overflow(Gtk::Overflow::HIDDEN);
@@ -638,7 +647,7 @@ std::string made_words(const discover::Model& model, bool tunes) {
 
 void DiscoverPage::fill_day(Gtk::Box& page) {
     auto* quick = Gtk::make_managed<WrapRow>();
-    quick->set_margin_top(-6);
+    quick->add_css_class("dp-up");
     for (const auto& [words, ask] : discover::quick()) {
         quick->append(*chip(words, words, [this, ask = ask] {
             set_text("");
@@ -873,7 +882,10 @@ Gtk::Widget* DiscoverPage::coding_card(const std::vector<Hit>& hits, const disco
         line->append(*maker_logo(state_, hit.model.maker(), 28));
         auto* who = text(name(hit), {"mp-strong"});
         if (wide) {
-            line->append(*shares(12, {{who, 5}, {meter(value / most), 8}}));
+            who->set_valign(Gtk::Align::CENTER);
+            auto* parts = shares(12, {{who, 6}, {meter(value / most), 7}});
+            parts->set_valign(Gtk::Align::CENTER);
+            line->append(*parts);
         } else {
             who->set_hexpand(true);
             line->append(*who);
@@ -934,7 +946,7 @@ void DiscoverPage::fill_search(Gtk::Box& page) {
     const bool asking = state_.searching() || wait_.connected();
     // What Mason read, and the order.
     auto* top = row(12);
-    top->set_margin_top(-6);
+    top->add_css_class("dp-up");
     auto* read = Gtk::make_managed<WrapRow>();
     const auto chips = discover::chips(state_.ask(), state_.maker_name(state_.ask().maker));
     if (!chips.empty()) read->append(*label("Mason read that as", {"mp-muted", "dp-13"}));
@@ -1013,7 +1025,7 @@ void DiscoverPage::fill_search(Gtk::Box& page) {
     head->append(*label(asking ? "Looking on Hugging Face…" : "copies grouped under each one", {"mp-muted", "dp-13"}));
     results->append(*head);
     if (found.matches.empty() && !asking) {
-        auto* none = prose(found.close.empty() ? "Nothing on Hugging Face matches that. Try fewer words, or remove a filter." : "Nothing matches all of that. These come close.", 0, {"mp-muted", "dp-13"});
+        auto* none = prose(found.close.empty() && !state_.search_problem().empty() ? "Nothing on today’s list matches that." : found.close.empty() ? "Nothing on Hugging Face matches that. Try fewer words, or remove a filter." : "Nothing matches all of that. These come close.", 0, {"mp-muted", "dp-13"});
         none->set_margin_start(14);
         results->append(*none);
     }
