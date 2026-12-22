@@ -14,7 +14,7 @@ internal sealed partial class Interactive
     HubClient? downloadHub;
 
     /// <summary>The session's download queue, opened on first use. Null when the app holds it (one owner at a time).</summary>
-    ModelDownloads? DownloadQueue()
+    ModelDownloads? DownloadQueue(bool quiet = false)
     {
         if (downloadQueue != null) return downloadQueue;
         try
@@ -27,7 +27,7 @@ internal sealed partial class Interactive
         catch (IOException)
         {
             downloadHub?.Dispose(); downloadHub = null;
-            Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files and folders), or close the app and try again."));
+            if (!quiet) Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files and folders), or close the app and try again."));
             return null;
         }
     }

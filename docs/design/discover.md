@@ -30,10 +30,12 @@ Hugging Face lists every copy. Mason groups them.
 - Chat models only: the task is text, image, audio or any-to-any to text, or isn't given.
 - Speed helpers (draft models) only make another model faster. They are never a model here.
 - **Trending** is the sum of the trending scores of everything grouped under the model.
+- **A file under 0.7 bits for each parameter** isn't the model but a helper lying beside it, so it is no build.
 - **Downloads** are those of the last month, the model's own and its 20 most downloaded builds' together: most people get a
   build, not the original.
 - **The name** is the repository's name with `-` and `_` as spaces, without `GGUF`, `it`, `Instruct`, `hf` and the
-  active-experts part (`A3B`): "Qwen4 35B". Two different models in one list that would read the same keep their full names.
+  active-experts part (`A3B`) and the precision it was saved in (`BF16`): "Qwen4 35B". The size is left out beside a name
+  that has it. Two different models in one list that would read the same keep their full names.
 - **The maker** is the owner's display name and picture from Hugging Face. Without a picture, its first letter.
 - **What it says about itself** is taken from the maker's own page, in whole sentences: the first that starts
   with the model's name and says what it is, else the first real paragraph.
@@ -146,9 +148,8 @@ and **Get**. Then:
 - **Made from it**: builds, fine-tunes, add-ons and speed helpers with Hugging Face's counts. Each opens the list, one row
   per repository, most downloaded first. A build opens the model with that build chosen, a fine-tune its own page, an
   add-on or speed helper its page on Hugging Face.
-- **If you like this**: up to three from the day's list that fit, each with one thing that differs, and never the
-  same thing twice: "Scores higher on
-  DeepSWE", "Longer context", "A fifth of the size".
+- **If you like this**: up to three from the day's list that fit and are at most four times the size, each with one
+  thing that differs, and never the same thing twice: "Scores higher on DeepSWE", "Longer context", "A fifth of the size".
 - **From the maker**: their words and **Read the full card on Hugging Face**.
 
 **Get** is the download that exists today, with the same queue and words. A model already here has **Use this model**,
@@ -177,7 +178,13 @@ model in use has on the same benchmark. Opening it, or closing it with its ×, p
 | `/discover TEXT` | Search in plain words |
 | `/discover N` | Details of a result |
 | `/discover get N` | Download its best build. `/discover get N q5_k_m` picks a build |
-| `/discover compare N N` | Side by side |
+| `/discover compare N N` | Side by side, up to three |
+| `mason discover OWNER/NAME` | Details of one model. A Hugging Face link works too |
+
+In the browser, `c` picks a model and a second `c` opens the comparison; a third model joins it. `s` changes the order
+of a search, `o` opens the model's page on Hugging Face, page down reads on, and a number opens one of "If you like this".
+A model's page there lists all its builds, and `g` gets the one under the cursor. The last line follows the download.
+Text from Hugging Face is shown without control characters.
 
 Numbers are from the last list. `mason discover` prints the lists instead when it isn't in a terminal or the
 window is smaller than 80 by 20. `/models search` and `/models picks` stay as they are.
