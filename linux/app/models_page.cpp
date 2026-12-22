@@ -4,6 +4,7 @@
 
 #include <cmath>
 
+#include "discover_state.hpp"
 #include "models_parts.hpp"
 
 namespace mason::app {
@@ -143,6 +144,12 @@ SegmentBar::SegmentBar(int height, int gap, double radius) : height_(height), ga
     });
 }
 
+std::string SegmentBar::print() const {
+    std::string print;
+    for (const Part& part : parts_) print += std::to_string(std::lround(part.fraction * 200)) + part.color + part.text + ",";
+    return print;
+}
+
 void SegmentBar::set_parts(std::vector<Part> parts) {
     parts_ = std::move(parts);
     queue_draw();
@@ -161,7 +168,7 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
     stack_.set_vexpand(true);
     stack_.set_transition_type(Gtk::StackTransitionType::NONE);
     append(stack_);
-    auto page = [this](const std::string& name, bool narrow) {
+    auto page = [this](const std::string& name, bool narrow, int widest = 928) {
         auto* body = column(18);
         body->set_margin_top(22);
         body->set_margin_bottom(22);
@@ -171,8 +178,8 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
         body->set_margin_end(narrow ? 24 : 32);
         if (narrow) {
             GtkWidget* clamp = adw_clamp_new();
-            adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 928);
-            adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 928);
+            adw_clamp_set_maximum_size(ADW_CLAMP(clamp), widest);
+            adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), widest);
             adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(body->gobj()));
             scroll->set_child(*Glib::wrap(clamp));
         } else {
@@ -181,7 +188,14 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
         stack_.add(*scroll, name);
         return body;
     };
-    build_card(*page("card", true));
+    build_card(*page("card", true, 1164));
+    discover_ = Gtk::make_managed<DiscoverPage>(controller_, DiscoverPage::Links{[this] { show_page("card"); }, [this] { show_page("files"); },
+                                                                                 [this](const std::string& path) {
+                                                                                     show_page("card");
+                                                                                     select(path);
+                                                                                 },
+                                                                                 [this](const std::string& heading, const std::string& body) { tell(heading, body); }});
+    stack_.add(*discover_, "discover");
     build_files(*page("files", false));
     engine_body_ = page("engine", true);
     auto keys = Gtk::EventControllerKey::create();
@@ -218,12 +232,19 @@ void ModelsPage::show_page(const std::string& name) {
         check_python();
         probe_servers();
     }
+    if (name == "discover") discover_->opened();
     refresh();
+}
+
+void ModelsPage::find_model() {
+    if (page_ != "discover") show_page("discover");
+    discover_->focus_search();
 }
 
 void ModelsPage::refresh() {
     if (page_ == "files") refresh_files();
     else if (page_ == "engine") refresh_engine();
+    else if (page_ == "discover") discover_->refresh();
     else refresh_card();
 }
 
@@ -319,8 +340,17 @@ void ModelsPage::change(const model_card::Settings& settings) {
     refresh_card();
 }
 
-void ModelsPage::build_card(Gtk::Box& body) {
-    body.append(*label("Models", {"mp-h1"}));
+void ModelsPage::build_card(Gtk::Box& page) {
+    // The tabs keep Discover's width, so they stay where they are; the card is a column of 880 under them.
+    tabs_ = Gtk::make_managed<ModelsTabs>(controller_, false, [this] { show_page("discover"); });
+    page.append(*tabs_);
+    auto* column_of_card = column(18);
+    GtkWidget* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 880);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 880);
+    adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(column_of_card->gobj()));
+    page.append(*Glib::wrap(clamp));
+    Gtk::Box& body = *column_of_card;
 
     card_.add_css_class("mp-card");
     card_.add_css_class("mp-model-card");
@@ -540,6 +570,8 @@ void ModelsPage::refresh_card() {
     }
     const LocalModel* model = selected();
 
+    tabs_->refresh();
+
     // The links under the card.
     {
         double bytes = 0;
@@ -591,7 +623,7 @@ void ModelsPage::refresh_card() {
         problem_.set_visible(false);
         set_bear(pose::choose_model, 92, "choose a model");
         remembers_.set_text("Mason needs a model to chat and write code. Get one that fits this computer, or add a folder that has some.");
-        set_buttons("empty", {{"Add folder", false, [this] { choose_folder(false); }}, {"Find a model", true, [this] { open_picker(false); }}});
+        set_buttons("empty", {{"Add folder", false, [this] { choose_folder(false); }}, {"Find a model", true, [this] { show_page("discover"); }}});
         return;
     }
 
@@ -1174,6 +1206,21 @@ void ModelsPage::refresh_picker() {
         none->set_margin_top(8);
         none->set_margin_start(10);
         section->append(*none);
+    }
+    if (searching) {
+        auto* all = link("See all in Discover", [this, text] {
+            picker_.popdown();
+            soon([this, text] {
+                show_page("discover");
+                discover_->search(text);
+            });
+        });
+        all->add_css_class("mp-link-13");
+        all->set_halign(Gtk::Align::START);
+        all->set_margin_start(10);
+        all->set_margin_top(10);
+        all->set_margin_bottom(4);
+        section->append(*all);
     }
     found_.append(*section);
 }

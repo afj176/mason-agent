@@ -357,7 +357,7 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
     model.audio = told.audio;
     model.context = file.context_train > 0 ? file.context_train : told.context_train;
     model.architecture = file.architecture;
-    model.build = std::move(build);
+    model.build = whole_model(std::move(build), model.parameters);
     if (!budget.stopped && (model.build || from.empty())) {
         std::lock_guard<std::mutex> guard(lock_);
         models_[to_lower(model.id)] = model;

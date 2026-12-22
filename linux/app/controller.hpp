@@ -47,6 +47,8 @@ struct DownloadState {
     bool pausing = false;
 };
 
+class DiscoverState;
+
 class Controller {
 public:
     Controller();
@@ -436,6 +438,11 @@ public:
     /// `memory_changed` follows each figure.
     void measure_needs(const LocalModel& model, const MemoryReading& where, bool cpu, std::vector<int> sizes);
     sigc::signal<void()> memory_changed;
+    /// Whether the engine in use knows an architecture; nothing while that can't be told.
+    std::optional<bool> engine_loads(const std::string& architecture) const { return runtime_library_ ? llama::loads(*runtime_library_, architecture) : std::nullopt; }
+    bool engine_read() const { return runtime_library_ != nullptr; }
+    /// Discover: one state for its page, the title bar's list and the card's dropdown. Made when it is first asked for.
+    DiscoverState& discover_state();
 
     // ---- Hugging Face and downloads ----
     /// What the search found, as it arrives; `hub_problem` when it could not look.
@@ -554,6 +561,8 @@ public:
     void load_chosen();
     /// Open Models, from a composer's no-model line.
     sigc::signal<void()> models_requested;
+    /// Open Discover, where it was left.
+    sigc::signal<void()> discover_requested;
 
 private:
     /// What the library of the runtime in use can load, read with the model scan.
@@ -639,6 +648,7 @@ private:
     Task defaults_task_;
     double room_for_download() const;
 
+    std::unique_ptr<DiscoverState> discover_;
     std::unique_ptr<SessionStore> store_;
     std::unique_ptr<ChatStore> chat_store_;
     std::vector<ChatConversation> chats_;

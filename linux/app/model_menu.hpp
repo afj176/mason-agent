@@ -60,8 +60,11 @@ public:
 private:
     Controller& controller_;
     Gtk::Box rows_{Gtk::Orientation::VERTICAL, 2};
+    /// "New and fits", when Discover has a model that earned it.
+    Gtk::Box news_{Gtk::Orientation::HORIZONTAL, 0};
     Gtk::Label note_;
-    std::string shown_;
+    std::string shown_, news_shown_;
+    void refresh_news();
 };
 
 /// "NAME can't read images", with what can be done; the same card while the other model loads.

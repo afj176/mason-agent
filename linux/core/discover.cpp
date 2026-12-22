@@ -114,7 +114,7 @@ const char* order_name(Order order) {
 // ---- names ----------------------------------------------------------------------------------------------------------
 
 std::string title(const std::string& id) {
-    static const std::regex left_out(R"(^(gguf|it|instruct|hf|a\d+(\.\d+)?b)$)", std::regex::icase);
+    static const std::regex left_out(R"(^(gguf|it|instruct|hf|bf16|fp?16|fp?32|fp8|a\d+(\.\d+)?b)$)", std::regex::icase);
     std::vector<std::string> kept;
     for (const std::string& word : parts_of(repo(id), "-_ ")) {
         if (kept.empty() || !std::regex_match(word, left_out)) kept.push_back(word);
@@ -256,8 +256,21 @@ double bytes_of(const HubRepository& repository, const HubBuild& build) {
     return static_cast<double>(build.bytes) + (reader ? static_cast<double>(reader->bytes) : 0);
 }
 
+std::optional<HubRepository> whole_model(std::optional<HubRepository> repository, int64_t parameters) {
+    if (!repository || parameters <= 0) return repository;
+    const auto beside = [&](const HubBuild& build) { return !build.is_projector() && static_cast<double>(build.bytes) * 8 < static_cast<double>(parameters) * 0.7; };
+    if (std::any_of(repository->builds.begin(), repository->builds.end(), [&](const HubBuild& build) { return !build.is_projector() && !beside(build); })) std::erase_if(repository->builds, beside);
+    return repository;
+}
+
 std::string build_name(const HubBuild& build) {
     if (const std::string own = quant(build.file); !own.empty()) return own;
+    static const std::regex full(R"((^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9]))", std::regex::icase);
+    if (std::smatch found; std::regex_search(build.file, found, full)) {
+        std::string name = found[2].str();
+        for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return name;
+    }
     static const std::regex ending(R"((-\d+-of-\d+)?\.gguf$)", std::regex::icase);
     const std::string file = std::regex_replace(fs::path(build.file).filename().string(), ending, "");
     return file.substr(file.rfind('-') == std::string::npos ? 0 : file.rfind('-') + 1);
@@ -408,6 +421,18 @@ Fit fit_of(const Model& model, const HubBuild& build, const Pc& pc, const Loads&
     else if (here.empty() && loads && !model.architecture.empty() && loads(model.architecture) == false) fit.place = Place::NeedsEngine;
     fit.here = here;
     return fit;
+}
+
+std::optional<model_card::Card> card_of(const Model& model, const Fit& fit, const Pc& pc, const std::optional<MemoryProfile>& known, const std::string& runtime) {
+    if (!known || !fit.build || !model.build || !pc.free.usable()) return std::nullopt;
+    const LocalModel file = hub::stand_in(*model.build, *fit.build);
+    const model_card::Room room = model_card::room_for(pc.room, file, *known, runtime, nullptr, false);
+    const auto at = [&](const model_card::Settings& settings) { return model_card::under(file, *known, settings, runtime, room.memory); };
+    const auto under = [&](const CachePlan& plan) { return at({0, false, plan}); };
+    const MemoryReading free = room.free_for(file.path);
+    const int tokens = fit.room > 0 ? fit.room : sizes::best_fit(under({}), free, nullptr).context;
+    const model_card::Settings settings = model_card::placed(tokens, sizes::Answer::SystemMemory, under, free, nullptr, true);
+    return model_card::card(title(model.id), file.path, settings, at, std::nullopt, false, room);
 }
 
 bool is_file(const Model& model, const LocalModel& file) {
@@ -756,6 +781,8 @@ Ask parse(std::string text) {
 }
 
 Ask joined(Ask typed, const Ask& kept) {
+    // A link names the very model: nothing kept from the last search hides it.
+    if (!typed.repository.empty()) return typed;
     if (typed.maker.empty()) typed.maker = kept.maker;
     if (typed.quant.empty()) typed.quant = kept.quant;
     if (!typed.under_gb) typed.under_gb = kept.under_gb;
@@ -944,6 +971,7 @@ std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector
     std::set<std::string> kinds;
     for (const Hit& hit : by_trending(kept(day, [&](const Hit& other) { return other.fit.wholly() && other.model.id != one.model.id; }))) {
         const double part = one.fit.bytes > 0 ? hit.fit.bytes / one.fit.bytes : 1;
+        if (part > 4) continue;
         const Score* own = score(hit.model, list.coding_key);
         std::vector<std::string> all;
         if (own && mine && own->value > mine->value) all.push_back("Scores higher on " + score_name(*own, &list));

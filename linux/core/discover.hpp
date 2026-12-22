@@ -153,6 +153,8 @@ std::string quant(const std::string& name);
 std::vector<HubBuild> runnable(const std::optional<HubRepository>& repository);
 /// Everything a download of this build fetches: the build, and the file for its images.
 double bytes_of(const HubRepository& repository, const HubBuild& build);
+/// Only files that hold the whole model: less than 0.7 bits for each parameter is a helper or an add-on lying beside it.
+std::optional<HubRepository> whole_model(std::optional<HubRepository> repository, int64_t parameters);
 /// A build in a few letters: its quant, or the last part of its file's name ("NVFP4").
 std::string build_name(const HubBuild& build);
 /// "30B", unless the model's name already says it.
@@ -170,6 +172,9 @@ int long_session();
 Fit fit(const Model& model, const Pc& pc, const std::string& quant = "", const Loads& loads = nullptr, const std::string& here = "", const Known& known = nullptr, const std::optional<double>& under_gb = std::nullopt);
 /// The same for one build.
 Fit fit_of(const Model& model, const HubBuild& build, const Pc& pc, const Loads& loads = nullptr, const std::string& here = "", const Known& known = nullptr);
+/// The model card for a build that isn't here, as it would sit on this computer: the same words, bar and rules. Nothing until
+/// the build's needs are `known` and the memory can be read.
+std::optional<model_card::Card> card_of(const Model& model, const Fit& fit, const Pc& pc, const std::optional<MemoryProfile>& known, const std::string& runtime);
 /// A file on this computer is this model: the same name, or the very file of its build.
 bool is_file(const Model& model, const LocalModel& file);
 std::vector<std::string> can_do(const Model& model);
@@ -230,7 +235,7 @@ std::string numbers(const Model& model);
 
 // ---- a model, compare and the title bar (sections 8 to 10) ----------------------------------------------------------
 
-/// Up to three others that fit, each with one thing that differs, and never the same thing twice.
+/// Up to three others that fit and aren't of another class (over four times the size), each with one thing that differs, and never the same thing twice.
 std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector<Hit>& day, const Day& list);
 struct CompareRow {
     std::string name;

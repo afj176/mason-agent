@@ -64,6 +64,14 @@ void test_discover_examples() {
         for (const json& one : c["made"]) made.push_back({one[0], one[1]});
         same(discover::build_of(c["model"], made), c["is"], "build");
     }
+    for (const json& c : shared["whole"]) {
+        HubRepository repository;
+        std::vector<std::string> got, want;
+        for (const json& one : c["builds"]) repository.builds.push_back(discover_build(one[0], one[1]));
+        for (const HubBuild& build : discover::whole_model(repository, c["parameters"])->builds) got.push_back(build.file);
+        for (const json& one : c["is"]) want.push_back("Nova-30B-" + one.get<std::string>() + ".gguf");
+        same(joined_with(got, "|"), joined_with(want, "|"), "files that hold the model");
+    }
     for (const json& c : shared["ladders"]) {
         std::vector<HubBuild> builds;
         for (const json& one : c["builds"]) builds.push_back(discover_build(one[0], one[1]));
@@ -185,10 +193,13 @@ void test_discover_rules() {
     kept.under_gb = 10;
     const discover::Ask both = discover::joined(discover::parse("nova under 20 gb"), kept);
     CHECK(both.name == "nova" && both.images && both.under_gb == 20.0);
+    CHECK(discover::joined(discover::parse("Qwen/Qwen3.5-9B"), kept) == discover::parse("Qwen/Qwen3.5-9B"));
+    CHECK(discover::joined(discover::parse("https://huggingface.co/Qwen/Qwen3.5-9B"), kept).repository == "Qwen/Qwen3.5-9B" && !discover::joined(discover::parse("https://huggingface.co/Qwen/Qwen3.5-9B"), kept).images);
     // A search that names the maker puts that maker's first.
     same(discover::ordered({hit(strong), hit(discover_model("swarm/Little-1B", 1, std::nullopt, 1))}, discover::Order::BestMatch, key, {"swarm"}).at(0).model.id, "swarm/Little-1B", "a maker by name");
     same(discover::build_name({"x/Nova-30B-NVFP4.gguf", 1, ""}), "NVFP4", "a build without a usual name");
     same(discover::build_name({"Nova-30B-Q4_K_M-00001-of-00002.gguf", 1, ""}), "Q4_K_M", "a build in parts");
+    same(discover::build_name({"Nova-30B-bf16.gguf", 1, ""}), "BF16", "a build at full precision");
     auto heavy = strong;
     heavy.parameters = 30000000000;
     same(discover::weight_beside(heavy), "", "the size is in the name");
@@ -343,6 +354,16 @@ void test_discover_reader() {
         stopped = true;
     }
     CHECK(stopped);
+}
+
+/// Someone else's words in the terminal: nothing in them acts on it, and columns line up whatever the letters.
+void test_discover_terminal() {
+    CHECK(term::plain("Nova\x1b[31m 9B\x1b]0;own\x07\r\n\tnow") == "Nova[31m 9B]0;ownnow");
+    CHECK(term::plain("a\u202Eb\u200Bc\u2028d") == "abcd" && term::plain("“Qwen4”, größer 模型") == "“Qwen4”, größer 模型");
+    CHECK(term::columns("模型 9B") == 7 && term::columns("\x1b[1mbold\x1b[0m") == 4 && term::columns("e\u0301") == 1);
+    CHECK(term::cut("模型模型", 5) == "模型…" && term::cut("short", 5) == "short" && term::cut("longer", 5) == "long…");
+    CHECK(term::fill("模型", 6) == "模型  " && term::fill("\x1b[1mlonger\x1b[0m", 4) == "lon…");
+    CHECK(term::columns(term::fill("模型模型", 4)) == 4);
 }
 
 }  // namespace

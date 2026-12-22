@@ -2,6 +2,7 @@
 // title bar's list, the Thinking button and the "can't read images" card as views of it.
 #include "model_menu.hpp"
 
+#include "discover_page.hpp"
 #include "models_parts.hpp"
 #include "style.hpp"
 
@@ -179,18 +180,30 @@ ModelMenu::ModelMenu(Controller& controller) : controller_(controller) {
     scroll->set_max_content_height(440);
     scroll->set_child(rows_);
     body->append(*scroll);
-    auto* foot = parts::row(8, {"mp-menu-foot"});
+    news_.add_css_class("dp-new");
+    news_.set_margin_top(6);
+    news_.set_visible(false);
+    body->append(news_);
+    auto* foot = column(10, {"mp-menu-foot"});
     note_.set_xalign(0);
-    note_.set_hexpand(true);
     note_.add_css_class("mp-small-text");
     note_.add_css_class("mp-muted");
     foot->append(note_);
+    auto* links = parts::row(8);
+    auto* find = link("Discover models", [this] {
+        popdown();
+        soon([this] { controller_.discover_requested.emit(); });
+    });
+    find->add_css_class("mp-link-13");
+    links->append(*find);
+    links->append(*spacer());
     auto* open = link("Open Models", [this] {
         popdown();
         soon([this] { controller_.models_requested.emit(); });
     });
     open->add_css_class("mp-link-13");
-    foot->append(*open);
+    links->append(*open);
+    foot->append(*links);
     body->append(*foot);
     set_child(*body);
     signal_show().connect([this] {
@@ -200,6 +213,59 @@ ModelMenu::ModelMenu(Controller& controller) : controller_(controller) {
     controller_.memory_changed.connect([this] {
         if (get_mapped()) refresh();
     });
+    controller_.discover_state().changed.connect([this] {
+        if (get_mapped()) refresh_news();
+    });
+}
+
+void ModelMenu::refresh_news() {
+    DiscoverState& state = controller_.discover_state();
+    const std::optional<discover::Hit> hit = state.new_and_fits();
+    const std::string print = hit ? hit->model.id + "|" + state.picture(hit->model.maker()) : "";
+    news_.set_visible(hit.has_value());
+    if (print == news_shown_) return;
+    news_shown_ = print;
+    clear(news_);
+    if (!hit) return;
+    const std::string name = discover::title(hit->model.id), why = "Scores higher on code than the one in use";
+    auto* line = parts::row(12);
+    line->append(*maker_logo(state, hit->model.maker(), 38));
+    auto* words = column(1);
+    words->set_hexpand(true);
+    words->set_valign(Gtk::Align::CENTER);
+    words->append(*clipped("New and fits: " + name, {"mp-strong"}));
+    words->append(*label(why, {"mp-note"}));
+    line->append(*words);
+    auto* next = Gtk::make_managed<Gtk::Image>();
+    next->set_from_icon_name("go-next-symbolic");
+    next->set_pixel_size(12);
+    next->add_css_class("mp-muted");
+    line->append(*next);
+    auto* open = Gtk::make_managed<Gtk::Button>();
+    open->set_child(*line);
+    open->add_css_class("mp-list-row");
+    open->set_hexpand(true);
+    open->set_size_request(-1, 60);
+    accessible(*open, "New and fits: " + name + ". " + why);
+    open->signal_clicked().connect([this, id = hit->model.id] {
+        popdown();
+        soon([this, id] {
+            DiscoverState& state = controller_.discover_state();
+            state.put_away(id);
+            controller_.discover_requested.emit();
+            state.go({DiscoverState::Step::Model, id});
+        });
+    });
+    news_.append(*open);
+    auto* cross = Gtk::make_managed<Gtk::Button>();
+    cross->set_icon_name("window-close-symbolic");
+    cross->add_css_class("dp-icon");
+    cross->set_valign(Gtk::Align::CENTER);
+    cross->set_margin_end(8);
+    accessible(*cross, "Don’t show " + name + " again");
+    cross->set_tooltip_text("Don’t show it again");
+    cross->signal_clicked().connect([this, id = hit->model.id] { soon([this, id] { controller_.discover_state().put_away(id); }); });
+    news_.append(*cross);
 }
 
 void ModelMenu::refresh() {
@@ -221,6 +287,7 @@ void ModelMenu::refresh() {
     for (const auto& [row, model] : here) print += "|" + model.path + row.status + row.fit;
     for (const RunningServer& server : connected) print += "|" + server.endpoint.url + server.endpoint.model;
     note_.set_text(c.loaded().all().size() > 1 ? "Loaded models switch instantly." : c.server() ? "Picking one loads it and stops the other." : "Picking one loads it.");
+    refresh_news();
     if (print == shown_) return;
     shown_ = print;
     clear(rows_);

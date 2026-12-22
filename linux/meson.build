@@ -44,7 +44,7 @@ shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() 
 core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define, shared_source_define])
 core_dep = declare_dependency(link_with: core, include_directories: include_directories('core'), dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib])
 
-executable('mason', files('cli/main.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
+executable('mason', files('cli/main.cpp', 'cli/discover.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
 
 # The Python program that serves Transformers weights, and the list of architectures it accepts.
 install_data('../windows/scripts/Serve-Transformers.py', '../windows/scripts/ModelAdapters.json', install_dir: get_option('datadir') / 'mason-agent' / 'transformers')
@@ -76,14 +76,17 @@ if get_option('app')
   # The Website panel shows pages in a WebKitGTK view. Without it the app still builds, and pages open in the user's browser.
   webkit = dependency('webkitgtk-6.0', required: false)
   app_args = webkit.found() ? ['-DMASON_HAVE_WEBKIT'] : []
+  # Hugging Face sends makers' pictures as WebP, which GTK doesn't read itself. Without it their first letter shows.
+  webp = dependency('libwebp', required: false)
+  app_args += webp.found() ? ['-DMASON_HAVE_WEBP'] : []
   gnome = import('gnome')
   app_resources = gnome.compile_resources('mason-resources', 'app/mason.gresource.xml', source_dir: ['packaging', '../windows/src/MasonAgent/Assets'])
-  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_files.cpp', 'app/models_engine.cpp', 'app/model_menu.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/access_tools.cpp', 'app/changes_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp', 'app/design_panel.cpp', 'app/design_canvas.cpp', 'app/design_look.cpp', 'app/design_live.cpp', 'app/live_view.cpp', 'app/rich_view.cpp', 'app/steps_view.cpp', 'app/thread_actions.cpp', 'app/asks_panel.cpp', 'app/files_panel.cpp', 'app/computer_ui.cpp')
+  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_files.cpp', 'app/models_engine.cpp', 'app/model_menu.cpp', 'app/discover_state.cpp', 'app/discover_page.cpp', 'app/discover_model.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/access_tools.cpp', 'app/changes_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp', 'app/design_panel.cpp', 'app/design_canvas.cpp', 'app/design_look.cpp', 'app/design_live.cpp', 'app/live_view.cpp', 'app/rich_view.cpp', 'app/steps_view.cpp', 'app/thread_actions.cpp', 'app/asks_panel.cpp', 'app/files_panel.cpp', 'app/computer_ui.cpp')
   # A small GTK window for the computer-use end-to-end check (tests/computer-fixture.c); never installed.
   if add_languages('c', required: false, native: false)
     executable('mason-computer-fixture', files('tests/computer-fixture.c'), dependencies: dependency('gtk4'), install: false)
   endif
-  executable('mason-agent', app_sources, app_resources, dependencies: [core_dep, gtkmm, adwaita, webkit], cpp_args: app_args, install: true)
+  executable('mason-agent', app_sources, app_resources, dependencies: [core_dep, gtkmm, adwaita, webkit, webp], cpp_args: app_args, install: true)
   install_data('packaging/site.masonagent.MasonAgent.desktop', install_dir: get_option('datadir') / 'applications')
   install_data('packaging/site.masonagent.MasonAgent.metainfo.xml', install_dir: get_option('datadir') / 'metainfo')
   install_data('packaging/site.masonagent.MasonAgent.png', install_dir: get_option('datadir') / 'icons/hicolor/512x512/apps')
