@@ -302,7 +302,7 @@ final class GgufFileTests: XCTestCase {
         let setup = CardSetup.placed(file.profile, memory: memory.reading(stopping: []))
         let card = ModelCard(name: "Example", path: "x", setup: setup, running: nil, inUse: nil, memory: memory, profile: file.profile, repository: listed.id)
         XCTAssertEqual(card.stateLine, "On Hugging Face · maker"); XCTAssertTrue(card.buttons.isEmpty)
-        XCTAssertEqual(card.remembers, "Worked out from the file on Hugging Face. Nothing is downloaded yet.")
+        XCTAssertEqual(card.remembers, "Worked out from the file on Hugging Face.")
     }
 
     func testReadingStopsAtTheLimitAndSaysWhenItFails() async throws {

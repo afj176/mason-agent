@@ -1,5 +1,6 @@
 // Talking to a local model server, and the small HTTP layer under it.
 #pragma once
+#include <chrono>
 #include <map>
 #include <memory>
 
@@ -66,6 +67,18 @@ struct DownloadResult {
 DownloadResult http_download_resume(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                                     const std::string& etag, const std::function<void(const std::string& etag)>& on_etag,
                                     const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
+
+/// One request of a ranged read: `take` gets the bytes of a 200 or 206 answer as they arrive and returns false when it
+/// has enough. The answer's status, and where a redirect leads.
+struct RangeReply {
+    long status = 0;
+    std::string location;
+};
+using RangeRequest = std::function<RangeReply(const std::string& url, const std::vector<std::string>& headers, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel, double seconds)>;
+/// The first `limit` bytes of a file, until `take` has enough. Redirects are followed by hand, as for a download: every
+/// host has to be one of `allowed_hosts`, and all of it ends by `deadline`. `request` stands in for the network in tests.
+void http_first_bytes(const std::string& url, int64_t limit, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
+                      std::chrono::steady_clock::time_point deadline, const RangeRequest& request = nullptr);
 
 // ---- models ----------------------------------------------------------------------------------------------------
 

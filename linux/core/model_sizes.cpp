@@ -21,7 +21,7 @@ Verdict alone(const MemoryProfile& profile, const MemoryReading& memory, int tok
     if (fit.fit == Fit::TooLarge) return Verdict::TooBig;
     if (started_here(profile, tokens, record)) return Verdict::Fits;
     if (const ContextRecord* at = record_at(record, tokens); at && at->start_failures > 0) return Verdict::TooBig;
-    const double low = fit.estimated ? fit.low_gib : rough_need(profile.weight_bytes, fit.tokens) / kGiB, high = fit.estimated ? fit.high_gib : low;
+    const double low = fit.estimated ? fit.low_gib : rough_need(fit.weight_gib * kGiB, fit.tokens) / kGiB, high = fit.estimated ? fit.high_gib : low;
     return high + fit.spare_gib <= fit.free_gib ? Verdict::Fits : low <= fit.free_gib ? Verdict::JustFits : Verdict::TooBig;
 }
 
@@ -58,7 +58,7 @@ bool enough_for_coding(int tokens, const ModelRecord* record) {
 
 double need_gib(const MemoryProfile& profile, const MemoryReading& memory, int tokens) {
     const FitAssessment fit = assess(profile, memory, tokens);
-    return fit.estimated ? fit.low_gib : rough_need(profile.weight_bytes, fit.tokens) / kGiB;
+    return fit.estimated ? fit.low_gib : rough_need(fit.weight_gib * kGiB, fit.tokens) / kGiB;
 }
 
 bool known(const MemoryProfile& profile, int tokens) { return assess(profile, {}, tokens).estimated; }
@@ -258,6 +258,7 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
     placed.context = context;
     const MemoryProfile full = under({});
     const Verdict verdict = judge(full, memory, context, record);
+    placed.needs_gib = need_gib(full, memory, context);
     if (!memory.usable()) {
         placed.unread = true;
         return placed;
@@ -268,7 +269,7 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
         if (verdict == Verdict::TooBig) {
             placed.whole = false;
             placed.too_big = true;
-            placed.over_gib = std::max(0.1, need_gib(full, memory, context) - memory.free_gib());
+            placed.over_gib = std::max(0.1, placed.needs_gib - memory.free_gib());
         }
         return placed;
     }
@@ -278,7 +279,9 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
         return placed;
     }
     placed.whole = false;
-    const double all = need_gib(full, memory, context);
+    const double all = placed.needs_gib;
+    // On the processor it also needs the tables that take nothing from a card with its own memory.
+    const double elsewhere = need_gib(on_processor(full), memory.processor(), context);
     if (gguf) {
         for (const char* kv : {"q8_0", "q4_0"}) {
             if (sits_wholly(under({kv, -1}), memory, context, nullptr)) {
@@ -287,7 +290,7 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
             }
         }
         // The most layers that fit on the card: fewer layers always take less, so the search halves.
-        int fits = 0, low = 1, high = full.blocks - 1;
+        int fits = 0, low = 1, high = full.splits ? full.blocks - 1 : 0;
         while (low <= high) {
             const int middle = low + (high - low) / 2;
             if (sits_wholly(under({"f16", middle}), memory, context, nullptr)) {
@@ -300,12 +303,13 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
         placed.split_layers = fits;
     }
     // One number: what really leaves the graphics chip, for the question, its answer, the line and the sentence.
-    placed.split_gib = placed.split_layers > 0 ? std::max(0.1, all - need_gib(under({"f16", placed.split_layers}), memory, context)) : all;
+    placed.split_gib = placed.split_layers > 0 ? std::max(0.1, all - need_gib(under({"f16", placed.split_layers}), memory, context)) : elsewhere;
     placed.over_gib = placed.split_gib;
     // System memory is checked too, once. With a card's own memory, the part that leaves the card has to fit in what is
-    // free there. With shared memory the whole model does, beside what is set aside for the chip.
+    // free there, beside the tables that are always there. With shared memory the whole model does, beside what is set aside for the chip.
     const bool splits = placed.split_layers > 0;
-    const double needed = !splits ? need_gib(on_processor(full), memory.processor(), context) : memory.shared ? all : placed.split_gib;
+    const double tables = memory.shared || !full.tensors ? 0 : full.tensors->host / kGiB;
+    const double needed = !splits ? elsewhere : memory.shared ? all : placed.split_gib + tables;
     const double room = memory.system_free_bytes + (memory.shared && splits ? memory.aside_free_bytes : 0);
     placed.no_room = memory.system_free_bytes > 0 && needed * kGiB > room;
     if ((answer == Answer::Pack || placed.no_room) && !placed.pack_kv.empty()) {
@@ -314,10 +318,11 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
     } else if (splits) {
         placed.cache.layers = placed.split_layers;
         placed.moved_gib = placed.split_gib;
+        placed.needs_gib = all + tables;
         placed.too_big = placed.no_room;
     } else {
         placed.cpu = placed.processor = true;
-        placed.moved_gib = all;
+        placed.moved_gib = placed.needs_gib = elsewhere;
         placed.too_big = placed.no_room;
     }
     return placed;
@@ -330,14 +335,19 @@ FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, 
     if (role == "projector") return {{{"─", Tone::Muted}}, "vision companion"};
     if (!memory.usable()) return {{{"?", Tone::Muted}}, "waiting for a memory reading"};
     if (role == "embeddings" || role == "reranker") {
-        const double spare = std::max(0.5, memory.total_gib() * 0.05), weights = profile.weight_bytes / kGiB;
+        const double spare = std::max(0.5, memory.total_gib() * 0.05), weights = weights_at(profile, memory) / kGiB;
         if (weights + spare <= memory.free_gib()) return {{{"●", Tone::Good}}, "fits"};
         return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
     }
     if (assess(profile, memory, kSmallestContext).lower_bound) return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
     const BestFit best = best_fit(profile, memory, nullptr);
     const std::vector<int> steps = chips(ladder_steps(profile), best.context);
-    if (best.too_big) return {{{"✕", Tone::Over}}, "too big for this computer · needs " + gib_text(need_gib(profile, memory, best.context)) + " GB"};
+    if (best.too_big) {
+        // All it needs where it would go, with the tables in system memory.
+        const double needs = best.processor && memory.gpu ? need_gib(on_processor(profile), memory.processor(), best.context)
+                                                          : need_gib(profile, memory, best.context) + (memory.gpu && !memory.shared && profile.tensors ? profile.tensors->host / kGiB : 0);
+        return {{{"✕", Tone::Over}}, "too big for this computer · needs " + gib_text(needs) + " GB"};
+    }
     // On the processor every size is judged in system memory, where it would run.
     const bool aside = best.processor && memory.gpu && memory.processor().usable();
     const MemoryReading where = aside ? memory.processor() : memory;

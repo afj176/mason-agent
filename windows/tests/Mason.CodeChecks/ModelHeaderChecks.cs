@@ -127,6 +127,9 @@ static class ModelHeaderChecks
         var shown = CodeSampling.Command("", new AiEndpointProfile { Model = "m", Endpoint = "http://127.0.0.1:1/", Sampling = new(TopK: 5) }, _ => { }, server, author);
         check(shown.Contains("min_p  ·  0.005 · set by the model") && shown.Contains("top_k  ·  5") && shown.Contains("seed  ·  Model default"), "/generation says the same: " + shown.Replace("\n", " | "));
 
+        CodeSampling? changed = null; CodeSampling.Command("top_k 0", new AiEndpointProfile { Model = "m", Endpoint = "http://127.0.0.1:1/" }, x => changed = x);
+        check(changed?.TopK == 0, "0, which turns Top K off, can be set as the author recommends it");
+
         // ---- a model that isn't downloaded -----------------------------------------------------------------------------
         const string commit = "0123456789abcdef0123456789abcdef01234567"; var handler = new Fake(bytes); using var hub = new HubClient(() => "secret", handler);
         var build = new HubVariant("Q8_0", "GGUF", [new("m-Q8_0.gguf", bytes.Length, "", true), new("mmproj-F16.gguf", (long)(64 * MiB), "", true)], "");

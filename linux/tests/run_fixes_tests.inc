@@ -160,6 +160,7 @@ static void test_run_fixes_context() {
     short_model.max_context = 40960;
     CHECK(sizes::best_fit(short_model, gpu, nullptr).context == 40960);
     MemoryProfile heavy = bare;
+    heavy.tensors.reset();
     heavy.weight_bytes = 30.0 * kGiB;
     CHECK(!sizes::best_fit(heavy, gpu, nullptr).whole);
     CHECK(!sizes::best_fit(heavy, gpu, &started).whole);

@@ -218,7 +218,7 @@ public struct HubFile: Equatable {
 /// The words of the card of a model that isn't downloaded.
 public enum HubCardWords {
     public static func place(_ repository: String) -> String { "On Hugging Face · " + String(repository.split(separator: "/").first ?? "") }
-    public static let foot = "Worked out from the file on Hugging Face. Nothing is downloaded yet."
+    public static let foot = "Worked out from the file on Hugging Face."
     public static let reading = "Reading the file on Hugging Face…"
     public static let failed = "Mason couldn't read the file on Hugging Face. It checks the model after the download."
 }

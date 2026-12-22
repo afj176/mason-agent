@@ -253,7 +253,7 @@ bool in_folder(const LocalModel& model, const fs::path& folder) {
 }
 
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
-    static const std::regex part(R"(-(\d{5})-of-\d{5}\.gguf$)", std::regex::icase);
+    static const std::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once
     // The first folder that holds a file names it; a folder inside another doesn't list it again.
     for (const auto& [kind, source, root] : folders) {
@@ -288,6 +288,11 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             const auto size = fs::file_size(real, ignored);
             // A split model counts all its parts.
             model.bytes = ignored ? 0 : std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file));
+            if (std::smatch split; model.problem.empty() && std::regex_search(name, split, part)) {
+                const size_t parts = gguf_parts(file).size(), wanted = static_cast<size_t>(std::stoi(split[2].str()));
+                if (parts < wanted) model.problem = "Needs local files: " + std::to_string(parts) + " of " + std::to_string(wanted) + " shards are present.";
+            }
+            if (model.problem.empty()) model.problem = gguf::incomplete(file);
             if (model.problem.empty() && model.bytes <= 1'000'000) model.problem = "The file is too small to be a model. It may be cut short.";
             found.emplace(real.string(), model);
         }
@@ -1604,8 +1609,11 @@ std::vector<HubBuild> hub_builds(const json& siblings) {
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
         if (!std::regex_match(hash, std::regex("[a-f0-9]{64}"))) continue;
-        const int64_t size = file["lfs"].value("size", file.value("size", int64_t{0}));
-        if (size <= 0) continue;
+        // A size no file has (none, below zero, over 100 TB) is not a file to offer, and would not add up.
+        const json& given = file["lfs"].contains("size") ? file["lfs"]["size"] : file.contains("size") ? file["size"] : file;
+        const double said = given.is_number() ? given.get<double>() : 0;
+        if (!(said >= 1 && said <= 1e14)) continue;
+        const int64_t size = static_cast<int64_t>(said);
         std::smatch part;
         if (std::regex_match(name, part, split_part)) {
             const std::string stem = part[1].str() + "|" + part[3].str();

@@ -27,7 +27,7 @@ std::optional<bool> flag(const json& object, const char* key) {
 int64_t whole_number(const json& object, const char* key) {
     if (!object.is_object() || !object.contains(key) || !object[key].is_number()) return 0;
     const double value = object[key].get<double>();
-    return std::isfinite(value) && value > 0 ? static_cast<int64_t>(value) : 0;
+    return value > 0 && value < 9e18 ? static_cast<int64_t>(value) : 0;
 }
 
 std::string one_decimal(double value) {
@@ -107,25 +107,125 @@ bool DeclaredAbilities::any() const {
 
 namespace abilities {
 
-TemplateReading read_template(const std::string& chat_template) {
-    TemplateReading found;
-    if (chat_template.empty()) return found;
-    static const std::regex tools(R"(\btools\b|tool_calls?\b)");
-    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
-    found.tools = std::regex_search(chat_template, tools);
-    found.reasoning = std::regex_search(chat_template, thinking);
-    return found;
+namespace {
+/// A piece of a template tag's code: a word, a quoted text without its quotes, or one sign.
+struct TemplateToken {
+    enum class Kind { Word, Quoted, Sign } kind;
+    std::string text;
+    bool is(char sign) const { return kind == Kind::Sign && text[0] == sign; }
+    bool word(const char* name) const { return kind == Kind::Word && text == name; }
+};
+
+/// The code of the tag that starts at `at`, and `at` moved past its end.
+std::vector<TemplateToken> tag_tokens(const std::string& text, size_t& at, const char* end) {
+    std::vector<TemplateToken> tokens;
+    int braces = 0;  // of a table written in the code: its "}}" does not end the tag
+    while (at < text.size() && (braces > 0 || text.compare(at, 2, end) != 0)) {
+        const char c = text[at];
+        if (c == '{') braces++;
+        if (c == '}' && braces > 0) braces--;
+        if (c == '\'' || c == '"') {
+            std::string quoted;
+            for (at++; at < text.size() && text[at] != c; at++) {
+                if (text[at] == '\\' && at + 1 < text.size()) at++;
+                quoted += text[at];
+            }
+            at++;
+            tokens.push_back({TemplateToken::Kind::Quoted, quoted});
+        } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
+            const size_t start = at;
+            while (at < text.size() && (std::isalnum(static_cast<unsigned char>(text[at])) || text[at] == '_')) at++;
+            tokens.push_back({TemplateToken::Kind::Word, text.substr(start, at - start)});
+        } else {
+            if (!std::isspace(static_cast<unsigned char>(c))) tokens.push_back({TemplateToken::Kind::Sign, std::string(1, c)});
+            at++;
+        }
+    }
+    at = std::min(text.size(), at + 2);
+    return tokens;
 }
 
-namespace {
-/// Fills tool calls and reasoning from a chat template, when there is one.
+/// Whether a tag writes out the tools or a message's tool calls, more than asking if there are any. Every token is
+/// looked at a fixed number of times, so a hostile template of a megabyte takes no longer than an honest one.
+bool writes_tools(const std::vector<TemplateToken>& tokens) {
+    size_t first = 0;
+    while (first < tokens.size() && (tokens[first].is('-') || tokens[first].is('+'))) first++;
+    if (first == tokens.size() || tokens[first].word("if") || tokens[first].word("elif") || tokens[first].word("macro")) return false;
+    if (std::any_of(tokens.begin(), tokens.end(), [](const TemplateToken& token) { return token.word("raise_exception"); })) return false;
+    const auto asks = [&](size_t i) { return tokens[i].word("if") || tokens[i].word("not") || tokens[i].word("and") || tokens[i].word("or"); };
+    // `begins`: the first token of what each one ends (message.tool_calls, messages[0], message.get('x')). `closes`: the
+    // other end of each opening bracket. `inside`: the first of the "(" that stand right before a token.
+    std::vector<size_t> begins(tokens.size()), closes(tokens.size(), tokens.size()), inside(tokens.size()), open;
+    for (size_t i = 0; i < tokens.size(); i++) {
+        begins[i] = i;
+        inside[i] = i > first && tokens[i - 1].is('(') ? inside[i - 1] : i;
+        const auto owned = [&](size_t at) { return at > first && (tokens[at - 1].is(')') || tokens[at - 1].is(']') || (tokens[at - 1].kind == TemplateToken::Kind::Word && !asks(at - 1) && !tokens[at - 1].word("in") && !tokens[at - 1].word("else"))); };
+        if (tokens[i].is('(') || tokens[i].is('[')) open.push_back(i);
+        if ((tokens[i].is(')') || tokens[i].is(']')) && !open.empty()) {
+            const size_t opened = open.back();
+            open.pop_back();
+            closes[opened] = i;
+            begins[i] = owned(opened) ? begins[opened - 1] : opened;
+        }
+        if (tokens[i].kind == TemplateToken::Kind::Word && i > first && tokens[i - 1].is('.')) begins[i] = owned(i - 1) ? begins[i - 2] : i - 1;
+    }
+    for (size_t i = first; i < tokens.size(); i++) {
+        if ((tokens[i].text != "tool_calls" && tokens[i].text != "tools") || tokens[i].kind == TemplateToken::Kind::Sign) continue;
+        // `start` is the first token of the name with what it belongs to, `after` the one behind it.
+        size_t start = begins[i], after = i + 1;
+        if (tokens[i].kind == TemplateToken::Kind::Quoted) {
+            if (i >= first + 2 && tokens[i - 1].is('[') && after < tokens.size() && tokens[after].is(']')) start = begins[after], after++;
+            else if (i >= first + 4 && tokens[i - 1].is('(') && tokens[i - 2].word("get") && tokens[i - 3].is('.')) start = begins[i - 2], after = std::min(closes[i - 1], tokens.size() - 1) + 1;
+            else continue;
+        }
+        start = inside[start];
+        // Only right after the name is a single "=" an assignment: f(tools, first=true) writes the tools out.
+        const bool given = after < tokens.size() && tokens[after].is('=') && !(after + 1 < tokens.size() && tokens[after + 1].is('='));
+        while (after < tokens.size() && (tokens[after].is(')') || tokens[after].is(']'))) after++;
+        if (!given && !(start > first && asks(start - 1)) && !(after < tokens.size() && tokens[after].word("is"))) return true;
+    }
+    return false;
+}
+
+/// Whether a template writes out the tools it is given or the ones a message called. That is what llama.cpp finds out by
+/// running it; the word alone proves nothing, because a template may name tools only to refuse them.
+bool template_writes_tools(const std::string& text) {
+    size_t at = 0;
+    while ((at = text.find('{', at)) != std::string::npos && at + 1 < text.size()) {
+        const char kind = text[at + 1];
+        if (kind == '#') {
+            const size_t end = text.find("#}", at + 2);
+            if (end == std::string::npos) return false;
+            at = end + 2;
+        } else if (kind == '{' || kind == '%') {
+            at += 2;
+            if (writes_tools(tag_tokens(text, at, kind == '{' ? "}}" : "%}"))) return true;
+        } else {
+            at++;
+        }
+    }
+    return false;
+}
+
+/// Fills tool calls and reasoning from a chat template, when there is one. A template that doesn't write tools
+/// out says nothing about them.
 void apply_template(DeclaredAbilities& declared, const std::string& chat_template) {
     if (chat_template.empty()) return;
     const TemplateReading reading = read_template(chat_template);
-    declared.tool_calls = reading.tools;
+    declared.chats = true;
+    if (reading.tools) declared.tool_calls = true;
     declared.reasons = reading.reasoning;
 }
 }  // namespace
+
+TemplateReading read_template(const std::string& chat_template) {
+    TemplateReading found;
+    if (chat_template.empty()) return found;
+    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
+    found.tools = template_writes_tools(chat_template);
+    found.reasoning = std::regex_search(chat_template, thinking);
+    return found;
+}
 
 DeclaredAbilities parse_hub(const json& entry) {
     DeclaredAbilities declared;
@@ -506,8 +606,18 @@ DeclaredAbilities header_reading(const LocalModel& model) {
         const auto found = cache.find(model.path);
         if (found != cache.end() && found->second.first == stamp) return found->second.second;
     }
-    DeclaredAbilities declared;
     const MemoryProfile profile = model.transformers ? read_transformers_profile(model.path) : read_gguf_profile(model.path);
+    const DeclaredAbilities declared = from_profile(profile, model.transformers ? folder_templates(model.path) : profile.chat_template);
+    // A file that couldn't be read just now is tried again the next time.
+    if (profile.unreadable) return declared;
+    std::lock_guard<std::mutex> guard(lock);
+    cache[model.path] = {stamp, declared};
+    return declared;
+}
+}  // namespace
+
+DeclaredAbilities from_profile(const MemoryProfile& profile, const std::string& chat_template) {
+    DeclaredAbilities declared;
     declared.architecture = profile.architecture;
     if (profile.context_declared) declared.context_train = profile.max_context;
     declared.parameters = profile.parameters;
@@ -515,14 +625,10 @@ DeclaredAbilities header_reading(const LocalModel& model) {
     // A companion file says what it reads.
     declared.vision = profile.sees_images;
     declared.audio = profile.hears_audio;
-    const std::string chat_template = model.transformers ? folder_templates(model.path) : profile.chat_template;
     apply_template(declared, chat_template);
     if (!profile.architecture.empty() || !chat_template.empty()) declared.source = "file";
-    std::lock_guard<std::mutex> guard(lock);
-    cache[model.path] = {stamp, declared};
     return declared;
 }
-}  // namespace
 
 DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
     DeclaredAbilities declared = header_reading(model);

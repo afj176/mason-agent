@@ -4,8 +4,6 @@
 #include "planning.hpp"
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
-#include <unistd.h>
 #include <chrono>
 #include <mutex>
 
@@ -20,10 +18,6 @@ namespace mason {
 
 namespace {
 
-/// Tokenizer lists alone can take tens of megabytes (NemoChonk's header is 19 MB): the bounds only stop a broken file.
-constexpr int64_t kHeaderLimit = 256LL * 1024 * 1024;
-constexpr uint64_t kArrayLimit = 16'777'216;
-constexpr uint64_t kTemplateLimit = 1024 * 1024;
 /// The headers of all of a Transformers folder's safetensors files together.
 constexpr int64_t kTensorHeaders = 16LL * 1024 * 1024;
 /// The compute buffer of a 1024-token microbatch (logits and activations), on top of the runtime's own 0.75 GiB.
@@ -33,137 +27,7 @@ const char* const kUnreadable = "Model metadata could not be read safely. Check 
 /// Metadata that breaks the format's rules or Mason's bounds.
 struct Invalid {};
 
-struct Value {
-    enum class Kind { Number, Text, Flag, Numbers } kind = Kind::Text;
-    double number = 0;
-    std::string text;
-    /// A kept array of numbers, such as a per-layer head count (0 for a layer that keeps no cache).
-    std::vector<double> numbers;
-};
-
-/// Reads GGUF key/value metadata without ever touching tensor data, and never past the first 256 MiB. It reads through
-/// one buffer, and a value that is skipped only moves on in it: a tokenizer's half a million merges take no seek each.
-class GgufReader {
-public:
-    explicit GgufReader(const fs::path& file) : length_(static_cast<int64_t>(fs::file_size(file))), buffer_(1 << 20), in_(::open(file.c_str(), O_RDONLY | O_CLOEXEC)) {
-        if (in_ < 0) throw Invalid{};
-    }
-    ~GgufReader() {
-        if (in_ >= 0) ::close(in_);
-    }
-    GgufReader(const GgufReader&) = delete;
-    GgufReader& operator=(const GgufReader&) = delete;
-    template <typename T>
-    T get() {
-        T value{};
-        read(reinterpret_cast<char*>(&value), sizeof value);
-        return value;
-    }
-    int64_t position() const { return start_ + static_cast<int64_t>(at_); }
-    void bound() const {
-        if (position() > kHeaderLimit || position() > length_) throw Invalid{};
-    }
-    std::string text(bool keep, uint64_t limit = 1024) {
-        const uint64_t size = get<uint64_t>();
-        if (keep && size <= limit) {
-            if (size > static_cast<uint64_t>(std::max<int64_t>(0, length_ - position()))) throw Invalid{};
-            std::string out(static_cast<size_t>(size), '\0');
-            read(out.data(), out.size());
-            bound();
-            return out;
-        }
-        skip(size);
-        return "";
-    }
-    void skip(uint64_t bytes) {
-        if (bytes > static_cast<uint64_t>(std::max<int64_t>(0, std::min(kHeaderLimit, length_) - position()))) throw Invalid{};
-        if (bytes <= held_ - at_) {
-            at_ += static_cast<size_t>(bytes);
-        } else {
-            start_ = position() + static_cast<int64_t>(bytes);
-            at_ = held_ = 0;
-        }
-    }
-    /// One value of the given type. A kept array of up to 4096 numbers comes back as Numbers; other arrays are skipped
-    /// and come back as the text "unsupported array".
-    Value value(uint32_t type, bool keep, uint64_t limit = 1024) {
-        bound();
-        Value out;
-        if (type == 8) {
-            out.text = text(keep, limit);
-            return out;
-        }
-        if (type == 9) {
-            const uint32_t element = get<uint32_t>();
-            const uint64_t length = get<uint64_t>();
-            if (element == 9 || length > kArrayLimit) throw Invalid{};
-            const bool numeric = element != 8 && element <= 12;
-            if (keep && numeric && length <= 4096) {
-                out.kind = Value::Kind::Numbers;
-                for (uint64_t i = 0; i < length; i++) out.numbers.push_back(value(element, true).number);
-                return out;
-            }
-            if (element == 8) {
-                for (uint64_t i = 0; i < length; i++) skip(get<uint64_t>());
-            } else {
-                static constexpr uint64_t widths[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-                if (element > 12) throw Invalid{};
-                skip(length * widths[element]);
-            }
-            out.text = "unsupported array";
-            return out;
-        }
-        out.kind = Value::Kind::Number;
-        switch (type) {
-            case 0: out.number = get<uint8_t>(); break;
-            case 1: out.number = get<int8_t>(); break;
-            case 2: out.number = get<uint16_t>(); break;
-            case 3: out.number = get<int16_t>(); break;
-            case 4: out.number = get<uint32_t>(); break;
-            case 5: out.number = get<int32_t>(); break;
-            case 6: out.number = get<float>(); break;
-            case 7: out.kind = Value::Kind::Flag; out.number = get<uint8_t>(); break;
-            case 10: out.number = static_cast<double>(get<uint64_t>()); break;
-            case 11: out.number = static_cast<double>(get<int64_t>()); break;
-            case 12: out.number = get<double>(); break;
-            default: throw Invalid{};
-        }
-        bound();
-        return out;
-    }
-    int64_t length() const { return length_; }
-
-private:
-    void read(char* into, size_t bytes) {
-        while (bytes > 0) {
-            if (at_ == held_) {
-                start_ += static_cast<int64_t>(held_);
-                at_ = held_ = 0;
-                const ssize_t count = ::pread(in_, buffer_.data(), buffer_.size(), static_cast<off_t>(start_));
-                if (count <= 0) throw Invalid{};
-                held_ = static_cast<size_t>(count);
-            }
-            const size_t part = std::min(bytes, held_ - at_);
-            std::memcpy(into, buffer_.data() + at_, part);
-            at_ += part;
-            into += part;
-            bytes -= part;
-        }
-    }
-    int64_t length_;
-    std::vector<char> buffer_;
-    int in_;
-    /// Where the buffer starts in the file, how much of it is filled, and how far it has been read.
-    int64_t start_ = 0;
-    size_t held_ = 0, at_ = 0;
-};
-
-bool kept_key(const std::string& key) {
-    return key == "general.architecture" || key == "general.parameter_count" || key == "general.file_type" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
-           ends_with(key, ".attention.key_length") || ends_with(key, ".attention.value_length") || ends_with(key, ".context_length") || key.find(".ssm.") != std::string::npos ||
-           key.find(".attention.sliding_window") != std::string::npos || ends_with(key, "_length_swa") || key.find(".loop.") != std::string::npos ||
-           ends_with(key, ".expert_count") || ends_with(key, ".attention.shared_kv_layers") || ends_with(key, ".full_attention_interval") || ends_with(key, ".nextn_predict_layers") || ends_with(key, ".attention.recurrent_layers");
-}
+using gguf::Value;
 
 bool whole(double value) { return value == std::floor(value); }
 
@@ -211,34 +75,42 @@ int64_t gguf_total_bytes(const fs::path& file) {
 }
 
 MemoryProfile read_gguf_profile(const fs::path& file) {
+    const auto header = gguf::read(file);
+    MemoryProfile profile = header_profile(header.get(), static_cast<double>(gguf_total_bytes(file)));
+    if (header) add_tensors(profile, *header, gguf::all_tensors(file));
+    return profile;
+}
+
+void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors) {
+    // A model whose context cost isn't known is judged by the size of its file.
+    if (!tensors || !profile.estimated()) return;
+    // The prediction layers are for speculative decoding, which Mason doesn't use: llama.cpp leaves their weights out,
+    // and -ngl still counts them.
+    const auto found = header.values.find(profile.architecture + ".nextn_predict_layers");
+    const double unused = found != header.values.end() && found->second.kind == Value::Kind::Number ? found->second.number : 0;
+    const double blocks = profile.blocks;
+    if (unused > 0 && unused < blocks) {
+        // A file may leave them out altogether.
+        tensors->layers.resize(std::max(tensors->layers.size(), static_cast<size_t>(blocks)));
+        for (size_t i = static_cast<size_t>(blocks - unused); i < tensors->layers.size(); i++) tensors->layers[i] = 0;
+    }
+    tensors->even = tensors->layers.size() != static_cast<size_t>(profile.blocks);
+    // A list with nothing for the chip says nothing.
+    if (tensors->chip() <= 0) return;
+    profile.tensors = std::move(tensors);
+}
+
+MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
     MemoryProfile profile;
-    profile.weight_bytes = static_cast<double>(gguf_total_bytes(file));
+    profile.weight_bytes = weight_bytes;
     try {
-        GgufReader reader(file);
-        if (reader.get<uint32_t>() != 0x46554747) throw Invalid{};
-        const uint32_t version = reader.get<uint32_t>();
-        if (version != 2 && version != 3) throw Invalid{};
-        const uint64_t tensors = reader.get<uint64_t>(), count = reader.get<uint64_t>();
-        if (tensors == 0 || tensors > 200'000 || count > 100'000) throw Invalid{};
-        std::map<std::string, Value> values;
-        // Something later in the header that can't be read does not take back the architecture, context and layers already
-        // found. Only a file whose architecture can't be read is unreadable.
-        try {
-            for (uint64_t i = 0; i < count; i++) {
-                const std::string key = reader.text(true);
-                const uint32_t type = reader.get<uint32_t>();
-                // The chat templates say whether the model takes tools: each is read whole up to 1 MiB.
-                const bool chat = key == "tokenizer.chat_template" || starts_with(key, "tokenizer.chat_template.");
-                const bool keep = chat || kept_key(key) || key == "clip.has_vision_encoder" || key == "clip.has_audio_encoder";
-                Value value = reader.value(type, keep, chat ? kTemplateLimit : 1024);
-                if (keep) values[key] = std::move(value);
-            }
-        } catch (const Invalid&) {
-            if (!values.count("general.architecture")) throw;
-        }
+        if (!header) throw Invalid{};
+        const std::map<std::string, Value>& values = header->values;
+        profile.sampling = header->sampling();
         const auto architecture_value = values.find("general.architecture");
         const std::string architecture = architecture_value != values.end() && architecture_value->second.kind == Value::Kind::Text ? architecture_value->second.text : "";
         profile.architecture = architecture;
+        if (architecture.empty() && header->cut_off) throw Invalid{};
         for (const auto& [key, value] : values) {
             if (starts_with(key, "tokenizer.chat_template") && value.kind == Value::Kind::Text && !value.text.empty()) profile.chat_template += (profile.chat_template.empty() ? "" : "\n") + value.text;
         }
@@ -248,7 +120,7 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         };
         profile.sees_images = flag("clip.has_vision_encoder");
         profile.hears_audio = flag("clip.has_audio_encoder");
-        if (const auto counted = values.find("general.parameter_count"); counted != values.end() && counted->second.kind == Value::Kind::Number && std::isfinite(counted->second.number) && counted->second.number > 0) {
+        if (const auto counted = values.find("general.parameter_count"); counted != values.end() && counted->second.kind == Value::Kind::Number && counted->second.number > 0 && counted->second.number < 9e18) {
             profile.parameters = static_cast<int64_t>(counted->second.number);
         }
         if (const auto type = values.find("general.file_type"); type != values.end() && type->second.kind == Value::Kind::Number && whole(type->second.number) && type->second.number >= 0 && type->second.number < 1000) {
@@ -280,6 +152,7 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         };
         const double layers = number("block_count"), heads = number("attention.head_count"), kv_heads = number("attention.head_count_kv", heads), hidden = number("embedding_length");
         const double key_length = number("attention.key_length", heads > 0 ? hidden / heads : 0), value_length = number("attention.value_length", key_length);
+        profile.splits = number("loop.count") <= 1;
         if (layers <= 0 || layers > 1000) return unavailable(insufficient);
         if (!whole(layers)) return unavailable(insufficient);
         profile.blocks = static_cast<int>(layers);
@@ -692,7 +565,8 @@ MemoryProfile configured(MemoryProfile p, const CachePlan& plan) {
     p.plan = plan;
     const double scale = plan.scale();
     const double share = plan.layers < 0 ? 1. : static_cast<double>(plan.layers) / p.blocks;
-    p.weight_bytes *= share;
+    const double all = p.tensors ? p.tensors->chip() : 0;
+    p.weight_bytes *= all > 0 ? p.tensors->chip(plan.layers, p.blocks) / all : share;
     p.kv_bytes_per_token *= scale * share;
     p.workspace_bytes += p.window_bytes * (scale * share - 1);
     return p;
@@ -701,7 +575,7 @@ MemoryProfile configured(MemoryProfile p, const CachePlan& plan) {
 std::string plan_detail(const CachePlan& plan, const MemoryProfile& p) {
     std::string label = "KV " + plan.kv + " / ";
     label += plan.layers < 0 ? "all layers" : std::to_string(plan.layers) + "/" + std::to_string(p.blocks) + " layers, about " +
-        gib_text((1. - static_cast<double>(plan.layers) / p.blocks) * p.weight_bytes / kGiB) + " GiB weights in RAM";
+        gib_text((p.tensors ? p.tensors->chip() - p.tensors->chip(plan.layers, p.blocks) : (1. - static_cast<double>(plan.layers) / p.blocks) * p.weight_bytes) / kGiB) + " GiB weights in RAM";
     if (p.projector_bytes) label += " / projector " + gib_text(p.projector_bytes / kGiB) + " GiB";
     if (p.experts) label += " / all expert weights counted";
     return label;
@@ -762,18 +636,26 @@ std::string MemoryProfile::evidence(int context) const {
     return last > 0 ? "Verified start / " + gib_text(last) + " GiB observed" : "Verified start";
 }
 
+double weights_at(const MemoryProfile& profile, const MemoryReading& memory) {
+    if (!profile.tensors) return profile.weight_bytes;
+    if (profile.on_processor || (memory.usable() && !memory.gpu)) return profile.tensors->all();
+    // The tables llama.cpp keeps in system memory take nothing from a card with its own.
+    return profile.tensors->chip(profile.plan.layers, profile.blocks) + (memory.shared ? profile.tensors->host : 0);
+}
+
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context) {
     FitAssessment out;
     // Never more than the model says it holds; one that says nothing is taken at the size asked for.
     out.tokens = profile.context_declared ? std::min(context, profile.max_context) : context;
-    out.weight_gib = profile.weight_bytes / kGiB;
+    const double weights = weights_at(profile, memory);
+    out.weight_gib = weights / kGiB;
     // What llama.cpp itself works out replaces the estimate; the image reader is loaded beside it.
-    const std::optional<double> exact = profile.exact ? profile.exact->bytes(profile.plan, profile.on_processor, out.tokens, profile.blocks, memory.shared) : std::nullopt;
+    const std::optional<double> exact = profile.exact ? profile.exact->bytes(profile.plan, profile.on_processor, out.tokens, profile.blocks, memory.shared, profile.tensors ? &*profile.tensors : nullptr) : std::nullopt;
     if (profile.estimated() || exact) {
         const double cache = profile.kv_bytes_per_token * out.tokens;
         const double work = profile.workspace_bytes + profile.workspace_per_token * out.tokens;
-        out.low_gib = exact ? (*exact + profile.projector_bytes) / kGiB : (profile.weight_bytes + cache + work) / kGiB;
-        out.high_gib = exact ? out.low_gib : (profile.weight_bytes * 1.12 + cache * 1.15 + work * 1.5) / kGiB;
+        out.low_gib = exact ? (*exact + profile.projector_bytes) / kGiB : (weights + cache + work) / kGiB;
+        out.high_gib = exact ? out.low_gib : (weights * (profile.tensors && !profile.tensors->even ? 1.02 : 1.12) + cache * 1.15 + work * 1.5) / kGiB;
         if (auto found = profile.observations.find(out.tokens); found != profile.observations.end()) {
             std::vector<double> valid;
             for (double value : found->second)

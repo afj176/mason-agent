@@ -511,7 +511,7 @@ public static class ModelsCard
         ("Needs " + ModelsPage.Gb(needGiB), "This computer has " + ModelsPage.Gb(freeGiB) + " free for a model", "It is likely to fail or stop responding if you load it");
     /// <summary>What is free for a model on this computer: the shared memory, or the card's and the system's together.</summary>
     public static double FreeForModel(GpuSample? room) => (room?.SystemFreeGiB ?? 0) + (Chip(room) is { } chip ? chip.Shared ? chip.SetAsideMiB / 1024 : (chip.FreeMiB ?? 0) / 1024 : 0);
-    public const string NotDownloaded = "Worked out from the file on Hugging Face. Nothing is downloaded yet.";
+    public const string NotDownloaded = "Worked out from the file on Hugging Face.";
     public static string Remembers(string name) => $"Mason places the model for you and remembers your choice for {name}.";
 
     // ---- the memory bar's sentence ---------------------------------------------------------------------------------

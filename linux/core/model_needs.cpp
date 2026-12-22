@@ -74,7 +74,7 @@ std::optional<Need> Table::at(const std::string& kv, bool cpu, int layers, int t
 
 namespace {
 /// What a setup takes, in the engine's own parts.
-std::optional<Need> setup_need(const Table& table, const CachePlan& plan, bool cpu, int tokens, int blocks) {
+std::optional<Need> setup_need(const Table& table, const CachePlan& plan, bool cpu, int tokens, int blocks, const gguf::Tensors* tensors) {
     if (cpu) {
         if (const auto need = table.at("f16", true, -1, tokens)) return need;
         // Measured only on the graphics chip: all of it moves to system memory, with what the engine keeps there anyway.
@@ -90,20 +90,22 @@ std::optional<Need> setup_need(const Table& table, const CachePlan& plan, bool c
     }
     if (need && plan.layers > 0 && blocks > 0) {
         const double share = std::min(1.0, static_cast<double>(plan.layers) / blocks);
-        need->model *= share;
+        const double all = tensors ? tensors->chip() : 0;
+        // Layers are not all the same size: the part on the chip weighs what those layers weigh.
+        need->model *= all > 0 ? tensors->chip(plan.layers, blocks) / all : share;
         need->context *= share;
     }
     return need;
 }
 }  // namespace
 
-std::optional<double> Table::bytes(const CachePlan& plan, bool cpu, int tokens, int blocks, bool shared) const {
-    const auto need = setup_need(*this, plan, cpu, tokens, blocks);
+std::optional<double> Table::bytes(const CachePlan& plan, bool cpu, int tokens, int blocks, bool shared, const gguf::Tensors* tensors) const {
+    const auto need = setup_need(*this, plan, cpu, tokens, blocks, tensors);
     return need ? std::optional<double>((need->model + need->context + need->compute + (shared && !cpu ? need->host : 0)) * kMiB) : std::nullopt;
 }
 
 std::optional<double> Table::context_bytes(const CachePlan& plan, bool cpu, int tokens, int blocks) const {
-    const auto need = setup_need(*this, plan, cpu, tokens, blocks);
+    const auto need = setup_need(*this, plan, cpu, tokens, blocks, nullptr);
     return need ? std::optional<double>((need->context + need->compute) * kMiB) : std::nullopt;
 }
 

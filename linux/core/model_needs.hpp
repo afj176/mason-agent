@@ -21,8 +21,8 @@ struct Table {
     std::optional<Need> at(const std::string& kv, bool cpu, int layers, int tokens) const;
     /// The bytes a setup takes where it runs. A packed conversation or part of the layers that was not measured itself
     /// is worked out from the measured parts of the whole model. `shared`: what the engine keeps in system memory
-    /// beside the chip comes out of the same memory, and counts too.
-    std::optional<double> bytes(const CachePlan& plan, bool cpu, int tokens, int blocks, bool shared = false) const;
+    /// beside the chip comes out of the same memory, and counts too. `tensors`: what each layer weighs, when known.
+    std::optional<double> bytes(const CachePlan& plan, bool cpu, int tokens, int blocks, bool shared = false, const gguf::Tensors* tensors = nullptr) const;
     /// The part of `bytes` that is the conversation and the work beside it, not the model.
     std::optional<double> context_bytes(const CachePlan& plan, bool cpu, int tokens, int blocks) const;
 };

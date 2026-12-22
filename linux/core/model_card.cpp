@@ -280,7 +280,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     card.best = chosen.context == best.context && !by_hand && !too_big;
     card.label = too_big ? kTooBig : !card.best ? "Your choice" : best.processor ? "Largest that fits in memory" : best.partly ? "Suggested for this computer" : "Best fit for this computer";
     if (too_big) card.label_tone = Tone::Over;
-    card.headline = too_big ? "Needs " + gb(all) : size + " context";
+    card.headline = too_big ? "Needs " + gb(automatic.needs_gib) : size + " context";
     if (too_big) {
         // What could hold it: the chip's memory and the system's, which are one when they are shared.
         const double room_here = !has_gpu ? free.free_bytes : shared ? free.system_free_bytes + free.aside_free_bytes : free.free_bytes + free.system_free_bytes;
@@ -315,7 +315,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         // The file can be larger than what the chip holds of it: with exact figures the context is what it says it is.
         const MemoryProfile& held = shared && split ? full : profile;
         const auto talk = held.exact ? held.exact->context_bytes(held.plan, held.on_processor, chosen.context, held.blocks) : std::nullopt;
-        const double weights = talk ? std::max(0.0, taken - *talk / kGiB) : std::min(held.weight_bytes / kGiB, taken);
+        const double weights = talk ? std::max(0.0, taken - *talk / kGiB) : std::min(weights_at(held, free) / kGiB, taken);
         if (worth(weights)) card.segments.push_back({Segment::Kind::Model, name, share(weights)});
         if (worth(taken - weights)) card.segments.push_back({Segment::Kind::Context, size + " context", share(taken - weights)});
         for (const Loaded* model : beside) {
@@ -369,6 +369,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         const sizes::Verdict verdict = sizes::judge(full, free, tokens, record);
         const bool fits = verdict != sizes::Verdict::TooBig;
         const sizes::Placement where = fits ? sizes::Placement{} : sizes::place(tokens, sizes::Answer::SystemMemory, [&](const CachePlan& cache) { return at({tokens, false, cache}); }, free, record, gguf);
+        if (readable && !fits) one.need = (sizes::known(full, tokens) ? "" : "About ") + gb(where.needs_gib);
         // The most the model holds says so when it is on show only for that: not the best fit, nor the size above it.
         const bool most = !ladder.empty() && tokens == ladder.back() && tokens != best.context && (after_best == ladder.end() || *after_best != tokens);
         // Where it would run on the processor, it is judged in system memory: every size still says one thing.

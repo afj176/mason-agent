@@ -101,6 +101,8 @@ struct Placement {
     bool just = false;     ///< whole, with no reserve left: "Just fits"
     bool no_room = false;  ///< the part for system memory (all of it, with shared memory) is more than is free there
     bool too_big = false;  ///< "Too big for this computer"
+    /// All it needs where it goes: with the tables in system memory when some of it runs there.
+    double needs_gib = 0;
     /// How much too big for the memory, 0 when it fits.
     double over_gib = 0;
     /// What "Put N GB in system memory" moves, and what the answer in force moves.

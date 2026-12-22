@@ -75,7 +75,7 @@ Controller::~Controller() {
     update_wait_.disconnect();
     runtime_timer_.disconnect();
     if (run_cancel_) run_cancel_->store(true);
-    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &download_task_}) {
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
         if (task->cancel) task->cancel->store(true);
     }
     if (chat_cancel_) chat_cancel_->store(true);
@@ -94,7 +94,7 @@ Controller::~Controller() {
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
     if (plan_thread_.joinable()) plan_thread_.join();
-    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &download_task_}) {
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
         if (task->thread.joinable()) task->thread.join();
     }
     if (scan_cancel_) scan_cancel_->store(true);
@@ -1023,7 +1023,8 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         return;
     }
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
-    std::thread([this, alive, name, rest, folder, home, target, automatic, permission] {
+    const std::string model_path = loaded_.in_use() ? loaded_.in_use()->model.path : "";
+    std::thread([this, alive, name, rest, folder, home, target, automatic, permission, model_path] {
         std::string said, request;
         try {
             const Workspace workspace(folder);
@@ -1042,7 +1043,10 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
             else if (name == "/remote") said = remote_command(rest, home);
             else if (name == "/bundle" || name == "/bundles") said = bundles::command(rest, home);
             else if (name == "/notes" || name == "/note") said = project_notes::command(project_notes::arguments(name, rest), workspace, home);
-            else if (name == "/generation") said = generation::command(rest, target, home);
+            else if (name == "/generation") {
+                // What an unset one means is asked for only when the settings are shown.
+                said = generation::command(rest, target, home, trim(rest).empty() && target ? generation::defaults(*target, model_path) : generation::Defaults{});
+            }
             else if (name == "/languages" || name == "/language") said = language_servers::command(rest, &workspace, home);
             else said = network_settings::command(rest, home);
         } catch (const std::exception& error) {
@@ -2034,6 +2038,7 @@ void Controller::use(const ModelEndpoint& chosen, const std::string& name) {
 }
 
 void Controller::use_loaded(const std::string& path) {
+    hub_open.reset();  // another model was picked
     if (!loaded_.use(path)) return;
     show_in_use();
     const ModelServer* now = loaded_.in_use();
@@ -2069,25 +2074,24 @@ bool Controller::answering(const ModelServer& server) const {
     return (chat_running && chat_endpoint_ == server.endpoint) || (!testing_path.empty() && testing_path == server.model.path);
 }
 
-namespace {
-MemoryProfile raw_profile(const std::map<std::string, MemoryProfile>& profiles, const LocalModel& model) {
+MemoryProfile Controller::raw_profile(const LocalModel& model) const {
+    if (hub_open && hub_open->model.path == model.path && hub_open->header) return hub_open->header->of(hub_open->found.build, hub_open->found.companion);
     if (const auto found = profiles.find(model.path); found != profiles.end()) return found->second;
     MemoryProfile profile;
     profile.unknown = "not read yet";
     profile.weight_bytes = static_cast<double>(model.bytes);
     return profile;
 }
-}  // namespace
 
 MemoryProfile Controller::profile_under(const LocalModel& model, const model_card::Settings& settings, const MemoryReading& where) const {
-    return model_card::under(model, raw_profile(profiles, model), settings, runtime_path, where);
+    return model_card::under(model, raw_profile(model), settings, runtime_path, where);
 }
 
 model_card::Room Controller::room_of(const model_card::Room& all, const LocalModel& model, bool as_it_runs) const {
     // With the model's record, as a start judges it, so the card and the start agree on where it goes. Only a choice
     // between cards needs it.
     const std::optional<ModelRecord> record = all.memory.cards.size() > 1 ? records::find(abilities::key_of_file(model.path), home()) : std::nullopt;
-    return model_card::room_for(all, model, raw_profile(profiles, model), runtime_path, record ? &*record : nullptr, as_it_runs);
+    return model_card::room_for(all, model, raw_profile(model), runtime_path, record ? &*record : nullptr, as_it_runs);
 }
 
 model_card::Settings Controller::settings_for(const LocalModel& model) const {
@@ -2370,6 +2374,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
 }
 
 void Controller::start_model(const LocalModel& model, model_card::Settings settings, bool alongside, bool remember) {
+    hub_open.reset();  // another model was picked
     if (!testing_path.empty()) {
         notice.emit("Cancel the coding test before switching models.");
         return;
@@ -2690,6 +2695,73 @@ void Controller::find_suggestions() {
             if (!hub_wanted_.empty()) search(hub_wanted_);
         };
     });
+}
+
+const LocalModel* Controller::on_this_computer(const models_view::Found& found) const {
+    const std::string name = fs::path(found.build.files().front().file).filename().string();
+    const auto here = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& model) { return model.startable() && model.bytes == found.build.bytes && fs::path(model.path).filename() == name; });
+    return here == local_models.end() ? nullptr : &*here;
+}
+
+std::pair<std::string, bool> Controller::get_words(const models_view::Found& found) const {
+    const UnfinishedDownload job = downloads::prepare(found.repository, found.build, found.companion, false);
+    const std::string key = job.key();
+    if (download && download->key == key) return {"Downloading · " + std::to_string(static_cast<int>(download->fraction * 100)) + "%", false};
+    // Every file is there at its full size: the scan that finds it may still be under way.
+    if (on_this_computer(found) || downloads::complete(job)) return {"On this computer", false};
+    for (const UnfinishedDownload& item : paused_downloads) {
+        if (item.key() == key) return {item.running() ? "Downloading" : item.problem.empty() ? "Paused" : "Needs attention", false};
+    }
+    return {"Get · " + models_view::gb_text(found.bytes), true};
+}
+
+void Controller::open_on_card(const models_view::Found& found) {
+    hub_open = HubModelOpen{found, hub::stand_in(found.repository, found.build), std::nullopt, false, ++hub_turn_};
+    if (header_task_.busy()) header_task_.cancel->store(true);  // this one follows it
+    else read_open_header();
+}
+
+void Controller::read_open_header() {
+    if (!hub_open || hub_open->header || hub_open->failed) return;
+    run_task(header_task_, "Reading the file on Hugging Face", [this, found = hub_open->found, turn = hub_open->turn](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        std::optional<hub::Header> header;
+        try {
+            header = hub::read(found.repository, found.build, cancel);
+        } catch (const std::exception&) {
+            // The card says it couldn't be read, unless another one was opened meanwhile.
+        }
+        return [this, turn, header] {
+            if (!hub_open) return;
+            if (hub_open->turn != turn) {
+                read_open_header();
+                return;
+            }
+            hub_open->header = header;
+            hub_open->failed = !header;
+        };
+    });
+}
+
+const generation::Defaults& Controller::generation_defaults() {
+    const std::string path = loaded_.in_use() ? loaded_.in_use()->model.path : "";
+    const auto now = std::chrono::steady_clock::now();
+    if (!(defaults_of_ == endpoint) || defaults_path_ != path) {
+        // What another model said is not for this one: an answer on its way for it is not waited for.
+        defaults_ = {};
+        defaults_of_ = endpoint;
+        defaults_path_ = path;
+        defaults_at_ = {};
+        if (defaults_task_.busy()) defaults_task_.cancel->store(true);
+    }
+    if (!endpoint || defaults_task_.busy() || (defaults_at_ != std::chrono::steady_clock::time_point{} && now - defaults_at_ < std::chrono::seconds(30))) return defaults_;
+    defaults_at_ = now;
+    run_task(defaults_task_, "Reading the generation settings", [this, asked = *endpoint, path](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        const generation::Defaults found = generation::defaults(asked, path, cancel);
+        return [this, asked, path, found, cancel] {
+            if (!is_cancelled(cancel) && defaults_of_ && *defaults_of_ == asked && defaults_path_ == path) defaults_ = found;
+        };
+    });
+    return defaults_;
 }
 
 // ---- downloads -----------------------------------------------------------------------------------------------------

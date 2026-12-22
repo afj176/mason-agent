@@ -21,6 +21,7 @@
 #include "changes_card.hpp"
 #include "keep.hpp"
 #include "downloads.hpp"
+#include "hub_header.hpp"
 #include "transfer.hpp"
 #include "review.hpp"
 #include "planning.hpp"
@@ -1698,7 +1699,9 @@ private:
             return true;
         }
         if (name == "/generation") {
-            for (const std::string& line : split(generation::command(rest, endpoint, store_.home()), '\n')) term::line("  " + line);
+            // What an unset one means is asked for only when the settings are shown.
+            const generation::Defaults asked = trim(rest).empty() && endpoint ? generation::defaults(*endpoint) : generation::Defaults{};
+            for (const std::string& line : split(generation::command(rest, endpoint, store_.home(), asked), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/policy") {
@@ -3223,7 +3226,7 @@ private:
 
     const MemoryProfile& profile_of(const LocalModel& model) {
         auto found = profiles_.find(model.path);
-        if (found == profiles_.end()) found = profiles_.emplace(model.path, read_profile(model)).first;
+        if (found == profiles_.end() || found->second.unreadable) found = profiles_.insert_or_assign(model.path, read_profile(model)).first;
         return found->second;
     }
 
@@ -3953,27 +3956,43 @@ private:
         const int number = std::atoi(first.c_str());
         const std::string id = number >= 1 && std::to_string(number) == first && static_cast<size_t>(number) <= found_.size() ? found_[static_cast<size_t>(number) - 1].id : first;
         const HubRepository repository = busy<HubRepository>("Reading " + id, [&](const auto&, const CancelToken& cancel) { return hub_inspect(id, cancel); });
-        // Prediction heads (mtp-…) are not models to run, so they are not offered.
-        std::vector<HubBuild> choices;
-        for (const HubBuild& build : repository.builds) {
-            if (!models_view::draft_head(build)) choices.push_back(build);
-        }
+        const std::vector<HubBuild>& choices = repository.builds;
         if (choices.empty()) { term::line(paint(term::yellow, "  " + id + " has no GGUF builds to download.")); return; }
         if (second.empty()) {
             const auto machine = models_view::read_machine();
             const auto best = models_view::best_fit(repository, machine);
             const auto cap = abilities::parse_hub(repository.entry).context_train;
             const auto projector = repository.reads_images() ? repository.projector() : std::nullopt;
+            // The header of the suggested build rates every build: the context costs the same for all of them.
+            const HubBuild* sampled = nullptr;
+            for (const HubBuild& build : choices) {
+                if (!build.is_projector() && !models_view::draft_head(build) && (best ? build.file == *best : !sampled)) sampled = &build;
+            }
+            std::optional<hub::Header> header;
+            if (sampled) {
+                try {
+                    header = busy<hub::Header>("Reading the file on Hugging Face", [&](const auto&, const CancelToken& cancel) { return hub::read(repository, *sampled, cancel); });
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (const std::exception&) {
+                    term::line(paint(term::dim, "  Mason couldn't read the file on Hugging Face. It checks the model after the download."));
+                }
+            }
+            const MemoryReading free = recent_memory(std::chrono::seconds(30));
             term::line();
             term::line("  " + paint(term::bold, repository.id) + paint(term::dim, "  license " + (repository.license.empty() ? "not stated" : repository.license) + (repository.gated ? " · access terms apply" : "") +
                        " · " + models_view::gb_text(models_view::usable_bytes(machine)) + " available for a model"));
-            if (!repository.entry.is_null()) {
-                for (const std::string& line : abilities::chip_lines(abilities::parse_hub(repository.entry))) term::line("  " + paint(term::dim, line));
+            if (header || !repository.entry.is_null()) {
+                for (const std::string& line : abilities::chip_lines(header ? header->declared : abilities::parse_hub(repository.entry))) term::line("  " + paint(term::dim, line));
             }
             for (size_t i = 0; i < choices.size() && i < 40; i++) {
                 const HubBuild& build = choices[i];
                 const auto estimate = models_view::file_fit(build, machine, {}, cap, projector ? projector->bytes : 0);
-                const std::string fit = build.is_projector() ? paint(term::dim, "vision companion file") : estimate.text;
+                std::string fit = build.is_projector() ? paint(term::dim, "vision companion file") : models_view::draft_head(build) ? paint(term::dim, "helps another model") : estimate.text;
+                if (header && !build.is_projector() && !models_view::draft_head(build)) {
+                    const model_card::Fits rated = hub::fits(*header, repository, build, projector, free);
+                    fit = paint(tone_style(rated.tone), rated.text);
+                }
                 const std::string shown = build.parts.empty() ? build.file : build.file + " (" + std::to_string(build.parts.size()) + " parts)";
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + term::pad(term::clip(shown, 46), 46) + " " + paint(term::dim, term::pad(byte_text(build.bytes), 12)) + " " + fit +
                            (best && *best == build.file ? paint(term::accent, "  ← suggested") : ""));
@@ -3985,8 +4004,11 @@ private:
         const int pick = std::atoi(second.c_str());
         if (pick >= 1 && std::to_string(pick) == second && static_cast<size_t>(pick) <= choices.size()) build = &choices[static_cast<size_t>(pick) - 1];
         else {
-            for (const HubBuild& candidate : choices) {
-                if (contains_ci(candidate.file, second)) { build = &candidate; break; }
+            // Part of a name means the model itself before a file that only helps another one.
+            for (const bool helper : {false, true}) {
+                for (const HubBuild& candidate : choices) {
+                    if (!build && models_view::draft_head(candidate) == helper && contains_ci(candidate.file, second)) build = &candidate;
+                }
             }
         }
         if (!build) throw Error("No build of " + id + " matches \"" + second + "\".");

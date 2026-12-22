@@ -214,8 +214,7 @@ is downloaded.
 - The same reader and the same estimate give the card its abilities, sizes, bar and answers. A file for its images
   (`mmproj`) counts by its size.
 - The line above the name is "On Hugging Face · PUBLISHER". The button is "Get · 17.6 GB", then the download's own
-  words. There is nothing to load, so the other buttons are not there. The last line is "Worked out from the file on Hugging Face. Nothing is
-  downloaded yet."
+  words. There is nothing to load, so the other buttons are not there. The last line is "Worked out from the file on Hugging Face."
 - While it reads, the card shows the name and "Reading the file on Hugging Face…"; Get already works. If it can't be read:
   "Mason couldn't read the file on Hugging Face. It checks the model after the download."
 - When the download is in the library, the card shows the file on this computer.

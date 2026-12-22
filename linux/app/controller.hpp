@@ -27,6 +27,8 @@
 #include "keep.hpp"
 #include "access.hpp"
 #include "downloads.hpp"
+#include "hub_header.hpp"
+#include "generation.hpp"
 #include "live.hpp"
 #include "file_mentions.hpp"
 #include "design.hpp"
@@ -444,6 +446,24 @@ public:
     /// Models that fit this computer, offered while it has none. Read once.
     std::vector<models_view::Found> suggestions;
     void find_suggestions();
+    /// What is used for the generation settings nobody set, for the model in use. It is asked for behind the page, again
+    /// when the model changes or after half a minute, and `changed` follows. For the main loop only.
+    const generation::Defaults& generation_defaults();
+    /// The Hugging Face model opened on the Models card, before it is downloaded (docs/design/model-fit.md, section 9).
+    /// `model` stands in for its file; `header` comes when it has been read.
+    struct HubModelOpen {
+        models_view::Found found;
+        LocalModel model;
+        std::optional<hub::Header> header;
+        bool failed = false;
+        int turn = 0;  ///< which opening this is: the answer to an earlier one is not for it
+    };
+    std::optional<HubModelOpen> hub_open;
+    void open_on_card(const models_view::Found& found);
+    /// The file of a build that is on this computer already, or null.
+    const LocalModel* on_this_computer(const models_view::Found& found) const;
+    /// Whether a build can be downloaded now, and what its button says: "Get · 17.6 GB", then how the download stands.
+    std::pair<std::string, bool> get_words(const models_view::Found& found) const;
     /// Downloads a build and its picture reader. Nothing loads by itself.
     void fetch(const models_view::Found& found);
     std::optional<DownloadState> download;
@@ -575,7 +595,11 @@ private:
         std::string label;
         bool busy() const { return !label.empty(); }
     };
-    Task engine_task_, load_task_, adopt_task_, hub_task_, download_task_;
+    Task engine_task_, load_task_, adopt_task_, hub_task_, header_task_, download_task_;
+    /// A model's memory needs as they were read, without any settings.
+    MemoryProfile raw_profile(const LocalModel& model) const;
+    void read_open_header();
+    int hub_turn_ = 0;
     /// Starts the work. It gets a progress callback and a cancel token; what it returns runs on the main thread.
     using TaskWork = std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)>;
     void run_task(Task& task, const std::string& label, TaskWork work);
@@ -608,6 +632,11 @@ private:
     /// What the search box says now, and the memory a downloaded model could use.
     std::string hub_wanted_;
     bool suggestions_read_ = false;
+    generation::Defaults defaults_;
+    std::optional<ModelEndpoint> defaults_of_;
+    std::string defaults_path_;
+    std::chrono::steady_clock::time_point defaults_at_;
+    Task defaults_task_;
     double room_for_download() const;
 
     std::unique_ptr<SessionStore> store_;

@@ -3,6 +3,7 @@
 // and Linux, so the numbers a person sees match on every computer.
 #pragma once
 #include <chrono>
+#include "gguf_file.hpp"
 #include "models.hpp"
 #include <map>
 #include <memory>
@@ -43,6 +44,13 @@ struct MemoryProfile {
     int blocks = 0;
     bool experts = false, scoped = false;
     double window_bytes = 0, projector_bytes = 0;
+    /// The file's own list of tensors, every part together. Without it the weights are taken from the file's size.
+    std::optional<gguf::Tensors> tensors;
+    /// False for a model that runs some of its layers several times: split between the chip and system memory, the
+    /// engine's working memory is larger than the model.
+    bool splits = true;
+    /// What the author recommends for generating (docs/design/model-fit.md, section 8).
+    gguf::Sampling sampling;
     std::map<int, std::vector<double>> observations;
     /// What llama.cpp itself says the model needs (model_needs), and the setup this profile stands for.
     std::shared_ptr<const needs::Table> exact;
@@ -60,8 +68,13 @@ struct MemoryProfile {
 std::vector<fs::path> gguf_parts(const fs::path& file);
 /// The size of a GGUF on disk, all parts together.
 int64_t gguf_total_bytes(const fs::path& file);
-/// Reads a GGUF header (at most 256 MiB of it). What was read before a value that can't be read still counts.
+/// What a GGUF file's header says it needs. What was read before a value that can't be read still counts.
 MemoryProfile read_gguf_profile(const fs::path& file);
+/// The same from a header alone, such as one read on Hugging Face. Its tensors are not filled in: they come from every
+/// part of a file. A null header is one that can't be read.
+MemoryProfile header_profile(const gguf::Header* header, double weight_bytes);
+/// Gives a profile the tensors of all of its parts.
+void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors);
 /// Reads a Transformers folder's config.json and safetensors headers.
 MemoryProfile read_transformers_profile(const fs::path& folder);
 MemoryProfile read_profile(const LocalModel& model);
@@ -144,6 +157,9 @@ struct FitAssessment {
     double low_gib = 0, high_gib = 0, weight_gib = 0, free_gib = 0, total_gib = 0, spare_gib = 0;
     std::string label() const { return fit_label(fit); }
 };
+/// The weights where a model would run: without the tables llama.cpp keeps in system memory on a card with its own
+/// memory, with them on a shared chip and on the processor.
+double weights_at(const MemoryProfile& profile, const MemoryReading& memory);
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context);
 
 /// The one rule for the sizes a model offers (docs/design/models-page.md, "Sizes come from the model"): they double

@@ -98,13 +98,13 @@ public sealed record CodeSampling(double? Temperature = null, double? TopP = nul
 
     public const string Help =
         "/generation                  The generation settings kept for the model in use\n" +
-        "/generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (1–1000), min_p (0–1), repeat_penalty (0–2), seed\n" +
+        "/generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (0–1000), min_p (0–1), repeat_penalty (0–2), seed\n" +
         "/generation NAME off         Leave one to the server's default\n" +
         "/generation clear            Leave them all to the server's defaults\n" +
         "They apply to this connection whenever it works as the coding agent. Chats have their own options.";
 
     static readonly (string Key, string Label, double Low, double High, bool Whole)[] Fields =
-        [("temperature", "Temperature", 0, 2, false), ("top_p", "Top P", 0, 1, false), ("top_k", "Top K", 1, 1000, true),
+        [("temperature", "Temperature", 0, 2, false), ("top_p", "Top P", 0, 1, false), ("top_k", "Top K", 0, 1000, true),
          ("min_p", "Min P", 0, 1, false), ("repeat_penalty", "Repeat penalty", 0, 2, false), ("seed", "Seed", 0, int.MaxValue, true)];
 
     double? Get(string key) => key switch { "temperature" => Temperature, "top_p" => TopP, "top_k" => TopK, "min_p" => MinP, "repeat_penalty" => RepeatPenalty, _ => Seed };

@@ -16,7 +16,7 @@ public enum Generation {
     public static let fields: [Field] = [
         Field(key: "temperature", label: "Temperature", low: 0, high: 2, whole: false),
         Field(key: "top_p", label: "Top P", low: 0, high: 1, whole: false),
-        Field(key: "top_k", label: "Top K", low: 1, high: 1000, whole: true),
+        Field(key: "top_k", label: "Top K", low: 0, high: 1000, whole: true),
         Field(key: "min_p", label: "Min P", low: 0, high: 1, whole: false),
         Field(key: "repeat_penalty", label: "Repeat penalty", low: 0, high: 2, whole: false),
         Field(key: "seed", label: "Seed", low: 0, high: 2_147_483_647, whole: true),
@@ -112,7 +112,7 @@ public enum Generation {
 
     public static let help = """
         /generation                  The generation settings kept for the model in use
-        /generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (1–1000), min_p (0–1), repeat_penalty (0–2), seed
+        /generation NAME VALUE       Set one: temperature (0–2), top_p (0–1), top_k (0–1000), min_p (0–1), repeat_penalty (0–2), seed
         /generation NAME off         Leave one to the server's default
         /generation clear            Leave them all to the server's defaults
         They apply to this server and model whenever it works as the coding agent. Chats have their own options.

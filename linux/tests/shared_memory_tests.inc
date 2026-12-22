@@ -436,7 +436,7 @@ static void test_large_headers() {
     };
     GgufHeader large;
     facts(large).words("tokenizer.ggml.tokens", 262144).words("tokenizer.ggml.merges", 1100000).text("tokenizer.chat_template", "{{ messages }}")
-        .text("tokenizer.chat_template.tool_use", "{% if tools %}{{ tools }}<tool_call>{% endif %}<think>");
+        .text("tokenizer.chat_template.tool_use", "{% for call in message.tool_calls %}<tool_call>{{ call }}{% endfor %}<think>");
     const fs::path file = box.base / "models" / "Large-Q8_0.gguf";
     large.write(file, 40'000'000);
     CHECK(large.body.size() > 16u * 1024 * 1024);
@@ -478,7 +478,7 @@ static void test_large_headers() {
     // The companion file says what it reads: one with only an audio encoder doesn't make a model read images.
     const auto companion = [&](const std::string& folder, bool audio_only) {
         GgufHeader text, reader;
-        facts(text).text("tokenizer.chat_template", "{{ tools }}").write(box.base / folder / "Voice-Q8_0.gguf", 5'000'000);
+        facts(text).text("tokenizer.chat_template", "{{ message.tool_calls }}").write(box.base / folder / "Voice-Q8_0.gguf", 5'000'000);
         reader.text("general.architecture", "clip");
         if (audio_only) {
             GgufHeader::put_text(reader.body, "clip.has_audio_encoder");
@@ -502,7 +502,7 @@ static void test_large_headers() {
         one.transformers = true;
         return abilities::known(one, box.home);
     };
-    CHECK(folder("named", "tokenizer_config.json", R"({"chat_template": [{"name": "default", "template": "{{ messages }}"}, {"name": "tool_use", "template": "{{ tools }}"}]})").tool_calls == true);
+    CHECK(folder("named", "tokenizer_config.json", R"({"chat_template": [{"name": "default", "template": "{{ messages }}"}, {"name": "tool_use", "template": "{{ message.tool_calls }}"}]})").tool_calls == true);
     CHECK(folder("jinja", "chat_template.jinja", "{% if tools %}{{ tools }}{% endif %}{% if enable_thinking %}<think>{% endif %}").thinks());
     // A folder whose files are not what they should be is a model Mason can't read, not the end of the scan.
     CHECK(folder("odd", "tokenizer_config.json", R"(["not", "an", "object"])").tool_calls != true);
@@ -512,6 +512,6 @@ static void test_large_headers() {
     odd.transformers = true;
     CHECK(abilities::known(odd, box.home).architecture.empty() && !read_profile(odd).estimated());
     CHECK(scan_models({{ModelFolder::Kind::Added, "hf", box.base / "hf"}}).size() == 1);
-    CHECK(folder("json", "chat_template.json", R"({"chat_template": "{{ tools }}"})").tool_calls == true);
+    CHECK(folder("json", "chat_template.json", R"({"chat_template": "{{ message.tool_calls }}"})").tool_calls == true);
     unsetenv("MASON_DATA_HOME");
 }

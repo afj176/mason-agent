@@ -21,6 +21,8 @@ struct DeclaredAbilities {
     std::string architecture;
     /// A vision companion file sits beside the model, so it reads images once loaded with it.
     bool companion = false;
+    /// It comes with a chat template, so it answers messages.
+    bool chats = false;
     /// The model file's header can't be read, so silence about an ability means nothing.
     bool unreadable = false;
     /// What the Hugging Face model card says, saved when Mason downloaded the file.
@@ -49,7 +51,8 @@ struct AbilityGroup {
 
 namespace abilities {
 
-/// What a Jinja chat template declares: tool calls when it refers to tools, reasoning when it refers to thinking.
+/// What a Jinja chat template declares: tool calls when it writes out the tools or a message's
+/// `tool_calls` (docs/design/model-fit.md, section 6), reasoning when it refers to thinking.
 struct TemplateReading {
     bool tools = false, reasoning = false;
 };
@@ -69,6 +72,8 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
 /// What was last read from a server for this record key.
 std::optional<DeclaredAbilities> remembered(const std::string& key, const fs::path& home = data_home());
 void remember(const std::string& key, const DeclaredAbilities& declared, const fs::path& home = data_home());
+/// What a model file's metadata declares, with its chat templates.
+DeclaredAbilities from_profile(const MemoryProfile& profile, const std::string& chat_template);
 /// What the files declare before the model is started: the GGUF header, a companion vision file in the folder, and
 /// the model card saved when Mason downloaded it.
 DeclaredAbilities from_files(const LocalModel& model, const fs::path& home = data_home());

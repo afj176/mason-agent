@@ -511,6 +511,72 @@ DownloadResult http_download_resume(const std::string& first_url, const fs::path
     throw Error("The server would not send the file from the start.");
 }
 
+namespace {
+struct FirstBytesSink {
+    const std::function<bool(const char*, size_t)>* take;
+    CURL* curl;
+    std::exception_ptr failure;
+    bool enough = false;
+};
+size_t first_bytes_writer(char* data, size_t size, size_t count, void* user) {
+    auto* sink = static_cast<FirstBytesSink*>(user);
+    long status = 0;
+    curl_easy_getinfo(sink->curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200 && status != 206) return size * count;  // a redirect or error body is not the file
+    try {
+        sink->enough = !(*sink->take)(data, size * count);
+    } catch (...) {
+        sink->failure = std::current_exception();
+    }
+    return sink->enough || sink->failure ? 0 : size * count;
+}
+RangeReply range_request(const std::string& url, const std::vector<std::string>& headers, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel, double seconds) {
+    ensure_curl();
+    Handle handle;
+    if (!handle.curl) throw Error("The network library could not start.");
+    FirstBytesSink sink{&take, handle.curl, nullptr};
+    char error[CURL_ERROR_SIZE] = "";
+    handle.set_headers(headers);
+    curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(handle.curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle.curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(handle.curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(handle.curl, CURLOPT_TIMEOUT_MS, static_cast<long>(seconds * 1000));
+    curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, first_bytes_writer);
+    curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(handle.curl, CURLOPT_ERRORBUFFER, error);
+    watch_cancel(handle.curl, &cancel);
+    const CURLcode code = curl_easy_perform(handle.curl);
+    if (sink.failure) std::rethrow_exception(sink.failure);
+    if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
+    if (code != CURLE_OK && !sink.enough) throw Error("No answer from " + host_of(url) + ": " + (error[0] ? error : curl_easy_strerror(code)));
+    RangeReply reply;
+    curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &reply.status);
+    char* next = nullptr;
+    curl_easy_getinfo(handle.curl, CURLINFO_REDIRECT_URL, &next);
+    if (next) reply.location = next;
+    return reply;
+}
+}  // namespace
+
+void http_first_bytes(const std::string& first_url, int64_t limit, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
+                      std::chrono::steady_clock::time_point deadline, const RangeRequest& request) {
+    std::string url = first_url;
+    for (int hop = 0; hop < 8; hop++) {
+        if (!host_allowed(url, allowed_hosts)) throw Error("Refusing to read from " + (host_of(url).empty() ? std::string("an unknown host") : host_of(url)) + ".");
+        const double left = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
+        if (left < 0.001) throw Error("The file took too long to read.");
+        const RangeReply reply = (request ? request : range_request)(url, {"Range: bytes=0-" + std::to_string(limit - 1)}, take, cancel, left);
+        if (reply.status >= 300 && reply.status < 400 && !reply.location.empty()) {
+            url = reply.location;
+            continue;
+        }
+        if (reply.status != 200 && reply.status != 206) throw Error("The file could not be read (HTTP " + std::to_string(reply.status) + ").");
+        return;
+    }
+    throw Error("Too many redirects.");
+}
+
 // ---- planning calls --------------------------------------------------------------------------------------------
 
 namespace {

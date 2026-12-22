@@ -292,7 +292,8 @@ bool split_part(const HubBuild& build) {
 bool draft_head(const HubBuild& build) {
     const std::string name = to_lower(fs::path(build.file).filename().string());
     const std::string folder = to_lower(fs::path(build.file).parent_path().string());
-    return starts_with(name, "mtp-") || starts_with(name, "eagle") || starts_with(name, "draft") || name.find("-draft") != std::string::npos || folder == "mtp";
+    static const std::regex helper(R"((?:^|[-_.])(?:dspark|draft|eagle3?|dflash)(?:$|[-_.]))");
+    return starts_with(name, "mtp-") || starts_with(name, "eagle") || starts_with(name, "draft") || name.find("-draft") != std::string::npos || folder == "mtp" || std::regex_search(name, helper);
 }
 
 bool too_coarse(const HubBuild& build) {
@@ -399,7 +400,7 @@ static bool chat_model(const std::string& id, const DeclaredAbilities& declared)
     if ((!task.empty() && task != "text-generation" && task != "image-text-to-text" && task != "any-to-any") ||
         (declared.context_train > 0 && declared.context_train < 4096) || !abilities::card_specialty(declared).empty() ||
         std::regex_search(fs::path(id).filename().string(), other)) return false;
-    return declared.tool_calls.has_value() || std::find(declared.card_tags.begin(), declared.card_tags.end(), "conversational") != declared.card_tags.end();
+    return declared.chats || std::find(declared.card_tags.begin(), declared.card_tags.end(), "conversational") != declared.card_tags.end();
 }
 
 std::optional<Candidate> candidate_of(const HubRepository& repository) {
@@ -478,6 +479,8 @@ std::vector<Candidate> find_candidates(const std::function<void(const std::strin
 
 namespace {
 constexpr const char* kPicksCache = "picks-cache.json";
+/// 3: tool calls are declared by a template that writes them out. What was kept by the older rule is read again.
+constexpr int kPicksVersion = 3;
 }
 
 std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home, std::time_t now) {
@@ -486,7 +489,7 @@ std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home, st
         if (!fs::exists(file)) return std::nullopt;
         const json saved = json::parse(read_file(file));
         const std::time_t at = saved.value("at", static_cast<std::time_t>(0));
-        if (saved.value("version", 0) != 2 || at <= 0 || now - at > 24 * 3600 || now < at || !saved.contains("candidates") || !saved["candidates"].is_array()) return std::nullopt;
+        if (saved.value("version", 0) != kPicksVersion || at <= 0 || now - at > 24 * 3600 || now < at || !saved.contains("candidates") || !saved["candidates"].is_array()) return std::nullopt;
         std::vector<Candidate> candidates;
         for (const json& item : saved["candidates"]) {
             Candidate candidate;
@@ -531,7 +534,7 @@ void cache_candidates(const std::vector<Candidate>& candidates, const fs::path& 
     }
     try {
         fs::create_directories(home);
-        write_file_atomic(home / kPicksCache, json{{"version", 2}, {"at", now}, {"candidates", list}}.dump(1, ' ', false, json::error_handler_t::replace));
+        write_file_atomic(home / kPicksCache, json{{"version", kPicksVersion}, {"at", now}, {"candidates", list}}.dump(1, ' ', false, json::error_handler_t::replace));
     } catch (const std::exception&) {
         // Without the cache, picks are read again next time.
     }

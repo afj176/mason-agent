@@ -58,6 +58,9 @@ private:
     const LocalModel* selected() const;
     void select(const std::string& path);
     void change(const model_card::Settings& settings);
+    /// The Hugging Face model on the card, or null when a model on this computer is.
+    const Controller::HubModelOpen* hub_model() const;
+    void open_found(const models_view::Found& found);
     Gtk::Box card_{Gtk::Orientation::VERTICAL, 20}, details_{Gtk::Orientation::VERTICAL, 20};
     Gtk::Label state_, name_label_, kind_;
     Gtk::MenuButton name_button_;
@@ -108,6 +111,8 @@ private:
     Gtk::Label picker_note_;
     bool images_only_ = false;
     std::string found_shown_;
+    /// The Get buttons in the list: how a download stands changes in them while the list stays as it is.
+    std::vector<std::pair<models_view::Found, Gtk::Button*>> hub_buttons_;
     sigc::connection search_wait_;
     void build_picker();
     void refresh_picker();
