@@ -16,6 +16,8 @@
   "roots": {
     "parents": {
       "u/Nova-30B-GGUF": ["quantized", ["n/Nova-30B"]],
+      "s-swarm/Tiny-Fetch-1B": ["quantized", ["n/Nova-30B"]],
+      "s-swarm/Nova-30B-GGUF": ["quantized", ["n/Nova-30B"]],
       "n/Nova-30B": ["finetune", ["n/Nova-30B-Base"]],
       "n/Nova-30B-Base": null,
       "x/Falconer-30B": ["finetune", ["n/Nova-30B"]],
@@ -33,6 +35,7 @@
       ["y/Falconer-30B-GGUF", "falconer 30b", "x/Falconer-30B"],
       ["z/Nova-30B-Wild-GGUF", "", "n/Nova-30B"],
       ["z/Nova-30B-Wild-GGUF", "nova wild", "z/Nova-30B-Wild-GGUF"],
+      ["s-swarm/Tiny-Fetch-1B", "", "n/Nova-30B"], ["s-swarm/Tiny-Fetch-1B", "swarm", "s-swarm/Tiny-Fetch-1B"], ["s-swarm/Nova-30B-GGUF", "swarm", "n/Nova-30B"],
       ["n/Nova-30B-qat-q4_0-unquantized", "", "n/Nova-30B"],
       ["m/Merged", "", "m/Merged"],
       ["n/Nova-30B-Base", "", "n/Nova-30B-Base"],

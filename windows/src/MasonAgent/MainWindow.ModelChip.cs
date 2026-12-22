@@ -243,7 +243,9 @@ public sealed partial class MainWindow
         var foot = Txt("", 12, Ink.Muted); Flyout? menu = null;
         var all = Link("Open Models", () => { menu!.Hide(); OpenModels(ModelsView.Card); }, 13);
         var line = Painted(new Border { Height = 1, Margin = new Thickness(0, 6, 0, 0) }, (b, dark) => b.Background = InkBrush(Ink.Line, dark));
-        var body = Down(4, Padded(Columns("* auto", 8, heading, Txt("Chat and code both use this one", 12, Ink.Faint)), 12, 4), list, line, Padded(Columns("* auto", 8, foot, all), 12, 6)); body.Width = 422;
+        var news = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false }; string newsSeen = "";
+        var find = Link("Discover models", () => { menu!.Hide(); OpenDiscover(); }, 13);
+        var body = Down(4, Padded(Columns("* auto", 8, heading, Txt("Chat and code both use this one", 12, Ink.Faint)), 12, 4), list, news, line, Padded(foot, 12, 4), Padded(Columns("* auto", 8, find, all), 12, 4)); find.HorizontalAlignment = HorizontalAlignment.Left; body.Width = 422;
         menu = Menu(body, new Thickness(8, 8, 8, 6), 12, Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom);
         string seen = "";
         void Show()
@@ -265,6 +267,7 @@ public sealed partial class MainWindow
                 next.Children.Add(RowButton(Columns("* auto", 8, words, Txt(Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var at) ? at.Authority : "", 12, Ink.Muted)), p.DisplayName + (used ? ". In use" : ". Connected"), () => { menu.Hide(); UseModel(p.Id); }, used, 42, 7));
             }
             foot.Text = Loaded().Length > 1 ? "Loaded models switch instantly." : Loaded().Length == 1 ? "Picking one loads it and stops the other." : "Picking one loads it.";
+            var hint = NewRow(() => menu!.Hide()); var says = hint == null ? "" : Seen(hint); if (says != newsSeen) { newsSeen = says; news.Content = hint; }
             var shown = Seen(next); if (shown == seen) return;
             seen = shown; rows.Children.Clear();
             foreach (var row in next.Children.ToArray()) { next.Children.Remove(row); rows.Children.Add(row); }

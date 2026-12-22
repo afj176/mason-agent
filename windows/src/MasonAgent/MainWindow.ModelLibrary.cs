@@ -494,7 +494,7 @@ public sealed partial class MainWindow
         };
         // Every server Mason started stops with it, loaded alongside or not.
         root.Unloaded += (_, _) => { modelScan?.Cancel(); StopMeasuring(); modelServing.Dispose(); };
-        Closed += (_, _) => { readings.Stop(); downloads.Stop(); runtime.Stop(); gpuRead?.Cancel(); hubSearch?.Cancel(); modelHub?.Dispose(); };
+        Closed += (_, _) => { readings.Stop(); downloads.Stop(); runtime.Stop(); gpuRead?.Cancel(); hubSearch?.Cancel(); CloseDiscover(); modelHub?.Dispose(); };
         return page;
     }
 }
