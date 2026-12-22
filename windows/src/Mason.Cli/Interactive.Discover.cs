@@ -76,18 +76,22 @@ internal sealed partial class Interactive
     }
 
     LocalModel? FileOf(HubVariant v) => v.Weights is { Length: > 0 } w ? local.FirstOrDefault(f => Path.GetFileName(f.Path).Equals(Path.GetFileName(w[0].Path), StringComparison.OrdinalIgnoreCase) && f.Bytes == w.Sum(x => x.Size)) : null;
-    LocalModel? FileHere(DiscoverModel m) => local.Where(f => Discover.IsFile(m, f)).OrderByDescending(f => LoadedFile(f) != null).FirstOrDefault();
+    IEnumerable<LocalModel> FilesHere(DiscoverModel m) => local.Where(f => Discover.IsFile(m, f)).OrderByDescending(f => LoadedFile(f) != null);
+    LocalModel? FileHere(DiscoverModel m) => FilesHere(m).FirstOrDefault();
     /// <summary>How a model does here: the build that was named, else the one on this computer, else (or with <paramref name="best"/>) the best fit.</summary>
     DiscoverFit FitHere(DiscoverModel m, HubVariant? build = null, DiscoverAsk? ask = null, bool best = false)
     {
         var key = (m.Id + "@" + m.Build?.Id + (best ? "|best" : ""), build?.Name ?? ask?.Quant ?? "", ask?.UnderGb ?? 0);
         if (discoverFits.TryGetValue(key, out var known)) return known;
-        if (build == null && !best && FileHere(m) is { } mine) build = Discover.Mine(m, mine, ask?.Quant ?? "", ask?.UnderGb);
-        var file = build == null ? null : FileOf(build); var live = file == null ? null : LoadedFile(file);
-        string here = file == null ? "" : live != null && live.Id == InUse?.Id ? "In use" : "On this computer";
         bool? Loads(string architecture) => architecture.Length == 0 ? null : discoverFacts.Loads(architecture);
         var judged = m.Build is { Gated: true } gated && discoverToken ? m with { Build = gated with { Gated = false } } : m;
-        var fit = build != null ? Discover.Fit(judged, build, discoverPc, Loads, here, Reader().Known) : Discover.Fit(judged, discoverPc, ask?.Quant ?? "", Loads, here, Reader().Known, ask?.UnderGb);
+        // The file that is here and was asked for; without one, the best build, which may be here too.
+        if (!best) build ??= FilesHere(m).Select(f => Discover.Mine(m, f, ask?.Quant ?? "", ask?.UnderGb)).FirstOrDefault(v => v != null);
+        build ??= Discover.Fit(judged, discoverPc, ask?.Quant ?? "", Loads, "", Reader().Known, ask?.UnderGb).Variant;
+        if (build == null) return discoverFits[key] = Discover.Fit(judged, discoverPc, known: Reader().Known);
+        var file = FileOf(build); var live = file == null ? null : LoadedFile(file);
+        string here = file == null ? "" : live != null && live.Id == InUse?.Id ? "In use" : "On this computer";
+        var fit = Discover.Fit(judged, build, discoverPc, Loads, here, Reader().Known);
         if (here == "In use" && live != null) fit = fit with { Room = SetupOf(live).Context };
         return discoverFits[key] = fit;
     }

@@ -91,6 +91,8 @@ internal static class DiscoverChecks
         check(Discover.WhyFirst(matches[0], matches, ask, DiscoverOrder.BestMatch, day, Now) == "Reads images, is under 20 GB, has room for coding sessions here and has the top SWE score of these results (74.1).", "why it's first: " + Discover.WhyFirst(matches[0], matches, ask, DiscoverOrder.BestMatch, day, Now));
         check(Discover.Find(all, ask, DiscoverOrder.Trending, key, Now).Matches[0].Model.Id == "b/Popular-27B" && Discover.Find(all, new(), DiscoverOrder.Smallest, key, Now).Matches[0].Model.Id == "c/Tiny-3B", "the other orders");
         check(Discover.Find(all, Discover.Parse("huge under 10 gb with audio"), DiscoverOrder.BestMatch, key, Now).Close[0].Model.Id == "e/Huge-600B", "with a name, a match that misses more is still listed");
+        var small = tiny with { Id = "o/Mini-1B", Context = 8192, Trending = 9, Scores = [] }; var copy = small with { Id = "q/Mini-1B-GGUF", Context = null, Trending = 1 }; var tuned = copy with { Id = "r/Mini-1B-Wild" };
+        check(string.Join(",", Discover.Find(new[] { copy, tuned, small }.Select(m => (m, Discover.Fit(m, pc))), Discover.Parse("mini 1b"), DiscoverOrder.BestMatch, key, Now).Matches.Select(m => m.Model.Id)) == "o/Mini-1B,r/Mini-1B-Wild,q/Mini-1B-GGUF", "a name finds the original before its copies");
         check(Discover.Chips(ask).First(c => c.Label == "Under 20 GB").Without is { UnderGb: null, Images: true, Fits: true }, "removing a chip leaves the rest");
 
         // The page's sections.

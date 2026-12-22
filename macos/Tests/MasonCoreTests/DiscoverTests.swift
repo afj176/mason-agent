@@ -153,6 +153,13 @@ final class DiscoverTests: XCTestCase {
 
     // MARK: search and the page
 
+    func testANameFindsTheOriginalBeforeItsCopies() {
+        var small = model("o/Mini-1B", 9, nil, 1); small.context = 8192
+        var copy = model("q/Mini-1B-GGUF", 1, nil, 1), tuned = model("r/Mini-1B-Wild", 1, nil, 1); copy.context = nil; tuned.context = nil
+        func at(_ m: DiscoverModel, _ room: Int) -> DiscoverHit { DiscoverHit(m, DiscoverFit(.graphics, room: room, needGiB: 2)) }
+        let order = Discover.order([at(copy, 32768), at(tuned, 32768), at(small, 8192)], by: .bestMatch, codingKey: "", words: ["mini", "1b"])
+        XCTAssertEqual(order.map(\.model.id), ["o/Mini-1B", "r/Mini-1B-Wild", "q/Mini-1B-GGUF"])
+    }
     func testSearchOrdersAndSaysWhatIsMissed() {
         let strong = model("a/Strong-30B", 50, 74.1, 14.6, images: true), popular = model("b/Popular-27B", 90, 42.2, 16.4, images: true), tiny = model("c/Tiny-3B", 20, 21.2, 2.6)
         let wide = model("d/Wide-95B", 70, 60, 30), huge = model("e/Huge-600B", 80, 80, 217)

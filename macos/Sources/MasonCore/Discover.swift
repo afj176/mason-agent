@@ -577,7 +577,11 @@ public enum Discover {
             let word = raw.trimmingCharacters(in: CharacterSet(charactersIn: ".:()'"))
             if word.isEmpty || filler.contains(word.lowercased()) { continue }
             let asked = quant(word)
-            if asked.isEmpty { name.append(word) } else { ask.quant = asked }
+            if asked.isEmpty { name.append(word); continue }
+            // "gemma-4-26B-Q4_K_M" is a build of gemma-4-26B: what comes before the build's name is the model's.
+            ask.quant = asked
+            let model = DiscoverRx.replace(word, "[-_.]*(?:UD[-_])?" + NSRegularExpression.escapedPattern(for: asked) + "(?![A-Z0-9]).*$", "")
+            if !model.isEmpty, model.count < word.count { name.append(model) }
         }
         ask.name = name.joined(separator: " ")
         if ask.anyNeed, ask.name.isEmpty, ask.quant.isEmpty { ask.fits = true }
@@ -649,6 +653,8 @@ public enum Discover {
         return (judged.filter(\.misses.isEmpty).map { DiscoverHit($0.hit.model, $0.hit.fit) },
                 close.map { DiscoverHit($0.hit.model, $0.hit.fit, miss: $0.misses.joined(separator: ". ")) })
     }
+    /// A repository of builds that names no original stands after the originals when a name was typed.
+    static func isBuildName(_ id: String) -> Bool { DiscoverRx.has(id, "[-_.]gguf$") }
     static func order(_ all: [DiscoverHit], by order: DiscoverOrder, codingKey: String, words: [String]) -> [DiscoverHit] {
         switch order {
         case .trending: return ranked(all) { [$0.model.trending, Double($0.model.downloads)] }
@@ -656,7 +662,7 @@ public enum Discover {
         case .mostDownloaded: return ranked(all) { [Double($0.model.downloads)] }
         case .smallest: return ranked(all) { [$0.fit.build == nil ? -Double.greatestFiniteMagnitude : -Double($0.fit.bytes)] }
         case .bestMatch:
-            return ranked(all) { [one(found($0.model.id, words)), one($0.fit.wholly), one($0.fit.enough), score($0.model, codingKey)?.value ?? -1, $0.model.trending, Double($0.model.downloads)] }
+            return ranked(all) { [one(found($0.model.id, words)), one($0.fit.wholly), one(words.isEmpty || !isBuildName($0.model.id)), one($0.fit.enough || !words.isEmpty && ($0.model.context ?? .max) < ContextSizes.codingFloor()), score($0.model, codingKey)?.value ?? -1, $0.model.trending, Double($0.model.downloads)] }
         }
     }
     /// "Reads images, is under 20 GB, has room for coding sessions here and has the top DeepSWE score of these results (74.1)."

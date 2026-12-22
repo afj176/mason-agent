@@ -128,7 +128,8 @@ Words become filters. Each shows as a chip that can be removed: "Mason read that
 - Without a name Mason looks in the day's list, and asks Hugging Face for trending models of that kind and size. With a
   name it searches Hugging Face for it, by downloads and by what is trending, so a model from this week is found too.
 - **Order**, "Best match": fits wholly first, then enough context for coding, then the coding score, then trending. With
-  a name, names that match whole come first. The other orders are Trending, Newest, Most downloaded and Smallest.
+  a name, names that match whole come first, a repository of builds that names no original comes after the originals, and a
+  model whose own longest context is below the coding floor isn't moved down for it. The other orders are Trending, Newest, Most downloaded and Smallest.
 - **Close to what you asked**: a model that misses exactly one filter, with what it misses ("33.8 GB, over your 20 GB",
   "Can't read images"). With a name, every match is listed there whatever it misses.
 - The first result is chosen, and its preview is beside the list: what fits, the bar, the builds, and **Why it's first**, made only of

@@ -142,6 +142,8 @@ public static partial class Discover
     static string Owner(string id) => id.Contains('/') ? id[..id.IndexOf('/')] : id;
     static bool Named(string id, string[] words) => words.Length > 0 && words.All(w => Repo(id).Contains(w, StringComparison.OrdinalIgnoreCase));
     /// <summary>The words name it or whoever made it.</summary>
+    /// <summary>A repository of builds that names no original stands after the originals when a name was typed.</summary>
+    static bool IsBuildName(string id) => Regex.IsMatch(id, "[-_.]gguf$", Any);
     static bool Found(string id, string[] words) => words.Length > 0 && words.All(w => id.Contains(w, StringComparison.OrdinalIgnoreCase));
     /// <summary>The model a repository belongs to. <paramref name="parent"/> reads another repository's parent (null when it can't be read).</summary>
     public static async Task<string> Root(string id, Parent? made, Func<string, Task<Parent?>> parent, string[] words)
@@ -362,7 +364,12 @@ public static partial class Discover
         {
             var word = raw.Trim('.', ':', '(', ')', '\'');
             if (word.Length == 0 || Filler.Contains(word)) continue;
-            if (QuickSetup.Quant(word) is { Length: > 0 } quant) { ask = ask with { Quant = quant }; continue; }
+            if (QuickSetup.Quant(word) is { Length: > 0 } quant)
+            {
+                // "gemma-4-26B-Q4_K_M" is a build of gemma-4-26B: what comes before the build's name is the model's.
+                ask = ask with { Quant = quant }; var model = Regex.Replace(word, @"[-_.]*(?:UD[-_])?" + Regex.Escape(quant) + "(?![A-Z0-9]).*$", "", Any);
+                if (model.Length > 0 && model.Length < word.Length) name.Add(model); continue;
+            }
             name.Add(word);
         }
         ask = ask with { Name = string.Join(' ', name) };
@@ -427,7 +434,8 @@ public static partial class Discover
         DiscoverOrder.Newest => all.OrderByDescending(x => x.Model.Created ?? DateTimeOffset.MinValue),
         DiscoverOrder.MostDownloaded => all.OrderByDescending(x => x.Model.Downloads),
         DiscoverOrder.Smallest => all.OrderBy(x => x.Fit.Variant?.Bytes ?? long.MaxValue),
-        _ => all.OrderByDescending(x => Found(x.Model.Id, words)).ThenByDescending(x => x.Fit.Wholly).ThenByDescending(x => x.Fit.Enough)
+        _ => all.OrderByDescending(x => Found(x.Model.Id, words)).ThenByDescending(x => x.Fit.Wholly).ThenByDescending(x => words.Length == 0 || !IsBuildName(x.Model.Id))
+            .ThenByDescending(x => x.Fit.Enough || words.Length > 0 && x.Model.Context < ContextSizes.CodingFloor())
             .ThenByDescending(x => Score(x.Model, codingKey)?.Value ?? -1).ThenByDescending(x => x.Model.Trending).ThenByDescending(x => x.Model.Downloads)
     };
     /// <summary>"Reads images, is under 20 GB, runs wholly on your graphics here and has the top DeepSWE score of these results (74.1)."</summary>
@@ -444,7 +452,7 @@ public static partial class Discover
             if (own != null && matches.Count > 1 && matches.All(m => (Score(m.Model, key)?.Value ?? -1) <= own.Value)) why.Add($"has the top {ScoreName(own, day)} score of these results ({ScoreText(own.Value)})");
             else if (matches.Count > 1 && matches.All(m => m.Model.Trending <= first.Model.Trending)) why.Add("is the most trending of these");
         }
-        else why.Add(order switch { DiscoverOrder.Trending => "is the most trending of these", DiscoverOrder.Newest => "came out " + Age(first.Model.Created, now), DiscoverOrder.MostDownloaded => "has the most downloads, " + Count(first.Model.Downloads), _ => "is the smallest download" });
+        else if (order != DiscoverOrder.Newest || first.Model.Created != null) why.Add(order switch { DiscoverOrder.Trending => "is the most trending of these", DiscoverOrder.Newest => "came out " + Age(first.Model.Created, now), DiscoverOrder.MostDownloaded => "has the most downloads, " + Count(first.Model.Downloads), _ => "is the smallest download" });
         if (why.Count == 0) return "";
         var text = Sentence([.. why]); return char.ToUpperInvariant(text[0]) + text[1..] + ".";
     }
