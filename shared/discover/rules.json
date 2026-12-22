@@ -1,0 +1,101 @@
+{
+  "about": "Examples of the rules in docs/design/discover.md. Every platform's tests run all of them. Fields left out of an ask are off or empty.",
+  "titles": [
+    ["Qwen/Qwen4-35B-A3B", "Qwen4 35B"],
+    ["meta-models/Muse-Glimmer-1.5-30B", "Muse Glimmer 1.5 30B"],
+    ["google/gemma-4-26B-A4B-it", "gemma 4 26B"],
+    ["Qwen/Qwen3-Coder-30B-A3B-Instruct", "Qwen3 Coder 30B"],
+    ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek V4.1 Flash 1214"],
+    ["Nanbeige/Nanbeige4.3-3B-GGUF", "Nanbeige4.3 3B"]
+  ],
+  "sameTitles": { "ids": ["a/Nova-30B-A3B", "a/Nova-30B", "b/Other_7B"], "names": ["Nova 30B A3B", "Nova 30B", "Other 7B"] },
+  "counts": [[812, "812"], [267000, "267K"], [41200000, "41.2M"], [1000000, "1.0M"]],
+  "weights": [[0, ""], [350000000, "350M"], [1700000000, "1.7B"], [3000000000, "3B"], [29776626688, "30B"]],
+  "licences": [["apache-2.0", "Apache 2.0"], ["mit", "MIT"], ["", "Not stated"], ["other", "Its own terms"], ["cc-by-nc-4.0", "CC BY NC 4.0"]],
+  "ages": { "now": "2026-12-22T12:00:00Z", "cases": [["2026-12-18T00:00:00Z", "this week"], ["2026-12-03T00:00:00Z", "this month"], ["2026-11-17T00:00:00Z", "last month"], ["2026-03-11T00:00:00Z", "March 2026"]] },
+  "roots": {
+    "parents": {
+      "u/Nova-30B-GGUF": ["quantized", ["n/Nova-30B"]],
+      "n/Nova-30B": ["finetune", ["n/Nova-30B-Base"]],
+      "n/Nova-30B-Base": null,
+      "x/Falconer-30B": ["finetune", ["n/Nova-30B"]],
+      "y/Falconer-30B-GGUF": ["quantized", ["x/Falconer-30B"]],
+      "n/Nova-30B-qat-q4_0-unquantized": ["finetune", ["n/Nova-30B"]],
+      "z/Nova-30B-Wild-GGUF": ["quantized", ["n/Nova-30B"]],
+      "m/Merged": ["merge", ["n/Nova-30B", "o/Other"]],
+      "l/One": ["quantized", ["l/Two"]],
+      "l/Two": ["quantized", ["l/One"]]
+    },
+    "cases": [
+      ["u/Nova-30B-GGUF", "", "n/Nova-30B"],
+      ["y/Falconer-30B-GGUF", "", "n/Nova-30B"],
+      ["y/Falconer-30B-GGUF", "falconer", "x/Falconer-30B"],
+      ["y/Falconer-30B-GGUF", "falconer 30b", "x/Falconer-30B"],
+      ["z/Nova-30B-Wild-GGUF", "", "n/Nova-30B"],
+      ["z/Nova-30B-Wild-GGUF", "nova wild", "z/Nova-30B-Wild-GGUF"],
+      ["n/Nova-30B-qat-q4_0-unquantized", "", "n/Nova-30B"],
+      ["m/Merged", "", "m/Merged"],
+      ["n/Nova-30B-Base", "", "n/Nova-30B-Base"],
+      ["l/One", "", "l/Two"]
+    ]
+  },
+  "helpers": [["l/One-DFlash2-GGUF", [], true], ["l/One-GGUF", ["draft-model"], true], ["l/One-Drafting-GGUF", ["gguf"], false]],
+  "plainCopies": [
+    ["unsloth/Qwen4-35B-A3B-GGUF", "Qwen/Qwen4-35B-A3B", true],
+    ["mradermacher/Qwen4-35B-A3B-i1-GGUF", "Qwen/Qwen4-35B-A3B", true],
+    ["bob/Qwen4-35B-A3B-UD-Q4_K_M-GGUF", "Qwen/Qwen4-35B-A3B", true],
+    ["AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Qwen/Qwen4-35B-A3B", false],
+    ["bob/bob_Qwen4-35B-A3B-GGUF", "Qwen/Qwen4-35B-A3B", true],
+    ["bob/Something-GGUF", "Qwen/Qwen4-35B-A3B", false]
+  ],
+  "buildOf": [
+    { "model": "n/Nova-30B", "made": [["a/Nova-30B-Uncensored-GGUF", false], ["b/Nova-30B-GGUF", false]], "is": "b/Nova-30B-GGUF" },
+    { "model": "n/Nova-30B", "made": [["n/Nova-30B-GGUF", true], ["a/Nova-30B-Wild-GGUF", false]], "is": "a/Nova-30B-Wild-GGUF" },
+    { "model": "n/Nova-30B", "made": [["n/Nova-30B-GGUF", true]], "is": "n/Nova-30B-GGUF" }
+  ],
+  "ladders": [
+    { "builds": [["Q2_K", 10], ["Q3_K_M", 13], ["Q4_K_M", 15], ["Q6_K", 24], ["Q8_0", 28], ["BF16", 60]], "best": "Q4_K_M", "fits": true, "is": [["Smallest", "Q2_K"], ["Smaller", "Q3_K_M"], ["Best fit", "Q4_K_M"], ["Sharper", "Q6_K"], ["Sharpest", "Q8_0"]] },
+    { "builds": [["Q4_K_M", 15], ["Q8_0", 28]], "best": "Q4_K_M", "fits": false, "is": [["Closest fit", "Q4_K_M"], ["Sharpest", "Q8_0"]] },
+    { "builds": [["Q3_K_M", 13], ["Q4_K_M", 15]], "best": "Q4_K_M", "fits": true, "is": [["Smallest", "Q3_K_M"], ["Best fit", "Q4_K_M"]] }
+  ],
+  "scores": [
+    { "results": [[83.9, false, "With Python tool, all examples"], [72.6, false, "Original setting: no tools, single turn"]], "is": 72.6 },
+    { "results": [[60, false, ""], [71, true, ""]], "is": 71 },
+    { "results": [[61, false, ""], [58, false, ""]], "is": 58 }
+  ],
+  "codingKey": {
+    "models": [["b/swe|main", "b/term|x"], ["b/swe|main", "b/facts|x"], ["b/term|x", "b/facts|x"], ["b/facts|x"]],
+    "tags": { "b/swe": ["code", "benchmark"], "b/term": ["agents", "code"], "b/facts": ["question-answering"] },
+    "is": "b/swe|main"
+  },
+  "asks": [
+    ["reads images, under 20 GB", { "images": true, "underGb": 20, "fits": true }],
+    ["small, reads images, under 10 GB", { "images": true, "underGb": 10, "fits": true }],
+    ["something small and good for coding", { "underGb": 10, "coding": true, "fits": true }],
+    ["a model that can see screenshots and calls tools", { "images": true, "tools": true, "fits": true }],
+    ["1m context", { "context": 1048576, "fits": true }],
+    ["at least 128k tokens of context that thinks", { "context": 131072, "thinks": true, "fits": true }],
+    ["long context, fits in 12.5 gb", { "context": 262144, "underGb": 12.5, "fits": true }],
+    ["newest", { "new": true, "fits": true }],
+    ["fits my computer", { "fits": true }],
+    ["qwen3 coder", { "name": "qwen3 coder" }],
+    ["qwen coder 30b under 20gb", { "name": "qwen coder 30b", "underGb": 20 }],
+    ["gemma-4-26B q5_k_m", { "name": "gemma-4-26B", "quant": "Q5_K_M" }],
+    ["gemma that hears audio", { "name": "gemma", "audio": true }],
+    ["https://huggingface.co/Qwen/Qwen3.5-9B?library=gguf", { "repository": "Qwen/Qwen3.5-9B" }],
+    ["Qwen/Qwen3.5-9B", { "repository": "Qwen/Qwen3.5-9B" }],
+    ["best model", {}],
+    ["", {}]
+  ],
+  "chips": [
+    ["reads images, under 20 GB", ["Reads images", "Under 20 GB", "Fits this computer"]],
+    ["new, 1m context, thinks, tools", ["Calls tools", "Thinks", "1M context", "New this month", "Fits this computer"]]
+  ],
+  "words": [
+    { "id": "n/Nova-30B", "page": "---\nlicense: mit\n---\n\n# Nova\n\n<p align=\"center\"><img src=\"a.png\"></p>\n\n[![Badge](x.svg)](y)\n\nSince last year the community has built many remarkable things with our earlier models. Thank you.\n\n**Nova 30B** is a [mixture model](http://x) for coding and long agent work [1]. It reads images. It runs on one card.\n\n- a list", "is": "Nova 30B is a mixture model for coding and long agent work. It reads images. It runs on one card." },
+    { "id": "n/Nova-30B", "page": "Since last year the community has built many remarkable things with our earlier models. Thank you.", "is": "Since last year the community has built many remarkable things with our earlier models. Thank you." },
+    { "id": "n/Nova-30B", "page": "Over recent months we have intensified our focus on models that people love. Nova works on one card and reads images.", "is": "Nova works on one card and reads images." },
+    { "id": "n/Nova-30B", "page": "# Only a title\n\nShort.", "is": "" }
+  ],
+  "sentences": [[["Reads images", "Thinks", "Calls tools"], "Reads images, thinks and calls tools"], [["Thinks"], "Thinks"], [[], ""]]
+}
