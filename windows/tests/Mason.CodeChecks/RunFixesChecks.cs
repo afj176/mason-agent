@@ -163,6 +163,10 @@ static class RunFixesChecks
         try { await CodeContext.Prepare(tight, system, tightRoom, () => store.Save(tight), _ => { }, default); } catch (InvalidOperationException) { }
         check(!tight.Activities.Any(a => a.Tool == CodeCompactionLine.ClearedTool) && (tightRoom.Summaries > 0 || tight.Activities.Any(a => a.Tool == "context_compaction")),
             "§3 when clearing leaves 60% or more, Mason compacts with a summary as before");
+        string? Compacted(string result) => CodeCompactionLine.For(new CodeActivity { Tool = "context_compaction", State = "Completed", Result = result });
+        check(Compacted("{\"BeforeTokens\":null,\"AfterTokens\":13336}") == CodeCompactionLine.Label && Compacted("{\"BeforeTokens\":26000,\"AfterTokens\":null}") == CodeCompactionLine.Label &&
+              Compacted("{\"BeforeTokens\":26000,\"AfterTokens\":14000}")!.StartsWith(CodeCompactionLine.Label + " · "),
+            "a compaction whose size was not measured shows the label alone, and does not stop the thread from drawing");
         var delta = ModelRecords.FromRun(clearing, 0); var tally = new ModelRecord(); clearing.ContextTokens = 70000;
         ModelRecords.Apply(tally, ModelRecords.FromRun(clearing, 0) with { Outcome = "completed", ContextTokens = 70000 });
         check(delta.Cleared == 1 && delta.Compactions == 0 && tally.At(70000) is { Cleared: 1, Compactions: 0 }, "§3 the model record counts cleared-only and summary compactions apart");
