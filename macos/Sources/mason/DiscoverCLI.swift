@@ -146,7 +146,16 @@ extension CLI {
     // MARK: /discover
 
     /// /discover, /discover TEXT, /discover N, /discover get N [BUILD] and /discover compare N N [N].
-    func discoverCommand(_ rest: String) async throws { _ = try await runDiscover(DiscoverCommand.parse(rest), waits: !Term.interactive) }
+    func discoverCommand(_ rest: String, waits: Bool = !Term.interactive) async throws { _ = try await runDiscover(DiscoverCommand.parse(rest), waits: waits) }
+
+    /// For mason discover and /discover in a chat: a session that is never saved, because Discover only needs what the
+    /// models commands use.
+    static func forDiscover() throws -> CLI {
+        let store = try SessionStore(lazily: true)
+        let folder = store.folder.deletingLastPathComponent().appendingPathComponent("cli/discover")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return CLI(store: store, workspace: try Workspace(path: folder.path), session: Session(workspace: folder.path))
+    }
 
     /// False when there was nothing to show. `waits` keeps a download in the foreground until it is done.
     private func runDiscover(_ command: DiscoverCommand, waits: Bool) async throws -> Bool {
@@ -277,11 +286,7 @@ extension CLI {
         do {
             if arguments.contains(where: { $0.hasPrefix("--") }) { throw MasonError("Use mason discover, mason discover TEXT, or mason discover get OWNER/NAME.") }
             let command = try DiscoverCommand.parse(arguments.joined(separator: " "))
-            let store = try SessionStore(lazily: true)
-            let folder = store.folder.deletingLastPathComponent().appendingPathComponent("cli/discover")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            // A session that is never saved: Discover only needs what the models commands use.
-            let cli = CLI(store: store, workspace: try Workspace(path: folder.path), session: Session(workspace: folder.path))
+            let cli = try CLI.forDiscover()
             cli.discover.lines.outside = true
             cli.watchInterrupts()
             let window = Term.window, terminal = Term.interactive && ProcessInfo.processInfo.environment["TERM"] != "dumb"
