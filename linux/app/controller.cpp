@@ -2259,9 +2259,33 @@ void Controller::refresh_models(bool start_last_if_needed) {
     scanning_ = true;
     if (scan_thread_.joinable()) scan_thread_.join();
     scan_cancel_ = make_cancel();
-    auto work = [this, start_last_if_needed, current, known_library](const CancelToken& cancel) -> std::function<void()> {
+    const bool show_last = models_checked_at == 0;
+    const auto alive = alive_;
+    auto work = [this, start_last_if_needed, current, known_library, show_last, alive](const CancelToken& cancel) -> std::function<void()> {
+        // The models from last time are there at once; the check below decides what stays.
+        if (show_last) {
+            try {
+                if (const auto last = last_models(); last && !last->models.empty()) {
+                    std::map<std::string, MemoryProfile> kept;
+                    for (const LocalModel& model : last->models) {
+                        abilities::known(model);
+                        kept[model.path] = read_profile(model);
+                    }
+                    if (*alive) {
+                        post([this, last = *last, kept] {
+                            if (models_checked_at != 0) return;
+                            companions = companion_files(last.models);
+                            local_models = last.models;
+                            profiles = kept;
+                            models_checked_at = last.at;
+                        });
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
         std::vector<RunningServer> found = detect_servers();
-        std::vector<LocalModel> files = scan_models();
+        std::vector<LocalModel> files = look_for_models();
         // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
         try {
             abilities::fetch_cards(files);
@@ -2361,7 +2385,6 @@ void Controller::refresh_models(bool start_last_if_needed) {
         };
     };
     const CancelToken cancel = scan_cancel_;
-    const auto alive = alive_;
     scan_thread_ = std::thread([this, work, cancel, alive] {
         std::function<void()> done;
         try {

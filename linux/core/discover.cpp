@@ -778,7 +778,7 @@ Ask parse(std::string text) {
     if (reading.has("audio|speech|voice|hears?")) ask.audio = true;
     if (reading.has("(?:tool|function)[ -]calls?|(?:tool|function)[ -]calling|tools?")) ask.tools = true;
     if (reading.has("thinks?|thinking|reasoning|reasons")) ask.thinks = true;
-    if (reading.has("code|coding|programming")) ask.coding = true;
+    if (reading.has(R"((?:code|coding|programming)(?:\s+scores?)?)")) ask.coding = true;
     if (reading.has("new|newest|latest|recent|this month")) ask.fresh = true;
     std::vector<std::string> name;
     for (std::string word : parts_of(replace_all(replace_all(reading.left, "“", " "), "”", " "), " ,;\t\"?!")) {

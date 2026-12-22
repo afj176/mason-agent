@@ -162,7 +162,8 @@ public sealed class HubClient : IDisposable
             {
                 var code = response.StatusCode; response.Dispose();
                 if (code == HttpStatusCode.TooManyRequests) throw new HubBusyException("Hugging Face rate limit reached. Wait before retrying.");
-                throw new IOException(code switch { HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "Access required. Open the model page to accept its access terms, then add a Hugging Face read token.", HttpStatusCode.NotFound => "Repository, revision or file was not found, or your account cannot access it.", HttpStatusCode.TooManyRequests => "Hugging Face rate limit reached. Wait before retrying.", _ => "Hugging Face request failed (HTTP " + (int)code + "). Retry when the connection is available." });
+                if (code is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound) throw new HubMissingException(code == HttpStatusCode.NotFound ? "Repository, revision or file was not found, or your account cannot access it." : "Access required. Open the model page to accept its access terms, then add a Hugging Face read token.");
+                throw new IOException(code switch {HttpStatusCode.TooManyRequests => "Hugging Face rate limit reached. Wait before retrying.", _ => "Hugging Face request failed (HTTP " + (int)code + "). Retry when the connection is available." });
             }
             return response;
         }

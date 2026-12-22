@@ -382,6 +382,15 @@ public enum ModelMemory {
         if GgufFile.settled(path) { profileLock.lock(); profiles[key] = profile; profileLock.unlock() }
         return profile
     }
+    /// The headers' figures of these models, for the list Mason keeps; `recall` puts them back.
+    static func remembered(_ models: [LocalModel]) -> [String: ModelMemoryProfile] {
+        let keys = Set(models.filter { !$0.transformers }.map { ModelLibrary.partsKey(URL(fileURLWithPath: $0.path)) })
+        profileLock.lock(); defer { profileLock.unlock() }
+        return profiles.filter { keys.contains($0.key) }
+    }
+    static func recall(_ kept: [String: ModelMemoryProfile]) {
+        profileLock.lock(); profiles.merge(kept) { known, _ in known }; profileLock.unlock()
+    }
     private static let profileLock = NSLock()
     private static var profiles: [String: ModelMemoryProfile] = [:]
 

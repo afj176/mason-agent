@@ -286,7 +286,14 @@ std::vector<std::string> DiscoverTerminal::abilities(const Model& model) {
 std::vector<std::pair<std::string, HubBuild>> DiscoverTerminal::ladder(const Model& model, const discover::Ask* ask) {
     const Fit fit = fit_here(model, nullptr, ask, true);
     if (!fit.build) return {};
-    return discover::ladder(discover::runnable(model.build), *fit.build, fit.wholly());
+    auto steps = discover::ladder(discover::runnable(model.build), *fit.build, fit.wholly());
+    // The build that is on this computer is always among those shown.
+    const Fit own = fit_here(model);
+    if (!own.here.empty() && own.build && std::none_of(steps.begin(), steps.end(), [&](const auto& step) { return step.second.file == own.build->file; })) {
+        steps.push_back({"Your choice", *own.build});
+        std::stable_sort(steps.begin(), steps.end(), [](const auto& a, const auto& b) { return a.second.bytes < b.second.bytes; });
+    }
+    return steps;
 }
 
 std::string DiscoverTerminal::build_line(const Model& model, const HubBuild& build, const std::string& label, bool chosen, bool names) {

@@ -13,11 +13,15 @@
 namespace mason::discover {
 
 constexpr const char* kCacheFile = "discover-cache.json";
+constexpr const char* kSearchFile = "discover-searches.json";
 constexpr const char* kShapesFile = "discover-shapes.json";
 constexpr const char* kPictureFolder = "discover-makers";
 constexpr size_t kDayModels = 24;
 constexpr int kDayRequests = 200;
 constexpr std::time_t kFresh = 24 * 3600;
+/// A search is answered from this computer for this long.
+constexpr std::time_t kSearchFresh = 3600;
+constexpr size_t kSearchesKept = 12;
 
 /// An answer to one GET. Redirects are not followed; `location` says where one leads.
 struct WebReply {
@@ -36,8 +40,8 @@ public:
     /// Reads the day's list and keeps it. Throws HubBusy when Hugging Face says to slow down, and Error when it doesn't
     /// answer at all.
     Day day(const CancelToken& cancel);
-    /// The models to judge for an ask: with a name, what Hugging Face finds; without, the day's list and what is trending
-    /// of that kind.
+    /// The models to judge for an ask. A search from the last hour is answered from this computer, and an older one when
+    /// Hugging Face doesn't answer.
     std::vector<Model> search(const Ask& ask, const Day* day, const CancelToken& cancel);
     /// One model by its repository. A build's name gives the model it was made from.
     std::optional<Model> model(const std::string& id, const CancelToken& cancel);
@@ -72,6 +76,9 @@ private:
         const int most;
         std::atomic<int> used{0};
         std::atomic<bool> stopped{false};
+        /// Something wasn't answered, so what was read isn't whole.
+        std::atomic<bool> missed{false};
+        bool whole() const { return !stopped && !missed && used <= most; }
         bool take() { return !stopped && ++used <= most; }
     };
     /// An entry of the Hub as Discover needs it.
@@ -95,12 +102,22 @@ private:
     std::optional<json> ask(const std::string& path, Budget& budget, const CancelToken& cancel);
     std::vector<Entry> list(const std::string& query, Budget& budget, const CancelToken& cancel);
     std::shared_ptr<const Entry> one(const std::string& id, Budget& budget, const CancelToken& cancel);
-    std::string page(const std::string& id, const CancelToken& cancel);
+    std::string page(const std::string& id, Budget& budget, const CancelToken& cancel);
     std::vector<std::pair<std::string, double>> group(const std::vector<Entry>& found, const std::vector<std::string>& words, Budget& budget, const CancelToken& cancel);
     std::optional<Model> fill(const std::string& id, double trending, Budget& budget, const CancelToken& cancel);
     std::vector<Model> fill_all(const std::vector<std::pair<std::string, double>>& ids, Budget& budget, const CancelToken& cancel);
     void read_maker(const std::string& id, Budget& budget, const CancelToken& cancel);
     void read_shapes();
+    /// What one search found: the answer without the day's list, which is added when it is shown.
+    struct Kept {
+        std::string asked;
+        Day answer;
+    };
+    std::vector<Kept> kept_searches() const;
+    void keep_search(const std::string& asked, const std::vector<Model>& models);
+    /// With a name, what Hugging Face finds; without, the day's list and what is trending of that kind.
+    std::vector<Model> ask_hub(const Ask& ask, const Day* day, const std::string& asked, const CancelToken& cancel);
+    std::optional<Model> model(const std::string& id, Budget& budget, const CancelToken& cancel);
 
     const fs::path home_;
     const WebGet get_;

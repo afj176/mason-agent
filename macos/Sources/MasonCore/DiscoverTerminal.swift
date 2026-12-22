@@ -141,7 +141,15 @@ public final class DiscoverLines {
     func hits(_ search: DiscoverSearch) -> (matches: [DiscoverHit], close: [DiscoverHit]) { search.hits(day, judge: { self.hit($0, ask: $1) }, now: now()) }
     func ladder(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk()) -> [Discover.Step] {
         let fit = self.fit(m, ask: ask, best: true)
-        return fit.build.map { Discover.ladder(Discover.runnable(m.build), best: $0, fits: fit.wholly) } ?? []
+        guard let best = fit.build else { return [] }
+        var steps = Discover.ladder(Discover.runnable(m.build), best: best, fits: fit.wholly)
+        // The build that is on this computer is always among those shown.
+        let own = self.fit(m)
+        if !own.here.isEmpty, let mine = own.build, !steps.contains(where: { $0.build.file == mine.file }) {
+            steps.append(Discover.Step(label: DiscoverWords.yourChoice, build: mine))
+            steps.sort { ($0.build.bytes, $0.build.file) < ($1.build.bytes, $1.build.file) }
+        }
+        return steps
     }
     /// The build someone named: its quant, its place among the builds ("smallest"), or a part of its file's name.
     public func build(_ m: DiscoverModel, named name: String) -> HubBuild? {

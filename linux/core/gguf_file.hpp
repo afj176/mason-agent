@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,10 @@ private:
 Header read(Source& source);
 /// A file's header, read once for each version of the file; null when it isn't one Mason can read.
 std::shared_ptr<const Header> read(const fs::path& file);
+/// The headers that were read of these files, to keep for the next start; `recall` puts them back. A file whose size or
+/// time has changed is read again.
+json remembered(const std::set<std::string>& files);
+void recall(const json& kept);
 
 /// The tensors of the parts of one model together; nothing when one of them is not known, or there are no layers.
 std::optional<Tensors> sum(const std::vector<std::optional<Tensors>>& parts);

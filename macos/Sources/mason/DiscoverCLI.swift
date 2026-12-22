@@ -88,7 +88,7 @@ extension CLI {
     func readDiscoverMac() async {
         let shelf = discover, uses = loaded.servers.map(\.use), used = server, records = home, reader = shelf.reader
         shelf.lines.memory = CardMemory.now(loaded: uses)
-        let read = await Task.detached { (files: ModelLibrary.scan(), loads: DiscoverHere.loads(runtime: LlamaRuntime.find()), graphics: Gpu.read().adapters.first?.name ?? "", records: ModelRecords.load(home: records).models) }.value
+        let read = await Task.detached { (files: ModelLibrary.look(), loads: DiscoverHere.loads(runtime: LlamaRuntime.find()), graphics: Gpu.read().adapters.first?.name ?? "", records: ModelRecords.load(home: records).models) }.value
         shelf.lines.graphics = read.graphics; shelf.lines.records = read.records
         shelf.lines.running = { [weak self] path in self?.loaded.file(path)?.setup }
         shelf.lines.here = DiscoverHere(memory: shelf.lines.memory.reading(stopping: [used?.modelPath].compactMap { $0 }), files: read.files, inUse: used?.modelPath, context: used?.setup.context,

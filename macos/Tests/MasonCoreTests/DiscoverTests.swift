@@ -409,6 +409,28 @@ final class DiscoverTests: XCTestCase {
         let made = try await first.madeFrom("acme/Nova-30B", kind: "quantized")
         XCTAssertEqual(made.map(\.id), ["u/Nova-30B-GGUF"])
 
+        // Searches are kept: the same words again, also after a restart, ask nothing.
+        let searches = home.appendingPathComponent(DiscoverReader.searchFile)
+        func older(_ hours: Double) throws {
+            var all = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: searches)) as? [[String: Any]])
+            for i in all.indices { all[i]["at"] = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-hours * 3600)) }
+            try JSONSerialization.data(withJSONObject: all).write(to: searches)
+        }
+        var calledBefore = hub.asked
+        let fresh = reader(), again = try await fresh.search(Discover.parse("NOVA reads images"), day: day)
+        XCTAssertEqual(again.map(\.id), ["acme/Nova-30B"]); XCTAssertNotNil(again.first?.build); XCTAssertEqual(hub.asked, calledBefore, "answered from here, whatever filters stand beside it")
+        XCTAssertEqual(fresh.makerOf("acme")?.name, "Acme")
+        try older(2); _ = try await reader().search(Discover.parse("nova"), day: day)
+        XCTAssertGreaterThan(hub.asked, calledBefore, "after an hour it is asked again")
+        try older(2); hub.down = true
+        let away = try await reader().search(Discover.parse("nova"), day: day)
+        XCTAssertEqual(away.map(\.id), ["acme/Nova-30B"], "without a network the older answer is shown")
+        do { _ = try await reader().search(Discover.parse("other words"), day: day); XCTFail("silent") } catch {}
+        XCTAssertFalse(try String(contentsOf: searches, encoding: .utf8).contains("other words"), "no answer isn't kept")
+        hub.down = false; try Data("[ broken".utf8).write(to: searches); calledBefore = hub.asked
+        let mended = try await reader().search(Discover.parse("nova"), day: day)
+        XCTAssertEqual(mended.count, 1); XCTAssertGreaterThan(hub.asked, calledBefore)
+
         hub.busy = true
         do { _ = try await reader().day(); XCTFail("busy") } catch { XCTAssertTrue(error is HubBusy) }
         hub.busy = false; hub.down = true

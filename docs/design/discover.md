@@ -52,8 +52,8 @@ Hugging Face lists every copy. Mason groups them.
   sharpest. Full precision is only taken when there is nothing else, and nothing below the picks' quality floor. With
   none that fits, the smallest above that floor. A size in the search ("under 20 GB") picks among the builds under it.
 - **Pick a build** shows up to five, smallest to sharpest: Smallest, Smaller, Best fit, Sharper, Sharpest. Smaller and Sharper are
-  the neighbours of the best fit, Sharpest is the largest that isn't full precision. Duplicates drop out. **All N
-  builds** lists the rest. When nothing fits, "Best fit" reads "Closest fit".
+  the neighbours of the best fit, Sharpest is the largest that isn't full precision. Duplicates drop out. A build that was
+  picked, or is on this computer, stands among them as "Your choice". **All N builds** lists the rest. When nothing fits, "Best fit" reads "Closest fit".
 
 ## 4. What fits
 

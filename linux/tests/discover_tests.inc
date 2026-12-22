@@ -355,6 +355,28 @@ void test_discover_reader() {
     CHECK(reader.search(discover::parse("nothing"), &day, nullptr).empty());                 // No match is no error.
     CHECK(reader.model("u/Nova-30B-GGUF", nullptr) && reader.model("u/Nova-30B-GGUF", nullptr)->id == "acme/Nova-30B");
     CHECK(reader.build("u/Nova-30B-GGUF", nullptr).builds.size() == 2);
+    // Searches are kept: the same words again, also after a restart, ask nothing.
+    const fs::path searches = home / discover::kSearchFile;
+    const auto older = [&](int hours) {
+        json all = json::parse(read_file(searches));
+        for (json& one : all) one["answer"]["at"] = std::time(nullptr) - hours * 3600;
+        write_file_atomic(searches, all.dump());
+    };
+    before = hub.count();
+    discover::Reader fresh(home, web);
+    const auto again = fresh.search(discover::parse("NOVA reads images"), &day, nullptr);
+    CHECK(again.size() == 1 && again[0].id == "acme/Nova-30B" && again[0].build && hub.count() == before && fresh.maker_of("acme"));
+    older(2);
+    CHECK(discover::Reader(home, web).search(discover::parse("nova"), &day, nullptr).size() == 1 && hub.count() > before);  // After an hour it is asked again.
+    older(2);
+    hub.down = true;
+    CHECK(discover::Reader(home, web).search(discover::parse("nova"), &day, nullptr).size() == 1);  // Without a network the older answer is shown.
+    CHECK_THROWS(discover::Reader(home, web).search(discover::parse("other words"), &day, nullptr));
+    CHECK(read_file(searches).find("other words") == std::string::npos);  // No answer isn't kept.
+    hub.down = false;
+    write_file_atomic(searches, "[ broken");
+    before = hub.count();
+    CHECK(discover::Reader(home, web).search(discover::parse("nova"), &day, nullptr).size() == 1 && hub.count() > before);
     before = hub.count();
     hub.busy = true;
     bool busy = false;

@@ -169,12 +169,16 @@ std::optional<json> Reader::ask(const std::string& path, Budget& budget, const C
     try {
         const WebReply reply = get_("https://huggingface.co/api/" + replace_all(path, "[]", "%5B%5D"), 45, kMostJson, cancel);
         if (reply.status == 429) budget.stopped = true;
+        // That something isn't there, or isn't open, is an answer.
+        if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
         if (reply.status != 200) return std::nullopt;
         json read = json::parse(reply.body, nullptr, false);
+        if (read.is_discarded()) budget.missed = true;
         return read.is_discarded() ? std::nullopt : std::optional(std::move(read));
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception&) {
+        budget.missed = true;
         return std::nullopt;
     }
 }
@@ -260,14 +264,16 @@ std::shared_ptr<const Reader::Entry> Reader::one(const std::string& id, Budget& 
     }
 }
 
-std::string Reader::page(const std::string& id, const CancelToken& cancel) {
+std::string Reader::page(const std::string& id, Budget& budget, const CancelToken& cancel) {
     const Turn turn(*this, cancel);
     try {
         const WebReply reply = get_("https://huggingface.co/" + id + "/raw/main/README.md", 30, kMostPage, cancel);
+        if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
         return reply.status == 200 ? reply.body : "";
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception&) {
+        budget.missed = true;
         return "";
     }
 }
@@ -310,7 +316,7 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
     const std::shared_ptr<const Entry> entry = one(id, budget, cancel);
     if (!entry) return std::nullopt;
     const std::vector<Entry> copies = list("limit=20&sort=downloads&filter=gguf&filter=" + encoded("base_model:quantized:" + id) + "&expand[]=downloads&expand[]=gated&expand[]=tags&expand[]=pipeline_tag&expand[]=gguf", budget, cancel);
-    const std::string card = page(id, cancel);
+    const std::string card = page(id, budget, cancel);
     std::vector<std::pair<std::string, bool>> made;
     for (const Entry& copy : copies) made.push_back({copy.id, copy.gated});
     std::string from = build_of(id, made);
@@ -358,7 +364,7 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
     model.context = file.context_train > 0 ? file.context_train : told.context_train;
     model.architecture = file.architecture;
     model.build = whole_model(std::move(build), model.parameters);
-    if (!budget.stopped && (model.build || from.empty())) {
+    if (budget.whole() && (model.build || from.empty())) {
         std::lock_guard<std::mutex> guard(lock_);
         models_[to_lower(model.id)] = model;
     }
@@ -459,12 +465,101 @@ Day Reader::day(const CancelToken& cancel) {
 
 // ---- search and one model -------------------------------------------------------------------------------------------
 
-std::vector<Model> Reader::search(const Ask& ask_for, const Day* day, const CancelToken& cancel) {
-    if (!ask_for.repository.empty()) {
-        std::optional<Model> exact = model(ask_for.repository, cancel);
-        return exact ? std::vector<Model>{std::move(*exact)} : std::vector<Model>{};
+namespace {
+/// What Hugging Face is asked for. The other filters are judged here, so searches that differ only in those share an answer.
+std::string asked_for(const Ask& ask) {
+    if (!ask.repository.empty()) return to_lower("repository " + ask.repository);
+    if (!ask.name.empty() || !ask.maker.empty()) return to_lower("name " + ask.name + "|" + ask.maker);
+    return std::string("kind ") + (ask.audio ? "audio" : ask.images ? "images" : "") + "|" + (ask.under_gb ? std::to_string(*ask.under_gb) : "");
+}
+std::mutex searches_lock;
+}  // namespace
+
+std::vector<Reader::Kept> Reader::kept_searches() const {
+    std::vector<Kept> kept;
+    std::error_code problem;
+    if (!fs::exists(home_ / kSearchFile, problem)) return kept;
+    try {
+        for (const json& one : json::parse(read_file(home_ / kSearchFile))) {
+            if (auto answer = day_from(one.at("answer"))) kept.push_back({one.at("asked").get<std::string>(), std::move(*answer)});
+        }
+    } catch (const std::exception&) {
+        kept.clear();
     }
+    return kept;
+}
+
+void Reader::keep_search(const std::string& asked, const std::vector<Model>& models) {
+    Day answer;
+    answer.at = std::time(nullptr);
+    answer.models = models;
+    for (const Model& own : models) {
+        for (const std::string& name : {own.maker(), own.build_maker()}) {
+            if (const auto about = maker_of(name)) answer.makers[to_lower(name)] = *about;
+        }
+    }
+    std::lock_guard<std::mutex> guard(searches_lock);
+    json saved = json::array({{{"asked", asked}, {"answer", to_json(answer)}}});
+    for (const Kept& other : kept_searches()) {
+        if (other.asked != asked && saved.size() < kSearchesKept) saved.push_back({{"asked", other.asked}, {"answer", to_json(other.answer)}});
+    }
+    try {
+        fs::create_directories(home_);
+        write_file_atomic(home_ / kSearchFile, saved.dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+        // Without the file the search is asked again.
+    }
+}
+
+std::vector<Model> Reader::search(const Ask& ask_for, const Day* day, const CancelToken& cancel) {
+    const std::string asked = asked_for(ask_for);
+    std::optional<Kept> kept;
+    for (Kept& one : kept_searches()) {
+        if (one.asked == asked) kept = std::move(one);
+    }
+    // Without a name the answer leaves out what the day's list had, so it goes with that list.
+    const bool of_the_day = starts_with(asked, "kind ");
+    const auto answer = [&] {
+        std::vector<Model> models;
+        if (of_the_day && day) models = day->models;
+        for (const Model& own : kept->answer.models) {
+            if (std::none_of(models.begin(), models.end(), [&](const Model& other) { return to_lower(other.id) == to_lower(own.id); })) models.push_back(own);
+        }
+        std::lock_guard<std::mutex> guard(lock_);
+        for (const Model& own : kept->answer.models) models_.try_emplace(to_lower(own.id), own);
+        makers_.insert(kept->answer.makers.begin(), kept->answer.makers.end());
+        return models;
+    };
+    if (kept) {
+        const std::time_t age = std::time(nullptr) - kept->answer.at;
+        if (age >= 0 && age < kSearchFresh && !(of_the_day && day && day->at > kept->answer.at)) return answer();
+    }
+    try {
+        return ask_hub(ask_for, day, asked, cancel);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const Error&) {
+        if (kept) return answer();
+        throw;
+    }
+}
+
+std::vector<Model> Reader::ask_hub(const Ask& ask_for, const Day* day, const std::string& asked, const CancelToken& cancel) {
     Budget budget(120);
+    // Only a whole answer is kept: one with something missing is asked for again.
+    const auto keep_whole = [&](const std::vector<Model>& all, size_t wanted) {
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (all.size() < wanted || !budget.whole() || !std::all_of(all.begin(), all.end(), [&](const Model& own) { return models_.count(to_lower(own.id)) > 0; })) return;
+        }
+        keep_search(asked, all);
+    };
+    if (!ask_for.repository.empty()) {
+        std::optional<Model> exact = model(ask_for.repository, budget, cancel);
+        if (!exact) return {};
+        keep_whole({*exact}, 1);
+        return {std::move(*exact)};
+    }
     const std::string& name = ask_for.name;
     const std::string query = std::string("&") + kFields + (name.empty() ? "" : "&search=" + encoded(name));
     std::vector<Entry> found;
@@ -510,12 +605,16 @@ std::vector<Model> Reader::search(const Ask& ask_for, const Day* day, const Canc
     for (const Model& own : filled) names.insert(own.maker());
     const std::vector<std::string> wanted(names.begin(), names.end());
     each(wanted.size(), 6, [&](size_t i) { read_maker(wanted[i], budget, cancel); });
+    if (!found.empty()) keep_whole(filled, groups.size());
     std::move(filled.begin(), filled.end(), std::back_inserter(models));
     return models;
 }
 
 std::optional<Model> Reader::model(const std::string& id, const CancelToken& cancel) {
     Budget budget(30);
+    return model(id, budget, cancel);
+}
+std::optional<Model> Reader::model(const std::string& id, Budget& budget, const CancelToken& cancel) {
     std::shared_ptr<const Entry> entry = one(id, budget, cancel);
     if (!entry) {
         if (budget.stopped) throw HubBusy(kBusy);

@@ -306,6 +306,60 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
     return models;
 }
 
+namespace {
+/// Raise it when Mason reads something else from a file, so every file is read again.
+constexpr int kModelListFormat = 1;
+std::mutex recall_lock;
+std::set<std::string> recalled;  // the homes whose list was read
+}  // namespace
+
+std::optional<ModelList> last_models(const fs::path& home, const std::vector<ModelFolder>& folders) {
+    {
+        std::lock_guard<std::mutex> guard(recall_lock);
+        recalled.insert(home.string());
+    }
+    std::error_code problem;
+    if (!fs::exists(home / kModelListFile, problem)) return std::nullopt;
+    try {
+        const json saved = json::parse(read_file(home / kModelListFile));
+        if (saved.at("format") != kModelListFormat) return std::nullopt;
+        ModelList list{saved.at("at").get<std::time_t>(), {}};
+        for (const json& one : saved.at("models")) {
+            LocalModel model{one.at("name").get<std::string>(), one.at("path").get<std::string>(), one.at("bytes").get<int64_t>(), one.at("source").get<std::string>(), one.at("transformers").get<bool>(), one.at("problem").get<std::string>()};
+            if (std::any_of(folders.begin(), folders.end(), [&](const ModelFolder& folder) { return in_folder(model, folder.path); })) list.models.push_back(std::move(model));
+        }
+        gguf::recall(saved.at("headers"));
+        return list;
+    } catch (const std::exception&) {
+    } catch (const gguf::Invalid&) {
+    }
+    return std::nullopt;
+}
+
+std::vector<LocalModel> look_for_models(const fs::path& home, const std::vector<ModelFolder>& folders) {
+    bool read = false;
+    {
+        std::lock_guard<std::mutex> guard(recall_lock);
+        read = recalled.count(home.string()) > 0;
+    }
+    if (!read) last_models(home, folders);
+    std::vector<LocalModel> found = scan_models(folders);
+    json models = json::array();
+    std::set<std::string> files;
+    for (const LocalModel& model : found) {
+        models.push_back({{"name", model.name}, {"path", model.path}, {"bytes", model.bytes}, {"source", model.source}, {"transformers", model.transformers}, {"problem", model.problem}});
+        if (model.transformers) continue;
+        for (const fs::path& part : gguf_parts(model.path)) files.insert(part.string());
+    }
+    try {
+        fs::create_directories(home);
+        write_file_atomic(home / kModelListFile, json{{"format", kModelListFormat}, {"at", std::time(nullptr)}, {"models", models}, {"headers", gguf::remembered(files)}}.dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+        // Without the file every model is read again next time.
+    }
+    return found;
+}
+
 // ---- memory ----------------------------------------------------------------------------------------------------
 
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit, bool errors, const CancelToken& cancel) {

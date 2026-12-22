@@ -6,6 +6,8 @@ namespace Mason;
 
 /// <summary>Hugging Face asked Mason to slow down.</summary>
 public sealed class HubBusyException(string message) : IOException(message);
+/// <summary>Hugging Face answered that something isn't there, or isn't open to this person.</summary>
+public sealed class HubMissingException(string message) : IOException(message);
 
 /// <summary>
 /// Reads Discover from Hugging Face (docs/design/discover.md, section 12): the day's list, a search, one model, what was
@@ -37,7 +39,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         await few.WaitAsync(ct).ConfigureAwait(false);
         try { return await hub.Api(path, ct).ConfigureAwait(false); }
         catch (HubBusyException) { budget.Stopped = true; return null; }
-        catch (Exception e) when (e is IOException and not HubBusyException or JsonException) { budget.Missed |= e.InnerException is HttpRequestException or OperationCanceledException; return null; }
+        catch (Exception e) when (e is IOException and not HubBusyException or JsonException) { budget.Missed |= e is not HubMissingException; return null; }
         finally { few.Release(); }
     }
     static string Text(JsonElement e, string key) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
@@ -79,7 +81,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         if (models.TryGetValue(id, out var known)) return known with { Trending = Math.Max(known.Trending, trending) };
         var asked = One(id, budget, ct);
         var made = List("limit=20&sort=downloads&filter=gguf&filter=" + Uri.EscapeDataString("base_model:quantized:" + id) + "&expand[]=downloads&expand[]=gated&expand[]=tags&expand[]=pipeline_tag&expand[]=gguf", budget, ct);
-        var page = Page(id, ct);
+        var page = Page(id, budget, ct);
         if (await asked.ConfigureAwait(false) is not { } entry) return null;
         var copies = await made.ConfigureAwait(false);
         var own = entry.Tags.Contains("gguf", StringComparer.OrdinalIgnoreCase);
@@ -106,7 +108,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
             // Files with no image reader can't read images here, whatever the maker's page says.
             Images = build == null ? told.Vision : reader && told.Vision != false ? true : false, Audio = told.Audio, Context = file?.TrainContext ?? told.TrainContext, Architecture = file?.Architecture ?? "", Build = Discover.Whole(build, told.Parameters ?? file?.Parameters ?? 0)
         };
-        if (!budget.Stopped && (build != null || from == null)) models[entry.Id] = model;
+        if (!budget.Stopped && !budget.Missed && (build != null || from == null)) models[entry.Id] = model;
         return model;
     }
     static DiscoverScore[] Scores(JsonElement m)
@@ -121,11 +123,11 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         }
         return [.. scores];
     }
-    async Task<string> Page(string id, CancellationToken ct)
+    async Task<string> Page(string id, Budget budget, CancellationToken ct)
     {
         await few.WaitAsync(ct).ConfigureAwait(false);
         try { return await hub.PageText(id, ct).ConfigureAwait(false); }
-        catch (IOException) { return ""; }
+        catch (IOException e) { budget.Missed |= e is not HubMissingException; return ""; }
         finally { few.Release(); }
     }
     async Task<DiscoverModel[]> FillAll(IEnumerable<(string Id, double Trending)> ids, Budget budget, CancellationToken ct) =>
@@ -206,7 +208,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
     async Task<DiscoverModel[]> AskHub(DiscoverAsk ask, DiscoverDay? day, string asked, CancellationToken ct)
     {
         var budget = new Budget(120);
-        if (ask.Repository.Length > 0) { if (await Model(ask.Repository, ct).ConfigureAwait(false) is not { } exact) return []; KeepWhole([exact], 1); return [exact]; }
+        if (ask.Repository.Length > 0) { if (await Model(ask.Repository, budget, ct).ConfigureAwait(false) is not { } exact) return []; KeepWhole([exact], 1); return [exact]; }
         string words = ask.Name; var parts = words.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string query = "&" + Fields + (words.Length > 0 ? "&search=" + Uri.EscapeDataString(words) : "");
         Entry[] found;
@@ -245,9 +247,10 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         }
     }
     /// <summary>One model by its repository. A build's name gives the model it was made from.</summary>
-    public async Task<DiscoverModel?> Model(string id, CancellationToken ct)
+    public Task<DiscoverModel?> Model(string id, CancellationToken ct) => Model(id, new Budget(30), ct);
+    async Task<DiscoverModel?> Model(string id, Budget budget, CancellationToken ct)
     {
-        var budget = new Budget(30); if (await One(HubFormat.Repo(id), budget, ct).ConfigureAwait(false) is not { } entry) return null;
+        if (await One(HubFormat.Repo(id), budget, ct).ConfigureAwait(false) is not { } entry) return null;
         // Only from a build to what it is a build of: a fine-tune that was asked for stays itself.
         for (int step = 0; step < 6 && entry.Made is { Relation: "quantized", Models: [var up] } && !up.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) && await One(up, budget, ct).ConfigureAwait(false) is { } above; step++) entry = above;
         string root = entry.Id;

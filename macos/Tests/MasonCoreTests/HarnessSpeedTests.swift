@@ -344,6 +344,30 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(ModelLibrary.scan([("Test", models)]).map(\.bytes), [3_000_000], "a changed file is looked at again")
     }
 
+    func testTheListOfModelsIsKept() throws {
+        let models = folder.appendingPathComponent("kept-models"), home = folder.appendingPathComponent("kept-home")
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        let file = models.appendingPathComponent("tiny-Q4_K_M.gguf"), places = [(name: "Test", url: models)], list = home.appendingPathComponent(ModelLibrary.listFile)
+        try Data(count: 2_000_000).write(to: file)
+        XCTAssertNil(ModelLibrary.last(home: home, folders: places), "no list before the first check")
+        let found = ModelLibrary.look(home: home, folders: places)
+        XCTAssertEqual(ModelLibrary.last(home: home, folders: places)?.models, found)
+        XCTAssertEqual(ModelLibrary.last(home: home, folders: [])?.models, [], "a folder that is no longer chosen is left out")
+        // Another start: what the list says about an unchanged file is taken as it is, and a changed one is read.
+        let other = folder.appendingPathComponent("kept-other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let text = try String(contentsOf: list, encoding: .utf8).replacingOccurrences(of: "tiny-Q4_K_M\",", with: "from the list\",").replacingOccurrences(of: "|Test", with: "|Again")
+        try Data(text.utf8).write(to: other.appendingPathComponent(ModelLibrary.listFile))
+        let again = [(name: "Again", url: models)]
+        XCTAssertEqual(ModelLibrary.look(home: other, folders: again).map(\.name), ["from the list"], "an unchanged file isn't opened again")
+        try Data(count: 3_000_000).write(to: file)
+        XCTAssertEqual(ModelLibrary.look(home: other, folders: again).map(\.name), ["tiny-Q4_K_M"], "a changed file is")
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(ModelLibrary.look(home: other, folders: again), []); XCTAssertEqual(ModelLibrary.last(home: other, folders: again)?.models, [], "what is gone leaves the list")
+        try Data("{ broken".utf8).write(to: list)
+        XCTAssertNil(ModelLibrary.last(home: home, folders: places))
+    }
+
     // MARK: §8 the step limit
 
     func testTheStepLimitIsSettableAndContinueResumesWithAFreshBudget() async throws {

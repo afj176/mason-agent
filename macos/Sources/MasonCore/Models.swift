@@ -13,7 +13,7 @@ import FoundationNetworking
 
 // Models on this computer: the files, the llama.cpp runtime that runs them, and a server process for one of them.
 
-public struct LocalModel: Equatable, Identifiable {
+public struct LocalModel: Equatable, Identifiable, Codable {
     public enum Role: String { case coding, vision, projector, draft, embeddings, reranker, other }
     public static let draftExplanation = "This draft model needs a matching main model for speculative decoding. Mason can't run it on its own."
     private let requiresTargetModel: Bool
@@ -243,11 +243,50 @@ public enum ModelLibrary {
                 }
             }
         }
-        return found.values.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
+        return sorted(Array(found.values))
     }
 }
 
 extension ModelLibrary {
+    /// The models that were on this Mac last time (docs/design/models-page.md, "The list is kept"): shown at once when
+    /// Mason starts, while the folders are checked again.
+    static let listFile = "model-list.json"
+    /// Raise it when Mason reads something else from a file, so every file is read again.
+    private static let listFormat = 1
+    private struct Kept: Codable {
+        var format: Int, at: Date
+        /// By the name, size and time of a model's files, as `scanned`.
+        var models: [String: LocalModel]
+        /// The headers' figures, as ModelMemory keeps them.
+        var profiles: [String: ModelMemoryProfile]
+    }
+    /// The homes whose list was read, so a file that didn't change since isn't opened again.
+    private static var recalled: Set<String> = []
+
+    /// The list as it was kept, for the folders that are still chosen; nil when there is none or it can't be read.
+    public static func last(home: URL = DataHome.url, folders: [(name: String, url: URL)] = commonFolders()) -> (at: Date, models: [LocalModel])? {
+        scanLock.lock(); recalled.insert(home.path); scanLock.unlock()
+        guard let data = try? Data(contentsOf: home.appendingPathComponent(listFile)), let kept = try? JSONDecoder().decode(Kept.self, from: data), kept.format == listFormat else { return nil }
+        scanLock.lock(); scanned.merge(kept.models) { known, _ in known }; scanLock.unlock()
+        ModelMemory.recall(kept.profiles)
+        let roots = folders.map { $0.url.standardizedFileURL.path + "/" }
+        return (kept.at, sorted(Discover.distinct(kept.models.values.filter { model in roots.contains { model.path.hasPrefix($0) } }) { $0.path }))
+    }
+    /// Checks the folders and keeps the list. A file that didn't change since the last check isn't opened again.
+    public static func look(home: URL = DataHome.url, folders: [(name: String, url: URL)] = commonFolders()) -> [LocalModel] {
+        scanLock.lock(); let read = recalled.contains(home.path); scanLock.unlock()
+        if !read { _ = last(home: home, folders: folders) }
+        let found = scan(folders), here = Dictionary(found.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        scanLock.lock(); let models = scanned.filter { here[$0.value.path] == $0.value }; scanLock.unlock()
+        let kept = Kept(format: listFormat, at: Date(), models: models, profiles: ModelMemory.remembered(found))
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(kept) { try? data.write(to: home.appendingPathComponent(listFile), options: .atomic) }
+        return found
+    }
+    static func sorted(_ models: [LocalModel]) -> [LocalModel] {
+        models.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
+    }
+
     /// Ollama keeps weights as blobs without an extension and names them in manifests/HOST/OWNER/NAME/TAG.
     static func ollama(_ root: URL, source: String) -> [LocalModel] {
         let manifests = root.appendingPathComponent("manifests")

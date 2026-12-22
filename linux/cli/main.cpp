@@ -639,7 +639,7 @@ private:
         if (discover_) return *discover_;
         DiscoverTerminal::Host host;
         host.files = [this](bool again) {
-            if (again || listed_.empty()) listed_ = scan_models();
+            if (again || listed_.empty()) listed_ = look_for_models();
             return listed_;
         };
         host.room = [this] {
@@ -1453,7 +1453,7 @@ private:
     /// "NAME can't read images": keep going without, or switch to a model here that can. The request waits and carries on.
     bool choose_images(const ApprovalRequest& request, const CancelToken& cancel) {
         const std::string bar = paint(term::yellow, "  ▌ ");
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         for (const LocalModel& model : listed_) profile_of(model);
         memory_ = read_memory();
         const std::optional<model_card::ImageModel> found = model_card::image_model(listed_, profiles_, room(), store_.home());
@@ -2904,7 +2904,7 @@ private:
             term::line(paint(term::dim, "  Transformers models run with ") + (found.empty() ? paint(term::yellow, "no python3 found") : found) + paint(term::dim, "  ·  it needs PyTorch and Transformers installed"));
         }
         else if (verb == "check") {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             const int number = std::atoi(argument.c_str());
             const LocalModel model = number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size() ? listed_[static_cast<size_t>(number) - 1] : transformers::model_at(argument);
             if (!model.transformers) throw Error(model.name + " is a GGUF file; /models check is for Transformers folders.");
@@ -3031,7 +3031,7 @@ private:
 
     /// Measured coding-test speeds by weight size, for "about <n> tok/s".
     std::vector<std::pair<double, double>> measured_speeds() {
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
         std::vector<std::pair<double, double>> speeds;
         for (const LocalModel& model : listed_) {
@@ -3046,7 +3046,7 @@ private:
     void picks(bool smallest, size_t page) {
         using namespace models_view;
         const Machine machine = read_machine();
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const auto candidates = busy<std::vector<Candidate>>("Finding picks for this PC", [this](const auto& progress, const CancelToken& cancel) { return load_candidates(progress, cancel, false, store_.home()); });
         std::map<std::string, std::string> architectures;
         for (const LocalModel& model : listed_) {
@@ -3084,7 +3084,7 @@ private:
     void test_table(size_t page) {
         using namespace models_view;
         const auto all = records::load(store_.home());
-        listed_ = scan_models();
+        listed_ = look_for_models();
         std::vector<size_t> candidates;
         for (size_t i = 0; i < listed_.size(); ++i) {
             const auto& model = listed_[i];
@@ -3118,7 +3118,7 @@ private:
         if (picks_.empty() || number < 1 || number > picks_.size()) throw Error("Use /models picks first, then /models picks NUMBER.");
         const models_view::Pick pick = picks_[number - 1];
         if (!pick.local_path.empty()) {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             for (const LocalModel& model : listed_) {
                 if (model.path == pick.local_path) { start(model); return; }
             }
@@ -3131,7 +3131,7 @@ private:
     void library(const std::string& argument, size_t page) {
         const bool images = argument == "--images";
         if (!argument.empty() && !images) throw Error("Use /models library [--images] [--page NUMBER].");
-        listed_ = scan_models();
+        listed_ = look_for_models();
         memory_ = recent_memory(std::chrono::seconds(5));
         const model_card::Room now = room();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
@@ -3216,7 +3216,7 @@ private:
     void coding_test(const std::string& argument) {
         std::optional<LocalModel> model = model_in_use();
         if (!argument.empty()) {
-            if (listed_.empty()) listed_ = scan_models();
+            if (listed_.empty()) listed_ = look_for_models();
             const LocalModel* found = nullptr;
             if (argument.find_first_not_of("0123456789") == std::string::npos) {
                 const size_t number = argument.size() <= 9 ? std::stoul(argument) : 0;
@@ -3314,7 +3314,7 @@ private:
 
     /// What one model declares, its record here, and what each context size did.
     void model_info(const std::string& argument) {
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const int number = std::atoi(argument.c_str());
         const LocalModel* found = nullptr;
         if (number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size()) found = &listed_[static_cast<size_t>(number) - 1];
@@ -3372,7 +3372,7 @@ private:
         };
         Found found = busy<Found>("Looking for models on this computer", [](const auto&, const CancelToken& cancel) {
             Found result;
-            result.models = scan_models();
+            result.models = look_for_models();
             // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
             try {
                 abilities::fetch_cards(result.models);
@@ -3682,7 +3682,7 @@ private:
         }
         const std::string wanted = join(words, " ");
         if (wanted.empty()) throw Error("Use /models start NUMBER or NAME. /models list shows them.");
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const LocalModel* model = nullptr;
         const int number = std::atoi(wanted.c_str());
         if (number >= 1 && std::to_string(number) == wanted && static_cast<size_t>(number) <= listed_.size()) model = &listed_[static_cast<size_t>(number) - 1];
@@ -3976,7 +3976,7 @@ private:
         found_.assign(results.begin(), results.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(results.size(), 20)));
         if (found_.empty()) { term::line(paint(term::dim, "  Nothing on Hugging Face matches \"" + query + "\".")); return; }
         term::line();
-        if (listed_.empty()) listed_ = scan_models();
+        if (listed_.empty()) listed_ = look_for_models();
         const std::time_t now = std::time(nullptr);
         for (size_t i = 0; i < found_.size(); i++) {
             const std::string when = models_view::date_text(found_[i].modified, now);
@@ -4202,7 +4202,7 @@ private:
                 });
                 if (start(model, last.context, last.cpu, last.cache)) return;
             }
-            listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return scan_models(); });
+            listed_ = busy<std::vector<LocalModel>>("Looking for models on this computer", [](const auto&, const CancelToken&) { return look_for_models(); });
             std::vector<LocalModel> choices;
             for (const LocalModel& model : listed_) {
                 if (model.startable() && choices.size() < 12) choices.push_back(model);

@@ -91,10 +91,13 @@ actor DiscoverTurns {
 
 /// One reader for the whole app; it may be called from any thread.
 public final class DiscoverReader: @unchecked Sendable {
-    public static let cacheFile = "discover-cache.json", pictureFolder = "discover-makers", shapesFile = "discover-shapes.json"
+    public static let cacheFile = "discover-cache.json", searchFile = "discover-searches.json", pictureFolder = "discover-makers", shapesFile = "discover-shapes.json"
     public static let dayModels = 24, dayRequests = 200
     /// The day's list is read again after this long.
     public static let fresh: TimeInterval = 24 * 3600
+    /// A search is answered from this Mac for this long.
+    public static let searchFresh: TimeInterval = 3600
+    static let searchesKept = 12
     static let pictureMost = 1 << 20, pageMost = 400_000, jsonMost = 32 << 20, keptShapes = 400
 
     typealias Read = (URL, Int) async throws -> HubAnswer
@@ -122,10 +125,13 @@ public final class DiscoverReader: @unchecked Sendable {
     /// Counts the requests of one reading; past its limit, or once Hugging Face says to slow down, nothing more is asked.
     private final class Budget: @unchecked Sendable {
         private let lock = NSLock(), most: Int
-        private var used = 0, halted = false
+        private var used = 0, halted = false, lacking = false
         init(_ most: Int) { self.most = most }
         var stopped: Bool { lock.lock(); defer { lock.unlock() }; return halted }
         func stop() { lock.lock(); halted = true; lock.unlock() }
+        /// Something wasn't answered, so what was read isn't whole.
+        var missed: Bool { lock.lock(); defer { lock.unlock() }; return lacking || halted || used > most }
+        func miss() { lock.lock(); lacking = true; lock.unlock() }
         func take(_ count: Int = 1) -> Bool { lock.lock(); defer { lock.unlock() }; used += count; return !halted && used <= most }
     }
     private static func encoded(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "" }
@@ -133,9 +139,17 @@ public final class DiscoverReader: @unchecked Sendable {
     private static let fields = expand(["pipeline_tag", "tags", "trendingScore", "baseModels", "downloads", "gated"])
     private static let whole = fields + "&" + expand(["createdAt", "childrenModelCount", "evalResults", "safetensors", "cardData"])
 
-    private func api(_ path: String) async throws -> Any {
+    /// Asks, and notes in the budget when there was no answer. That something isn't there, or isn't open, is an answer.
+    private func get(_ url: URL, _ most: Int, _ budget: Budget?) async throws -> HubAnswer {
+        do {
+            let answer = try await web(url, most)
+            if ![200, 401, 403, 404].contains(answer.status) { budget?.miss() }
+            return answer
+        } catch { budget?.miss(); throw error }
+    }
+    private func api(_ path: String, _ budget: Budget? = nil) async throws -> Any {
         guard let url = URL(string: "https://huggingface.co/api/" + path) else { throw MasonError(DiscoverWords.silent) }
-        let answer = try await web(url, DiscoverReader.jsonMost)
+        let answer = try await get(url, DiscoverReader.jsonMost, budget)
         if answer.status == 429 { throw HubBusy() }
         guard answer.status == 200 else { throw MasonError("Hugging Face answered HTTP \(answer.status).") }
         return try JSONSerialization.jsonObject(with: answer.data)
@@ -143,7 +157,7 @@ public final class DiscoverReader: @unchecked Sendable {
     /// nil when it can't be read; only a stop by the user is thrown.
     private func ask(_ path: String, _ budget: Budget) async throws -> Any? {
         guard budget.take() else { return nil }
-        do { let found: Any = try await few.run { try await self.api(path) }; return found }
+        do { let found: Any = try await few.run { try await self.api(path, budget) }; return found }
         catch is CancellationError { throw CancellationError() }
         catch is HubBusy { budget.stop(); return nil }
         catch { return nil }
@@ -219,14 +233,14 @@ public final class DiscoverReader: @unchecked Sendable {
         async let asked = one(id, budget)
         async let made = list("limit=20&sort=downloads&filter=gguf&filter=" + DiscoverReader.encoded("base_model:quantized:" + id) + "&"
                               + DiscoverReader.expand(["downloads", "gated", "tags", "pipeline_tag", "gguf"]), budget)
-        async let page = page(id)
+        async let page = page(id, budget)
         guard let entry = try await asked else { return nil }
         let copies = try await made
         let own = entry.tags.contains { $0.lowercased() == "gguf" }
         let from = Discover.buildOf(id, copies.map { ($0.id, $0.gated) }) ?? (own ? id : nil)
         var build: HubRepository?
         if let from, budget.take(2) {
-            do { build = try await few.run { try await Hub.inspect(from) { try await self.api($0) } } }
+            do { build = try await few.run { try await Hub.inspect(from) { try await self.api($0, budget) } } }
             catch is CancellationError { throw CancellationError() }
             catch is HubBusy { budget.stop() }
             catch {}
@@ -253,7 +267,7 @@ public final class DiscoverReader: @unchecked Sendable {
         model.context = file?.contextTrain ?? told.contextTrain
         model.architecture = file?.architecture ?? ""
         model.build = Discover.whole(build, model.parameters)
-        if !budget.stopped, build != nil || from == nil { let model = model; locked { models[entry.id.lowercased()] = model } }
+        if !budget.missed, build != nil || from == nil { let model = model; locked { models[entry.id.lowercased()] = model } }
         return model
     }
     private static func scores(_ json: [String: Any]) -> [DiscoverScore] {
@@ -269,10 +283,10 @@ public final class DiscoverReader: @unchecked Sendable {
         return ISO8601DateFormatter().date(from: DiscoverRx.replace(text, #"\.\d+"#, ""))
     }
     /// The words of a model's own page.
-    private func page(_ id: String) async throws -> String {
+    private func page(_ id: String, _ budget: Budget) async throws -> String {
         guard let id = try? Hub.checked(id), let url = URL(string: "https://huggingface.co/\(id)/raw/main/README.md") else { return "" }
         do {
-            let answer = try await few.run { try await self.web(url, DiscoverReader.pageMost) }
+            let answer = try await few.run { try await self.get(url, DiscoverReader.pageMost, budget) }
             return answer.status == 200 ? String(decoding: answer.data, as: UTF8.self) : ""
         } catch is CancellationError { throw CancellationError() } catch { return "" }
     }
@@ -322,11 +336,58 @@ public final class DiscoverReader: @unchecked Sendable {
 
     // MARK: search and one model
 
-    /// The models to judge for an ask: with a name, what Hugging Face finds; without, the day's list and what is trending
-    /// of that kind.
+    /// What one search found: the answer without the day's list, which is added when it is shown.
+    private struct KeptSearch: Codable {
+        var asked: String, at: Date, models: [DiscoverModel], makers: [String: DiscoverMaker]
+    }
+    /// What Hugging Face is asked for. The other filters are judged here, so searches that differ only in those share an answer.
+    private static func asked(_ ask: DiscoverAsk) -> String {
+        if !ask.repository.isEmpty { return ("repository " + ask.repository).lowercased() }
+        if !ask.name.isEmpty || !ask.maker.isEmpty { return ("name " + ask.name + "|" + ask.maker).lowercased() }
+        return "kind " + (ask.audio ? "audio" : ask.images ? "images" : "") + "|" + (ask.underGb.map { "\($0)" } ?? "")
+    }
+    private func keep(_ found: KeptSearch) {
+        locked {
+            let others = (load([KeptSearch].self, DiscoverReader.searchFile) ?? []).filter { $0.asked != found.asked }
+            save(Array(([found] + others).prefix(DiscoverReader.searchesKept)), DiscoverReader.searchFile)
+        }
+    }
+
+    /// The models to judge for an ask. A search from the last hour is answered from this Mac, and an older one when
+    /// Hugging Face doesn't answer.
     public func search(_ ask: DiscoverAsk, day: DiscoverDay?) async throws -> [DiscoverModel] {
+        let asked = DiscoverReader.asked(ask), kept = load([KeptSearch].self, DiscoverReader.searchFile)?.first { $0.asked == asked }
+        // Without a name the answer leaves out what the day's list had, so it goes with that list.
+        let ofTheDay = asked.hasPrefix("kind ")
+        func answer(_ from: KeptSearch) -> [DiscoverModel] {
+            locked {
+                for m in from.models where models[m.id.lowercased()] == nil { models[m.id.lowercased()] = m }
+                makers.merge(from.makers) { known, _ in known }
+            }
+            return Discover.distinct((ofTheDay ? day?.models ?? [] : []) + from.models) { $0.id.lowercased() }
+        }
+        if let kept {
+            let age = Date().timeIntervalSince(kept.at)
+            if age > -1, age < DiscoverReader.searchFresh, !(ofTheDay && (day?.at ?? .distantPast) > kept.at) { return answer(kept) }
+        }
+        do { return try await askHub(ask, day: day, asked: asked) }
+        catch is CancellationError { throw CancellationError() }
+        catch { if let kept { return answer(kept) }; throw error }
+    }
+    /// With a name, what Hugging Face finds; without, the day's list and what is trending of that kind.
+    private func askHub(_ ask: DiscoverAsk, day: DiscoverDay?, asked: String) async throws -> [DiscoverModel] {
         let budget = Budget(120)
-        if !ask.repository.isEmpty { return try await model(ask.repository).map { [$0] } ?? [] }
+        // Only a whole answer is kept: one with something missing is asked for again.
+        func keepWhole(_ all: [DiscoverModel], _ wanted: Int) {
+            guard all.count >= wanted, !budget.missed, locked({ all.allSatisfy { models[$0.id.lowercased()] != nil } }) else { return }
+            let names = Set(all.flatMap { [$0.maker.lowercased(), $0.buildMaker.lowercased()] })
+            keep(KeptSearch(asked: asked, at: Date(), models: all, makers: locked { makers.filter { names.contains($0.key) } }))
+        }
+        if !ask.repository.isEmpty {
+            guard let exact = try await model(ask.repository, budget) else { return [] }
+            keepWhole([exact], 1)
+            return [exact]
+        }
         let words = ask.name.split(separator: " ").map(String.init), named = !words.isEmpty || !ask.maker.isEmpty
         let query = "&" + DiscoverReader.fields + (words.isEmpty ? "" : "&search=" + DiscoverReader.encoded(ask.name))
         var found: [Entry]
@@ -353,11 +414,12 @@ public final class DiscoverReader: @unchecked Sendable {
         let groups = try await group(found, words: words, budget).filter { !known.contains($0.id.lowercased()) }.prefix(named ? 14 : 8)
         let filled = try await fillAll(Array(groups), budget)
         try await readMakers(filled.map(\.maker), budget)
+        if !found.isEmpty { keepWhole(filled, groups.count) }
         return listed + filled
     }
     /// One model by its repository. A build's name gives the model it was made from.
-    public func model(_ id: String) async throws -> DiscoverModel? {
-        let budget = Budget(30)
+    public func model(_ id: String) async throws -> DiscoverModel? { try await model(id, Budget(30)) }
+    private func model(_ id: String, _ budget: Budget) async throws -> DiscoverModel? {
         guard var entry = try await one(try Hub.checked(id), budget) else {
             if budget.stopped { throw HubBusy() }
             return nil

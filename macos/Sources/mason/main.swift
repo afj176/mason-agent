@@ -1760,11 +1760,11 @@ final class CLI: ModelSelection {
             for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
         case "library": try await modelsLibrary(images: images, page: page)
         case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
-        case "tests": try printTestTable(ModelLibrary.scan(), page: page)
+        case "tests": try printTestTable(ModelLibrary.look(), page: page)
         case "test": try await modelsTest(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
-            if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
+            if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
             describe(listed[number - 1])
         case "setup" where !argument.isEmpty: try await startNamed(argument, setup: true)
@@ -1780,7 +1780,7 @@ final class CLI: ModelSelection {
             }
             Term.line(Term.paint(Term.dim, "  Transformers models run with ") + (TransformersRuntime.python() ?? Term.paint(Term.yellow, "no python3 found")) + Term.paint(Term.dim, "  ·  it needs PyTorch and Transformers installed"))
         case "check":
-            if listed.isEmpty { listed = ModelLibrary.scan() }
+            if listed.isEmpty { listed = ModelLibrary.look() }
             let model: LocalModel
             if let number = Int(argument), number >= 1, number <= listed.count { model = listed[number - 1] } else { model = try TransformersRuntime.model(at: argument) }
             guard model.transformers else { throw MasonError("\(model.name) is a GGUF file; /models check is for Transformers folders.") }
@@ -1826,7 +1826,7 @@ final class CLI: ModelSelection {
     func listModels(companions: Bool = false) async throws {
         let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?, declared: [String: DeclaredAbilities]) in
             // A vision companion file is shown with its model ("+ companion file"); /models all lists it on its own too.
-            let models = ModelLibrary.scan().filter { companions || $0.role != .projector }
+            let models = ModelLibrary.look().filter { companions || $0.role != .projector }
             progress("Reading model metadata")
             let profiles = models.prefix(40).map { $0.role == .projector ? ModelMemoryProfile(weightBytes: Double($0.bytes), kvBytesPerToken: 0, workspaceBytes: 0, maxContext: 4096) : ModelMemory.read($0) }
             let home = DataHome.url
@@ -1927,7 +1927,7 @@ final class CLI: ModelSelection {
         }
         let wanted = words.joined(separator: " ")
         guard !wanted.isEmpty else { throw MasonError("Use /models start NUMBER or NAME. /models lists them.") }
-        if listed.isEmpty { listed = ModelLibrary.scan() }
+        if listed.isEmpty { listed = ModelLibrary.look() }
         let model: LocalModel
         if let number = Int(wanted), number >= 1, number <= listed.count { model = listed[number - 1] }
         else if wanted.hasPrefix("/") || wanted.hasPrefix("~") { model = try TransformersRuntime.model(at: wanted) }
@@ -2182,7 +2182,7 @@ final class CLI: ModelSelection {
 
     /// The "can't read images" question (docs/design/models-page.md): the model to go on with, or nil to keep going without.
     func modelForImages(_ need: ImageNeed) async -> ChatModel? {
-        let files = ModelLibrary.scan(), memory = CardMemory.now(loaded: loaded.servers.map(\.use))
+        let files = ModelLibrary.look(), memory = CardMemory.now(loaded: loaded.servers.map(\.use))
         let best = ImageCandidate.best(ImageCandidate.find(files, inUse: server?.modelPath, memory: memory, home: home))
         let card = ImageCard(model: server?.model.displayName ?? endpointName, need: need, suggestion: best)
         guard let best, let model = files.first(where: { $0.path == best.path }) else {
@@ -2440,7 +2440,7 @@ final class CLI: ModelSelection {
                     if try await start(model, context: setup.context, cpuOnly: setup.cpu, cache: setup.cache) { return }
                 }
             }
-            listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }
+            listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.look() }
             let choices = Array(listed.filter(\.startable).prefix(12))
             Term.line()
             guard !choices.isEmpty else {

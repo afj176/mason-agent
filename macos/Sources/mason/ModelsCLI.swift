@@ -67,7 +67,7 @@ extension CLI {
         let memory = CardMemory.now(loaded: loaded.servers.map(\.use)), inUse = server?.modelPath
         let found = try await busy("Looking for models on this computer") { _ -> [(model: LocalModel, images: String, fit: ContextFit)] in
             let home = self.home
-            return ModelLibrary.scan().map { model in
+            return ModelLibrary.look().map { model in
                 let fit = model.cannotRun == nil ? ContextFit.of(ModelMemory.read(model), memory: memory.reading(stopping: [model.path, inUse].compactMap { $0 })) : ContextFit.none
                 return (model, AbilityMarks.images(model, declared: ModelAbilities.fromFile(model, home: home)), fit)
             }
@@ -104,7 +104,7 @@ extension CLI {
     func modelsPicks(smallest: Bool, page: Int) async throws {
         let graphics = MemoryFit.budgetBytes, memory = Int64(ProcessInfo.processInfo.physicalMemory)
         let candidates = try await busy("Reading Mason's picks on Hugging Face") { progress in await ModelPicks.read(progress: progress) }
-        let local = ModelLibrary.scan()
+        let local = ModelLibrary.look()
         let families = ModelPicks.familyRecords(local, records: ModelRecords.load().models)
         let picks = ModelPicks.choose(candidates, graphics: graphics, memory: memory, families: families)
         Term.line()
@@ -149,7 +149,7 @@ extension CLI {
     func modelsTest(_ name: String) async throws {
         var wanted = server?.model
         if !name.isEmpty {
-            if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
+            if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
             if let n = Int(name) {
                 wanted = n >= 1 && n <= listed.count ? listed[n - 1] : nil
             } else {
