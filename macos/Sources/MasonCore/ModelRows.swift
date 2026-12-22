@@ -3,7 +3,7 @@ import Foundation
 // The lists on the Models page and in the title bar (docs/design/models-page.md): every model file with what the lists
 // say about it, and what Hugging Face offers. Rows are built off the main thread, because they read files.
 
-/// One model file as the dropdown, the title bar and Files and folders show it.
+/// One model file as the dropdown, the title bar and Files show it.
 public struct ModelRow: Equatable, Identifiable {
     public var path: String
     public var name: String
@@ -123,15 +123,5 @@ public struct HubRow: Equatable, Identifiable {
         let words = text.split(separator: " ").map(String.init)
         let names = words.filter { HubBuild(file: $0 + ".gguf", bytes: 0, sha256: "").variant != $0.uppercased() }
         return (names.isEmpty ? words : names).joined(separator: " ")
-    }
-}
-
-/// Where the runtime stands, in one line: "llama.cpp b13019 · Metal · up to date".
-public enum EngineWords {
-    public static func line(installed: Bool, build: String?, update: String?, current: Bool) -> String {
-        guard installed else { return "llama.cpp is not installed yet" }
-        var parts = ["llama.cpp" + (build.map { " " + $0 } ?? ""), LlamaRuntime.backend]
-        if let update { parts.append("\(update) is out") } else if current { parts.append("up to date") }
-        return parts.joined(separator: " · ")
     }
 }

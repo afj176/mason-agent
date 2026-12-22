@@ -152,11 +152,10 @@ public enum ModelLibrary {
     }
 
     public static var downloadFolder: URL {
-        if let path = LibraryPlaces.load().destination, path.hasPrefix("/") { return URL(fileURLWithPath: path) }
-        return DataHome.url.appendingPathComponent("Models")
+        LibraryPlaces.load().downloadFolder
     }
 
-    /// Where models usually are, for the switch on Files and folders.
+    /// Where models usually are, for the switch on Files.
     public static let usualPlaces = "Hugging Face, LM Studio, Ollama, llama.cpp, Unsloth, ComfyUI"
 
     /// Mason's own downloads, the usual places when they are switched on, then the folders the user added.

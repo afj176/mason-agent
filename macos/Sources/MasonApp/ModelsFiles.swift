@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import MasonCore
 
-// Files and folders (docs/design/models-page.md): where the models are on the left, every file on the right. Nothing
+// The tab Files (docs/design/models-page.md): where the models are on the left, every file on the right. Nothing
 // is left out: a file Mason can't run says why.
 
 struct ModelsFiles: View {
@@ -13,21 +13,24 @@ struct ModelsFiles: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 10) {
-                ModelsBreadcrumb(page: page, title: "Files and folders")
-                Spacer()
-                filter
-                Button { model.chooseFolder("add") } label: { Label("Add folder", systemImage: "plus") }
-                    .buttonStyle(ShellButtonStyle(height: 32, size: 13, padding: 12))
+            HeadRow {
+                ModelsTabs(page: page, place: .files, showsGraphics: false)
+                HStack(spacing: 10) {
+                    filter
+                    Button { model.chooseFolder("add") } label: { Label("Add folder", systemImage: "plus") }
+                        .buttonStyle(ShellButtonStyle(height: 32, size: 13, padding: 12))
+                }
             }
             ModelsNotices(shown: nil)
             HStack(alignment: .top, spacing: 28) {
-                FoldersColumn(page: page).frame(width: 276)
+                FoldersColumn(page: page).frame(width: 280)
                 FilesColumn(page: page, trash: { trashing = $0 }, test: { testing = $0 })
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
-        .padding(.horizontal, 32).padding(.vertical, 22)
+        .frame(maxWidth: 1116)
+        .padding(.horizontal, 24).padding(.vertical, 22)
+        .backToInUse(page)
         .sheet(isPresented: Binding(get: { page.details != nil }, set: { if !$0 { page.details = nil } })) {
             if let item = model.localModels.first(where: { $0.path == page.details }) {
                 ModelDetails(page: page, item: item).environmentObject(model)
@@ -55,7 +58,7 @@ struct ModelsFiles: View {
                 .accessibilityLabel("Filter the files")
                 .onKeyPress(.escape) { page.filterText = ""; return .handled }
         }
-        .padding(.horizontal, 10).frame(width: 240, height: 32)
+        .padding(.horizontal, 10).frame(width: 200, height: 32)
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Brand.seam))
     }
@@ -81,10 +84,10 @@ struct FoldersColumn: View {
     }
 
     var downloads: some View {
-        let folder = ModelLibrary.downloadFolder, home = NSHomeDirectory()
+        let folder = page.places.downloadFolder, home = NSHomeDirectory()
         let mason = page.places.destination == nil
         let shown = folder.path.hasPrefix(home) ? "~" + folder.path.dropFirst(home.count) : folder.path
-        let free = ModelLibrary.freeSpace(folder).map { " · \(ModelsWords.gb($0)) free" } ?? ""
+        let free = page.disk.free.map { " · \(ModelsWords.gb($0)) free on this disk" } ?? ""
         return VStack(alignment: .leading, spacing: 4) {
             Text("New downloads go to").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
             Text((mason ? LibraryFolder.masons : shown) + free).font(.system(size: 12)).foregroundStyle(Brand.muted)
@@ -353,7 +356,8 @@ struct DownloadRow<Buttons: View>: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Text(name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
-                    Text(line).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).help(line)
+                    Spacer(minLength: 0)
+                    Text(line).font(.system(size: 12).monospacedDigit()).foregroundStyle(Brand.muted).lineLimit(1).help(line)
                 }
                 SegmentBar(fraction: fraction, color: color, height: 4)
             }

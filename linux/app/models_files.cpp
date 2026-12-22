@@ -1,4 +1,4 @@
-// Models › Files and folders (docs/design/models-page.md): where the files are, every file Mason found, and the
+// Models › Files (docs/design/models-page.md): where the files are, every file Mason found, and the
 // downloads on their way. A file Mason can't run stays in the list and says why.
 #include "models_page.hpp"
 
@@ -42,25 +42,9 @@ std::string ago(std::time_t at) {
     return count(minutes / (24 * 60), "day");
 }
 
-std::string count_text(size_t models, double bytes) {
-    return std::to_string(models) + (models == 1 ? " model" : " models") + (models ? " · " + models_view::gb_text(bytes) : "");
-}
-
-/// "3.2 of 16.4 GB".
-std::string bytes_of(int64_t done, int64_t total) { return models_view::gb_number(static_cast<double>(done)) + " of " + models_view::gb_text(static_cast<double>(total)); }
-
 std::string speed_text(double bytes_per_second) {
     if (bytes_per_second >= 1048576.0) return std::to_string(std::lround(bytes_per_second / 1048576.0)) + " MB/s";
     return std::to_string(std::lround(bytes_per_second / 1024.0)) + " KB/s";
-}
-
-/// "3.2 of 16.4 GB · 38 MB/s · 6 min left".
-std::string progress_text(const DownloadState& state) {
-    std::string text = bytes_of(state.done, state.total);
-    if (state.pausing) return text + " · Pausing…";
-    if (state.bytes_per_second > 0) text += " · " + speed_text(state.bytes_per_second);
-    if (state.seconds_left >= 0) text += " · " + (state.seconds_left < 90 ? std::to_string(std::lround(state.seconds_left)) + " s left" : std::to_string(std::lround(state.seconds_left / 60)) + " min left");
-    return text;
 }
 
 GtkWindow* window_of(Gtk::Widget& widget) {
@@ -70,16 +54,30 @@ GtkWindow* window_of(Gtk::Widget& widget) {
 
 }  // namespace
 
+std::string bytes_of(int64_t done, int64_t total) {
+    // Both in the unit of the whole: "205 of 819 MB".
+    const std::string whole = models_view::gb_text(static_cast<double>(total));
+    if (!ends_with(whole, "MB")) return models_view::gb_number(static_cast<double>(done)) + " of " + whole;
+    const std::string part = models_view::gb_text(static_cast<double>(done));
+    return part.substr(0, part.find(' ')) + " of " + whole;
+}
+
+std::string progress_text(const DownloadState& state, bool speed) {
+    std::string text = bytes_of(state.done, state.total);
+    if (state.pausing) return text + " · Pausing…";
+    if (speed && state.bytes_per_second > 0) text += " · " + speed_text(state.bytes_per_second);
+    if (state.seconds_left >= 0) text += " · " + (state.seconds_left < 90 ? std::to_string(std::lround(state.seconds_left)) + " s left" : std::to_string(std::lround(state.seconds_left / 60)) + " min left");
+    return text;
+}
+
 void ModelsPage::build_files(Gtk::Box& body) {
-    body.set_spacing(20);
-    auto* head = breadcrumb("Files and folders");
     filter_.set_placeholder_text("Filter");
     filter_.add_css_class("mp-find");
-    filter_.set_size_request(240, -1);
+    filter_.set_size_request(200, -1);
     filter_.set_valign(Gtk::Align::CENTER);
     accessible(filter_, "Filter the files");
     filter_.signal_changed().connect([this] { soon([this] { if (page_ == "files") refresh_files(); }); });
-    head->append(filter_);
+    files_tools_.append(filter_);
     auto* add = button("", [this] { choose_folder(false); });
     auto* words = row(8);
     auto* plus = Gtk::make_managed<Gtk::Image>();
@@ -88,13 +86,14 @@ void ModelsPage::build_files(Gtk::Box& body) {
     words->append(*label("Add folder"));
     add->set_child(*words);
     accessible(*add, "Add folder");
-    head->append(*add);
-    body.append(*head);
+    files_tools_.append(*add);
+    body.append(*(tabs_["files"] = Gtk::make_managed<ModelsTabs>(controller_, "files", [this](const std::string& name) { show_page(name); }, &files_tools_)));
 
     auto* sides = row(28);
-    folders_.set_size_request(276, -1);
+    folders_.set_size_request(280, -1);
     folders_.set_hexpand(false);
     folders_.set_valign(Gtk::Align::START);
+    build_folders();
     sides->append(folders_);
     auto* right = column(0);
     right->set_hexpand(true);
@@ -103,11 +102,71 @@ void ModelsPage::build_files(Gtk::Box& body) {
     body.append(*sides);
 }
 
+/// Under the folders: where downloads go, the usual places and Check again. They stay the same widgets.
+void ModelsPage::build_folders() {
+    folders_.append(folder_list_);
+    auto section = [&](Gtk::Box* box) {
+        box->set_margin_start(12);
+        box->set_margin_end(12);
+        box->set_margin_top(18);
+        folders_.append(*box);
+        return box;
+    };
+    auto quiet = [](Gtk::Label& line, const char* css) -> Gtk::Label& {
+        line.set_xalign(0);
+        line.set_wrap(true);
+        line.set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        // The words fill the column, and never make it wider.
+        line.set_max_width_chars(1);
+        line.set_hexpand(true);
+        line.add_css_class("mp-small-text");
+        line.add_css_class(css);
+        return line;
+    };
+    auto* downloads = section(column(3));
+    downloads->append(*label("New downloads go to", {"mp-strong"}));
+    downloads->append(quiet(destination_, "mp-muted"));
+    auto* where = link("Change", [this] { choose_folder(true); });
+    where->add_css_class("mp-link-13");
+    where->set_halign(Gtk::Align::START);
+    where->set_margin_top(3);
+    accessible(*where, "Change where new downloads go");
+    downloads->append(*where);
+
+    auto* places = section(row(12));
+    auto* said = column(3);
+    said->set_hexpand(true);
+    auto* usual = wrapped("Also look in the usual places", {"mp-strong"});
+    usual->set_max_width_chars(1);
+    usual->set_hexpand(true);
+    said->append(*usual);
+    said->append(quiet(places_, "mp-muted"));
+    said->append(quiet(places_note_, "mp-muted"));
+    places->append(*said);
+    usual_.set_valign(Gtk::Align::CENTER);
+    accessible(usual_, "Also look in the usual places");
+    usual_.property_active().signal_changed().connect([this] {
+        const bool on = usual_.get_active();
+        if (on != Preferences::load().include_common) soon([this, on] { change_folders("common", on ? "on" : "off"); });
+    });
+    places->append(usual_);
+
+    auto* look = section(row(10));
+    look->append(quiet(looked_, "mp-muted"));
+    // The link stands right after it.
+    looked_.set_hexpand(false);
+    looked_.set_max_width_chars(-1);
+    again_ = link("Check again", [this] { controller_.refresh_models(); });
+    again_->add_css_class("mp-link-13");
+    look->append(*again_);
+}
+
 void ModelsPage::refresh_files() {
     Controller& c = controller_;
     const std::vector<ModelFolder> folders = model_folders();
-    const std::time_t checked = c.models_checked_at;
-    std::string print = folder_ + "|" + to_lower(trim(filter_.get_text())) + "|" + (c.scanning_models() ? "scanning" : checked ? ago(checked) : "") + "|" + c.testing_path + c.testing_status + "|" + c.starting_path + "|" + c.runtime_path;
+    fill_folders(folders);
+    // The table is made again when a file, its fit or its test changed; the folders beside it stay.
+    std::string print = folder_ + "|" + to_lower(trim(filter_.get_text())) + "|" + (c.local_models.empty() && c.scanning_models() ? "scanning" : "") + "|" + c.testing_path + c.testing_status + "|" + c.starting_path + "|" + c.runtime_path;
     for (const ModelFolder& folder : folders) print += "|" + folder.name + folder.path.string();
     const model_card::Room room = c.room();
     for (const LocalModel& model : c.local_models) {
@@ -122,7 +181,6 @@ void ModelsPage::refresh_files() {
     if (!failure) print += "|" + std::to_string(records.time_since_epoch().count());
     if (print != files_shown_) {
         files_shown_ = print;
-        fill_folders(folders);
         fill_files(folders);
     }
     fill_downloads();
@@ -130,114 +188,67 @@ void ModelsPage::refresh_files() {
 
 void ModelsPage::fill_folders(const std::vector<ModelFolder>& folders) {
     Controller& c = controller_;
-    clear(folders_);
-    auto entry = [&](const std::string& name, const std::string& path, size_t models, double bytes) {
-        auto* line = row(13);
-        auto* icon = Gtk::make_managed<Gtk::Image>();
-        icon->set_from_icon_name("folder-symbolic");
-        icon->add_css_class("mp-muted");
-        icon->set_valign(Gtk::Align::START);
-        icon->set_margin_top(2);
-        line->append(*icon);
-        auto* words = column(1);
-        words->set_hexpand(true);
-        auto* title = label(name, {"mp-strong"});
-        title->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
-        words->append(*title);
-        words->append(*label(path.empty() || fs::exists(path) ? count_text(models, bytes) : "This folder isn't there now", {"mp-small-text", "mp-muted"}));
-        line->append(*words);
-        auto* button = Gtk::make_managed<Gtk::Button>();
-        button->set_child(*line);
-        button->add_css_class("mp-folder");
-        if (folder_ == path) button->add_css_class("mp-chosen");
-        if (!path.empty()) button->set_tooltip_text(path);
-        accessible(*button, name + ", " + count_text(models, bytes));
-        button->signal_clicked().connect([this, path] {
-            soon([this, path] {
-                folder_ = path;
-                refresh_files();
-            });
-        });
-        folders_.append(*button);
+    struct Entry {
+        std::string name, path, line;
     };
-    auto held = [&](const fs::path& folder) {
-        std::pair<size_t, double> sum;
-        for (const LocalModel& model : c.local_models) {
-            if (!folder.empty() && !in_folder(model, folder)) continue;
-            if (!c.companions.count(model.path)) sum.first++;
-            sum.second += static_cast<double>(model.bytes);
-        }
-        return sum;
-    };
-    const auto [all, bytes] = held({});
-    entry("All models", "", all, bytes);
+    std::vector<Entry> entries{{"All models", "", model_panels::held(c.local_models, c.companions).text()}};
     size_t usual = 0;
     for (const ModelFolder& folder : folders) {
-        const auto [models, size] = held(folder.path);
+        const model_panels::Held held = model_panels::held(c.local_models, c.companions, folder.path);
         // The usual places are one switch below; one that has models is a folder to open too.
         if (folder.kind == ModelFolder::Kind::Usual) {
-            usual += models;
-            if (models == 0) continue;
+            usual += held.models;
+            if (held.models == 0) continue;
         }
-        entry(folder.name, folder.path.string(), models, size);
+        entries.push_back({folder.name, folder.path.string(), fs::exists(folder.path) ? held.text() : "This folder isn't there now"});
+    }
+    std::string print = folder_;
+    for (const Entry& entry : entries) print += "|" + entry.name + "|" + entry.path + "|" + entry.line;
+    if (print != folders_shown_) {
+        folders_shown_ = print;
+        clear(folder_list_);
+        for (const Entry& entry : entries) {
+            auto* line = row(13);
+            auto* icon = Gtk::make_managed<Gtk::Image>();
+            icon->set_from_icon_name("folder-symbolic");
+            icon->add_css_class("mp-muted");
+            line->append(*icon);
+            auto* words = column(1);
+            words->set_hexpand(true);
+            auto* title = label(entry.name, {"mp-strong"});
+            title->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
+            words->append(*title);
+            words->append(*label(entry.line, {"mp-small-text", "mp-muted"}));
+            line->append(*words);
+            auto* button = Gtk::make_managed<Gtk::Button>();
+            button->set_child(*line);
+            button->add_css_class("mp-folder");
+            if (folder_ == entry.path) button->add_css_class("mp-chosen");
+            if (!entry.path.empty()) button->set_tooltip_text(entry.path);
+            accessible(*button, entry.name + ", " + entry.line);
+            button->signal_clicked().connect([this, path = entry.path] {
+                soon([this, path] {
+                    folder_ = path;
+                    refresh_files();
+                });
+            });
+            folder_list_.append(*button);
+        }
     }
 
-    auto section = [&](const std::string& title) {
-        auto* box = column(3);
-        box->set_margin_start(12);
-        box->set_margin_end(12);
-        box->set_margin_top(20);
-        box->append(*label(title, {"mp-strong"}));
-        return box;
-    };
-    auto* downloads = section("New downloads go to");
+    // What is under them only changes its words.
     const fs::path destination = download_folder();
-    std::error_code failure;
-    fs::path existing = destination;
-    while (!fs::exists(existing, failure) && existing.has_parent_path() && existing != existing.parent_path()) existing = existing.parent_path();
-    const auto space = fs::space(existing, failure);
-    const bool own = destination == data_home() / "Models";
     const std::string home = home_dir();
-    const std::string place = own ? "Mason's folder" : starts_with(destination.string(), home + "/") ? "~" + destination.string().substr(home.size()) : destination.string();
-    downloads->append(*wrapped(place + (failure ? "" : " · " + models_view::gb_text(static_cast<double>(space.available)) + " free"), {"mp-small-text", "mp-muted"}));
-    auto* where = link("Change", [this] { choose_folder(true); });
-    where->add_css_class("mp-link-13");
-    where->set_halign(Gtk::Align::START);
-    where->set_margin_top(3);
-    accessible(*where, "Change where new downloads go");
-    downloads->append(*where);
-    folders_.append(*downloads);
-
+    const std::string place = destination == data_home() / "Models" ? "Mason's folder" : starts_with(destination.string(), home + "/") ? "~" + destination.string().substr(home.size()) : destination.string();
+    const double free = model_panels::free_bytes(destination);
+    destination_.set_text(place + (free < 0 ? "" : " · " + models_view::gb_text(free) + " free on this disk"));
     const bool common = Preferences::load().include_common;
-    auto* places = row(12);
-    places->set_margin_top(20);
-    places->set_margin_start(12);
-    places->set_margin_end(12);
-    auto* said = column(3);
-    said->set_hexpand(true);
-    said->append(*wrapped("Also look in the usual places", {"mp-strong"}));
-    said->append(*wrapped(usual_places(), {"mp-small-text", "mp-muted"}));
-    if (common) said->append(*wrapped(usual == 0 ? "Nothing found there yet." : count_text(usual, 0).substr(0, count_text(usual, 0).find(" · ")) + " found there.", {"mp-note"}));
-    places->append(*said);
-    auto* toggle = Gtk::make_managed<Gtk::Switch>();
-    toggle->set_active(common);
-    toggle->set_valign(Gtk::Align::START);
-    accessible(*toggle, "Also look in the usual places");
-    toggle->property_active().signal_changed().connect([this, toggle] {
-        const bool on = toggle->get_active();
-        soon([this, on] { change_folders("common", on ? "on" : "off"); });
-    });
-    places->append(*toggle);
-    folders_.append(*places);
-
-    auto* look = row(10);
-    look->set_margin_top(20);
-    look->set_margin_start(12);
-    look->append(*label(c.scanning_models() ? "Looking…" : c.models_checked_at ? "Checked " + ago(c.models_checked_at) : "", {"mp-note"}));
-    auto* again = link("Check again", [this] { controller_.refresh_models(); }, !c.scanning_models());
-    again->add_css_class("mp-link-13");
-    look->append(*again);
-    folders_.append(*look);
+    places_.set_text(usual_places());
+    places_note_.set_text("Nothing found there yet.");
+    places_note_.set_visible(common && usual == 0 && !c.scanning_models());
+    if (usual_.get_active() != common) usual_.set_active(common);
+    looked_.set_text(c.scanning_models() ? "Looking…" : c.models_checked_at ? "Checked " + ago(c.models_checked_at) : "");
+    again_->set_sensitive(!c.scanning_models());
 }
 
 void ModelsPage::fill_files(const std::vector<ModelFolder>& folders) {
@@ -284,7 +295,7 @@ void ModelsPage::fill_files(const std::vector<ModelFolder>& folders) {
     const std::map<std::string, ModelRecord> records = records::load();
     for (const LocalModel* model : shown) files_.append(*file_row(*model, room, records));
     if (shown.empty()) {
-        auto* none = wrapped(!text.empty() ? "Nothing here matches that." : c.scanning_models() ? "Looking for models…" : all ? "No models yet. Find one on Models, or add a folder that has some." : "No models in this folder.", {"mp-muted"});
+        auto* none = wrapped(!text.empty() ? "Nothing here matches that." : c.scanning_models() ? "Looking for models…" : all ? "No models yet. Find one in Discover, or add a folder that has some." : "No models in this folder.", {"mp-muted"});
         none->set_margin_top(16);
         none->set_margin_start(10);
         files_.append(*none);
@@ -389,23 +400,29 @@ void ModelsPage::fill_downloads() {
     download_line_ = nullptr;
     clear(downloads_);
     if (!c.download && c.paused_downloads.empty()) return;
-    auto* heading = label("Downloads", {"mp-small-text", "mp-strong", "mp-muted"});
-    heading->set_margin_top(18);
-    heading->set_margin_bottom(4);
-    heading->set_margin_start(10);
-    downloads_.append(*heading);
-    auto add = [&](const std::string& name, double fraction, const char* colour, const std::string& said, const char* tone, const std::vector<Gtk::Widget*>& actions) {
-        auto* line = row(16, {"mp-table-row"});
-        auto* words = column(5);
+    auto add = [&](const std::string& key, double fraction, const char* colour, const std::string& said, const char* tone, const std::string& problem, const std::vector<Gtk::Widget*>& actions) {
+        auto* line = row(14, {"mp-card", "mp-download"});
+        line->set_margin_top(12);
+        auto* bear = pose_picture(pose::downloading, 44, "");
+        bear->set_valign(Gtk::Align::CENTER);
+        line->append(*bear);
+        auto* words = column(7);
         words->set_hexpand(true);
-        words->set_margin_top(9);
-        words->set_margin_bottom(9);
-        words->append(*clipped(name, {"mp-strong"}));
+        words->set_valign(Gtk::Align::CENTER);
+        auto* top = row(12);
+        const LocalModel model = coming_model(key);
+        auto* names = row(8);
+        names->set_hexpand(true);
+        names->append(*clipped(model_card::display_name(model), {"mp-strong"}));
+        if (const std::string quant = model_card::quant(model, nullptr); !quant.empty()) names->append(*label(quant, {"mp-mono", "mp-muted"}));
+        top->append(*names);
+        auto* text = label(said, {"mp-small-text", tone});
+        top->append(*text);
+        words->append(*top);
         auto* bar = Gtk::make_managed<SegmentBar>(5);
         bar->set_parts({{fraction, colour}});
         words->append(*bar);
-        auto* text = wrapped(said, {"mp-small-text", tone});
-        words->append(*text);
+        if (!problem.empty()) words->append(*wrapped(problem, {"mp-small-text", "mp-tight"}));
         line->append(*words);
         for (Gtk::Widget* action : actions) line->append(*action);
         downloads_.append(*line);
@@ -413,7 +430,7 @@ void ModelsPage::fill_downloads() {
     };
     if (c.download) {
         const DownloadState& state = *c.download;
-        std::tie(download_bar_, download_line_) = add(state.name, state.fraction, "accent_bg_color", progress_text(state), "mp-muted",
+        std::tie(download_bar_, download_line_) = add(state.key, state.fraction, "accent_bg_color", progress_text(state), "mp-muted", "",
             {button("Pause", [this] { controller_.pause_download(); }, false, !state.pausing), button("Cancel", [this, key = state.key] { controller_.cancel_download(key); })});
     }
     // One that stopped by itself says why, with Retry.
@@ -424,8 +441,8 @@ void ModelsPage::fill_downloads() {
         std::vector<Gtk::Widget*> actions;
         if (!item.running()) actions.push_back(button(stopped ? "Retry" : "Resume", [this, key] { controller_.resume_download(key); }));
         actions.push_back(button("Cancel", [this, key] { controller_.cancel_download(key); }));
-        add(item.name, total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, stopped ? "mason_fit_tight" : "mason_muted",
-            bytes_of(done, total) + (item.running() ? " · Downloading in another Mason window" : stopped ? " · " + item.problem : " · Paused"), stopped ? "mp-tight" : "mp-muted", actions);
+        add(key, total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, stopped ? "mason_fit_tight" : "mason_muted",
+            bytes_of(done, total) + (item.running() ? " · Downloading in another Mason window" : stopped ? " · Stopped" : " · Paused"), stopped ? "mp-tight" : "mp-muted", stopped ? item.problem : "", actions);
     }
 }
 
@@ -439,7 +456,6 @@ void ModelsPage::change_folders(const std::string& action, const std::string& va
     } catch (const std::exception& error) {
         controller_.notice.emit(error.what());
     }
-    files_shown_.clear();
     refresh();
 }
 

@@ -652,3 +652,95 @@ static void test_read_images_ask() {
     CHECK(!sighted.bodies.empty() && sighted.bodies.back().find("image_url") != std::string::npos && sighted.bodies.back().find("Look at shot.png") != std::string::npos);
     unsetenv("MASON_DATA_HOME");
 }
+
+/// Files and Engine up front: the shared examples (shared/models/panels.json), then what they leave open.
+static void test_model_panels() {
+    using namespace model_panels;
+    const auto same = [](const std::string& got, const std::string& want, const std::string& what) {
+        if (got != want) std::cerr << "Panels " << what << ": '" << got << "' (wants '" << want << "')\n";
+        CHECK(got == want);
+    };
+    // The examples name a Windows disk; here it is "this disk".
+    const auto here = [](std::string text) {
+        if (const size_t at = text.find("on C:"); at != std::string::npos) text.replace(at, 5, "on this disk");
+        return text;
+    };
+    const json shared = json::parse(read_file(fs::path(MASON_SHARED_SOURCE) / "models" / "panels.json"));
+    const std::map<std::string, Job::State> states{{"downloading", Job::State::Downloading}, {"waiting", Job::State::Waiting}, {"paused", Job::State::Paused}, {"stopped", Job::State::Stopped}};
+    for (const json& c : shared["filesTab"]) {
+        std::vector<Job> jobs;
+        for (const json& job : c["jobs"]) jobs.push_back({states.at(job["state"]), job["received"].get<double>() * kGiB, job["total"].get<double>() * kGiB});
+        const News news = files_news(jobs);
+        same(news.text, c["text"], c["why"]);
+        CHECK(news.warn == c["warn"].get<bool>());
+    }
+    for (const json& c : shared["engineTab"]) {
+        const News news = engine_news({c["installed"], c["problem"], c["working"], c["update"]});
+        same(news.text, c["text"], "engine tab");
+        CHECK(news.warn == c["warn"].get<bool>() && news.dot == (news.text == "Update"));
+    }
+    for (const json& c : shared["disk"]) {
+        std::vector<double> sizes;
+        for (const json& size : c["models"]) sizes.push_back(size.get<double>() * kGiB);
+        std::vector<Job> jobs;
+        if (const double coming = c["coming"]; coming > 0) jobs.push_back({Job::State::Downloading, 0, coming * kGiB});
+        const Disk said = disk(c["free"].get<double>() * kGiB, jobs, sizes);
+        same(said.foot, here(c["foot"]), c["why"]);
+        same(said.title, here(c["title"]), c["why"]);
+        same(said.text, c["text"], c["why"]);
+    }
+    // A paused download takes nothing more until it is resumed, and a disk that can't be read says nothing.
+    CHECK(disk(5 * kGiB, {{Job::State::Paused, 0, 8 * kGiB}}, {}).foot == "5.0 GB free on this disk" && disk(-1, {}, {kGiB}).foot.empty() && disk(-1, {}, {kGiB}).title.empty());
+
+    // The engine's notice and what stands beside its name.
+    CHECK(engine_notice({true, false, false, false}) == Notice::None && engine_notice({true, false, false, true}) == Notice::Update && engine_notice({false, false, false, false}) == Notice::SetUp &&
+          engine_notice({true, false, true, true}) == Notice::Working && engine_notice({true, true, true, true}) == Notice::Graphics);
+    CHECK(engine_beside({true, false, false, true}) == Beside::Working && engine_beside({true, true, false, false}) == Beside::Slow && engine_beside({false, false, false, false}) == Beside::None &&
+          engine_beside({false, false, true, false}) == Beside::Cancel);
+
+    // The graphics problem in few words; the button does what the card's does, and is left out when there is nothing to press.
+    MemoryReading processor{"System memory", 30 * kGiB, 32 * kGiB, false};
+    processor.chip = std::make_shared<const MemoryReading>(MemoryReading{"NVIDIA GeForce RTX 5090 Laptop GPU", 24 * kGiB, 24 * kGiB, true});
+    CHECK(!graphics_notice(processor));
+    processor.engine = MemoryReading::Engine::NoBackend;
+    const auto problem = graphics_notice(processor);
+    CHECK(problem && problem->heading == "Not using your RTX 5090 Laptop" && problem->text == "Models run on the processor." && problem->button == "Fix it" && problem->fix == model_card::Notice::Fix::GetVulkan);
+    processor.engine = MemoryReading::Engine::NoDevice;
+    CHECK(graphics_notice(processor)->button == "Check again" && graphics_notice(processor)->fix == model_card::Notice::Fix::CheckAgain);
+    processor.engine = MemoryReading::Engine::NoDriver;
+    CHECK(graphics_notice(processor)->button.empty());
+
+    // Two models: the most context first, then the larger file, never the one on the card.
+    const std::vector<Choice> two = to_choose({{"/a", 16384, 9}, {"/b", 131072, 5}, {"/c", 131072, 7}, {"/card", 262144, 9}, {"/d", 0, 20}}, "/card");
+    CHECK(two.size() == 2 && two[0].path == "/c" && two[1].path == "/b" && to_choose({{"/card", 1, 1}}, "/card").empty());
+
+    // What the folders hold: a vision file that loads with a model is part of it.
+    const std::vector<LocalModel> models{{"A", "/m/a.gguf", static_cast<int64_t>(2 * kGiB), ""}, {"B", "/n/b.gguf", static_cast<int64_t>(3 * kGiB), ""}, {"mmproj-a", "/m/mmproj-a.gguf", static_cast<int64_t>(kGiB), ""}};
+    const std::set<std::string> beside{"/m/mmproj-a.gguf"};
+    CHECK(held(models, beside).text() == "2 models · 5.0 GB" && held(models, beside, "/m").text() == "1 model · 2.0 GB" && held({}, {}).text() == "0 models" && runnable_sizes(models, beside).size() == 2);
+    CHECK(files_line({}, true) == "Looking for models…" && files_line({}, false) == "No models yet" && files_line(held(models, beside), true) == "2 models · 5.0 GB");
+
+    // The engine in use, and the terminal's two lines.
+    Sandbox box;
+    setenv("MASON_DATA_HOME", box.home.c_str(), 1);
+    const fs::path folder = llama::managed_folder() / "b13034";
+    fs::create_directories(folder);
+    std::ofstream(folder / "llama-server") << "#!/bin/sh\n";
+    std::ofstream(folder / "libggml-vulkan.so") << "";
+    const std::string managed = (folder / "llama-server").string(), own = (box.project / "llama-server").string();
+    box.write("llama-server", "#!/bin/sh\n");
+    llama::Release newer;
+    newer.tag = "b13368";
+    CHECK(engine_facts(managed, std::nullopt, 1) == "b13034 · Vulkan · up to date" && engine_facts(managed, newer, 1) == "b13034 · Vulkan · b13368 is out" && engine_facts(managed, std::nullopt, 0) == "b13034 · Vulkan" &&
+          engine_facts(own, std::nullopt, 1) == "CPU · your own" && engine_facts("", std::nullopt, 1).empty());
+    const std::time_t now = *discover::parse_time("2026-12-22T12:00:00Z");
+    CHECK(checked_text(managed, now - 60, now) == "Checked today" && checked_text(managed, now - 24 * 3600, now) == "Checked yesterday" && checked_text(managed, now - 72 * 3600, now) == "Checked 3 days ago" &&
+          checked_text(own, now, now).empty() && checked_text(managed, 0, now).empty());
+    const auto words = [](const Line& line) { return line.start + " · " + line.end + (line.warn ? " !" : ""); };
+    CHECK(words(files_summary(held(models, beside), disk(18.7 * kGiB, {}, {2 * kGiB}))) == "Files · 2 models · 5.0 GB · 18.7 GB free on this disk");
+    CHECK(words(files_summary(held(models, beside), disk(1.5 * kGiB, {}, {2 * kGiB}))) == "Files · 2 models · 5.0 GB · 1.5 GB left on this disk !");
+    CHECK(words(engine_summary(managed, newer, 1, std::nullopt)) == "Engine · llama.cpp b13034 · Vulkan · b13368 is out" && words(engine_summary(managed, std::nullopt, 1, std::nullopt)) == "Engine · llama.cpp b13034 · Vulkan · up to date");
+    CHECK(words(engine_summary(managed, newer, 1, model_card::Notice{"Your engine can't use your Radeon 8065S", "", ""})) == "Engine · llama.cpp b13034 · Vulkan · Your engine can't use your Radeon 8065S !");
+    CHECK(words(engine_summary("", std::nullopt, 0, std::nullopt)) == "Engine · llama.cpp isn't set up" && engine_summary(managed, std::nullopt, 0, std::nullopt).end.empty());
+    unsetenv("MASON_DATA_HOME");
+}

@@ -2,34 +2,57 @@ import SwiftUI
 import AppKit
 import MasonCore
 
-/// The Engine page: what runs the model files (llama.cpp, Transformers), the servers already running, and the log.
+/// The tab Engine: what runs the model files (llama.cpp, Transformers), the servers already running, and the log.
 struct ModelsEngines: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     @State private var adding = false
     @State private var address = "http://127.0.0.1:"
-    @State private var python: String?
-    @State private var pythonChecked = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                ModelsBreadcrumb(page: page, title: "Engine")
-                ModelsNotices(shown: nil)
-                engines
-                connections
-                runtimeOutput
+        VStack(spacing: 0) {
+            ModelsTabs(page: page, place: .engine).modelsHead()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ModelsNotices(shown: nil)
+                    news
+                    engines
+                    connections
+                    runtimeOutput
+                }
+                .frame(maxWidth: 880, alignment: .leading)
+                .padding(.horizontal, 24).padding(.vertical, 18)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 32).padding(.vertical, 22)
         }
-        .onAppear { if !page.connectionsRead { model.readConnections() } }
-        .task { await checkPython() }
+        .backToInUse(page)
+        .onAppear { if !page.connectionsAll { model.readConnections() } }
         .sheet(isPresented: $adding) { addSheet }
     }
 
-    func checkPython() async {
-        python = await Task.detached { TransformersRuntime.python() }.value
-        pythonChecked = true
+    // MARK: the notice
+
+    /// First on the page: the install under way, or the update there is.
+    @ViewBuilder var news: some View {
+        let engine = model.engineFacts
+        if let work = engine.work {
+            HStack(spacing: 16) {
+                EngineProgress(work: work, installed: engine.installed)
+                QuietButton(title: ModelsWords.cancel) { model.cancelModelWork() }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 18)
+            .modelsCard()
+        } else if engine.update != nil, let release = model.runtimeUpdate {
+            PanelNotice(title: RuntimeCheck.title(release), warn: false, large: true) {
+                HStack(spacing: 12) {
+                    Text((engine.build.map { "You have \($0). " } ?? "") + "A loaded model keeps using it until you reload.").fixedSize(horizontal: false, vertical: true)
+                    Button(RuntimeCheck.releaseNotes) { NSWorkspace.shared.open(release.page) }.buttonStyle(LinkButtonStyle()).fixedSize()
+                }
+            } action: {
+                Button(RuntimeCheck.updateButton) { model.installRuntime() }.buttonStyle(ShellButtonStyle(primary: true, height: 32, size: 13, padding: 14))
+                    .disabled(model.modelBusy != nil)
+            }
+        }
     }
 
     // MARK: engines
@@ -40,110 +63,95 @@ struct ModelsEngines: View {
     }
 
     var engines: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ModelsSectionTitle(title: "Engine", note: "What runs the model files on this Mac")
-            VStack(spacing: 0) {
+        EngineCard(title: "Engines", note: "What runs the model files on this Mac") { EmptyView() } content: {
+            VStack(alignment: .leading, spacing: 14) {
                 llamaRow
-                Rectangle().fill(Brand.seam).frame(height: 1)
                 buildRow
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 transformersRow
             }
-            .modelsCard(radius: 12)
         }
     }
 
     var llamaRow: some View {
-        let own = model.ownRuntimeChosen
+        let engine = model.engineFacts, own = page.ownRuntime
         let where_: String = own ? "your own at \(URL(fileURLWithPath: model.runtimePath ?? "").deletingLastPathComponent().path)" : ModelsWords.managedByMason
         let loads = cannotLoad.isEmpty ? "" : " Cannot load \(cannotLoad.prefix(3).joined(separator: ", "))."
-        return HStack(alignment: .top, spacing: 16) {
+        return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("llama.cpp").font(.system(size: 14, weight: .semibold))
-                    Text(model.runtimePath == nil ? "not installed" : [page.runtimeBuild ?? "installed", LlamaRuntime.backend, where_].joined(separator: " · "))
+                Text("llama.cpp").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
+                if engine.installed {
+                    Text([engine.version, where_, engine.current ? "up to date" : nil].compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
                 }
-                Text("Runs GGUF files." + (model.runtimePath == nil ? " Install it to load your models." : loads))
+                Text(EngineWords.runs + (engine.installed ? loads : " Install it to load your models."))
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let release = model.runtimeUpdate {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(release.tag) is out").font(.system(size: 12, weight: .semibold))
-                    Button(RuntimeCheck.releaseNotes) { NSWorkspace.shared.open(release.page) }.buttonStyle(.link).font(.system(size: 12))
-                }
-                .frame(width: 160, alignment: .leading)
-            } else if model.runtimeStatus == .current {
-                Text("Up to date").font(.system(size: 12)).foregroundStyle(Brand.fitGood)
-            }
+            if engine.installed { PanelState(text: "Working", color: Brand.success) } else { PanelState(text: "Not set up", color: Brand.muted) }
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 8) {
-                    QuietButton(title: ModelsWords.chooseMyOwn) { model.chooseOwnRuntime() }.disabled(model.modelBusy != nil)
-                    if !own {
-                        if model.runtimeUpdate != nil {
-                            AccentButton(title: RuntimeCheck.updateButton) { model.installRuntime() }
-                        } else if let path = model.runtimePath, LlamaRuntime.isManaged(path) {
+                    QuietButton(title: ModelsWords.chooseMyOwn) { model.chooseOwnRuntime() }
+                    // An update has its button in the notice above.
+                    if !own, engine.update == nil {
+                        if let path = model.runtimePath, LlamaRuntime.isManaged(path) {
                             QuietButton(title: "Check for updates") { model.checkRuntime() }
                         } else {
                             AccentButton(title: "Install llama.cpp") { model.installRuntime() }
                         }
                     }
                 }
-                .disabled(model.modelBusy != nil)
-                if own { Button("Use Mason's llama.cpp") { model.useMasonRuntime() }.buttonStyle(.link).font(.system(size: 12)).disabled(model.modelBusy != nil) }
+                if own { Button("Use Mason's llama.cpp") { model.useMasonRuntime() }.buttonStyle(LinkButtonStyle()) }
             }
+            .disabled(model.modelBusy != nil)
         }
-        .padding(16)
     }
 
     var buildRow: some View {
-        let old = page.runtimeBuild ?? "the current build"
-        let new = model.runtimeUpdate?.tag
-        return HStack(spacing: 14) {
+        HStack(spacing: 14) {
             Text("Build for this Mac: \(LlamaRuntime.backend)" + (page.graphics.isEmpty || LlamaRuntime.runsOnProcessor ? "" : " (\(page.graphics))")).font(.system(size: 12))
             Text("Other choices: none on a Mac").font(.system(size: 12)).foregroundStyle(Brand.muted)
-            Spacer()
-            if let new { Text("Keeps \(old) until \(new) has answered a test reply").font(.system(size: 12)).foregroundStyle(Brand.muted) }
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     var transformersRow: some View {
-        HStack(alignment: .top, spacing: 16) {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Transformers").font(.system(size: 14, weight: .semibold))
+                Text("Transformers").font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
                 Text("Runs safetensors models from Hugging Face in Python. Slower to start; for models with no GGUF yet.")
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-                Text(!pythonChecked ? "Checking…" : python.map { "● Ready · \($0)" } ?? "○ No python3 found")
-                    .font(.system(size: 12)).foregroundStyle(python == nil ? Brand.muted : Brand.fitGood)
+                if page.pythonRead {
+                    Text(page.python ?? "No python3 found. Install Python, then check again.")
+                        .font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            QuietButton(title: "Check again") { pythonChecked = false; Task { await checkPython() } }
+            PanelState(text: !page.pythonRead ? "Checking…" : page.python == nil ? "Not set up" : "Ready", color: page.python == nil ? Brand.muted : Brand.success)
+            QuietButton(title: "Check again") { page.pythonRead = false; Task { await model.readPython() } }
         }
-        .padding(16)
     }
 
     // MARK: connections
 
     var connections: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                ModelsSectionTitle(title: "Connections", note: "Model servers already running on this Mac. Mason finds the common ones; only this computer can be reached.")
-                Spacer()
+        let shown = page.connections.filter(\.shown)
+        return EngineCard(title: "Connections", note: "Model servers Mason can use but doesn’t start or stop") {
+            HStack(spacing: 8) {
+                QuietButton(title: "Look again") { model.readConnections() }.disabled(page.connectionsBusy)
                 QuietButton(title: ModelsWords.addServer) { adding = true }
             }
+        } content: {
             VStack(spacing: 0) {
-                if !page.connectionsRead {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Asking the servers on this computer").font(.system(size: 12)).foregroundStyle(Brand.muted) }
-                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                if shown.isEmpty {
+                    Text(page.connectionsBusy || !page.connectionsRead ? "Asking the servers on this computer" : "No other model servers found on this Mac.")
+                        .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ForEach(Array(page.connections.enumerated()), id: \.offset) { index, row in
+                ForEach(Array(shown.enumerated()), id: \.offset) { index, row in
                     if index > 0 { Rectangle().fill(Brand.seam).frame(height: 1) }
                     connectionRow(row)
                 }
             }
-            .modelsCard(radius: 12)
         }
     }
 
@@ -172,7 +180,7 @@ struct ModelsEngines: View {
             }
             .frame(width: 120, alignment: .trailing)
         }
-        .padding(.horizontal, 16).frame(height: 46)
+        .frame(height: 46)
     }
 
     var addSheet: some View {
@@ -193,16 +201,32 @@ struct ModelsEngines: View {
     // MARK: the log
 
     var runtimeOutput: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Runtime output").font(.system(size: 13, weight: .semibold))
-                Text("What llama.cpp printed while loading and running \(model.server?.model.displayName ?? "the last model"). Kept to the newest 1 MB per model.")
-                    .font(.system(size: 12)).foregroundStyle(Brand.muted)
-            }
-            Spacer()
+        EngineCard(title: "Engine output", note: "What the engine printed while loading and running \(model.server?.model.displayName ?? "the last model").") {
             QuietButton(title: ModelsWords.openLog) { model.openModelLog() }
+        } content: { EmptyView() }
+    }
+}
+
+/// A part of the page: its name, what it is, what stands beside that, and what is in it.
+struct EngineCard<Right: View, Content: View>: View {
+    let title: String
+    let note: String
+    @ViewBuilder let right: () -> Right
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(Brand.display(15, weight: .bold)).foregroundStyle(Brand.ink).accessibilityAddTraits(.isHeader)
+                    Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                right()
+            }
+            content()
         }
-        .padding(16)
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.seam, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .padding(.horizontal, 24).padding(.vertical, 20)
+        .modelsCard()
     }
 }

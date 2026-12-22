@@ -68,6 +68,7 @@ ModelRow row_for(const Controller& controller, const LocalModel& model, const mo
         const model_card::Fits fits = model_card::fits(controller.profile_under(model, {}, own.memory), own.free_for(model.path));
         row.fit = fits.text;
         row.tone = fits.tone;
+        row.context = fits.context;
     }
     row.size = models_view::gb_text(static_cast<double>(model.bytes));
     return row;

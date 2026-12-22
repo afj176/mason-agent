@@ -115,6 +115,24 @@ internal sealed partial class Interactive
         DownloadsSection();
     }
 
+    /// <summary>The Files and Engine panels in two lines; a disk that is nearly full or an unused graphics chip is said in amber.</summary>
+    async Task PanelLines()
+    {
+        var (rows, reading) = await FileRows(); var shown = rows.Where(r => r.Model.Role != AgentRole.Projector).ToArray(); var server = Library().LlamaServer;
+        void Say(string text, string warn, string command)
+        {
+            int room = Math.Max(1, 58 - text.Length - (warn.Length > 0 ? warn.Length + 3 : 0));
+            Term.Line("  " + text + (warn.Length > 0 ? " · " + Term.Paint(Term.Yellow, warn) : "") + new string(' ', room) + Term.Paint(Term.Dim, command));
+        }
+        var disk = ModelPanels.DiskOf(Downloads().Folder, SavedDownloads(), shown.Where(r => r.Model.Launchable && r.Cant == null).Select(r => r.Model.Bytes));
+        string files = "Files · " + (shown.Length == 0 ? "No models yet" : ModelsPage.Count(shown.Length, shown.Sum(r => r.Model.Bytes)));
+        Term.Line(); Say(disk.Low || disk.Foot.Length == 0 ? files : files + " · " + disk.Foot, disk.Title, "/models library");
+        bool installed = File.Exists(server); var have = installed ? await LlamaRuntime.Inspect(server, CancellationToken.None) : null; var check = LlamaRuntime.LoadCheck(host);
+        var notice = LlamaRuntime.Notice(have, check); var problem = installed ? ModelsCard.Problem(reading.Sample, null, Mason.Code.ContextSizes.CodingFloor()) : null;
+        bool current = notice == null && LlamaRuntime.IsManaged(server) && check.Build is { } latest && have?.Build >= latest && check.Backend == LlamaRuntime.BackendKey(server);
+        Say("Engine · " + ModelPanels.EngineLine(installed, have?.Build, have?.Backend, problem == null ? notice?.New : null, problem == null && current), problem?.Title ?? "", "/models runtime");
+    }
+
     static IEnumerable<T> ModelPage<T>(T[] items, int page, int size)
     {
         int pages = Math.Max(1, (items.Length + size - 1) / size);

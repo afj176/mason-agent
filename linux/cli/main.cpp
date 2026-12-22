@@ -35,6 +35,7 @@
 #include "bundles.hpp"
 #include "models.hpp"
 #include "model_card.hpp"
+#include "model_panels.hpp"
 #include "model_memory.hpp"
 #include "catalogue.hpp"
 #include "access.hpp"
@@ -2865,7 +2866,7 @@ private:
                 if (verb == "picks" && !argument.empty() && argument != "smallest") throw Error("Use /models picks [smallest] --page NUMBER.");
             }
         }
-        if (verb.empty()) { overview(); library("", 1); }
+        if (verb.empty()) { overview(); library("", 1); files_and_engine(); }
         else if (verb == "list") list_models();
         else if (verb == "all") list_models(true);
         else if (verb == "picks") {
@@ -3166,6 +3167,23 @@ private:
         }
         if (rows.empty()) term::line(paint(term::dim, images ? "  No model on this computer says it reads images. /models search finds one." : "  No models on this computer yet. /models picks suggests one, /models folders add PATH looks in a folder."));
         else term::line(paint(term::dim, "  /models start NUMBER · /models info NUMBER · /models test NUMBER"));
+    }
+
+    /// The end of `/models`: where the files and the engine stand, in the words of the app's two panels.
+    void files_and_engine() {
+        const std::set<std::string> companions = companion_files(listed_);
+        std::vector<model_panels::Job> jobs;
+        for (const UnfinishedDownload& item : downloads::unfinished(store_.home())) jobs.push_back(model_panels::job_of(item));
+        const std::string runtime = llama::find();
+        const llama::CheckState checked = llama::load_check(data_home());
+        const auto line = [](const model_panels::Line& said, const char* command) {
+            const std::string plain = "  " + said.start + (said.end.empty() ? "" : " · " + said.end);
+            const std::string gap(utf8_length(plain) < 60 ? 62 - utf8_length(plain) : 2, ' ');
+            term::line("  " + said.start + (said.end.empty() ? "" : " · " + paint(said.warn ? term::yellow : "", said.end)) + gap + paint(term::dim, command));
+        };
+        term::line();
+        line(model_panels::files_summary(model_panels::held(listed_, companions), model_panels::disk(model_panels::free_bytes(), jobs, model_panels::runnable_sizes(listed_, companions))), "/models library");
+        line(model_panels::engine_summary(runtime, llama::update_for(runtime, checked), checked.checked_at, model_card::engine_notice(memory_, false)), "/models runtime");
     }
 
     /// `/models connections`: the model servers running on this computer, by address. `add URL [MODEL]` adds one and

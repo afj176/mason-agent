@@ -65,7 +65,7 @@ public static class ModelsPage
         : (bytes / 1048576d).ToString("0", CultureInfo.InvariantCulture) + " MB";
     public static string Gb(double gib) => gib.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
 
-    // ---- downloads (Files and folders, /models) ----------------------------------------------------------------
+    // ---- downloads (the Files tab, /models) ----------------------------------------------------------------
 
     /// <summary>The strip's progress words: "3.1 of 7.4 GB · 38 MB/s · 2 min left" while bytes arrive,
     /// "3.1 of 7.4 GB · Paused" when stopped. Same words in the app and the CLI.</summary>
@@ -321,8 +321,6 @@ public static class ModelsPage
     /// <summary>Under the table: vision files load with a model and are not models of their own. Empty when there are none.</summary>
     public static string VisionFiles(int files, long bytes) => files == 0 ? "" : files == 1 ? "1 vision file loads with its model, " + Size(bytes) + "."
         : Plural(files, "vision file") + " load with their models, " + Size(bytes) + " together.";
-    /// <summary>The Files and folders link: "7 models · 96.2 GB in 2 folders".</summary>
-    public static string LibraryLine(int models, long bytes, int folders) => models == 0 ? "No models yet" : Count(models, bytes) + " in " + Plural(folders, "folder");
     /// <summary>"Checked just now", "Checked 2 minutes ago", "Checked at 14:05", "Not checked yet".</summary>
     public static string Checked(DateTimeOffset? at, DateTimeOffset now) => at is not { } t ? "Not checked yet" : (now - t).TotalMinutes is var m && m < 1 ? "Checked just now"
         : m < 60 ? "Checked " + Plural((int)m, "minute") + " ago" : $"Checked at {t.ToLocalTime():t}";

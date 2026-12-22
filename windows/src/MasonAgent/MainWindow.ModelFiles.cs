@@ -7,7 +7,7 @@ using Mason.Code;
 namespace Mason;
 
 /// <summary>
-/// Files and folders (docs/design/models-page.md): the folders Mason looks in on the left, downloads and every file it
+/// The Files tab (docs/design/models-page.md): the folders Mason looks in on the left, downloads and every file it
 /// found on the right, a model's details, and the coding test. Files Mason can't run stay in the list and say why.
 /// </summary>
 public sealed partial class MainWindow
@@ -37,15 +37,16 @@ public sealed partial class MainWindow
         return ListedFiles().Where(m => !known.Contains(m) && common.Any(c => Under(m.Path, c.Path))).ToArray();
     }
 
-    FrameworkElement FilesHead()
+    /// <summary>Filter and Add folder, beside the tabs.</summary>
+    FrameworkElement FilesTools()
     {
-        var filter = new TextBox { PlaceholderText = "Filter", Text = filesFilter, Width = 240, Height = 32, MinHeight = 32, FontSize = 13, CornerRadius = new CornerRadius(6), Padding = new Thickness(35, 5, 8, 0) };
+        var filter = new TextBox { PlaceholderText = "Filter", Text = filesFilter, Width = 200, Height = 32, MinHeight = 32, FontSize = 13, CornerRadius = new CornerRadius(6), Padding = new Thickness(35, 5, 8, 0) };
         Painted(filter, (b, dark) => b.BorderBrush = InkBrush(Ink.Line, dark)); Accessible(filter, "Filter models"); filter.TextChanged += (_, _) => { filesFilter = filter.Text.Trim(); ShowModels(); };
         var glass = Sign("", 12, Ink.Muted); glass.HorizontalAlignment = HorizontalAlignment.Left; glass.Margin = new Thickness(12, 0, 0, 0); glass.IsHitTestVisible = false;
         var box = new Grid(); box.Children.Add(filter); box.Children.Add(glass);
         var add = Act("Add folder", () => { }, false, 32); add.FontSize = 13; add.Content = Across(8, Sign("", 11, Ink.Text), Txt("Add folder", 13, strong: true));
         add.Click += async (_, _) => { if (await AddModelFolder() is { } path) { filesFolder = path; ModelsChanged?.Invoke(); } };
-        return Columns("* auto auto", 12, Crumb("Files and folders"), box, add);
+        return Across(10, box, add);
     }
 
     FrameworkElement FilesPage()
@@ -78,7 +79,8 @@ public sealed partial class MainWindow
         var check = Across(10, Txt(modelScan != null ? "Checking your folders…" : ModelsPage.Checked(lastScan, DateTimeOffset.Now), 12, Ink.Faint), modelScan != null ? Link("Cancel", () => modelScan?.Cancel(), 13) : Link("Check again", () => _ = ScanModels(), 13));
         var below = Down(20, downloads, look, check); below.Margin = new Thickness(12, 18, 12, 0);
         if (scanProblem.Length > 0) { var problem = Wrapped(scanProblem, 12, Ink.Warn); if (scanDetails.Length > 0) ToolTipService.SetToolTip(problem, scanDetails); below.Children.Add(problem); }
-        side.Children.Add(below);
+        // Without room for two columns: the folders, what is in them, then where to look.
+        if (!ToolsUnder) side.Children.Add(below);
 
         // The chosen folder: what is in it, what can be done with it, downloads, then every file.
         var main = Down(0);
@@ -110,7 +112,7 @@ public sealed partial class MainWindow
         if (rows.Length > 0 && filesFilter.Length == 0 && beside.Length > 0) main.Children.Add(Padded(Wrapped(ModelsPage.VisionFiles(beside.Length, beside.Sum(m => m.Bytes)), 12), 10, 12));
         if (rows.Length == 0) main.Children.Add(Padded(Txt(modelScan != null && all.Length == 0 ? "Looking for models…" : filesFilter.Length > 0 ? "No models match that." : open == null ? "No models yet. Add a folder, or find one on the Models page." : "No models in this folder.", 13, Ink.Muted), 10, 16));
 
-        return Top(Columns("276 *", 28, side, main));
+        return ToolsUnder ? Down(20, side, main, below) : Top(Columns("276 *", 28, side, main));
     }
     bool Matched(string text) => filesFilter.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(w => text.Contains(w, StringComparison.OrdinalIgnoreCase));
     static string FreeSpace(string folder)
@@ -133,20 +135,16 @@ public sealed partial class MainWindow
         var actions = Across(8);
         foreach (var action in ModelsPage.DownloadActions(job.State))
         {
-            var button = Act(action, () =>
-            {
-                if (modelDownloads == null) return;
-                try { if (action is "Resume" or "Retry") modelDownloads.Resume(job.Id); else modelDownloads.Pause(job.Id, action == "Cancel"); }
-                catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { status.Text = e.Message; }
-                ModelsChanged?.Invoke();
-            });
+            var button = Act(action, () => DownloadAction(job.Id, action));
             Accessible(button, action + " " + job.Name); button.IsEnabled = job.State != "Pausing"; actions.Children.Add(button);
         }
         bool failed = job.State == "Needs attention";
         var name = System.Text.RegularExpressions.Regex.Replace(job.Name, "(?i)-GGUF$", "");
-        var words = Down(5, Across(8, Txt(name, 13, strong: true), Txt(QuickSetup.Quant(job.Variant), 12, Ink.Muted, mono: true), Txt(ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond), 12, failed ? Ink.Warn : Ink.Muted)), Meter(job.Percent / 100, failed ? Ink.Warn : Ink.Accent, 4));
+        var title = Txt(name, 13, strong: true); var quant = Txt(QuickSetup.Quant(job.Variant), 12, Ink.Muted, mono: true); var bar = Meter(job.Percent / 100, failed ? Ink.Warn : Ink.Accent, 4);
+        var far = Txt(ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond), 12, failed ? Ink.Warn : Ink.Muted);
+        var words = ToolsUnder ? Down(6, Columns("auto *", 8, title, quant), bar, far) : Down(7, Columns("auto * auto", 8, title, quant, far), bar);
         if (failed) words.Children.Add(Txt(job.Detail, 12, Ink.Muted));
-        var row = Panel(Columns("* auto", 16, words, actions), new Thickness(12, 10, 12, 10), 10); row.Margin = new Thickness(0, 12, 0, 0); return row;
+        var row = Panel(Columns("auto * auto", 14, Pose(PoseDownloading, 40, "downloading"), words, actions), new Thickness(14, 10, 14, 10), 12); row.Margin = new Thickness(0, 12, 0, 0); row.Tag = job.Id; return row;
     }
 
     Border FileRow(LocalModel m, string widths)
@@ -159,8 +157,9 @@ public sealed partial class MainWindow
 
         var more = new Button { Content = Sign("", 12, Ink.Muted), Style = Token("SubtleButtonStyle"), Padding = new Thickness(8, 5, 8, 5), HorizontalAlignment = HorizontalAlignment.Right }; Accessible(more, "More for " + name + " " + ModelLadder.QuantLabel(m));
         var menu = new MenuFlyout(); menu.Opening += (_, _) => openMenus++; menu.Closed += (_, _) => { openMenus--; ShowModels(); };
-        void Entry(string text, Action go, bool on = true) { var entry = new MenuFlyoutItem { Text = text, IsEnabled = on }; entry.Click += (_, _) => go(); menu.Items.Add(entry); }
-        Entry("Run coding test", () => _ = CodingTest(m), codes && cant == null && testRunning == null && modelLoad == null);
+        MenuFlyoutItem Entry(string text, Action go) { var entry = new MenuFlyoutItem { Text = text }; entry.Click += (_, _) => go(); menu.Items.Add(entry); return entry; }
+        // The row can stay on screen while a test or a load starts, so this is asked when the menu opens.
+        var test = Entry("Run coding test", () => _ = CodingTest(m)); menu.Opening += (_, _) => test.IsEnabled = codes && cant == null && testRunning == null && modelLoad == null;
         Entry("Details", () => _ = ModelDetails(m));
         Entry("Show in folder", () => ShowFolder(m.Path, select: true));
         Entry("Delete", () => _ = DeleteModel(m));
@@ -181,7 +180,7 @@ public sealed partial class MainWindow
                 Across(8, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn, 7), Txt(fit, 13, Ink.Muted)),
                 Txt(about == null ? "" : ModelsCard.TestCell(codes, RecordOf(m)?.Jobs.Test), 13, Ink.Muted), size);
         }
-        return Rule(cells, new Thickness(10, 0, 10, 0), 48);
+        var row = Rule(cells, new Thickness(10, 0, 10, 0), 48); row.Tag = m.Path; return row;
     }
 
     /// <summary>What the file says it can do, how it fits, Mason's record of it and where it is.</summary>

@@ -16,33 +16,9 @@ public sealed partial class MainWindow
 
     // ---- the head ---------------------------------------------------------------------------------------------------------
 
-    /// <summary>"Models", the two tabs and the computer's graphics.</summary>
-    FrameworkElement ModelsTabs(bool discover)
-    {
-        var title = Txt("Models", 22, strong: true); title.FontFamily = DisplayFont; title.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
-        AutomationProperties.SetHeadingLevel(title, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1);
-        Button Tab(string name, bool on, Action open)
-        {
-            var tab = new Button { Content = Txt(name, 13, on ? Ink.Text : Ink.Muted, strong: true), Height = 30, MinHeight = 30, Padding = new Thickness(17, 0, 17, 0), CornerRadius = new CornerRadius(6), Style = Token("SubtleButtonStyle") };
-            tab.Click += (_, _) => open(); Accessible(tab, name); AutomationProperties.SetItemStatus(tab, on ? "Selected" : "");
-            return on ? Painted(tab, (b, dark) => { b.Background = InkBrush(Ink.Paper, dark); b.BorderBrush = InkBrush(Ink.Line, dark); b.BorderThickness = new Thickness(1); }) : tab;
-        }
-        var tabs = Painted(new Border { Child = Across(2, Tab("In use", !discover, () => OpenModels(ModelsView.Card)), Tab("Discover", discover, () => OpenDiscover())), Padding = new Thickness(3), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1) },
-            (b, dark) => { b.Background = InkBrush(Ink.Card, dark); b.BorderBrush = InkBrush(Ink.Line, dark); });
-        modelsChip = Txt(GraphicsLine(), 13, Ink.Muted); var chip = Across(8, Sign("\uE950", 15, Ink.Muted), modelsChip); chip.Visibility = modelsChip.Text.Length > 0 && DiscoverRoom > 0 ? Visibility.Visible : Visibility.Collapsed;
-        return Columns("auto auto * auto", 20, title, tabs, new Grid(), chip);
-    }
-    TextBlock? modelsChip;
-    string GraphicsLine() => ModelsCard.CardName(gpuSample) is { Length: > 0 } name ? name + (ModelsCard.TotalGiB(gpuSample) is > 0 and var total ? $", {total:0} GB {(ModelsCard.Shared(gpuSample) ? "shared" : "graphics")} memory" : "") : "";
-    void FreshenHead()
-    {
-        if (modelsChip == null) return; var line = GraphicsLine(); if (modelsChip.Text != line) modelsChip.Text = line;
-        if (modelsChip.Parent is FrameworkElement chip) chip.Visibility = line.Length > 0 && DiscoverRoom > 0 ? Visibility.Visible : Visibility.Collapsed;
-    }
-
     FrameworkElement DiscoverHead()
     {
-        if (discoverAt.Step is DiscoverStep.Home or DiscoverStep.Search) return discoverSearchHead ??= Down(18, ModelsTabs(true), SearchBox());
+        if (discoverAt.Step is DiscoverStep.Home or DiscoverStep.Search) return discoverSearchHead ??= SearchBox();
         string back = discoverBack.TryPeek(out var last) ? last.Spot.Step switch
         {
             DiscoverStep.Model => ModelOf(last.Spot.Id) is { } m ? Discover.Title(m.Id) : "Discover", DiscoverStep.Compare => "Compare", DiscoverStep.Made => MadeTitle(last.Spot.Kind), _ => "Discover"
@@ -180,7 +156,7 @@ public sealed partial class MainWindow
         {
             if (discoverProblem.Length > 0 && !discoverReading)
             {
-                var again = Bold("Try again", () => ReadDay(true), true); var files = Bold("Files and folders", () => OpenModels(ModelsView.Files));
+                var again = Bold("Try again", () => ReadDay(true), true); var files = Bold("Files", () => OpenModels(ModelsView.Files));
                 page.Children.Add(Panel(Down(8, Section(discoverProblem), Prose("Discover reads what is new from Hugging Face. Your own models still work.", 13, ink: Ink.Muted), Across(8, again, files)), new Thickness(24, 20, 24, 22)));
             }
             else page.Children.Add(Waiting());

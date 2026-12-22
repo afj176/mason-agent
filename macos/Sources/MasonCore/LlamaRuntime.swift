@@ -210,8 +210,8 @@ public enum LlamaRuntime {
     }
 
     /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder and returns
-    /// the llama-server path. Older builds stay where they are.
-    public static func install(_ release: Release, progress: @escaping (String) -> Void) async throws -> String {
+    /// the llama-server path. Older builds stay where they are. `work` gets each step with how far it is.
+    public static func install(_ release: Release, progress: @escaping (String) -> Void, work: @escaping (EngineWork) -> Void = { _ in }) async throws -> String {
         if let path = installed(for: release) { return path }
         try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)
         let staging = managedFolder.appendingPathComponent(".\(release.tag).partial-" + UUID().uuidString.prefix(8).lowercased())
@@ -220,11 +220,13 @@ public enum LlamaRuntime {
         let archive = staging.appendingPathComponent(release.asset)
         let digest = try await Downloader(allowedHosts: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]).download(release.url, to: archive, expectedBytes: release.size) { done, total in
             progress("Downloading \(release.asset) · \(ByteText.size(done)) of \(ByteText.size(total))")
+            work(EngineWork("Downloading llama.cpp \(release.tag)", fraction: total > 0 ? Double(done) / Double(total) : nil))
         }
         if let expected = release.sha256, expected.lowercased() != digest { throw MasonError("\(release.asset) didn't match the published file, so it was discarded.") }
         let unpacked = staging.appendingPathComponent("build")
         try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
         progress("Unpacking \(release.asset)")
+        work(EngineWork("Unpacking llama.cpp \(release.tag)", fraction: 1))
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         unzip.arguments = ["-xzf", archive.path, "-C", unpacked.path]

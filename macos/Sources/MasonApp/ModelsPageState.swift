@@ -6,7 +6,7 @@ import MasonCore
 // decided in MasonCore (ModelCard.swift, ModelRows.swift, ModelsPage.swift); this file holds what the page remembers
 // while the app is open and starts the work.
 
-/// The page's two tabs, In use and Discover, and the two pages the links under the card open.
+/// The page's four tabs: In use, Discover, Files and Engine.
 enum ModelsPlace { case card, discover, files, engine }
 
 /// A coding test that is running: which model and what it is doing.
@@ -44,6 +44,13 @@ struct FailedDownload: Identifiable {
     let problem: String
     let received: Int64
     var id: String { download.repository.id + "/" + download.build.file }
+}
+
+/// The disk new downloads go to: its free bytes, and the bytes that were still to come at that moment. The two are read
+/// together, so what is left stays the same while a download moves.
+struct DiskReading: Equatable {
+    var free: Int64?
+    var coming: Int64 = 0
 }
 
 /// A model on Hugging Face shown on the card before it is downloaded.
@@ -95,9 +102,10 @@ final class ModelsPage: ObservableObject {
     @Published var hubProblem: String?
     var candidates: [PickCandidate] = []
 
-    // Files and folders
+    // Files
     @Published var folders: [LibraryFolder] = []
     @Published var places = LibraryPlaces()
+    @Published var disk = DiskReading()
     /// The chosen row on the left: a folder's path, or "" for All models.
     @Published var folder = ""
     @Published var filterText = ""
@@ -123,7 +131,19 @@ final class ModelsPage: ObservableObject {
     // The engine
     @Published var connections: [ConnectionRow] = []
     @Published var connectionsRead = false
+    @Published var connectionsBusy = false
+    /// The servers the user added on other computers were asked too, which only the Engine tab does.
+    var connectionsAll = false
     @Published var runtimeBuild: String?
+    /// The llama-server is one the user chose.
+    @Published var ownRuntime = false
+    /// When Mason last looked for a newer llama.cpp.
+    @Published var engineChecked: Date?
+    /// The llama.cpp install that is under way.
+    @Published var engineWork: EngineWork?
+    /// The Python that runs Transformers models.
+    @Published var python: String?
+    @Published var pythonRead = false
 
     func show(_ place: ModelsPlace) { self.place = place; picking = false }
 
@@ -316,6 +336,7 @@ extension AppModel {
     func followMemory() async {
         while !Task.isCancelled {
             refreshRows()
+            refreshDisk()
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
     }
@@ -409,7 +430,7 @@ extension AppModel {
 
     func cancelCodingTest() { modelsPage.testTask?.cancel() }
 
-    // MARK: files and folders
+    // MARK: files
 
     /// Check again: scans the folders and says what changed since the last look.
     func lookAgain() {
@@ -427,11 +448,28 @@ extension AppModel {
         page.lastScan = Date()
         page.last = Preferences.load().lastModelPath
         showDownloaded()
-        page.places = LibraryPlaces.load(home: dataHome)
-        page.folders = LibraryFolder.list(localModels, places: page.places)
+        readFolders()
+        refreshDisk()
         if !page.folders.contains(where: { $0.id == page.folder }) { page.folder = "" }
         refreshRows()
         runWaitingTests()
+    }
+
+    /// The folders with what they hold.
+    func readFolders() {
+        modelsPage.places = LibraryPlaces.load(home: dataHome)
+        modelsPage.folders = LibraryFolder.list(localModels, places: modelsPage.places)
+    }
+
+    /// Reads the room on the disk downloads go to, off the main thread. Asked every few seconds while the page is open
+    /// and when a download starts or stops, never for each step of one.
+    func refreshDisk() {
+        let page = modelsPage
+        Task {
+            let free = await Task.detached { ModelLibrary.freeSpace(ModelLibrary.downloadFolder) }.value
+            let now = DiskReading(free: free, coming: DownloadJob.coming(downloadJobs))
+            if page.disk != now { page.disk = now }
+        }
     }
 
     /// Add folder, Stop looking here, the usual places and where downloads go. Files are never moved or copied.
@@ -455,20 +493,20 @@ extension AppModel {
     // MARK: downloads
 
     /// Get: downloads a build, with the file that reads its images first when it has one, and verifies each against its
-    /// published hash. The dropdown and Files and folders follow it. A paused download of the same file continues
+    /// published hash. The dropdown and Files follow it. A paused download of the same file continues
     /// where it stopped.
     func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?) {
         guard download == nil else { return }
         let files = [projector, build].compactMap { $0 }
         let started = Date()
         let running = RunningDownload(build: build, repository: repository, projector: projector)
-        let name = running.name, total = running.total
+        let total = running.total
         modelsPage.running = running
         modelsPage.stopKeeps = true
         modelsPage.failed.removeAll { $0.download.holds(build, of: repository.id) }
         // What was already here before this start does not count toward the speed.
         let already = files.reduce(Int64(0)) { $0 + PartialDownloads.received($1, repository: repository.id) }
-        download = DownloadState(title: name, fraction: total > 0 ? Double(already) / Double(total) : 0, detail: ModelsWords.downloadLine(done: already, total: total, bytesPerSecond: nil))
+        download = DownloadState(received: already, total: total)
         refreshPausedDownloads()
         modelsPage.downloadTask = Task {
             do {
@@ -478,8 +516,7 @@ extension AppModel {
                     _ = try await Hub.download(file, from: repository) { [weak self] done, _ in
                         Task { @MainActor in
                             let all = offset + done, seconds = Date().timeIntervalSince(started)
-                            self?.download = DownloadState(title: name, fraction: total > 0 ? Double(all) / Double(total) : 0,
-                                                           detail: ModelsWords.downloadLine(done: all, total: total, bytesPerSecond: seconds > 1 && all > already ? Double(all - already) / seconds : nil))
+                            self?.download = DownloadState(received: all, total: total, bytesPerSecond: seconds > 1 && all > already ? Double(all - already) / seconds : nil)
                         }
                     }
                     before += file.bytes
@@ -563,16 +600,27 @@ extension AppModel {
         for failed in modelsPage.failed { skipped.formUnion(failed.download.targets.map(\.path)) }
         modelsPage.paused = PartialDownloads.list().filter { !skipped.contains($0.target.path) }
             .map { PausedDownload(download: $0.download, target: $0.target, received: $0.received) }
+        refreshDisk()
     }
 
     // MARK: the engine
 
-    func readConnections() {
-        let home = dataHome
+    /// Asks the servers for their models. The panel asks only the ones on this Mac and keeps what was known of the others.
+    func readConnections(onlyHere: Bool = false) {
+        let page = modelsPage, all = Connections.load(home: dataHome)
+        page.connectionsBusy = true
+        if !onlyHere { page.connectionsAll = true }
         Task {
-            self.modelsPage.connections = await ConnectionRow.read(added: Connections.load(home: home))
-            self.modelsPage.connectionsRead = true
+            let rows = await ConnectionRow.read(added: onlyHere ? all.filter { ConnectionRow.loopback($0) != nil } : all)
+            page.connections = onlyHere ? rows + page.connections.filter(\.remote) : rows
+            page.connectionsRead = true
+            page.connectionsBusy = false
         }
+    }
+
+    func readPython() async {
+        modelsPage.python = await Task.detached { TransformersRuntime.python() }.value
+        modelsPage.pythonRead = true
     }
 
     /// Add a server…: an address on this computer.

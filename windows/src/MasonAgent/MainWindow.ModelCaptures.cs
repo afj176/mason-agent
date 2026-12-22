@@ -33,7 +33,7 @@ public sealed partial class MainWindow
         void Scene(ServedModel[] loaded, Guid? used)
         {
             modelScan?.Cancel(); loadedPreview = loaded; libraryFiles = [.. files, reader]; setupDrafts.Clear(); cardPath = null; modelNote = null; filesFolder = null; filesFilter = ""; engineNote = "";
-            downloadsPreview = null; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null; testRunning = null;
+            downloadsPreview = null; engineWork = null; enginePart = null; serversFound = []; spacePreview = ((long)(27.5 * GiB), "C:"); llamaChecked = DateTimeOffset.Now; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null; testRunning = null;
             librarySettings = librarySettings with { Locations = [new("models", added, true)], IncludeCommon = true, LlamaServer = StandInServer() };
             llamaBuild = new(librarySettings.LlamaServer, 13019, "", new HashSet<string>(), "CUDA"); runtimeFacts = new(true, 13019, null, true, false, []); llamaCurrent = true; SetLlamaNotice(null);
             lastScan = DateTimeOffset.UtcNow.AddMinutes(-2); scanProblem = "";
@@ -87,6 +87,7 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-shared-fits", () => Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "vulkan", 0, true)));
         extraCaptures.Add(("models-shared-too-big", () => Halo("Example-Large-230B", "Q6_K", 140, 2.8, 2.1, 262144, "vulkan", 131072, true)));
         extraCaptures.Add(("models-engine-cannot", () => Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "cpu", 0, true)));
+        extraCaptures.Add(("models-engine-fix", () => { Halo("NemoChonk-Nano-95B-A7B-Preview", "Q8_K_XL", 54, 3.4, 1.1, 32768, "cpu", 0, true); OpenModels(ModelsView.Engine); }));
         extraCaptures.Add(("models-too-big-computer", () => Halo("Example-Huge-240B", "Q8_0", 243, 1, 3.1, 131072, "vulkan", 0, true)));
 
         // Discover shows the list in this data folder (discover-cache.json); without one it reads today's.
@@ -137,6 +138,13 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-alongside", () => { var s = Served(lfm, 32768); Show([s], s); cardPath = ocr.Path; setupDrafts[ocr.Path] = new(16384, true, new()); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-both", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); }));
         extraCaptures.Add(("models-both-other", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); cardPath = ocr.Path; ModelsChanged?.Invoke(); }));
+        // The Files and Engine panels (docs/design/mockups-files-engine).
+        LlamaNotice Newer() => new(13102, 13019, "CUDA", "b13102", new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b13102"), "cuda-12.4");
+        ModelDownload Glimmer(double got, string state = "Downloading") => new() { Repository = "maker/Muse-Glimmer-1.5-30B-GGUF", Variant = "Q5_K_L", Format = "GGUF", State = state, Files = [new("a", (long)(18.4 * GiB), "", true)], Received = (long)(got * GiB), BytesPerSecond = 58e6, LastByteAt = DateTimeOffset.UtcNow, Detail = state == "Needs attention" ? "The connection was lost." : "" };
+        extraCaptures.Add(("models-panels", () => { Show([], null); downloadsPreview = [Glimmer(9.6)]; SetLlamaNotice(Newer()); ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-panels-full", () => { Show([], null); spacePreview = ((long)(3.1 * GiB), "C:"); engineWork = "Downloading"; engineTitle = "Downloading llama.cpp b13102"; enginePart = .64; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-panels-none", () => { Show([], null); libraryFiles = []; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-panels-stopped", () => { Show([], null); downloadsPreview = [Glimmer(9.6, "Needs attention"), Glimmer(1, "Paused") with { Id = Guid.NewGuid() }]; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-files", () => Show([], null, ModelsView.Files)));
         extraCaptures.Add(("models-files-downloading", () =>
         {

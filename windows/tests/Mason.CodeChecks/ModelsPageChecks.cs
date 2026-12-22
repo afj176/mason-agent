@@ -128,8 +128,8 @@ internal static class ModelsPageChecks
         check(ModelsPage.Runs(record) == ("1 of 3 finished", true) && ModelsPage.Runs(null) == ("not used yet", false), "your runs: red when under half finished");
         var now = DateTimeOffset.UtcNow;
         check(ModelsPage.VisionFiles(0, 0) == "" && ModelsPage.VisionFiles(1, 100L << 20) == "1 vision file loads with its model, 100 MB." && ModelsPage.VisionFiles(2, 3L << 30) == "2 vision files load with their models, 3.0 GB together.", "vision files are counted in one line, not as models");
-        check(ModelsPage.LibraryLine(7, (long)(96.2 * ModelsPage.GiB), 2) == "7 models · 96.2 GB in 2 folders" && ModelsPage.LibraryLine(1, 1L << 30, 1) == "1 model · 1.0 GB in 1 folder" && ModelsPage.LibraryLine(0, 0, 1) == "No models yet", "the Files and folders line");
         check(ModelsPage.Checked(null, now) == "Not checked yet" && ModelsPage.Checked(now.AddMinutes(-2), now) == "Checked 2 minutes ago", "when the folders were last looked at: " + ModelsPage.Checked(now.AddMinutes(-2), now));
+        ModelPanelsChecks.Run(check);
         ModelsCardChecks.Run(area, check);
 
         // ---- the coding test: fixture, record, score --------------------------------------------------------------

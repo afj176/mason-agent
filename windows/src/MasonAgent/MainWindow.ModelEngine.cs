@@ -16,19 +16,10 @@ public sealed partial class MainWindow
     string engineNote = "";
     /// <summary>The install or setup in progress, in words; null when there is none.</summary>
     string? engineWork; CancellationTokenSource? engineCancel;
-    bool llamaCurrent;
+    bool llamaCurrent; DateTimeOffset? llamaChecked;
+    /// <summary>What a llama.cpp install is called and how far it is; null for work that can't say.</summary>
+    string engineTitle = ""; double? enginePart;
     (LocalAiClient.FoundServer Server, double Seconds)[]? serversFound; bool serversLooking;
-
-    /// <summary>The card's Engine link: "llama.cpp b13019 · CUDA · up to date".</summary>
-    string EngineLine()
-    {
-        if (engineWork != null) return engineWork;
-        if (!File.Exists(librarySettings.LlamaServer)) return "Not set up yet";
-        var parts = new List<string> { "llama.cpp" + (llamaBuild?.Build is { } b ? " b" + b : "") };
-        if (llamaBuild?.Backend is { Length: > 0 } backend) parts.Add(backend);
-        if (llamaNotice is { } newer) parts.Add($"b{newer.New} is out"); else if (llamaCurrent) parts.Add("up to date");
-        return string.Join(" · ", parts);
-    }
 
     FrameworkElement EnginePage()
     {
@@ -36,7 +27,15 @@ public sealed partial class MainWindow
         Button Do(string text, Action click, bool accent = false) { var b = Act(text, click, accent); b.IsEnabled = !busy; return b; }
         var page = Down(18);
         if (engineNote.Length > 0 && !busy) page.Children.Add(Wrapped(engineNote, 13, Ink.Muted));
+        // The tab says Fix: this is what.
+        if (GraphicsProblem() is { } problem) page.Children.Add(EngineProblem(problem));
         if (busy) page.Children.Add(Panel(Columns("auto * auto", 14, Pose(PoseDownloading, 46, "setting up"), Wrapped(engineWork!, 13, Ink.Text), Act("Cancel", () => engineCancel?.Cancel())), new Thickness(16, 10, 16, 10)));
+        else if (llamaNotice is { } update)
+        {
+            var title = Txt($"llama.cpp b{update.New} is out", 15, strong: true); title.FontFamily = DisplayFont; title.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
+            var get = Act("Update llama.cpp", () => _ = InstallLatestLlama(true), true, 32); get.FontSize = 13;
+            page.Children.Add(TintBox(Columns("* auto", 16, Down(4, title, Across(12, Txt($"You have b{update.Old}. A loaded model keeps using it until you reload it.", 13, Ink.Muted), Link("Release notes", () => _ = Windows.System.Launcher.LaunchUriAsync(update.Page), 13))), get), Ink.Accent, new Thickness(24, 16, 24, 16), 12, title.Text));
+        }
 
         // llama.cpp
         var llama = librarySettings.LlamaServer; bool installed = File.Exists(llama), managed = LlamaRuntime.IsManaged(llama);
@@ -45,14 +44,13 @@ public sealed partial class MainWindow
         var name = Down(3, Txt("llama.cpp", 14, strong: true), Txt(string.Join(" · ", new[] { llamaBuild?.Build is { } b ? "b" + b : "", installed ? llamaBuild?.Backend ?? "" : "", whose }.Where(s => s.Length > 0)), 12, Ink.Muted),
             Wrapped("Runs GGUF files." + (cant.Length == 0 ? "" : $" Can’t run {string.Join(", ", cant.Take(3))}{(cant.Length > 3 ? $" and {cant.Length - 3} more" : "")}."), 12, cant.Length > 0 ? Ink.Warn : Ink.Muted));
         var news = Down(3);
-        if (llamaNotice is { } n) { news.Children.Add(Txt($"b{n.New} is out", 12, Ink.Accent)); news.Children.Add(Link("Release notes", () => _ = Windows.System.Launcher.LaunchUriAsync(n.Page))); }
-        else if (llamaCurrent) news.Children.Add(Txt("Up to date", 12, Ink.Good));
+        if (installed && GraphicsProblem() == null) news.Children.Add(Across(6, Spot(Ink.Good, 7), Txt(llamaCurrent && llamaNotice == null ? "Up to date" : "Working", 12, Ink.Good)));
         var build = Columns("auto auto auto auto *", 6, Txt("Build for this PC:", 12, Ink.Muted), Txt(LlamaRuntime.BackendLabel(QuickSetup.Backend(gpuSample)), 12, strong: true), Txt((gpuSample?.Adapters.FirstOrDefault() ?? gpuSample?.Chip)?.Name is { } card ? "(" + EngineDevices.ShortName(card) + ")" : "", 12, Ink.Muted), Link("Other choices", () => { }));
         ((HyperlinkButton)build.Children[3]).Click += (sender, e) => OptionMenu(LlamaRuntime.Backends.Select(x => (LlamaRuntime.BackendLabel(x), "Download and use this build")).ToArray(), -1, i => _ = InstallLatestLlama(true, LlamaRuntime.Backends[i]), 300).ShowAt((FrameworkElement)sender);
         var inside = new ToggleSwitch { IsOn = librarySettings.EmbedGguf, OnContent = "", OffContent = "", MinWidth = 0, Width = 44, IsEnabled = libraryReadable && !busy }; Accessible(inside, "Run GGUF models inside Mason");
         inside.Toggled += async (_, _) => { try { SaveLibrary(librarySettings with { EmbedGguf = inside.IsOn }); ModelsChanged?.Invoke(); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { await Notice("Engine", e.Message); } };
         var embed = Columns("* 44", 12, Down(2, Txt("Run GGUF models inside Mason", 13), Txt(librarySettings.EmbedGguf ? "No separate server process for the first one. Used from the next load." : "Each model runs in its own process. Used from the next load.", 12, Ink.Muted)), inside);
-        var llamaRow = Rule(Down(12, Columns("* auto auto", 16, name, news, Across(8, Do("Choose my own…", () => _ = ChooseRuntime(0)), Do(installed ? "Update llama.cpp" : "Set up llama.cpp", () => _ = InstallLatestLlama(true), llamaNotice != null || !installed))), build, embed), new Thickness(0, 0, 0, 16));
+        var llamaRow = Rule(Down(12, Columns("* auto auto", 16, name, news, llamaNotice != null ? Do("Choose my own…", () => _ = ChooseRuntime(0)) : Across(8, Do("Choose my own…", () => _ = ChooseRuntime(0)), Do(installed ? "Update llama.cpp" : "Set up llama.cpp", () => _ = InstallLatestLlama(true), !installed))), build, embed), new Thickness(0, 0, 0, 16));
 
         bool python = File.Exists(librarySettings.Python), packed = File.Exists(librarySettings.QuantizedPython);
         FrameworkElement Other(string title, string what, bool ready, params Button[] buttons) => Columns("* auto auto", 16, Down(3, Txt(title, 14, strong: true), Wrapped(what, 12)), Across(6, Spot(ready ? Ink.Good : Ink.Bar, 7), Txt(ready ? "Ready" : "Not set up", 12, ready ? Ink.Good : Ink.Muted)), Across(8, buttons));
@@ -80,9 +78,9 @@ public sealed partial class MainWindow
             var edit = Act("Edit", () => { selectManagedAiConnection?.Invoke(p.Id); OpenModels(ModelsView.Connections); }); Accessible(edit, "Edit " + p.DisplayName);
             Server(p.DisplayName, (Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var u) ? u.Authority : p.Endpoint) + (p.Model.Length > 0 ? " · " + p.Model : ""), used ? "In use" : "Saved", used, Across(8, edit, use));
         }
-        if (rows.Children.Count == 0) rows.Children.Add(Txt(serversLooking ? "Looking for model servers on this PC…" : "No other model servers found on this PC.", 13, Ink.Muted));
-        var more = Across(8, Act("Look again", () => { serversFound = null; _ = DetectServers(); }), Act("Add a server…", () => OpenModels(ModelsView.Connections))); more.Margin = new Thickness(0, 12, 0, 0);
-        page.Children.Add(Section("Connections", "Model servers Mason can use but doesn’t start or stop", rows, more));
+        bool none = rows.Children.Count == 0; if (none) rows.Children.Add(Txt(serversLooking ? "Looking for model servers on this PC…" : "No other model servers found on this PC.", 13, Ink.Muted));
+        var more = Across(8, Act("Look again", () => { serversFound = null; _ = DetectServers(); }), Act("Add a server…", () => OpenModels(ModelsView.Connections))); if (!none) more.Margin = new Thickness(0, 12, 0, 0);
+        page.Children.Add(Section("Connections", "Model servers Mason can use but doesn’t start or stop", none ? [Columns("* auto", 12, rows, more)] : [rows, more]));
 
         var log = ModelInUseNow()?.Log is { Length: > 0 } running && File.Exists(running) ? running : NewestLog();
         var openLog = Act("Open log", () => { if (log != null) try { Process.Start(new ProcessStartInfo(log) { UseShellExecute = true }); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { status.Text = e.Message; } }); openLog.IsEnabled = log != null;
@@ -166,11 +164,11 @@ public sealed partial class MainWindow
     /// <summary>One install or setup at a time, with its progress and Cancel on the page. Returns whether it worked.</summary>
     async Task<bool> EngineWork(string start, Func<CancellationToken, Task<string>> work)
     {
-        using var ct = new CancellationTokenSource(); engineCancel = ct; engineWork = start; engineNote = ""; ModelsChanged?.Invoke();
+        using var ct = new CancellationTokenSource(); engineCancel = ct; engineWork = start; engineTitle = start.TrimEnd('…'); enginePart = null; engineNote = ""; ModelsChanged?.Invoke();
         try { engineNote = await work(ct.Token); return true; }
         catch (OperationCanceledException) { engineNote = "Cancelled. What you had is unchanged."; return false; }
         catch (Exception e) { engineNote = "That didn’t work: " + e.Message + " What you had is unchanged."; return false; }
-        finally { engineWork = null; engineCancel = null; ModelsChanged?.Invoke(); }
+        finally { engineWork = null; engineCancel = null; enginePart = null; ModelsChanged?.Invoke(); }
     }
 
     // ---- llama.cpp updates --------------------------------------------------------------------------------------------
@@ -183,7 +181,7 @@ public sealed partial class MainWindow
         try
         {
             var check = await Task.Run(() => LlamaRuntime.CheckDaily(Store.Root, server, force, CancellationToken.None));
-            SetLlamaNotice(LlamaRuntime.Notice(llamaBuild, check));
+            SetLlamaNotice(LlamaRuntime.Notice(llamaBuild, check)); llamaChecked = LlamaRuntime.IsManaged(server) ? check.Checked : null;
             llamaCurrent = llamaNotice == null && LlamaRuntime.IsManaged(server) && check.Build is { } latest && llamaBuild?.Build >= latest && check.Backend == LlamaRuntime.BackendKey(server);
             ModelsChanged?.Invoke();
         }
@@ -205,7 +203,7 @@ public sealed partial class MainWindow
         bool worked = await EngineWork($"Downloading llama.cpp {release.Tag}…", async ct =>
         {
             using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)), ct);
+            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)), ct, part => DispatcherQueue.TryEnqueue(() => { if (engineWork != null) enginePart = part; }));
             SaveLibrary(librarySettings with { LlamaServer = path }, 0); await RefreshRuntimeFacts();
             return $"Installed llama.cpp {release.Tag}. It is used from the next load.";
         });

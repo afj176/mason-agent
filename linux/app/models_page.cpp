@@ -18,7 +18,6 @@ void soon(std::function<void()> work) { Glib::signal_idle().connect_once(std::mo
 
 // The pages' own styles, over the theme family's colours: they follow light, dark and every family.
 const char* const kCss = R"css(
-.mp-h1 { font-size: 20px; font-weight: 700; }
 .mp-h2 { font-size: 15px; font-weight: 700; }
 .mp-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; }
 .mp-model-card { padding: 20px 24px; }
@@ -27,6 +26,12 @@ const char* const kCss = R"css(
 .mp-note, .mp-small-text { font-size: 12px; }
 .mp-note, .mp-muted { color: @mason_muted; }
 .mp-notice { padding: 12px 14px; border: 1px solid alpha(@mason_fit_tight, 0.4); border-radius: 8px; background: alpha(@mason_fit_tight, 0.07); }
+.mp-notice.mp-new { border-color: alpha(@accent_bg_color, 0.45); background: alpha(@accent_bg_color, 0.1); }
+.mp-notice.mp-wide { padding: 17px 24px; border-radius: 12px; }
+.mp-panel { padding: 16px 18px 14px 18px; }
+.mp-download { padding: 10px 14px; font-size: 13px; }
+.mp-foot { padding-top: 12px; border-top: 1px solid @mason_seam; }
+.mp-13 { font-size: 13px; }
 .mp-state { font-size: 12px; font-weight: 600; color: @mason_muted; }
 .mp-mono { font-family: monospace; font-size: 12px; }
 .mp-good { color: @mason_fit_good; }
@@ -62,27 +67,30 @@ button.mp-button { min-height: 28px; padding: 0 13px; font-size: 13px; font-weig
 button.mp-button:not(.suggested-action):not(.destructive-action) { border: 1px solid @mason_seam; background: mix(@card_bg_color, @view_fg_color, 0.05); }
 button.mp-button:not(.suggested-action):not(.destructive-action):hover { background: mix(@card_bg_color, @view_fg_color, 0.1); }
 button.mp-button.suggested-action { font-weight: 600; }
+menubutton.mp-menu > button { min-height: 34px; padding: 0 13px; font-size: 13px; font-weight: 400; border-radius: 6px; box-shadow: none; border: 1px solid @mason_seam; background: mix(@card_bg_color, @view_fg_color, 0.05); }
+menubutton.mp-menu > button:hover { background: mix(@card_bg_color, @view_fg_color, 0.1); }
 button.mp-small-button { min-height: 26px; padding: 0 11px; font-size: 12px; }
 button.mp-link, menubutton.mp-link > button { background: none; box-shadow: none; color: @accent_color; padding: 0; min-height: 0; min-width: 0; font-size: 12px; font-weight: 400; }
 button.mp-link.mp-link-13 { font-size: 13px; }
 button.mp-link:disabled { color: @mason_muted; }
-.mp-go { padding: 12px 16px; border: 1px solid @mason_seam; border-radius: 10px; background: transparent; box-shadow: none; font-weight: 400; font-size: 13px; min-height: 0; }
-.mp-go:hover { background: alpha(@view_fg_color, 0.04); }
-button.mp-back { background: none; box-shadow: none; padding: 0 4px; min-height: 28px; color: @mason_muted; }
-button.mp-back:hover { color: @window_fg_color; }
 .mp-folder { padding: 8px 12px; border-radius: 8px; background: transparent; box-shadow: none; font-weight: 400; font-size: 13px; min-height: 0; }
 .mp-folder:hover { background: alpha(@view_fg_color, 0.04); }
 .mp-table-head { padding: 0 10px; min-height: 33px; border-bottom: 1px solid @mason_seam; font-size: 12px; font-weight: 600; color: @mason_muted; }
 .mp-table-row { padding: 0 10px; min-height: 47px; border-bottom: 1px solid @mason_seam; font-size: 13px; }
 menubutton.mp-more > button { min-height: 28px; min-width: 28px; padding: 0; border-radius: 6px; background: transparent; box-shadow: none; }
 menubutton.mp-more > button:hover { background: alpha(@view_fg_color, 0.07); }
-.mp-row { min-height: 46px; padding: 0 16px; border-bottom: 1px solid alpha(@mason_seam, 0.7); }
-.mp-row-last { border-bottom: none; }
-.mp-cell-line { border-bottom: 1px solid alpha(@mason_seam, 0.7); }
-.mp-subrow { padding: 10px 18px; border-bottom: 1px solid alpha(@mason_seam, 0.7); background: alpha(@view_fg_color, 0.02); }
-.mp-pad { padding: 14px 18px; }
+.mp-rule { min-height: 1px; background: @mason_seam; }
 .image-card { padding: 16px 18px; }
 )css";
+
+/// A column as wide as the card, in the middle.
+Gtk::Widget* card_column(Gtk::Box& column) {
+    GtkWidget* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 880);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 880);
+    adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(column.gobj()));
+    return Glib::wrap(clamp);
+}
 
 }  // namespace
 
@@ -168,36 +176,44 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
     stack_.set_vexpand(true);
     stack_.set_transition_type(Gtk::StackTransitionType::NONE);
     append(stack_);
-    auto page = [this](const std::string& name, bool narrow, int widest = 928) {
+    // Every page is as wide as Discover, so the tabs stay where they are.
+    auto page = [this](const std::string& name) {
         auto* body = column(18);
         body->set_margin_top(22);
         body->set_margin_bottom(22);
         auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-        scroll->set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
-        body->set_margin_start(narrow ? 24 : 32);
-        body->set_margin_end(narrow ? 24 : 32);
-        if (narrow) {
-            GtkWidget* clamp = adw_clamp_new();
-            adw_clamp_set_maximum_size(ADW_CLAMP(clamp), widest);
-            adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), widest);
-            adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(body->gobj()));
-            scroll->set_child(*Glib::wrap(clamp));
-        } else {
-            scroll->set_child(*body);
-        }
+        // News on a tab never makes the window wider, and a window too narrow for the table of files scrolls.
+        scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::AUTOMATIC);
+        body->set_margin_start(24);
+        body->set_margin_end(24);
+        GtkWidget* clamp = adw_clamp_new();
+        adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 1164);
+        adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 1164);
+        adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(body->gobj()));
+        scroll->set_child(*Glib::wrap(clamp));
+        scroll->get_hadjustment()->signal_changed().connect([this, scroll] {
+            const int width = std::min(1116, static_cast<int>(scroll->get_hadjustment()->get_page_size()) - 48);
+            if (width > 0 && width != width_) soon([this, alive = alive_, width] { if (*alive) measured(width); });
+        });
         stack_.add(*scroll, name);
         return body;
     };
-    build_card(*page("card", true, 1164));
-    discover_ = Gtk::make_managed<DiscoverPage>(controller_, DiscoverPage::Links{[this] { show_page("card"); }, [this] { show_page("files"); },
+    build_card(*page("card"));
+    discover_ = Gtk::make_managed<DiscoverPage>(controller_, DiscoverPage::Links{[this](const std::string& name) { show_page(name); },
                                                                                  [this](const std::string& path) {
                                                                                      show_page("card");
                                                                                      select(path);
                                                                                  },
                                                                                  [this](const std::string& heading, const std::string& body) { tell(heading, body); }});
     stack_.add(*discover_, "discover");
-    build_files(*page("files", false));
-    engine_body_ = page("engine", true);
+    build_files(*page("files"));
+    {
+        // The tabs, then a column as wide as the card.
+        Gtk::Box* body = page("engine");
+        body->append(*(tabs_["engine"] = Gtk::make_managed<ModelsTabs>(controller_, "engine", [this](const std::string& name) { show_page(name); })));
+        engine_body_ = column(14);
+        body->append(*card_column(*engine_body_));
+    }
     auto keys = Gtk::EventControllerKey::create();
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType) {
         if (key != GDK_KEY_Escape || page_ == "card") return false;
@@ -245,26 +261,20 @@ void ModelsPage::refresh() {
     if (page_ == "files") refresh_files();
     else if (page_ == "engine") refresh_engine();
     else if (page_ == "discover") discover_->refresh();
-    else refresh_card();
+    else {
+        refresh_card();
+        refresh_panels();
+    }
+    if (const auto tabs = tabs_.find(page_); tabs != tabs_.end()) tabs->second->refresh();
 }
 
-Gtk::Box* ModelsPage::breadcrumb(const std::string& name) {
-    auto* line = row(10);
-    auto* back = Gtk::make_managed<Gtk::Button>();
-    auto* words = row(6);
-    auto* arrow = Gtk::make_managed<Gtk::Image>();
-    arrow->set_from_icon_name("go-previous-symbolic");
-    words->append(*arrow);
-    words->append(*label("Models", {"mp-h1"}));
-    back->set_child(*words);
-    back->add_css_class("mp-back");
-    accessible(*back, "Back to Models");
-    back->signal_clicked().connect([this] { soon([this] { show_page("card"); }); });
-    line->append(*back);
-    line->append(*label("/", {"mp-h1", "mp-muted"}));
-    line->append(*label(name, {"mp-h1"}));
-    line->append(*spacer());
-    return line;
+void ModelsPage::measured(int width) {
+    width_ = width;
+    for (const auto& [name, tabs] : tabs_) tabs->set_room(width);
+    // Side by side and equally high, or one above the other.
+    const bool beside = width >= 700;
+    panels_.set_orientation(beside ? Gtk::Orientation::HORIZONTAL : Gtk::Orientation::VERTICAL);
+    panels_.set_homogeneous(beside);
 }
 
 void ModelsPage::confirm(const std::string& heading, const std::string& body, const std::string& action, bool destructive, std::function<void()> accepted) {
@@ -342,14 +352,9 @@ void ModelsPage::change(const model_card::Settings& settings) {
 
 void ModelsPage::build_card(Gtk::Box& page) {
     // The tabs keep Discover's width, so they stay where they are; the card is a column of 880 under them.
-    tabs_ = Gtk::make_managed<ModelsTabs>(controller_, false, [this] { show_page("discover"); });
-    page.append(*tabs_);
-    auto* column_of_card = column(18);
-    GtkWidget* clamp = adw_clamp_new();
-    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 880);
-    adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 880);
-    adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(column_of_card->gobj()));
-    page.append(*Glib::wrap(clamp));
+    page.append(*(tabs_["card"] = Gtk::make_managed<ModelsTabs>(controller_, "card", [this](const std::string& name) { show_page(name); })));
+    auto* column_of_card = column(14);
+    page.append(*card_column(*column_of_card));
     Gtk::Box& body = *column_of_card;
 
     card_.add_css_class("mp-card");
@@ -500,39 +505,7 @@ void ModelsPage::build_card(Gtk::Box& page) {
     card_.append(remembers_);
     body.append(card_);
 
-    // The two pages beside it.
-    auto* links = row(12);
-    links->set_homogeneous(true);
-    auto page_link = [&](const char* icon, const std::string& title, Gtk::Label& line, const std::string& page) {
-        auto* button = Gtk::make_managed<Gtk::Button>();
-        auto* content = row(13);
-        auto* picture = Gtk::make_managed<Gtk::Image>();
-        picture->set_from_icon_name(icon);
-        picture->set_pixel_size(18);
-        picture->add_css_class("mp-muted");
-        content->append(*picture);
-        auto* words = column(1);
-        words->set_hexpand(true);
-        words->append(*label(title, {"mp-strong"}));
-        line.set_xalign(0);
-        line.set_ellipsize(Pango::EllipsizeMode::END);
-        line.add_css_class("mp-small-text");
-        line.add_css_class("mp-muted");
-        words->append(line);
-        content->append(*words);
-        auto* next = Gtk::make_managed<Gtk::Image>();
-        next->set_from_icon_name("go-next-symbolic");
-        next->add_css_class("mp-muted");
-        content->append(*next);
-        button->set_child(*content);
-        button->add_css_class("mp-go");
-        accessible(*button, title);
-        button->signal_clicked().connect([this, page] { soon([this, page] { show_page(page); }); });
-        links->append(*button);
-    };
-    page_link("folder-symbolic", "Files and folders", files_line_, "files");
-    page_link("application-x-executable-symbolic", "Engine", engine_line_, "engine");
-    body.append(*links);
+    build_panels(body);
     build_picker();
 }
 
@@ -570,27 +543,8 @@ void ModelsPage::refresh_card() {
     }
     const LocalModel* model = selected();
 
-    tabs_->refresh();
-
-    // The links under the card.
-    {
-        double bytes = 0;
-        for (const LocalModel& item : c.local_models) bytes += static_cast<double>(item.bytes);
-        int holding = 0;
-        for (const ModelFolder& folder : model_folders()) holding += std::any_of(c.local_models.begin(), c.local_models.end(), [&](const LocalModel& item) { return in_folder(item, folder.path); }) ? 1 : 0;
-        const size_t count = c.local_models.size() - c.companions.size();
-        files_line_.set_text(count == 0 ? c.scanning_models() ? "Looking for models…" : "No models yet"
-                                        : std::to_string(count) + (count == 1 ? " model · " : " models · ") + models_view::gb_text(bytes) + " in " + std::to_string(std::max(1, holding)) + (holding > 1 ? " folders" : " folder"));
-        std::string engine = "llama.cpp isn't installed yet";
-        if (!c.engine_busy().empty()) engine = c.engine_busy();
-        else if (!c.runtime_path.empty()) {
-            const int build = llama::build_of(c.runtime_path);
-            engine = "llama.cpp" + (build > 0 ? " b" + std::to_string(build) : std::string()) + " · " +
-                     (!llama::managed(c.runtime_path) ? "your own" : llama::backend_of(c.runtime_path) + " · " + (c.runtime_update ? "update ready" : "up to date"));
-        }
-        engine_line_.set_text(engine);
-    }
     refresh_picker();
+    notice_now_.reset();
 
     auto set_buttons = [this](const std::string& print, std::vector<std::tuple<std::string, bool, std::function<void()>>> list) {
         if (print == buttons_shown_) return;
@@ -719,35 +673,15 @@ void ModelsPage::refresh_card() {
     else set_bear(pose::choose_model, 92, "not running");
 
     // An engine that can't use the graphics chip, and what puts it right.
+    notice_now_ = card.notice;
     notice_.set_visible(card.notice.has_value());
-    const std::string notice_print = card.notice ? card.notice->heading + "|" + card.notice->text + "|" + card.notice->button + (c.engine_busy().empty() ? "" : "|" + c.engine_busy()) : "";
+    const std::string notice_print = card.notice ? card.notice->heading + "|" + card.notice->text + "|" + card.notice->button : "";
     if (notice_print != notice_shown_) {
         notice_shown_ = notice_print;
         clear(notice_);
-        if (card.notice) {
-            auto* mark = Gtk::make_managed<Gtk::Image>();
-            mark->set_from_icon_name("dialog-warning-symbolic");
-            mark->set_pixel_size(16);
-            mark->add_css_class("mp-tight");
-            notice_.append(*mark);
-            auto* words = column(2);
-            words->set_hexpand(true);
-            words->append(*wrapped(card.notice->heading, {"mp-strong"}));
-            words->append(*wrapped(c.engine_busy().empty() ? card.notice->text : c.engine_busy(), {"mp-small-text", "mp-muted"}));
-            notice_.append(*words);
-            if (!card.notice->button.empty()) {
-                auto* fix = button(card.notice->button, [this, vulkan = card.notice->fix == model_card::Notice::Fix::GetVulkan] {
-                    soon([this, vulkan] {
-                        if (vulkan) controller_.get_vulkan_engine();
-                        else controller_.check_engine();
-                    });
-                }, true, c.engine_busy().empty());
-                fix->set_valign(Gtk::Align::CENTER);
-                notice_.append(*fix);
-            }
-            accessible(notice_, card.notice->heading + ". " + card.notice->text);
-        }
+        if (card.notice) fill_notice(notice_, *card.notice);
     }
+    if (card.notice) update_notice(notice_, *card.notice);
 
     // The size in view: the label, the headline and its lines.
     size_label_.set_text(card.label);
@@ -1158,7 +1092,7 @@ void ModelsPage::refresh_picker() {
         found_.append(*line);
     };
     if (here.empty() && !suggesting) note(images_only_ && text.empty() ? "No model on this computer says it reads images." : "Nothing on this computer matches that.");
-    if (others > 0 && text.empty() && !images_only_) note(std::to_string(others) + (others == 1 ? " more file can't chat or write code. Files and folders says why." : " more files can't chat or write code. Files and folders says why."));
+    if (others > 0 && text.empty() && !images_only_) note(std::to_string(others) + (others == 1 ? " more file can't chat or write code. Files says why." : " more files can't chat or write code. Files says why."));
     if (!searching && !suggesting) return;
     auto* section = column(0);
     section->set_margin_start(2);

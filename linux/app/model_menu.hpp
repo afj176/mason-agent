@@ -14,6 +14,7 @@ struct ModelRow {
     Tone tone = Tone::Muted;
     std::string size = "";  ///< left out in the title bar
     bool chosen = false;
+    int context = 0;  ///< the most that fits, or 0
 };
 Gtk::Button* model_row(const ModelRow& row, int height, int fit_width, std::function<void()> picked);
 /// The row for a model on this computer. A model this llama.cpp can't run says so in place of its fit.

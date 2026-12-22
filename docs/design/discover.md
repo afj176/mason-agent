@@ -9,7 +9,7 @@ what fits. The rules below have shared examples in `shared/discover/rules.json`.
 
 ## 1. Where it is
 
-- The Models page has two tabs beside its title: **In use** (the one-model card, unchanged) and **Discover**. The
+- The Models page has tabs beside its title: **In use** (the one-model card), **Discover**, **Files** and **Engine**. The
   computer's graphics are named on the right. Ctrl F (Cmd F on a Mac) goes to the search box.
 - The title bar's model list ends with **Discover models** on the left and **Open Models** on the right.
 - With no models on the computer, **Find a model** opens Discover.
@@ -102,7 +102,7 @@ Top to bottom, in a column up to 1116 wide:
 
 A section with nothing to show is left out. While it loads, the page keeps its shape with quiet placeholders. If
 Hugging Face doesn't answer, the last list stays with "From 21 Dec. Hugging Face didn't answer." and **Try again**. With
-no earlier list the page says so and offers **Try again** and **Files and folders**.
+no earlier list the page says so and offers **Try again** and **Files**.
 
 ## 7. Search
 

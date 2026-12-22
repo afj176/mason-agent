@@ -74,7 +74,7 @@ extension CLI {
         }
         Term.line()
         let folders = LibraryFolder.list(found.map(\.model), places: .load(home: home))
-        Term.line("  " + Term.paint(Term.bold, "Files and folders") + Term.paint(Term.dim, " · " + LibraryFolder.summary(folders)))
+        Term.line("  " + Term.paint(Term.bold, "Files") + Term.paint(Term.dim, " · " + LibraryFolder.summary(folders)))
         for folder in folders.dropFirst() where folder.count > 0 { Term.line(Term.paint(Term.dim, "  \(folder.name) · \(folder.line)")) }
         Term.line()
         let shown = images ? found.filter { $0.images == "Yes" && $0.model.startable } : found
@@ -89,7 +89,7 @@ extension CLI {
         let visible = try modelPage(shown, page, 6)
         for index in visible.indices {
             let row = visible[index], model = row.model
-            let tone = row.fit.tone == .fits ? Term.green : row.fit.tone == .spills ? Term.yellow : Term.dim
+            let tone = row.fit.tone == .fits && !row.fit.tight ? Term.green : row.fit.tone == .unknown ? Term.dim : Term.yellow
             let state = model.path == inUse ? "  In use" : loaded.file(model.path) == nil ? "" : "  Loaded"
             let test = CodingTestWords.cell(model, record: records[ModelRecords.key(file: model.path)])
             let name = Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, column(model.name, 40))
@@ -98,6 +98,23 @@ extension CLI {
             else if !model.transformers, let why = RuntimeGate.check(model, runtime: runtime).text { Term.line(Term.paint(Term.yellow, "        " + why)) }
         }
         Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · add --alongside to keep the one in use · /models info NUMBER says more"))
+    }
+
+    /// The end of /models: where Files and Engine stand, as the panels on the Models page say it, and the command for each.
+    func modelsFoot() {
+        let runtime = LlamaRuntime.find(), status = RuntimeCheck.status(RuntimeCheck.load(home: home), runtime: runtime)
+        let engine = EngineFacts(installed: runtime != nil, build: runtime.flatMap { LlamaRuntime.build(at: $0) }, current: status == .current,
+                                 update: Preferences.load().llamaServer == nil ? status.available?.tag : nil)
+        let coming = getting.flatMap { $0.isRunning ? $0.progress : nil }.map { [DownloadJob(.running(fraction: $0.fraction), received: $0.received, total: $0.total)] } ?? []
+        let runs = listed.filter { $0.role != .projector && $0.cannotRun == nil }
+        let disk = ModelPanels.disk(free: ModelLibrary.freeSpace(ModelLibrary.downloadFolder), coming: DownloadJob.coming(coming), models: runs.map(\.bytes))
+        let feet = ModelPanels.foot(LibraryFolder.list(listed, places: .load(home: home)), disk: disk, engine: engine)
+        let wide = feet.map(\.text.count).max() ?? 0
+        Term.line()
+        for foot in feet {
+            let end = foot.end.isEmpty ? "" : Term.paint(Term.dim, " · ") + Term.paint(foot.warn ? Term.yellow : Term.dim, foot.end)
+            Term.line("  " + Term.paint(Term.bold, foot.name) + Term.paint(Term.dim, " · " + foot.line) + end + String(repeating: " ", count: wide - foot.text.count + 4) + Term.paint(Term.dim, foot.command))
+        }
     }
 
     /// /models picks: models ranked to this Mac, then how your models do on the coding test.

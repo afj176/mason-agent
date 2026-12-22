@@ -48,7 +48,7 @@ std::string program_output(const std::vector<std::string>& arguments, std::chron
 
 /// Where new downloads go: Mason's own folder, or the one the user chose.
 fs::path download_folder();
-/// `/models folders` and the Files and folders page: "add" or "remove" a folder, "downloads" to one, "common" "on" or
+/// `/models folders` and the Files page: "add" or "remove" a folder, "downloads" to one, "common" "on" or
 /// "off". Throws Error in plain words. Nothing is moved or deleted.
 void change_model_folder(const std::string& action, const std::string& value);
 /// A folder Mason looks for models in.
@@ -122,8 +122,9 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch);
 Release latest(const CancelToken& cancel = nullptr, bool vulkan = false);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
-/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept.
-std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr);
+/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept. `bytes` hears how
+/// much of the download is here.
+std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr, const std::function<void(int64_t, int64_t)>& bytes = nullptr);
 /// Removes managed builds older than `kept` that no running process uses, once the new build has served a reply.
 void prune_older(const std::string& kept);
 

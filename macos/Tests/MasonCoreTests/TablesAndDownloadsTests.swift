@@ -116,14 +116,7 @@ final class TablesAndDownloadsTests: XCTestCase {
 
     // MARK: Downloads words
 
-    func testTheDownloadsButtonAndCells() {
-        XCTAssertEqual(DownloadsWords.button(running: ("Qwen3.8-27B UD-Q4_K_XL", 0.42), paused: 1, attention: 0, ready: nil), "Downloading Qwen3.8-27B UD-Q4_K_XL · 42%")
-        XCTAssertEqual(DownloadsWords.button(running: ("A", 0.5), more: 2, paused: 0, attention: 0, ready: nil), "Downloading A · 50% · +2 more")
-        XCTAssertEqual(DownloadsWords.button(running: nil, paused: 2, attention: 0, ready: "A"), "Downloads · 2 paused")
-        XCTAssertEqual(DownloadsWords.button(running: nil, paused: 2, attention: 1, ready: nil), "Downloads · 1 needs attention")
-        XCTAssertEqual(DownloadsWords.button(running: nil, paused: 0, attention: 2, ready: nil), "Downloads · 2 need attention")
-        XCTAssertEqual(DownloadsWords.button(running: nil, paused: 0, attention: 0, ready: "Qwen3.8-27B Q8_0"), "Ready · Qwen3.8-27B Q8_0")
-        XCTAssertNil(DownloadsWords.button(running: nil, paused: 0, attention: 0, ready: nil), "hidden with no download")
+    func testTheDownloadsCells() {
         XCTAssertEqual(DownloadsWords.cell(.running(fraction: 0.42)), "Downloading · 42%")
         XCTAssertEqual(DownloadsWords.cell(.paused), "Paused")
         XCTAssertEqual(DownloadsWords.cell(.attention), "Needs attention")

@@ -182,8 +182,9 @@ public static partial class LlamaRuntime
             if (ParseRelease(release) is { } parsed) yield return parsed;
     }
 
-    /// <summary>Downloads, verifies and unpacks a release into Mason's runtime folder. Returns the new llama-server.exe.</summary>
-    public static async Task<string> Install(HttpClient http, LlamaRelease release, string backend, Action<string> progress, CancellationToken ct)
+    /// <summary>Downloads, verifies and unpacks a release into Mason's runtime folder. Returns the new llama-server.exe.
+    /// <paramref name="part"/> hears how much of all its files has arrived, 0 to 1.</summary>
+    public static async Task<string> Install(HttpClient http, LlamaRelease release, string backend, Action<string> progress, CancellationToken ct, Action<double>? part = null)
     {
         var assets = release.For(backend) ?? throw new InvalidOperationException("This release has no " + BackendLabel(backend) + " build for Windows x64.");
         var target = System.IO.Path.Combine(ManagedRoot, release.Tag + "-" + backend);
@@ -191,11 +192,13 @@ public static partial class LlamaRuntime
         Directory.CreateDirectory(staging);
         try
         {
+            double all = Math.Max(1, assets.Sum(a => (double)a.Size)), before = 0;
             foreach (var asset in assets)
             {
-                var zip = System.IO.Path.Combine(staging, asset.Name);
+                double done = before; var zip = System.IO.Path.Combine(staging, asset.Name);
                 await using (var output = new FileStream(zip, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, true))
-                    await Download(http, asset, output, progress, ct).ConfigureAwait(false);
+                    await Download(http, asset, output, progress, ct, part == null ? null : got => part((done + got) / all)).ConfigureAwait(false);
+                before += asset.Size; part?.Invoke(before / all);
                 progress("Unpacking " + asset.Name + "…");
                 Extract(zip, staging);
                 File.Delete(zip);
@@ -215,7 +218,7 @@ public static partial class LlamaRuntime
         catch { try { Directory.Delete(staging, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } throw; }
     }
 
-    static async Task Download(HttpClient http, LlamaAsset asset, Stream output, Action<string> progress, CancellationToken ct)
+    static async Task Download(HttpClient http, LlamaAsset asset, Stream output, Action<string> progress, CancellationToken ct, Action<long>? received = null)
     {
         var uri = asset.Url;
         for (int hops = 0; ; hops++)
@@ -233,7 +236,7 @@ public static partial class LlamaRuntime
             {
                 total += read; if (total > asset.Size) throw new IOException("Download is larger than the release declares.");
                 hash.AppendData(buffer, 0, read); await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                if (DateTime.UtcNow - shown > TimeSpan.FromMilliseconds(400)) { shown = DateTime.UtcNow; progress($"Downloading {asset.Name} · {HubFormat.Size(total)} of {HubFormat.Size(asset.Size)}"); }
+                if (DateTime.UtcNow - shown > TimeSpan.FromMilliseconds(400)) { shown = DateTime.UtcNow; received?.Invoke(total); progress($"Downloading {asset.Name} · {HubFormat.Size(total)} of {HubFormat.Size(asset.Size)}"); }
             }
             if (total != asset.Size) throw new IOException("Download ended early.");
             if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException(asset.Name + " didn't match the published file, so it was discarded.");

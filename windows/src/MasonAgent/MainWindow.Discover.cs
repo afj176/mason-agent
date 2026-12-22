@@ -139,7 +139,7 @@ public sealed partial class MainWindow
     }
     void Enter(DiscoverSpot spot, double scroll)
     {
-        discoverAt = spot; modelsSeen = ""; modelsHead.Content = DiscoverHead();
+        discoverAt = spot; modelsSeen = ""; SetHead();
         if (spot.Step == DiscoverStep.Model) OpenModelPage(spot.Id);
         if (spot.Step == DiscoverStep.Compare) foreach (var id in spot.Ids ?? []) OpenModelPage(id);
         if (spot.Step == DiscoverStep.Made) ReadMade(spot);

@@ -29,25 +29,39 @@ private:
 
 /// A maker's picture, or the first letter of its name until there is one.
 Gtk::Widget* maker_logo(DiscoverState& state, const std::string& maker, int size);
-/// "Models", the tabs In use and Discover, and the computer's graphics at the right.
+/// "Models", the four tabs with their news, and at the right the computer's graphics or a page's own tools. The same on
+/// every page, so the tabs stay where they are; news only changes its words.
 class ModelsTabs : public Gtk::Box {
 public:
-    ModelsTabs(Controller& controller, bool discover, std::function<void()> other);
+    /// `page` is the one on show ("card", "discover", "files" or "engine") and `open` goes to another. `tools` stand at
+    /// the right in place of the graphics, and under the tabs when there is no room.
+    ModelsTabs(Controller& controller, const std::string& page, std::function<void(const std::string&)> open, Gtk::Widget* tools = nullptr);
     void refresh();
-    /// Leaves the graphics out in a narrow window.
-    void set_narrow(bool narrow);
+    /// How wide the page is now.
+    void set_room(int width);
 
 private:
+    struct Tab {
+        std::string page, name;
+        Gtk::Button* button;
+        Gtk::Label* news;
+        Gtk::Box* dot;
+    };
     Controller& controller_;
-    Gtk::Box graphics_{Gtk::Orientation::HORIZONTAL, 8};
+    const std::string page_;
+    std::vector<Tab> tabs_;
+    Gtk::Box line_{Gtk::Orientation::HORIZONTAL, 20}, title_, row_{Gtk::Orientation::HORIZONTAL, 2}, graphics_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label name_;
-    bool narrow_ = false;
+    Gtk::Widget* tools_;
+    int room_ = 1116;
+    void lay_out();
 };
 
 class DiscoverPage : public Gtk::Box {
 public:
     struct Links {
-        std::function<void()> in_use, files;
+        /// Goes to another of the Models pages.
+        std::function<void(const std::string& page)> show;
         /// Opens a model on this computer on the card.
         std::function<void(const std::string& path)> card;
         std::function<void(const std::string& heading, const std::string& body)> tell;

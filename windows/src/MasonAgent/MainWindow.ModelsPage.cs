@@ -9,7 +9,7 @@ namespace Mason;
 
 /// <summary>
 /// The Models page (docs/design/models-page.md): one card for the chosen model with the size in view, the buttons, one
-/// memory bar, the other sizes and, when a size is too big, how it should fit; and two links to Files and folders and Engine. It shows the shared state of
+/// memory bar, the other sizes and, when a size is too big, how it should fit; and the Files and Engine panels. It shows the shared state of
 /// MainWindow.ModelLibrary.cs and is drawn again when <see cref="ModelsChanged"/> says something moved.
 /// </summary>
 public sealed partial class MainWindow
@@ -21,8 +21,8 @@ public sealed partial class MainWindow
     FrameworkElement? modelsPage, connectionsEditor;
     readonly ContentControl modelsHead = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false }, modelsBody = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false };
     readonly ContentControl modelsWhole = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
-    ScrollViewer? modelsScroll;
-    string modelsSeen = ""; bool modelsQueued;
+    ScrollViewer? modelsScroll; FrameworkElement? modelsTop;
+    string modelsSeen = "", modelsPlace = ""; bool modelsQueued;
     readonly Dictionary<string, double> measuredSpeed = new(StringComparer.OrdinalIgnoreCase);
     string? testingSpeed;
     readonly Dictionary<string, ImageSource> cardPoses = [];
@@ -30,9 +30,9 @@ public sealed partial class MainWindow
     FrameworkElement BuildModelsPage(FrameworkElement connections)
     {
         connectionsEditor = connections;
-        var column = Down(18, modelsHead, modelsBody);
+        modelsTop = BuildModelsTabs(); var column = Down(18, modelsTop, modelsHead, modelsBody);
         modelsScroll = new ScrollViewer { Content = column, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        int room = -1; modelsScroll.SizeChanged += (_, _) => { FitModels(); if (room != DiscoverRoom) { room = DiscoverRoom; if (modelsView == ModelsView.Discover) ModelsChanged?.Invoke(); } };
+        (int, bool, bool)? room = null; modelsScroll.SizeChanged += (_, _) => { FitModels(); var now = (DiscoverRoom, PanelsStacked, ToolsUnder); if (room != now) { room = now; ModelsChanged?.Invoke(); } };
         var page = new Grid(); page.Children.Add(modelsScroll); page.Children.Add(modelsWhole);
         modelsPage = page;
         AutomationProperties.SetName(page, "Models");
@@ -54,18 +54,17 @@ public sealed partial class MainWindow
     /// <summary>Opens one of the Models pages.</summary>
     void OpenModels(ModelsView view, bool navigate = true)
     {
-        if (view != modelsView || modelsHead.Content == null)
+        if (view != modelsView || !modelsOpened)
         {
-            modelsView = view; modelsSeen = "";
-            modelsHead.Content = view switch { ModelsView.Files => FilesHead(), ModelsView.Engine => Crumb("Engine"), ModelsView.Discover => DiscoverHead(), _ => CardHead() };
+            modelsOpened = true; modelsView = view; modelsSeen = ""; SetHead();
             modelsScroll?.ChangeView(null, 0, null, true);
         }
         if (view == ModelsView.Discover) ReadDay();
-        bool card = view is ModelsView.Card or ModelsView.Discover, whole = view == ModelsView.Connections;
+        bool whole = view == ModelsView.Connections;
         if (modelsScroll != null)
         {
             modelsScroll.Visibility = whole ? Visibility.Collapsed : Visibility.Visible;
-            modelsScroll.Padding = card ? new Thickness(24, 22, 24, 22) : new Thickness(32, 22, 32, 22);
+            modelsScroll.Padding = new Thickness(24, 22, 24, 22);
             FitModels();
         }
         modelsWhole.Visibility = whole ? Visibility.Visible : Visibility.Collapsed;
@@ -78,17 +77,24 @@ public sealed partial class MainWindow
         ShowModels();
     }
 
-    /// <summary>The card and the Engine page are a centred 880 px column, Discover is up to 1116 px; Files and folders takes the whole width.
-    /// The head with the tabs keeps Discover's width on the card, so the tabs stay where they are.</summary>
+    bool modelsOpened;
+    /// <summary>The tabs stay on every page but the ones deeper in Discover, which show the way back instead.</summary>
+    void SetHead()
+    {
+        bool discover = modelsView == ModelsView.Discover, deeper = discover && discoverAt.Step is not (DiscoverStep.Home or DiscoverStep.Search);
+        if (modelsTop != null) modelsTop.Visibility = deeper ? Visibility.Collapsed : Visibility.Visible;
+        modelsHead.Content = discover ? DiscoverHead() : null; modelsHead.Visibility = discover ? Visibility.Visible : Visibility.Collapsed;
+        tabsShown = null; FreshenHead();
+    }
+    /// <summary>The pages are a centred column of up to 1116 px, and the card and Engine use 880 px of it, so the tabs stay where they are.</summary>
     void FitModels()
     {
         if (modelsScroll is not { ActualWidth: > 0 } scroll) return;
-        double room = scroll.ActualWidth - scroll.Padding.Left - scroll.Padding.Right;
-        ((FrameworkElement)scroll.Content).Width = modelsView switch { ModelsView.Files => room, ModelsView.Engine => Math.Min(880, room), _ => Math.Min(1116, room) };
-        modelsBody.MaxWidth = modelsView == ModelsView.Card ? 880 : double.PositiveInfinity;
+        ((FrameworkElement)scroll.Content).Width = DiscoverWidth;
+        modelsBody.MaxWidth = modelsView is ModelsView.Card or ModelsView.Engine ? 880 : double.PositiveInfinity;
     }
 
-    /// <summary>"‹ Models / Files and folders".</summary>
+    /// <summary>"‹ Models / Engine / Connections".</summary>
     FrameworkElement Crumb(string title, params (string Name, ModelsView View)[] between)
     {
         TextBlock Part(string text, Ink ink) { var t = Txt(text, 20, ink, strong: true); t.FontFamily = DisplayFont; t.FontWeight = Microsoft.UI.Text.FontWeights.Bold; return t; }
@@ -104,24 +110,35 @@ public sealed partial class MainWindow
         row.Children.Add(Part(title, Ink.Text));
         return row;
     }
-    FrameworkElement CardHead() => ModelsTabs(false);
 
     /// <summary>Draws the open Models page when what it shows has changed. Holds still while one of its menus is open.</summary>
     void ShowModels()
     {
         if (modelsPage == null || openMenus > 0 || modelsView == ModelsView.Connections || currentRoute != "Models and connections") return;
         var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), ModelsView.Discover => DiscoverPage(), _ => CardPage() };
-        if (modelsView == ModelsView.Card) FreshenHead();
+        FreshenHead();
         var seen = modelsView + Seen(next);
         if (seen == modelsSeen) return;
         // A redraw keeps the keyboard where it was.
-        string? focused = root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is Control c && Inside(c, modelsBody) ? AutomationProperties.GetName(c) : null;
-        modelsSeen = seen; modelsBody.Content = next;
-        if (focused != null) DispatcherQueue.TryEnqueue(() =>
+        var held = root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is Control c && Inside(c, modelsBody) ? c : null; string? focused = held == null ? null : AutomationProperties.GetName(held);
+        // A download moves these pages every second: only the parts that changed are swapped.
+        var place = modelsView + "|" + (modelsView == ModelsView.Card ? CardModel()?.Path : filesFolder);
+        bool settled = modelsSeen.Length > 0 && place == modelsPlace && (modelsView is ModelsView.Card ? SettleCard(modelsBody.Content as UIElement, next) : modelsView is not ModelsView.Discover && Settle(modelsBody.Content as UIElement, next));
+        modelsSeen = seen; modelsPlace = place; if (!settled) modelsBody.Content = next;
+        if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.TryEnqueue(() =>
         {
-            var controls = Controls(next).ToArray();
+            var controls = Controls(settled ? modelsBody : next).ToArray();
             (controls.FirstOrDefault(x => AutomationProperties.GetName(x) == focused) ?? controls.FirstOrDefault())?.Focus(FocusState.Programmatic);
         });
+    }
+    /// <summary>The card changes as a whole, or not at all; the panels under it, the last child, move in place.</summary>
+    static bool SettleCard(UIElement? old, UIElement next)
+    {
+        if (old is not StackPanel x || next is not StackPanel y || x.Children.Count != y.Children.Count) return false;
+        var parts = y.Children.ToArray();
+        for (int i = 0; i < parts.Length; i++)
+            if (i == parts.Length - 1 ? !Settle(x.Children[i], parts[i]) : Seen(x.Children[i]) != Seen(parts[i])) { y.Children.Remove(parts[i]); x.Children[i] = parts[i]; }
+        return true;
     }
     static bool Inside(DependencyObject element, DependencyObject parent)
     {
@@ -154,25 +171,12 @@ public sealed partial class MainWindow
 
     FrameworkElement CardPage()
     {
-        var page = Down(18);
-        if (CardModel() is { } model) page.Children.Add(Card(model)); else page.Children.Add(NoModelCard());
+        var page = Down(14);
+        var model = CardModel(); page.Children.Add(model != null ? Card(model) : NoModelCard());
         if (TestStrip() is { } test) page.Children.Add(test);
-        var files = ListedFiles(); int folders = ModelFolders().Count(f => f.Files.Length > 0); int coming = Queue().Count(j => !j.Terminal);
-        string library = lastScan == null && modelScan != null ? "Looking for models…" : ModelsPage.LibraryLine(files.Length, files.Sum(m => m.Bytes), folders) + (coming > 0 ? $" · {coming} downloading" : "");
-        page.Children.Add(Columns("* *", 12, Door("", "Files and folders", library, ModelsView.Files), Door("", "Engine", EngineLine(), ModelsView.Engine)));
+        page.Children.Add(ModelPanelsRow(model));
         return page;
     }
-    Button Door(string glyph, string title, string line, ModelsView view)
-    {
-        var door = new Button
-        {
-            Content = Columns("auto * auto", 13, Sign(glyph, 16, Ink.Muted), Down(1, Txt(title, 13, strong: true), Txt(line, 12, Ink.Muted)), Sign("", 10, Ink.Faint)),
-            Padding = new Thickness(16, 12, 16, 12), CornerRadius = new CornerRadius(10), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-        };
-        door.Click += (_, _) => OpenModels(view); Accessible(door, title + ". " + line);
-        return Painted(door, (b, dark) => { b.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderBrush = InkBrush(Ink.Line, dark); });
-    }
-
     FrameworkElement NoModelCard()
     {
         bool looking = modelScan != null;
@@ -307,11 +311,7 @@ public sealed partial class MainWindow
     Border EngineProblem(EngineNotice notice)
     {
         var words = Down(2, Txt(notice.Title, 13, strong: true), Wrapped(notice.Text, 12));
-        var fix = Act(notice.Button, () =>
-        {
-            if (notice.Backend is { } backend) _ = InstallLatestLlama(true, backend);
-            else { EngineDevices.Forget(); _ = RefreshGpu(); }
-        }, true, 32);
+        var fix = Act(notice.Button, () => FixEngine(notice), true, 32);
         fix.IsEnabled = engineWork == null; fix.VerticalAlignment = VerticalAlignment.Center;
         var mark = Sign("\uE7BA", 14, Ink.Warn); mark.VerticalAlignment = VerticalAlignment.Center;
         var panel = new Border { Child = Columns("auto * auto", 12, mark, words, fix), Padding = new Thickness(14, 12, 14, 12), CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1) };

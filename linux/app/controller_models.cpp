@@ -219,7 +219,9 @@ void Controller::open_update_page() {
 
 void Controller::check_runtime() {
     const fs::path home = data_home();
-    runtime_update = llama::update_for(runtime_path, llama::load_check(home));
+    const llama::CheckState last = llama::load_check(home);
+    runtime_update = llama::update_for(runtime_path, last);
+    runtime_checked_at = last.checked_at;
     if (!runtime_timer_.connected()) {
         // Once a day while the app stays open: both checks are asked hourly and answer only when a day has passed.
         runtime_timer_ = Glib::signal_timeout().connect_seconds([this] {
@@ -235,16 +237,30 @@ void Controller::check_runtime() {
         post([this, alive, state] {
             if (!*alive) return;
             runtime_update = llama::update_for(runtime_path, state);
+            runtime_checked_at = state.checked_at;
             changed.emit();
         });
     }).detach();
+}
+
+model_panels::Engine Controller::engine_state() const {
+    return {!runtime_path.empty(), model_card::engine_notice(memory, false).has_value(), engine_task_.busy(), runtime_update.has_value()};
+}
+
+std::string Controller::install_engine(const llama::Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
+    const auto alive = alive_;
+    const auto here = [this, alive](double fraction) {
+        if (*alive) post([this, fraction] { engine_fraction = fraction; }, false);
+    };
+    here(0);
+    return llama::install(release, progress, cancel, [here](int64_t done, int64_t total) { here(total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0); });
 }
 
 void Controller::update_runtime(bool vulkan) {
     const std::optional<llama::Release> known = vulkan ? std::nullopt : runtime_update;
     run_task(engine_task_, "Finding the current llama.cpp release…", [this, known, vulkan](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = known ? *known : llama::latest(cancel, vulkan);
-        const std::string path = llama::install(release, progress, cancel);
+        const std::string path = install_engine(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(path));
         return [this, release, path, library, vulkan] {
             const std::string previous = runtime_path;
@@ -316,7 +332,7 @@ void Controller::update_runtime_and_load(const std::string& path) {
     const LocalModel model = *found;
     run_task(engine_task_, "Updating llama.cpp for " + model_card::display_name(model) + "…", [this, model](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = llama::latest(cancel);
-        const std::string server = llama::install(release, progress, cancel);
+        const std::string server = install_engine(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(server));
         return [this, model, server, library, release] {
             runtime_path = llama::find();

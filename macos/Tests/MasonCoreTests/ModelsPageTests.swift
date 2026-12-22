@@ -247,7 +247,6 @@ final class ModelsPageTests: XCTestCase {
     }
 
     func testDownloadAndConnectionWords() {
-        XCTAssertEqual(ModelsWords.downloadingChip("Gemma 4 12B", fraction: 0.416), "Downloading Gemma 4 12B · 42%")
         XCTAssertEqual(ModelsWords.downloadLine(done: Int64(3.1 * 1_073_741_824), total: Int64(7.4 * 1_073_741_824), bytesPerSecond: 38 * 1_048_576), "3.1 of 7.4 GB · 38 MB/s · 2 min left")
         XCTAssertNotNil(ConnectionRow.loopback("http://127.0.0.1:8099"))
         XCTAssertNil(ConnectionRow.loopback("http://192.168.1.4:8080"))
