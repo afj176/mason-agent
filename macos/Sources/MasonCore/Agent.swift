@@ -2144,41 +2144,7 @@ public final class Agent {
     /// apply_patch (harness-parity §6): every file is worked out and checked before any is written; the same
     /// staleness check, review and undo as edit_file.
     func applyPatch(_ patch: String, workspace: Workspace, session: inout Session) async throws -> (Activity.State, String) {
-        let ops: [ApplyPatch.FileOp]
-        do { ops = try ApplyPatch.parse(patch) } catch let invalid as ApplyPatch.Invalid { throw MasonError(invalid.description) }
-        struct Planned { var path: String; var before: String?; var after: String? }
-        var planned: [Planned] = []
-        for op in ops {
-            let key = Agent.scopePath(op.path, workspace: workspace)
-            let before: String? = workspace.exists(op.path) ? try workspace.read(op.path) : nil
-            if let before, let saw = seen[key], saw != before {
-                seen[key] = before
-                throw MasonError(FileTools.staleMessage(path: op.path, current: before, near: nil))
-            }
-            switch op.kind {
-            case .add:
-                guard before == nil else { throw MasonError("\(op.path) already exists; change it with *** Update File. Nothing was changed.") }
-                planned.append(Planned(path: op.path, before: nil, after: op.lines.joined(separator: "\n") + "\n"))
-            case .delete:
-                guard let before else { throw MasonError("\(op.path) does not exist. Nothing was changed.") }
-                planned.append(Planned(path: op.path, before: before, after: nil))
-            case .update:
-                guard let before else { throw MasonError("\(op.path) does not exist; create it with *** Add File. Nothing was changed.") }
-                let after: String
-                do { after = try ApplyPatch.apply(op, to: before) } catch let invalid as ApplyPatch.Invalid {
-                    seen[key] = before
-                    throw MasonError(invalid.description + " Nothing was changed.")
-                }
-                if let to = op.moveTo, Agent.scopePath(to, workspace: workspace) != key {
-                    guard !workspace.exists(to) else { throw MasonError("\(to) already exists. Nothing was changed.") }
-                    _ = try workspace.resolve(to)
-                    planned.append(Planned(path: op.path, before: before, after: nil))
-                    planned.append(Planned(path: to, before: nil, after: after))
-                } else {
-                    planned.append(Planned(path: op.path, before: before, after: after))
-                }
-            }
-        }
+        let planned = try PatchPlan(patch, workspace: workspace, seen: &seen).files
         if session.permission == .reviewEdits {
             var rows: [String] = []
             for file in planned {
@@ -2190,21 +2156,7 @@ public final class Agent {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
         }
-        var said: [String] = []
-        for file in planned {
-            let key = Agent.scopePath(file.path, workspace: workspace)
-            if let after = file.after {
-                try workspace.write(file.path, after)
-                seen[key] = after
-                record(path: file.path, before: file.before, after: after, session: &session)
-                said.append(Agent.changeResult(file.before == nil ? "Created" : "Edited", path: file.path, before: file.before, after: after, loose: false))
-            } else {
-                try workspace.delete(file.path)
-                seen[key] = nil
-                recordDeleted(path: file.path, before: file.before, session: &session)
-                said.append("Deleted \(file.path).")
-            }
-        }
+        let said = try writePatch(planned, workspace: workspace, session: &session)
         var notes = ""
         for file in planned { if let after = file.after { notes += await languageNote(path: file.path, text: after, workspace: workspace, session: &session) } }
         return (.completed, said.joined(separator: "\n") + notes)

@@ -17,6 +17,10 @@ public static class CodePatch
         public List<string> Anchors { get; } = [];
         public List<string> Before { get; } = [];
         public List<string> After { get; } = [];
+        /// <summary>For each line of <see cref="After"/>: which line of <see cref="Before"/> it is, or -1 for an added one.</summary>
+        internal List<int> Kept { get; } = [];
+        internal void Keep(string line) { Kept.Add(Before.Count); Before.Add(line); After.Add(line); }
+        internal void Add(string line) { Kept.Add(-1); After.Add(line); }
         /// <summary>"*** End of File": the hunk ends the file.</summary>
         public bool AtEnd { get; set; }
         internal bool Empty => Before.Count == 0 && After.Count == 0;
@@ -105,10 +109,10 @@ public static class CodePatch
                         if (anchor.Length > 0) hunk.Anchors.Add(anchor);
                     }
                     // A blank line in a hunk is an unchanged blank line.
-                    else if (body.Length == 0) { hunk.Before.Add(""); hunk.After.Add(""); }
-                    else if (body[0] == ' ') { hunk.Before.Add(body[1..]); hunk.After.Add(body[1..]); }
+                    else if (body.Length == 0) hunk.Keep("");
+                    else if (body[0] == ' ') hunk.Keep(body[1..]);
                     else if (body[0] == '-') hunk.Before.Add(body[1..]);
-                    else if (body[0] == '+') hunk.After.Add(body[1..]);
+                    else if (body[0] == '+') hunk.Add(body[1..]);
                     else throw new InvalidDataException($"Line {i + 1} of the patch: a hunk line starts with a space, - or +.");
                     i++;
                 }
@@ -130,7 +134,6 @@ public static class CodePatch
     /// comparing at a level of leniency; -1 when nowhere.</summary>
     static int FindBlock(List<string> lines, IReadOnlyList<string> wanted, int from, int level, bool atEnd)
     {
-        if (wanted.Count == 0) return atEnd ? lines.Count : from;
         if (wanted.Count > lines.Count) return -1;
         int last = lines.Count - wanted.Count;
         bool Same(int start) { for (int j = 0; j < wanted.Count; j++) if (Squeeze(lines[start + j], level) != Squeeze(wanted[j], level)) return false; return true; }
@@ -140,39 +143,60 @@ public static class CodePatch
     }
 
     /// <summary>Applies an update's hunks to a file's text, matching exactly first, then ignoring trailing spaces, then all
-    /// surrounding spaces. The file keeps its line endings and final newline. Throws <see cref="CodeSnippetMismatchException"/>
-    /// naming the hunk that does not match.</summary>
+    /// surrounding spaces. A hunk that only adds lines and names no place adds them at the end. Every line keeps its own
+    /// line ending, and added lines take the one most of the file has (docs/design/review-fixes.md §24); the file keeps its
+    /// final newline, or has none. Throws <see cref="CodeSnippetMismatchException"/> naming the hunk that does not match.</summary>
     public static string Apply(string original, IReadOnlyList<Hunk> hunks, string path)
     {
-        bool crlf = original.Contains("\r\n", StringComparison.Ordinal);
         bool finalNewline = original.Length == 0 || original.EndsWith('\n');
-        var lines = TextLines(original);
+        var (lines, ends) = Split(original);
+        string usual = ends.Count(e => e == "\r\n") > ends.Count(e => e == "\n") ? "\r\n" : "\n";
         int cursor = 0, number = 0;
         foreach (var hunk in hunks)
         {
             number++;
             int from = cursor;
             // The @@ lines narrow where to look: each is found in turn.
+            string? unknown = null;
             foreach (var anchor in hunk.Anchors)
             {
                 int found = -1;
                 for (int level = 0; level < 3 && found < 0; level++) found = FindBlock(lines, [anchor], from, level, false);
-                if (found >= 0) from = found + 1;
+                if (found >= 0) from = found + 1; else unknown ??= anchor;
             }
-            int at = -1;
-            for (int level = 0; level < 3 && at < 0; level++) at = FindBlock(lines, hunk.Before, from, level, hunk.AtEnd);
-            // A hunk may come before the previous one's place.
-            for (int level = 0; level < 3 && at < 0; level++) at = FindBlock(lines, hunk.Before, 0, level, hunk.AtEnd);
+            int at = -1, loose = 0;
+            if (hunk.Before.Count == 0) at = hunk.AtEnd || hunk.Anchors.Count == 0 ? lines.Count : unknown == null ? from : -1;
+            else
+                // A hunk may come before the previous one's place.
+                foreach (int start in new[] { from, 0 })
+                    for (int level = 0; level < 3 && at < 0; level++) { at = FindBlock(lines, hunk.Before, start, level, hunk.AtEnd); loose = level; }
             if (at < 0)
-                throw new CodeSnippetMismatchException($"Hunk {number} of {path} does not match the file. Its lines were:" + string.Concat(hunk.Before.Take(6).Select(l => "\n  " + l)) +
+                throw new CodeSnippetMismatchException($"Hunk {number} of {path} does not match the file. Its lines were:" + string.Concat((hunk.Before.Count == 0 ? ["@@ " + unknown] : hunk.Before.Take(6)).Select(l => "\n  " + l)) +
                     "\nRead the file and make the patch against its current text.");
-            lines.RemoveRange(at, hunk.Before.Count);
-            lines.InsertRange(at, hunk.After);
-            cursor = at + hunk.After.Count;
+            // A line the hunk keeps is the file's own; only when it was found by its text alone does it take the hunk's indentation.
+            var text = hunk.Kept.Select((k, j) => k >= 0 && loose < 2 ? lines[at + k] : hunk.After[j]).ToArray();
+            var endings = hunk.Kept.Select(k => k >= 0 ? ends[at + k] : usual).ToArray();
+            lines.RemoveRange(at, hunk.Before.Count); ends.RemoveRange(at, hunk.Before.Count);
+            lines.InsertRange(at, text); ends.InsertRange(at, endings);
+            cursor = at + text.Length;
         }
-        var end = crlf ? "\r\n" : "\n";
         var output = new System.Text.StringBuilder();
-        for (int j = 0; j < lines.Count; j++) output.Append(lines[j]).Append(j + 1 < lines.Count || finalNewline ? end : "");
+        for (int j = 0; j < lines.Count; j++) output.Append(lines[j]).Append(j + 1 == lines.Count && !finalNewline ? "" : ends[j].Length > 0 ? ends[j] : usual);
         return output.ToString();
+    }
+
+    /// <summary>A file's lines, and the line ending of each: "\r\n", "\n", or "" for a last line that has none.</summary>
+    static (List<string> Lines, List<string> Ends) Split(string text)
+    {
+        var lines = new List<string>(); var ends = new List<string>();
+        for (int start = 0; start < text.Length;)
+        {
+            int stop = text.IndexOf('\n', start);
+            string line = stop < 0 ? text[start..] : text[start..stop];
+            bool crlf = stop >= 0 && line.EndsWith('\r');
+            lines.Add(crlf ? line[..^1] : line); ends.Add(stop < 0 ? "" : crlf ? "\r\n" : "\n");
+            start = stop < 0 ? text.Length : stop + 1;
+        }
+        return (lines, ends);
     }
 }

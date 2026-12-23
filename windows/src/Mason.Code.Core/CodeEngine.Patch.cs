@@ -13,49 +13,50 @@ public sealed partial class CodeEngine
         var input = (a.TryGetProperty("input", out var given) || a.TryGetProperty("patch", out given)) && given.ValueKind == JsonValueKind.String ? given.GetString() : null;
         if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("apply_patch needs input: the patch from *** Begin Patch to *** End Patch.");
         var ops = CodePatch.Parse(input);
-        var planned = new List<(string Path, CodeFile? Before, string? After)>();
-        var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string Target(string requested, bool create)
+        // Each section works on what the ones before it left (docs/design/review-fixes.md §24), so a file may have several.
+        var files = new List<PatchedFile>();
+        PatchedFile Open(string requested)
         {
-            var path = scope.Relative(create ? scope.ResolveAgentCreate(requested, directory: false) : scope.Resolve(requested));
+            var full = scope.Resolve(requested);
+            if (files.FirstOrDefault(f => f.Full.Equals(full, StringComparison.OrdinalIgnoreCase)) is { } open) return open;
+            bool exists = File.Exists(full);
+            var path = scope.Relative(exists ? full : scope.ResolveAgentCreate(requested, directory: false));
             if (session.EditScope is { } allowedFiles && !allowedFiles.Contains(path.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException(CodeHelpers.Refusal(allowedFiles));
-            return path;
+            files.Add(new(full, path, exists ? scope.Read(path) : null));
+            return files[^1];
         }
         foreach (var op in ops)
         {
-            bool exists = File.Exists(scope.Resolve(op.Path));
-            var path = Target(op.Path, !exists);
-            if (!touched.Add(path)) throw new InvalidDataException(path + " appears twice in the patch; put all its changes in one *** Update File.");
-            var before = exists ? scope.Read(path) : null;
+            var file = Open(op.Path); var path = file.Path;
             if (op.Kind == CodePatch.Kind.Add)
             {
-                if (before != null) throw new InvalidDataException(path + " already exists. Use *** Update File to change it.");
+                if (file.Now != null) throw new InvalidDataException(path + " already exists. Use *** Update File to change it.");
                 if (CodeProtocol.EscapedTwice(path, op.Content)) throw new InvalidDataException(CodeProtocol.EscapedTwiceMessage);
-                planned.Add((path, null, op.Content));
+                file.Now = op.Content;
                 continue;
             }
-            if (before == null) throw new FileNotFoundException(path + " does not exist.");
+            if (file.Now is not { } text) throw new FileNotFoundException(path + " does not exist.");
             // Refused only when the file changed on disk since the model last saw it; the current text comes back.
-            if (session.Seen.TryGetValue(before.Path, out var seen) && seen != before.Content)
+            if (file.Before is { } before && session.Seen.TryGetValue(before.Path, out var seen) && seen != before.Content)
             {
                 session.Seen[before.Path] = before.Content;
                 throw new CodeStaleEditException(CodeEdits.Stale(before.Path, seen, before.Content));
             }
-            if (op.Kind == CodePatch.Kind.Delete) { planned.Add((path, before, null)); continue; }
-            var after = op.Hunks.Count == 0 ? before.Content : CodePatch.Apply(before.Content, op.Hunks, path);
+            if (op.Kind == CodePatch.Kind.Delete) { file.Now = null; continue; }
+            var after = op.Hunks.Count == 0 ? text : CodePatch.Apply(text, op.Hunks, path);
             if (CodeProtocol.EscapedTwice(path, string.Join("\n", op.Hunks.SelectMany(h => h.After)))) throw new InvalidDataException(CodeProtocol.EscapedTwiceMessage);
             if (op.MoveTo.Length == 0)
             {
-                if (after == before.Content) throw new InvalidDataException("The patch makes no change to " + path + ". Read the file and make the patch against its current text.");
-                planned.Add((path, before, after)); continue;
+                if (after == text) throw new InvalidDataException("The patch makes no change to " + path + ". Read the file and make the patch against its current text.");
+                file.Now = after; continue;
             }
-            if (File.Exists(scope.Resolve(op.MoveTo))) throw new InvalidDataException(op.MoveTo + " already exists, so " + path + " was not moved there.");
-            var moved = Target(op.MoveTo, true);
-            if (!touched.Add(moved)) throw new InvalidDataException(moved + " appears twice in the patch.");
-            planned.Add((path, before, null));
-            planned.Add((moved, null, after));
+            var moved = Open(op.MoveTo);
+            if (moved.Now != null) throw new InvalidDataException(op.MoveTo + " already exists, so " + path + " was not moved there.");
+            file.Now = null; moved.Now = after;
         }
+        var planned = files.Where(f => f.Now != f.Before?.Content).Select(f => (f.Path, f.Before, After: f.Now)).ToList();
+        if (planned.Count == 0) throw new InvalidDataException("The patch changes nothing.");
         // Sizes and text are checked before the first file is written.
         foreach (var item in planned) if (item.After != null) _ = CodeWorkspace.Bytes(item.After, item.Before?.Bom == true);
         if (session.Permission == CodePermission.ReviewEdits)
@@ -73,6 +74,7 @@ public sealed partial class CodeEngine
                 }
             }
             await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path, Exact = CodeContext.Hash(input.Trim()) });
+            CodeEdits.StillAsShown(scope, session, planned.Select(p => (p.Path, p.Before)));
         }
         ct.ThrowIfCancellationRequested();
         var turn = session.Turns.Last(t => t.Role == "user");
@@ -90,7 +92,7 @@ public sealed partial class CodeEngine
                 using (var held = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     var bytes = new byte[held.Length]; held.ReadExactly(bytes);
-                    if (CodeProtocol.Hash(bytes) != before!.Sha256) throw new CodeStaleEditException(path + " changed while this patch was being reviewed. Nothing more was written.");
+                    if (CodeProtocol.Hash(bytes) != before!.Sha256) throw new CodeStaleEditException(CodeEdits.ChangedWhileWaiting(path, null, null));
                 }
                 File.Delete(full);
                 change.After = ""; change.AfterHash = ""; change.AfterMissing = true;
@@ -109,5 +111,14 @@ public sealed partial class CodeEngine
             report.Add(CodeEdits.Result(edited.Path, before?.Content, edited.Content, false));
         }
         return new(string.Join("\n", report), "changes", "") { ChangedFile = firstWritten, Created = firstCreated, HelperChanged = planned.Select(p => p.Path).ToArray() };
+    }
+
+    /// <summary>A file a patch touches: as it is on disk, and as the sections so far leave it (null: no such file).</summary>
+    sealed class PatchedFile(string full, string path, CodeFile? before)
+    {
+        public string Full => full;
+        public string Path => path;
+        public CodeFile? Before => before;
+        public string? Now { get; set; } = before?.Content;
     }
 }

@@ -1,0 +1,94 @@
+import Foundation
+
+/// What apply_patch is going to write (docs/design/harness-parity.md §6): every section is worked out before any file is
+/// touched, each on what the ones before it left, so a patch may have several sections for one file (docs/design/review-fixes.md §24).
+struct PatchPlan {
+    /// A file the patch touches: as it is on disk, and as the sections so far leave it (nil: no such file).
+    struct Planned {
+        let key: String
+        let path: String
+        let before: String?
+        var after: String?
+    }
+    private(set) var files: [Planned] = []
+
+    /// `seen` is what the model last saw of each file: one that changed on disk since is shown to it instead.
+    init(_ patch: String, workspace: Workspace, seen: inout [String: String]) throws {
+        do {
+            for op in try ApplyPatch.parse(patch) { try add(op, workspace: workspace, seen: &seen) }
+        } catch let invalid as ApplyPatch.Invalid { throw MasonError(invalid.description) }
+        files.removeAll { file in
+            guard let before = file.before, let after = file.after else { return file.before == nil && file.after == nil }
+            return before.utf8.elementsEqual(after.utf8)
+        }
+        if files.isEmpty { throw MasonError("The patch changes nothing.") }
+        for file in files where (file.after?.utf8.count ?? 0) > Workspace.maxFileBytes { throw MasonError("\(file.path) would be larger than 2 MiB. Nothing was changed.") }
+        // A file that moves is written at its new place before it goes from the old one, so it is never nowhere. Only what
+        // stands where a folder has to be goes first.
+        let written = files.filter { $0.after != nil }, gone = files.filter { $0.after == nil }
+        let inTheWay = gone.filter { file in written.contains { $0.key.hasPrefix(file.key + "/") } }.map(\.key)
+        files = gone.filter { inTheWay.contains($0.key) } + written + gone.filter { !inTheWay.contains($0.key) }
+    }
+
+    private mutating func open(_ path: String, workspace: Workspace, seen: inout [String: String]) throws -> Int {
+        let key = Agent.scopePath(path, workspace: workspace)
+        if let at = files.firstIndex(where: { $0.key == key }) { return at }
+        let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
+        if let before, let saw = seen[key], saw != before {
+            seen[key] = before
+            throw MasonError(FileTools.staleMessage(path: path, current: before, near: nil))
+        }
+        files.append(Planned(key: key, path: path, before: before, after: before))
+        return files.count - 1
+    }
+
+    private mutating func add(_ op: ApplyPatch.FileOp, workspace: Workspace, seen: inout [String: String]) throws {
+        let at = try open(op.path, workspace: workspace, seen: &seen)
+        switch op.kind {
+        case .add:
+            guard files[at].after == nil else { throw MasonError("\(op.path) already exists; change it with *** Update File. Nothing was changed.") }
+            files[at].after = op.lines.joined(separator: "\n") + "\n"
+        case .delete:
+            guard files[at].after != nil else { throw MasonError("\(op.path) does not exist. Nothing was changed.") }
+            files[at].after = nil
+        case .update:
+            guard let text = files[at].after else { throw MasonError("\(op.path) does not exist; create it with *** Add File. Nothing was changed.") }
+            let after: String
+            do { after = try ApplyPatch.apply(op, to: text) } catch let invalid as ApplyPatch.Invalid {
+                seen[files[at].key] = files[at].before
+                throw MasonError(invalid.description + " Nothing was changed.")
+            }
+            guard let to = op.moveTo, case let key = Agent.scopePath(to, workspace: workspace), key != files[at].key else { files[at].after = after; return }
+            _ = try workspace.resolve(to)
+            // The place may be one that an earlier section left empty.
+            guard files.first(where: { $0.key == key }).map({ $0.after == nil }) ?? !workspace.exists(to) else { throw MasonError("\(to) already exists. Nothing was changed.") }
+            let moved = try open(to, workspace: workspace, seen: &seen)
+            files[at].after = nil; files[moved].after = after
+        }
+    }
+}
+
+extension Agent {
+    /// Writes what a patch came to, and returns what is said about each file. When one can't be written, the ones before it
+    /// are there already, and the model has to know which (docs/design/review-fixes.md §24).
+    func writePatch(_ planned: [PatchPlan.Planned], workspace: Workspace, session: inout Session) throws -> [String] {
+        var said: [String] = []
+        for (index, file) in planned.enumerated() {
+            do {
+                if let after = file.after { try workspace.write(file.path, after) } else { try workspace.delete(file.path) }
+            } catch where index > 0 {
+                let missing = planned[index...].map(\.path).joined(separator: ", ")
+                throw MasonError("\(file.path) could not be \(file.after == nil ? "deleted" : "written"): \(ToolFailure.words(error))\nNot changed: \(missing).\nChanged before that:\n" + said.joined(separator: "\n"))
+            }
+            seen[file.key] = file.after
+            if let after = file.after {
+                record(path: file.key, before: file.before, after: after, session: &session)
+                said.append(Agent.changeResult(file.before == nil ? "Created" : "Edited", path: file.path, before: file.before, after: after, loose: false))
+            } else {
+                recordDeleted(path: file.key, before: file.before, session: &session)
+                said.append("Deleted \(file.path).")
+            }
+        }
+        return said
+    }
+}

@@ -253,7 +253,7 @@ public sealed class CodeWorkspace
         // Hold the file without write/delete sharing while verifying and replacing its bytes.
         using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
         using var current = new MemoryStream(); stream.CopyTo(current);
-        if (CodeProtocol.Hash(current.ToArray()) != file.Sha256) throw new CodeStaleEditException("File changed while this edit was being reviewed.");
+        if (CodeProtocol.Hash(current.ToArray()) != file.Sha256) throw new CodeStaleEditException(CodeEdits.ChangedWhileWaiting(file.Path, null, null));
         onCommit?.Invoke(file,content);
         stream.Position = 0; stream.Write(bytes); stream.SetLength(bytes.Length); stream.Flush(true);
         return new(file.Path, content, CodeProtocol.Hash(bytes), file.Bom);

@@ -1618,6 +1618,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 string diff = prior == null ? S(a, "content") : whole ? string.Join("\n", CodeProtocol.Diff(prior.Content, next!).Where(r => r.Kind != ' ').Take(120).Select(r => r.Kind + " " + r.Text))
                     : string.Join("\n\n", edits.Select(e => "Replace" + (e.ReplaceAll ? " every match of" : "") + ":\n" + e.OldText + "\nWith:\n" + e.NewText));
                 await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path, Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
+                CodeEdits.StillAsShown(scope, session, [(path, prior)]);
             }
             ct.ThrowIfCancellationRequested();
             var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);

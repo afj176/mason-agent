@@ -78,11 +78,22 @@ public enum FileTools {
         return found
     }
 
+    /// A passage that begins with a bare line feed begins at the CR when the file has one there, so the two are never parted.
+    static func fromCR(_ range: Range<String.Index>, in text: String) -> Range<String.Index> {
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex, scalars[range.lowerBound] == "\n" else { return range }
+        let before = scalars.index(before: range.lowerBound)
+        return scalars[before] == "\r" ? before..<range.upperBound : range
+    }
+
     /// Tries old_text exactly, then with CRLF/LF normalised, then ignoring trailing whitespace per line, then ignoring
     /// leading indentation too. The first pass that matches decides.
     public static func locate(_ old: String, in text: String) -> Located? {
         let exact = occurrences(of: old, in: text)
-        if !exact.isEmpty { return Located(ranges: exact, loose: false) }
+        if !exact.isEmpty {
+            let whole = exact.map { fromCR($0, in: text) }
+            return Located(ranges: whole, loose: whole != exact)
+        }
         // Line endings as the file writes them.
         let crlf = text.contains("\r\n")
         let unified = old.replacingOccurrences(of: "\r\n", with: "\n")
