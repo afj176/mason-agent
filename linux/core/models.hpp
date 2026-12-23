@@ -65,6 +65,10 @@ std::vector<ModelFolder> model_folders();
 std::string usual_places();
 /// Whether a model's file lies in a folder.
 bool in_folder(const LocalModel& model, const fs::path& folder);
+/// What moving a model to the Trash takes: every part of a split model, or the model's folder, and the files each link
+/// leads to. In a Hugging Face cache a model's name is a link to the stored file, sometimes through a second link, and
+/// without the stored file nothing is freed. A folder adds what the links directly in it keep outside it.
+std::vector<fs::path> trash_paths(const LocalModel& model);
 /// The vision companion files that load with a model in the list: part of that model, not models of their own.
 std::set<std::string> companion_files(const std::vector<LocalModel>& models);
 /// Every model file in the folders. None is left out: one Mason can't run says why.

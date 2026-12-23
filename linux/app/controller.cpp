@@ -2614,16 +2614,7 @@ void Controller::trash_model(const LocalModel& model) {
         return;
     }
     // Every part of a split model goes, and in the Hugging Face cache the stored file behind each link too.
-    std::vector<fs::path> paths = model.transformers ? std::vector<fs::path>{model.path} : gguf_parts(model.path);
-    std::vector<fs::path> targets;
-    for (const fs::path& path : paths) {
-        std::error_code failure;
-        if (fs::is_symlink(path, failure)) {
-            const fs::path target = fs::canonical(path, failure);
-            if (!failure) targets.push_back(target);
-        }
-    }
-    paths.insert(paths.end(), targets.begin(), targets.end());
+    const std::vector<fs::path> paths = trash_paths(model);
     std::string problem;
     for (const fs::path& path : paths) {
         GFile* file = g_file_new_for_path(path.c_str());

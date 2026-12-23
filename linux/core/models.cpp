@@ -252,6 +252,43 @@ bool in_folder(const LocalModel& model, const fs::path& folder) {
     return !inside.empty() && *inside.begin() != ".." && inside != ".";
 }
 
+// The files a link leads to, nearest first. None for a plain file, and a link to a folder is not followed.
+static std::vector<fs::path> behind(const fs::path& link) {
+    std::vector<fs::path> hops;
+    fs::path at = link;
+    std::error_code failure;
+    for (int hop = 0; hop < 8 && fs::is_symlink(at, failure); hop++) {
+        const fs::path to = fs::read_symlink(at, failure);
+        if (failure) break;
+        at = (to.is_absolute() ? to : at.parent_path() / to).lexically_normal();
+        const fs::file_status found = fs::symlink_status(at, failure);
+        if (failure || !fs::exists(found) || fs::is_directory(found) || at == link || std::find(hops.begin(), hops.end(), at) != hops.end()) break;
+        hops.push_back(at);
+    }
+    return hops;
+}
+
+std::vector<fs::path> trash_paths(const LocalModel& model) {
+    std::vector<fs::path> paths = model.transformers ? std::vector<fs::path>{model.path} : gguf_parts(model.path);
+    std::vector<fs::path> links = paths;
+    std::error_code failure;
+    if (model.transformers) {
+        links.clear();
+        if (!fs::is_symlink(model.path, failure))
+            for (fs::directory_iterator it(model.path, failure), end; !failure && it != end; it.increment(failure)) links.push_back(it->path());
+        std::sort(links.begin(), links.end());
+    }
+    for (const fs::path& link : links) {
+        for (const fs::path& stored : behind(link)) {
+            // What a folder's link keeps inside the folder goes with the folder.
+            const fs::path inside = stored.lexically_relative(model.path);
+            if (model.transformers && !inside.empty() && *inside.begin() != ".." && inside != ".") continue;
+            if (std::find(paths.begin(), paths.end(), stored) == paths.end()) paths.push_back(stored);
+        }
+    }
+    return paths;
+}
+
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
     static const std::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once

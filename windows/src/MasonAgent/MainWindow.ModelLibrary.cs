@@ -281,7 +281,8 @@ public sealed partial class MainWindow
     {
         if (LoadedModel(m) != null || modelServing.Starting?.Model.Path == m.Path) { await Notice("Delete model", "Unload " + ModelsPage.Name(m) + " first."); return; }
         if (!await ConfirmRecycle(ModelsPage.Name(m), ModelsPage.Size(m.Bytes))) return;
-        var files = FilesToDelete(m);
+        // In a Hugging Face cache the name is a link: the stored file behind it goes too, or nothing is freed.
+        var files = ModelDiscovery.WithStored(FilesToDelete(m));
         try
         {
             await Task.Run(() =>

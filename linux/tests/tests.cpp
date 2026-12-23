@@ -658,6 +658,27 @@ static void test_model_memory() {
     CHECK(read_gguf_profile(root / "split/Big-00001-of-00002.gguf").weight_bytes == 5.0 * GiB);
     CHECK(gguf_total_bytes(root / "coder/Coder-7B-Q4_K_M.gguf") == 4 * GiB);
 
+    // A Hugging Face cache: a model's name under snapshots/ is a link to the stored file in blobs/, sometimes through a
+    // second link to a store the repositories share. The Trash takes the stored file too, or nothing is freed.
+    {
+        const fs::path hub = fs::canonical(root) / "hub", repo = hub / "models--acme--Nova-GGUF", snapshot = repo / "snapshots" / std::string(40, 'a');
+        fs::create_directories(snapshot);
+        fs::create_directories(repo / "blobs");
+        fs::create_directories(hub / "blobs/ab");
+        std::ofstream(repo / "blobs/one") << "x";
+        std::ofstream(hub / "blobs/ab/two") << "x";
+        std::ofstream(snapshot / "README.md") << "Nova";
+        fs::create_symlink("../../blobs/one", snapshot / "Nova-Q4_K_M.gguf");
+        fs::create_symlink("../../blobs/ab/two", repo / "blobs/two");
+        fs::create_symlink("../../blobs/two", snapshot / "Nova-Q8_0.gguf");
+        const auto takes = [](const fs::path& path, bool folder = false) { return trash_paths(LocalModel{"Nova", path.string(), 1, "test", folder}); };
+        CHECK(takes(snapshot / "Nova-Q4_K_M.gguf") == (std::vector<fs::path>{snapshot / "Nova-Q4_K_M.gguf", repo / "blobs/one"}));
+        CHECK(takes(snapshot / "Nova-Q8_0.gguf") == (std::vector<fs::path>{snapshot / "Nova-Q8_0.gguf", repo / "blobs/two", hub / "blobs/ab/two"}));
+        CHECK(takes(repo / "blobs/one") == (std::vector<fs::path>{repo / "blobs/one"}));
+        // A folder of Transformers weights: what its links keep outside it goes too; what is in it goes with it.
+        CHECK(takes(snapshot, true) == (std::vector<fs::path>{snapshot, repo / "blobs/one", repo / "blobs/two", hub / "blobs/ab/two"}));
+    }
+
     // Transformers folders: FP16 serving weights from the safetensors headers, KV from config.json.
     const fs::path folder = root / "hf/tiny";
     fs::create_directories(folder);

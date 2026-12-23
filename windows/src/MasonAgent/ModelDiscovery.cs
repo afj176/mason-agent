@@ -261,6 +261,39 @@ public static partial class ModelDiscovery
             catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { }
         }
     }
+    /// <summary>What deleting these really removes: each file or folder and, where one is a link, the files it leads to. In a
+    /// Hugging Face cache a model's name under snapshots/ is a link to the stored file in blobs/, sometimes through a second
+    /// link; without the stored file nothing is freed. A folder adds what the links directly in it keep outside it.</summary>
+    public static string[] WithStored(IEnumerable<string> files)
+    {
+        var all = new List<string>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string path) { if (seen.Add(path)) all.Add(path); }
+        var named = files.ToArray(); foreach (var file in named) Add(file);
+        foreach (var file in named)
+        {
+            try
+            {
+                if (!Directory.Exists(file)) { foreach (var stored in Behind(file)) Add(stored); continue; }
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                var inside = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(file)) + System.IO.Path.DirectorySeparatorChar;
+                foreach (var entry in Directory.EnumerateFiles(file)) foreach (var stored in Behind(entry)) if (!stored.StartsWith(inside, StringComparison.OrdinalIgnoreCase)) Add(stored);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return all.ToArray();
+    }
+    /// <summary>The files a link leads to, nearest first. None for a plain file, and a link to a folder is not followed.</summary>
+    static List<string> Behind(string path)
+    {
+        var hops = new List<string>(); var at = path;
+        for (int hop = 0; hop < 8 && new FileInfo(at).LinkTarget is { } target && System.IO.Path.GetDirectoryName(at) is { } folder; hop++)
+        {
+            at = System.IO.Path.GetFullPath(target, folder);
+            if (!File.Exists(at) || at.Equals(path, StringComparison.OrdinalIgnoreCase) || hops.Contains(at, StringComparer.OrdinalIgnoreCase)) break;
+            hops.Add(at);
+        }
+        return hops;
+    }
     // ERROR_UNTRUSTED_MOUNT_POINT (448); classify by code, independent of OS language.
     public static bool IsRedirectionBlocked(Exception error) => error is IOException && error.HResult == unchecked((int)0x800701C0);
     const string OllamaNote = " · uses GGUF settings, not Ollama template/parameter overrides";
