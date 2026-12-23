@@ -63,8 +63,15 @@ static class TrustChecks
         var broken = File.ReadAllText(list);
         CodeTrust.FirstStart(data);
         check(!CodeTrust.Trusted(data, project) && File.ReadAllText(list) == broken, "trust: a list that can't be read asks again and is left as it is");
-        var note = CodeTrust.Trust(data, project); var kept = Directory.GetFiles(data, "trusted-folders-unreadable-*.json").SingleOrDefault();
-        check(kept != null && File.ReadAllText(kept) == broken && note?.Contains(kept) == true && CodeTrust.Trusted(data, project), "trust: a new list is started beside the unreadable one, which is kept and named: " + note);
+        var note = CodeTrust.Trust(data, project); var kept = Path.Combine(data, "trusted-folders.damaged.json");
+        check(File.Exists(kept) && File.ReadAllText(kept) == broken && note?.Contains(kept) == true && CodeTrust.Trusted(data, project), "trust: a new list is started beside the unreadable one, which is kept and named: " + note);
+        File.WriteAllText(list, broken); CodeTrust.Trust(data, project); var second = Path.Combine(data, "trusted-folders.damaged-2.json");
+        check(File.ReadAllText(kept) == broken && File.Exists(second) && File.ReadAllText(second) == broken, "trust: a second unreadable list doesn't replace the first one that was kept");
+        foreach (var empty in new[] { "", new string('\0', 40) })
+        {
+            File.WriteAllText(list, empty);
+            check(!CodeTrust.Trusted(data, project) && CodeTrust.Trust(data, project) == null && CodeTrust.Trusted(data, project) && Directory.GetFiles(data, "trusted-folders.damaged*").Length == 2, "trust: a list without its content, as a power cut can leave it, asks again and holds nothing to keep (" + empty.Length + " bytes)");
+        }
 
         // The app and mason can answer at the same moment.
         var many = Enumerable.Range(0, 12).Select(i => Folder(area, "many", "p" + i)).ToArray();

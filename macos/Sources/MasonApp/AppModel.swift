@@ -39,6 +39,11 @@ final class AppModel: ObservableObject {
     @Published var closedAsk: String?
     /// The session or chat "Delete …?" asks about (Deleting.swift).
     @Published var deleteAsk: DeleteAsk?
+    /// "Trust this folder?" while it shows (AppModel+Trust.swift). The other two hold what it is for and the answer until
+    /// it has closed.
+    @Published var trustAsk: TrustAsk?
+    var trustOpen: TrustAsk?
+    var trustGiven = false
     /// Sending with no model to run: the "Choose a model first" alert, which leads to Models.
     @Published var noModelShown = false
     /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
@@ -256,6 +261,8 @@ final class AppModel: ObservableObject {
     var modelTask: Task<Void, Never>?
 
     init() {
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        Trust.firstStart()
         do {
             // The index opens the window at once with the newest session; the rest are read off the main actor
             // (harness-speed.md §9). Sessions changed meanwhile win over what the background read returns.
@@ -352,6 +359,8 @@ final class AppModel: ObservableObject {
         let answered = isolation != nil || initialise
         let text = (given ?? (answered ? backgroundAsk : nil) ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let current = session, !text.isEmpty, !text.hasPrefix("/"), let workspace = try? Workspace(path: current.listedProject) else { return }
+        guard trusts(current.workspace, then: { $0.sendBackground(text, isolation: isolation, initialise: initialise) },
+                     kept: { if given != nil { $0.drafts.putBack(text, in: .session(current.id)) } }) else { return }
         guard let endpoint else { noModelShown = true; return }
         if isolation == nil, !initialise, !BackgroundTasks.isRepository(workspace) { backgroundAsk = text; backgroundAsking = true; return }
         backgroundAsk = nil; backgroundAsking = false
@@ -731,17 +740,21 @@ final class AppModel: ObservableObject {
     }
 
     func openFolder() {
+        if let folder = chooseFolder() { newSession(in: folder) }
+    }
+
+    func chooseFolder() -> String? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
         panel.prompt = "Open Project"
         panel.message = "Choose the project folder Mason should work in."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        newSession(in: url.path)
+        return panel.runModal() == .OK ? panel.url?.path : nil
     }
 
     func newSession(in folder: String? = nil) {
         guard let store else { return }
         guard let path = folder ?? session?.listedProject else { openFolder(); return }
+        guard trusts(path, then: { $0.newSession(in: path) }) else { return }
         do {
             let workspace = try Workspace(path: path)
             // Reuse an untouched session rather than collecting empty ones; one that another mason has open, or used
@@ -764,6 +777,8 @@ final class AppModel: ObservableObject {
         drafts.forget(.session(session.id)); held.forget(.session(session.id))
         sessions.removeAll { $0.id == session.id }
         if selection == session.id { selection = sessions.first?.id }
+        // With its last session a project leaves the list, and Mason asks again when it comes back.
+        if store?.summaries.contains(where: { $0.listedProject == session.listedProject }) == false { Trust.forget(session.listedProject, home: dataHome) }
     }
 
     /// The access chip's level: Plan, Ask before changes, Edit files, Auto or Full access (docs/design/access.md). The
@@ -810,6 +825,8 @@ final class AppModel: ObservableObject {
             }
             followUp(steer: false); return
         }
+        // Whether the folder is trusted comes first, so what is in the box stays there as it is.
+        if !draft.isEmpty || design.startShown, let current = session, !trusts(current.workspace, then: { $0.send() }) { return }
         // Start a design's panel: its choices go with what is typed as the request (design-live.md §6).
         if design.startShown, !draft.hasPrefix("/") {
             draft = DesignStart.request(design.startChoices, describe: draft.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -872,7 +889,7 @@ final class AppModel: ObservableObject {
     /// False when nothing was sent.
     @discardableResult
     func submit(_ text: String, design ask: DesignAsk? = nil) -> Bool {
-        guard !running, let id = selection, sendable(id) else { return false }
+        guard !running, let id = selection, let current = session, trusts(current.workspace, then: { $0.submit(text, design: ask) }), sendable(id) else { return false }
         // While a model loads, the message waits and is sent when the model is ready.
         if composerGate.blocksSend { return false }
         if modelChip.isLoading { held.hold(HeldMessages.Message(text, design: ask, in: .session(id))); return true }

@@ -333,6 +333,8 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
     @Published var picking = false
     @Published var serving = false
     @Published var busy = false
+    /// The command that starts the project's server, while the user is asked about it, and what a yes starts.
+    @Published private(set) var question: (ask: ApprovalRequest, command: String, workflow: String, port: Int, session: UUID)?
     let view: WKWebView
     /// A page here may load only from this computer: its own requests to other hosts are blocked too.
     private let gate: LoopbackGate
@@ -364,7 +366,7 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
         guard workspace != root else { return }
         pages?.stop(); pages = nil
         stopServer()
-        root = workspace; page = ""; picked = nil; note = ""
+        root = workspace; page = ""; picked = nil; note = ""; question = nil
         guard let folder = try? Workspace(path: workspace), let made = try? PagePreview(workspace: folder) else { note = "The project's pages could not be served."; return }
         pages = made
         if folder.exists("index.html") { open("index.html") } else { note = "Type the path of an HTML page in this project, or start its development server." }
@@ -406,20 +408,41 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
         }
     }
 
-    func startServer(workflow: String, port: String) {
+    /// The command is one of the project's own, so it starts once a rule, the access level or the user allowed it
+    /// (docs/design/review-fixes.md §4).
+    func startServer(workflow: String, port: String, for session: Session) {
         guard !busy, let folder = try? Workspace(path: root) else { return }
         guard !workflow.isEmpty, let number = Int(port) else { note = "Name the workflow that starts the server, and the port it listens on."; return }
+        question = nil
+        do {
+            switch try ProjectCommand.server(workflow, in: folder, session: session) {
+            case .starts(let command): run(command, of: workflow, port: number, in: folder)
+            case .refused: note = ProjectCommand.refusedWords
+            case .asks(let ask, let command): question = (ask, command, workflow, number, session.id); note = ""
+            }
+        } catch { note = (error as? MasonError)?.description ?? error.localizedDescription }
+    }
+
+    private func run(_ command: String, of workflow: String, port: Int, in folder: Workspace) {
         busy = true
         note = "Starting \(workflow) with your account, and waiting for port \(port)…"
         Task {
             do {
-                let started = try await SitePreview.DevServer(workspace: folder, workflow: workflow, port: number)
+                let started = try await SitePreview.DevServer(workspace: folder, workflow: workflow, command: command, port: port)
                 server = started
                 serving = true
                 open(started.address)
             } catch { note = (error as? MasonError)?.description ?? error.localizedDescription }
             busy = false
         }
+    }
+
+    func answer(allow: Bool) {
+        guard let asked = question, let folder = try? Workspace(path: root) else { return }
+        question = nil
+        guard allow else { note = "The server was not started."; return }
+        ProjectCommand.allowServer(asked.command, session: asked.session)
+        if !busy { run(asked.command, of: asked.workflow, port: asked.port, in: folder) }
     }
 
     func stopServer() {
@@ -489,6 +512,13 @@ struct WebsitePanel: View {
         }
     }
 
+    func startServer() {
+        let start = { [state, session, name = workflow.trimmingCharacters(in: .whitespaces), number = port.trimmingCharacters(in: .whitespaces)] in
+            state.startServer(workflow: name, port: number, for: session)
+        }
+        if model.trusts(session.workspace, then: { _ in start() }) { start() }
+    }
+
     var website: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -506,10 +536,19 @@ struct WebsitePanel: View {
                 HStack {
                     TextField("Workflow", text: $workflow).textFieldStyle(.roundedBorder).help("A workflow in mason.workflows.json that starts the project's server")
                     TextField("Port", text: $port).textFieldStyle(.roundedBorder).frame(width: 70)
-                    Button(state.serving ? "Stop" : "Start") {
-                        if state.serving { state.stopServer() } else { state.startServer(workflow: workflow.trimmingCharacters(in: .whitespaces), port: port.trimmingCharacters(in: .whitespaces)) }
+                    Button(state.serving ? "Stop" : "Start") { if state.serving { state.stopServer() } else { startServer() } }
+                        .disabled(state.busy)
+                }
+            }
+            if let asked = state.question?.ask {
+                VStack(alignment: .leading, spacing: 8) {
+                    CommandBox(text: asked.title)
+                    if !asked.place.isEmpty { Text(asked.place).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle) }
+                    Text(asked.detail).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Allow once") { state.answer(allow: true) }.buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                        Button("Decline") { state.answer(allow: false) }.buttonStyle(ShellButtonStyle(size: 13))
                     }
-                    .disabled(state.busy)
                 }
             }
             if !state.note.isEmpty {

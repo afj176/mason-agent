@@ -23,7 +23,8 @@ internal sealed partial class Interactive
         string bar = Term.Paint(Term.Yellow, "  ▌ "); int room = Math.Max(20, Term.Width - 6);
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, CodeTrust.Title));
-        for (int at = 0; at < folder.Length; at += room) Term.Line(bar + folder.Substring(at, Math.Min(room, folder.Length - at)));
+        var path = CodeVisible.Line(folder);
+        for (int at = 0; at < path.Length; at += room) Term.Line(bar + path.Substring(at, Math.Min(room, path.Length - at)));
         foreach (var line in Wrap(CodeTrust.Text, room)) Term.Line(bar + Term.Paint(Term.Dim, line));
         Term.Write("  " + Term.Paint(Term.Accent, "1") + " " + CodeTrust.Accept + "   " + Term.Paint(Term.Accent, "2") + " " + CodeTrust.Leave + "  › ");
         // Ctrl+C leaves too: before the session starts nothing else listens to it.

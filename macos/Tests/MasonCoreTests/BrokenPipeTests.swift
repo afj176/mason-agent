@@ -35,6 +35,24 @@ final class BrokenPipeTests: XCTestCase {
         catch { XCTAssertEqual((error as? McpEnded)?.words, "notes stopped before answering tools/list.", "\(error)") }
     }
 
+    /// `mason exec … 2>&1 | head`: what a run left out has nobody to read it, and the run goes on.
+    func testARunGoesOnWhenNobodyReadsStderr() async throws {
+        BrokenPipe.handle()
+        let project = folder.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try "Read this.\n@style.md\n".write(to: project.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        try "Two spaces.".write(to: project.appendingPathComponent("style.md"), atomically: true, encoding: .utf8)
+        let pipe = Pipe(), own = dup(2)
+        try pipe.fileHandleForReading.close()
+        dup2(pipe.fileHandleForWriting.fileDescriptor, 2)
+        defer { dup2(own, 2); close(own) }
+        var lines: [String] = []
+        let code = await ScriptOperations.run(["exec", "--workspace", project.path, "--profile", folder.path + "/journal", "--prompt", "Hello"], home: folder.appendingPathComponent("home"),
+                                              model: ScriptedModel([ModelReply(text: "Hi.")])) { lines.append($0) }
+        XCTAssertEqual(code, 0)
+        XCTAssertTrue(lines.contains { $0.contains("run.checks") && $0.contains("isn't trusted yet") }, lines.joined(separator: "\n"))
+    }
+
     func testCommandsStillEndWhenWhatReadsThemHasGone() async throws {
         BrokenPipe.handle()
         let workspace = try Workspace(path: folder.path)

@@ -31,8 +31,9 @@ extension AppModel {
 
     /// The project picked on the new-session screen; what is typed there goes along.
     func pickProject(_ project: String?) {
+        guard let project = project ?? chooseFolder(), trusts(project, then: { $0.pickProject(project) }) else { return }
         let from = box
-        if let project { newSession(in: project) } else { openFolder() }
+        newSession(in: project)
         drafts.move(from: from, to: box)
     }
 

@@ -733,7 +733,7 @@ extension AppModel {
 
     /// Fix the differences: one request that lists them, with both pictures.
     func fixDesignDifferences() {
-        guard let comparison = design.comparison, var current = editable() else { return }
+        guard let comparison = design.comparison, let folder = session?.workspace, trusts(folder, then: { $0.fixDesignDifferences() }), var current = editable() else { return }
         let pictures = [comparison.framePicture, comparison.builtPicture].compactMap { $0 }.map { URL(fileURLWithPath: current.workspace).appendingPathComponent($0).path }
         if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; save(current) }
         design.comparing = false
@@ -797,6 +797,7 @@ extension AppModel {
     /// Send to Mason: each element and property `old → new`, with pictures of the frame before and after.
     func sendDesignAdjustments() {
         let list = designAdjustments
+        if !list.isEmpty, let folder = session?.workspace, !trusts(folder, then: { $0.sendDesignAdjustments() }) { return }
         guard !list.isEmpty, let view = design.focusedView else {
             if !list.isEmpty { draft = DesignAdjust.request(list) + (draft.isEmpty ? "" : "\n\n" + draft); clearPendingAdjustments(); send() }
             return

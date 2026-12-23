@@ -20,12 +20,14 @@ extension AppModel {
     /// Picking an answer sends it as the user's next message, exactly as if typed. An access answer 1–3 first sets the
     /// session's level, as the access chip does.
     func answerAsk(_ choice: Asks.Choice) {
+        guard let current = session, trusts(current.workspace, then: { $0.answerAsk(choice) }) else { return }
         if let level = choice.level { setLevel(level) }
         answerAsk(text: choice.message)
     }
 
     /// Sends an answer through the same path as typing; what was in the message box stays there.
     func answerAsk(text: String) {
+        guard let current = session, trusts(current.workspace, then: { $0.answerAsk(text: text) }) else { return }
         let kept = draft
         draft = text
         send()

@@ -31,6 +31,7 @@ final class RunFeed: @unchecked Sendable {
     init(session: UUID, started: Date = Date()) { questions = QuestionLine(session: session); screen = LiveScreen(started: started) }
 
     func push(_ event: AgentEvent) {
+        if case .leftOut = event, !Term.interactive { CLI.sayLeftOut(); return }
         screen.push(event)
         lock.lock(); defer { lock.unlock() }
         switch event {
@@ -91,8 +92,10 @@ final class CLI: ModelSelection {
 
     static let usage = """
         mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access] [--max-steps N]
+              [--trust]
           Opens an interactive session in the current folder. No options are needed: mason uses a model that is
           already running, restarts the one you used last, or helps you choose or download one.
+          The first time in a folder mason asks whether you trust it; --trust answers that beforehand.
           New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works), --edits at Edit files, --auto at Auto.
           --full-access starts at Full access: any command and any site without asking (the flag is the consent).
           There is no step limit unless you set one: --max-steps N (1 to 500) for this session, or /steps N.
@@ -119,6 +122,8 @@ final class CLI: ModelSelection {
         if arguments.contains("--version") { print("mason \(MasonVersion.current)"); return 0 }
         if arguments.contains("--help") || arguments.contains("-h") { print(usage); print(ScriptOperations.usage); return 0 }
         if arguments.first == "theme" { theme(arguments.dropFirst().joined(separator: " ")); return 0 }
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        Trust.firstStart()
         // A script operation prints JSON Lines and exits; everything else opens the interactive session.
         if let first = arguments.first, ScriptOperations.names.contains(first) {
             return await ScriptOperations.run(arguments) { print($0); if fflush(stdout) != 0, errno == EPIPE { BrokenPipe.end() } }
@@ -127,7 +132,7 @@ final class CLI: ModelSelection {
         while index < arguments.count {
             let name = arguments[index]; index += 1
             switch name {
-            case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due", "--full-access": flags.insert(String(name.dropFirst(2)))
+            case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due", "--full-access", "--trust": flags.insert(String(name.dropFirst(2)))
             case "--plan": flags.insert("read-only")
             case "--workspace", "--endpoint", "--model", "--max-steps":
                 guard index < arguments.count else { Term.complain("\(name) needs a value."); return 1 }
@@ -151,6 +156,7 @@ final class CLI: ModelSelection {
             }
             guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
             let workspace = try Workspace(path: values["workspace"] ?? FileManager.default.currentDirectoryPath)
+            guard enter(workspace.root.path, home: DataHome.url, yes: flags.contains("trust")) else { return 0 }
             // The index is read first; only the session in use is read from its file (harness-speed.md §9).
             let store = try SessionStore(lazily: true)
             // One that no other program has open: the session used last with --resume, or one still waiting for its first
@@ -437,7 +443,7 @@ final class CLI: ModelSelection {
         }
         let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
         if !verbs.contains(verb) || verb == "here" || verb == "init" {
-            guard await resolveModel() else { return }
+            guard CLI.enter(workspace.root.path, home: home), await resolveModel() else { return }
         }
         if !verbs.contains(verb), !BackgroundTasks.isRepository(workspace) {
             say(BackgroundTasks.notGitQuestion)
@@ -469,6 +475,7 @@ final class CLI: ModelSelection {
     // MARK: running a request
 
     func send(_ input: String, variants: (frame: String, count: Int)? = nil) async {
+        guard CLI.enter(workspace.root.path, home: home) else { return }
         guard await resolveModel() else { return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
@@ -1203,7 +1210,7 @@ final class CLI: ModelSelection {
         case "/roles", "/role": Term.line("  " + ModelsWords.oneModel)
         case "/task", "/tasks":
             if rest.split(separator: " ").first?.lowercased() == "start" {
-                guard await resolveModel() else { break }
+                guard CLI.enter(workspace.root.path, home: home), await resolveModel() else { break }
             }
             for line in try await BackgroundTasks.taskCommand(rest, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/bg":

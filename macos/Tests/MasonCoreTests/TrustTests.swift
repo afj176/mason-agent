@@ -65,9 +65,19 @@ final class TrustTests: XCTestCase {
         XCTAssertFalse(trusted("project"))
         XCTAssertEqual(text(list), broken)
         let note = try XCTUnwrap(trust("project"))
-        let kept = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: home.path).first { $0.hasPrefix("trusted-folders-unreadable-") })
-        XCTAssertEqual(text("data/" + kept), broken)
-        XCTAssertTrue(note.contains(kept) && trusted("project"), note)
+        XCTAssertEqual(text("data/trusted-folders.damaged.json"), broken)
+        XCTAssertTrue(note.contains("trusted-folders.damaged.json") && trusted("project"), note)
+        try put(list, broken)
+        trust("project")
+        XCTAssertEqual([text("data/trusted-folders.damaged.json"), text("data/trusted-folders.damaged-2.json")], [broken, broken], "the first one stays")
+        // One without its content, as a power cut can leave it, holds nothing to keep.
+        for empty in ["", String(repeating: "\0", count: 40)] {
+            try put(list, empty)
+            XCTAssertFalse(trusted("project"))
+            XCTAssertNil(trust("project"))
+            XCTAssertTrue(trusted("project"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("trusted-folders.damaged-3.json").path))
+        }
 
         // The app and mason can answer at the same moment.
         let many = try (0..<12).map { try made("many/p\($0)").path }
@@ -347,6 +357,50 @@ final class TrustTests: XCTestCase {
     }
 
     // MARK: mason exec
+
+    func testTheProjectsServerIsAskedAboutOncePerCommandAndSession() throws {
+        try put("app/mason.workflows.json", #"{"version": 1, "workflows": {"dev": {"executable": "npm", "arguments": ["run", "dev"]}}}"#)
+        let workspace = try Workspace(path: area.appendingPathComponent("app").path)
+        var session = Session(workspace: workspace.root.path)
+        func asks() throws -> String? {
+            switch try ProjectCommand.server("dev", in: workspace, session: session, home: home) {
+            case .asks(let request, _): return request.title
+            case .starts: return nil
+            case .refused: return "refused"
+            }
+        }
+        for level in [Permission.reviewEdits, .workspaceEdits, .auto, .readOnly] {
+            session.permission = level
+            XCTAssertEqual(try asks(), "refused", "never in a folder that isn't trusted")
+        }
+        Trust.trust(workspace.root.path, home: home)
+        for level in [Permission.reviewEdits, .workspaceEdits, .auto, .readOnly] {
+            session.permission = level
+            XCTAssertEqual(try asks(), "Run the workflow dev: 'npm' 'run' 'dev'", "\(level): the command is shown")
+        }
+        session.permission = .fullAccess
+        XCTAssertNil(try asks())
+        session.permission = .auto
+        guard case .asks(let question, let shown) = try ProjectCommand.server("dev", in: workspace, session: session, home: home) else { return XCTFail("asks") }
+        try put("app/mason.workflows.json", #"{"version": 1, "workflows": {"dev": {"executable": "npm", "arguments": ["run", "other"]}}}"#)
+        ProjectCommand.allowServer(shown, session: session.id)
+        XCTAssertEqual([question.title, shown], ["Run the workflow dev: 'npm' 'run' 'dev'", "'npm' 'run' 'dev'"], "a yes starts what was shown")
+        XCTAssertEqual(try asks(), "Run the workflow dev: 'npm' 'run' 'other'", "what the file says since then is asked about")
+        try put("app/mason.workflows.json", #"{"version": 1, "workflows": {"dev": {"executable": "npm", "arguments": ["run", "dev"]}}}"#)
+        XCTAssertNil(try asks(), "asked once")
+        session = Session(workspace: workspace.root.path)
+        session.permission = .auto
+        SessionAllow.allowCommands(session.id)
+        XCTAssertNil(try asks(), "every command is allowed this session")
+        SessionAllow.clear(session.id)
+        var rules = ApprovalRules(home: home, workspace: workspace.root.path)
+        try rules.add(tool: "run_command", prefix: "npm run")
+        XCTAssertNil(try asks(), "a saved rule answers")
+        try rules.add(tool: "run_workflow", prefix: "workflow dev", deny: true)
+        session.permission = .fullAccess
+        XCTAssertEqual(try asks(), "refused", "a saved refusal holds at Full access too")
+        XCTAssertThrowsError(try ProjectCommand.server("missing", in: workspace, session: session, home: home))
+    }
 
     func testExecSaysWhatItLeftOut() async throws {
         try put("project/AGENTS.md", "READ-RULE\n@docs/style.md\n"); try put("project/docs/style.md", "STYLE-RULE")

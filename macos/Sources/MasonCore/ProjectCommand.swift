@@ -17,6 +17,40 @@ public enum ProjectCommand {
         if rules.denies(tool: "run_command", subject: command) || rules.denies(tool: "run_workflow", subject: subject) { return false }
         return rules.allows(tool: "run_command", subject: command) || rules.allows(tool: "run_workflow", subject: subject) ? true : nil
     }
+
+    // MARK: the project's server, for the Website panel
+
+    /// With the command line that was decided about: it is what starts, whatever the file says later.
+    public enum Server {
+        /// A saved rule, the access level or an earlier yes answered.
+        case starts(String)
+        /// A saved rule refuses it, or the folder isn't trusted.
+        case refused
+        case asks(ApprovalRequest, String)
+    }
+    public static let refusedWords = "A saved rule for this project says never to run this command."
+
+    private static let lock = NSLock()
+    /// The commands the user said yes to, by session: asked about once each.
+    private static var allowed: [UUID: Set<String>] = [:]
+
+    /// Whether the workflow that starts the project's server may run, or what to ask the user first. It runs outside the
+    /// sandbox, so every level but Full access asks.
+    public static func server(_ name: String, in workspace: Workspace, session: Session, home: URL = DataHome.url) throws -> Server {
+        guard let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(name) in mason.workflows.json.") }
+        guard Trust.trusted(session.workspace, home: home) else { return .refused }
+        let command = ProjectWorkflows.commandLine(workflow)
+        if let saved = answered(ApprovalRules(home: home, workspace: session.workspace), name, workflow) { return saved ? .starts(command) : .refused }
+        lock.lock(); defer { lock.unlock() }
+        if AccessLevel.of(session) == .full || SessionAllow.commands(session.id) || allowed[session.id]?.contains(command) == true { return .starts(command) }
+        return .asks(question(name, workflow, "The Website panel opens the page it serves. It runs with your account until you stop it."), command)
+    }
+
+    /// Keeps the user's yes for this command line until Mason closes.
+    public static func allowServer(_ command: String, session: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        allowed[session, default: []].insert(command)
+    }
 }
 
 extension Agent {

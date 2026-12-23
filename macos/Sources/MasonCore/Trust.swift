@@ -40,11 +40,12 @@ public enum Trust {
             try locked(home) {
                 var folders = load(home)
                 if folders == nil {
-                    // A list that can't be read may name folders trusted before: it is kept, never written over.
-                    let stamp = DateFormatter()
-                    stamp.locale = Locale(identifier: "en_US_POSIX")
-                    stamp.dateFormat = "yyyyMMdd-HHmmss"
-                    let kept = home.appendingPathComponent("trusted-folders-unreadable-" + stamp.string(from: Date()) + ".json")
+                    // A list that can't be read may name folders trusted before: it is put aside, never written over (§26).
+                    var kept = home.appendingPathComponent("trusted-folders.damaged.json"), number = 1
+                    while FileManager.default.fileExists(atPath: kept.path) {
+                        number += 1
+                        kept = home.appendingPathComponent("trusted-folders.damaged-\(number).json")
+                    }
                     try FileManager.default.moveItem(at: file(home), to: kept)
                     note = "Mason couldn't read its list of trusted folders and started a new one. The old list is kept as " + kept.path + "."
                     folders = []
@@ -135,7 +136,10 @@ public enum Trust {
     /// The saved folders: none when nothing was saved yet, nil when the file is there and can't be read.
     private static func load(_ home: URL) -> [String]? {
         guard FileManager.default.fileExists(atPath: file(home).path) else { return [] }
-        guard let data = try? Data(contentsOf: file(home)), let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return nil }
+        guard let data = try? Data(contentsOf: file(home)) else { return nil }
+        // After a power cut a file can be there without its content: then there is nothing to lose.
+        if data.allSatisfy({ [0, 9, 10, 13, 32].contains($0) }) { return [] }
+        guard let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return nil }
         return saved.folders?.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 

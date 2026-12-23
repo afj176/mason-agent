@@ -13,7 +13,8 @@ public sealed partial class MainWindow
     /// </summary>
     async Task<bool> TrustFolder(string folder)
     {
-        if (CodeTrust.Trusted(Store.Root, folder)) return true;
+        // A folder that isn't there has nothing to trust: what it is for says that it is missing.
+        if (CodeTrust.Trusted(Store.Root, folder) || !Directory.Exists(folder)) return true;
         // A folder given on the command line is asked about once the window is there.
         if (root.XamlRoot == null)
         {
@@ -38,7 +39,7 @@ public sealed partial class MainWindow
     ContentDialog TrustDialog(string folder)
     {
         var content = new StackPanel { Spacing = 14, MaxWidth = 420 };
-        content.Children.Add(new TextBlock { Text = folder, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodyStrong") });
+        content.Children.Add(new TextBlock { Text = CodeVisible.Line(folder), TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodyStrong") });
         content.Children.Add(new TextBlock { Text = CodeTrust.Text, TextWrapping = TextWrapping.Wrap });
         return new ContentDialog
         {

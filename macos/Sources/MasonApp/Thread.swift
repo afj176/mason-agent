@@ -244,6 +244,8 @@ struct ThreadTurn: View {
                     } else if !activities.isEmpty || !(turn.notes ?? []).isEmpty || (turn.thought ?? 0) > 0 {
                         WorkFold(turn: turn, activities: activities, live: false)
                     }
+                    // While the run goes, its own view shows this line.
+                    if !live, turn.leftOut == true { Text(Trust.leftOut).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true) }
                     // The thinking stays in the conversation, folded, above the reply it led to (run-fixes.md §1).
                     if !live, let thought = turn.reasoning, !thought.isEmpty {
                         ThoughtView(text: thought, seconds: turn.thought)

@@ -40,15 +40,9 @@ public static class CodeTrust
         {
             ModelRecords.WithFileLock(dataHome, FileName, () =>
             {
-                var folders = Load(dataHome);
-                if (folders == null)
-                {
-                    // A list that can't be read may name folders trusted before: it is kept, never written over.
-                    var kept = Path.Combine(dataHome, Path.GetFileNameWithoutExtension(FileName) + "-unreadable-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json");
-                    File.Move(Path.Combine(dataHome, FileName), kept);
-                    note = "Mason couldn't read its list of trusted folders and started a new one. The old list is kept as " + kept + ".";
-                    folders = [];
-                }
+                // A list that can't be read may name folders trusted before: it is put aside, never written over.
+                var folders = Folders(CodeSavedFile.ReadOrPutAside<Saved>(Path.Combine(dataHome, FileName), out var aside, Json));
+                if (aside != null) note = "Mason couldn't read its list of trusted folders and started a new one. The old list is kept as " + Path.Combine(dataHome, aside) + ".";
                 if (folders.Any(known => CodePaths.Within(known, real))) return;
                 folders.Add(real);
                 Save(dataHome, folders);
@@ -146,17 +140,10 @@ public static class CodeTrust
     /// <summary>The saved folders: none when nothing was saved yet, null when the file is there and can't be read.</summary>
     static List<string>? Load(string dataHome)
     {
-        for (int attempt = 0; ; attempt++)
-            try
-            {
-                using var file = new FileStream(Path.Combine(dataHome, FileName), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                return JsonSerializer.Deserialize<Saved>(file, Json)?.Folders?.Where(f => !string.IsNullOrWhiteSpace(f)).ToList();
-            }
-            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return []; }
-            catch (JsonException) { return null; }
-            // The other program may be replacing the file at this moment.
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (attempt == 10) return null; Thread.Sleep(20); }
+        try { return Folders(CodeSavedFile.Read<Saved>(Path.Combine(dataHome, FileName), "The trusted folders", Json)); }
+        catch (IOException) { return null; }
     }
+    static List<string> Folders(Saved? saved) => saved?.Folders?.Where(f => !string.IsNullOrWhiteSpace(f)).ToList() ?? [];
 
     static void Save(string dataHome, List<string> folders)
     {

@@ -142,12 +142,17 @@ public enum SitePreview {
         public var address: String { "http://127.0.0.1:\(port)/" }
 
         /// Starts the workflow and waits until something answers on the port.
-        public init(workspace: Workspace, workflow name: String, port: Int) async throws {
-            guard (1024...65535).contains(port) else { throw MasonError("Use a port from 1024 to 65535.") }
+        public convenience init(workspace: Workspace, workflow name: String, port: Int) async throws {
             guard let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(name) in mason.workflows.json.") }
+            try await self.init(workspace: workspace, workflow: name, command: ProjectWorkflows.commandLine(workflow), port: port)
+        }
+
+        /// The same with the workflow's command line as the user saw it: its file may say something else by now.
+        public init(workspace: Workspace, workflow name: String, command: String, port: Int) async throws {
+            guard (1024...65535).contains(port) else { throw MasonError("Use a port from 1024 to 65535.") }
             guard !SitePreview.listening(port) else { throw MasonError("Something is already listening on port \(port). Stop it, or choose another port.") }
             self.port = port
-            id = try jobs.start(ProjectWorkflows.commandLine(workflow), workspace: workspace, sandboxed: false)
+            id = try jobs.start(command, workspace: workspace, sandboxed: false)
             let deadline = Date().addingTimeInterval(45)
             while !SitePreview.listening(port) {
                 let state = try await jobs.observe(id, stop: false, waitMs: 0)
