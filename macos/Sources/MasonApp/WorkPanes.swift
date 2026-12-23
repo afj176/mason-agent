@@ -44,11 +44,12 @@ extension AppModel {
 
     /// Runs a command from a control. A problem is always shown; what the command says is shown when `show` is set.
     func runControl(_ name: String, _ rest: String, show: Bool = false, then: @escaping () -> Void = {}) {
+        let box = self.box
         Task {
             do {
                 let said = try await commandText(name, rest)
                 if show { notice = said.text }
-                if let request = said.request { draft = request }
+                if let request = said.request, let box { drafts.putBack(request, in: box) }
             } catch {
                 notice = describe(error)
             }

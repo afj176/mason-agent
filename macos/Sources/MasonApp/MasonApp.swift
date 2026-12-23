@@ -67,12 +67,12 @@ struct MasonAgentApp: App {
                 Button("Search Mason…") { model.showPalette() }.keyboardShortcut("k")
             }
             CommandMenu("Agent") {
-                Button("Send") { model.sendCurrent() }.keyboardShortcut(.return, modifiers: .command).disabled(model.pane == .chat && model.chatRunning)
+                Button("Send") { model.sendCurrent() }.keyboardShortcut(.return, modifiers: .command).disabled(model.pane == .chat && model.chatRunningHere)
                 // ⇧⌘Return steers a running request, and otherwise runs the request in the background.
                 Button(model.runningHere ? "Steer" : "Run in the Background") { if model.runningHere { model.followUp(steer: true) } else { model.sendBackground() } }
                     .keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(model.pane != .code)
-                // Stopping a request in another session names it, so nobody stops a run they cannot see.
-                Button(model.pane != .chat && model.running && !model.runningHere ? "Stop " + (model.runningTitle ?? "the running request") : "Stop") { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
+                // Stopping a request in another session or chat names it, so nobody stops what they cannot see.
+                Button(model.stopTitle) { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
                 Divider()
                 Picker("Access", selection: Binding(get: { model.session.map(AccessLevel.of) ?? .ask }, set: { model.setLevel($0) })) {
                     ForEach(AccessLevel.allCases, id: \.self) { Text($0.name).tag($0) }

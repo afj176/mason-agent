@@ -8,10 +8,10 @@ extension AppModel {
     /// Which ask of which session the answers panel is for: closing it with ✕ hides that one only.
     func askKey(_ session: Session) -> String? { session.ask.map { session.id.uuidString + "\n" + $0.kind.rawValue + "\n" + $0.question } }
 
-    /// Whether the message box shows the answers panel: the session waits on an ask with answers, nothing runs, and
-    /// the user has not closed it.
+    /// Whether the message box shows the answers panel: the session waits on an ask with answers, nothing runs, the
+    /// answer isn't waiting for a model already, and the user has not closed it.
     func showsAskPanel(_ session: Session) -> Bool {
-        Asks.showsPanel(session.ask) && !running && closedAsk != askKey(session)
+        Asks.showsPanel(session.ask) && !running && !held.holds(.session(session.id)) && closedAsk != askKey(session)
     }
 
     /// ✕ or Esc: the panel goes; the normal message box is there to type in.

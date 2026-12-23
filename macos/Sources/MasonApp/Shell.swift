@@ -282,9 +282,13 @@ struct ShellSidebar: View {
                     if !model.chats.isEmpty {
                         SidebarGroupLabel(title: "Chats", help: "Ask sessions with no project") { model.newChat() }
                         ForEach(model.chats) { chat in
-                            SidebarRow(title: chat.title, selected: model.pane == .chat && model.chatSelection == chat.id) {
+                            SidebarRow(title: chat.title, selected: model.pane == .chat && model.chatSelection == chat.id, action: {
                                 model.chatSelection = chat.id
                                 model.pane = .chat
+                            }) {
+                                // The chat being answered, and the one that asks: only there is it shown.
+                                if model.chatApproval?.chat == chat.id { AsksPill() }
+                                else if model.chatRunning, model.runningChat == chat.id { Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running") }
                             }
                             .contextMenu { Button("Delete Chat", role: .destructive) { model.deleteChat(chat) } }
                         }

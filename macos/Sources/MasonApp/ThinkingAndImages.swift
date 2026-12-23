@@ -18,7 +18,7 @@ struct ThinkingChip: View {
             Button { open = true } label: { label }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .disabled(chat ? model.chatRunning : model.running)
+                .disabled(chat ? model.chatRunningHere : model.running)
                 .help("How much the model thinks before it answers")
                 .accessibilityLabel(level.chip)
                 .popover(isPresented: $open, arrowEdge: .top) { menu }

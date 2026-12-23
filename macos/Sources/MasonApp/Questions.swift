@@ -73,7 +73,11 @@ extension AppModel {
     /// Whether the user answers the card they see: it has been there for a moment, and a key was pressed for it rather
     /// than held down since the last one.
     func answers(_ id: UUID) -> Bool {
-        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return false }
-        return questions?.canAnswer(id) == true
+        !keyHeldDown && questions?.canAnswer(id) == true
+    }
+
+    var keyHeldDown: Bool {
+        guard let event = NSApp.currentEvent, event.type == .keyDown else { return false }
+        return event.isARepeat
     }
 }

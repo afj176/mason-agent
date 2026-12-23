@@ -379,7 +379,7 @@ public sealed partial class MainWindow
         StopMeasuring();
         // The device is the one the room says; the start chooses again if it is gone.
         var device = setup.Gpu && m.Format == "GGUF" ? RoomFor(m)?.Adapters.FirstOrDefault()?.Device ?? "" : "";
-        using var ct = new CancellationTokenSource(); modelLoad = ct; loadingModel = m.Path; if (takesOver) cardPath = m.Path; modelServing.ClearFailure(); ModelsChanged?.Invoke();
+        using var ct = new CancellationTokenSource(); modelLoad = ct; modelLoaded = false; loadingModel = m.Path; if (takesOver) cardPath = m.Path; modelServing.ClearFailure(); ModelsChanged?.Invoke();
         try
         {
             Task<ServedModel> Start(bool gpu) => modelServing.Start(m, librarySettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token, null,
@@ -400,6 +400,7 @@ public sealed partial class MainWindow
             if (served.Profile.Checks.LastOrDefault() is { } check && check.State != "Passed") modelNote = (m.Path, "It loaded, but its test reply needs attention: " + check.Detail);
             else if (served.StartNote is { } smaller) modelNote = (m.Path, smaller);
             if (served.ReaderNote != null) _ = RefreshLlamaNotice(false);
+            modelLoaded = true;
             return served;
         }
         catch (OperationCanceledException) { return null; }

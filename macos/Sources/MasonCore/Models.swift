@@ -581,7 +581,13 @@ public final class ModelServer {
         #endif
     }
     /// Removing the run file tells the watcher to stop the server; see `start`.
-    public func stop() { try? FileManager.default.removeItem(at: runFile) }
+    public func stop() { ModelServer.stop(endpoint, runFile) }
+    static func stop(_ endpoint: ModelEndpoint, _ runFile: URL) {
+        StoppedServers.shared.add(endpoint)
+        try? FileManager.default.removeItem(at: runFile)
+    }
+    /// True for a server this program told to stop, which may answer for a moment longer.
+    public static func isStopping(_ endpoint: ModelEndpoint) -> Bool { StoppedServers.shared.contains(endpoint) }
     deinit { stop() }
 
     /// The first of Mason's ports that can really be bound: a port held by anything, an OpenAI server or not, is skipped.
@@ -776,10 +782,10 @@ public final class ModelServer {
         let endpoint = ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias)
         let deadline = Date().addingTimeInterval(900)
         while Date() < deadline {
-            if Task.isCancelled { try? FileManager.default.removeItem(at: runFile); throw CancellationError() }
+            if Task.isCancelled { stop(endpoint, runFile); throw CancellationError() }
             let status = TransformersRuntime.status(manifest)
             guard process.isRunning, !status.failed else {
-                try? FileManager.default.removeItem(at: runFile)
+                stop(endpoint, runFile)
                 throw MasonError(status.text.isEmpty ? "Python stopped while loading \(model.name). " + lastLines(of: log) : status.text)
             }
             if let listed = await OpenAIClient.models(at: endpoint.url, timeout: 1), listed.contains(alias) {
@@ -789,7 +795,7 @@ public final class ModelServer {
                                                   stopped: { process.isRunning ? nil : "Python stopped while loading \(model.name). " + lastLines(of: log) },
                                                   stage: stage, tick: { progress(TransformersRuntime.status(manifest).text) })
                 } catch {
-                    try? FileManager.default.removeItem(at: runFile)
+                    stop(endpoint, runFile)
                     throw error
                 }
                 return ModelServer(model: model, endpoint: endpoint, context: status.context ?? tokens, log: log, runFile: runFile, process: process)
@@ -797,7 +803,7 @@ public final class ModelServer {
             progress(status.text)
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
-        try? FileManager.default.removeItem(at: runFile)
+        stop(endpoint, runFile)
         throw MasonError("\(model.name) did not finish loading in fifteen minutes. Log: \(log.path)")
     }
 
@@ -823,7 +829,7 @@ public enum LocalServers {
             }
             var all: [(Int, String, ModelEndpoint)] = []
             for await found in group { all += found }
-            return all.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+            return all.filter { !ModelServer.isStopping($0.2) }.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
         }
     }
 }

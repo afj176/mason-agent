@@ -607,11 +607,8 @@ extension AppModel {
     /// Variants (§4.4): helpers the host starts on the same model, one per variant, then side by side.
     func runVariants(of frame: String, count: Int, direction: String) {
         design.variantsAsking = false
-        guard editable() != nil else { return }
-        designRun = (frame, count, direction)
-        draft = DesignWords.variantsHeader(DesignState.name(of: frame)) + (direction.isEmpty ? "" : " · " + direction)
-        design.variantsOf = frame
-        send()
+        submit(DesignWords.variantsHeader(DesignState.name(of: frame)) + (direction.isEmpty ? "" : " · " + direction),
+               design: DesignAsk(variants: DesignAsk.Variants(frame: frame, count: count, direction: direction)))
     }
 
     /// Keep this one: the chosen variant takes the frame's name; the original and the others move to design/old/.
@@ -632,9 +629,7 @@ extension AppModel {
     /// Build it: asks Mason to build the frame into the app; when that run ends with changes, Preview opens on the
     /// built page.
     func buildDesign(_ frame: DesignFrame) {
-        designBuilding = true
-        draft = DesignWords.buildRequest(frame.name)
-        send()
+        submit(DesignWords.buildRequest(frame.name), design: DesignAsk(building: true))
     }
 
     /// Draw the other N, or one page's empty place: one request for the pages that lack a size (design-canvas.md §5).
@@ -643,13 +638,11 @@ extension AppModel {
         let cards = design.content(generating: DesignChecks.generating(session)).cards
         let lacking = DesignBoard.missing(cards, size: size).filter { page == nil || $0.page == page }
         guard let request = DesignBoard.drawRequest(cards, size: size, pages: lacking) else { return }
-        draft = request
-        send()
+        submit(request)
     }
 
     func makeDesignSystem() {
-        draft = DesignWords.makeSystemRequest
-        send()
+        submit(DesignWords.makeSystemRequest)
     }
 
     /// Start a design (the new session's suggestion, the empty Design tab, `/design new`): the message box reads
@@ -676,7 +669,7 @@ extension AppModel {
         }
         guard designBuilding else { return }
         designBuilding = false
-        guard let turn = result.turns.last, !turn.undone, !turn.changes.isEmpty else { return }
+        guard result.id == selection, let turn = result.turns.last, !turn.undone, !turn.changes.isEmpty else { return }
         let frame = DesignCompare.builtFrame(turn.request)
         let page = frame.flatMap { DesignCompare.page(answer: turn.answer, changes: turn.changes.map(\.path), frame: $0, root: design.state.root) }
             ?? turn.changes.map(\.path).first { path in
@@ -735,8 +728,7 @@ extension AppModel {
         let pictures = [comparison.framePicture, comparison.builtPicture].compactMap { $0 }.map { URL(fileURLWithPath: current.workspace).appendingPathComponent($0).path }
         if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; save(current) }
         design.comparing = false
-        draft = DesignCompare.fixRequest(comparison)
-        send()
+        submit(DesignCompare.fixRequest(comparison))
     }
 
     // MARK: Select and adjust (§3)
@@ -900,8 +892,8 @@ extension AppModel {
     }
 
     /// The message with this session's marks described by element (after what was typed), and their pictures (§7).
-    func designMarksSent(_ text: String) -> (String, [String]) {
-        guard let current = session, case let marks = current.designState.marks, !marks.isEmpty else { return (text, []) }
+    func designMarksSent(_ text: String, in current: Session) -> (String, [String]) {
+        guard case let marks = current.designState.marks, !marks.isEmpty else { return (text, []) }
         let frames = marks.reduce(into: [String]()) { if !$0.contains($1.frame) { $0.append($1.frame) } }
         let described = DesignMarks.request(marks)
         return ((text.isEmpty ? "" : text + "\n\n") + described, frames.compactMap { design.markPictures[AppModel.markKey(current, $0)] })
@@ -917,8 +909,7 @@ extension AppModel {
 
     /// Make a design system › Read it from this project.
     func readDesignSystem() {
-        draft = DesignWords.readSystemRequest
-        send()
+        submit(DesignWords.readSystemRequest)
     }
 
     func keepProposalItem(_ id: String, _ keep: Bool) {

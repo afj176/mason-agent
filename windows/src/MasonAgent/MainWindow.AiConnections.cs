@@ -3,7 +3,9 @@ using Microsoft.UI.Xaml.Controls;
 namespace Mason;
 public sealed partial class MainWindow
 {
-    CancellationTokenSource? aiOperation;
+    CancellationTokenSource? aiOperation { get; set { field = value; if (value == null) AiIdle?.Invoke(); } }
+    /// <summary>Raised when the request that was going on has ended, in Coding, in Chat or in a connection check.</summary>
+    event Action? AiIdle;
     readonly Dictionary<Guid,string> aiSessionKeys = [];
     FrameworkElement BuildAiConnections()
     {

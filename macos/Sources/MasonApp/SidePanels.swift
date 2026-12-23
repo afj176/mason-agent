@@ -559,7 +559,7 @@ extension AppModel {
                     let said = try await Delivery.command(rest, workspace: workspace, home: home)
                     notice = said.text
                     // Feedback to act on is put in the request box for the user to send.
-                    if let request = said.request { draft = request }
+                    if let request = said.request { drafts.putBack(request, in: .session(session.id)) }
                 case "/task", "/tasks": notice = try await BackgroundTasks.taskCommand(rest, workspace: project, endpoint: endpoint, permission: automatic ? .auto : (session.askOnly ? .readOnly : session.permission), program: masonProgram, home: home)
                 case "/bg":
                     // A run in a folder without Git asks first, as the Run in the background button does.

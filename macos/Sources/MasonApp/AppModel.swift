@@ -6,6 +6,9 @@ import MasonCore
 /// A question a chat is waiting on, shown as a card in the chat: Once, Always or No.
 struct ChatPendingApproval: Identifiable {
     let id = UUID()
+    /// The chat that asks: only there is it shown and answered.
+    let chat: UUID
+    let asked = Date()
     let request: ApprovalRequest
     let answer: CheckedContinuation<ChatApproval, Never>
 }
@@ -26,7 +29,10 @@ final class AppModel: ObservableObject {
     @Published var sessions: [Session] = []
     /// Another session shows nothing of the last one's in Preview, so no reply block reads "Showing in Preview".
     @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil; lookAtSession() } } }
-    @Published var draft = ""
+    /// What is typed in every session's and every chat's message box; `draft` and `chatDraft` are the open ones
+    /// (Messages.swift).
+    @Published var drafts = Drafts() { didSet { draftsChanged() } }
+    var draftsSaving: Task<Void, Never>?
     /// The ask whose answers panel the user closed with ✕ (see askKey), so the message box shows instead.
     @Published var closedAsk: String?
     /// Sending with no model to run: the "Choose a model first" alert, which leads to Models.
@@ -118,11 +124,14 @@ final class AppModel: ObservableObject {
     @Published var reviewRevision = 0
     @Published var chats: [ChatConversation] = []
     @Published var chatSelection: UUID? { didSet { if chatSelection != oldValue { previewItem = nil; previewSheet = false } } }
-    @Published var chatDraft = ""
     @Published var chatRunning = false
+    /// The chat whose answer is being written. Another chat can be open meanwhile.
+    @Published var runningChat: UUID?
+    /// True when the chat in view is the one being answered.
+    var chatRunningHere: Bool { chatRunning && runningChat == chatSelection }
+    var runningChatTitle: String? { chatRunning ? chats.first { $0.id == runningChat }?.title : nil }
     /// The reply being written, as a live turn of its own.
     let chatLive = LiveRun()
-    @Published var chatAttachments: [ChatAttachment] = []
     /// The question the answer being written is waiting on.
     @Published var chatApproval: ChatPendingApproval?
     /// The engine working on the current request, so a follow-up can be handed to it.
@@ -170,8 +179,6 @@ final class AppModel: ObservableObject {
     @Published var startingPath: String?
     /// True while it loads beside the model in use, which goes on answering meanwhile.
     @Published var startingAlongside = false
-    /// The server unloaded last, so a scan made while it goes away does not pick it up again.
-    var justStopped: ModelEndpoint?
     @Published var startStage: ModelStartStage?
     @Published var modelBusy: String?
     @Published var download: DownloadState?
@@ -193,10 +200,13 @@ final class AppModel: ObservableObject {
     @Published var modelFailure: ModelFailure?
     /// A running server found at start-up that is being checked (health and warm-up) before it is used.
     @Published var adopting: ModelEndpoint?
+    /// Which running server may be taken over by itself, and the check of one that is.
+    var takeover = ServerTakeover()
+    var takeoverCheck: Task<Bool, Never>?
     /// The load percent from the server log, when it says.
     @Published var loadPercent: Int?
-    /// A message sent while the model loads; it is sent when the model is ready.
-    @Published var heldMessage: HeldMessage?
+    /// Messages sent while the model loads; each is sent in its own session or chat when the model is ready.
+    @Published var held = HeldMessages() { didSet { draftsChanged() } }
     /// After installing llama.cpp with a model running: Reload <model> on b<new>?
     @Published var reloadAsk: ReloadAsk?
     /// Settings, General: Install updates automatically.
@@ -228,8 +238,6 @@ final class AppModel: ObservableObject {
     @Published var elsewhere: String?
     /// design/ of the shown session's project: the Design tab, the cards and the chip read it (design-tools.md).
     let design = DesignModel()
-    /// Variants to run instead of a request, while Send starts them: the frame, how many and the direction.
-    var designRun: (frame: String, count: Int, direction: String)?
     /// Build it is running: when it ends with changes, Preview opens on the built page.
     var designBuilding = false
     /// Start a design filled the message box: the next request is marked as design work while it still reads
@@ -268,6 +276,11 @@ final class AppModel: ObservableObject {
             chats = opened.conversations
             chatSelection = chats.first?.id
         }
+        // What was typed and not sent, without the boxes of sessions and chats that were deleted elsewhere since.
+        drafts = Drafts.load(home: dataHome)
+        if let store, chatStore != nil {
+            drafts.keep(only: Set(store.summaries.map { Drafts.Box.session($0.id) } + chats.map { Drafts.Box.chat($0.id) }))
+        }
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.reloadChats() }
         }
@@ -275,6 +288,7 @@ final class AppModel: ObservableObject {
         // kept between requests, as the command line stops them.
         terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.keepDrafts()
                 self?.loaded.stopAll()
                 self?.store?.leave()
             }
@@ -343,7 +357,7 @@ final class AppModel: ObservableObject {
                 refreshBackground()
             } catch {
                 notice = describe(error)
-                if draft.isEmpty { draft = text }
+                drafts.putBack(text, in: .session(current.id))
             }
         }
     }
@@ -492,15 +506,16 @@ final class AppModel: ObservableObject {
     }
 
     func deleteChat(_ chat: ChatConversation) {
-        guard !(chatRunning && chat.id == chatSelection) else { notice = "Stop the answer before deleting this chat."; return }
+        guard !(chatRunning && chat.id == runningChat) else { notice = "Stop the answer before deleting this chat."; return }
         chatStore?.delete(chat.id)
+        drafts.forget(.chat(chat.id)); held.forget(.chat(chat.id))
         chats.removeAll { $0.id == chat.id }
         if chatSelection == chat.id { chatSelection = chats.first?.id }
     }
 
     /// Sets the selected chat's output limit (0 for none) and pinned reference.
     func configureChat(maxTokens: Int, reference: String) {
-        guard var current = chat, let chatStore, !chatRunning else { return }
+        guard var current = chat, let chatStore, !chatRunningHere else { return }
         do {
             try Chat.configure(&current, maxTokens: maxTokens, reference: reference)
             try chatStore.save(current)
@@ -510,7 +525,7 @@ final class AppModel: ObservableObject {
 
     /// The Thinking button in a chat.
     func setChatThinking(_ level: ThinkingLevel) {
-        guard var current = chat, let chatStore, !chatRunning else { return }
+        guard var current = chat, let chatStore, !chatRunningHere else { return }
         current.reasoning = level.saved
         do {
             try chatStore.save(current)
@@ -520,7 +535,7 @@ final class AppModel: ObservableObject {
 
     /// Whether the selected chat summarizes a long conversation by itself when the context fills up.
     func setChatAutomaticCompaction(_ on: Bool) {
-        guard var current = chat, let chatStore, !chatRunning else { return }
+        guard var current = chat, let chatStore, !chatRunningHere else { return }
         current.automaticCompaction = on
         do {
             try chatStore.save(current)
@@ -543,17 +558,28 @@ final class AppModel: ObservableObject {
     }
 
     func sendChat() {
-        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !chatRunning, let chatStore, let current = chat, !text.isEmpty || !chatAttachments.isEmpty else { return }
-        // No model to answer: the line above the box says so and the draft stays (small-model-harness.md §7).
-        if composerGate.blocksSend { return }
-        if modelChip.isLoading { hold(text, chat: true); return }
-        guard let endpoint, let client = try? OpenAIClient(endpoint) else {
-            noModelShown = true
+        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines), files = chatAttachments
+        guard let current = chat, !text.isEmpty || !files.isEmpty else { return }
+        // One chat is answered at a time, as one request runs at a time.
+        guard !chatRunning else {
+            if !chatRunningHere { notice = "An answer is being written in \(runningChatTitle ?? "another chat"). Wait for it to finish, or stop it there." }
             return
         }
-        let files = chatAttachments
-        chatDraft = ""; chatAttachments = []; chatRunning = true
+        // No model to answer: the line above the box says so and the draft stays (small-model-harness.md §7).
+        if composerGate.blocksSend { return }
+        if modelChip.isLoading { held.hold(HeldMessages.Message(text, files: files, in: .chat(current.id))) }
+        else if !beginChat(text, files: files, in: current.id) { return }
+        chatDraft = ""; chatAttachments = []
+    }
+
+    /// Sends a message in a chat, open or not. False when it did not start.
+    func beginChat(_ text: String, files: [ChatAttachment], in id: UUID) -> Bool {
+        guard !chatRunning, let chatStore, let current = chats.first(where: { $0.id == id }) else { return false }
+        guard let endpoint, let client = try? OpenAIClient(endpoint) else {
+            noModelShown = true
+            return false
+        }
+        chatRunning = true; runningChat = id
         chatLive.begin()
         // Your message shows at once; the reply streams in under it (docs/design/live-runs.md).
         if let index = chats.firstIndex(where: { $0.id == current.id }) {
@@ -566,7 +592,7 @@ final class AppModel: ObservableObject {
             await withCheckedContinuation { continuation in
                 Task { @MainActor in
                     guard let self else { continuation.resume(returning: .no); return }
-                    self.chatApproval = ChatPendingApproval(request: request, answer: continuation)
+                    self.chatApproval = ChatPendingApproval(chat: id, request: request, answer: continuation)
                     NSApp.requestUserAttention(.informationalRequest)
                 }
             }
@@ -584,10 +610,14 @@ final class AppModel: ObservableObject {
             if let pending = chatApproval { chatApproval = nil; pending.answer.resume(returning: .no) }
             // The store has the conversation as far as it got: with the answer, or with the question alone.
             chats = chatStore.conversations
+            // A message it did not take, such as one that is too long, goes back to the box.
+            if !Chat.took(before: current, after: chats.first { $0.id == id }) { drafts.putBack(text, files: files, in: .chat(id)) }
             chatLive.end()
-            chatRunning = false
+            chatRunning = false; runningChat = nil
             settleModels()
+            sendHeld()
         }
+        return true
     }
 
     func stopChat() {
@@ -595,9 +625,12 @@ final class AppModel: ObservableObject {
         if let pending = chatApproval { chatApproval = nil; pending.answer.resume(returning: .no) }
     }
 
-    /// Answers the question a chat is waiting on.
+    /// The question the open chat is waiting on. Another chat shows and answers nothing of it.
+    var chatQuestion: ChatPendingApproval? { chatApproval.flatMap { $0.chat == chatSelection ? $0 : nil } }
+
+    /// Answers the question a chat is waiting on, once it has been on screen for a moment.
     func answerChat(_ pending: ChatPendingApproval, _ answer: ChatApproval) {
-        guard chatApproval?.id == pending.id else { return }
+        guard chatApproval?.id == pending.id, Date().timeIntervalSince(pending.asked) >= QuestionLine.glance, !keyHeldDown else { return }
         chatApproval = nil
         pending.answer.resume(returning: answer)
     }
@@ -610,7 +643,7 @@ final class AppModel: ObservableObject {
 
     /// Turns the web, skills or MCP servers on or off for the selected chat; the choice is saved with it.
     func setChatTools(_ kind: String, _ on: Bool) {
-        guard var current = chat, let chatStore, !chatRunning else { return }
+        guard var current = chat, let chatStore, !chatRunningHere else { return }
         do {
             try Chat.setTools(&current, kind: kind, on: on)
             try chatStore.save(current)
@@ -621,6 +654,10 @@ final class AppModel: ObservableObject {
     /// ⌘Return and ⌘. act on whichever pane is showing.
     func sendCurrent() { if pane == .chat { sendChat() } else { send() } }
     func stopCurrent() { if pane == .chat { stopChat() } else { stop() } }
+    var stopTitle: String {
+        if pane == .chat { return chatRunning && !chatRunningHere ? "Stop " + (runningChatTitle ?? "the running answer") : "Stop" }
+        return running && !runningHere ? "Stop " + (runningTitle ?? "the running request") : "Stop"
+    }
 
     func describe(_ error: Error) -> String {
         let words = (error as? MasonError)?.description ?? error.localizedDescription
@@ -713,6 +750,7 @@ final class AppModel: ObservableObject {
     func delete(_ session: Session) {
         guard !(running && session.id == selection) else { notice = "Stop the run before deleting this session."; return }
         do { try store?.delete(session.id) } catch { notice = "This session is open in another Mason. Close it there before you delete it."; return }
+        drafts.forget(.session(session.id)); held.forget(.session(session.id))
         sessions.removeAll { $0.id == session.id }
         if selection == session.id { selection = sessions.first?.id }
     }
@@ -769,7 +807,7 @@ final class AppModel: ObservableObject {
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // Opened first, so what another mason did in the session is part of it.
-        let ours = selection.map(opens) ?? true
+        if let id = selection { _ = opens(id) }
         // Comments pinned to lines are a request of their own, with or without typed text.
         guard let current = session, let store, !text.isEmpty || !(current.comments ?? []).isEmpty || !current.designState.marks.isEmpty else { return }
         // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
@@ -813,32 +851,53 @@ final class AppModel: ObservableObject {
             send()
             return
         }
-        // A background run's session belongs to its worker while the run works.
-        if let run = backgroundRun(of: current), run.status.active {
-            notice = AppModel.stillWorking
-            return
-        }
-        guard ours else { notice = SessionLock.readingWords; return }
+        // Start a design marked this request as design work while it still reads `Design …` (run-fixes.md §6).
+        let drawing = designStarting && DesignWords.stillDesign(text)
+        guard submit(text, design: drawing ? DesignAsk(drawing: true) : nil) else { return }
+        draft = ""; designStarting = false
+    }
+
+    /// Sends these words as a request of the open session: now, or once a model is ready. What is typed in the box stays.
+    /// False when nothing was sent.
+    @discardableResult
+    func submit(_ text: String, design ask: DesignAsk? = nil) -> Bool {
+        guard !running, let id = selection, sendable(id) else { return false }
         // While a model loads, the message waits and is sent when the model is ready.
-        if composerGate.blocksSend { return }
-        if modelChip.isLoading { hold(text, chat: false); return }
+        if composerGate.blocksSend { return false }
+        if modelChip.isLoading { held.hold(HeldMessages.Message(text, design: ask, in: .session(id))); return true }
+        return begin(text, in: id, design: ask)
+    }
+
+    /// Whether a request can start in a session, which opens it. A background run's session belongs to its worker while
+    /// the run works, and one that is open in another mason to that one; a notice says so.
+    private func sendable(_ id: UUID) -> Bool {
+        guard sessions.first(where: { $0.id == id }).flatMap(backgroundRun(of:))?.status.active != true else { notice = AppModel.stillWorking; return false }
+        return claim(id)
+    }
+
+    /// Starts a request in a session, open or not: a held message goes out wherever the user is meanwhile. `ask` is what
+    /// the Design tab wants besides the words. False when it did not start.
+    func begin(_ text: String, in id: UUID, design ask: DesignAsk? = nil) -> Bool {
+        guard !running, let store, sendable(id), let current = sessions.first(where: { $0.id == id }),
+              !text.isEmpty || !(current.comments ?? []).isEmpty || !current.designState.marks.isEmpty else { return false }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             noModelShown = true
-            return
+            return false
         }
-        // Start a design marked this request as design work while it still reads `Design …` (run-fixes.md §6).
-        let designMarked = designStarting && DesignWords.stillDesign(text)
-        designStarting = false
         // The project's design state is watched from the start, so a first frame in a project with no design/ shows live.
-        design.use(current.workspace)
-        design.beginRequest()
+        if id == selection { design.use(current.workspace) }
+        if design.workspace == current.workspace {
+            design.beginRequest()
+            if let variants = ask?.variants { design.variantsOf = variants.frame }
+        }
+        designBuilding = ask?.building == true
         // Marks drawn on a frame go with the message, described by element, with a picture (design-live.md §7).
-        let (sent, markPictures) = designMarksSent(text)
-        draft = ""; running = true; runningSession = current.id; liveActivities = []; liveCaught = []
+        let (sent, markPictures) = designMarksSent(text, in: current)
+        running = true; runningSession = id; liveActivities = []; liveCaught = []
         let started = Date()
         live.begin(started: started)
         // Sending a request closes the Notes tray.
-        closeNotes()
+        if id == selection { closeNotes() }
         // Show the request at once; the engine's copy replaces it when the run ends.
         var shown = current
         var asked = Turn(request: Review.request(sent, comments: current.comments ?? []), firstActivity: current.activities.count)
@@ -862,7 +921,10 @@ final class AppModel: ObservableObject {
                 // A frame being written draws from its text so far (design-tools.md §9.2).
                 // Its first bytes open the Design tab, once per request (design-live.md §0).
                 if case .toolArgs(_, _, let lines, let subject?, let text?) = event {
-                    Task { @MainActor in if self?.design.drafted(subject, text, lines: lines) == true { self?.designDrawing() } }
+                    Task { @MainActor in
+                        guard let self, self.design.workspace == current.workspace else { return }
+                        if self.design.drafted(subject, text, lines: lines) { self.designDrawing() }
+                    }
                 }
                 if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
@@ -874,17 +936,16 @@ final class AppModel: ObservableObject {
             // The model may show the user a file at a line, or one of the project's pages.
             agent.present = { [weak self] kind, path, line in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.runningHere else { return }
                     if kind == "page" { self.pageShown = path; self.panel = "website" } else { self.fileLine = line; self.fileShown = path; self.panel = "files" }
                 }
             }
             self.activeAgent = agent
             var working = current
-            if designMarked { working.designNext = true }
+            if ask?.drawing == true { working.designNext = true }
             if !markPictures.isEmpty { working.pendingImages = (working.pendingImages ?? []) + markPictures }
             // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.4).
-            if let variants = self.designRun {
-                self.designRun = nil
+            if let variants = ask?.variants {
                 await agent.designVariants(&working, frame: variants.frame, count: variants.count, direction: variants.direction)
             } else {
                 await agent.run(&working, request: sent)
@@ -892,6 +953,7 @@ final class AppModel: ObservableObject {
             self.activeAgent = nil
             self.finish(working)
         }
+        return true
     }
 
     /// Sends what is in the request box to the running request: queued for afterwards, or steering it now.
@@ -914,8 +976,7 @@ final class AppModel: ObservableObject {
     /// Runs the follow-ups a stopped or failed request left waiting.
     func runQueued() {
         guard !running, session?.pendingInput?.isEmpty == false, editable() != nil else { return }
-        draft = "/queue"
-        send()
+        submit("/queue")
     }
 
     private func receive(_ event: AgentEvent) {
@@ -988,6 +1049,7 @@ final class AppModel: ObservableObject {
         // The request may have changed a file a note is about.
         reloadNotes()
         designRunFinished(result)
+        sendHeld()
     }
 
     /// Stops the running request: everything it asks is answered with no, and so is what it would ask on its way out.
@@ -1008,8 +1070,7 @@ final class AppModel: ObservableObject {
     /// Goes on with a request paused at its step or time limit, with a fresh budget (harness-speed.md §8).
     func continueRequest() {
         guard !running, let current = editable(), Agent.continuable(current) else { return }
-        draft = "/continue"
-        send()
+        submit("/continue")
     }
 
     func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil, allCommands: Bool = false) {
@@ -1048,6 +1109,7 @@ final class AppModel: ObservableObject {
             live.end()
             running = false
             settleModels()
+            sendHeld()
         }
     }
 
@@ -1105,12 +1167,15 @@ final class AppModel: ObservableObject {
 
     // MARK: models
 
-    /// Makes a running model the one in use. The models Mason loaded stay as they are.
+    /// Makes a running model the one in use, and sends what waited for it. The models Mason loaded stay as they are.
     func use(_ endpoint: ModelEndpoint, name: String) {
+        endTakeover()
+        takeover.accept(endpoint)
         if let own = loaded.at(endpoint) { loaded.keep(own.modelPath) }
         self.endpoint = endpoint; endpointName = name
         var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
         goOnWithImages()
+        sendHeld()
     }
 
     /// Finds running servers and local files. On launch, with nothing answering, it restarts the model used last.
@@ -1128,12 +1193,10 @@ final class AppModel: ObservableObject {
         }
         var found = await LocalServers.detect()
         // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
-        if let last = Preferences.load().lastEndpoint, !found.contains(where: { $0.endpoint == last }),
+        if let last = Preferences.load().lastEndpoint, !found.contains(where: { $0.endpoint == last }), !ModelServer.isStopping(last),
            let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) {
             found.insert((name: "Local server", endpoint: last), at: 0)
         }
-        // A model that has just been unloaded may still answer for a moment.
-        if let gone = justStopped { found.removeAll { $0.endpoint == gone }; justStopped = nil }
         // A loaded model that went away by itself leaves the list; another loaded one takes over.
         if !loaded.dropStopped().isEmpty, let current = endpoint, ModelServer.isOwn(current), server == nil { useNextLoaded() }
         let files = await Task.detached { ModelLibrary.look() }.value
@@ -1167,11 +1230,15 @@ final class AppModel: ObservableObject {
         // A model being started here is not adopted half-loaded, and one adoption runs at a time.
         guard startingPath == nil, adopting == nil else { return }
         let last = Preferences.load().lastEndpoint
-        if let candidate = found.first(where: { $0.endpoint == last }) ?? found.first {
-            // A server found running counts as ready only once /health is ok and it has answered a first reply.
+        if let candidate = takeover.candidate(in: found, last: last) {
+            // A server found running counts as ready only once /health is ok.
             adopting = candidate.endpoint
-            let ready = (try? await ModelReadiness.wait(candidate.endpoint, deadline: Date().addingTimeInterval(120), listed: true, warm: false, interval: ModelReadiness.pollInterval)) != nil
-            adopting = nil
+            let check = Task { await ServerTakeover.ready(candidate.endpoint) }
+            takeoverCheck = check
+            let ready = await check.value
+            // Cancelled, or another model was chosen meanwhile.
+            guard adopting == candidate.endpoint else { return }
+            adopting = nil; takeoverCheck = nil
             if ready {
                 if endpoint == nil { use(candidate.endpoint, name: candidate.endpoint == last ? candidate.endpoint.model : "\(candidate.endpoint.model) (\(candidate.name))") }
                 return
@@ -1183,6 +1250,8 @@ final class AppModel: ObservableObject {
             // With the settings remembered for it, placed again.
             start(model)
         }
+        // Nothing is ready and nothing loads: a message that waited for that server goes back to its box.
+        if !modelChip.isLoading { giveBackHeld() }
     }
 
     /// Loads a model with these settings, or the ones remembered for it. It counts as loaded only after a real reply
@@ -1198,6 +1267,7 @@ final class AppModel: ObservableObject {
         guard let runtime = model.transformers ? "" : (build ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
         let busy = waiting ? chatRunning : runWorking
         if busy, loaded.file(model.path) != nil { notice = "Wait for the request to finish, or stop it, before loading \(model.displayName) again."; return }
+        endTakeover()
         let setup = chosen ?? rememberedSetup(model, alongside: alongside)
         modelBusy = "Starting \(model.displayName)…"
         modelFailure = nil; loadPercent = nil
@@ -1217,6 +1287,8 @@ final class AppModel: ObservableObject {
                     return
                 }
             }
+            // Cancelled before anything was stopped: the model in use stays.
+            if Task.isCancelled { done(); self.giveBackHeld(); return }
             let before = self.server?.modelPath
             self.loaded.makeRoom(for: model.path, inUse: self.endpoint, alongside: alongside, busy: busy)
             if before != nil, self.server == nil { self.endpoint = nil; self.endpointName = "" }
@@ -1250,11 +1322,10 @@ final class AppModel: ObservableObject {
                     let home = self.dataHome
                     Task { [weak self] in _ = await RuntimeCheck.refresh(home: home); self?.refreshRuntimeNotice() }
                 }
-                self.sendHeld()
             } catch is CancellationError {
                 done()
                 if let before { self.loaded.keep(before) }
-                self.cancelHeldMessage()
+                self.giveBackHeld()
             } catch {
                 done()
                 if let before { self.loaded.keep(before) }
@@ -1286,7 +1357,6 @@ final class AppModel: ObservableObject {
         guard let going = loaded.file(path) else { return }
         guard !runWorking else { notice = "Wait for the request to finish, or stop it, before unloading \(going.model.displayName)."; return }
         let wasInUse = going.endpoint == endpoint
-        justStopped = going.endpoint
         loaded.stop(path)
         if wasInUse { useNextLoaded() }
         refreshRows()
@@ -1305,7 +1375,21 @@ final class AppModel: ObservableObject {
         if loaded.paths != before { refreshRows() }
     }
 
-    func cancelModelWork() { modelTask?.cancel() }
+    /// Cancel: the load stops, and so does the check of a server that was found running. That one is not taken over by
+    /// itself again; the messages held for it go back to their boxes.
+    func cancelModelWork() {
+        modelTask?.cancel()
+        guard let adopting else { return }
+        takeover.decline(adopting)
+        endTakeover()
+        giveBackHeld()
+    }
+
+    /// Ends the check of a server that was found running.
+    func endTakeover() {
+        takeoverCheck?.cancel()
+        takeoverCheck = nil; adopting = nil
+    }
 
     /// Moves a model's files to the Trash (never a permanent delete) and scans again. A loaded model is left alone.
     func trash(_ item: LocalModel) {

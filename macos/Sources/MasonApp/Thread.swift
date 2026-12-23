@@ -672,7 +672,7 @@ struct ThreadComposer: View {
 
     /// While the model loads, a message sent waits and goes when it is ready. A model the running request waits for is
     /// said on its card instead.
-    var holding: Bool { model.modelChip.isLoading && model.imageQuestion == nil || (model.heldMessage.map { !$0.chat } ?? false) }
+    var holding: Bool { model.modelChip.isLoading && model.imageQuestion == nil || model.held.holds(model.box) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -824,17 +824,15 @@ struct ThreadComposer: View {
 /// model loads (board 5, D). Cancel puts a held message back in the box and stops the load, as on Windows.
 struct HoldLine: View {
     @EnvironmentObject var model: AppModel
+    var chat = false
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(ModelChipState.holdLine).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
+            Text(model.holdLine(chat: chat)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
             Spacer(minLength: 6)
-            Button("Cancel") {
-                model.cancelHeldMessage()
-                if model.modelChip.isLoading { model.cancelModelWork() }
-            }
+            Button("Cancel") { model.cancelHold(chat: chat) }
             .buttonStyle(ShellButtonStyle())
-            .help("Keep the message in the box and stop loading the model")
+            .help(model.modelChip.isLoading ? "Keep the message in the box and stop loading the model" : "Keep the message in the box")
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -1005,10 +1003,10 @@ struct ProjectChip: View {
     var body: some View {
         Menu {
             ForEach(model.projects, id: \.self) { project in
-                Button(URL(fileURLWithPath: project).lastPathComponent) { model.newSession(in: project) }
+                Button(URL(fileURLWithPath: project).lastPathComponent) { model.pickProject(project) }
             }
             Divider()
-            Button("Add Project…") { model.openFolder() }
+            Button("Add Project…") { model.pickProject(nil) }
         } label: {
             Label(URL(fileURLWithPath: session.listedProject).lastPathComponent, systemImage: "folder")
                 .font(.system(size: 12))

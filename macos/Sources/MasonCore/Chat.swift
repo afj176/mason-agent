@@ -128,7 +128,10 @@ public struct ChatAttachment: Equatable {
 
 public final class ChatStore {
     public let folder: URL
-    public private(set) var conversations: [ChatConversation] = []
+    /// An answer is saved from its own task while the window reads the list and other chats are made.
+    public var conversations: [ChatConversation] { lock.lock(); defer { lock.unlock() }; return list }
+    private var list: [ChatConversation] = []
+    private let lock = NSLock()
     let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }()
 
     public init(home: URL = DataHome.url) throws {
@@ -144,7 +147,8 @@ public final class ChatStore {
         for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
             if let data = try? Data(contentsOf: file), let conversation = try? decoder.decode(ChatConversation.self, from: data) { found.append(conversation) }
         }
-        conversations = found.sorted { $0.updated > $1.updated }
+        lock.lock(); defer { lock.unlock() }
+        list = found.sorted { $0.updated > $1.updated }
     }
 
     public func create() throws -> ChatConversation {
@@ -156,13 +160,15 @@ public final class ChatStore {
     public func save(_ conversation: ChatConversation) throws {
         var copy = conversation
         copy.updated = Date()
+        lock.lock(); defer { lock.unlock() }
         try encoder.encode(copy).write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
-        if let index = conversations.firstIndex(where: { $0.id == copy.id }) { conversations[index] = copy } else { conversations.insert(copy, at: 0) }
+        if let index = list.firstIndex(where: { $0.id == copy.id }) { list[index] = copy } else { list.insert(copy, at: 0) }
     }
 
     public func delete(_ id: UUID) {
+        lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
-        conversations.removeAll { $0.id == id }
+        list.removeAll { $0.id == id }
     }
 }
 

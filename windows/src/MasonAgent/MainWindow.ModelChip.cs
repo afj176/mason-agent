@@ -101,6 +101,9 @@ public sealed partial class MainWindow
     public bool ModelReady => modelLoad == null;
     /// <summary>Raised on the UI thread when <see cref="ModelReady"/> changes.</summary>
     public event Action? ModelReadyChanged;
+    /// <summary>Whether the last load ended with a model that answers. When it did not, the messages held for it go back to
+    /// their boxes (docs/design/review-fixes.md §18).</summary>
+    bool modelLoaded;
     /// <summary>The composer's Cancel while a model loads: stops the load at once.</summary>
     public void CancelModelLoad() { modelServing.CancelStarting(); modelLoad?.Cancel(); }
 

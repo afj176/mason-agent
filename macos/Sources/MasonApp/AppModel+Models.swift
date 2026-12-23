@@ -15,14 +15,6 @@ struct ModelFailure: Equatable {
     static func == (a: ModelFailure, b: ModelFailure) -> Bool { a.model == b.model && a.name == b.name && a.reason == b.reason }
 }
 
-/// A message sent while the model loads, sent when it is ready.
-struct HeldMessage: Equatable {
-    let text: String
-    /// True for the Chat page, false for a session.
-    let chat: Bool
-    let conversation: UUID?
-}
-
 /// After a llama.cpp install with a model running on the old build.
 struct ReloadAsk: Equatable {
     let model: LocalModel
@@ -205,7 +197,7 @@ extension AppModel {
             if !up || loaded.servers.contains(where: { !$0.isRunning }) { await refreshModels() }
         } else if composerGate.blocksSend {
             let found = await LocalServers.detect()
-            if !found.isEmpty { await refreshModels() }
+            if takeover.candidate(in: found, last: nil) != nil { await refreshModels() }
         }
     }
 
@@ -214,37 +206,7 @@ extension AppModel {
 
     func loadFailed(_ model: LocalModel, _ error: Error) {
         modelFailure = ModelFailure(model: model, name: model.displayName, reason: describe(error), tooOld: error as? RuntimeTooOld)
-        cancelHeldMessage()
-    }
-
-    // MARK: held messages
-
-    func hold(_ text: String, chat: Bool) {
-        guard !text.isEmpty else { return }
-        heldMessage = HeldMessage(text: text, chat: chat, conversation: chat ? chatSelection : selection)
-        if chat { chatDraft = "" } else { draft = "" }
-    }
-
-    /// Sends the held message now that the model is ready.
-    func sendHeld() {
-        guard let held = heldMessage else { return }
-        heldMessage = nil
-        if held.chat {
-            if let id = held.conversation { chatSelection = id }
-            chatDraft = held.text
-            sendChat()
-        } else {
-            if let id = held.conversation { selection = id }
-            draft = held.text
-            send()
-        }
-    }
-
-    /// The composer's Cancel: the held message goes back into the box, unsent.
-    func cancelHeldMessage() {
-        guard let held = heldMessage else { return }
-        heldMessage = nil
-        if held.chat { if chatDraft.isEmpty { chatDraft = held.text } } else if draft.isEmpty { draft = held.text }
+        giveBackHeld()
     }
 
     // MARK: picking a model
