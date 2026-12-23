@@ -46,6 +46,9 @@ public sealed record SnapshotChange(string Path, string? From, string? To, bool 
     internal bool ToCommit { get; init; }
     /// <summary>The folder already has the version this change leads to.</summary>
     internal bool There { get; init; }
+    /// <summary>The file is written, or removed. After several steps that can be true of one that is named as well: a later request's
+    /// change in it goes back, to the version the user made before that.</summary>
+    internal bool Moves { get; init; }
     public bool Lost => (FromLost || ToLost) && !There;
 }
 public sealed record SnapshotRestore(int Restored, int Created, int Deleted, string[] Conflicts)
@@ -166,24 +169,23 @@ public static partial class CodeSnapshots
 
     /// <summary>Moves the workspace from snapshot <paramref name="from"/> to snapshot <paramref name="to"/>. A file that changed
     /// since, or whose version can't be read any more, is left alone and named.</summary>
-    public static SnapshotRestore Restore(string settingsRoot, string workspace, Guid from, Guid to)
+    public static SnapshotRestore Restore(string settingsRoot, string workspace, Guid from, Guid to) => Restore(settingsRoot, workspace, [new SnapshotStep(from, to)]);
+
+    /// <summary>The same over several steps, one after the other. Each file is written once, at the version it ends at.</summary>
+    public static SnapshotRestore Restore(string settingsRoot, string workspace, IEnumerable<SnapshotStep> steps)
     {
         var scope = new CodeWorkspace(workspace);
         int restored = 0, created = 0, deleted = 0; var conflicts = new List<string>(); var kept = new List<(string, string)>();
-        var plan = Plan(settingsRoot, workspace, from, to);
-        var versions = new SnapshotVersions(settingsRoot, workspace, from, to);
-        // A snapshot of an earlier version did not note what the ignore rules hid: such a file was never in it because of them.
-        var ignore = versions.To.LeftOut == null ? new CodeIgnore(scope.Root) : null;
+        var (plan, versions, folder) = Plan(settingsRoot, workspace, steps);
         var write = new List<SnapshotChange>();
         // Files that go come first, so that a folder can take the place of a file and a file that of a folder.
         foreach (var change in plan)
         {
-            if (change.Lost) { kept.Add((change.Path, SnapshotRestore.VersionGone)); continue; }
-            if (change.Conflict) { conflicts.Add(change.Path); continue; }
-            if (change.There) continue;
+            if (change.Lost) kept.Add((change.Path, SnapshotRestore.VersionGone));
+            else if (change.Conflict) conflicts.Add(change.Path);
+            if (!change.Moves) continue;
             if (change.To != null) { write.Add(change); continue; }
-            if (ignore?.Ignored(change.Path, false) == true) continue;
-            Try(change, full => { if (File.Exists(full)) { File.Delete(full); deleted++; } });
+            Try(change, full => { if (File.Exists(full)) { File.Delete(full); if (Counts(change)) deleted++; } });
         }
         foreach (var change in versions.InOrder(write, c => c.To!))
             Try(change, full =>
@@ -196,15 +198,23 @@ public static partial class CodeSnapshots
                 var temp = full + ".mason-restore-" + Guid.NewGuid().ToString("N")[..8];
                 try { File.WriteAllBytes(temp, target); File.Move(temp, full, true); }
                 catch { File.Delete(temp); throw; }
-                if (existed) restored++; else created++;
+                if (Counts(change)) { if (existed) restored++; else created++; }
             });
         return new(restored, created, deleted, conflicts.ToArray()) { NotPutBack = kept.ToArray() };
 
+        // A file one step moves and another leaves alone is named, not counted.
+        static bool Counts(SnapshotChange change) => !change.Lost && !change.Conflict;
         // One file that can't be written must not leave the others half way.
         void Try(SnapshotChange change, Action<string> act)
         {
-            try { act(scope.Resolve(change.Path)); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { kept.Add((change.Path, Directory.Exists(Path.Combine(scope.Root, change.Path)) ? "a folder is in its place" : "it could not be written")); }
+            try
+            {
+                var full = scope.Resolve(change.Path);
+                // Written to while the way was being worked out.
+                if (folder.Now(change.Path) != change.From) { if (Counts(change)) conflicts.Add(change.Path); return; }
+                act(full);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { conflicts.Remove(change.Path); kept.Add((change.Path, Directory.Exists(Path.Combine(scope.Root, change.Path)) ? "a folder is in its place" : "it could not be written")); }
         }
         static void RemoveEmpty(string folder)
         {
@@ -213,7 +223,7 @@ public static partial class CodeSnapshots
         }
     }
 
-    static string CurrentHash(string path)
+    internal static string CurrentHash(string path)
     {
         try { using var stream = File.OpenRead(path); return Convert.ToHexStringLower(SHA256.HashData(stream)); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }

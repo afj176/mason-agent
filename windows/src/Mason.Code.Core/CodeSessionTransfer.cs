@@ -11,23 +11,18 @@ public static class CodeSessionTransfer
     public static bool CanFork(CodeTurn turn) => turn.Role == "user" && turn.MessageIndex != null;
 
     /// <summary>A new session holding the conversation before <paramref name="turnId"/>, with that request in the
-    /// composer so it can be edited and sent again. When the request recorded a snapshot and
-    /// <paramref name="restoreFiles"/> is set, the workspace returns to its state before that request; files changed
-    /// since are left alone and reported.</summary>
+    /// composer so it can be edited and sent again. With <paramref name="restoreFiles"/> the files go back too, as "Rewind to
+    /// here" takes them back: request by request, and what the user changed since stays and is named. They are the source
+    /// session's files, so its requests read as undone and Redo brings them back there.</summary>
     public static (CodeSession Session, SnapshotRestore? Files) Fork(CodeStore store, CodeSession source, Guid turnId, bool restoreFiles)
     {
         if (source.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the active turn before forking.");
         var index = source.Turns.FindIndex(t => t.Id == turnId);
         if (index < 0 || !CanFork(source.Turns[index])) throw new InvalidOperationException("This request was recorded before forking was available.");
         var turn = source.Turns[index];
-        SnapshotRestore? files = null;
-        if (restoreFiles && turn.SnapshotBefore is { } before)
-        {
-            var latest = CodeSnapshots.Capture(store.SettingsRoot, source.Workspace);
-            files = CodeSnapshots.Restore(store.SettingsRoot, source.Workspace, latest.Id, before);
-        }
-        var fork = store.New(source.Workspace);
         var copy = Clone(source);
+        SnapshotRestore? files = restoreFiles && turn.SnapshotBefore != null ? CodeTurnRewind.Apply(store, source, turnId, RewindScope.Files).Files : null;
+        var fork = store.New(source.Workspace);
         fork.Title = (source.Title.Length > 46 ? source.Title[..46] + "…" : source.Title) + " · fork";
         fork.Model = copy.Model; fork.AskedForImages = copy.AskedForImages;
         fork.Mode = copy.Mode; fork.Permission = copy.Permission >= CodePermission.Auto ? CodePermission.ReviewEdits : copy.Permission;
@@ -41,7 +36,9 @@ public static class CodeSessionTransfer
         fork.Checkpoints = [];
         fork.Draft = turn.Text;
         fork.State = "Ready";
-        fork.Detail = "Forked before “" + (turn.Text.Length > 50 ? turn.Text[..50] + "…" : turn.Text) + "”. Edit the request and send it." + (files is { } f ? $" Files restored: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? $", {f.Conflicts.Length} kept because they changed since." : ".") + (f.NotPutBack.Length > 0 ? " Could not be put back: " + f.NotPutBackWords + "." : "") : "");
+        fork.Detail = "Forked before “" + (turn.Text.Length > 50 ? turn.Text[..50] + "…" : turn.Text) + "”. Edit the request and send it." +
+            (files is { } f ? $" Files put back: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? "; changed since and left alone: " + CodeTurnRewind.Names(f.Conflicts) + "." : ".") + (f.NotPutBack.Length > 0 ? " Could not be put back: " + f.NotPutBackWords + "." : "")
+                : restoreFiles ? " The files stay as they are: Mason kept no undo point for this message." : "");
         store.Save(fork);
         return (fork, files);
     }

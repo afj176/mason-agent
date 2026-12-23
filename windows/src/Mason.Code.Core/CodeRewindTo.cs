@@ -31,7 +31,7 @@ public sealed record RewindDone(RewindScope Scope, string Draft, SnapshotRestore
             var words = new StringBuilder("Rewound to before “" + CodeTurnRewind.Clip(Draft, 50) + "”");
             if (Files is { } f) words.Append(" · " + CodeTurnRewind.Count(f.Restored + f.Created + f.Deleted, "file", "files") + " put back");
             if (RemovedTurns > 0) words.Append(" · " + CodeTurnRewind.Count(RemovedTurns, "message", "messages") + " removed");
-            if (Files is { Conflicts.Length: > 0 } c) words.Append(". Left as they are because they changed since: " + string.Join(", ", c.Conflicts.Take(8)));
+            if (Files is { Conflicts.Length: > 0 } c) words.Append(". Left as they are because they changed since: " + CodeTurnRewind.Names(c.Conflicts));
             if (Files is { NotPutBack.Length: > 0 } n) words.Append(". Could not be put back: " + n.NotPutBackWords);
             return words.Append('.').ToString();
         }
@@ -46,6 +46,9 @@ public static class CodeTurnRewind
         text = text.ReplaceLineEndings(" ").Trim();
         return text.Length > length ? text[..(length - 1)].TrimEnd() + "…" : text;
     }
+
+    /// <summary>"a.txt, b.txt", and past eight "… and 4 more".</summary>
+    internal static string Names(IReadOnlyCollection<string> paths) => string.Join(", ", paths.Take(8)) + (paths.Count > 8 ? " and " + (paths.Count - 8) + " more" : "");
 
     public static string Name(RewindScope scope) => scope switch { RewindScope.Files => "Files only", RewindScope.Conversation => "Conversation only", _ => "Files and conversation" };
     public static string Detail(RewindScope scope, RewindPlan plan) => scope switch
@@ -96,19 +99,22 @@ public static class CodeTurnRewind
         if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the run first.");
     }
 
-    /// <summary>The snapshot the workspace should be at now, by what Mason last did: the newest request at or after
-    /// <paramref name="index"/> that recorded one (its "before" if it was undone).</summary>
-    static Guid? Latest(CodeSession session, int index)
+    /// <summary>The way back to before the request at <paramref name="index"/>: over every one since that still stands, newest first,
+    /// each with Undo's own rule. What the user did between two of them stays (docs/design/review-fixes.md §2).</summary>
+    static List<SnapshotStep> Back(CodeSession session, int index)
     {
-        for (int i = session.Turns.Count - 1; i >= index; i--)
+        var requests = session.Turns.Where(t => t.Role == "user").ToList(); int first = requests.IndexOf(session.Turns[index]);
+        var steps = new List<SnapshotStep>();
+        for (int i = requests.Count - 1; i >= first; i--)
         {
-            var t = session.Turns[i];
-            if (t.Role != "user") continue;
-            if (t.Undone && t.SnapshotBefore is { } undone) return undone;
-            if (t.SnapshotAfter is { } after) return after;
-            if (t.SnapshotBefore is { } before) return before;
+            var turn = requests[i];
+            if (turn.Undone) continue;
+            if (turn.SnapshotBefore != null && turn.SnapshotAfter != null) steps.Add(new(turn.SnapshotAfter, turn.SnapshotBefore));
+            // Mason was stopped in the middle of this one.
+            else if (turn.Edits.Count > 0 || turn.SnapshotBefore != null)
+                steps.Add(new(requests.ElementAtOrDefault(i + 1)?.SnapshotBefore, turn.SnapshotBefore ?? (i > 0 && !requests[i - 1].Undone ? requests[i - 1].SnapshotAfter : null)) { Edits = turn.Edits });
         }
-        return null;
+        return steps;
     }
 
     public static RewindPlan Plan(CodeStore store, CodeSession session, Guid turnId)
@@ -119,25 +125,24 @@ public static class CodeTurnRewind
         int number = session.Turns.Take(index + 1).Count(t => t.Role == "user");
         int replies = session.Turns.Skip(index).Count(t => t.Role == "assistant" && t.Text.Trim().Length > 0);
         var files = new List<RewindFile>();
-        bool canFiles = turn.SnapshotBefore != null && Latest(session, index) != null;
+        bool canFiles = turn.SnapshotBefore != null;
         if (canFiles)
         {
             try
             {
-                var from = Latest(session, index)!.Value;
                 var root = Path.GetFullPath(session.Workspace);
-                var plan = CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, from, turn.SnapshotBefore!.Value);
-                var versions = new SnapshotVersions(store.SettingsRoot, session.Workspace, from, turn.SnapshotBefore!.Value);
-                foreach (var change in versions.InOrder(plan, c => c.To ?? ""))
+                var (plan, versions, _) = CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, Back(session, index));
+                foreach (var change in versions.InOrder(plan.Where(c => !c.There), c => c.To ?? ""))
                 {
-                    var full = Path.Combine(root, change.Path);
-                    string current = File.Exists(full) ? Text(File.ReadAllBytes(full)) : "";
+                    if (change.Conflict) { files.Add(new(Norm(change.Path), 0, 0, true)); continue; }
                     // A version nobody can read any more is left as it is, so it has nothing to count.
                     if ((change.Lost ? null : change.To == null ? [] : versions.Read(change.To)) is not { } bytes) { files.Add(new(Norm(change.Path), 0, 0, true) { Left = SnapshotRestore.VersionGone + ", left alone" }); continue; }
+                    var full = Path.Combine(root, change.Path);
+                    string current = File.Exists(full) ? Text(File.ReadAllBytes(full)) : "";
                     string target = Text(bytes);
                     int added = 0, removed = 0;
                     foreach (var row in CodeProtocol.Diff(current.Length == 0 ? null : current, target)) { if (row.Kind == '+') added++; else if (row.Kind == '-') removed++; }
-                    files.Add(new(Norm(change.Path), added, removed, change.Conflict));
+                    files.Add(new(Norm(change.Path), added, removed, false));
                 }
             }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { canFiles = false; files.Clear(); }
@@ -152,8 +157,8 @@ public static class CodeTurnRewind
     }
 
     /// <summary>
-    /// Rewinds the session to before your message <paramref name="turnId"/>. Files go back to that request's snapshot
-    /// from the current state, with Undo run's rule (a file changed outside Mason since is left as it is and named).
+    /// Rewinds the session to before your message <paramref name="turnId"/>. Files go back request by request, newest first,
+    /// with Undo run's rule (a file changed outside Mason since is left as it is and named).
     /// The conversation loses that request and everything after it, model context too, and the request text is
     /// returned for the request box.
     /// </summary>
@@ -169,9 +174,9 @@ public static class CodeTurnRewind
         SnapshotRestore? restored = null;
         if (files)
         {
-            restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Latest(session, index)!.Value, turn.SnapshotBefore!.Value);
+            restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Back(session, index));
             Reconcile(session, restored);
-            CodeRewind.MarkUndone(session, session.Turns.Skip(index).Where(t => t.Role == "user" && t.SnapshotBefore != null));
+            CodeRewind.MarkUndone(session, session.Turns.Skip(index).Where(t => t.Role == "user" && (t.SnapshotBefore != null || t.Edits.Count > 0)));
         }
         int removed = 0;
         if (conversation)
@@ -206,7 +211,7 @@ public static class CodeTurnRewind
         return done;
     }
 
-    /// <summary>After files moved, each open change follows the file: back as it was before the session is undone; a
+    /// <summary>After files moved, each open change follows the file: back as it was before the change is undone; a
     /// file at another state takes that state as Mason's latest; a conflict stays as it was.</summary>
     static void Reconcile(CodeSession session, SnapshotRestore restored)
     {
@@ -214,14 +219,14 @@ public static class CodeTurnRewind
         var conflicts = restored.Conflicts.Concat(restored.NotPutBack.Select(f => f.Path)).Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var change in session.Changes.Where(c => !c.Restored))
         {
-            if (conflicts.Contains(Norm(change.Path))) continue;
             try
             {
                 var full = scope.Resolve(change.Path);
                 if (!File.Exists(full)) { if (change.Before == null) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; } continue; }
                 var current = scope.Read(change.Path);
                 if (change.Before != null && current.Content == change.Before) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; continue; }
-                if (current.Sha256 != change.AfterHash) { change.After = current.Content; change.AfterHash = current.Sha256; change.Decision = null; }
+                if (conflicts.Contains(Norm(change.Path))) continue;
+                if (current.Sha256 != change.AfterHash) { change.After = current.Content; change.AfterHash = current.Sha256; change.AfterMissing = false; change.Decision = null; }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { }
         }

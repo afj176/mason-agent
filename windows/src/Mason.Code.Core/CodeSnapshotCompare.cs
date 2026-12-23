@@ -77,20 +77,22 @@ sealed class SnapshotVersions
     readonly string settingsRoot, workspace, root, folder;
     readonly Dictionary<string, SnapshotFile> inGit = new(StringComparer.Ordinal);
     readonly Dictionary<string, byte[]?> fetched = new(StringComparer.Ordinal);
-    /// <summary>The snapshot these versions lead to.</summary>
-    public WorkspaceSnapshot To { get; }
+    readonly Dictionary<string, byte[]> given = new(StringComparer.Ordinal);
 
-    public SnapshotVersions(string settingsRoot, string workspace, Guid from, Guid to)
+    public SnapshotVersions(string settingsRoot, string workspace)
     {
         (this.settingsRoot, this.workspace) = (settingsRoot, workspace);
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)); folder = CodeSnapshots.Folder(settingsRoot, workspace);
-        (var a, To) = CodeSnapshots.Both(settingsRoot, workspace, from, to);
-        foreach (var file in a.Files.Concat(To.Files)) if (file.Blob != null) inGit[file.Hash] = file;
     }
+
+    /// <summary>Notes which versions of this snapshot only the repository keeps.</summary>
+    public void Know(WorkspaceSnapshot snapshot) { foreach (var file in snapshot.Files) if (file.Blob != null) inGit[file.Hash] = file; }
+    /// <summary>A version that is in no snapshot. Returns its hash.</summary>
+    public string Give(byte[] bytes) { var hash = CodeProtocol.Hash(bytes); given[hash] = bytes; return hash; }
 
     public byte[]? Read(string hash)
     {
-        if (fetched.TryGetValue(hash, out var known)) return known;
+        if (given.TryGetValue(hash, out var known) || fetched.TryGetValue(hash, out known)) return known;
         try
         {
             if (CodeSnapshots.Has(folder, hash)) return CodeSnapshots.Content(settingsRoot, workspace, hash);
@@ -161,6 +163,18 @@ public static partial class CodeSnapshots
     /// their lists (docs/design/review-fixes.md §3).</summary>
     public static SnapshotChange[] Compare(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false)
     {
+        (a, b) = Completed(settingsRoot, workspace, a, b, fresh);
+        return Diff(a, b, Made(workspace));
+    }
+
+    static Func<string, DateTime?> Made(string workspace)
+    {
+        var root = Path.GetFullPath(workspace);
+        return path => { var full = Path.Combine(root, path); return File.Exists(full) ? File.GetCreationTimeUtc(full) : null; };
+    }
+
+    static (WorkspaceSnapshot A, WorkspaceSnapshot B) Completed(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false)
+    {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (!SnapshotView.Comparable(a, b) && !gone.ContainsKey((a.Id, b.Id)))
         {
@@ -173,7 +187,7 @@ public static partial class CodeSnapshots
             // Asked once: the changes list compares the same pair at every refresh.
             else gone[(a.Id, b.Id)] = true;
         }
-        return Diff(a, b, path => { var full = Path.Combine(root, path); return File.Exists(full) ? File.GetCreationTimeUtc(full) : null; });
+        return (a, b);
     }
     static readonly ConcurrentDictionary<(Guid, Guid), bool> gone = new();
 
@@ -278,14 +292,18 @@ public static partial class CodeSnapshots
     public static SnapshotChange[] Plan(string settingsRoot, string workspace, Guid from, Guid to)
     {
         var (a, b) = Both(settingsRoot, workspace, from, to);
-        var root = Path.GetFullPath(workspace);
-        var changes = Compare(settingsRoot, workspace, a, b).Select(change =>
+        (a, b) = Completed(settingsRoot, workspace, a, b);
+        return Plan(workspace, a, b, new FolderAhead(workspace, new SnapshotVersions(settingsRoot, workspace)));
+    }
+
+    static SnapshotChange[] Plan(string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, FolderAhead folder)
+    {
+        var changes = Diff(a, b, Made(workspace)).Select(change =>
         {
-            var full = Path.Combine(root, change.Path);
-            var current = File.Exists(full) ? CurrentHash(full) : null;
-            if (!change.ToLost && (current == change.To || change.ToCommit && SameText(full, current, change.To))) return change with { There = true };
+            var current = folder.Hash(change.Path);
+            if (!change.ToLost && (current == change.To || change.ToCommit && SameText(folder, change.Path, change.To))) return change with { There = true };
             if (change.FromLost) return change;
-            return change with { Conflict = current != change.From && !(change.FromCommit && SameText(full, current, change.From)) };
+            return change with { Conflict = current != change.From && !(change.FromCommit && SameText(folder, change.Path, change.From)) };
         }).ToList();
         // What to go back to is known, and the list to leave could not see it: a file that is gone comes back, and one that
         // is no longer the same is left alone and named.
@@ -293,20 +311,22 @@ public static partial class CodeSnapshots
         {
             var listed = changes.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var (was, now, known) in OutOfSight(workspace, b, a))
-                if (!listed.Contains(was.Path) && !(known && now != null && now.Length == was.Size && CurrentHash(now.FullName) == was.Hash))
-                    changes.Add(new(was.Path, null, was.Hash, now != null || !known));
+            {
+                if (listed.Contains(was.Path)) continue;
+                if (folder.Moved(was.Path)) { if (folder.Hash(was.Path) is var hash && hash != was.Hash) changes.Add(new(was.Path, null, was.Hash, hash != null)); }
+                else if (!(known && now != null && now.Length == was.Size && CurrentHash(now.FullName) == was.Hash)) changes.Add(new(was.Path, null, was.Hash, now != null || !known));
+            }
         }
         return changes.OrderBy(c => c.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    /// <summary>Whether a file in the folder holds the text of a version that came from a commit: only the line endings differ.</summary>
-    static bool SameText(string full, string? current, string? hash)
+    /// <summary>Whether a file holds the text of a version that came from a commit: only the line endings differ.</summary>
+    static bool SameText(FolderAhead folder, string path, string? hash)
     {
-        if (current is null or "" || hash == null || new FileInfo(full).Length > MaxFileBytes) return false;
+        if (hash == null || folder.Hash(path) is null or "") return false;
         try
         {
-            var bytes = File.ReadAllBytes(full);
-            if (Array.IndexOf(bytes, (byte)0) >= 0) return false;
+            if (folder.Read(path) is not { } bytes || Array.IndexOf(bytes, (byte)0) >= 0) return false;
             var lf = CodeOwnGit.WithoutCr(bytes);
             return CodeProtocol.Hash(lf) == hash || CodeProtocol.Hash(CodeOwnGit.WithCr(lf)) == hash;
         }
