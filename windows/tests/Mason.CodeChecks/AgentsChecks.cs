@@ -208,9 +208,14 @@ internal static class AgentsChecks
         check(applied.SequenceEqual(["Applied footer.html"]) && File.ReadAllText(Path.Combine(project, "footer.html")).Contains("Made here") && File.ReadAllText(Path.Combine(project, "app.txt")) == "v2\n",
             "applying copies the chosen files back and leaves the project's own changes alone");
         check(CodeBackground.DoneLine(spec, tasks.Status(id)).StartsWith("In worktree " + place.Branch + " · Mason caught "), "the Done card says where it worked and what Mason caught");
+        // The run's turns left undo snapshots for the worktree and for nothing else; the project's own are made here.
+        CodeSnapshots.Capture(home, project);
+        bool snapshotted = Directory.Exists(CodeSnapshots.Folder(home, place.Workspace));
         await CodeBackground.Discard(tasks, id, default);
         var branches = await Git(project, "branch", "--list", place.Branch!);
         check(!Directory.Exists(place.Workspace) && branches.Length == 0 && !tasks.Everything().Contains(id), "discard removes the worktree and the branch, and the run leaves the list");
+        check(snapshotted && !Directory.Exists(CodeSnapshots.Folder(home, place.Workspace)) && Directory.Exists(CodeSnapshots.Folder(home, project)),
+            "discard removes the undo snapshots of the worktree it removed, and no other project's");
 
         // B6: a due schedule starts a background run through the same path (its own worktree, the schedule's permission).
         var scheduleHome = Directory.CreateDirectory(Path.Combine(area, "schedule-home")).FullName;

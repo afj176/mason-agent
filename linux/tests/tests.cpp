@@ -658,6 +658,27 @@ static void test_model_memory() {
     CHECK(read_gguf_profile(root / "split/Big-00001-of-00002.gguf").weight_bytes == 5.0 * GiB);
     CHECK(gguf_total_bytes(root / "coder/Coder-7B-Q4_K_M.gguf") == 4 * GiB);
 
+    // A Hugging Face cache: a model's name under snapshots/ is a link to the stored file in blobs/, sometimes through a
+    // second link to a store the repositories share. The Trash takes the stored file too, or nothing is freed.
+    {
+        const fs::path hub = fs::canonical(root) / "hub", repo = hub / "models--acme--Nova-GGUF", snapshot = repo / "snapshots" / std::string(40, 'a');
+        fs::create_directories(snapshot);
+        fs::create_directories(repo / "blobs");
+        fs::create_directories(hub / "blobs/ab");
+        std::ofstream(repo / "blobs/one") << "x";
+        std::ofstream(hub / "blobs/ab/two") << "x";
+        std::ofstream(snapshot / "README.md") << "Nova";
+        fs::create_symlink("../../blobs/one", snapshot / "Nova-Q4_K_M.gguf");
+        fs::create_symlink("../../blobs/ab/two", repo / "blobs/two");
+        fs::create_symlink("../../blobs/two", snapshot / "Nova-Q8_0.gguf");
+        const auto takes = [](const fs::path& path, bool folder = false) { return trash_paths(LocalModel{"Nova", path.string(), 1, "test", folder}); };
+        CHECK(takes(snapshot / "Nova-Q4_K_M.gguf") == (std::vector<fs::path>{snapshot / "Nova-Q4_K_M.gguf", repo / "blobs/one"}));
+        CHECK(takes(snapshot / "Nova-Q8_0.gguf") == (std::vector<fs::path>{snapshot / "Nova-Q8_0.gguf", repo / "blobs/two", hub / "blobs/ab/two"}));
+        CHECK(takes(repo / "blobs/one") == (std::vector<fs::path>{repo / "blobs/one"}));
+        // A folder of Transformers weights: what its links keep outside it goes too; what is in it goes with it.
+        CHECK(takes(snapshot, true) == (std::vector<fs::path>{snapshot, repo / "blobs/one", repo / "blobs/two", hub / "blobs/ab/two"}));
+    }
+
     // Transformers folders: FP16 serving weights from the safetensors headers, KV from config.json.
     const fs::path folder = root / "hf/tiny";
     fs::create_directories(folder);
@@ -5182,6 +5203,26 @@ static void test_updates_and_models() {
     CHECK(reloaded.automatic && reloaded.assets.size() == 3 && reloaded.latest == "2.14.0");
     CHECK(updates::asset_for(reloaded, updates::Kind::Tarball)->name == "mason-agent-2.14.0-linux-amd64.tar.gz" && updates::asset_for(reloaded, updates::Kind::Deb)->name == "mason-agent_2.14.0_amd64.deb");
     CHECK(!updates::asset_for(reloaded, updates::Kind::None) && updates::downloaded(reloaded, updates::Kind::Tarball, box.home).empty());
+    // Old downloads: what an installed or passed-by release left goes; a newer one waits to be installed. Links are
+    // removed, never followed, and anything not named as a version is left alone.
+    {
+        const fs::path folder = updates::download_folder(box.home);
+        for (const char* version : {"2.12.0", "2.13.0", "2.14.0"}) {
+            fs::create_directories(folder / version);
+            write_file_atomic(folder / version / "mason-agent.tar.gz", "bytes");
+        }
+        fs::create_directories(folder / "notes");
+        fs::create_directories(box.base / "kept-outside");
+        write_file_atomic(box.base / "kept-outside" / "keep.txt", "keep");
+        fs::create_directory_symlink(box.base / "kept-outside", folder / "2.9.0");
+        fs::create_directory_symlink(box.base / "kept-outside", folder / "2.12.0" / "elsewhere");
+        CHECK(updates::prune(box.home, "2.13.0") == 3);
+        CHECK(!fs::exists(folder / "2.12.0") && !fs::exists(folder / "2.13.0") && !fs::exists(fs::symlink_status(folder / "2.9.0")));
+        CHECK(fs::exists(folder / "2.14.0" / "mason-agent.tar.gz") && fs::exists(folder / "notes") && fs::exists(box.base / "kept-outside" / "keep.txt"));
+        CHECK(updates::prune(box.home, "2.14.0") == 1 && !fs::exists(folder / "2.14.0") && updates::prune(box.home, "2.14.0") == 0);
+        CHECK(updates::prune(box.base / "no-such-home", "2.14.0") == 0);
+        fs::remove_all(folder);
+    }
     // Downloads only from the pinned file: anything else is refused before the network is used.
     updates::Asset foreign{"x.tar.gz", "https://example.com/x.tar.gz", std::string(64, 'a'), 10};
     CHECK_THROWS(updates::download(reloaded, foreign, box.home, nullptr, nullptr));

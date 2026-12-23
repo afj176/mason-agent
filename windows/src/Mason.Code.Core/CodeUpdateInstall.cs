@@ -13,7 +13,7 @@ namespace Mason.Code;
 /// </summary>
 public static partial class CodeUpdates
 {
-    /// <summary>Where downloads and the relauncher live: &lt;data&gt;\updates.</summary>
+    /// <summary>Where downloads and the relauncher live: &lt;data&gt;\updates, one folder per release (<see cref="Tidy"/> clears them).</summary>
     public static string UpdatesFolder(string root) => Path.Combine(root, "updates");
 
     /// <summary>Redirects may only lead to github.com or GitHub's download hosts, over https.</summary>
@@ -118,6 +118,39 @@ public static partial class CodeUpdates
         var path = await Download(asset, Path.Combine(UpdatesFolder(root), state.Latest!), progress, ct, handler, SumsAsset(state));
         Save(root, Load(root) with { Downloaded = path, DownloadedVersion = state.Latest });
         return path;
+    }
+
+    /// <summary>
+    /// Clears &lt;data&gt;\updates of the downloads Mason is done with: every release's folder (its installer, the
+    /// installer's logs and the relauncher) except the latest release's, and that one too once this Mason is as new as
+    /// it, because it is installed. Only folders named as Mason names them (a version), directly in that folder, are
+    /// removed; a link is removed, never followed. An installer that is still running keeps its folder until the next
+    /// start. Returns how many folders went. Never throws.
+    /// </summary>
+    public static int Tidy(string root, string current)
+    {
+        int removed = 0;
+        try
+        {
+            var updates = new DirectoryInfo(UpdatesFolder(root));
+            if (!updates.Exists) return 0;
+            var latest = Load(root).Latest;
+            var keep = IsNewer(latest, current) ? latest : null;
+            foreach (var release in updates.GetDirectories())
+            {
+                if (Parse(release.Name) is not { } v || release.Name != $"{v.Major}.{v.Minor}.{v.Patch}" || release.Name == keep) continue;
+                try
+                {
+                    if ((release.Attributes & FileAttributes.ReparsePoint) != 0) { release.Delete(); removed++; continue; }
+                    // The installer first: Windows refuses while Setup runs, and then the relauncher beside it is still needed.
+                    foreach (var program in release.GetFiles("*.exe")) program.Delete();
+                    release.Delete(true); removed++;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        return removed;
     }
 
     static string Batch(string path) => "\"" + path.Replace("%", "%%") + "\"";

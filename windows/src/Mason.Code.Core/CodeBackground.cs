@@ -311,7 +311,8 @@ public static partial class CodeBackground
         return results.ToArray();
     }
 
-    /// <summary>B5: removes the run's worktree and its branch (the user confirmed first), and leaves it out of the lists.</summary>
+    /// <summary>B5: removes the run's worktree, its branch and the worktree's undo snapshots (the user confirmed first),
+    /// and leaves it out of the lists.</summary>
     public static async Task Discard(LocalTasks tasks, Guid id, CancellationToken ct)
     {
         var spec = tasks.Spec(id);
@@ -322,6 +323,8 @@ public static partial class CodeBackground
             else await Git(spec.Project, ["worktree", "prune"], ct);
             try { await Git(spec.Project, ["branch", "-D", "--", spec.Branch], ct); }
             catch (InvalidDataException) { await Git(spec.Project, ["branch", "-D", spec.Branch], ct); }
+            // The worktree is gone, so its undo snapshots can never be used again.
+            CodeSnapshots.Forget(tasks.Profile, spec.Workspace);
         }
         tasks.Hide(id);
     }

@@ -70,6 +70,26 @@ internal static class ModelCatalogChecks
         check(ModelCompatibility.Assess(Named("chat-00001"), old).Readiness == ModelReadiness.NeedsRuntimeUpdate && new[] { "code-model", "ranker", "tune", "sd-v1" }.All(n => !Named(n).Launchable && ModelCompatibility.Assess(Named(n), old) is { Readiness: ModelReadiness.NotSupported, Reason.Length: > 0 }),
             "local verdicts use the architecture each file declares, and a file Mason can't run stays listed with the reason");
 
+        // A Hugging Face cache: a model's name under snapshots/ is a link to the stored file in blobs/, sometimes through
+        // a second link to a store the repositories share.
+        {
+            var hub = Directory.CreateDirectory(Path.Combine(root, "hub-" + Guid.NewGuid().ToString("N"))).FullName; var repo = Path.Combine(hub, "models--acme--Nova-GGUF");
+            var snapshot = Directory.CreateDirectory(Path.Combine(repo, "snapshots", new string('a', 40))).FullName; Directory.CreateDirectory(Path.Combine(repo, "blobs")); Directory.CreateDirectory(Path.Combine(hub, "blobs", "ab"));
+            string stored = Path.Combine(repo, "blobs", "one"), through = Path.Combine(repo, "blobs", "two"), shared = Path.Combine(hub, "blobs", "ab", "two"), notes = Path.Combine(snapshot, "README.md");
+            File.WriteAllBytes(stored, Gguf(("general.architecture", "llama"))); File.WriteAllBytes(shared, Gguf(("general.architecture", "qwen2"))); File.WriteAllText(notes, "Nova");
+            string nova = Path.Combine(snapshot, "Nova-Q4_K_M.gguf"), twice = Path.Combine(snapshot, "Nova-Q8_0.gguf"); bool links = true;
+            try { File.CreateSymbolicLink(nova, Path.Combine("..", "..", "blobs", "one")); File.CreateSymbolicLink(through, Path.Combine("..", "..", "blobs", "ab", "two")); File.CreateSymbolicLink(twice, Path.Combine("..", "..", "blobs", "two")); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { links = false; }   // Windows makes links only for an administrator or in Developer Mode
+            string because = links ? "" : " (not run: this account can't make links)";
+            var cached = links ? ModelDiscovery.Scan([new("Hugging Face", hub)], default).Models : [];
+            check(!links || cached.Select(m => m.Path).Order().SequenceEqual(new[] { nova, twice }.Order()) && cached.All(m => m.Launchable && m.Bytes == new FileInfo(stored).Length) && cached.Single(m => m.Path == twice).Architecture == "qwen2",
+                "a Hugging Face cache lists each model once, by its name, and reads it through its links" + because);
+            check(!links || ModelDiscovery.WithStored([nova]).SequenceEqual([nova, stored]) && ModelDiscovery.WithStored([twice]).SequenceEqual([twice, through, shared]) && ModelDiscovery.WithStored([nova, twice]).SequenceEqual([nova, twice, stored, through, shared]),
+                "deleting a model from a Hugging Face cache takes the stored file behind its name, through every link, so the space is freed" + because);
+            check(ModelDiscovery.WithStored([stored, notes]).SequenceEqual([stored, notes]) && (!links || ModelDiscovery.WithStored([snapshot]).SequenceEqual([snapshot, stored, through, shared])),
+                "a plain file is deleted alone, and a folder takes what the links in it keep outside it" + because);
+        }
+
         // llama.cpp: architecture names from the library's string table; releases verified by digest.
         // Recent builds compile short names into code as 8-byte immediates, splitting longer names around opcodes.
         var library = Encoding.ASCII.GetBytes("\0\0llama\0qwen2\0hrm_text\0").Concat(new byte[] { 0x48, 0xB8 }).Concat(Encoding.ASCII.GetBytes("inkling2"))

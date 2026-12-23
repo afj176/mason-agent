@@ -218,6 +218,14 @@ public static class CodeSnapshots
             if (!live.Contains(Path.GetFileNameWithoutExtension(blob))) File.Delete(blob);
     }
 
+    /// <summary>Removes every snapshot of a workspace that Mason itself removed (a discarded background run's worktree):
+    /// nothing can be put back into a folder that is gone. Only that workspace's own store in the profile is touched.</summary>
+    public static void Forget(string settingsRoot, string workspace)
+    {
+        try { var folder = Folder(settingsRoot, workspace); if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
     sealed record Swap(Guid After, Guid From);
     /// <summary>Mason 2.x could run a project's tests on the code before a change by putting that code back in the
     /// project folder for the length of the run, noting the swap in a journal. If Mason stopped in the middle, the

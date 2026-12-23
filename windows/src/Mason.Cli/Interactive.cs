@@ -156,12 +156,13 @@ internal sealed partial class Interactive
         UpdateNotice();
         if (profile == null && !needsModelChoice && !Term.Interactive) NoModelHelp();
     }
-    /// <summary>The cached update result as one dim line, then a refresh in the background for next time. Never blocks or fails the start.</summary>
+    /// <summary>The cached update result as one dim line, then, in the background, old update downloads are cleared and
+    /// the result is refreshed for next time. Never blocks or fails the start.</summary>
     void UpdateNotice()
     {
         var cached = CodeUpdates.Load(host);
         if (CodeUpdates.Newer(cached, CodeUpdates.CurrentVersion()) is { } latest) Term.Line("  " + Term.Paint(Term.Dim, "Mason " + latest + " is available: " + cached.Url));
-        _ = Task.Run(() => CodeUpdates.Check(host));
+        _ = Task.Run(() => { CodeUpdates.Tidy(host, CodeUpdates.CurrentVersion()); return CodeUpdates.Check(host); });
         RuntimeNotice();
     }
     static void NoModelHelp()

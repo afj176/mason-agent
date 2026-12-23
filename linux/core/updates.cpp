@@ -402,6 +402,20 @@ fs::path downloaded(const State& state, Kind kind, const fs::path& home) {
     return {};
 }
 
+size_t prune(const fs::path& home, const std::string& installed) {
+    size_t removed = 0;
+    std::error_code failure;
+    if (home.empty()) return removed;
+    for (fs::directory_iterator it(download_folder(home), failure), end; !failure && it != end; it.increment(failure)) {
+        const std::string name = it->path().filename().string();
+        if (!parse(name) || newer(name, installed)) continue;
+        std::error_code problem;
+        fs::remove_all(it->path(), problem);
+        if (!problem) removed++;
+    }
+    return removed;
+}
+
 fs::path download(const State& state, const Asset& asset, const fs::path& home, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
     const std::string tag_v = "v" + state.latest;
     if (!pinned(asset.url, tag_v, asset.name) && !pinned(asset.url, state.latest, asset.name)) throw Error("That download is not one of Mason's own release files.");

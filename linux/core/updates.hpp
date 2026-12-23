@@ -94,6 +94,10 @@ fs::path download_folder(const fs::path& home);
 fs::path download(const State& state, const Asset& asset, const fs::path& home, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel);
 /// A verified file already downloaded for this version, or empty.
 fs::path downloaded(const State& state, Kind kind, const fs::path& home);
+/// Removes the downloads of releases that are not newer than `installed` (installed by now, or passed by) from the
+/// downloads folder. Only entries named as a version are touched; a link is removed, never followed. Returns how many
+/// went. Never throws.
+size_t prune(const fs::path& home, const std::string& installed = current());
 /// Installs a verified download: the tarball is unpacked in a temporary folder and its install.sh run with PREFIX; the
 /// .deb goes through `pkexec apt-get install -y`, or is opened with xdg-open when pkexec is missing. Returns what
 /// happened in a sentence, or throws Error.
