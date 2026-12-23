@@ -2091,6 +2091,11 @@ void MainWindow::refresh_sidebar() {
         auto* words = dim_label(unreadable);
         words->add_css_class("caption");
         words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        // A name that is broken over two lines gets no hyphen: it would look like a part of the name.
+        Pango::AttrList plain;
+        Pango::AttrInt hyphens = Pango::Attribute::create_attr_insert_hyphens(false);
+        plain.insert(hyphens);
+        words->set_attributes(plain);
         words->set_margin_top(6);
         words->set_margin_bottom(6);
         auto* row = Gtk::make_managed<Gtk::ListBoxRow>();

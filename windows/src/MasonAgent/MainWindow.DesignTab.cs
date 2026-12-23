@@ -872,11 +872,7 @@ public sealed partial class MainWindow
             cancel.Click += (_, _) => flyout.Hide();
             void Add() { if (note.Text.Trim().Length == 0) return; flyout.Hide(); AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, Typed(note).Trim())); }
             add.Click += (_, _) => Add();
-            note.KeyDown += (_, e) =>
-            {
-                bool ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-                if (e.Key == VirtualKey.Enter && ctrl) { e.Handled = true; Add(); }
-            };
+            OnEnter(note, (control, _) => { if (!control) return null; Add(); return Task.CompletedTask; });
             flyout.Opened += (_, _) => note.Focus(FocusState.Programmatic);
             flyout.ShowAt(canvas, new FlyoutShowOptions { Position = new Windows.Foundation.Point(Math.Max(0, cx), Math.Max(0, cy + 6)), Placement = FlyoutPlacementMode.Bottom });
             return (content, flyout);

@@ -35,7 +35,14 @@ public sealed partial class MainWindow
         using var closing = new CancellationTokenSource();
         try
         {
-            var scope = workspace == null ? null : new CodeWorkspace(workspace);
+            // The project's folder can be deleted, moved or on a drive that isn't connected. Only its own skills need it.
+            CodeWorkspace? scope = null; var missing = new InfoBar { IsClosable = false, IsOpen = false, Severity = InfoBarSeverity.Warning };
+            try { if (workspace != null) scope = new CodeWorkspace(workspace); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                missing.Message = (e is DirectoryNotFoundException ? "The project’s folder is not there: " + workspace + "." : e.Message) + " Skills for this project need it; the rest can be added.";
+                missing.IsOpen = true;
+            }
             var status = new InfoBar { IsClosable = true, IsOpen = false };
             void Say(string message, InfoBarSeverity severity = InfoBarSeverity.Success) { status.Message = message; status.Severity = severity; status.IsOpen = true; }
             void Fail(Exception e) => Say(e.Message, InfoBarSeverity.Error);
@@ -67,7 +74,7 @@ public sealed partial class MainWindow
                 catch (Exception e) { Fail(e); }
             };
             list.SelectedIndex = Array.FindIndex(AddToolsSections, s => s.Section == start);
-            var body = new ScrollViewer { Content = Stack(status, host), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 12, 0) };
+            var body = new ScrollViewer { Content = Stack(missing, status, host), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 12, 0) };
             var layout = new Grid { ColumnSpacing = 20, Height = 480 };
             layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });

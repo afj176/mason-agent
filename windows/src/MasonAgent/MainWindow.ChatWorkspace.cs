@@ -775,10 +775,7 @@ public sealed partial class MainWindow
             if (busy) return; int index = conversation.Turns.FindLastIndex(t => t.Role == "user"); if (index < 0) return;
             var turn = conversation.Turns[index]; conversation.DraftAttachments = turn.Attachments.ToList(); await Send(turn.Text, index);
         }
-        message.KeyDown += async (_, e) =>
-        {
-            if (e.Key == VirtualKey.Enter && !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) { e.Handled = true; await Send(); }
-        };
+        OnEnter(message, (_, shift) => shift ? null : Send());
         // Growing content (streaming, final Markdown) moves the end away without the reader scrolling.
         // Only an upward scroll stops following; reaching the end resumes it.
         double lastOffset = 0;

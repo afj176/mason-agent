@@ -13,10 +13,9 @@ public sealed partial class MainWindow
         dialogOpen = true;
         try
         {
-            var scope = new CodeWorkspace(session.Workspace);
             CodeFile? file = null;
             string issue = "";
-            try { file = scope.Read(comment.Path); }
+            try { file = new CodeWorkspace(session.Workspace).Read(comment.Path); }
             catch (Exception error) { issue = error.Message; }
             bool stale = file?.Sha256 != comment.Revision;
             var note = new TextBox { Text = comment.Note, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
@@ -51,7 +50,7 @@ public sealed partial class MainWindow
                         if (!double.IsFinite(line.Value) || line.Value != Math.Truncate(line.Value)) throw new ArgumentException("Choose a current line number.");
                         next = next.OnCurrentLine(file, checked((int)line.Value));
                     }
-                    CodeReviewComment.Validate(scope, new[] { next });
+                    CodeReviewComment.Validate(new CodeWorkspace(session.Workspace), new[] { next });
                     var pending = session.ReviewComments.ToList();
                     if (isNew) pending.Add(next); else pending[pending.FindIndex(c => c.Id == next.Id)] = next;
                     SaveReview(pending);
@@ -124,11 +123,10 @@ public sealed partial class MainWindow
         menu.Opening += (_, _) =>
         {
             menu.Items.Clear();
-            var scope = new CodeWorkspace(session.Workspace);
             foreach (var comment in session.ReviewComments)
             {
                 bool stale;
-                try { stale = scope.Read(comment.Path).Sha256 != comment.Revision; } catch { stale = true; }
+                try { stale = new CodeWorkspace(session.Workspace).Read(comment.Path).Sha256 != comment.Revision; } catch { stale = true; } // also when the folder is gone
                 var item = new MenuFlyoutItem { Text = (stale ? "Choose current line · " : "") + comment.Location + " · " + comment.Note };
                 item.Click += async (_, _) => await EditReviewComment(session, comment, false, changed);
                 menu.Items.Add(item);

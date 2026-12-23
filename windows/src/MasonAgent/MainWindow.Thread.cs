@@ -197,7 +197,8 @@ public sealed partial class MainWindow
         stack.Children.Add(new TextBlock { Text = "What should we build in " + project + "?", FontSize = 26, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
         composerSlot.MaxWidth = 680; composerSlot.HorizontalAlignment = HorizontalAlignment.Stretch; composerSlot.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         stack.Children.Add(composerSlot);
-        var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
+        // They wrap when a side panel leaves too little room for one line.
+        var chips = new WrapRow { Spacing = 8, LineSpacing = 8, Centered = true, HorizontalAlignment = HorizontalAlignment.Center };
         foreach (var label in Mason.Code.CodeStarters.For(workspace))
         {
             var chip = new Button { Content = label, Style = Token("MasonToolButton"), CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 0, 12, 0) };

@@ -482,14 +482,15 @@ public sealed partial class MainWindow
         stop.Style = Token("MasonIconSquare"); stop.Content = Glyph("", 14); AutomationProperties.SetName(stop, "Stop"); ToolTipService.SetToolTip(stop, "Stop (Esc)");
         if (stop.Parent is Panel stopParent) stopParent.Children.Remove(stop);
         sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        // In a narrow box the parts at the left give way, so the buttons at the right, Send last, always stay in it.
+        var composerLeft = new Grid { ColumnSpacing = 6 };
+        foreach (var width in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) }) composerLeft.ColumnDefinitions.Add(new() { Width = width });
+        foreach (var width in new[] { new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto, GridLength.Auto }) composerTools.ColumnDefinitions.Add(new() { Width = width });
+        composerTools.Children.Add(composerLeft);
         var composerLead = Row(composerProject, plus); composerLead.Spacing = 6;
         composerProject.Visibility = Visibility.Collapsed;
-        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
-        composerTools.Children.Add(composerLead);
-        Grid.SetColumn(levelChip, 1); composerTools.Children.Add(levelChip);
+        composerLeft.Children.Add(composerLead);
+        Grid.SetColumn(levelChip, 1); composerLeft.Children.Add(levelChip);
         // access.md board B: "Commands allowed ✕" after the chip while "Allow all commands this session" is on.
         var pillOff = new Button { Content = Glyph("\uE711", 9), Style = Token("MasonQuietButton"), Padding = new Thickness(5), MinWidth = 0, MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(pillOff, CodeSessionAllows.PillOff); ToolTipService.SetToolTip(pillOff, CodeSessionAllows.PillOff);
@@ -498,16 +499,26 @@ public sealed partial class MainWindow
         commandsPill = new Border { Child = pillRow, Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(10, 0, 4, 0), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
             Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], Visibility = Visibility.Collapsed };
         var afterLevel = Row(thinking, commandsPill); afterLevel.Spacing = 0; afterLevel.Margin = new Thickness(4, 0, 0, 0);
-        Grid.SetColumn(afterLevel, 2); composerTools.Children.Add(afterLevel);
+        Grid.SetColumn(afterLevel, 2); composerLeft.Children.Add(afterLevel);
+        // The project's name takes what the parts after it leave, and goes when that is too little to read; its tip has the folder.
+        void FitProject()
+        {
+            if (composerProject.Content is not Button { Content: StackPanel parts } || parts.Children.OfType<TextBlock>().FirstOrDefault() is not { } name) return;
+            // The room inside the row, less its other parts, the space between them, and the chip's own two icons and edges.
+            double room = composerTools.ActualWidth - 16 - new FrameworkElement[] { plus, levelChip, afterLevel, followUpButtons, contextButton, sendSlot }.Sum(p => p.DesiredSize.Width) - 7 * 6 - 52;
+            name.MaxWidth = Math.Max(0, room); name.Visibility = room < 24 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => { composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible; if (composerTools.ActualWidth > 0) FitProject(); });
+        composerTools.SizeChanged += (_, _) => FitProject(); levelChip.SizeChanged += (_, _) => FitProject(); afterLevel.SizeChanged += (_, _) => FitProject();
         CodeSessionAllows.Changed += _ => DispatcherQueue.TryEnqueue(ShowAccess);
-        Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
-        Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
-        Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+        Grid.SetColumn(followUpButtons, 1); composerTools.Children.Add(followUpButtons);
+        Grid.SetColumn(contextButton, 2); composerTools.Children.Add(contextButton);
+        Grid.SetColumn(sendSlot, 3); composerTools.Children.Add(sendSlot);
         // The composer's hint (steps-and-rewind.md §4): Esc Esc in an empty box opens Rewind to here.
         rewindHint = new TextBlock { Text = "Esc Esc to rewind", FontSize = 11, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
-        Grid.SetColumn(rewindHint, 3); composerTools.Children.Add(rewindHint);
+        Grid.SetColumn(rewindHint, 3); composerLeft.Children.Add(rewindHint);
         levelHint = new TextBlock { Text = "Shift+Tab to switch", FontSize = 11, TextWrapping = TextWrapping.NoWrap, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
-        Grid.SetColumn(levelHint, 3); composerTools.Children.Add(levelHint);
+        Grid.SetColumn(levelHint, 3); composerLeft.Children.Add(levelHint);
         void ShowRewindHint() { rewindHint.Visibility = draft.Text.Length == 0 && codeOperation == null && session?.Turns.Any(t => t.Role == "user") == true ? Visibility.Visible : Visibility.Collapsed; ShowLevelHint(); }
         // access.md: "Shift+Tab to switch" sits in the same place, hidden when the box is narrow or Esc Esc to rewind shows.
         void ShowLevelHint() => levelHint.Visibility = session != null && codeOperation == null && rewindHint.Visibility != Visibility.Visible && composer.ActualWidth >= 560 ? Visibility.Visible : Visibility.Collapsed;
@@ -603,7 +614,7 @@ public sealed partial class MainWindow
             {
                 composerBody.Children.Remove(compactRow);
                 Grid.SetColumn(draftHost, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draftHost);
-                Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+                Grid.SetColumn(sendSlot, 3); composerTools.Children.Add(sendSlot);
                 draft.MinHeight = 52; draft.Padding = new Thickness(14, 12, 14, 0); draft.PlaceholderText = "Ask for a change, or @ a file";
                 composerTools.Visibility = Visibility.Visible;
             }
@@ -1707,17 +1718,13 @@ public sealed partial class MainWindow
             if (e.Key != VirtualKey.Tab || !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) return;
             e.Handled = true; NextLevel();
         };
-        draft.KeyDown += async (_, e) =>
+        draft.KeyDown += (_, e) =>
         {
-            bool Down(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            if (e.Key == VirtualKey.Enter && Down(VirtualKey.Control) && Down(VirtualKey.Shift)) { e.Handled = true; await SendBackground(); return; }
             if (e.Key == VirtualKey.Escape && draft.Text.Length == 0 && codeOperation == null)
             {
                 if (lastEscape.IsRunning && lastEscape.ElapsedMilliseconds < 700) { lastEscape.Reset(); e.Handled = true; ShowRewindPicker(); }
                 else lastEscape.Restart();
-                return;
             }
-            if (e.Key == VirtualKey.Enter && !Down(VirtualKey.Shift)) { e.Handled = true; await Send(); }
         };
         // The @ picker: files matching what follows an @ in the message box (CodeFileMentions).
         var mentionList = new ListView { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, MaxHeight = 264, Margin = new Thickness(6, 6, 6, 0), Visibility = Visibility.Collapsed };
@@ -1768,6 +1775,8 @@ public sealed partial class MainWindow
             { if (mentionList.SelectedItem is FrameworkElement { Tag: string path }) { e.Handled = true; PickMention(path); } }
             else if (e.Key == VirtualKey.Escape) { mentionList.Visibility = Visibility.Collapsed; e.Handled = true; }
         };
+        // After the picker, which takes Enter while it is open.
+        OnEnter(draft, (control, shift) => control && shift ? SendBackground() : shift ? null : Send());
         tabs.SelectionChanged += (_, _) => { if (!updating && session != null && tabs.SelectedItem is TabViewItem selected && selected.Tag is CodeTab tab) { session.SelectedTab = tab.Key; Save(); } RenderSurfaceHeader(); RefreshOutput(); };
         tabs.TabCloseRequested += (_, e) =>
         {
@@ -2475,7 +2484,7 @@ public sealed partial class MainWindow
         FrameworkElement ProjectChip(CodeProject owner)
         {
             var chevron = MotifIcon(Fluent.Motif.ChevronDown, 10); chevron.VerticalAlignment = VerticalAlignment.Center;
-            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
+            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
             ((StackPanel)chip.Content).Spacing = 6;
             AutomationProperties.SetName(chip, "Project: " + owner.Name + ". Choose another project");
             ToolTipService.SetToolTip(chip, owner.Workspace);
