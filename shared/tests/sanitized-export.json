@@ -1,0 +1,25 @@
+{
+  "about": "What a sanitized export hides (docs/design/review-fixes.md, section 12). \"hides\" must not be in the exported text, \"keeps\" must still be there.",
+  "cases": [
+    {"text": "{\"api_key\": \"q7Rt2Vx9Lm4Zp8Kd1Wn6\", \"name\": \"demo\"}", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["api_key", "demo"]},
+    {"text": "{\"apiKey\":\"q7Rt2Vx9Lm4Zp8Kd1Wn6\"}", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["apiKey"]},
+    {"text": "{\\\"api_key\\\": \\\"q7Rt2Vx9Lm4Zp8Kd1Wn6\\\"}", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["api_key"]},
+    {"text": "API_KEY = \"q7Rt2Vx9Lm4Zp8Kd1Wn6\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["API_KEY"]},
+    {"text": "api_key='q7Rt2Vx9Lm4Zp8Kd1Wn6'", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["api_key"]},
+    {"text": "export OPENAI_API_KEY=q7Rt2Vx9Lm4Zp8Kd1Wn6", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["OPENAI_API_KEY"]},
+    {"text": "$env:OPENAI_API_KEY = \"q7Rt2Vx9Lm4Zp8Kd1Wn6\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["OPENAI_API_KEY"]},
+    {"text": "\"password\": \"q7Rt2Vx9Lm4Zp8Kd1Wn6\",\n\"user\": \"ana\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["ana"]},
+    {"text": "client_secret: 'q7Rt2Vx9Lm4Zp8Kd1Wn6'", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["client_secret"]},
+    {"text": "Authorization: Bearer q7Rt2Vx9Lm4Zp8Kd1Wn6", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["Authorization"]},
+    {"text": "-H \"x-api-key: q7Rt2Vx9Lm4Zp8Kd1Wn6\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["x-api-key"]},
+    {"text": "\"Authorization\": \"Bearer q7Rt2Vx9Lm4Zp8Kd1Wn6\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["Authorization"]},
+    {"text": "aws_secret_access_key = q7Rt2Vx9Lm4Zp8Kd1Wn6", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["aws_secret_access_key"]},
+    {"text": "postgres://ana:q7Rt2Vx9Lm4Zp8Kd1Wn6@localhost:5432/shop", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["localhost:5432/shop"]},
+    {"text": "\"accessToken\": \"q7Rt2Vx9Lm4Zp8Kd1Wn6\"", "hides": ["q7Rt2Vx9Lm4Zp8Kd1Wn6"], "keeps": ["accessToken"]},
+    {"text": "\"max_tokens\": 4096, \"total_tokens\": 812", "hides": [], "keeps": ["4096", "812"]},
+    {"text": "\"key\": \"ArrowDown\"", "hides": [], "keeps": ["ArrowDown"]},
+    {"text": "primary_key = \"order_id\"", "hides": [], "keeps": ["order_id"]},
+    {"text": "The password is required before saving.", "hides": [], "keeps": ["The password is required before saving."]},
+    {"text": "tokens per second: 41.5", "hides": [], "keeps": ["41.5"]}
+  ]
+}
