@@ -131,7 +131,7 @@ public enum LiveStrip {
         var parts: [String] = []
         let count = caught ?? (session.turns.last?.caught?.count ?? 0)
         if count > 0 { parts.append("Mason caught \(count)") }
-        if let speed = session.tokensPerSecond, speed > 0 { parts.append(speed >= 10 ? "\(Int(speed.rounded())) tok/s" : String(format: "%.1f tok/s", speed)) }
+        if let speed = session.tokensPerSecond, speed > 0 { parts.append(ModelsWords.speed(speed)) }
         if context, let used = shownTokens(session), let window = session.contextWindow, window > 0 {
             parts.append(ModelMemory.label(used) + " / " + ModelMemory.label(window))
         }

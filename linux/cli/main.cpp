@@ -52,7 +52,6 @@
 #include "terminal.hpp"
 #include "live.hpp"
 #include "models_view.hpp"
-#include "model_test.hpp"
 #include "file_mentions.hpp"
 #include "search_settings.hpp"
 #include "web.hpp"
@@ -2295,13 +2294,11 @@ private:
             {"/models info NUMBER", "What a model declares and its track record here"},
             {"/models picks [smallest|NUMBER]", "Ranked models sized to this PC. Use --page N to browse or a number to download"},
             {"/models folders", "List folders, or use add PATH, remove PATH, downloads PATH, common on|off"},
-            {"/models tests [--page N]", "Coding test results"},
-            {"/models test [NUMBER|NAME]", "Mason's coding test with the model in use, or the named one"},
             {"/models connections [add URL]", "The model servers running on this computer; add one and use it"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
             {"/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"},
-            {"/discover N, get N [BUILD], compare N N", "Details of a result, download it, or put up to three side by side"},
+            {"/discover N, get N [BUILD]", "Details of a result, or download it"},
             {"/models search TEXT", "Search Hugging Face for repositories"},
             {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
             {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
@@ -2855,7 +2852,7 @@ private:
         const std::string verb = to_lower(rest.substr(0, space));
         std::string argument = space == std::string::npos ? "" : trim(rest.substr(space + 1));
         size_t page = 1;
-        if (verb == "library" || verb == "picks" || verb == "tests") {
+        if (verb == "library" || verb == "picks") {
             const auto flag = argument.find("--page");
             if (flag != std::string::npos) {
                 const auto number = trim(argument.substr(flag + 6));
@@ -2885,12 +2882,7 @@ private:
             term::line("New downloads go to " + download_folder().string());
         }
         else if (verb == "library") library(argument, page);
-        else if (verb == "tests") {
-            if (!argument.empty()) throw Error("Use /models tests [--page NUMBER].");
-            test_table(page);
-        }
         else if (verb == "connections") connections(argument);
-        else if (verb == "test") coding_test(argument);
         else if (verb == "info") model_info(argument);
         else if (verb == "setup" && !argument.empty()) start_named(argument, true);
         else if (verb == "start") start_named(argument);
@@ -2937,7 +2929,7 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
     }
 
     // ---- the Models page's views (docs/design/models-page.md), with the same words ----
@@ -3030,19 +3022,6 @@ private:
         }
     }
 
-    /// Measured coding-test speeds by weight size, for "about <n> tok/s".
-    std::vector<std::pair<double, double>> measured_speeds() {
-        if (listed_.empty()) listed_ = look_for_models();
-        const std::map<std::string, ModelRecord> all = records::load(store_.home());
-        std::vector<std::pair<double, double>> speeds;
-        for (const LocalModel& model : listed_) {
-            const auto record = all.find(abilities::key_of_file(model.path));
-            if (record == all.end()) continue;
-            if (const auto test = models_view::test_from_json(record->second.test); test && test->tokens_per_second > 0) speeds.push_back({static_cast<double>(model.bytes), test->tokens_per_second});
-        }
-        return speeds;
-    }
-
     /// `/models picks`: ranked models sized to this PC.
     void picks(bool smallest, size_t page) {
         using namespace models_view;
@@ -3058,7 +3037,7 @@ private:
             if (const auto found = architectures.find(model->path); found != architectures.end()) loaded = found->second;
         }
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
-        auto chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded, measured_speeds());
+        auto chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded);
         term::line();
         std::vector<std::string> facts;
         if (machine.has_gpu()) facts.push_back(gb_number(machine.gpu_total) + (machine.gpu_shared ? " GB shared memory" : " GB graphics memory"));
@@ -3082,38 +3061,6 @@ private:
         if (!chosen.empty()) term::line(paint(term::dim, "  Download a pick with /models picks NUMBER"));
     }
 
-    void test_table(size_t page) {
-        using namespace models_view;
-        const auto all = records::load(store_.home());
-        listed_ = look_for_models();
-        std::vector<size_t> candidates;
-        for (size_t i = 0; i < listed_.size(); ++i) {
-            const auto& model = listed_[i];
-            if (model.startable()) candidates.push_back(i);
-        }
-        const auto offset = model_offset(candidates.size(), page, 6);
-        term::line();
-        term::line("  " + paint(term::bold, "How your models do on Mason's coding test"));
-        term::line(paint(term::dim, "  Repair a local chores app. Mason checks count, clear, add and empty at two widths."));
-        term::line("  " + paint(term::dim, table_cell("MODEL", 40) + table_cell("FINISHED", 16) + table_cell("TOOL CALLS", 22) + table_cell("TESTS", 14) + "SPEED"));
-        for (size_t j = offset; j < std::min(offset + 6, candidates.size()); ++j) {
-            const auto i = candidates[j];
-            const auto& model = listed_[i];
-            const bool in_use = model_in_use() && model_in_use()->path == model.path;
-            const std::string name = table_cell(std::to_string(i + 1) + "  " + model.name + (in_use ? " · in use" : ""), 40);
-            const auto record = all.find(abilities::key_of_file(model.path));
-            const std::optional<TestRecord> test = record == all.end() ? std::nullopt : test_from_json(record->second.test);
-            if (!test) {
-                term::line("  " + name + paint(term::dim, table_cell("not tested", 52) + test_button(static_cast<double>(model.bytes))));
-                continue;
-            }
-            term::line("  " + name + paint(test->finished ? term::green : term::red, table_cell(test_finished(*test), 16)) + table_cell(test_tools(*test), 22) +
-                       paint(test->passing == test->of ? term::green : term::red, table_cell(test_tests(*test), 14)) + test_speed(*test));
-            if (!test->failed_scenarios.empty()) term::line("    Failed · " + join(test->failed_scenarios, ", "));
-        }
-        term::line(paint(term::dim, candidates.empty() ? "  No models on this computer yet." : "  Test one with /models test NUMBER"));
-    }
-
     /// `/models picks NUMBER`: download a pick (or use it when it is on this PC already).
     void take_pick(size_t number) {
         if (picks_.empty() || number < 1 || number > picks_.size()) throw Error("Use /models picks first, then /models picks NUMBER.");
@@ -3127,8 +3074,8 @@ private:
         fetch(pick.build, pick.repository);
     }
 
-    /// `/models library [--images]`: every file on this computer, with whether it reads images, the context that fits, its
-    /// coding test and its size. A file Mason can't run says why.
+    /// `/models library [--images]`: every file on this computer, with whether it reads images, the context that fits, the
+    /// speed measured here and its size. A file Mason can't run says why.
     void library(const std::string& argument, size_t page) {
         const bool images = argument == "--images";
         if (!argument.empty() && !images) throw Error("Use /models library [--images] [--page NUMBER].");
@@ -3142,7 +3089,7 @@ private:
             if (!images || (listed_[i].startable() && declared_of(listed_[i]).reads_images())) rows.push_back(i);
         }
         term::line();
-        term::line("  " + paint(term::dim, "    " + table_cell("MODEL", 44) + table_cell("READS IMAGES", 14) + table_cell("CONTEXT THAT FITS", 27) + table_cell("CODING TEST", 14) + "SIZE"));
+        term::line("  " + paint(term::dim, "    " + table_cell("MODEL", 44) + table_cell("READS IMAGES", 14) + table_cell("CONTEXT THAT FITS", 27) + table_cell("SPEED", 14) + "SIZE"));
         const size_t offset = model_offset(rows.size(), page, 6);
         for (size_t j = offset; j < std::min(offset + 6, rows.size()); j++) {
             const size_t i = rows[j];
@@ -3159,14 +3106,15 @@ private:
                 style = tone_style(fit.tone);
             }
             const auto record = all.find(abilities::key_of_file(model.path));
-            const std::string test = model_card::coding_test(model, declared, record == all.end() ? std::nullopt : models_view::test_from_json(record->second.test));
+            const bool measured = record != all.end() && record->second.speed;
+            const std::string speed = runs || measured ? records::speed_cell(record == all.end() ? nullptr : &record->second) : "–";
             const model_card::Loaded* loaded = now.find(model.path);
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 27)) +
-                       table_cell(test, 14) + term::right_align(models_view::gb_text(static_cast<double>(model.bytes)), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
+                       paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.bytes)), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
             if (!runs) term::line("      " + paint(term::yellow, term::clip(model.verdict() + ".", std::max(30, term::width() - 8))));
         }
         if (rows.empty()) term::line(paint(term::dim, images ? "  No model on this computer says it reads images. /models search finds one." : "  No models on this computer yet. /models picks suggests one, /models folders add PATH looks in a folder."));
-        else term::line(paint(term::dim, "  /models start NUMBER · /models info NUMBER · /models test NUMBER"));
+        else term::line(paint(term::dim, "  /models start NUMBER · /models info NUMBER"));
     }
 
     /// The end of `/models`: where the files and the engine stand, in the words of the app's two panels.
@@ -3228,49 +3176,6 @@ private:
             term::line(paint(term::dim, "      " + join(names, " · ")));
         }
         term::line(paint(term::dim, "  Use one with /model NUMBER or NAME."));
-    }
-
-    /// `/models test [name]`: Mason's coding test with the model in use, or the named model (started first).
-    void coding_test(const std::string& argument) {
-        std::optional<LocalModel> model = model_in_use();
-        if (!argument.empty()) {
-            if (listed_.empty()) listed_ = look_for_models();
-            const LocalModel* found = nullptr;
-            if (argument.find_first_not_of("0123456789") == std::string::npos) {
-                const size_t number = argument.size() <= 9 ? std::stoul(argument) : 0;
-                if (number >= 1 && number <= listed_.size()) found = &listed_[number - 1];
-            } else {
-                for (bool exact : {true, false}) {
-                    for (const auto& candidate : listed_) {
-                        if (!candidate.startable() || !(exact ? to_lower(candidate.name) == to_lower(argument) : contains_ci(candidate.name, argument))) continue;
-                        if (found) throw Error("Multiple matches. Use /models test NUMBER from /models library.");
-                        found = &candidate;
-                    }
-                    if (found) break;
-                }
-            }
-            if (!found) throw Error("No model on this computer matches \"" + argument + "\". /models library lists them.");
-            model = *found;
-        }
-        if (!model) throw Error("No model is loaded. Use /models test NAME to load one and test it.");
-        if (!model->startable()) throw Error(model->name + " can't be started here: " + model->verdict() + ".");
-        if (const ModelServer* loaded = loaded_.find(model->path); !loaded || loaded != loaded_.in_use()) {
-            if (loaded) {
-                loaded_.use(model->path);
-                use_loaded();
-            } else if (!start(*model)) return;
-        }
-        if (!endpoint) return;
-        const ModelEndpoint target = *endpoint;
-        const LocalModel tested = *model;
-        const models_view::TestRecord result = busy<models_view::TestRecord>("Mason's coding test · " + tested.name, [&](const auto& progress, const CancelToken& cancel) {
-            OpenAIClient client(target);
-            return model_test::run(client, abilities::key_of_file(tested.path), tested.name, store_.home(), [&](const std::string& status) { progress("Mason's coding test · " + status); }, cancel);
-        });
-        term::line("  " + paint(term::bold, tested.name) + paint(term::dim, "  finished ") + paint(result.finished ? term::green : term::red, models_view::test_finished(result)) + paint(term::dim, " · tool calls ") +
-                   models_view::test_tools(result) + paint(term::dim, " · tests ") + paint(result.passing == result.of ? term::green : term::red, models_view::test_tests(result)) +
-                   paint(term::dim, " · ") + models_view::test_speed(result));
-        if (!result.failed_scenarios.empty()) term::line("  Failed · " + join(result.failed_scenarios, ", "));
     }
 
     // ---- step 1: the list ----
@@ -4059,7 +3964,7 @@ private:
             }
             for (size_t i = 0; i < choices.size() && i < 40; i++) {
                 const HubBuild& build = choices[i];
-                const auto estimate = models_view::file_fit(build, machine, {}, cap, projector ? projector->bytes : 0);
+                const auto estimate = models_view::file_fit(build, machine, cap, projector ? projector->bytes : 0);
                 std::string fit = build.is_projector() ? paint(term::dim, "vision companion file") : models_view::draft_head(build) ? paint(term::dim, "helps another model") : estimate.text;
                 if (header && !build.is_projector() && !models_view::draft_head(build)) {
                     const model_card::Fits rated = hub::fits(*header, repository, build, projector, free);
@@ -4194,7 +4099,7 @@ private:
             return load_candidates(progress, cancel, false, store_.home());
         });
         const auto machine = read_machine();
-        const auto picks = choose_picks(candidates, machine, {}, {}, {}, "", {});
+        const auto picks = choose_picks(candidates, machine, {}, {}, {}, "");
         term::line("  " + paint(term::dim, gb_text(usable_bytes(machine)) + " available for a model"));
         if (picks.empty()) { term::line(paint(term::yellow, "  No fitting model found. Try /models search.")); return; }
         for (size_t i = 0; i < picks.size(); i++) {

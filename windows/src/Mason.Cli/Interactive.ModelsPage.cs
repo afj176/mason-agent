@@ -152,7 +152,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, "  " + ModelsPage.Count(shown.Length, shown.Sum(r => r.Model.Bytes)) + (images ? $" · {shown.Count(r => r.Reads == true)} read images" : "")));
         if (shown.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  No model files yet. /models picks suggests one that fits · /models folders add PATH looks in another folder.")); return; }
-        Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 48) + Cell("READS IMAGES", 14) + Cell("CONTEXT THAT FITS", 23) + Cell("CODING TEST", 15) + "SIZE"));
+        Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 48) + Cell("READS IMAGES", 14) + Cell("CONTEXT THAT FITS", 23) + Cell("SPEED", 15) + "SIZE"));
         foreach (var r in ModelPage(shown.Where(r => !images || r.Reads == true).ToArray(), page, 6))
         {
             string mark = LoadedFile(r.Model) is { } live ? live.Profile.Id == profile?.Id ? "In use" : "Loaded" : "";
@@ -161,7 +161,7 @@ internal sealed partial class Interactive
             string number = $"  {Array.IndexOf(local, r.Model) + 1,2} ";
             if (!r.Model.Launchable) { Term.Line(number + cell + Term.Paint(Term.Yellow, Term.Clip(r.Cant ?? "", 51).PadRight(52)) + ModelsPage.Size(r.Model.Bytes)); continue; }
             var fit = ModelsCard.Short(r.Tiles, r.Record);
-            Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelsCard.TestCell(ModelsCard.ForCode(r.Model, r.Declared, r.Specialty), r.Record?.Jobs.Test), 15)) + ModelsPage.Size(r.Model.Bytes));
+            Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelRecords.SpeedCell(r.Record), 15)) + ModelsPage.Size(r.Model.Bytes));
             if (r.Cant != null) Term.Line("       " + Term.Paint(Term.Yellow, r.Cant));
         }
         Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one and stops the one in use · add --alongside to keep both · /help lists the rest"));
@@ -189,56 +189,6 @@ internal sealed partial class Interactive
         }
         Term.Line();
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.PicksFootnote));
-    }
-
-    async Task TestTable(int page)
-    {
-        var (rows, _) = await FileRows();
-        filesListed = true;
-        Term.Line();
-        Term.Line("  " + Term.Paint(Term.Bold, "How your models do on Mason's coding test"));
-        Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
-        Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("SCENARIOS", 14) + "SPEED"));
-        foreach (var r in ModelPage(rows, page, 6))
-        {
-            int number = Array.IndexOf(local, r.Model) + 1;
-            string name = $"  {number,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);
-            // Every file is listed: one that can't be tested, or doesn't say it writes code, says so.
-            if (r.Record?.Jobs.Test == null && (r.Cant ?? (ModelsCard.ForCode(r.Model, r.Declared, r.Specialty) ? null : ModelsCard.TestCell(false, null))) is { } why)
-            { Term.Line(name + Term.Paint(Term.Dim, Term.Clip(why, 70))); continue; }
-            if (r.Record?.Jobs.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + number + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
-            var (finished, tools, tests, speed, good) = ModelsPage.TestRow(t);
-            Term.Line(name + Term.Paint(good ? Term.Green : Term.Red, Cell(finished, 16)) + Cell(tools, 24) + Cell(tests, 14) + Term.Paint(Term.Dim, speed));
-            if (t.FailedScenarios is { Length: > 0 }) Term.Line("       Failed · " + string.Join(", ", t.FailedScenarios));
-        }
-    }
-
-    /// <summary>/models test [NUMBER or NAME]: runs Mason's coding test with a model (the one in use when none is given) and records it.</summary>
-    async Task TestCommand(string argument)
-    {
-        if (local.Length == 0) await Scan();
-        LocalModel? model = InUse?.Model;
-        if (int.TryParse(argument, out int n)) model = n >= 1 && n <= local.Length ? local[n - 1] : null;
-        else if (argument.Length > 0)
-        {
-            var matches = local.Where(m => Startable(m) && m.Name.Contains(argument, StringComparison.OrdinalIgnoreCase)).ToArray();
-            var exact = matches.Where(m => m.Name.Equals(argument, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (exact.Length > 0) matches = exact;
-            if (matches.Length > 1) throw new ArgumentException("Multiple matches. Use /models test NUMBER from /models library.");
-            model = matches.FirstOrDefault();
-        }
-        if (model == null) throw new ArgumentException(argument.Length == 0 ? "Load a model first, or name one: /models test NUMBER or NAME." : "No model on this computer matches \"" + argument + "\".");
-        var about = ModelAbilities.Describe(model);
-        if (!Startable(model) || about.Specialty != null)
-            throw new ArgumentException(ModelsPage.Name(model) + (about.Specialty is { } made ? " is made for " + made + ", not code." : " can't run here.") + " /models tests lists the ones to test.");
-        if (LoadedFile(model) == null && !await StartModel(model)) return;
-        var chosen = LoadedFile(model)!.Profile;
-        Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
-        var result = await Busy("Copying the sample project", (ct, say) => ModelCodingTest.Run(new CodeLocalModel(chosen, "", CodeThinking.ForCode(CodeThinking.Auto, false), _ => { }), host, ModelAbilities.KeyFor(model), ModelsPage.Name(model), say, ct));
-        var (finished, tools, tests, speed, good) = ModelsPage.TestRow(result);
-        Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(model)) + "  " + Term.Paint(good ? Term.Green : Term.Red, finished) + " · " + tools + " · " + tests + (speed.Length > 0 ? " · " + speed : ""));
-        if (result.FailedScenarios.Length > 0) Term.Line("  Failed · " + string.Join(", ", result.FailedScenarios));
-        Term.Line(Term.Paint(Term.Dim, $"  Saved with this model's results · run {result.Runs}."));
     }
 
     // ---- thinking ----------------------------------------------------------------------------------------------

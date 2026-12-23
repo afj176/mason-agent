@@ -240,9 +240,8 @@ internal static class ModelsCardChecks
         var file = new LocalModel("m", @"C:\m\m.gguf", "", "GGUF", "Chat", 1 << 30, "");
         var writes = new ModelDeclaration { ToolCalls = true };
         check(ModelsCard.ForCode(file, writes, null) && !ModelsCard.ForCode(file, writes, "OCR") && !ModelsCard.ForCode(file, new ModelDeclaration { Vision = true, ToolCalls = false }, null) && !ModelsCard.ForCode(file, new ModelDeclaration(), null),
-            "the coding test is for models that say they do agent work");
-        check(ModelsCard.TestCell(false, null) == "Not for code" && ModelsCard.TestCell(true, null) == "Not tested" && ModelsCard.TestCell(true, new TestRecord { Passing = 3, Of = 4 }) == "Test again"
-            && ModelsCard.ImagesCell(null) == "Doesn’t say" && ModelsCard.ImagesCell(true) == "Yes" && ModelsCard.ImagesCell(false) == "No", "the Files page's cells");
+            "a model to code with says it does agent work");
+        check(ModelsCard.ImagesCell(null) == "Doesn’t say" && ModelsCard.ImagesCell(true) == "Yes" && ModelsCard.ImagesCell(false) == "No", "the Files page's cells");
         check(ModelsCard.Abilities(writes, null, false).Select(a => a.Text).SequenceEqual(["Calls tools", "Can’t read images"]) && ModelsCard.Abilities(writes, null, true).Any(a => a is (true, "Reads images")), "an image reader beside the file counts");
 
         // ---- when the model can't read images ---------------------------------------------------------------------

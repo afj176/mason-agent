@@ -126,7 +126,7 @@ internal sealed partial class Interactive
         try
         {
             int page = 1; bool images = false;
-            if (verb is "library" or "picks" or "tests") (page, images) = ListOptions(verb, ref argument);
+            if (verb is "library" or "picks") (page, images) = ListOptions(verb, ref argument);
             switch (verb)
             {
                 case "": showCompanions = false; local = []; await InUseSummary(); await LibraryTable(false, 1); await PanelLines(); break;
@@ -134,8 +134,6 @@ internal sealed partial class Interactive
                 case "picks": await PicksTable(argument == "smallest", page); break;
                 case "folders": ModelFolders(argument); break;
                 case "library": await LibraryTable(images, page); break;
-                case "tests": await TestTable(page); break;
-                case "test": await TestCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "setup" when argument.Length > 0: await StartNamed(argument, setup: true); break;
@@ -148,13 +146,13 @@ internal sealed partial class Interactive
                 case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, library, folders, picks, tests, test, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, library, folders, picks, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
     }
 
-    /// <summary>The words after /models library, picks and tests: --page NUMBER (from one), --images, and smallest for picks.</summary>
+    /// <summary>The words after /models library and picks: --page NUMBER (from one), --images, and smallest for picks.</summary>
     internal static (int Page, bool Images) ListOptions(string verb, ref string argument)
     {
         var words = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
@@ -167,7 +165,7 @@ internal sealed partial class Interactive
         bool images = verb == "library" && words.Remove("--images");
         argument = string.Join(' ', words);
         if (argument.Length > 0 && !(verb == "picks" && argument == "smallest"))
-            throw new ArgumentException(verb switch { "library" => "Use /models library [--images] [--page N].", "picks" => "Use /models picks [smallest] [--page N].", _ => "Use /models tests [--page N]." });
+            throw new ArgumentException(verb == "library" ? "Use /models library [--images] [--page N]." : "Use /models picks [smallest] [--page N].");
         return (page, images);
     }
 

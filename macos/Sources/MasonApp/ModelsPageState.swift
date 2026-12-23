@@ -9,12 +9,6 @@ import MasonCore
 /// The page's four tabs: In use, Discover, Files and Engine.
 enum ModelsPlace { case card, discover, files, engine }
 
-/// A coding test that is running: which model and what it is doing.
-struct RunningTest: Equatable {
-    let path: String
-    var step: String
-}
-
 /// A download that is paused or was stopped by quitting: its bytes wait beside the target for Resume or Cancel.
 struct PausedDownload: Equatable, Identifiable {
     let download: PartialDownload
@@ -86,7 +80,6 @@ final class ModelsPage: ObservableObject {
     @Published var records: [String: ModelRecord] = [:]
     /// The name of the graphics.
     @Published var graphics = ""
-    @Published var speed: SpeedReading?
     @Published var measuring = false
     /// The model Mason started last, read when the files are scanned.
     var last: String?
@@ -115,8 +108,6 @@ final class ModelsPage: ObservableObject {
     @Published var added = 0
     @Published var removed = 0
     var knownPaths: Set<String>?
-    @Published var testing: RunningTest?
-    var testTask: Task<Void, Never>?
 
     // Downloads
     @Published var paused: [PausedDownload] = []
@@ -151,15 +142,15 @@ final class ModelsPage: ObservableObject {
     func showImageModels() { show(.card); query = ""; imagesOnly = true; picking = true }
 
     /// Picking in the dropdown only selects.
-    func select(_ path: String) { selected = path; hubPick = nil; picking = false; query = ""; imagesOnly = false; speed = nil }
+    func select(_ path: String) { selected = path; hubPick = nil; picking = false; query = ""; imagesOnly = false }
 
     /// Picking a model on Hugging Face opens it on the card. Nothing is downloaded.
-    func open(_ pick: HubPick) { hubPick = pick; hubAttempt += 1; hubFailed.remove(pick.key); picking = false; query = ""; imagesOnly = false; speed = nil }
+    func open(_ pick: HubPick) { hubPick = pick; hubAttempt += 1; hubFailed.remove(pick.key); picking = false; query = ""; imagesOnly = false }
 
     func change(_ path: String, to setup: CardSetup) { drafts[path] = setup }
     func remember(_ path: String, _ setup: CardSetup) { if remembered[path] != setup { remembered[path] = setup } }
     /// A model loaded: the settings on the card are the ones it runs with.
-    func loaded(_ path: String, setup: CardSetup) { drafts[path] = nil; remembered[path] = setup; speed = nil }
+    func loaded(_ path: String, setup: CardSetup) { drafts[path] = nil; remembered[path] = setup }
 }
 
 extension AppModel {
@@ -305,12 +296,25 @@ extension AppModel {
         }
     }
 
-    /// Test speed: one short reply on the model in use, timed.
+    /// Test speed: one short reply on the model in use, timed. The speed goes on the model's record, so the card, the
+    /// Files table and Discover still say it after a restart.
     func testSpeed() {
         guard let endpoint, let client = try? OpenAIClient(endpoint), !modelsPage.measuring else { return }
+        let path = server?.modelPath, home = dataHome
         modelsPage.measuring = true
         Task {
-            do { self.modelsPage.speed = try await ModelSpeed.measure(client) } catch { self.notice = self.describe(error) }
+            do {
+                let rate = try await ModelSpeed.measure(client).tokensPerSecond
+                if rate == nil { self.notice = ModelSpeed.unsaid }
+                let record = await Task.detached { () -> ModelRecord? in
+                    let key = ModelRecords.key(for: client, home: home)
+                    ModelRecords.recordSpeed(key: key, name: client.name, tokensPerSecond: rate, home: home)
+                    return ModelRecords.record(key, home: home)
+                }.value
+                if let path, let record { self.modelsPage.records[path] = record }
+                self.refreshRows()
+                await self.readDiscoverRecords()
+            } catch { self.notice = ModelSpeed.failed }
             self.modelsPage.measuring = false
         }
     }
@@ -391,45 +395,6 @@ extension AppModel {
         }
     }
 
-    // MARK: the coding test
-
-    /// Runs Mason's coding test on a model. One that is not loaded is loaded first, in place of the one in use, which
-    /// comes back when the test ends.
-    func runCodingTest(_ item: LocalModel) {
-        guard modelsPage.testing == nil, !runWorking, modelBusy == nil, memoryProfiles[item.path] != nil else { return }
-        let before = server.map { (model: $0.model, setup: $0.setup) }, connected = server == nil ? endpoint : nil
-        modelsPage.testing = RunningTest(path: item.path, step: "Loading \(item.displayName)")
-        let home = dataHome
-        modelsPage.testTask = Task {
-            let here = loaded.file(item.path)?.isRunning == true
-            if !here {
-                start(item)
-                let loading = modelTask
-                await withTaskCancellationHandler { () async -> Void in await loading?.value } onCancel: { loading?.cancel() }
-            }
-            if !Task.isCancelled {
-                if let running = loaded.file(item.path), running.isRunning, let client = try? OpenAIClient(running.endpoint) {
-                    do {
-                        let report = try await ModelTest.run(model: client, key: ModelRecords.key(file: item.path), name: item.name, home: home) { step in
-                            Task { @MainActor in self.modelsPage.testing?.step = step.text }
-                        }
-                        notice = "Coding test · " + ModelTest.tests(report) + " · " + ModelTest.tools(report)
-                            + (report.failedScenarios.isEmpty ? "" : " · Failed: " + report.failedScenarios.joined(separator: ", "))
-                    } catch is CancellationError {
-                    } catch { if !Task.isCancelled { notice = "The coding test did not finish. \(describe(error))" } }
-                } else { notice = "\(item.displayName) did not start, so no test result was saved." + (modelFailure.map { " " + $0.reason } ?? "") }
-            }
-            modelsPage.testing = nil
-            refreshRows()
-            await readDiscoverRecords()
-            guard !here else { return }
-            if let before { if loaded.file(before.model.path)?.isRunning != true { start(before.model, setup: before.setup) } }
-            else if let connected { use(connected, name: connected.model) }
-        }
-    }
-
-    func cancelCodingTest() { modelsPage.testTask?.cancel() }
-
     // MARK: files
 
     /// Check again: scans the folders and says what changed since the last look.
@@ -452,7 +417,6 @@ extension AppModel {
         refreshDisk()
         if !page.folders.contains(where: { $0.id == page.folder }) { page.folder = "" }
         refreshRows()
-        runWaitingTests()
     }
 
     /// The folders with what they hold.

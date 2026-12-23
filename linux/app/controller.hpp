@@ -491,18 +491,10 @@ public:
     model_panels::Disk download_disk() const;
 
     // ---- trying a model ----
-    /// Test speed: one short reply from the model in use, timed.
-    struct SpeedReading {
-        double tokens_per_second = 0, first_token = 0;
-    };
-    std::optional<SpeedReading> last_speed;
+    /// Test speed: one short reply from the model in use. The speed its server reports goes on the model's record
+    /// (records::record_speed), so the card, Files and the terminal show the same number.
     bool speed_testing = false;
     void test_speed();
-    /// Mason's coding test: the model being tested (its path), and what it is doing.
-    std::string testing_path, testing_status;
-    /// Runs the coding test on a local model: loads it first when it isn't loaded.
-    void run_test(const LocalModel& model);
-    void cancel_test();
 
     // ---- a model that can't read images ----
     /// The running request waits for an answer to "This model can't read images".
@@ -592,11 +584,7 @@ private:
     sigc::connection update_wait_, runtime_timer_;
     /// The model the last runtime update left running on the old build.
     std::string reload_path_;
-    /// After a load: run the coding test on it.
-    std::string test_after_load_;
-    std::thread test_thread_, speed_thread_;
-    CancelToken test_cancel_;
-    void start_test_now(const LocalModel& model);
+    std::thread speed_thread_;
     bool held_in_chat_ = false;
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();
@@ -634,7 +622,7 @@ private:
     void show_in_use();
     /// The model in use changed: a request waiting for one that reads images carries on.
     void after_switch();
-    /// A request, a chat or the coding test is using this model now.
+    /// A request or a chat is using this model now.
     bool answering(const ModelServer& server) const;
     /// The models the running request and the chat started with.
     ModelEndpoint run_endpoint_, chat_endpoint_;

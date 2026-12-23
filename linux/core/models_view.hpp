@@ -66,41 +66,6 @@ struct AbilityRow {
 /// Calls tools, Finishes coding requests, Long context, Thinking, Reads images.
 std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const ModelRecord* record, int64_t max_context);
 
-
-// ---- the coding test ----------------------------------------------------------------------------------------------
-
-/// One model's coding-test record, kept in model-records.json under "test".
-struct TestRecord {
-    int runs = 0;
-    bool finished = false;
-    double seconds = 0;
-    int tools_right = 0, tools_wrong = 0, tools_fixed = 0;
-    int passing = 0, of = 4;
-    double tokens_per_second = 0;
-    std::string at;
-    int revision = 2;
-    std::vector<std::string> failed_scenarios;
-    bool needs_retest() const { return revision != 2 || of != 4; }
-};
-json test_to_json(const TestRecord& record);
-std::optional<TestRecord> test_from_json(const json& value);
-/// The test record kept for a model, or nothing when it was never tested.
-std::optional<TestRecord> load_test(const std::string& key, const fs::path& home = data_home());
-/// Saves a run's result: the latest result replaces the last, and runs counts every run.
-void save_test(const std::string& key, const std::string& name, TestRecord result, const fs::path& home = data_home());
-/// Scores a finished test run from its session: tool calls right, wrong and fixed (a failed call followed by a
-/// completed call of the same tool), the scenarios passing, finished when all pass, its time and speed.
-TestRecord score(const Session& session, int passing, int of, double seconds);
-/// The test table's cells.
-std::string test_finished(const TestRecord& record);  ///< "yes · 3m 10s", "no · stuck"
-std::string test_tools(const TestRecord& record);     ///< "21 right · 1 fixed", "6 right · 4 wrong"
-std::string test_tests(const TestRecord& record);     ///< "4 of 4 pass"
-std::string test_speed(const TestRecord& record);     ///< "131 tok/s"
-/// "Test · ~2 min": about a minute per 8 GB of weights, at least two.
-std::string test_button(double weight_bytes);
-/// "3m 10s", "45s".
-std::string duration_text(double seconds);
-
 // ---- picks --------------------------------------------------------------------------------------------------------
 
 /// A chat model eligible for the ranked list.
@@ -156,7 +121,7 @@ std::optional<HubBuild> sized_build(const HubRepository& repository, double usab
 /// Rank all fitting chat models by tool support, context, local record and downloads.
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
                                const std::map<std::string, std::string>& architectures, const std::map<std::string, ModelRecord>& records,
-                               const std::string& loaded_architecture, const std::vector<std::pair<double, double>>& speeds);
+                               const std::string& loaded_architecture);
 /// One repository under "On Hugging Face" in the model list: the build Mason would get, whether it fits and what it can do.
 struct Found {
     std::string name, id;
@@ -172,8 +137,6 @@ struct Found {
 std::optional<Found> found_on_hub(const HubRepository& repository, double usable, bool gpu, bool shared = false);
 /// The line under the picks: what Mason favors, with the coding floor as the context it wants room for.
 std::string picks_note();
-/// "about 35 tok/s" when a coding test measured a model within a quarter of this size here, else empty.
-std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds);
 
 // ---- discover -----------------------------------------------------------------------------------------------------
 
@@ -191,13 +154,13 @@ std::string date_text(const std::string& iso, std::time_t now);
 /// Discover uses the same sizing as Picks.
 std::optional<std::string> best_fit(const HubRepository& repository, const Machine& machine, bool include_reader = false);
 /// One file row's fit: "● All on graphics card · 16k context", "◐ Just fits · keep context near 8k",
-/// "◐ Graphics + memory", "● Too large for this PC", with "· about <n> tok/s" when measured.
+/// "◐ Graphics + memory", "● Too large for this PC".
 struct FileFit {
     std::string text;
     Placement placement = Placement::Graphics;
     Tone tone = Tone::Good;
 };
-FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds, int64_t cap = 0, double extra = 0);
+FileFit file_fit(const HubBuild& build, const Machine& machine, int64_t cap = 0, double extra = 0);
 
 // ---- no model, no send (docs/design/small-model-harness.md §7) ----------------------------------------------------
 

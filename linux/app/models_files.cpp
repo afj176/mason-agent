@@ -14,23 +14,124 @@ namespace {
 
 void soon(std::function<void()> work) { Glib::signal_idle().connect_once(std::move(work)); }
 
-/// The table's columns in hundredths of its width: Model, Reads images, Context that fits, Coding test, Size.
-constexpr int kColumns[] = {36, 17, 17, 14, 16};
+/// The table's columns: Model, Reads images, Context that fits, Speed, Size. The last four are as wide as their words
+/// (what fits is as wide as its heading, with longer words on a second line) and the name takes the rest, so it is
+/// the name that is cut short when the window is narrow.
+constexpr int kColumns = 5, kColumnGap = 16;
+/// The least room the Model column keeps, how much more it has before the folder list gives way, and the least
+/// room for the name itself in it.
+constexpr int kNameLeast = 110, kNameRoom = 60, kNameWords = 48;
+/// The folder list beside the files: its usual width, its width in a narrow window, and the space after it.
+constexpr int kFoldersWide = 280, kFoldersNarrow = 200, kSidesGap = 28;
 
 Gtk::Grid* table_line(const char* css, const std::vector<Gtk::Widget*>& cells) {
     auto* grid = Gtk::make_managed<Gtk::Grid>();
-    grid->set_column_homogeneous(true);
+    grid->set_column_spacing(kColumnGap);
     grid->add_css_class(css);
-    int at = 0;
     for (size_t i = 0; i < cells.size(); i++) {
         cells[i]->set_valign(Gtk::Align::CENTER);
         cells[i]->set_vexpand(true);
-        grid->attach(*cells[i], at, 0, kColumns[i]);
-        at += kColumns[i];
+        // Said outright, so a cell that stretches inside (the size, before its menu) doesn't widen its column.
+        cells[i]->set_hexpand(i == 0);
+        grid->attach(*cells[i], static_cast<int>(i), 0);
     }
+    cells[0]->set_size_request(kNameLeast, -1);
     grid->set_vexpand(false);
     return grid;
 }
+
+/// Every line asks for the same width in each column, so the headings stand over their cells whatever a line holds.
+void line_up(const std::vector<Gtk::Grid*>& lines) {
+    for (int column = 0; column < kColumns; column++) {
+        // Each cell keeps its group alive.
+        const auto group = Gtk::SizeGroup::create(Gtk::SizeGroup::Mode::HORIZONTAL);
+        for (Gtk::Grid* line : lines) {
+            if (Gtk::Widget* cell = line->get_child_at(column, 0)) group->add_widget(*cell);
+        }
+    }
+}
+
+/// The folder list and the files, side by side. In a narrow window the names of the files give way first; when they
+/// are down to kNameRoom above their least the folder list narrows, and after that the names give the rest. Only a
+/// window narrower than that scrolls sideways.
+class Sides : public Gtk::Widget {
+public:
+    Sides(Gtk::Widget& folders, Gtk::Widget& files) {
+        set_hexpand(true);
+        folders.insert_at_end(*this);
+        files.insert_at_end(*this);
+        // A managed widget is taken apart by GTK before this object goes.
+        signal_destroy().connect([this] { let_go(); });
+    }
+    ~Sides() override { let_go(); }
+
+protected:
+    Gtk::SizeRequestMode get_request_mode_vfunc() const override { return Gtk::SizeRequestMode::HEIGHT_FOR_WIDTH; }
+
+    void measure_vfunc(Gtk::Orientation orientation, int for_size, int& minimum, int& natural, int& minimum_baseline, int& natural_baseline) const override {
+        minimum_baseline = natural_baseline = -1;
+        minimum = natural = 0;
+        const Needs needs = measured();
+        if (!needs.folders) return;
+        if (orientation == Gtk::Orientation::HORIZONTAL) {
+            minimum = needs.narrow + kSidesGap + needs.least;
+            natural = needs.wide + kSidesGap + std::max(needs.usual, needs.least + kNameRoom);
+            return;
+        }
+        const Split split = split_of(needs, for_size < 0 ? needs.wide + kSidesGap + needs.usual : for_size);
+        int least = 0, usual = 0, skip = 0, skip2 = 0;
+        needs.folders->measure(Gtk::Orientation::VERTICAL, split.folders, minimum, natural, skip, skip2);
+        needs.files->measure(Gtk::Orientation::VERTICAL, split.files, least, usual, skip, skip2);
+        minimum = std::max(minimum, least);
+        natural = std::max(natural, usual);
+    }
+
+    void size_allocate_vfunc(int width, int height, int) override {
+        const Needs needs = measured();
+        if (!needs.folders) return;
+        const Split split = split_of(needs, width);
+        const bool mirrored = get_direction() == Gtk::TextDirection::RTL;
+        needs.folders->size_allocate(Gtk::Allocation(mirrored ? std::max(width, split.folders + kSidesGap + split.files) - split.folders : 0, 0, split.folders, height), -1);
+        needs.files->size_allocate(Gtk::Allocation(mirrored ? 0 : split.folders + kSidesGap, 0, split.files, height), -1);
+    }
+
+private:
+    /// The two sides, the widths the folder list may have, and the least and the usual width of the files.
+    struct Needs {
+        Gtk::Widget* folders = nullptr;
+        Gtk::Widget* files = nullptr;
+        int narrow = 0, wide = 0, least = 0, usual = 0;
+    };
+    struct Split {
+        int folders = 0, files = 0;
+    };
+
+    Needs measured() const {
+        Needs needs;
+        needs.folders = const_cast<Sides*>(this)->get_first_child();
+        needs.files = const_cast<Sides*>(this)->get_last_child();
+        if (!needs.folders || needs.files == needs.folders) return {};
+        int least = 0, skip = 0, skip2 = 0, skip3 = 0;
+        needs.folders->measure(Gtk::Orientation::HORIZONTAL, -1, least, skip3, skip, skip2);
+        needs.files->measure(Gtk::Orientation::HORIZONTAL, -1, needs.least, needs.usual, skip, skip2);
+        needs.narrow = std::max(kFoldersNarrow, least);
+        needs.wide = std::max(kFoldersWide, needs.narrow);
+        return needs;
+    }
+
+    static Split split_of(const Needs& needs, int width) {
+        Split split;
+        split.folders = std::clamp(width - kSidesGap - needs.least - kNameRoom, needs.narrow, needs.wide);
+        // Never less than the files need: a window narrower than that scrolls.
+        split.files = std::max(needs.least, width - kSidesGap - split.folders);
+        return split;
+    }
+
+    void let_go() {
+        if (!gobj()) return;
+        while (Gtk::Widget* child = get_first_child()) child->unparent();
+    }
+};
 
 /// "just now", "2 minutes ago", "3 hours ago".
 std::string ago(std::time_t at) {
@@ -89,17 +190,13 @@ void ModelsPage::build_files(Gtk::Box& body) {
     files_tools_.append(*add);
     body.append(*(tabs_["files"] = Gtk::make_managed<ModelsTabs>(controller_, "files", [this](const std::string& name) { show_page(name); }, &files_tools_)));
 
-    auto* sides = row(28);
-    folders_.set_size_request(280, -1);
-    folders_.set_hexpand(false);
     folders_.set_valign(Gtk::Align::START);
     build_folders();
-    sides->append(folders_);
+    auto* left = column(0);
+    left->append(folders_);
     auto* right = column(0);
-    right->set_hexpand(true);
     right->append(files_);
-    sides->append(*right);
-    body.append(*sides);
+    body.append(*Gtk::make_managed<Sides>(*left, *right));
 }
 
 /// Under the folders: where downloads go, the usual places and Check again. They stay the same widgets.
@@ -165,8 +262,8 @@ void ModelsPage::refresh_files() {
     Controller& c = controller_;
     const std::vector<ModelFolder> folders = model_folders();
     fill_folders(folders);
-    // The table is made again when a file, its fit or its test changed; the folders beside it stay.
-    std::string print = folder_ + "|" + to_lower(trim(filter_.get_text())) + "|" + (c.local_models.empty() && c.scanning_models() ? "scanning" : "") + "|" + c.testing_path + c.testing_status + "|" + c.starting_path + "|" + c.runtime_path;
+    // The table is made again when a file, its fit or its record changed; the folders beside it stay.
+    std::string print = folder_ + "|" + to_lower(trim(filter_.get_text())) + "|" + (c.local_models.empty() && c.scanning_models() ? "scanning" : "") + "|" + c.starting_path + "|" + c.runtime_path;
     for (const ModelFolder& folder : folders) print += "|" + folder.name + folder.path.string();
     const model_card::Room room = c.room();
     for (const LocalModel& model : c.local_models) {
@@ -218,7 +315,10 @@ void ModelsPage::fill_folders(const std::vector<ModelFolder>& folders) {
             auto* title = label(entry.name, {"mp-strong"});
             title->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
             words->append(*title);
-            words->append(*label(entry.line, {"mp-small-text", "mp-muted"}));
+            // Cut short rather than keeping the list wide, when the window is narrow.
+            auto* held = label(entry.line, {"mp-small-text", "mp-muted"});
+            held->set_ellipsize(Pango::EllipsizeMode::END);
+            words->append(*held);
             line->append(*words);
             auto* button = Gtk::make_managed<Gtk::Button>();
             button->set_child(*line);
@@ -288,12 +388,18 @@ void ModelsPage::fill_files(const std::vector<ModelFolder>& folders) {
         }
         if (contains_ci(model.name + " " + model.repository() + " " + model.role_label(), text)) shown.push_back(&model);
     }
-    auto* headings = table_line("mp-table-head", {label("Model"), label("Reads images"), label("Context that fits"), label("Coding test"), label("Size")});
+    auto* headings = table_line("mp-table-head", {label("Model"), label("Reads images"), label("Context that fits"), label("Speed"), label("Size")});
     headings->set_margin_top(12);
     files_.append(*headings);
+    std::vector<Gtk::Grid*> lines{headings};
     const model_card::Room room = c.room();
     const std::map<std::string, ModelRecord> records = records::load();
-    for (const LocalModel* model : shown) files_.append(*file_row(*model, room, records));
+    for (const LocalModel* model : shown) {
+        Gtk::Widget* line = file_row(*model, room, records);
+        files_.append(*line);
+        if (auto* grid = dynamic_cast<Gtk::Grid*>(line)) lines.push_back(grid);
+    }
+    line_up(lines);
     if (shown.empty()) {
         auto* none = wrapped(!text.empty() ? "Nothing here matches that." : c.scanning_models() ? "Looking for models…" : all ? "No models yet. Find one in Discover, or add a folder that has some." : "No models in this folder.", {"mp-muted"});
         none->set_margin_top(16);
@@ -313,7 +419,10 @@ Gtk::Widget* ModelsPage::file_row(const LocalModel& model, const model_card::Roo
     const ModelRow about = row_for(c, model, room);
     auto* name = column(0);
     auto* names = row(8);
-    names->append(*clipped(about.name, {"mp-strong"}));
+    // The name is what is cut short in a narrow window; it keeps room for a few letters beside what follows it.
+    auto* called = clipped(about.name, {"mp-strong"});
+    called->set_size_request(kNameWords, -1);
+    names->append(*called);
     if (!about.quant.empty()) names->append(*label(about.quant, {"mp-mono", "mp-muted"}));
     if (!about.status.empty()) names->append(*label(about.status, {"mp-small-text", about.status == "In use" ? "mp-good" : "mp-muted"}));
     name->append(*names);
@@ -330,17 +439,22 @@ Gtk::Widget* ModelsPage::file_row(const LocalModel& model, const model_card::Roo
         dot->add_css_class(tone_class(about.tone));
         dot->set_valign(Gtk::Align::CENTER);
         fit->append(*dot);
-        fit->append(*clipped(about.fit, {"mp-muted"}));
+        // Whole words that fill the column and never make it wider: what is longer than the heading goes on a second
+        // line, so the name beside it keeps its room.
+        auto* fits = label(about.fit, {"mp-muted"});
+        fits->set_wrap(true);
+        fits->set_wrap_mode(Pango::WrapMode::WORD);
+        fits->set_max_width_chars(1);
+        fits->set_hexpand(true);
+        fit->append(*fits);
     } else {
         fit->append(*label("Doesn't run here", {"mp-muted"}));
     }
 
-    std::optional<models_view::TestRecord> result;
-    if (const auto record = records.find(abilities::key_of_file(model.path)); record != records.end()) result = models_view::test_from_json(record->second.test);
-    const std::string test = c.testing_path == model.path ? "Testing…" : model_card::coding_test(model, c.declared(model), result);
-    auto* tested = clipped(test, {"mp-muted"});
-    if (result && !result->failed_scenarios.empty()) tested->set_tooltip_text("Didn't pass: " + join(result->failed_scenarios, ", "));
-    if (c.testing_path == model.path) tested->set_tooltip_text(c.testing_status);
+    // What its server last reported here, from a run or from Test speed.
+    const auto record = records.find(abilities::key_of_file(model.path));
+    const bool measured = record != records.end() && record->second.speed;
+    auto* speed = label(runs || measured ? records::speed_cell(record == records.end() ? nullptr : &record->second) : "–", {"mp-muted"});
 
     auto* size = row(4);
     auto* bytes = label(about.size, {"mp-muted"});
@@ -369,16 +483,13 @@ Gtk::Widget* ModelsPage::file_row(const LocalModel& model, const model_card::Roo
         });
         list->append(*entry);
     };
-    const bool free = c.testing_path.empty() && c.starting_path.empty() && !c.running;
-    if (c.testing_path == model.path) item("Stop the coding test", true, [this] { controller_.cancel_test(); });
-    else item("Run coding test", runs && free && c.pick_state(model.path).kind == Controller::PickState::Kind::Selectable, [this, model] { controller_.run_test(model); });
     item("Details", true, [this, model] { show_details(model); });
     item("Show in folder", true, [this, model] { show_in_folder(model.path); });
     item("Delete", !room.find(model.path) && c.starting_path != model.path, [this, model] { confirm_trash(model); });
     popover->set_child(*list);
     more->set_popover(*popover);
     size->append(*more);
-    return table_line("mp-table-row", {name, label(runs ? model_card::reads_images(c.declared(model)) : "–", {"mp-muted"}), fit, tested, size});
+    return table_line("mp-table-row", {name, label(runs ? model_card::reads_images(c.declared(model)) : "–", {"mp-muted"}), fit, speed, size});
 }
 
 // ---- downloads -----------------------------------------------------------------------------------------------------
@@ -523,12 +634,9 @@ void ModelsPage::show_details(const LocalModel& model) {
     for (const models_view::AbilityRow& item : models_view::ability_rows(declared, record ? &*record : nullptr, profile == controller_.profiles.end() ? 0 : profile->second.max_context)) {
         lines.push_back(item.ability + ": " + item.declared + (item.proven.empty() ? "" : " · " + item.proven));
     }
-    if (record) {
-        if (const auto test = models_view::test_from_json(record->test)) {
-            lines.push_back("");
-            lines.push_back("Coding test: " + models_view::test_tests(*test) + " · " + models_view::test_finished(*test) + " · " + models_view::test_tools(*test) + " · " + models_view::test_speed(*test));
-            if (!test->failed_scenarios.empty()) lines.push_back("Didn't pass: " + join(test->failed_scenarios, ", "));
-        }
+    if (record && record->speed && record->speed->tokens_per_second > 0) {
+        lines.push_back("");
+        lines.push_back("Speed here: " + records::speed_text(record->speed->tokens_per_second));
     }
     tell(model_card::display_name(model), join(lines, "\n"));
 }

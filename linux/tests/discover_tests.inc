@@ -237,13 +237,7 @@ void test_discover_rules() {
     tuned.id = "r/Mini-1B-Wild";
     same(ids_of(discover::find({hit(copy), hit(tuned), hit(mini)}, discover::parse("mini 1b"), discover::Order::BestMatch, key, now).matches), "o/Mini-1B,r/Mini-1B-Wild,q/Mini-1B-GGUF", "a name finds the original first");
 
-    // Compare and the title bar.
-    const auto rows = discover::compare({hit(strong), hit(tiny), hit(huge)}, &day, [](const discover::Model& model) { return std::string(model.id == "c/Tiny-3B" ? "4 of 4 pass" : ""); });
-    const auto row = [&](const std::string& name) { return *std::find_if(rows.begin(), rows.end(), [&](const auto& one) { return one.name == name; }); };
-    CHECK(row("SWE").best == 2 && row("SWE").cells[0] == "74.1");
-    same(row("Context here").cells[2], "Doesn’t fit wholly", "compare");
-    CHECK(row("Your coding test").best == -1 && row("Your coding test").cells == (std::vector<std::string>{"Not tried", "4 of 4 pass", "Not tried"}));
-    same(row("Licence").cells[0], "Apache 2.0", "compare");
+    // The title bar.
     CHECK(discover::new_and_fits(hits, key, &popular, {}, now) && discover::new_and_fits(hits, key, &popular, {}, now)->model.id == "a/Strong-30B");
     CHECK(!discover::new_and_fits(hits, key, &strong, {}, now) && !discover::new_and_fits(hits, key, &popular, {"a/Strong-30B"}, now) && !discover::new_and_fits(hits, key, nullptr, {}, now));
     auto unscored = popular, old = strong;

@@ -33,7 +33,7 @@ public sealed partial class MainWindow
         void Scene(ServedModel[] loaded, Guid? used)
         {
             modelScan?.Cancel(); loadedPreview = loaded; libraryFiles = [.. files, reader]; setupDrafts.Clear(); cardPath = null; modelNote = null; filesFolder = null; filesFilter = ""; engineNote = "";
-            downloadsPreview = null; engineWork = null; enginePart = null; serversFound = []; spacePreview = ((long)(27.5 * GiB), "C:"); llamaChecked = DateTimeOffset.Now; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null; testRunning = null;
+            downloadsPreview = null; engineWork = null; enginePart = null; serversFound = []; spacePreview = ((long)(27.5 * GiB), "C:"); llamaChecked = DateTimeOffset.Now; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null;
             librarySettings = librarySettings with { Locations = [new("models", added, true)], IncludeCommon = true, LlamaServer = StandInServer() };
             llamaBuild = new(librarySettings.LlamaServer, 13019, "", new HashSet<string>(), "CUDA"); runtimeFacts = new(true, 13019, null, true, false, []); llamaCurrent = true; SetLlamaNotice(null);
             lastScan = DateTimeOffset.UtcNow.AddMinutes(-2); scanProblem = "";
@@ -50,7 +50,8 @@ public sealed partial class MainWindow
             modelRecords = new(StringComparer.OrdinalIgnoreCase)
             {
                 [ModelAbilities.KeyFor(ink)] = new() { Contexts = { ["131072"] = new() { Starts = 1, MemoryGiB = 21.7 } } },
-                [ModelAbilities.KeyFor(qwen)] = new() { Jobs = { Test = new TestRecord { Passing = 3, Of = 4 } } }
+                [ModelAbilities.KeyFor(qwen)] = new() { Speed = new() { TokensPerSecond = 48 } },
+                [ModelAbilities.KeyFor(coder)] = new() { Speed = new() { TokensPerSecond = 131.3 } }
             };
             modelInUse.Use(used); modelsSeen = ""; titleModelShown = "";
         }
@@ -101,7 +102,6 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-discover-lower", () => { Find(); DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () => { await Task.Delay(400); modelsScroll?.ChangeView(null, 9999, null, true); }); }));
         extraCaptures.Add(("models-discover-search", () => Find("reads images, under 20 GB")));
         extraCaptures.Add(("models-discover-model", () => Find(at: m => new(DiscoverStep.Model, m[0].Id))));
-        extraCaptures.Add(("models-discover-compare", () => Find(at: m => new(DiscoverStep.Compare, Ids: m.DistinctBy(x => x.Id).Take(3).Select(x => x.Id).ToArray()))));
         extraCaptures.Add(("models-discover-title", () => { Find(); OpenTitleList(); }));
 
         // A model running without the image reader beside it, with and without a newer llama.cpp that may read it.

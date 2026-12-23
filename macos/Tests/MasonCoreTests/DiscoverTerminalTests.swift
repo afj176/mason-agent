@@ -48,7 +48,7 @@ final class DiscoverTerminalTests: XCTestCase {
         // Everything the models and makers say goes through it: only Mason's own colours are left.
         let lines = inked(day()), browser = DiscoverBrowser(lines: lines), micro = lines.day!.models[1]
         browser.dayRead(lines.day)
-        let all = lines.printDay(width: 100).lines + lines.printDetails(micro, listed: [], width: 100) + lines.printCompare([micro, lines.day!.models[0]], width: 100)
+        let all = lines.printDay(width: 100).lines + lines.printDetails(micro, listed: [], width: 100)
             + lines.printSearch(DiscoverSearch(), width: 100).lines + browser.draw(width: 100, height: 40)
         for line in all { XCTAssertEqual(DiscoverText.bare(line), DiscoverText.plain(DiscoverText.bare(line)), line) }
     }
@@ -58,9 +58,8 @@ final class DiscoverTerminalTests: XCTestCase {
         XCTAssertEqual(try parse("  "), .day); XCTAssertEqual(try parse("3"), .details("3")); XCTAssertEqual(try parse("a/B-7B"), .details("a/B-7B"))
         XCTAssertEqual(try parse("https://huggingface.co/a/B-7B/tree/main"), .details("a/B-7B"))
         XCTAssertEqual(try parse("get 2"), .get("2", build: "")); XCTAssertEqual(try parse("GET a/B q5_k_m"), .get("a/B", build: "q5_k_m")); XCTAssertEqual(try parse("get https://hf.co/a/B"), .get("a/B", build: ""))
-        XCTAssertEqual(try parse("compare 1 a/B 3"), .compare(["1", "a/B", "3"]))
-        XCTAssertThrowsError(try parse("compare 1")) { XCTAssertEqual(($0 as? MasonError)?.description, DiscoverCommand.compareUse) }
-        XCTAssertThrowsError(try parse("compare 1 2 3 4"))
+        // Models are not put side by side any more: the word is searched for like any other.
+        guard case .search = try parse("compare 1 2") else { return XCTFail("compare is no command") }
         guard case .search(let ask) = try parse("reads images under 20 GB") else { return XCTFail("a search") }
         XCTAssertTrue(ask.images); XCTAssertEqual(ask.underGb, 20)
         guard case .search = try parse("get smart models") else { return XCTFail("words that only start like a command") }
@@ -92,9 +91,6 @@ final class DiscoverTerminalTests: XCTestCase {
             XCTAssertTrue(details.contains(part), part + "\n" + details)
         }
         lines.outside = true; XCTAssertTrue(lines.printDetails(strong, listed: found.listed, width: 100).last!.contains("mason discover get a/Strong-30B downloads"))
-        let compare = lines.printCompare([strong, lines.day!.models[2]], width: 100)
-        XCTAssertTrue(compare.contains { $0.hasPrefix("  DeepSWE") && $0.contains("74.1") && $0.contains("80.0") }); XCTAssertTrue(compare.allSatisfy { DiscoverText.columns($0) <= 100 })
-
         XCTAssertEqual(lines.build(strong, named: "q8_0")?.quant, "Q8_0"); XCTAssertEqual(lines.build(strong, named: "best fit")?.quant, "Q4_K_M"); XCTAssertNil(lines.build(strong, named: "q2"))
         XCTAssertEqual(lines.noBuild(strong, named: "q2"), "Strong 30B has no build called q2. It has Q4_K_M, Q8_0")
         XCTAssertNil(lines.refused(strong, nil)); var bare = strong; bare.build = nil; lines.forget()
@@ -144,9 +140,8 @@ final class DiscoverTerminalTests: XCTestCase {
         XCTAssertTrue(screen().contains("If you like this")); type(.text("1")); XCTAssertEqual(browser.sight, .model); type(.escape); XCTAssertTrue(screen().contains("Strong 30B"))
         type(.escape); XCTAssertEqual(browser.sight, .home); XCTAssertTrue(screen().contains("› Strong 30B"), "the way back leads to the same row")
 
-        // Compare: one is picked, the second opens it, x starts over.
-        type(.text("c")); XCTAssertTrue(browser.note.hasSuffix("is picked. Press c on another to compare them.")); XCTAssertEqual(browser.marks, ["a/Strong-30B"])
-        type(.up, .text("c")); XCTAssertEqual(browser.sight, .compare); XCTAssertTrue(screen().contains("Context here")); type(.text("x")); XCTAssertEqual(browser.sight, .home); XCTAssertEqual(browser.marks, [])
+        // c and x are no keys: models are not put side by side any more.
+        type(.text("c"), .up, .text("c"), .text("x")); XCTAssertEqual(browser.sight, .home); XCTAssertFalse(screen().contains("compare"))
 
         // Search: the day's list answers while typing, Return asks Hugging Face, an old answer is dropped.
         type(.text("/"), .text("m"), .text("icro")); XCTAssertEqual(browser.sight, .search); XCTAssertTrue(screen().contains("1 model")); XCTAssertTrue(screen().contains("Enter looks on Hugging Face"))

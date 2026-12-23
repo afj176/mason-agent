@@ -44,15 +44,26 @@ public struct ModelRecord: Codable, Equatable {
             runs = c.value(.runs, 0); done = c.value(.done, 0)
         }
     }
+    /// A file written while Mason still had its coding test may hold a "test" entry here. It is not read, and it is gone
+    /// the next time the record is written.
     public struct Jobs: Codable, Equatable {
         public var coding = Coding(), visual = Visual(), computerUse = ComputerUse(), helper = Helper()
-        /// Mason's coding test (shared/model-test): the latest run and how many there were; absent until one ran.
-        public var test: ModelTestRecord?
         public init() {}
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             coding = c.value(.coding, Coding()); visual = c.value(.visual, Visual()); computerUse = c.value(.computerUse, ComputerUse()); helper = c.value(.helper, Helper())
-            test = (try? c.decodeIfPresent(ModelTestRecord.self, forKey: .test)) ?? nil
+        }
+    }
+    /// How fast the model answers on this computer: the speed of its last reply, from a run or from Test speed. The
+    /// same JSON shape on every platform: {"tokensPerSecond","at"}.
+    public struct Speed: Codable, Equatable {
+        public var tokensPerSecond = 0.0
+        /// When it was measured, ISO 8601.
+        public var at = ""
+        public init(tokensPerSecond: Double = 0, at: String = "") { self.tokensPerSecond = tokensPerSecond; self.at = at }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tokensPerSecond = c.value(.tokensPerSecond, 0.0); at = c.value(.at, "")
         }
     }
     public struct Tool: Codable, Equatable {
@@ -99,16 +110,19 @@ public struct ModelRecord: Codable, Equatable {
     public var contexts: [String: Context] = [:]
     /// By built-in skill: the runs it was added to and how they ended, to see later whether small models need it.
     public var skills: [String: Coding] = [:]
+    /// The speed measured here; absent until the model has answered here.
+    public var speed: Speed?
     public var updated = ""
     public init(name: String = "") { self.name = name }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.value(.name, ""); jobs = c.value(.jobs, Jobs()); tools = c.value(.tools, [:]); caught = c.value(.caught, [:]); contexts = c.value(.contexts, [:]); updated = c.value(.updated, "")
         skills = c.value(.skills, [:])
+        speed = (try? c.decodeIfPresent(Speed.self, forKey: .speed)) ?? nil
     }
 
-    /// True once the record holds anything at all.
-    public var isEmpty: Bool { jobs.coding.runs == 0 && jobs.visual.looks == 0 && jobs.computerUse.steps == 0 && jobs.test == nil && contexts.isEmpty }
+    /// False once the record holds anything at all.
+    public var isEmpty: Bool { jobs.coding.runs == 0 && jobs.visual.looks == 0 && jobs.computerUse.steps == 0 && speed == nil && contexts.isEmpty }
 }
 
 public struct ModelRecordFile: Codable, Equatable {
@@ -185,13 +199,16 @@ public enum ModelRecords {
     /// True when a run "ran out of room": compacted more than three times, or stopped because the context was full.
     public static func ranOutOfRoom(compactions: Int, detail: String) -> Bool { compactions > 3 || detail == Compaction.fullMessage }
 
-    /// Adds one finished request to the record of the model that did it.
-    public static func recordRun(_ session: Session, turn index: Int, key: String, name: String, peakPromptTokens: Int, home: URL = DataHome.url) {
+    /// Adds one finished request to the record of the model that did it. `tokensPerSecond` is the speed of the
+    /// request's last reply; a request whose replies did not say keeps the speed recorded before.
+    public static func recordRun(_ session: Session, turn index: Int, key: String, name: String, peakPromptTokens: Int, tokensPerSecond: Double? = nil, home: URL = DataHome.url) {
         guard session.turns.indices.contains(index) else { return }
         let turn = session.turns[index]
         let calls = session.activities.dropFirst(turn.firstActivity)
         let caught = turn.caught ?? []
+        let speed = measured(tokensPerSecond)
         update(key, name: name, home: home) { record in
+            if let speed { record.speed = speed }
             record.jobs.coding.runs += 1
             switch session.ending?.code ?? "" {
             case "done": record.jobs.coding.completed += 1
@@ -260,6 +277,40 @@ public enum ModelRecords {
         }
     }
 
+    // MARK: the speed measured here
+
+    /// A speed worth keeping: a real number above zero, to one decimal. nil for anything else.
+    static func measured(_ tokensPerSecond: Double?, at: Date = Date()) -> ModelRecord.Speed? {
+        guard let speed = tokensPerSecond, speed > 0, speed < 100_000 else { return nil }
+        let rounded = (speed * 10).rounded() / 10
+        guard rounded > 0 else { return nil }
+        return ModelRecord.Speed(tokensPerSecond: rounded, at: ISO8601DateFormatter().string(from: at))
+    }
+
+    /// Called when Test speed measured the model. A reply that did not say how fast keeps the speed recorded before.
+    public static func recordSpeed(key: String, name: String, tokensPerSecond: Double?, home: URL = DataHome.url) {
+        guard let speed = measured(tokensPerSecond) else { return }
+        update(key, name: name, home: home) { $0.speed = speed }
+    }
+
+    public static let notMeasured = "Not measured"
+
+    /// The Speed cell of a list of models: what was measured here, or that nothing was yet.
+    public static func speedCell(_ record: ModelRecord?) -> String {
+        guard let speed = record?.speed?.tokensPerSecond, speed > 0 else { return notMeasured }
+        return ModelsWords.speed(speed)
+    }
+
+    /// Discover's "On your computer" line for a model whose file is here: "11 of 14 runs finished, 131 tok/s." or
+    /// "Not used yet."
+    public static func here(_ record: ModelRecord?) -> String {
+        var parts: [String] = []
+        if let coding = record?.jobs.coding, coding.runs > 0 {
+            parts.append("\(coding.completed) of \(coding.runs) \(coding.runs == 1 ? "run" : "runs") finished")
+        }
+        if let speed = record?.speed?.tokensPerSecond, speed > 0 { parts.append(ModelsWords.speed(speed)) }
+        return parts.isEmpty ? "Not used yet." : parts.joined(separator: ", ") + "."
+    }
 
     /// One start of a model at a context size: whether it started, why not, and the memory it took when known.
     public static func recordStart(key: String, name: String, context: Int, error: String? = nil, memoryGiB: Double? = nil, home: URL = DataHome.url) {

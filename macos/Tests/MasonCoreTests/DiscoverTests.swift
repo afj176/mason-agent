@@ -135,9 +135,6 @@ final class DiscoverTests: XCTestCase {
             }
         }
         XCTAssertEqual(Discover.fit(strong, memory: memory, known: need(2000)).room, 262_144)
-        let intel = MemoryReading(freeBytes: memory.freeBytes, totalBytes: memory.totalBytes, label: MemoryReading.system, processor: true)
-        let row = Discover.compare([DiscoverHit(strong, Discover.fit(strong, memory: intel))], nil) { _ in "" }[1]
-        XCTAssertEqual(row.cells, ["On the processor"])
     }
 
     func testFourBitsBeatFewerAndFullPrecisionIsLast() {
@@ -197,11 +194,6 @@ final class DiscoverTests: XCTestCase {
         var heavy = strong; heavy.parameters = 30_000_000_000
         XCTAssertEqual(Discover.weightBeside(heavy), ""); heavy.id = "a/Strong"; XCTAssertEqual(Discover.weightBeside(heavy), "30B")
 
-        let rows = Discover.compare([hit(strong), hit(tiny), hit(huge)], day) { $0.id == "c/Tiny-3B" ? "4 of 4 pass" : "" }
-        func row(_ name: String) -> Discover.CompareRow { rows.first { $0.name == name }! }
-        XCTAssertEqual(row("SWE").best, 2); XCTAssertEqual(row("SWE").cells[0], "74.1"); XCTAssertEqual(row("Context here").cells[2], "Doesn’t fit wholly")
-        XCTAssertEqual(row("Your coding test").cells, ["Not tried", "4 of 4 pass", "Not tried"]); XCTAssertNil(row("Your coding test").best); XCTAssertEqual(row("Licence").cells[0], "Apache 2.0")
-
         func new(_ day: [DiscoverHit], _ inUse: DiscoverModel?, _ away: Set<String> = []) -> String? { Discover.newAndFits(day, codingKey: key, inUse: inUse, putAway: away, now: now)?.id }
         var unscored = popular; unscored.scores = []
         var old = strong; old.created = now.addingTimeInterval(-31 * 86400)
@@ -248,7 +240,7 @@ final class DiscoverTests: XCTestCase {
 
     func testTheWayBackLeadsWhereItCameFrom() {
         var trail = DiscoverTrail()
-        trail.home(searching: true); trail.go(.model("a/b")); trail.go(.model("a/b")); trail.go(.compare(["a/b", "c/d"])); trail.change(to: .compare(["a/b"]))
+        trail.home(searching: true); trail.go(.model("a/b")); trail.go(.model("a/b")); trail.go(.made("a/b", kind: "finetune"))
         XCTAssertEqual(trail.behind, [.home, .search, .model("a/b")]); XCTAssertFalse(trail.onPage)
         trail.back(); XCTAssertEqual(trail.at, .model("a/b")); trail.back(); XCTAssertEqual(trail.at, .search); trail.back(); trail.back()
         XCTAssertEqual(trail.at, .home); XCTAssertTrue(trail.onPage)
@@ -273,25 +265,28 @@ final class DiscoverTests: XCTestCase {
         search.start(""); XCTAssertTrue(search.type("https://huggingface.co/a/Strong-30B")); XCTAssertFalse(search.type("https://huggingface.co/a/Strong-30Bx"), "typed on"); search.start(""); XCTAssertFalse(search.type("nova under"))
         search.start("micro"); XCTAssertNil(search.found); XCTAssertEqual(ids(), ["c/Micro-3B"])
         search.showAll(day); XCTAssertTrue(search.ask.isEmpty); XCTAssertEqual(ids(), ["a/Strong-30B", "c/Micro-3B"])
-        XCTAssertEqual(Discover.against(tiny, inUse: strong, []), ["c/Micro-3B", "a/Strong-30B"]); XCTAssertEqual(Discover.against(tiny, inUse: tiny, [hit(strong), hit(tiny)]), ["c/Micro-3B", "a/Strong-30B"])
-        XCTAssertEqual(Discover.against(tiny, inUse: nil, []), ["c/Micro-3B"])
     }
 
-    func testRowsPutAwayAndWaitingTestsAreKept() throws {
+    func testRowsPutAwayAreKept() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-discover-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         XCTAssertEqual(DiscoverKept.load(home: home), DiscoverKept())
         var kept = DiscoverKept()
         for n in 0..<210 { kept.putAway("a/\(n)") }
         XCTAssertEqual(kept.putAway.count, 200); XCTAssertEqual(kept.putAway.last, "a/209")
-        let small = HubBuild(file: "sub/Nova-Q4_K_M.gguf", bytes: 5_000_000, sha256: "")
-        kept.test(small, true); kept.test(small, true)
-        XCTAssertTrue(kept.waits(small)); XCTAssertEqual(kept.toTest.count, 1)
         kept.save(home: home)
-        var read = DiscoverKept.load(home: home); XCTAssertEqual(read, kept)
-        XCTAssertNil(read.next([LocalModel(name: "Nova-Q4_K_M", path: "/m/Nova-Q4_K_M.gguf", bytes: 4_000_000, source: "")]), "another file of the same name")
-        XCTAssertEqual(read.next([LocalModel(name: "Nova-Q4_K_M", path: "/m/Nova-Q4_K_M.gguf", bytes: 5_000_000, source: "")])?.path, "/m/Nova-Q4_K_M.gguf")
-        XCTAssertFalse(read.waits(small)); kept.test(small, false); XCTAssertTrue(kept.toTest.isEmpty)
+        XCTAssertEqual(DiscoverKept.load(home: home), kept)
+        // A file from when Mason still had its coding test: the tests that waited are not read, the rows still are.
+        let file = home.appendingPathComponent(DiscoverKept.file)
+        try #"{"putAway":["a/b","c/d"],"toTest":["Nova-Q4_K_M.gguf|5000000"]}"#.write(to: file, atomically: true, encoding: .utf8)
+        var old = DiscoverKept.load(home: home)
+        XCTAssertEqual(old.putAway, ["a/b", "c/d"])
+        old.putAway("e/f"); old.save(home: home)
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertFalse(saved.contains("toTest")); XCTAssertEqual(DiscoverKept.load(home: home).putAway, ["a/b", "c/d", "e/f"])
+        // A file with only the old list, or none of the keys, is an empty one.
+        try #"{"toTest":["x.gguf|1"]}"#.write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(DiscoverKept.load(home: home), DiscoverKept())
     }
 
     func testTheFitIsTheCardsOnceItsHeaderIsRead() throws {
@@ -313,7 +308,7 @@ final class DiscoverTests: XCTestCase {
     }
 
     func testWords() {
-        XCTAssertEqual(DiscoverWords.tested(nil), "Not tried yet."); XCTAssertTrue(DiscoverWords.untested(waits: true, inUse: "Nova").hasSuffix("It loads this model and stops Nova."))
+        XCTAssertEqual(DiscoverWords.onYourComputer, "On your computer"); XCTAssertFalse(DiscoverWords.codingNote.contains("test"), "Mason has no coding test to point at")
         XCTAssertEqual([0.5, 74.1, 1200].map(Discover.meter), [0.005, 0.741, 1]); XCTAssertNil(Discover.page("not a repo")); XCTAssertEqual(DiscoverKind.of("finetune").words(1), "fine-tune")
         XCTAssertEqual(DiscoverWords.models(1), "1 model"); XCTAssertEqual(Discover.quick.count, 6)
         var m = DiscoverModel("a/b"); m.downloads = 41_200_000; m.builds = 1941; m.parameters = 30_000_000_000; m.created = now

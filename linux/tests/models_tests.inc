@@ -358,18 +358,8 @@ static void test_model_words() {
     DeclaredAbilities refuses;
     refuses.tool_calls = false;
     refuses.vision = false;
-    CHECK(words(refuses) == words(silent) && reads_images(refuses) == "No" && coding_test(coder, refuses, std::nullopt) == "Not for code");
+    CHECK(words(refuses) == words(silent) && reads_images(refuses) == "No");
     CHECK(reads_images(seer) == "Yes" && reads_images(tools) == "No" && reads_images(silent) == "Doesn't say");
-    models_view::TestRecord test;
-    test.passing = 4;
-    test.of = 4;
-    test.runs = 1;
-    CHECK(coding_test(coder, tools, std::nullopt) == "Not tested" && coding_test(coder, silent, std::nullopt) == "Not for code");
-    const std::string after = coding_test(coder, tools, test);
-    CHECK(after == (test.needs_retest() ? "Test again" : "4 of 4 pass"));
-    LocalModel cut = coder;
-    cut.problem = "The file is cut short.";
-    CHECK(coding_test(cut, tools, std::nullopt) == "Not for code");
 
     // The lists' fit, in the memory it would have.
     MemoryProfile profile;

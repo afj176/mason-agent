@@ -4,8 +4,8 @@ using Mason.Code;
 
 /// <summary>
 /// docs/design/models-page.md on Windows, without a window: pick sizing and ranked picks, fit sentences, the
-/// Library's job filters and counts, the Discover best fit, the coding test's record in model-records.json (read and
-/// write, same JSON shape on every platform) and the test's score from a recorded run. Nothing reaches the network.
+/// Library's job filters and counts, the Discover best fit and the measured speed kept in model-records.json (read
+/// and write, same JSON shape on every platform). Nothing reaches the network.
 /// </summary>
 internal static class ModelsPageChecks
 {
@@ -132,80 +132,44 @@ internal static class ModelsPageChecks
         ModelPanelsChecks.Run(check);
         ModelsCardChecks.Run(area, check);
 
-        // ---- the coding test: fixture, record, score --------------------------------------------------------------
-        var copy = ModelCodingTest.Prepare(area);
-        check(ModelCodingTest.Files.All(f => File.Exists(Path.Combine(copy, f))) && !File.Exists(Path.Combine(copy, "README.md")), "the fixture is copied without its README");
-        check(ModelCodingTest.Request.Contains("Clear done") && File.ReadAllText(Path.Combine(copy, "app.js")).Contains("chores.length + \" left\""), "the copy is the fixture with its bugs");
-        check(!File.Exists(Path.Combine(copy, "mason.acceptance.json")), "the scenarios the test is scored by are not in the copy the model works in");
-        var scenarios = ModelTestScorer.Parse(ModelCodingTest.Read("mason.acceptance.json"));
-        check(scenarios.Select(s => s.Id).SequenceEqual(["count", "clear", "add", "empty"]), "the four scenarios are the score");
-
-        if (OperatingSystem.IsWindows() && (Environment.GetEnvironmentVariable("MASON_TEST_BROWSER") == "1" ||
-            File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"))))
-        {
-            var script = Path.Combine(copy, "app.js");
-            var source = File.ReadAllText(script);
-            void Expect(string js, params string[] failures)
-            {
-                File.WriteAllText(script, js);
-                var failed = new List<string>();
-                int pass = ModelTestScorer.Passing(copy, scenarios, default, failed).GetAwaiter().GetResult();
-                check(pass == 4 - failures.Length && failed.SequenceEqual(failures), $"browser score {pass}/4 · failed {string.Join(", ", failed)}");
-            }
-            var solution = source + "\n" + ModelCodingTest.Read("repair.js");
-            try
-            {
-                Expect(source, "count", "clear", "add", "empty");
-                Expect(solution);
-                Expect(solution.Replace("if (chores[i].done)", "if (i > 0)"), "clear", "empty");
-                Expect(solution.Replace("chores.push({ text, done: false })", "void 0"), "add", "empty");
-                Expect("""
-                    document.querySelector("#list").innerHTML = "<li>Feed the cat</li>";
-                    document.querySelector("#left").textContent = "1 left";
-                    document.querySelector("footer").insertAdjacentHTML("beforeend", "<button id=clear>Clear done</button>");
-                    document.querySelector("#add").onclick = e => { e.preventDefault(); document.querySelector("#left").textContent = "2 left"; };
-                    document.querySelector("#empty").outerHTML = "<p id=empty>Nothing to do</p>";
-                    """, "count", "clear", "add", "empty");
-            }
-            finally { File.WriteAllText(script, source); }
-        }
-
+        // ---- the speed measured here: kept with the model's record, the same shape on every platform ---------------
         var data = Path.Combine(area, "data"); Directory.CreateDirectory(data);
-        var first = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = true, Seconds = 190.04, ToolsRight = 21, ToolsFixed = 1, Passing = 4, TokensPerSecond = 131.26, At = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) });
-        var second = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Revision = 2, FailedScenarios = ["clear", "add", "empty"], Finished = false, Seconds = 300, ToolsRight = 6, ToolsWrong = 4, Passing = 1, At = DateTimeOffset.UtcNow });
-        check(first.Jobs.Test!.Runs == 1 && second.Jobs.Test!.Runs == 2 && !second.Jobs.Test.Finished && second.Jobs.Test.Passing == 1, "each test run counts and the latest result is kept");
+        ModelRecords.RecordSpeed(data, "qwen4.gguf", "Qwen4", 131.26); ModelRecords.RecordSpeed(data, "qwen4.gguf", "Qwen4", 0); ModelRecords.RecordSpeed(data, "qwen4.gguf", "Qwen4", null);
+        check(ModelRecords.Find(data, "qwen4.gguf")?.Speed is { TokensPerSecond: 131.3 }, "a measured speed is kept to one decimal, and a reply that didn't say keeps the last one");
         using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, ModelRecords.FileName))))
         {
-            var test = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("jobs").GetProperty("test");
-            check(ModelRecords.Find(data, "qwen4.gguf")?.Jobs.Test is { NeedsRetest: false, FailedScenarios: ["clear", "add", "empty"] }, "test revision and failed scenarios survive storage");
-            string[] keys = ["revision", "failedScenarios", "runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"];
-            check(keys.All(k => test.TryGetProperty(k, out _)) && test.GetProperty("of").GetInt32() == 4 && test.GetProperty("runs").GetInt32() == 2, "model-records.json keeps the test at models[key].jobs.test with the shared keys");
+            var speed = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("speed");
+            check(speed.GetProperty("tokensPerSecond").GetDouble() == 131.3 && speed.TryGetProperty("at", out _), "model-records.json keeps the speed at models[key].speed with the shared keys");
         }
         ModelRecords.Change(data, "other.gguf", "Other", r => r.Jobs.Coding.Runs = 1);
-        check(!File.ReadAllText(Path.Combine(data, ModelRecords.FileName)).Contains("\"test\": null"), "an untested model has no test entry");
-        File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"jobs\":{\"test\":{\"runs\":3,\"finished\":true,\"seconds\":95.5,\"toolsRight\":12,\"toolsWrong\":0,\"toolsFixed\":2,\"passing\":4,\"of\":4,\"tokensPerSecond\":88,\"at\":\"2026-12-06T09:00:00Z\"}}}}}");
-        var read = ModelRecords.Find(data, "mac.gguf")?.Jobs.Test;
-        check(read is { Runs: 3, Finished: true, ToolsFixed: 2, Passing: 4, TokensPerSecond: 88 }, "a test record written by another platform reads back");
-        check(ModelsPage.TestRow(read!) == ("Retest needed", "", "", "", false), "a legacy score is not comparable");
-        check(ModelsPage.TestRow(second.Jobs.Test!) is { Finished: "no · 5m 0s", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
-        check(ModelsPage.TestButton(2L << 30, null) == "Test · ~2 min" && ModelsPage.TestButton(20L << 30, 100) == "Test · ~2 min", "the test button says about how long");
+        check(!File.ReadAllText(Path.Combine(data, ModelRecords.FileName)).Contains("\"speed\": null"), "a model that was never measured has no speed entry");
+        // A record written while Mason still had its coding test, or by another platform, still reads.
+        File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"jobs\":{\"coding\":{\"runs\":3,\"completed\":2},\"test\":{\"runs\":3,\"finished\":true,\"passing\":4,\"of\":4,\"tokensPerSecond\":88}},\"speed\":{\"tokensPerSecond\":8.44,\"at\":\"2026-12-06T09:00:00Z\"}}}}");
+        var read = ModelRecords.Find(data, "mac.gguf");
+        check(read is { Jobs.Coding.Runs: 3, Speed.TokensPerSecond: 8.44 }, "a record with an old test entry reads back without it");
+        check(ModelRecords.Speed(131.26) == "131 tok/s" && ModelRecords.Speed(8.44) == "8.4 tok/s" && ModelRecords.Speed(9.96) == "10 tok/s" && ModelRecords.SpeedCell(read) == "8.4 tok/s" && ModelRecords.SpeedCell(null) == "Not measured" && ModelRecords.SpeedCell(new()) == "Not measured", "the Speed cell");
+        check(ModelRecords.Here(read) == "2 of 3 runs finished, 8.4 tok/s." && ModelRecords.Here(null) == "Not used yet." && ModelRecords.Here(new() { Jobs = { Coding = { Runs = 1, Completed = 1 } } }) == "1 of 1 run finished.", "Discover's line for a model that is here: " + ModelRecords.Here(read));
 
-        // Scoring from a recorded run: the model's tool calls, Mason's repairs, the server's speed and the four checks.
-        var session = new CodeSession { Workspace = copy, Mode = "build", Permission = CodePermission.Auto };
-        session.Turns.Add(new CodeTurn { Role = "user", Text = ModelCodingTest.Request });
-        void Step(string tool, string state) => session.Activities.Add(new CodeActivity { Tool = tool, State = state });
-        Step("read_file", "Completed"); Step("edit_file", "Failed"); Step("edit_file", "Completed"); Step("edit_file", "Completed"); Step("run_command", "Completed"); Step("model_response", "Completed"); Step("edit_file", "Denied"); Step("read_file", "Skipped");
-        session.Caught.Add(new(CodeCaught.RecoveredCall, null, DateTimeOffset.UtcNow, "")); session.Caught.Add(new(CodeCaught.Loop, null, DateTimeOffset.UtcNow, ""));
+        // A run's last reply carries the speed its server reported into the record.
+        var session = new CodeSession { Workspace = area, Mode = "build", Permission = CodePermission.Auto };
+        session.Turns.Add(new CodeTurn { Role = "user", Text = "Fix it." });
         session.Turns.Add(new CodeTurn { Role = "assistant", Text = "Done.", PerformanceSummary = "131.2 tok/s generation · first token 0.48s" });
-        session.State = "Stopped";
-        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(1), 4, false, DateTimeOffset.UtcNow).Finished, "A stopped run with passing scenarios is unfinished");
         session.State = "Completed";
-        check(!ModelCodingTest.Score(session, 0, ModelCodingTest.Limit, 4, false, DateTimeOffset.UtcNow).Finished, "A consumed deadline still limits the score");
-        var scored = ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 4, stoppedByLimit: false, DateTimeOffset.UtcNow);
-        check(scored is { Finished: true, ToolsRight: 4, ToolsWrong: 3, ToolsFixed: 1, Passing: 4, Of: 4, TokensPerSecond: 131.2 }, $"score from a recorded run: {scored.ToolsRight} right, {scored.ToolsWrong} wrong, {scored.ToolsFixed} fixed, {scored.TokensPerSecond} tok/s");
-        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 3, false, DateTimeOffset.UtcNow).Finished, "three of four passing is not finished");
-        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(20), 4, stoppedByLimit: true, DateTimeOffset.UtcNow).Finished, "a run stopped by the time limit is not finished");
-        check(!ModelCodingTest.Score(new CodeSession { Workspace = copy }, 0, TimeSpan.Zero, 4, false, DateTimeOffset.UtcNow).Finished, "a run that never started is not finished");
+        var run = ModelRecords.FromRun(session, 0);
+        var after = new ModelRecord(); ModelRecords.Apply(after, run);
+        check(run.TokensPerSecond == 131.2 && after.Speed is { TokensPerSecond: 131.2 } && after.Jobs.Coding.Completed == 1, "a run records the speed its server reported");
+        ModelRecords.Apply(after, run with { TokensPerSecond = null });
+        check(after.Speed is { TokensPerSecond: 131.2 } && after.Jobs.Coding.Runs == 2, "a run whose server said nothing keeps the last speed");
+        // The next request, perhaps by another model, whose server timed nothing: an average over the request is not a
+        // writing speed, and the reply before it is not this request's.
+        session.Turns.Add(new CodeTurn { Role = "user", Text = "And the tests?" });
+        session.Turns.Add(new CodeTurn { Role = "assistant", Text = "They pass.", PerformanceSummary = "12.4 tok/s request average · 40 output tokens" });
+        check(ModelRecords.FromRun(session, 0).TokensPerSecond == null && CodeRunStrip.TokensPerSecond(session) == 12.4, "only the server's own timing of this request's reply goes on the record");
+        session.Turns.Add(new CodeTurn { Role = "user", Text = "Thanks." });
+        session.Turns.Add(new CodeTurn { Role = "assistant", Text = "Welcome.", PerformanceSummary = "48,5 tok/s generation · first token 0,31s" });
+        check(ModelRecords.FromRun(session, 0).TokensPerSecond == 48.5, "figures written with a decimal comma read the same");
+        check(ModelRecords.SpeedMark(false, after) == " · 131 tok/s" && ModelRecords.SpeedMark(true, after) == " · testing speed" && ModelRecords.SpeedMark(false, null) == "" && ModelRecords.SpeedMark(false, new()) == "", "beside the state of the model in use: Ready" + ModelRecords.SpeedMark(false, after));
+        check(ModelRecords.SpeedPrompt == "Write three short sentences about building a web page." && ModelRecords.SpeedTokens == 160, "Test speed asks the same thing on every platform");
 
         // ---- downloads: pause and resume against a local stub; Thinking on the message box ------------
         ModelDownloadChecks.Run(area, check).GetAwaiter().GetResult();

@@ -1,5 +1,6 @@
 // Engine tests. Each test is a function; a failed check prints its location and the run exits non-zero.
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -66,7 +67,6 @@
 #include "gpu_lock.hpp"
 #include "step_out.hpp"
 #include "models_view.hpp"
-#include "model_test.hpp"
 #include "downloads.hpp"
 #include "hub_header.hpp"
 #include "file_mentions.hpp"
@@ -2889,22 +2889,6 @@ document.getElementById('checkout').onclick = function () { var id = 'ORD-' + (N
         CHECK(!model.seen.empty() && model.seen[0][0].content.find("mason.acceptance.json") == std::string::npos && session.ending && session.ending->code == "done");
         fs::remove(box.project / "mason.acceptance.json");
     }
-
-    // The model test's scorer: scenarios are read from the fixture's folder and run against the project's folder.
-    const fs::path fixture = box.base / "scorer";
-    fs::create_directories(fixture);
-    write_file_atomic(fixture / "mason.acceptance.json", R"({"Version": 2, "Scenarios": []})");
-    CHECK_THROWS(model_test::score(fixture, box.project));  // nothing to score with
-    if (browser::find().empty()) {
-        std::cout << "  (no browser on this computer: the scenarios were not run)\n";
-        return;
-    }
-    write_file_atomic(fixture / "mason.acceptance.json", contract("27.00"));
-    const model_test::Score holds = model_test::score(fixture, box.project);
-    CHECK(holds.total == 3 && holds.passing == 3);
-    write_file_atomic(fixture / "mason.acceptance.json", contract("30.00"));
-    const model_test::Score wrong = model_test::score(fixture, box.project);
-    CHECK(wrong.total == 3 && wrong.passing == 2);
 }
 
 static void test_transfer() {
@@ -6310,10 +6294,9 @@ static void test_models_page_picks() {
     // What a file would fit before it is downloaded: its sizes are the model's own, with no upper limit.
     const bool roomy = sizes::coding_floor() < 32768;
     const std::string all32 = roomy ? "● All on graphics card · 32k context" : "◐ Just fits · keep context near 32k";
-    CHECK(file_fit(mid.builds[1], machine, {}).text == all32);
-    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == all32 + (roomy ? " · about 41 tok/s" : ""));
-    CHECK(file_fit(small.builds[0], machine, {}, 1048576).text == "● All on graphics card · 256k context");
-    CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
+    CHECK(file_fit(mid.builds[1], machine).text == all32);
+    CHECK(file_fit(small.builds[0], machine, 1048576).text == "● All on graphics card · 256k context");
+    CHECK(file_fit(big.builds[1], machine).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine).tone == Tone::Tight);
     CHECK(picks_note().find("room for " + k_text(sizes::coding_floor()) + " context") != std::string::npos && k_text(1048576) == "1M" && k_text(131072) == "128k");
     // One ranked list with a single top pick.
     Candidate a{small, false, "", 10, true}, b{mid, true, "qwen3", 5, true}, c{big, false, "", 1, true};
@@ -6323,7 +6306,7 @@ static void test_models_page_picks() {
     std::map<std::string, ModelRecord> records;
     records[abilities::key_of_file(local[1].path)].coding.runs = 4;
     records[abilities::key_of_file(local[1].path)].coding.completed = 3;
-    const std::vector<Pick> picks = choose_picks({c, a, b}, machine, local, {{local[1].path, "qwen3"}}, records, "qwen3", {});
+    const std::vector<Pick> picks = choose_picks({c, a, b}, machine, local, {{local[1].path, "qwen3"}}, records, "qwen3");
     CHECK(picks.size() == 3);
     if (picks.size() == 3) {
         CHECK(picks[1].name == "Small" && picks[1].local_path == here);
@@ -6334,20 +6317,20 @@ static void test_models_page_picks() {
         CHECK(picks[2].name == "Big" && picks[2].tight == (16384 <= sizes::coding_floor()) && picks[2].fit.find("16k context") != std::string::npos);
         CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
     }
-    CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
+    CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "").empty());
     {
         // A family the user's runs finished with moves up.
         auto sized = [](const std::string& id, double gib) { return HubRepository{id, "main", "", false, {{"M-Q4_K_M.gguf", static_cast<int64_t>(gib * kGiB), ""}}}; };
         Candidate d{sized("unsloth/D-GGUF", 4), false, "", 10}, e{sized("unsloth/E-GGUF", 9), false, "llama", 100}, f{sized("unsloth/F-GGUF", 12), false, "gemma", 300}, g{sized("unsloth/G-GGUF", 19), false, "", 5};
-        std::vector<Pick> chosen = choose_picks({g, f, e, d}, machine, {}, {}, {}, "", {});
+        std::vector<Pick> chosen = choose_picks({g, f, e, d}, machine, {}, {}, {}, "");
         CHECK(chosen.size() == 4 && chosen[0].name == "F" && chosen[3].name == "G");
         const std::vector<LocalModel> mine = {{"Mine", "/m/mine.gguf", 1, "test"}};
         std::map<std::string, ModelRecord> mine_records;
         mine_records["mine.gguf"].coding.runs = 4;
         mine_records["mine.gguf"].coding.completed = 3;
-        chosen = choose_picks({g, f, e, d}, machine, mine, {{"/m/mine.gguf", "llama"}}, mine_records, "", {});
+        chosen = choose_picks({g, f, e, d}, machine, mine, {{"/m/mine.gguf", "llama"}}, mine_records, "");
         CHECK(chosen.size() == 4 && chosen[0].name == "E" && chosen[0].checklist.back() == (std::pair<bool, std::string>{true, "Same family as your llama models: 3 of 4 runs finished"}));
-        chosen = choose_picks({f, d}, machine, {}, {}, {}, "", {});
+        chosen = choose_picks({f, d}, machine, {}, {}, {}, "");
         CHECK(chosen.size() == 2 && chosen[0].recommended && chosen[0].name == "F" && chosen[1].name == "D");
         Machine low;
         low.ram_total = 8 * kGiB;
@@ -6355,7 +6338,7 @@ static void test_models_page_picks() {
         Candidate tiny{sized("a/Tiny-GGUF", .135), false, "", 100};
         tiny.repository.entry = json::parse(R"({"gguf":{"context_length":8192,"chat_template":"{{message}}"}})");
         Candidate short_model{sized("a/Short-GGUF", 1.9), false, "", 5, true};
-        chosen = choose_picks({tiny, short_model}, low, {}, {}, {}, "", {});
+        chosen = choose_picks({tiny, short_model}, low, {}, {}, {}, "");
         CHECK(chosen.size() == 2 && chosen[0].fit.find("4k context") != std::string::npos && chosen[1].fit.find("8k context") != std::string::npos);
         CHECK(chosen.back().checklist[0].second == "Tool calls not declared");
         // Cached for 24 hours.
@@ -6423,90 +6406,85 @@ static void test_models_page_library() {
     CHECK(ability_rows(tools, &record, 32768)[2].proven == "proven to 20k");
 }
 
-static void test_models_page_coding_test() {
-    using namespace models_view;
+// The speed measured here (docs/design/models-page.md): kept with the model's record, the same shape on every platform.
+static void test_models_page_speed() {
     Sandbox box;
-    // Read and write: the record sits with the model's other job records, and later record writes keep it.
-    CHECK(!load_test("coder.gguf", box.home));
-    TestRecord first;
-    first.finished = false;
-    first.seconds = 600;
-    first.tools_right = 6;
-    first.tools_wrong = 4;
-    first.passing = 1;
-    first.tokens_per_second = 31.26;
-    save_test("coder.gguf", "Coder", first, box.home);
-    records::update(box.home, "coder.gguf", [](ModelRecord& record) { record.coding.runs++; });
-    std::optional<TestRecord> kept = load_test("coder.gguf", box.home);
-    CHECK(kept && kept->runs == 1 && kept->tools_wrong == 4 && kept->passing == 1 && kept->of == 4 && kept->tokens_per_second == 31.3 && !kept->at.empty());
-    const json stored = json::parse(read_file(box.home / "model-records.json"));
-    CHECK(stored["models"]["coder.gguf"]["jobs"]["test"].is_object());
-    const json& shape = stored["models"]["coder.gguf"]["jobs"]["test"];
-    for (const char* key : {"runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}) CHECK(shape.contains(key));
-    CHECK(records::find("coder.gguf", box.home)->coding.runs == 1);
-    TestRecord second;
-    second.finished = true;
-    second.seconds = 190;
-    second.tools_right = 21;
-    second.tools_fixed = 1;
-    second.passing = 4;
-    second.tokens_per_second = 131;
-    save_test("coder.gguf", "Coder", second, box.home);
-    kept = load_test("coder.gguf", box.home);
-    CHECK(kept && kept->runs == 2 && kept->finished && kept->passing == 4);
-    CHECK(test_finished(*kept) == "yes · 3m 10s" && test_tools(*kept) == "21 right · 1 fixed" && test_tests(*kept) == "4 of 4 pass" && test_speed(*kept) == "131 tok/s");
-    CHECK(test_finished(first) == "no · 10m 0s" && test_tools(first) == "6 right · 4 wrong" && test_tests(first) == "1 of 4 pass");
-    CHECK(test_button(4 * kGiB) == "Test · ~2 min" && test_button(20 * kGiB) == "Test · ~3 min" && duration_text(45) == "45s");
-    // Scoring from a recorded run: a failed call put right by a later call of the same tool counts as fixed.
+    CHECK(!records::find("qwen4.gguf", box.home));
+    // A measured speed is kept to one decimal, and a reply that didn't say how fast keeps the last one.
+    records::record_speed(box.home, "qwen4.gguf", "Qwen4", 131.26);
+    records::record_speed(box.home, "qwen4.gguf", "Qwen4", 0);
+    records::record_speed(box.home, "qwen4.gguf", "Qwen4", -3);
+    records::record_speed(box.home, "qwen4.gguf", "Qwen4", std::nan(""));
+    records::record_speed(box.home, "", "Nobody", 50);
+    std::optional<ModelRecord> kept = records::find("qwen4.gguf", box.home);
+    CHECK(kept && kept->name == "Qwen4" && kept->speed && kept->speed->tokens_per_second == 131.3 && !kept->speed->at.empty());
+    CHECK(records::measured(131.26) && records::measured(131.26)->tokens_per_second == 131.3 && !records::measured(0) && !records::measured(0.04) && !records::measured(100000));
+    // model-records.json keeps it at models[key].speed with the shared keys.
+    json stored = json::parse(read_file(box.home / "model-records.json"));
+    const json shape = stored["models"]["qwen4.gguf"]["speed"];
+    CHECK(shape.is_object() && shape.size() == 2 && shape["tokensPerSecond"] == 131.3 && shape["at"].is_string() && shape["at"].get<std::string>().find('T') != std::string::npos);
+    CHECK(stored["models"].size() == 1);
+    // A model that was never measured has no speed entry, and later record writes keep the speed.
+    records::update(box.home, "other.gguf", [](ModelRecord& record) { record.coding.runs = 1; });
+    records::update(box.home, "qwen4.gguf", [](ModelRecord& record) { record.coding.runs++; });
+    stored = json::parse(read_file(box.home / "model-records.json"));
+    CHECK(!stored["models"]["other.gguf"].contains("speed") && stored["models"]["qwen4.gguf"]["speed"]["tokensPerSecond"] == 131.3 && stored["models"]["qwen4.gguf"]["jobs"]["coding"]["runs"] == 1);
+    // A record written while Mason still had its coding test, or by another platform, still reads. The old entry is
+    // left out of what is read and of what is written back.
+    write_file_atomic(box.home / "model-records.json",
+                      R"({"version":1,"models":{"mac.gguf":{"name":"From macOS","jobs":{"coding":{"runs":3,"completed":2},"test":{"runs":3,"finished":true,"passing":4,"of":4,"tokensPerSecond":88}},"speed":{"tokensPerSecond":8.44,"at":"2026-12-06T09:00:00Z"}},"old.gguf":{"name":"Old","jobs":{"test":{"runs":1,"tokensPerSecond":88}}}}})");
+    const std::optional<ModelRecord> read = records::find("mac.gguf", box.home);
+    CHECK(read && read->name == "From macOS" && read->coding.runs == 3 && read->coding.completed == 2 && read->speed && read->speed->tokens_per_second == 8.44 && read->speed->at == "2026-12-06T09:00:00Z");
+    CHECK(records::find("old.gguf", box.home) && !records::find("old.gguf", box.home)->speed);
+    records::update(box.home, "mac.gguf", [](ModelRecord&) {});
+    stored = json::parse(read_file(box.home / "model-records.json"));
+    CHECK(!stored["models"]["mac.gguf"]["jobs"].contains("test") && !stored["models"]["old.gguf"]["jobs"].contains("test") && !stored["models"]["old.gguf"].contains("speed"));
+    CHECK(stored["models"]["mac.gguf"]["speed"] == json({{"tokensPerSecond", 8.44}, {"at", "2026-12-06T09:00:00Z"}}));
+
+    // The words: a whole number from 9.95 up, one decimal below, and the cell of a model never measured.
+    const ModelRecord empty;
+    CHECK(records::speed_text(131.26) == "131 tok/s" && records::speed_text(8.44) == "8.4 tok/s" && records::speed_text(9.96) == "10 tok/s" && records::speed_text(9.95) == "10 tok/s" && records::speed_text(9.94) == "9.9 tok/s" &&
+          records::speed_text(8) == "8.0 tok/s");
+    CHECK(read && records::speed_cell(&*read) == "8.4 tok/s" && records::speed_cell(nullptr) == "Not measured" && records::speed_cell(&empty) == "Not measured" && std::string(records::kNotMeasured) == "Not measured");
+    // Beside the state of the model in use: "Ready · 8.4 tok/s", "Ready · testing speed", or nothing.
+    CHECK(read && records::speed_mark(false, &*read) == " · 8.4 tok/s" && records::speed_mark(true, &*read) == " · testing speed" && records::speed_mark(false, &empty).empty() && records::speed_mark(false, nullptr).empty());
+    // Test speed asks the same thing on every platform.
+    CHECK(std::string(records::kSpeedPrompt) == "Write three short sentences about building a web page." && records::kSpeedTokens == 160);
+    // Discover's line for a model whose file is here.
+    ModelRecord used, once, timed;
+    used.coding = {14, 11, 2, 1};
+    used.speed = ModelRecord::Speed{131.3, ""};
+    once.coding = {1, 1, 0, 0};
+    timed.speed = ModelRecord::Speed{131.3, ""};
+    CHECK(records::here(&used) == "11 of 14 runs finished, 131 tok/s." && records::here(&once) == "1 of 1 run finished." && records::here(&timed) == "131 tok/s.");
+    CHECK(records::here(nullptr) == "Not used yet." && records::here(&empty) == "Not used yet." && read && records::here(&*read) == "2 of 3 runs finished, 8.4 tok/s.");
+
+    // A run's last reply carries the speed its server reported into the record; one whose server said nothing keeps the last.
     Session session;
-    session.tokens_per_second = 44;
-    auto step = [&](const std::string& tool, const std::string& state) {
-        Activity activity;
-        activity.tool = tool;
-        activity.state = state;
-        session.activities.push_back(activity);
-    };
-    step("read_file", "completed");
-    step("edit_file", "failed");
-    step("edit_file", "completed");
-    step("run_command", "denied");
-    step("write_file", "completed");
-    step("run_checks", "running");
     session.turns.emplace_back();
-    session.state = "Stopped";
-    CHECK(!score(session, 4, 4, 100).finished);
-    session.state = "Completed";
-    CHECK(!score(session, 4, 4, 1200).finished);
-    CHECK(score(session, 3, 4, 250).tools_fixed == 0);
-    session.caught.push_back(Caught{"recovered_call"});
-    session.caught.push_back(Caught{"loop"});
-    const TestRecord scored = score(session, 3, 4, 250);
-    CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 2 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
-    CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
-    // The fixture: Mason's coding test ships with a request and the four scenarios that score it. The copy the model
-    // works in leaves out the README and the scenarios, which only the scorer reads.
-    const fs::path fixture = model_test::fixture_folder();
-    CHECK(!fixture.empty());
-    if (!fixture.empty()) {
-        const fs::path copy = model_test::prepare(fixture, box.base);
-        CHECK(fs::exists(copy / "request.txt") && fs::exists(copy / "index.html") && !fs::exists(copy / "mason.acceptance.json") && !fs::exists(copy / "README.md"));
-        CHECK_THROWS(model_test::score(box.base, copy));  // a folder without the scenarios scores nothing
-        if (browser::find().empty()) {
-            std::cout << "  (no browser on this computer: the fixture was not scored)\n";
-        } else {
-            // The page as it ships has its three bugs, so it does not pass; the scorer reads the fixture, not the copy.
-            const model_test::Score untouched = model_test::score(fixture, copy);
-            CHECK(untouched.total == 4 && untouched.passing == 0);
-            const auto shared = fs::path(__FILE__).parent_path().parent_path().parent_path() / "shared";
-            const auto working = read_file(copy / "app.js") + "\n" + read_file(shared / "model-test-controls" / "repair.js");
-            std::ofstream(copy / "app.js") << working;
-            const auto repaired = model_test::score(fixture, copy);
-            CHECK(repaired.passing == 4 && repaired.failed.empty());
-            std::ofstream(copy / "app.js") << replace_all(working, "if (chores[i].done)", "if (i > 0)");
-            const auto partial = model_test::score(fixture, copy);
-            const std::vector<std::string> failures_expected{"clear", "empty"};
-            CHECK(partial.passing == 2 && partial.failed == failures_expected);
-        }
+    session.turns.back().tokens_per_second = 131.24;
+    session.tokens_per_second = 999;  // the session's own number is an earlier reply's, and not this request's
+    session.ending = RunEnding{"done", 1};
+    const ModelRecord delta = records::from_turn(session, 0, 0, "Coder");
+    CHECK(delta.speed && delta.speed->tokens_per_second == 131.2 && delta.coding.completed == 1);
+    records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
+    session.turns.back().tokens_per_second = 0;
+    CHECK(!records::from_turn(session, 0, 0, "Coder").speed);
+    records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
+    kept = records::find("coder.gguf", box.home);
+    CHECK(kept && kept->coding.runs == 2 && kept->coding.completed == 2 && kept->speed && kept->speed->tokens_per_second == 131.2);
+    // The same through the agent, as the app and the command line both record a run.
+    {
+        const Workspace workspace(box.project.string());
+        SessionStore store(box.home);
+        Session asked = store.create(workspace.root(), Permission::Auto);
+        ScriptedModel model;
+        ModelReply fast = say("It adds two numbers.");
+        fast.tokens_per_second = 44.44;
+        model.replies = {fast};
+        Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(asked, "What does calc.py do?");
+        const std::optional<ModelRecord> record = records::find("scripted", box.home);
+        CHECK(asked.tokens_per_second == 44.44 && record && record->coding.runs == 1 && record->speed && record->speed->tokens_per_second == 44.4);
     }
 }
 
@@ -10447,10 +10425,10 @@ int main(int argc, char** argv) {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
         {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments and milestones", test_planning}, {"Transformers models", test_transformers}, {"computer use: the engine", test_computer_use_engine}, {"computer use: the agent", test_computer_use_agent}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
-        {"Discover: the shared examples", test_discover_examples}, {"Discover: fits, search and compare", test_discover_rules}, {"Discover: reading Hugging Face", test_discover_reader}, {"Discover: words in the terminal", test_discover_terminal},
+        {"Discover: the shared examples", test_discover_examples}, {"Discover: fits and search", test_discover_rules}, {"Discover: reading Hugging Face", test_discover_reader}, {"Discover: words in the terminal", test_discover_terminal},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
-        {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
+        {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the speed measured here", test_models_page_speed},
         {"engine devices", test_engine_devices}, {"shared memory: the card", test_shared_card}, {"several cards", test_several_cards}, {"below the coding floor", test_below_the_floor}, {"the same memory arguments", test_same_memory_arguments}, {"exact needs", test_exact_needs}, {"large headers", test_large_headers}, {"tensor estimate", test_tensor_estimate}, {"cut-off files", test_cut_off_files}, {"templates that call tools", test_template_tools}, {"recommended settings", test_recommended_sampling}, {"a model on Hugging Face", test_model_on_hugging_face}, {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models}, {"one model: the Files and Engine panels", test_model_panels},
         {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},

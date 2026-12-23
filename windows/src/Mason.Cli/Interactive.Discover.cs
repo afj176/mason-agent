@@ -188,19 +188,13 @@ internal sealed partial class Interactive
 
     // ---- the command ---------------------------------------------------------------------------------------------------------
 
-    /// <summary>/discover, /discover TEXT, /discover N, /discover get N [BUILD] and /discover compare N N [N].</summary>
+    /// <summary>/discover, /discover TEXT, /discover N and /discover get N [BUILD].</summary>
     async Task DiscoverCommand(string rest)
     {
         rest = rest.Trim(); var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         try
         {
             if (words.Length is 2 or 3 && words[0].Equals("get", StringComparison.OrdinalIgnoreCase) && (int.TryParse(words[1], out _) || words[1].Contains('/'))) { await DiscoverGet(words[1], words.Length > 2 ? words[2] : ""); return; }
-            if (words.Length > 0 && words[0].Equals("compare", StringComparison.OrdinalIgnoreCase))
-            {
-                if (words.Length is < 3 or > 4) throw new ArgumentException("Use /discover compare NUMBER NUMBER, with up to three.");
-                await ReadDiscoverPc(); if (discoverDay == null) await ReadDiscoverDay(); var models = new List<DiscoverModel>(); foreach (var word in words[1..]) if (await Listed(word) is { } m && models.All(x => x.Id != m.Id)) models.Add(m);
-                if (models.Count > 1) PrintCompare(models); else Term.Line(Term.Paint(Term.Yellow, "  Name two different models to compare.")); return;
-            }
             await ReadDiscoverPc();
             if (words.Length == 1 && int.TryParse(words[0], out _)) { if (await Listed(words[0]) is { } one) PrintDetails(one); return; }
             await ReadDiscoverDay();
@@ -299,7 +293,7 @@ internal sealed partial class Interactive
         if (most > matches.Length) { Term.Line(); Term.Line(Dim($"  {most - matches.Length} more match. Add a word to narrow them.")); }
         if (close.Length > 0) Term.Line();
         for (int i = 0; i < close.Length; i++) Term.Line((i == 0 ? "  Close: " : "         ") + Term.Paint(Term.Accent, Right((matches.Length + i + 1).ToString(CultureInfo.InvariantCulture), 2)) + "  " + titles[close[i].Model.Id] + Dim("  " + Cut(close[i].Miss, Math.Max(10, Term.Width - 16 - Columns(titles[close[i].Model.Id])))));
-        Hints("", all.Length > 2 ? "/discover compare 1 3" : all.Length == 2 ? "/discover compare 1 2" : "/discover");
+        Hints("", "/discover");
     }
     void PrintDetails(DiscoverModel m)
     {
@@ -320,16 +314,6 @@ internal sealed partial class Interactive
             Term.Line("  " + Term.Paint(Term.Accent, "/discover get " + which) + Dim(" downloads the best build, ") + Term.Paint(Term.Accent, "/discover get " + which + " " + Plain(Discover.BuildName(steps.Length > 0 ? steps[^1].Variant : best)).ToLowerInvariant()) + Dim(" picks one"));
         }
     }
-    string TestedHere(DiscoverModel m) => FileHere(m) is { } f && RecordOf(f)?.Jobs.Test is { } t ? ModelsPage.TestRow(t) is var r && r.Tests.Length > 0 ? r.Tests : r.Finished : "";
-    List<string> CompareLines(IReadOnlyList<DiscoverModel> models, int width)
-    {
-        var hits = models.Select(m => new DiscoverHit(m, FitHere(m))).ToArray(); var titles = Discover.Titles(models.Select(m => m.Id)); int each = Math.Min(34, (width - 18) / Math.Max(1, hits.Length));
-        var lines = new List<string> { new string(' ', 18) + string.Concat(hits.Select(h => Fill(Term.Paint(Term.Bold, Cut(titles[h.Model.Id], each - 2)), each))), new string(' ', 18) + string.Concat(hits.Select(h => Fill(Dim(Cut(MakerName(h.Model.Maker) + (h.Fit.Variant != null ? ", " + SizeWord(h.Fit) : ""), each - 2)), each))), "" };
-        foreach (var row in Discover.Compare(hits, discoverDay, TestedHere))
-            lines.Add(Fill(Dim(Cut(Plain(row.Name), 16)), 18) + string.Concat(row.Cells.Select((c, i) => Fill(Term.Paint(i == row.Best ? Term.Green + Term.Bold : "", Cut(Plain(c), each - 2)), each))));
-        return lines;
-    }
-    void PrintCompare(IReadOnlyList<DiscoverModel> models) { Term.Line(); foreach (var line in CompareLines(models, Term.Width - 4)) Term.Line(("  " + line).TrimEnd()); }
 
     // ---- getting one ---------------------------------------------------------------------------------------------------------
 

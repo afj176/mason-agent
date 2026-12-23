@@ -21,7 +21,7 @@ public sealed partial class MainWindow
         if (discoverAt.Step is DiscoverStep.Home or DiscoverStep.Search) return discoverSearchHead ??= SearchBox();
         string back = discoverBack.TryPeek(out var last) ? last.Spot.Step switch
         {
-            DiscoverStep.Model => ModelOf(last.Spot.Id) is { } m ? Discover.Title(m.Id) : "Discover", DiscoverStep.Compare => "Compare", DiscoverStep.Made => MadeTitle(last.Spot.Kind), _ => "Discover"
+            DiscoverStep.Model => ModelOf(last.Spot.Id) is { } m ? Discover.Title(m.Id) : "Discover", DiscoverStep.Made => MadeTitle(last.Spot.Kind), _ => "Discover"
         } : "Discover";
         var link = new HyperlinkButton { Content = Across(8, Sign("\uE76B", 11, Ink.Accent), Txt(back, 13, Ink.Accent, strong: true)), Padding = new Thickness(6, 3, 8, 3), Margin = new Thickness(-6, 0, 0, 0), MinHeight = 0 };
         link.Click += (_, _) => GoBack(); Accessible(link, "Back to " + back); return link;
@@ -72,7 +72,7 @@ public sealed partial class MainWindow
     FrameworkElement DiscoverPage()
     {
         FreshenHead();
-        return discoverAt.Step switch { DiscoverStep.Search => SearchPage(), DiscoverStep.Model => ModelPage(discoverAt.Id), DiscoverStep.Compare => ComparePage(discoverAt.Ids ?? []), DiscoverStep.Made => MadePage(discoverAt), _ => DayPage() };
+        return discoverAt.Step switch { DiscoverStep.Search => SearchPage(), DiscoverStep.Model => ModelPage(discoverAt.Id), DiscoverStep.Made => MadePage(discoverAt), _ => DayPage() };
     }
 
     // ---- small parts -------------------------------------------------------------------------------------------------------
@@ -139,11 +139,6 @@ public sealed partial class MainWindow
     }
     static string Made(DiscoverModel m, bool tunes) => string.Join(", ", new[] { m.Builds > 0 ? $"{m.Builds:N0} {(m.Builds == 1 ? "build" : "builds")}" : "", tunes && m.FineTunes > 0 ? $"{m.FineTunes:N0} {(m.FineTunes == 1 ? "fine-tune" : "fine-tunes")}" : "" }.Where(x => x.Length > 0));
     void OpenModelOf(DiscoverModel m) => GoTo(new(DiscoverStep.Model, m.Id));
-    void CompareWith(DiscoverModel m)
-    {
-        var other = ModelInUseHere() is { } used && used.Id != m.Id ? used : DayHits().Where(h => h.Fit.Wholly && h.Model.Id != m.Id).OrderByDescending(h => h.Model.Trending).Select(h => h.Model).FirstOrDefault();
-        GoTo(new(DiscoverStep.Compare, Ids: other == null ? [m.Id] : [m.Id, other.Id]));
-    }
 
     // ---- the page of the day -------------------------------------------------------------------------------------------------
 
@@ -202,7 +197,7 @@ public sealed partial class MainWindow
         var about = Down(2, Display(name(h), wide ? 30 : 24), Txt(AboutLine(m, released: true), 13, Ink.Muted)); AutomationProperties.SetHeadingLevel(about.Children[0], Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
         var facts = Down(7); foreach (var fact in Discover.Facts(h, day, all)) facts.Children.Add(Columns("auto *", 11, Sign("\uE73E", 13, Ink.Good), Prose(fact)));
         var buttons = new WrapRow { Spacing = 10, LineSpacing = 8 }; if (GetOrUse(m, h.Fit, true, 36) is { } get) buttons.Children.Add(get);
-        buttons.Children.Add(Bold("See details", () => OpenModelOf(m), height: 36)); buttons.Children.Add(Bold("Compare", () => CompareWith(m), height: 36));
+        buttons.Children.Add(Bold("See details", () => OpenModelOf(m), height: 36));
         var words = Down(15, Txt("Trending now, and it fits", 13, Ink.Accent, strong: true), Columns("auto *", 15, Logo(m.Maker, wide ? 52 : 44), about)); if (m.Words.Length > 0) { var said = Prose(m.Words, 14, 3); said.MaxWidth = 580; said.HorizontalAlignment = HorizontalAlignment.Left; words.Children.Add(said); }
         words.Children.Add(facts); words.Children.Add(buttons);
         var dots = Across(3); dots.HorizontalAlignment = HorizontalAlignment.Center;
@@ -235,7 +230,7 @@ public sealed partial class MainWindow
             var row = wide ? Columns("auto 5* 8* 40 90", 12, Logo(h.Model.Maker, 28), Txt(name(h), 13, strong: true), Meter(own / most, Ink.Accent, 11), number, fit) : Columns("auto * auto", 12, Logo(h.Model.Maker, 28), Txt(name(h), 13, strong: true), number);
             list.Children.Add(Row(row, $"{name(h)}. {score} {Discover.ScoreText(own)}. {h.Fit.Line.Text}", () => OpenModelOf(h.Model), 40));
         }
-        return Panel(Down(12, Columns("* auto", 12, Section("Best at coding that fits here"), Txt(score + " score", 12, Ink.Muted)), list, Prose("Scores come from each maker, for the full-size model. Smaller builds can score lower. Run Mason’s coding test to see your own.", 12, ink: Ink.Muted)), new Thickness(22, 19, 22, 18));
+        return Panel(Down(12, Columns("* auto", 12, Section("Best at coding that fits here"), Txt(score + " score", 12, Ink.Muted)), list, Prose("Scores come from each maker, for the full-size model. Smaller builds can score lower.", 12, ink: Ink.Muted)), new Thickness(22, 19, 22, 18));
     }
     Border SmallCard(DiscoverHit[] hits, Func<DiscoverHit, string> name)
     {
@@ -305,7 +300,7 @@ public sealed partial class MainWindow
         if (matches.Length > 0 && matches[0].Model.Id == m.Id && Discover.WhyFirst(h, matches, discoverAsk, discoverOrder, discoverDay, now) is { Length: > 0 } why) body.Children.Add(Down(4, Heading2("Why it’s first"), Prose(why)));
         else if (h.Miss.Length > 0) body.Children.Add(Down(4, Heading2("Why it’s only close"), Prose(h.Miss + ".")));
         var buttons = new WrapRow { Spacing = 10, LineSpacing = 8 }; buttons.Children.Add(Bold("See details", () => OpenModelOf(m), height: 36));
-        var used = ModelInUseHere(); buttons.Children.Add(Bold(used != null && used.Id != m.Id ? "Compare with " + Discover.Title(used.Id) : "Compare", () => CompareWith(m), height: 36)); body.Children.Add(buttons);
+        body.Children.Add(buttons);
         return Panel(body, new Thickness(22, 21, 22, 21));
     }
 }

@@ -349,34 +349,6 @@ std::vector<std::pair<std::string, std::vector<DiscoverTerminal::Row>>> Discover
     return found;
 }
 
-std::vector<std::string> DiscoverTerminal::compare_lines(const std::vector<Model>& models, int width) {
-    std::vector<Hit> hits;
-    std::vector<std::string> ids;
-    for (const Model& model : models) {
-        hits.push_back({model, fit_here(model)});
-        ids.push_back(model.id);
-    }
-    const auto names = discover::titles(ids);
-    const int each = std::min(34, (width - 18) / std::max(1, static_cast<int>(hits.size())));
-    std::string top(18, ' '), under(18, ' ');
-    for (const Hit& hit : hits) {
-        top += fill(bold(cut(plain(names.at(hit.model.id)), each - 2)), each);
-        under += fill(dim(cut(maker_name(hit.model.maker()) + (hit.fit.build ? ", " + size_word(hit.fit) : ""), each - 2)), each);
-    }
-    std::vector<std::string> lines{top, under, ""};
-    const auto tested = [&](const Model& model) -> std::string {
-        const LocalModel* file = file_here(model, fit_here(model));
-        const auto test = file ? models_view::load_test(mason::abilities::key_of_file(file->path), host_.home) : std::nullopt;
-        return !test ? "" : test->needs_retest() ? "Test again" : models_view::test_tests(*test);
-    };
-    for (const discover::CompareRow& row : discover::compare(hits, day_ ? &*day_ : nullptr, tested)) {
-        std::string line = fill(dim(cut(plain(row.name), 16)), 18);
-        for (size_t i = 0; i < row.cells.size(); i++) line += fill(paint(static_cast<int>(i) == row.best ? std::string(term::green) + term::bold : "", cut(plain(row.cells[i]), each - 2)), each);
-        lines.push_back(line);
-    }
-    return lines;
-}
-
 // ---- the command ---------------------------------------------------------------------------------------------------
 
 bool DiscoverTerminal::command(const std::string& text, bool prints) {
@@ -385,20 +357,6 @@ bool DiscoverTerminal::command(const std::string& text, bool prints) {
     const std::vector<std::string> words = split(rest, ' ', false);
     const std::string verb = words.empty() ? "" : to_lower(words[0]);
     if (verb == "get" && (words.size() == 2 || words.size() == 3) && (number(words[1]) || words[1].find('/') != std::string::npos)) return get(words[1], words.size() > 2 ? words[2] : "");
-    if (verb == "compare") {
-        if (words.size() < 3 || words.size() > 4) throw Error(prints ? "Use mason discover compare OWNER/NAME OWNER/NAME, with up to three." : "Use /discover compare NUMBER NUMBER, with up to three.");
-        read_pc();
-        if (!day_) read_day();
-        std::vector<Model> models;
-        for (size_t i = 1; i < words.size(); i++) {
-            const auto model = listed(words[i]);
-            if (!model) return false;
-            if (std::none_of(models.begin(), models.end(), [&](const Model& other) { return other.id == model->id; })) models.push_back(*model);
-        }
-        if (models.size() < 2) throw Error("Name two different models to compare.");
-        print_compare(models);
-        return true;
-    }
     read_pc();
     const auto details = [&](const std::string& word) {
         const auto model = listed(word);
@@ -520,7 +478,7 @@ bool DiscoverTerminal::print_search(const discover::Ask& ask) {
     for (size_t i = 0; i < close.size(); i++) {
         term::line((i == 0 ? "  Close: " : "         ") + accent(term::left_pad(std::to_string(matches.size() + i + 1), 2)) + "  " + named(close[i]) + dim("  " + cut(plain(close[i].miss), std::max(10, term::width() - 16 - term::columns(named(close[i]))))));
     }
-    hints("", ids.size() > 2 ? "/discover compare 1 3" : ids.size() == 2 ? "/discover compare 1 2" : "/discover");
+    hints("", "/discover");
     return !ids.empty() || problem.empty();
 }
 
@@ -569,11 +527,6 @@ void DiscoverTerminal::print_details(const Model& model) {
     while (at < list_.size() && list_[at].id != model.id) at++;
     const std::string which = at < list_.size() && !prints_ ? std::to_string(at + 1) : plain(model.id), get = (prints_ ? "mason discover get " : "/discover get ") + which;
     term::line("  " + accent(get) + dim(" downloads the best build, ") + accent(get + " " + to_lower(plain(discover::build_name(steps.empty() ? *fit.build : steps.back().second)))) + dim(" picks one"));
-}
-
-void DiscoverTerminal::print_compare(const std::vector<Model>& models) {
-    term::line();
-    for (const std::string& line : compare_lines(models, term::width() - 4)) term::line("  " + line);
 }
 
 // ---- getting one ---------------------------------------------------------------------------------------------------
@@ -751,8 +704,7 @@ void DiscoverTerminal::announce() {
 // ---- mason discover, full screen -----------------------------------------------------------------------------------
 
 /// The day's lists or a search on the left, the model under the cursor on the right. Enter opens a model with all its
-/// builds, c puts models side by side, g downloads. One loop draws and reads keys; what is read from Hugging Face arrives
-/// as work for that loop.
+/// builds, g downloads. One loop draws and reads keys; what is read from Hugging Face arrives as work for that loop.
 class DiscoverTerminal::Browser {
 public:
     explicit Browser(DiscoverTerminal& all) : all_(all) {}
@@ -783,7 +735,6 @@ private:
     std::string open_, chosen_, typed_, note_, problem_, last_, job_, job_name_;
     bool typing_ = false, quit_ = false, leaving_ = false, reading_ = false;
     int build_ = -1, right_ = 0, order_ = 0, frame_ = 0;
-    std::vector<std::string> marks_;
     discover::Ask ask_;
     std::optional<std::vector<Model>> found_;
     CancelToken asking_;
@@ -819,7 +770,6 @@ private:
     void back();
     void typed();
     void get(const Model& model, const HubBuild* build);
-    void mark(const Model& model);
     std::vector<Line> rows();
     std::string key_of(size_t at) const { return std::to_string(at) + "|" + (rows_[at].all ? "all" : rows_[at].hit->model.id); }
     int at() const;
@@ -946,9 +896,6 @@ void DiscoverTerminal::Browser::go(Sight to, const std::string& id) {
     build_ = -1;
     right_ = 0;
     if (to == Sight::Model) read_model(id);
-    if (to == Sight::Compare) {
-        for (const std::string& mark : marks_) read_model(mark);
-    }
 }
 
 void DiscoverTerminal::Browser::back() {
@@ -1005,19 +952,6 @@ void DiscoverTerminal::Browser::get(const Model& model, const HubBuild* build) {
     job_ = got.job;
     job_name_ = title(model.id);
     note_.clear();
-}
-
-void DiscoverTerminal::Browser::mark(const Model& model) {
-    if (sight_ == Sight::Compare) return;
-    if (const auto was = std::find(marks_.begin(), marks_.end(), model.id); was != marks_.end()) {
-        marks_.erase(was);
-        note_ = title(model.id) + " is out of the comparison.";
-        return;
-    }
-    marks_.push_back(model.id);
-    if (marks_.size() > 3) marks_.erase(marks_.begin());
-    if (marks_.size() > 1) go(Sight::Compare);
-    else note_ = title(model.id) + " is picked. Press c on another to compare them.";
 }
 
 // ---- what is on the left ----
@@ -1082,7 +1016,6 @@ int DiscoverTerminal::Browser::at() const {
 
 std::optional<discover::Model> DiscoverTerminal::Browser::current() const {
     if (sight_ == Sight::Model) return model_of(open_);
-    if (sight_ == Sight::Compare) return std::nullopt;
     const int row = at();
     return row >= 0 && rows_[static_cast<size_t>(row)].hit ? std::optional<Model>(rows_[static_cast<size_t>(row)].hit->model) : std::nullopt;
 }
@@ -1222,7 +1155,7 @@ std::vector<std::string> DiscoverTerminal::Browser::left(int width, int height) 
             continue;
         }
         if (first < 0) first = i;
-        const std::string mark = i == cursor ? "› " : row.hit && std::find(marks_.begin(), marks_.end(), row.hit->model.id) != marks_.end() ? "+ " : "  ";
+        const std::string mark = i == cursor ? "› " : "  ";
         const std::string line = row.all ? mark + dim(row.text) : mark + fill(cut(row.text, name), name) + " " + dim(term::right_align(row.size, 8)) + "  " + row.word;
         lines.push_back(i == cursor ? paint(term::selected, fill(term::bare(line), width)) : line);
     }
@@ -1259,14 +1192,7 @@ void DiscoverTerminal::Browser::draw(int width, int height) {
     page.push_back("");
     const int body = height - static_cast<int>(page.size()) - 3;
     std::optional<Model> model;
-    if (sight_ == Sight::Compare) {
-        std::vector<Model> models;
-        for (const std::string& id : marks_) {
-            if (auto one = model_of(id)) models.push_back(*one);
-        }
-        const std::vector<std::string> table = models.size() < 2 ? std::vector<std::string>{spinner() + " Reading on Hugging Face"} : all_.compare_lines(models, inner);
-        for (int i = 0; i < body; i++) edge(i < static_cast<int>(table.size()) ? table[static_cast<size_t>(i)] : "");
-    } else if (sight_ == Sight::Home && !all_.day_) {
+    if (sight_ == Sight::Home && !all_.day_) {
         for (int i = 0; i < body; i++) edge(i != 1 ? "" : reading_ ? "Reading what’s new on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again.");
     } else {
         const int wide = std::clamp(inner * 48 / 100, 38, 62), side = inner - wide - 5;
@@ -1289,13 +1215,12 @@ void DiscoverTerminal::Browser::draw(int width, int height) {
     edge(!note_.empty() ? note_ : going ? fill("Getting " + cut(job_name_, 24), 34) + job_bar(*going, std::clamp(inner - 90, 10, 34)) : "");
     std::vector<std::string> keys;
     if (typing_) keys = {hint("enter", "search"), hint("esc", "stop typing"), dim("reads images under 20 GB, new coding models, a name or a link")};
-    else if (sight_ == Sight::Compare) keys = {hint("x", "start over"), hint("/", "search"), hint("esc", "back")};
     else if (sight_ == Sight::Model) {
-        keys = {hint("↑↓", "build"), hint("g", "get"), hint("c", "compare"), hint("o", "open its page")};
+        keys = {hint("↑↓", "build"), hint("g", "get"), hint("o", "open its page")};
         if (!alike_.empty()) keys.push_back(hint(alike_.size() == 1 ? "1" : "1–" + std::to_string(alike_.size()), "like this"));
         keys.push_back(hint("esc", "back"));
     } else {
-        keys = {hint("↑↓", "move"), hint("enter", "details"), hint("g", "get"), hint("c", "compare"), hint("/", "search")};
+        keys = {hint("↑↓", "move"), hint("enter", "details"), hint("g", "get"), hint("/", "search")};
         if (sight_ == Sight::Search) keys.push_back(hint("s", "sort"));
         keys.push_back(hint("esc", sight_ == Sight::Home ? "leave" : "back"));
     }
@@ -1368,7 +1293,6 @@ void DiscoverTerminal::Browser::press(int key) {
         case term::kDown:
         case term::kHome:
         case term::kEnd: {
-            if (sight_ == Sight::Compare) return;
             if (sight_ == Sight::Model) {
                 if (!builds_.empty()) build_ = step(build_, static_cast<int>(builds_.size()));
                 return;
@@ -1385,7 +1309,7 @@ void DiscoverTerminal::Browser::press(int key) {
         }
         case term::kEnter:
         case term::kRight: {
-            if (sight_ == Sight::Model || sight_ == Sight::Compare) return;
+            if (sight_ == Sight::Model) return;
             const int row = at();
             if (row >= 0 && rows_[static_cast<size_t>(row)].all) {
                 back_ = {{Sight::Home, "", chosen_}};
@@ -1416,15 +1340,6 @@ void DiscoverTerminal::Browser::press(int key) {
             get(*model, fit.here.empty() && fit.build ? &*fit.build : nullptr);
             break;
         }
-        case 'c':
-            if (model) mark(*model);
-            break;
-        case 'x':
-            if (sight_ == Sight::Compare) {
-                marks_.clear();
-                back();
-            }
-            break;
         case 's':
             if (sight_ == Sight::Search) {
                 order_ = (order_ + 1) % static_cast<int>(std::size(kOrders));

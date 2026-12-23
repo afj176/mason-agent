@@ -90,7 +90,7 @@ def exercise(binary, server, mode, models, expected, *, after_first=None, resume
 
 
 def exercise_models(binary, server):
-    """Paging and selection must work offline without loading a model or sending a prompt."""
+    """Paging and folders must work offline without loading a model or sending a prompt."""
     with tempfile.TemporaryDirectory() as tmp:
         if os.name == "nt":
             tmp = Path(tmp).resolve()  # GitHub's runner has a short name (RUNNER~1) here; mason prints the long one
@@ -110,8 +110,7 @@ def exercise_models(binary, server):
         destination.mkdir()
         sentinel = extra / "keep.txt"
         sentinel.write_text("keep")
-        commands = ["/models", "/models library --page 2", "/roles", "/models tests --page 2",
-                    "/models tests --page 0", "/models test Qwen2.5-Coder-Workspace",
+        commands = ["/models", "/models library --page 2", "/roles", "/models library --page 0",
                     f"/models folders add {extra}", "/models folders common off",
                     f"/models folders remove {extra}", f"/models folders downloads {destination}",
                     "/models folders common on", "/models folders", "/exit"]
@@ -121,9 +120,9 @@ def exercise_models(binary, server):
                                 env=dict(os.environ, MASON_DATA_HOME=str(profile)), timeout=40,
                                 capture_output=True, encoding="utf-8", errors="replace")
         output = result.stdout + result.stderr
-        if (result.returncode or server.requests or output.count("Page 2 of") < 2
-                or "Page 1 of" not in output or "Use --page NUMBER" not in output or "Multiple matches" not in output):
-            raise AssertionError(f"Unexpected model selection or paging result\n{output[-2800:]}")
+        if (result.returncode or server.requests or "Page 2 of" not in output
+                or "Page 1 of" not in output or "Use --page NUMBER" not in output):
+            raise AssertionError(f"Unexpected paging result\n{output[-2800:]}")
         final = output.rsplit("Common folders on", 1)[-1]
         if ("Common folders off" not in output or "Common folders on" not in output
                 or str(extra) not in output or str(extra) in final or str(destination) not in final
@@ -132,7 +131,7 @@ def exercise_models(binary, server):
         if "Mason uses one model" not in output:
             raise AssertionError(f"/roles must point to /model\n{output[-2000:]}")
         print("PASS Library folder changes, common folders and download destination")
-        print("PASS Models workspace, paged library and scores, invalid page and ambiguous selection")
+        print("PASS Models workspace, paged library and invalid page")
 
 
 def main(binary):

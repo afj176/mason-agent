@@ -990,7 +990,7 @@ std::string numbers(const Model& model) {
     return count(model.downloads) + (model.downloads == 1 ? " download" : " downloads") + (model.builds > 0 ? ", " + whole(model.builds) + (model.builds == 1 ? " build" : " builds") : "");
 }
 
-// ---- a model, compare and the title bar -----------------------------------------------------------------------------
+// ---- a model and the title bar ---------------------------------------------------------------------------------------
 
 std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector<Hit>& day, const Day& list) {
     std::vector<std::pair<Hit, std::string>> found;
@@ -1015,61 +1015,6 @@ std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector
         if (found.size() == 3) break;
     }
     return found;
-}
-
-std::vector<CompareRow> compare(const std::vector<Hit>& models, const Day* day, const std::function<std::string(const Model&)>& tested) {
-    using Values = std::vector<std::optional<double>>;
-    std::vector<CompareRow> rows;
-    const auto add = [&](const std::string& name, const std::function<std::string(const Hit&)>& cell) {
-        CompareRow row{name, {}};
-        for (const Hit& hit : models) row.cells.push_back(cell(hit));
-        rows.push_back(row);
-    };
-    const auto numbers = [&](const std::string& name, const Values& values, const std::function<std::string(double)>& say, const std::string& none) {
-        CompareRow row{name, {}};
-        std::optional<double> most;
-        for (const auto& value : values) {
-            row.cells.push_back(value ? say(*value) : none);
-            if (value && (!most || *value > *most)) most = value;
-        }
-        // The best is marked when at least two have one, and only one is the best.
-        if (std::count_if(values.begin(), values.end(), [](const auto& value) { return value.has_value(); }) > 1 && std::count(values.begin(), values.end(), most) == 1)
-            row.best = static_cast<int>(std::find(values.begin(), values.end(), most) - values.begin());
-        rows.push_back(row);
-    };
-    const auto values = [&](const std::function<std::optional<double>(const Hit&)>& value) {
-        Values list;
-        for (const Hit& hit : models) list.push_back(value(hit));
-        return list;
-    };
-    numbers("Context here", values([](const Hit& hit) { return hit.fit.wholly() ? std::optional<double>(hit.fit.room) : std::nullopt; }), [](double n) { return context_label(static_cast<int>(n)); }, "Doesn’t fit wholly");
-    add("Where it runs", [](const Hit& hit) {
-        Fit plain = hit.fit;
-        plain.here.clear();
-        return hit.fit.wholly() ? hit.fit.processor ? "On the processor" : "All on graphics" : hit.fit.place == Place::Split ? "Part in system memory" : plain.line().text;
-    });
-    const std::string coding = day ? day->coding_key : "";
-    std::map<std::string, int> counts;
-    std::map<std::string, Score> one_of;
-    for (const Hit& hit : models) {
-        for (const Score& own : shown(hit.model, coding, 20)) counts[own.key()]++, one_of.try_emplace(own.key(), own);
-    }
-    std::vector<std::string> keys;
-    for (const auto& [key, times] : counts) keys.push_back(key);
-    std::stable_sort(keys.begin(), keys.end(), [&](const std::string& a, const std::string& b) { return std::tuple(a == coding, counts[a]) > std::tuple(b == coding, counts[b]); });
-    if (keys.size() > 3) keys.resize(3);
-    for (const std::string& key : keys) {
-        numbers(score_name(one_of.at(key), day), values([&](const Hit& hit) { const Score* own = score(hit.model, key); return own ? std::optional(own->value) : std::nullopt; }), score_text, "Not reported");
-    }
-    add("Reads images", [](const Hit& hit) { return hit.model.images ? *hit.model.images ? "Yes" : "No" : "Not stated"; });
-    add("Longest context", [](const Hit& hit) { return hit.model.context > 0 ? context_label(static_cast<int>(std::min<int64_t>(std::numeric_limits<int>::max(), hit.model.context))) : "Not stated"; });
-    add("Licence", [](const Hit& hit) { return licence(hit.model.license); });
-    numbers("Downloads", values([](const Hit& hit) { return std::optional<double>(static_cast<double>(hit.model.downloads)); }), [](double n) { return count(static_cast<int64_t>(n)); }, "Not stated");
-    add("Your coding test", [&](const Hit& hit) {
-        const std::string said = tested ? tested(hit.model) : "";
-        return said.empty() ? "Not tried" : said;
-    });
-    return rows;
 }
 
 std::optional<Hit> new_and_fits(const std::vector<Hit>& day, const std::string& key, const Model* in_use, const std::set<std::string>& put_away, std::time_t now) {

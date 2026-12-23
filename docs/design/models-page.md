@@ -79,6 +79,15 @@ One column, 880 wide, centred. A single card, top to bottom:
 | Another model in use | Load alongside, **Switch to this model** |
 | Loaded, not in use | Unload, **Use this model** |
 
+**Test speed** asks the model in use for one short reply, the same request on every platform, and keeps the speed its
+server reports with the model's record (`model-records.json`, `models[key].speed`: `tokensPerSecond` and `at`). The
+last reply of every coding run is kept the same way. Only the server's own timing of the writing counts: a server that
+gives none leaves the record as it was, and Test speed then says "It answered, but didn't say how fast."
+
+The card shows the speed beside the state, "Ready · 131 tok/s", and "Ready · testing speed" while the test runs. Files
+and the terminal show the same number, and it is still there after a restart. Nothing else on the page changes while
+the test runs, and the model in use is never swapped for it.
+
 Below the card, two live panels: **Files** and **Engine**, described next.
 
 The dropdown lists every model on the computer with the context that fits and its size. Its box filters that list and
@@ -207,8 +216,8 @@ the check decides what stays. A model whose parts, sizes and times are the same 
 terminal; an image reader that was added beside it counts as a change. Folders that are no longer chosen are left out.
 
 On the right, downloads in progress with Pause and Cancel, then every file: Model, Reads images (Yes, No or Doesn't say),
-Context that fits, Coding test and Size. The row menu holds Run coding test, Details, Show in folder and Delete. Files
-Mason can't run stay in the list and say why. Vision files that load with a model are counted in one line
+Context that fits, Speed and Size. Speed is the one measured here, or "Not measured". The row menu holds Details, Show in
+folder and Delete. Files Mason can't run stay in the list and say why. Vision files that load with a model are counted in one line
 under the table.
 
 ## Thinking
@@ -247,8 +256,6 @@ model the card offers **Open Models**. It is asked once per session.
 | `/models folders common on` or `off` | Look in the usual places or not |
 | `/models folders downloads PATH` | Where new downloads go |
 | `/models picks [smallest] [--page N]` | Five suggested downloads at a time |
-| `/models tests [--page N]` | Coding test results |
-| `/models test [NUMBER or NAME]` | Run the [coding test](../../shared/model-test/README.md) |
 | `/models search TEXT` | Find other builds |
 | `/discover [TEXT]` or `mason discover` | [Discover](discover.md): what is new and fits, and search in plain words |
 | `/models connections` | Show local servers |

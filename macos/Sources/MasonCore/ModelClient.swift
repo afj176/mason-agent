@@ -17,6 +17,9 @@ public struct ModelReply {
     public var finishReason: String?
     /// How many tokens the model wrote, when the server reports it.
     public var completionTokens: Int?
+    /// How fast it wrote, as the server itself timed it (llama.cpp's `timings.predicted_per_second`); nil when the
+    /// server does not say. The same figure Windows and Linux read.
+    public var tokensPerSecond: Double?
     /// What the model thought before answering: `reasoning_content`, or `<think>` text taken out of the answer.
     public var reasoning = ""
 }
@@ -158,6 +161,9 @@ public struct StreamAssembler {
         if let usage = object["usage"] as? [String: Any] {
             if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
+        }
+        if let timings = object["timings"] as? [String: Any], let rate = timings["predicted_per_second"] as? Double, rate.isFinite, rate > 0 {
+            reply.tokensPerSecond = rate
         }
         guard let choice = (object["choices"] as? [[String: Any]])?.first else { return [] }
         if let finish = choice["finish_reason"] as? String { reply.finishReason = finish; ended = true }

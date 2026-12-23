@@ -1,8 +1,8 @@
 import SwiftUI
 import MasonCore
 
-// Discover on the Models page (docs/design/discover.md, sections 6 and 7): the page of the day and the search. A model,
-// what was made from it and compare are in DiscoverModelPage.swift; the state is DiscoverState.
+// Discover on the Models page (docs/design/discover.md, sections 6 and 7): the page of the day and the search. A model
+// and what was made from it are in DiscoverModelPage.swift; the state is DiscoverState.
 
 struct DiscoverRoot: View {
     @EnvironmentObject var model: AppModel
@@ -58,7 +58,6 @@ struct DiscoverRoot: View {
         switch state.trail.behind.last ?? .home {
         case .home, .search: return DiscoverWords.tab
         case .model(let id): return Discover.title(model.discoverModel(id)?.id ?? id)
-        case .compare: return "Compare"
         case .made(_, let kind): return DiscoverKind.of(kind).title
         }
     }
@@ -78,7 +77,6 @@ struct DiscoverRoot: View {
         switch state.trail.at {
         case .home, .search: EmptyView()
         case .model(let id): DiscoverModelPage(page: page, state: state, id: id, room: DiscoverRoom(width))
-        case .compare(let ids): DiscoverComparePage(page: page, state: state, ids: ids, room: DiscoverRoom(width), width: width)
         case .made(let id, let kind): DiscoverMadePage(state: state, id: id, kind: DiscoverKind.of(kind))
         }
     }
@@ -292,7 +290,6 @@ struct SpotlightCard: View {
             WrapRow(spacing: 10) {
                 DiscoverGetButton(page: page, m: hit.model, fit: hit.fit, primary: true, height: 36)
                 Button("See details") { model.go(.model(hit.id)) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
-                Button("Compare") { model.compareWith(hit.model) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
             }
         }
     }
@@ -588,7 +585,7 @@ struct DiscoverPreview: View {
     }
 
     var body: some View {
-        let m = hit.model, fit = model.pickedFit(m, ask: state.search.ask), used = model.discoverInUse
+        let m = hit.model, fit = model.pickedFit(m, ask: state.search.ask)
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 13) {
                 MakerLogo(state: state, maker: m.maker, size: 46)
@@ -609,10 +606,7 @@ struct DiscoverPreview: View {
                     DiscoverProse(text: why.text)
                 }
             }
-            WrapRow(spacing: 10) {
-                Button("See details") { model.go(.model(m.id)) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
-                Button(used == nil || used?.id == m.id ? "Compare" : "Compare with " + Discover.title(used?.id ?? "")) { model.compareWith(m) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
-            }
+            Button("See details") { model.go(.model(m.id)) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
         }
         .padding(.horizontal, 22).padding(.vertical, 21)
         .modelsCard()

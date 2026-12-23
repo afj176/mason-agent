@@ -23,7 +23,6 @@ public sealed partial class MainWindow
     readonly ContentControl modelsWhole = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
     ScrollViewer? modelsScroll; FrameworkElement? modelsTop;
     string modelsSeen = "", modelsPlace = ""; bool modelsQueued;
-    readonly Dictionary<string, double> measuredSpeed = new(StringComparer.OrdinalIgnoreCase);
     string? testingSpeed;
     readonly Dictionary<string, ImageSource> cardPoses = [];
 
@@ -41,7 +40,7 @@ public sealed partial class MainWindow
         ModelsChanged += () =>
         {
             if (modelsQueued) return; modelsQueued = true;
-            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); RunWaitingTest(); })) modelsQueued = false;
+            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
         };
         modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(() => ModelsChanged?.Invoke());
         modelInUse.Changed += () => { cardPath = null; };
@@ -173,7 +172,6 @@ public sealed partial class MainWindow
     {
         var page = Down(14);
         var model = CardModel(); page.Children.Add(model != null ? Card(model) : NoModelCard());
-        if (TestStrip() is { } test) page.Children.Add(test);
         page.Children.Add(ModelPanelsRow(model));
         return page;
     }
@@ -245,7 +243,7 @@ public sealed partial class MainWindow
                 SizeLine(ModelsCard.MemoryLine(setup, need, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view))));
         lines.Margin = new Thickness(0, 4, 0, 0);
         var buttons = Down(8); buttons.Width = 200; buttons.VerticalAlignment = VerticalAlignment.Bottom;
-        bool busy = modelLoad != null || testRunning != null || live != null && unloading.Contains(live.Id);
+        bool busy = modelLoad != null || live != null && unloading.Contains(live.Id);
         if (loading) { var wait = Act("Loading…", () => { }, true, 34); wait.IsEnabled = false; buttons.Children.Add(Wide(wait)); }
         if (hub != null) buttons.Children.Add(HubGet(hub, !tooBig));
         else foreach (var (text, main) in ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
@@ -363,8 +361,7 @@ public sealed partial class MainWindow
         var mark = state switch { ModelCardState.Loading => Ink.Accent, ModelCardState.InUse or ModelCardState.Changed => Ink.Good, _ => Ink.Faint };
         string line = HubOf(m) is { } hub ? "On Hugging Face · " + hub.Listed.Publisher : reason != null ? "Can’t run here" : ModelsCard.StateLine(state, others);
         if (state == ModelCardState.Loading && modelServing.Starting?.Percent is { } percent) line += $" · {percent}%";
-        if (state is ModelCardState.InUse or ModelCardState.Changed && testingSpeed == m.Path) line += " · testing speed";
-        else if (state is ModelCardState.InUse or ModelCardState.Changed && measuredSpeed.TryGetValue(m.Path, out var speed)) line += $" · {speed:0} tokens a second";
+        if (state is ModelCardState.InUse or ModelCardState.Changed) line += ModelRecords.SpeedMark(testingSpeed == m.Path, RecordOf(m));
         var told = Txt(line, 12, mark, strong: true); AutomationProperties.SetLiveSetting(told, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
 
         var title = Txt(name, 24, strong: true); title.FontFamily = DisplayFont; title.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
@@ -486,10 +483,17 @@ public sealed partial class MainWindow
         {
             using var request = modelServing.Hold(live.Profile.Id);
             using var client = new LocalAiClient(); using var ct = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            var result = await client.StreamChat(live.Profile, aiSessionKeys.GetValueOrDefault(live.Profile.Id, ""), [new AiMessage("user", "Write three short sentences about building a web page.")], 160, _ => { }, ct.Token);
-            if (result.GenerationTokensPerSecond is { } speed) measuredSpeed[live.Model.Path] = speed; else modelNote = (live.Model.Path, "It answered, but didn’t say how fast.");
+            var result = await client.StreamChat(live.Profile, aiSessionKeys.GetValueOrDefault(live.Profile.Id, ""), [new AiMessage("user", ModelRecords.SpeedPrompt)], ModelRecords.SpeedTokens, _ => { }, ct.Token);
+            if (result.GenerationTokensPerSecond is not > 0) modelNote = (live.Model.Path, ModelRecords.SpeedUnsaid);
+            else
+            {
+                // Kept with the model's record, so the card, Files and the terminal all show the same number.
+                string root = Store.Root, key = ModelAbilities.KeyFor(live.Model), name = ModelsPage.Name(live.Model); double speed = result.GenerationTokensPerSecond.Value;
+                var records = await Task.Run(() => { ModelRecords.RecordSpeed(root, key, name, speed); return ModelRecords.Load(root).Models; });
+                if (loadedPreview == null) modelRecords = new(records, StringComparer.OrdinalIgnoreCase);
+            }
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException) { modelNote = (live.Model.Path, "The speed test didn’t finish. " + e.Message); }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException) { modelNote = (live.Model.Path, ModelRecords.SpeedFailed); }
         finally { testingSpeed = null; ModelsChanged?.Invoke(); }
     }
 

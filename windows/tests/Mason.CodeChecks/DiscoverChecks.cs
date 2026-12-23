@@ -2,7 +2,7 @@ using System.Text.Json;
 using Mason;
 using Mason.Code;
 
-/// <summary>Discover (docs/design/discover.md): the shared examples, what fits, search, compare, the title bar's row and the
+/// <summary>Discover (docs/design/discover.md): the shared examples, what fits, search, the title bar's row and the
 /// reader against a stand-in for Hugging Face.</summary>
 internal static class DiscoverChecks
 {
@@ -103,10 +103,7 @@ internal static class DiscoverChecks
         check(Discover.Facts(Hit(strong), day, hits) is [_, "74.1 on SWE, the top coding score of today’s models that fit here", "Calls tools, thinks and reads images"], "the spotlight's facts: " + string.Join(" / ", Discover.Facts(Hit(strong), day, hits)));
         check(Discover.Alike(Hit(popular), hits, day) is [{ Differs: "Scores higher on SWE" }, { Differs: "Longer context, 256K" } or { Differs: "A fifth of the size or less" }, ..], "if you like this: " + string.Join(" / ", Discover.Alike(Hit(popular), hits, day).Select(a => a.Hit.Model.Id + " " + a.Differs)));
 
-        // Compare and the title bar.
-        var rows = Discover.Compare([Hit(strong), Hit(tiny), Hit(huge)], day, m => m.Id == "c/Tiny-3B" ? "4 of 4 pass" : "");
-        var swe = rows.First(x => x.Name == "SWE"); check(swe is { Best: 2 } && swe.Cells[0] == "74.1", "compare marks the best number");
-        check(rows.First(x => x.Name == "Context here").Cells[2] == "Doesn’t fit wholly" && rows.First(x => x.Name == "Your coding test") is { Best: -1, Cells: ["Not tried", "4 of 4 pass", "Not tried"] } && rows.First(x => x.Name == "Licence").Cells[0] == "Apache 2.0", "compare says what is missing");
+        // The title bar.
         check(Discover.NewAndFits(hits, key, popular, [], Now)?.Model.Id == "a/Strong-30B" && Discover.NewAndFits(hits, key, strong, [], Now) == null && Discover.NewAndFits(hits, key, popular, ["a/Strong-30B"], Now) == null
             && Discover.NewAndFits(hits, key, popular with { Scores = [] }, [], Now) == null && Discover.NewAndFits([Hit(strong with { Created = Now.AddDays(-31) })], key, popular, [], Now) == null, "the title bar's row");
         check(Discover.IsFile(strong, new("Strong", @"C:\m\Strong-30B-Q4_K_M.gguf", "", "GGUF", "Chat", 1, "")) && !Discover.IsFile(strong, new("Other", @"C:\m\Other-Q4_K_M.gguf", "", "GGUF", "Chat", 1, "")), "a file here is matched by name");

@@ -190,7 +190,7 @@ final class AppModel: ObservableObject {
     @Published var modelBusy: String?
     @Published var download: DownloadState?
     @Published var runtimePath: String? = LlamaRuntime.find()
-    /// The Models page's own state (the card, its lists, the coding test, downloads); the code is in ModelsPageState.swift.
+    /// The Models page's own state (the card, its lists, downloads); the code is in ModelsPageState.swift.
     let modelsPage = ModelsPage()
     /// Discover's state: the day's list, the search and the models that were opened; the code is in DiscoverState.swift.
     let discover = DiscoverState()
@@ -1150,7 +1150,6 @@ final class AppModel: ObservableObject {
     /// load fails (a reload on a new build). `waiting` is true when the running request waits for this very load.
     func start(_ model: LocalModel, setup chosen: CardSetup? = nil, alongside: Bool = false, waiting: Bool = false, runtime build: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
-        if let test = modelsPage.testing, test.path != model.path { notice = "Cancel the coding test before switching models."; return }
         guard model.startable else { notice = model.cannotRun ?? model.verdict; return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (build ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
@@ -1231,7 +1230,6 @@ final class AppModel: ObservableObject {
 
     /// Picks a model, in the title bar or on the page: a loaded one is used at once, another is loaded in its place.
     func pick(_ model: LocalModel) {
-        guard modelsPage.testing == nil else { notice = "Cancel the coding test before switching models."; return }
         modelsPage.selected = nil
         modelsPage.hubPick = nil
         if let running = loaded.file(model.path), running.isRunning {
@@ -1242,7 +1240,6 @@ final class AppModel: ObservableObject {
 
     /// Unloads a model Mason loaded. When it was the one in use, another loaded model takes over.
     func unload(_ path: String) {
-        guard modelsPage.testing == nil else { notice = "Cancel the coding test before unloading."; return }
         guard let going = loaded.file(path) else { return }
         guard !runWorking else { notice = "Wait for the request to finish, or stop it, before unloading \(going.model.displayName)."; return }
         let wasInUse = going.endpoint == endpoint

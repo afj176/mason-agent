@@ -1,7 +1,7 @@
 import SwiftUI
 import MasonCore
 
-// One model on Discover, what was made from it, and models side by side (docs/design/discover.md, sections 8 to 10).
+// One model on Discover and what was made from it (docs/design/discover.md, sections 8 to 10).
 
 /// What fits: the card's own words, bar and rules, then the builds to pick from.
 struct DiscoverFitView: View {
@@ -162,11 +162,7 @@ struct DiscoverModelPage: View {
     }
 
     func buttons(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
-        HStack(spacing: 12) {
-            Button("Compare") { model.compareWith(m) }.buttonStyle(ShellButtonStyle(height: 38, size: 13, padding: 16))
-            DiscoverGetButton(page: page, m: m, fit: fit, primary: true, height: 38)
-        }
-        .fixedSize()
+        DiscoverGetButton(page: page, m: m, fit: fit, primary: true, height: 38).fixedSize()
     }
 
     func left(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
@@ -191,7 +187,7 @@ struct DiscoverModelPage: View {
         let alike = state.day.map { Discover.alike(model.discoverHit(m), model.dayHits(), $0) } ?? []
         let made = DiscoverKind.all.filter { $0.count(m) > 0 }
         return VStack(spacing: 16) {
-            DiscoverScores(page: page, state: state, m: m, fit: fit)
+            DiscoverScores(state: state, m: m, fit: fit)
             if !made.isEmpty, !alike.isEmpty, room > .one {
                 SplitRow(shares: [1, 1], stretches: true) { MadeFromIt(m: m, kinds: made); IfYouLikeThis(state: state, alike: alike) }
             } else {
@@ -213,15 +209,14 @@ extension View {
     }
 }
 
-/// The makers' scores, then what Mason's coding test said on this Mac.
+/// The makers' scores, then how the build on this Mac has done in Mason: its runs and its speed.
 struct DiscoverScores: View {
     @EnvironmentObject var model: AppModel
-    @ObservedObject var page: ModelsPage
     @ObservedObject var state: DiscoverState
     let m: DiscoverModel
     let fit: DiscoverFit
 
-    /// The file of the build that is shown; another build's file has its own result.
+    /// The file of the build that is shown; another build's file has its own record.
     var file: LocalModel? { fit.build.flatMap { model.localFile(for: $0) } }
 
     var body: some View {
@@ -230,14 +225,14 @@ struct DiscoverScores: View {
             DiscoverTitle(text: "How it scores")
             ForEach(scores, id: \.key) { score in row(score) }
             Text(Discover.reportedBy(scores, maker: state.reader.makerName(m.maker))).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            DiscoverRule()
-            HStack(alignment: .center, spacing: 14) {
+            // A build that isn't on this Mac has nothing to say here.
+            if let file {
+                DiscoverRule()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("On your computer").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                    DiscoverProse(text: said, color: Brand.muted)
+                    Text(DiscoverWords.onYourComputer).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                    DiscoverProse(text: ModelRecords.here(state.records[ModelRecords.key(file: file.path)]), color: Brand.muted)
                 }
-                Spacer(minLength: 0)
-                test.fixedSize()
+                .accessibilityElement(children: .combine)
             }
         }
         .discoverPanel()
@@ -252,31 +247,6 @@ struct DiscoverScores: View {
         }
         .help(name + (score.notes.isEmpty ? "" : ". " + score.notes))
         .accessibilityElement(children: .combine)
-    }
-
-    var said: String {
-        if let file { return page.testing?.path == file.path ? page.testing?.step ?? "" : DiscoverWords.tested(record(file)) }
-        guard let build = fit.build else { return DiscoverWords.tested(nil) }
-        return DiscoverWords.untested(waits: state.kept.waits(build), inUse: model.server?.model.displayName)
-    }
-    func record(_ file: LocalModel) -> ModelTestRecord? { state.records[ModelRecords.key(file: file.path)]?.jobs.test }
-
-    @ViewBuilder var test: some View {
-        if let file {
-            let running = page.testing?.path == file.path
-            RoundChip(on: true, name: "Run the coding test", action: { model.runCodingTest(file) }) {
-                Text(running ? "Testing…" : record(file) == nil ? "Run the test" : "Run it again")
-            }
-            .disabled(page.testing != nil || model.modelBusy != nil || model.runWorking || !model.pickState(file).isSelectable)
-        } else if let build = fit.build, fit.place != .needsAccess {
-            let waits = state.kept.waits(build)
-            RoundChip(on: true, name: waits ? DiscoverWords.dontTest : DiscoverWords.testWhenReady, action: { model.testLater(build, !waits) }) {
-                HStack(spacing: 8) {
-                    Text(waits ? DiscoverWords.willTest : DiscoverWords.testWhenReady)
-                    if waits { ChipCross() }
-                }
-            }
-        }
     }
 }
 
@@ -389,145 +359,6 @@ struct DiscoverMadePage: View {
         .buttonStyle(.plain)
         .help(made.id)
         .accessibilityLabel("\(name) by \(maker). \(downloads)" + (outside ? ". Opens Hugging Face" : ""))
-    }
-}
-
-// MARK: compare
-
-struct DiscoverComparePage: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var page: ModelsPage
-    @ObservedObject var state: DiscoverState
-    let ids: [String]
-    let room: DiscoverRoom
-    let width: CGFloat
-    @State private var adding = false
-
-    /// The models that were read, each once.
-    var known: [DiscoverModel] {
-        var seen = Set<String>()
-        return ids.compactMap { model.discoverModel($0) }.filter { seen.insert($0.id).inserted }
-    }
-    var waiting: String {
-        ids.contains { model.discoverModel($0) == nil && !state.missing.contains($0.lowercased()) } ? "Reading on Hugging Face…" : "Mason couldn’t read one of these."
-    }
-
-    var body: some View {
-        let hits = known.map { DiscoverHit($0, model.pickedFit($0)) }
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                DiscoverTitle(text: "Compare", size: 24)
-                Spacer(minLength: 0)
-                if hits.count < 4 { addButton }
-            }
-            if hits.count < ids.count { Text(waiting).font(.system(size: Size.ui)).foregroundStyle(Brand.muted) }
-            if !hits.isEmpty {
-                table(hits).modelsCard()
-                Text(DiscoverWords.compareFoot).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            }
-        }
-    }
-
-    var addButton: some View {
-        Button { adding = true } label: { HStack(spacing: 8) { Image(systemName: "plus").font(.system(size: 12)); Text("Add a model") } }
-            .buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
-            .popover(isPresented: $adding, arrowEdge: .bottom) {
-                DiscoverAddList(state: state, ids: ids) { id in adding = false; model.compare(ids + [id]) }.environmentObject(model)
-            }
-    }
-
-    var nameWidth: CGFloat { room == .full ? 190 : 110 }
-
-    @ViewBuilder func table(_ hits: [DiscoverHit]) -> some View {
-        let count = CGFloat(hits.count), each: CGFloat = max(150, (width - nameWidth - 40) / count - 14)
-        let needed: CGFloat = nameWidth + count * (each + 14) + 36
-        if needed > width + 1 { ScrollView(.horizontal) { rows(hits, each) } } else { rows(hits, each) }
-    }
-
-    func rows(_ hits: [DiscoverHit], _ each: CGFloat) -> some View {
-        let titles = Discover.titles(hits.map(\.id)), here = model.discoverHere()
-        let rows = Discover.compare(hits, state.day) { here.tested($0, records: state.records) }
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 14) {
-                Color.clear.frame(width: nameWidth, height: 1)
-                ForEach(hits) { hit in head(hit, titles[hit.id] ?? hit.id, removable: hits.count > 2, first: hit.id == hits.first?.id).frame(width: each, alignment: .leading) }
-            }
-            .padding(18)
-            ForEach(rows) { row in line(row, each) }
-        }
-    }
-
-    func line(_ row: Discover.CompareRow, _ each: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            DiscoverRule()
-            HStack(alignment: .center, spacing: 14) {
-                Text(row.name).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(width: nameWidth, alignment: .leading)
-                ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
-                    let best = index == row.best
-                    Text(cell).font(.system(size: Size.ui, weight: best ? .bold : .regular)).foregroundStyle(best ? Brand.success : Brand.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: each, alignment: .leading)
-                        .accessibilityLabel(cell + (best ? ", the best of these" : ""))
-                }
-            }
-            .padding(.horizontal, 18).padding(.vertical, 12)
-            .accessibilityElement(children: .combine)
-        }
-    }
-
-    func head(_ hit: DiscoverHit, _ name: String, removable: Bool, first: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 12) {
-                // In a narrow window three names and their buttons need the room.
-                if !removable || room == .full { MakerLogo(state: state, maker: hit.model.maker, size: 40) }
-                DiscoverTitle(text: name, size: room == .full ? 16 : 14).lineLimit(3).help(name)
-                Spacer(minLength: 0)
-                if removable {
-                    Button { model.compare(ids.filter { model.discoverModel($0)?.id != hit.id }) } label: { ChipCross().padding(7).contentShape(Rectangle()) }
-                        .buttonStyle(.plain).help("Remove").accessibilityLabel("Remove " + name)
-                }
-            }
-            DiscoverGetButton(page: page, m: hit.model, fit: hit.fit, primary: first)
-        }
-    }
-}
-
-/// The day's models and what the search found, to add one beside the others.
-struct DiscoverAddList: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var state: DiscoverState
-    let ids: [String]
-    let add: (String) -> Void
-
-    var hits: [DiscoverHit] {
-        var seen = Set(ids.map { $0.lowercased() })
-        return ((state.day?.models ?? []) + (state.search.found ?? [])).filter { seen.insert($0.id.lowercased()).inserted }.map { model.discoverHit($0) }
-    }
-
-    var body: some View {
-        let hits = self.hits, titles = Discover.titles(hits.map(\.id))
-        if hits.isEmpty {
-            Text(DiscoverWords.nothingToAdd).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).padding(16)
-        } else {
-            ScrollView {
-                VStack(spacing: 2) { ForEach(hits) { hit in row(hit, titles[hit.id] ?? hit.id) } }.padding(6)
-            }
-            .frame(width: 400, height: min(440, CGFloat(hits.count) * 44 + 12))
-        }
-    }
-
-    func row(_ hit: DiscoverHit, _ name: String) -> some View {
-        Button { add(hit.id) } label: {
-            HStack(spacing: 11) {
-                MakerLogo(state: state, maker: hit.model.maker, size: 26)
-                Text(name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1)
-                Spacer(minLength: 8)
-                DiscoverFitLine(text: hit.fit.text, tone: hit.fit.tone).fixedSize()
-            }
-            .padding(.horizontal, 10).frame(height: 42).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(name + ". " + hit.fit.text)
     }
 }
 

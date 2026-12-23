@@ -42,7 +42,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
 - **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
 - **Your own models.** Mason runs GGUF models through llama.cpp and starts it for you. Transformers weights and any OpenAI-compatible server on localhost work too.
-- **Models that fit your computer.** Mason shows how much context each model can hold in your graphics memory before you load it. Run the same local coding test on each to compare them.
+- **Models that fit your computer.** Mason shows how much context each model can hold in your graphics memory before you load it, and how fast each one answers here once it has run.
 - **Uses your apps.** Turn on computer use in Settings and Mason can see the screen and click, type and scroll in apps on your computer. It asks before using each app: **Allow for this session**, **Always allow** or **Deny**. Browsers are view only and terminals click only, other apps are hidden while it works, and Esc stops it.
 - **Design.** Ask Mason to design a page, a screen or a design system and it draws them as HTML and SVG frames in `design/`, so Git, review and Undo cover them like any other file. The Design tab beside Changes, Preview and Files shows the frames redrawing as Mason writes them. Pages, phone screens, slides and posters are grouped and lined up, and one click asks Mason for the sizes that are missing. **Look** changes the colours, spacing and titles of every frame at once, **2 to match** shows where pages of a set disagree, and an open page stretches to any width. Click an element to comment on it, change text in place, try values with knobs, or ask for variants side by side. Export a frame as PNG, PDF, SVG or a standalone HTML page, or choose **Build it** to have Mason build it into your app. Drawings in Mason's replies show inline.
 - **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
@@ -123,7 +123,7 @@ Install bubblewrap to use Auto. Without it, Auto refuses to run commands instead
 
 Mason Agent doesn't include a model. Open **Models › Discover** to see what is new on Hugging Face and fits this computer, or say what you need: "reads images under 20 GB". Each model shows how much context it gets here, its coding score and which build to take. Downloading leaves the running model in place.
 
-In the terminal, `mason discover` opens the same thing full screen. Use `/models` for the model in use and your files, `/models picks` for recommendations and `/models tests` for local scores. Use `--page 2` on `/models library`, `/models picks` or `/models tests` to see the next page. [Model setup and CLI examples](docs/design/models-page.md)
+In the terminal, `mason discover` opens the same thing full screen. Use `/models` for the model in use and your files, and `/models picks` for recommendations. Use `--page 2` on `/models library` or `/models picks` to see the next page. [Model setup and CLI examples](docs/design/models-page.md)
 
 **Other ways to connect a model**
 
@@ -158,8 +158,8 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The model in use; `picks`, `library`, `test`, `start`, `search`, `download` and `setup` do the rest |
-| `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1` or `compare 1 3` |
+| `/models` | The model in use; `picks`, `library`, `start`, `search`, `download` and `setup` do the rest |
+| `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1` |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session |
 | `/update` | Check for a newer Mason; `/update install` installs it |
 | `/theme` | Choose the theme the app and `mason` share |

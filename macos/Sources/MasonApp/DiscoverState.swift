@@ -40,7 +40,6 @@ final class DiscoverState: ObservableObject {
     @Published var spotlight = 0
     @Published var records: [String: ModelRecord] = [:]
     @Published var kept = DiscoverKept.load()
-    var testWait: Task<Void, Never>?
 
     // How models sit here
     /// Counts the headers that were read, so what they say is worked out again.
@@ -206,17 +205,11 @@ extension AppModel {
 
     func go(_ spot: DiscoverSpot) { discover.trail.go(spot); readSpot() }
     func goBack() { discover.trail.back(); readSpot() }
-    /// Changes who is compared without adding a step to go back through.
-    func compare(_ ids: [String]) { discover.trail.change(to: .compare(ids)); readSpot() }
-
-    /// Compares a model with the one in use, or the next that fits.
-    func compareWith(_ m: DiscoverModel) { go(.compare(Discover.against(m, inUse: discoverInUse, dayHits()))) }
 
     private func readSpot() {
         switch discover.trail.at {
         case .home, .search: break
         case .model(let id): openModel(id)
-        case .compare(let ids): for id in ids { openModel(id) }
         case .made: readMade()
         }
     }
@@ -339,26 +332,5 @@ extension AppModel {
         let now = all.firstIndex { $0.id == discover.search.chosen } ?? 0
         discover.search.chosen = all[min(all.count - 1, max(0, discover.moved ? now + by : now))].id
         discover.moved = true
-    }
-
-    // MARK: the coding test once a download is here
-
-    func testLater(_ build: HubBuild, _ on: Bool) { discover.kept.test(build, on); discover.kept.save(home: dataHome) }
-
-    /// Starts a test that was asked for, once its file is here and nothing is running.
-    func runWaitingTests() {
-        let state = discover
-        guard state.testWait == nil, !state.kept.toTest.isEmpty else { return }
-        state.testWait = Task {
-            while !Task.isCancelled {
-                // A model that starts with Mason, or a request that is about to be sent, comes first.
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard modelsPage.testing == nil, !runWorking, modelBusy == nil, startingPath == nil else { continue }
-                guard let item = state.kept.next(localModels.filter { memoryProfiles[$0.path] != nil }) else { break }
-                state.kept.save(home: dataHome)
-                if pickState(item).isSelectable { runCodingTest(item) }
-            }
-            state.testWait = nil
-        }
     }
 }

@@ -12,10 +12,10 @@ namespace Mason;
 /// </summary>
 public sealed partial class MainWindow
 {
-    enum DiscoverStep { Home, Search, Model, Compare, Made }
-    sealed record DiscoverSpot(DiscoverStep Step, string Id = "", string Kind = "", string[]? Ids = null);
-    /// <summary>What is kept between starts: the title bar rows that were put away and the files to test once they are here.</summary>
-    sealed record DiscoverKept(string[] PutAway, string[] ToTest);
+    enum DiscoverStep { Home, Search, Model, Made }
+    sealed record DiscoverSpot(DiscoverStep Step, string Id = "", string Kind = "");
+    /// <summary>What is kept between starts: the title bar rows that were put away.</summary>
+    sealed record DiscoverKept(string[] PutAway);
 
     DiscoverReader? discoverReader; HubClient? discoverHub;
     DiscoverDay? discoverDay; string discoverProblem = ""; bool discoverReading, discoverSavedRead;
@@ -141,7 +141,6 @@ public sealed partial class MainWindow
     {
         discoverAt = spot; modelsSeen = ""; SetHead();
         if (spot.Step == DiscoverStep.Model) OpenModelPage(spot.Id);
-        if (spot.Step == DiscoverStep.Compare) foreach (var id in spot.Ids ?? []) OpenModelPage(id);
         if (spot.Step == DiscoverStep.Made) ReadMade(spot);
         ShowModels();
         if (scroll <= 0) modelsScroll?.ChangeView(null, 0, null, true);
@@ -227,7 +226,7 @@ public sealed partial class MainWindow
         return Discover.Find(all.Select(m => (m, FitHere(m, null, discoverAsk))), discoverAsk, discoverOrder, discoverDay?.CodingKey ?? "", DateTimeOffset.UtcNow);
     }
 
-    // ---- the coding test once a download is here (section 8) ----------------------------------------------------------------
+    // ---- what is kept between starts ---------------------------------------------------------------------------------------
 
     const string DiscoverKeptFile = "discover-state.json"; DiscoverKept? discoverKept;
     DiscoverKept Kept
@@ -236,22 +235,8 @@ public sealed partial class MainWindow
         {
             if (discoverKept != null) return discoverKept;
             try { discoverKept = Store.Read<DiscoverKept>(DiscoverKeptFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
-            return discoverKept = discoverKept is { PutAway: not null, ToTest: not null } ? discoverKept : new([], []);
+            return discoverKept = discoverKept is { PutAway: not null } ? discoverKept : new([]);
         }
         set { discoverKept = value; try { Store.Write(DiscoverKeptFile, value); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
-    }
-    static string TestKey(HubVariant v) => v.Weights is { Length: > 0 } w ? Path.GetFileName(w[0].Path) + "|" + w.Sum(f => f.Size) : "";
-    void TestLater(HubVariant v, bool on) { var key = TestKey(v); if (key.Length > 0) Kept = Kept with { ToTest = on ? [.. Kept.ToTest.Append(key).Distinct().TakeLast(20)] : Kept.ToTest.Where(k => k != key).ToArray() }; ModelsChanged?.Invoke(); }
-    /// <summary>Starts a test that was asked for, once its file is here and nothing is running.</summary>
-    void RunWaitingTest()
-    {
-        if (loadedPreview != null || Kept.ToTest.Length == 0 || testRunning != null || modelLoad != null || modelScan != null || codeOperation != null || aiOperation != null || dialogOpen) return;
-        if (ModelInUseNow() is { } used && modelServing.Busy(used.Profile.Id)) return;
-        foreach (var file in ListedFiles())
-        {
-            var key = Path.GetFileName(file.Path) + "|" + file.Bytes; if (!Kept.ToTest.Contains(key)) continue;
-            Kept = Kept with { ToTest = Kept.ToTest.Where(k => k != key).ToArray() };
-            if (CantRun(file) == null) { _ = CodingTest(file, false); return; }
-        }
     }
 }

@@ -303,8 +303,6 @@ final class OneModelTests: XCTestCase {
         XCTAssertEqual(AbilityMarks.of(declared).map(\.text), ["Calls tools", "Thinks", "Reads images"])
         XCTAssertTrue(AbilityMarks.of(declared).allSatisfy(\.has))
         let chat = LocalModel(name: "a", path: "/a.gguf", bytes: gb, source: "x"), embed = LocalModel(name: "nomic-embed-text", path: "/n.gguf", bytes: gb, source: "x")
-        XCTAssertEqual(CodingTestWords.cell(chat, record: nil), "Not tested")
-        XCTAssertEqual(CodingTestWords.cell(embed, record: nil), "Not for code")
         XCTAssertNotNil(embed.cannotRun); XCTAssertNil(chat.cannotRun)
         XCTAssertEqual(LocalModel(name: "Qwen3-Coder-30B-Q4_K_M", path: "/q.gguf", bytes: gb, source: "x").displayName, "Qwen3-Coder-30B")
     }

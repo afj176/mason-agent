@@ -168,109 +168,6 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
     return rows;
 }
 
-// ---- the coding test ----------------------------------------------------------------------------------------------
-
-json test_to_json(const TestRecord& record) {
-    return {{"revision", record.revision}, {"failedScenarios", record.failed_scenarios}, {"runs", record.runs}, {"finished", record.finished}, {"seconds", std::llround(record.seconds)}, {"toolsRight", record.tools_right}, {"toolsWrong", record.tools_wrong},
-            {"toolsFixed", record.tools_fixed}, {"passing", record.passing}, {"of", record.of}, {"tokensPerSecond", std::round(record.tokens_per_second * 10) / 10}, {"at", record.at}};
-}
-
-std::optional<TestRecord> test_from_json(const json& value) {
-    if (!value.is_object() || !value.contains("runs")) return std::nullopt;
-    TestRecord record;
-    auto number = [&](const char* key) { return value.contains(key) && value[key].is_number() ? value[key].get<double>() : 0.0; };
-    record.revision = static_cast<int>(number("revision"));
-    if (value.contains("failedScenarios") && value["failedScenarios"].is_array())
-        for (const auto& id : value["failedScenarios"]) if (id.is_string()) record.failed_scenarios.push_back(id.get<std::string>());
-    record.runs = static_cast<int>(number("runs"));
-    record.finished = value.value("finished", false);
-    record.seconds = number("seconds");
-    record.tools_right = static_cast<int>(number("toolsRight"));
-    record.tools_wrong = static_cast<int>(number("toolsWrong"));
-    record.tools_fixed = static_cast<int>(number("toolsFixed"));
-    record.passing = static_cast<int>(number("passing"));
-    record.of = value.contains("of") ? static_cast<int>(number("of")) : 4;
-    record.tokens_per_second = number("tokensPerSecond");
-    record.at = value.contains("at") && value["at"].is_string() ? value["at"].get<std::string>() : "";
-    if (record.runs <= 0) return std::nullopt;
-    return record;
-}
-
-// The "test" record sits with the model's other job records: models.<key>.jobs.test.
-std::optional<TestRecord> load_test(const std::string& key, const fs::path& home) {
-    const std::optional<ModelRecord> record = records::find(key, home);
-    if (!record) return std::nullopt;
-    return test_from_json(record->test);
-}
-
-void save_test(const std::string& key, const std::string& name, TestRecord result, const fs::path& home) {
-    if (key.empty()) return;
-    if (result.at.empty()) result.at = now_iso();
-    // Read again under the records' lock, so a run recorded meanwhile is kept and runs counts every test.
-    records::update(home, key, [&](ModelRecord& record) {
-        if (record.name.empty()) record.name = name;
-        const std::optional<TestRecord> before = test_from_json(record.test);
-        result.runs = (before ? before->runs : 0) + 1;
-        record.test = test_to_json(result);
-    });
-}
-
-TestRecord score(const Session& session, int passing, int of, double seconds) {
-    TestRecord result;
-    result.of = of;
-    result.passing = std::clamp(passing, 0, of);
-    result.finished = session.state == "Completed" && !session.turns.empty() && seconds >= 0 && seconds < 20 * 60 &&
-                      of == 4 && passing == of;
-    result.seconds = seconds;
-    result.tokens_per_second = session.tokens_per_second;
-    for (const auto& event : session.caught) {
-        if (event.kind == "format" || event.kind == "recovered_call" || event.kind == "path" || event.kind == "stale_edit")
-            result.tools_fixed++;
-    }
-    for (const auto& step : session.activities) {
-        if (step.state == "completed") {
-            result.tools_right++;
-        } else if (step.state == "failed" || step.state == "skipped" || step.state == "denied") {
-            result.tools_wrong++;
-        }
-    }
-    result.at = now_iso();
-    return result;
-}
-
-std::string duration_text(double seconds) {
-    const int64_t whole = std::max<int64_t>(0, std::llround(seconds));
-    if (whole < 60) return std::to_string(whole) + "s";
-    return std::to_string(whole / 60) + "m " + std::to_string(whole % 60) + "s";
-}
-
-std::string test_finished(const TestRecord& record) {
-    if (record.needs_retest()) return "Retest needed";
-    if (record.finished) return "yes · " + duration_text(record.seconds);
-    return "no · " + duration_text(record.seconds);
-}
-
-std::string test_tools(const TestRecord& record) {
-    if (record.needs_retest()) return "—";
-    std::string text = std::to_string(record.tools_right) + " right";
-    if (record.tools_wrong > 0) text += " · " + std::to_string(record.tools_wrong) + " wrong";
-    if (record.tools_fixed > 0) text += " · " + std::to_string(record.tools_fixed) + " fixed";
-    return text;
-}
-
-std::string test_tests(const TestRecord& record) { return record.needs_retest() ? "—" : std::to_string(record.passing) + " of " + std::to_string(record.of) + " pass"; }
-
-std::string test_speed(const TestRecord& record) {
-    if (record.needs_retest()) return "—";
-    if (record.tokens_per_second <= 0) return "";
-    return std::to_string(static_cast<int>(std::lround(record.tokens_per_second))) + " tok/s";
-}
-
-std::string test_button(double weight_bytes) {
-    const int minutes = std::max(2, static_cast<int>(std::ceil(weight_bytes / (8 * kGiB))));
-    return "Test · ~" + std::to_string(minutes) + " min";
-}
-
 // ---- picks --------------------------------------------------------------------------------------------------------
 
 std::string quant_of(const HubBuild& build) {
@@ -382,13 +279,6 @@ std::optional<Found> found_on_hub(const HubRepository& repository, double usable
     if (declared.reads_images() || repository.reads_images()) can.push_back("Reads images");
     found.why = can.empty() ? "Doesn't say it writes code" : join(can, " · ");
     return found;
-}
-
-std::string expected_speed(double weight_bytes, const std::vector<std::pair<double, double>>& speeds) {
-    for (const auto& [size, rate] : speeds) {
-        if (rate > 0 && size > 0 && std::abs(size - weight_bytes) <= weight_bytes * 0.25) return "about " + std::to_string(static_cast<int>(std::lround(rate))) + " tok/s";
-    }
-    return "";
 }
 
 static bool chat_model(const std::string& id, const DeclaredAbilities& declared) {
@@ -548,7 +438,7 @@ std::vector<Candidate> load_candidates(const std::function<void(const std::strin
 
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
                                const std::map<std::string, std::string>& architectures, const std::map<std::string, ModelRecord>& records,
-                               const std::string& loaded_architecture, const std::vector<std::pair<double, double>>& speeds) {
+                               const std::string& loaded_architecture) {
     const double usable = usable_bytes(machine);
     struct Sized {
         const Candidate* candidate;
@@ -625,11 +515,6 @@ std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const M
                 pick.checklist.push_back({finished * 2 >= runs, lead + std::to_string(finished) + " of " + std::to_string(runs) + " runs finished"});
             }
         }
-        if (const std::string speed = expected_speed(bytes, speeds); !speed.empty()) {
-            std::string said = speed;
-            said[0] = 'A';
-            pick.checklist.push_back({false, said + " expected here"});
-        }
         // Already downloaded: used where it is.
         for (const LocalModel& model : local) {
             if (fs::path(model.path).filename() == fs::path(item.build.file).filename() && (model.repository().empty() || model.repository() == id)) {
@@ -692,15 +577,14 @@ std::optional<std::string> best_fit(const HubRepository& repository, const Machi
     return std::nullopt;
 }
 
-FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vector<std::pair<double, double>>& speeds, int64_t cap, double extra) {
+FileFit file_fit(const HubBuild& build, const Machine& machine, int64_t cap, double extra) {
     FileFit fit;
     const double bytes = static_cast<double>(build.bytes);
     const double usable = usable_bytes(machine);
     const int room = catalog_room(bytes + extra, usable, cap);
-    const std::string speed = expected_speed(bytes, speeds);
     const std::string where = machine.has_gpu() ? machine.gpu_shared ? "All on graphics chip" : "All on graphics card" : "All in memory";
     if (room > sizes::coding_floor()) {
-        fit.text = "● " + where + " · " + k_text(room) + " context" + (speed.empty() ? "" : " · " + speed);
+        fit.text = "● " + where + " · " + k_text(room) + " context";
         return fit;
     }
     if (room > 0) {
@@ -710,7 +594,7 @@ FileFit file_fit(const HubBuild& build, const Machine& machine, const std::vecto
     }
     fit.placement = place(catalog_need(bytes + extra, kSmallestContext), machine);
     if (fit.placement == Placement::Split) {
-        fit.text = "◐ Graphics + memory" + (speed.empty() ? "" : " · " + speed);
+        fit.text = "◐ Graphics + memory";
         fit.tone = Tone::Tight;
     } else {
         fit.placement = Placement::TooLarge;

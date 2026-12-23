@@ -1,5 +1,5 @@
-// Discover in the terminal (docs/design/discover.md, section 11): /discover prints the day's lists, a search, one model
-// or a comparison, and `mason discover` opens them full screen (browse). Both read the same list, search and rules as the
+// Discover in the terminal (docs/design/discover.md, section 11): /discover prints the day's lists, a search or one
+// model, and `mason discover` opens them full screen (browse). Both read the same list, search and rules as the
 // app. Downloads go through the same list of unfinished ones, so /models pause and the app see them.
 #pragma once
 #include <condition_variable>
@@ -40,7 +40,7 @@ public:
         work_.stop();
     }
 
-    /// /discover, /discover TEXT, /discover N, get N [BUILD] and compare N N [N]. `prints` is `mason discover` for a pipe
+    /// /discover, /discover TEXT, /discover N and get N [BUILD]. `prints` is `mason discover` for a pipe
     /// or a small window: its hints name shell commands, and a download is waited for. False when it came to nothing.
     bool command(const std::string& text, bool prints = false);
     /// The full-screen browser.
@@ -53,7 +53,7 @@ private:
     using Hit = mason::discover::Hit;
     using Fit = mason::discover::Fit;
     using Tone = mason::Tone;
-    enum class Sight { Home, Search, Model, Compare };
+    enum class Sight { Home, Search, Model };
     struct Job {
         mason::UnfinishedDownload what;
         std::string name, state = "waiting", problem = "";
@@ -118,13 +118,11 @@ private:
         std::string size, word;
     };
     std::vector<std::pair<std::string, std::vector<Row>>> sections(const std::vector<Hit>& all);
-    std::vector<std::string> compare_lines(const std::vector<Model>& models, int width);
 
     // ---- printed ----
     bool print_day();
     bool print_search(const mason::discover::Ask& ask);
     void print_details(const Model& model);
-    void print_compare(const std::vector<Model>& models);
     void hints(const std::string& what, const std::string& example);
 
     // ---- getting one ----

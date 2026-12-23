@@ -14,11 +14,10 @@ class Controller;
 
 class DiscoverState {
 public:
-    enum class Step { Home, Search, Model, Compare, Made };
+    enum class Step { Home, Search, Model, Made };
     struct Spot {
         Step step = Step::Home;
         std::string id = "", kind = "";
-        std::vector<std::string> ids = {};
         bool operator==(const Spot&) const = default;
     };
     using Post = std::function<void(std::function<void()>)>;
@@ -66,9 +65,6 @@ public:
     void go(const Spot& spot);
     void back();
     void home();
-    /// Changes who is compared without adding a step to go back through.
-    void compare_these(std::vector<std::string> ids);
-    void compare_with(const discover::Model& model);
     /// How far the page is scrolled, kept by the page; `turn` counts the steps taken, so the page knows to follow.
     double scroll = 0;
     int turn = 0;
@@ -100,17 +96,11 @@ public:
     void show_all_trending();
     /// The results in order. Until Hugging Face answers they come from the day's list.
     discover::Results results();
-    /// Models that can join the comparison.
-    std::vector<discover::Hit> known_hits();
 
     // ---- kept between starts ----
     /// The title bar's "New and fits" model, from the list read before.
     std::optional<discover::Hit> new_and_fits();
     void put_away(const std::string& id);
-    bool tests_later(const HubBuild& build);
-    void test_later(const HubBuild& build, bool on);
-    /// Starts a test that was asked for, once its file is here and nothing is running.
-    void run_waiting_test();
 
 private:
     using Work = std::function<std::function<void()>(const CancelToken&)>;
@@ -121,7 +111,7 @@ private:
     };
     struct Kept {
         std::set<std::string> put_away;
-        std::vector<std::string> order, to_test;
+        std::vector<std::string> order;
     };
     /// Runs `work` on its own thread; what it returns runs on the main loop.
     CancelToken run(Work work, CancelToken cancel = nullptr);
