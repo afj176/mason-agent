@@ -92,7 +92,8 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
             await few.WaitAsync(ct).ConfigureAwait(false);
             try { build = await hub.Inspect(from, ct).ConfigureAwait(false); build = build with { Variants = build.Variants.Where(v => v.Format == "GGUF").ToArray() }; }
             catch (HubBusyException) { budget.Stopped = true; }
-            catch (Exception e) when (e is IOException or InvalidDataException or JsonException or KeyNotFoundException) { }
+            // One model whose files can't be read, or not in time, leaves the others as they are.
+            catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or JsonException or KeyNotFoundException) { }
             finally { few.Release(); }
         }
         var file = copies.FirstOrDefault(c => c.Id == from) is { } copy ? ModelDeclaration.FromHub(copy.Json) : null;

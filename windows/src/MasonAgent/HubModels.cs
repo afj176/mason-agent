@@ -128,6 +128,10 @@ public sealed class HubClient : IDisposable
 {
     readonly HttpClient client;
     readonly Func<string> token;
+    const string Silent = "Hugging Face didn’t answer.";
+    /// <summary>How long one answer may take. Past it the request failed; only the caller's own token means Stop
+    /// (docs/design/review-fixes.md §21).</summary>
+    public TimeSpan Limit { get; init; } = TimeSpan.FromSeconds(45);
     public HubClient(Func<string>? token = null, HttpMessageHandler? handler = null)
     {
         this.token = token ?? (() => "");
@@ -155,8 +159,10 @@ public sealed class HubClient : IDisposable
             if (uri.Host == "huggingface.co" && token() is { Length: > 0 } secret) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
             if (offset > 0 || upTo != null) request.Headers.Range = new RangeHeaderValue(offset, upTo);
             if (offset > 0 && ifRange is { Length: > 2 } tag && tag.StartsWith('"') && tag.EndsWith('"')) request.Headers.IfRange = new RangeConditionHeaderValue(new EntityTagHeaderValue(tag));
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(45));
-            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(Limit);
+            HttpResponseMessage response;
+            try { response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new IOException(Silent, e); }
             if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is {} next) { uri = next.IsAbsoluteUri ? next : new Uri(uri, next); response.Dispose(); continue; }
             if (!response.IsSuccessStatusCode)
             {
@@ -172,10 +178,14 @@ public sealed class HubClient : IDisposable
     async Task<(JsonDocument Document, string? Next)> Json(Uri uri, CancellationToken ct)
     {
         using var response = await Send(uri, 0, ct).ConfigureAwait(false);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(45));
-        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(Limit);
         using var buffer = new MemoryStream(); var bytes = new byte[65536]; int read;
-        while ((read = await stream.ReadAsync(bytes, timeout.Token).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 16 * 1024 * 1024) throw new IOException("Hub metadata exceeds the supported size."); buffer.Write(bytes, 0, read); }
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            while ((read = await stream.ReadAsync(bytes, timeout.Token).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 16 * 1024 * 1024) throw new IOException("Hub metadata exceeds the supported size."); buffer.Write(bytes, 0, read); }
+        }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new IOException(Silent, e); }
         string? next = null;
         if (response.Headers.TryGetValues("Link", out var links)) foreach (var link in links.SelectMany(l => l.Split(','))) { var match = Regex.Match(link, "<([^>]+)>;\\s*rel=\"next\""); if (match.Success) next = match.Groups[1].Value; }
         return (JsonDocument.Parse(buffer.ToArray()), next);
@@ -184,7 +194,7 @@ public sealed class HubClient : IDisposable
     public async Task<JsonElement> Api(string path, CancellationToken ct)
     {
         try { var result = await Json(new Uri("https://huggingface.co/api/" + path), ct).ConfigureAwait(false); using var doc = result.Document; return doc.RootElement.Clone(); }
-        catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException && !ct.IsCancellationRequested) { throw new IOException("Hugging Face didn’t answer.", e); }
+        catch (HttpRequestException e) { throw new IOException(Silent, e); }
     }
     /// <summary>The words of a model's own page (its README), at most 400 KB of it.</summary>
     public async Task<string> PageText(string id, CancellationToken ct)
@@ -198,7 +208,7 @@ public sealed class HubClient : IDisposable
             while (kept.Length < 400_000 && (read = await body.ReadAsync(part, timeout.Token).ConfigureAwait(false)) > 0) kept.Write(part, 0, read);
             return Encoding.UTF8.GetString(kept.ToArray());
         }
-        catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException && !ct.IsCancellationRequested) { throw new IOException("Hugging Face didn’t answer.", e); }
+        catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException && !ct.IsCancellationRequested) { throw new IOException(Silent, e); }
     }
     public static readonly string[] Publishers = ["unsloth", "ggml-org", "bartowski", "lmstudio-community", "Qwen", "google", "mistralai", "microsoft", "nomic-ai", "BAAI"];
     const string Fields = "&expand[]=pipeline_tag&expand[]=tags&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=library_name&expand[]=gguf&expand[]=safetensors&expand[]=config&expand[]=gated";

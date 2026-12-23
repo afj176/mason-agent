@@ -475,7 +475,8 @@ public sealed partial class MainWindow
     async Task RefreshGpu()
     {
         if (gpuRead != null || loadedPreview != null) return;
-        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(25)); gpuRead = ct;
+        // Every program it asks has a limit of its own, so a slow engine still gives a reading: the computer's own.
+        using var ct = new CancellationTokenSource(); gpuRead = ct;
         try { var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
         catch (OperationCanceledException) { return; }
         finally { gpuRead = null; }

@@ -250,7 +250,7 @@ public sealed partial class LocalAiClient
     /// Sends a request, and while the server answers 503 (llama.cpp's "Loading model") sends it again every two seconds
     /// for up to <see cref="LoadingWait"/>, so a message sent while a model loads waits instead of failing.
     /// </summary>
-    async Task<HttpResponseMessage> SendWhileLoading(Func<HttpRequestMessage> build, CancellationToken ct)
+    async Task<HttpResponseMessage> SendWhileLoading(Func<HttpRequestMessage> build, CancellationToken ct, Action? loading = null)
     {
         var until = DateTime.UtcNow + LoadingWait;
         while (true)
@@ -258,12 +258,24 @@ public sealed partial class LocalAiClient
             using var request = build();
             var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || DateTime.UtcNow >= until) return response;
-            response.Dispose();
+            response.Dispose(); loading?.Invoke();
             await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
         }
     }
 
-    async Task<JsonDocument?> ChatJson(AiEndpointProfile profile, string key, string path, object? body, CancellationToken ct)
+    /// <summary>How long a server may take to say what it runs, and to count a request's tokens.</summary>
+    internal static TimeSpan ServerLimit { get; set; } = TimeSpan.FromSeconds(15);
+    internal static TimeSpan MeasureLimit { get; set; } = TimeSpan.FromSeconds(30);
+    /// <summary>A question to the server with a time limit. Past it the server didn't answer, which is not the user's Stop
+    /// (docs/design/review-fixes.md §21). While the server says it is still loading its model, the time starts again.</summary>
+    static async Task<T> Within<T>(TimeSpan limit, CancellationToken ct, Func<CancellationToken, Action, Task<T>> ask)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(limit);
+        try { return await ask(deadline.Token, () => deadline.CancelAfter(limit)).ConfigureAwait(false); }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new HttpRequestException("The model server took too long to answer.", e); }
+    }
+
+    async Task<JsonDocument?> ChatJson(AiEndpointProfile profile, string key, string path, object? body, CancellationToken ct, Action? loading = null)
     {
         HttpRequestMessage Request()
         {
@@ -274,35 +286,28 @@ public sealed partial class LocalAiClient
             if (path is "tokenize" or "apply-template") request.Headers.TryAddWithoutValidation("X-Mason-Purpose", "mason:measure");
             return request;
         }
-        using var response = await SendWhileLoading(Request, ct).ConfigureAwait(false);
+        using var response = await SendWhileLoading(Request, ct, loading).ConfigureAwait(false);
         if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed or System.Net.HttpStatusCode.NotImplemented) return null;
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false); using var buffer = new MemoryStream(); var chunk = new byte[8192];
         int read; while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
         return JsonDocument.Parse(buffer.ToArray());
     }
-    /// <summary>One question to the server under a time limit of its own. Running out of it is the server's failure; it never
-    /// looks like the user's Stop (docs/design/review-fixes.md §7).</summary>
-    static async Task<T> Within<T>(int seconds, Func<CancellationToken, Task<T>> work, CancellationToken ct)
+    public Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct) =>
+        Within(ServerLimit, ct, (deadline, loading) => ReadServer(profile, key, loading, deadline));
+    async Task<ChatServerInfo> ReadServer(AiEndpointProfile profile, string key, Action loading, CancellationToken deadline)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
-        try { return await work(deadline.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException error) when (!ct.IsCancellationRequested) { throw new HttpRequestException($"The model server did not answer within {seconds} seconds.", error); }
-    }
-    public Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct) => Within(15, token => ReadServer(profile, key, token), ct);
-    async Task<ChatServerInfo> ReadServer(AiEndpointProfile profile, string key, CancellationToken ct)
-    {
-        using var models = await ChatJson(profile, key, "v1/models", null, ct).ConfigureAwait(false);
+        using var models = await ChatJson(profile, key, "v1/models", null, deadline, loading).ConfigureAwait(false);
         JsonElement model = default;
         bool verified = models != null && models.RootElement.TryGetProperty("data", out var list) && (model = list.EnumerateArray().FirstOrDefault(m => m.TryGetProperty("id", out var id) && id.GetString() == profile.Model)).ValueKind == JsonValueKind.Object;
         if (models != null && !verified) throw new InvalidOperationException("This server no longer lists the saved model ID. Start this model in Models or choose its current connection; a different model will not be substituted.");
         static int? Positive(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var number) && number > 0 ? number : null;
         var meta = model.ValueKind == JsonValueKind.Object && model.TryGetProperty("meta", out var metadata) ? metadata : default;
         bool textAdapter=model.ValueKind==JsonValueKind.Object&&model.TryGetProperty("owned_by",out var owner)&&owner.GetString()=="mason-transformers";
-        using var props = await ChatJson(profile, key, "props", null, ct).ConfigureAwait(false);
+        using var props = await ChatJson(profile, key, "props", null, deadline, loading).ConfigureAwait(false);
         if (props == null)
         {
-            var markers = await OllamaCallMarkers(profile, key, ct).ConfigureAwait(false);
+            var markers = await OllamaCallMarkers(profile, key, deadline).ConfigureAwait(false);
             bool counter = textAdapter && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("chat_token_count", out var protocol) && protocol.ValueKind == JsonValueKind.String && protocol.GetString() == "v1";
             var decoder = Positive(meta, "n_ctx_output");
             if (counter && (Positive(meta, "n_ctx") == null || !meta.TryGetProperty("n_ctx_output", out var window) || window.ValueKind != JsonValueKind.Null && decoder == null))
@@ -346,13 +351,15 @@ public sealed partial class LocalAiClient
         if (measured == null) return null;
         var budget = measured with { Output = output }; budget.Validate(); return budget;
     }
-    public Task<ChatTokenBudget?> MeasureChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft = false) =>
-        Within(30, token => CountChat(profile, key, messages, options, server, token, allowEmptyDraft), ct);
-    async Task<ChatTokenBudget?> CountChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft)
+    public async Task<ChatTokenBudget?> MeasureChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft = false)
     {
         if (!server.ExactContext) return null;
         ValidateChatMessages(allowEmptyDraft && messages.Count > 0 && messages[^1] is { Role: "user", Content.Length: 0 }
             ? messages.Select((m, i) => i == messages.Count - 1 ? m with { Content = "(empty draft)" } : m).ToArray() : messages);
+        return await Within(MeasureLimit, ct, (deadline, loading) => Count(profile, key, messages, options, server, loading, deadline)).ConfigureAwait(false);
+    }
+    async Task<ChatTokenBudget?> Count(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, Action loading, CancellationToken deadline)
+    {
         var body = options.Body(profile, messages, 1, server.Llama, server.RestrictedTextAdapter);
         if (server.ManagedTokenCount)
         {
@@ -360,10 +367,10 @@ public sealed partial class LocalAiClient
             // refreshing the server creates a new identity, even at the same endpoint.
             var slot = managedCounts.GetOrCreateValue(server);
             string inputKey = MeasureKey(profile, server, body);
-            ct.ThrowIfCancellationRequested();
+            deadline.ThrowIfCancellationRequested();
             lock (slot)
                 if (slot.Key == inputKey && slot.Count != null) return slot.Count;
-            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, ct).ConfigureAwait(false);
+            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, deadline, loading).ConfigureAwait(false);
             if (counted == null) throw new InvalidOperationException("The Transformers token counter is unavailable. Restart this managed model; no approximate count is substituted.");
             var value = counted.RootElement;
             if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("model", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != profile.Model ||
@@ -379,10 +386,10 @@ public sealed partial class LocalAiClient
         // The same template input is measured once (live-runs.md): context preparation, the step and its plan reuse it.
         var cacheKey = MeasureKey(profile, server, body);
         lock (Measured) if (Measured.TryGetValue(cacheKey, out var known) && DateTime.UtcNow - known.At < TimeSpan.FromMinutes(2)) return new(known.Tokens, server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window."), 1);
-        using var applied = await ChatJson(profile, key, "apply-template", body, ct).ConfigureAwait(false);
+        using var applied = await ChatJson(profile, key, "apply-template", body, deadline, loading).ConfigureAwait(false);
         if (applied == null) throw new InvalidOperationException("This llama.cpp server cannot apply its chat template for token budgeting. Update the runtime before sending; no approximate token count is substituted.");
         var prompt = applied.RootElement.GetProperty("prompt").GetString()!;
-        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, ct).ConfigureAwait(false);
+        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, deadline, loading).ConfigureAwait(false);
         if (tokens == null) throw new InvalidOperationException("This server cannot tokenize its prompt. Update the llama.cpp runtime.");
         var context = server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window.");
         int tokenCount = tokens.RootElement.GetProperty("tokens").GetArrayLength();

@@ -166,7 +166,7 @@ public sealed partial class MainWindow
     {
         using var ct = new CancellationTokenSource(); engineCancel = ct; engineWork = start; engineTitle = start.TrimEnd('…'); enginePart = null; engineNote = ""; ModelsChanged?.Invoke();
         try { engineNote = await work(ct.Token); return true; }
-        catch (OperationCanceledException) { engineNote = "Cancelled. What you had is unchanged."; return false; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { engineNote = "Cancelled. What you had is unchanged."; return false; }
         catch (Exception e) { engineNote = "That didn’t work: " + e.Message + " What you had is unchanged."; return false; }
         finally { engineWork = null; engineCancel = null; enginePart = null; ModelsChanged?.Invoke(); }
     }

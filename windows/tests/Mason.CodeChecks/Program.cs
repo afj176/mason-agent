@@ -33,6 +33,7 @@ if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChec
 if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 if(args.Length==2 && args[0]=="--mcp-server-checks"){int count=0;await McpServerChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" MCP server checks passed.");return;}
 if(args.Length==2 && args[0]=="--trust-checks"){int count=0;await TrustChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" trust checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-timeout-checks"){int count=0;await ModelTimeoutChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model time limit checks passed.");return;}
 if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -175,6 +176,7 @@ try
     await ModelReplyChecks.Run(root, Check);
     await McpServerChecks.Run(Path.Combine(root, "mcp-servers"), Check);
     await TrustChecks.Run(root, Check);
+    await ModelTimeoutChecks.Run(Path.Combine(root, "model-timeouts"), Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
