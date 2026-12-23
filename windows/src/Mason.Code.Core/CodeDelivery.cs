@@ -23,8 +23,8 @@ public static class CodeDelivery
         catch(InvalidDataException){oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/heads/"+branch+"^{commit}"],ct);}
         if(!Oid(oid))throw new InvalidDataException("Cannot resolve target branch.");
         var origin=new ExperimentOrigin(workspace.Root,Guid.Empty,null,oid);var patches=new List<ReviewedPatch>();
-        foreach(var path in await CodeExperiment.Changed(workspace,origin,ct)){
-            foreach(var h in await CodeExperiment.Hunks(workspace,origin,path,ct))patches.Add(new(path,h));
+        foreach(var path in await CodeExperiment.Changed(workspace,origin,ct,forCommit:true)){
+            foreach(var h in await CodeExperiment.Hunks(workspace,origin,path,ct,forCommit:true))patches.Add(new(path,h));
             if(patches.Count>128 || patches.Sum(p=>p.Hunk.Patch.Length)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
         }
         return(oid,patches.ToArray());
@@ -76,7 +76,7 @@ public static class CodeDelivery
         string tip=await Gh(workspace,["api","repos/"+draft.Repository+"/commits/"+Uri.EscapeDataString(draft.Base),"--jq",".sha"],ct);
         if(tip!=draft.BaseCommit)throw new IOException("The remote base moved. Refresh it and review again.");
         // No force option. Retry can only publish the same immutable commit or fast-forward it.
-        await CodeExperiment.Git(workspace,["push","https://github.com/"+draft.Repository+".git",draft.Commit+":refs/heads/"+draft.Branch],ct);
+        await CodeExperiment.Git(workspace,["push","https://github.com/"+draft.Repository+".git",draft.Commit+":refs/heads/"+draft.Branch],ct,use:GitUse.Push);
         var prior=await Gh(workspace,["pr","list","--repo",draft.Repository,"--head",draft.Branch,"--base",draft.Base,"--state","all","--json","url,headRefOid"],ct);
         using(var list=JsonDocument.Parse(prior))foreach(var pr in list.RootElement.EnumerateArray()){
             if(pr.GetProperty("headRefOid").GetString()!=draft.Commit)throw new IOException("A pull request already uses this branch with other content.");

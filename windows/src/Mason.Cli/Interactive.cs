@@ -1124,7 +1124,7 @@ internal sealed partial class Interactive
             var plan = CodeRewind.PreviewUndo(store, session, turn);
             if (plan.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  That request changed no files.")); }
             foreach (var change in plan.Take(30))
-                Term.Line("    " + (change.Conflict ? Term.Paint(Term.Yellow, "! " + change.Path + "  changed since; will be left alone") : (change.To == null ? Term.Paint(Term.Red, "- ") : change.From == null ? Term.Paint(Term.Green, "+ ") : Term.Paint(Term.Accent, "~ ")) + change.Path));
+                Term.Line("    " + (change.Lost || change.Conflict ? Term.Paint(Term.Yellow, "! " + change.Path + (change.Lost ? "  " + SnapshotRestore.VersionGone : "  changed since") + "; will be left alone") : (change.To == null ? Term.Paint(Term.Red, "- ") : change.From == null ? Term.Paint(Term.Green, "+ ") : Term.Paint(Term.Accent, "~ ")) + change.Path));
             if (plan.Length > 30) Term.Line(Term.Paint(Term.Dim, $"    … and {plan.Length - 30} more"));
             if (Term.Interactive)
             {
@@ -1135,7 +1135,8 @@ internal sealed partial class Interactive
         }
         var result = undo ? CodeRewind.Undo(store, session, turn.Id) : CodeRewind.Redo(store, session, turn.Id);
         Term.Line(Term.Paint(Term.Green, $"  ✓ {result.Restored} restored, {result.Created} created, {result.Deleted} deleted") +
-            (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : ""));
+            (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : "") +
+            (result.NotPutBack.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  could not be put back: {result.NotPutBackWords}") : ""));
     }
 
     void Rules(string rest)

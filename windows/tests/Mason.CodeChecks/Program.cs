@@ -65,6 +65,8 @@ if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.R
 if(args.Length==2 && args[0]=="--rich-block-checks"){int count=0;RichBlockChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rich block checks passed.");return;}
 if(args.Length==2 && args[0]=="--full-access-checks"){int count=0;await FullAccessChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" full access checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
+if(args.Length==2 && args[0]=="--undo-commit-checks"){int count=0;await UndoCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo and commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--own-git-checks"){int count=0;await OwnGitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" own Git checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
@@ -343,6 +345,8 @@ try
     await ComputerUseChecks.Run(root,Check);
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
+    await OwnGitChecks.Run(root,Check);
+    await UndoCommitChecks.Run(root,Check);
     await HarnessCodexClaudeChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();

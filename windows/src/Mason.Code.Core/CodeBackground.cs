@@ -38,8 +38,8 @@ public static partial class CodeBackground
         return (stem.Length == 0 ? "run" : stem) + "-" + Guid.NewGuid().ToString("N")[..4];
     }
 
-    static async Task<string> Git(string folder, IEnumerable<string> args, CancellationToken ct, int seconds = 60) =>
-        await CodeOwnedHelper.Run(CodeCommand.ResolveExecutable("git", folder), args, "", folder, ct, seconds);
+    static Task<string> Git(string folder, IEnumerable<string> args, CancellationToken ct, int seconds = 60, GitUse use = GitUse.Look) =>
+        CodeOwnGit.Ask(folder, args, ct, seconds: seconds, use: use);
 
     /// <summary>Whether the folder is a Git checkout with at least one commit, which a worktree needs.</summary>
     public static async Task<bool> IsRepository(string project, CancellationToken ct)
@@ -57,7 +57,7 @@ public static partial class CodeBackground
     {
         var root = new CodeWorkspace(project).Root;
         if (!Directory.Exists(Path.Combine(root, ".git"))) await Git(root, ["init", "--quiet"], ct);
-        await Git(root, ["add", "--all"], ct, 120);
+        await Git(root, ["add", "--all"], ct, 120, GitUse.Add);
         await Git(root, ["-c", "user.name=Mason", "-c", "user.email=mason@localhost", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "Starting point for Mason background runs"], ct, 120);
     }
 

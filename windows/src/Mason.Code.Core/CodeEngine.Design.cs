@@ -131,7 +131,7 @@ public sealed partial class CodeEngine
             var reply = written.Count == 0 ? "No variant was drawn." : CodeDesign.Words.VariantsHeader(frame) + ": " + string.Join(", ", written.Select(Path.GetFileName)) + ".";
             session.Turns.Add(new CodeTurn { Role = "assistant", Text = reply, FirstActivity = session.Activities.Count });
             session.Messages.Add(new("assistant", reply));
-            user.SnapshotAfter = await Task.Run(() => Snapshot(session));
+            user.SnapshotAfter = await Task.Run(() => Snapshot(session, user.SnapshotBefore));
             session.State = "Completed"; session.Detail = reply; session.Updated = DateTimeOffset.UtcNow;
             store.Save(session);
             return written.ToArray();

@@ -41,7 +41,7 @@ public static class CodeSessionTransfer
         fork.Checkpoints = [];
         fork.Draft = turn.Text;
         fork.State = "Ready";
-        fork.Detail = "Forked before “" + (turn.Text.Length > 50 ? turn.Text[..50] + "…" : turn.Text) + "”. Edit the request and send it." + (files is { } f ? $" Files restored: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? $", {f.Conflicts.Length} kept because they changed since." : ".") : "");
+        fork.Detail = "Forked before “" + (turn.Text.Length > 50 ? turn.Text[..50] + "…" : turn.Text) + "”. Edit the request and send it." + (files is { } f ? $" Files restored: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? $", {f.Conflicts.Length} kept because they changed since." : ".") + (f.NotPutBack.Length > 0 ? " Could not be put back: " + f.NotPutBackWords + "." : "") : "");
         store.Save(fork);
         return (fork, files);
     }

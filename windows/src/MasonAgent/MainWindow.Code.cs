@@ -703,7 +703,7 @@ public sealed partial class MainWindow
             if(plan.Length==0){state.Text="That request did not change any files.";}
             var rows=new StackPanel{Spacing=6};
             foreach(var change in plan.Take(40)){
-                var (glyph,verb)=change.Conflict?("\uE7BA","Changed since · kept"):(redo?change.To:change.From)==null?("\uE74D","Remove"):(redo?change.From:change.To)==null?("\uE710","Recreate"):("\uE777","Restore");
+                var (glyph,verb)=change.Lost?("\uE7BA","Can't be read from Git · kept"):change.Conflict?("\uE7BA","Changed since · kept"):change.To==null?("\uE74D","Remove"):change.From==null?("\uE710","Recreate"):("\uE777","Restore");
                 var line=Row(Glyph(glyph,14),new TextBlock{Text=change.Path,Style=Token("MasonMono"),VerticalAlignment=VerticalAlignment.Center},new TextBlock{Text=verb,Style=Token("MasonCaptionSecondary"),VerticalAlignment=VerticalAlignment.Center});
                 rows.Children.Add(line);
             }
@@ -1069,11 +1069,11 @@ public sealed partial class MainWindow
                 {
                     var chip=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5};
                     chip.Children.Add(new TextBlock{Text=System.IO.Path.GetFileName(file.Path),FontFamily=new FontFamily("Cascadia Mono, Consolas"),FontSize=11.5});
-                    if(file.Conflict)chip.Children.Add(new TextBlock{Text="changed since, left alone",FontSize=11.5,Style=Token("MasonCaptionTertiary")});
+                    if(file.Conflict)chip.Children.Add(new TextBlock{Text=file.Left,FontSize=11.5,Style=Token("MasonCaptionTertiary")});
                     else{if(file.Removed>0)chip.Children.Add(new TextBlock{Text="−"+file.Removed,Style=Token("MasonRemovedText")});if(file.Added>0)chip.Children.Add(new TextBlock{Text="+"+file.Added,Style=Token("MasonAddedText")});}
                     var pill=new Border{Child=chip,Padding=new Thickness(7,2,7,2),CornerRadius=new CornerRadius(5),Background=(Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"]};
                     ToolTipService.SetToolTip(pill,file.Path);
-                    double width=System.IO.Path.GetFileName(file.Path).Length*7+(file.Conflict?150:60);
+                    double width=System.IO.Path.GetFileName(file.Path).Length*7+(file.Conflict?file.Left.Length*6:60);
                     if(line==null||used+width>420){line=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};rows.Children.Add(line);used=0;}
                     line.Children.Add(pill);used+=width+6;
                 }

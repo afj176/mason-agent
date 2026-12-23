@@ -17,8 +17,9 @@ public static class CodeWorktree
             throw new ArgumentException("Choose a new worktree path outside the source checkout.");
         var parent=Path.GetDirectoryName(target)??throw new ArgumentException("Missing destination parent.");
         _=new CodeWorkspace(parent);
-        var git=CodeCommand.ResolveExecutable("git",source.Root);
-        await CodeOwnedHelper.Run(git,[..await CodeGitOptions.ForLocalChange(source,ct),"worktree","add","-b",branch,"--",target,revision],"",source.Root,ct,120);
-        return new CodeWorkspace(target).Root;
+        await CodeOwnGit.Ask(source.Root,["worktree","add","-b",branch,"--",target,revision],ct,seconds:120);
+        var made=new CodeWorkspace(target).Root;
+        await Task.Run(()=>CodeOwnGit.FillPointers(made,ct),ct);
+        return made;
     }
 }

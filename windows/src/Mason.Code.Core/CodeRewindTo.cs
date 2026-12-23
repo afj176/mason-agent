@@ -8,7 +8,11 @@ namespace Mason.Code;
 public enum RewindScope { Both, Files, Conversation }
 
 /// <summary>One file a rewind changes, with the lines it adds and removes, or a conflict that is left alone.</summary>
-public sealed record RewindFile(string Path, int Added, int Removed, bool Conflict);
+public sealed record RewindFile(string Path, int Added, int Removed, bool Conflict)
+{
+    /// <summary>Why the file is left alone, for the ones that are.</summary>
+    public string Left { get; init; } = "changed since, left alone";
+}
 
 /// <summary>What rewinding to before one of your messages would do.</summary>
 public sealed record RewindPlan(CodeTurn Turn, int Number, RewindFile[] Files, int Replies, bool CanFiles, bool CanConversation)
@@ -28,6 +32,7 @@ public sealed record RewindDone(RewindScope Scope, string Draft, SnapshotRestore
             if (Files is { } f) words.Append(" · " + CodeTurnRewind.Count(f.Restored + f.Created + f.Deleted, "file", "files") + " put back");
             if (RemovedTurns > 0) words.Append(" · " + CodeTurnRewind.Count(RemovedTurns, "message", "messages") + " removed");
             if (Files is { Conflicts.Length: > 0 } c) words.Append(". Left as they are because they changed since: " + string.Join(", ", c.Conflicts.Take(8)));
+            if (Files is { NotPutBack.Length: > 0 } n) words.Append(". Could not be put back: " + n.NotPutBackWords);
             return words.Append('.').ToString();
         }
     }
@@ -73,12 +78,18 @@ public static class CodeTurnRewind
     {
         var paths = turn.Edits.Select(e => Norm(e.Path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (store != null && turn.SnapshotBefore is { } before && turn.SnapshotAfter is { } after)
-            try { foreach (var change in CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, before, after)) paths.Add(Norm(change.Path)); }
+            try { foreach (var path in CodeSnapshots.Changed(store.SettingsRoot, session.Workspace, before, after)) paths.Add(Norm(path)); }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
         return paths;
     }
 
-    internal static string Norm(string path) => path.Replace('\\', '/').TrimStart('.', '/');
+    internal static string Norm(string path)
+    {
+        path = path.Replace('\\', '/');
+        // "./src/a.cs" is src/a.cs, and a name's own first dot (.gitignore) stays.
+        while (path.StartsWith("./", StringComparison.Ordinal) || path.StartsWith('/')) path = path[(path[0] == '/' ? 1 : 2)..];
+        return path;
+    }
 
     static void Idle(CodeSession session)
     {
@@ -115,11 +126,15 @@ public static class CodeTurnRewind
             {
                 var from = Latest(session, index)!.Value;
                 var root = Path.GetFullPath(session.Workspace);
-                foreach (var change in CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, from, turn.SnapshotBefore!.Value))
+                var plan = CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, from, turn.SnapshotBefore!.Value);
+                var versions = new SnapshotVersions(store.SettingsRoot, session.Workspace, from, turn.SnapshotBefore!.Value);
+                foreach (var change in versions.InOrder(plan, c => c.To ?? ""))
                 {
                     var full = Path.Combine(root, change.Path);
                     string current = File.Exists(full) ? Text(File.ReadAllBytes(full)) : "";
-                    string target = change.To == null ? "" : Text(CodeSnapshots.Content(store.SettingsRoot, session.Workspace, change.To));
+                    // A version nobody can read any more is left as it is, so it has nothing to count.
+                    if ((change.Lost ? null : change.To == null ? [] : versions.Read(change.To)) is not { } bytes) { files.Add(new(Norm(change.Path), 0, 0, true) { Left = SnapshotRestore.VersionGone + ", left alone" }); continue; }
+                    string target = Text(bytes);
                     int added = 0, removed = 0;
                     foreach (var row in CodeProtocol.Diff(current.Length == 0 ? null : current, target)) { if (row.Kind == '+') added++; else if (row.Kind == '-') removed++; }
                     files.Add(new(Norm(change.Path), added, removed, change.Conflict));
@@ -180,7 +195,8 @@ public static class CodeTurnRewind
         {
             // The conversation stays, so the model is told the files moved under it.
             session.Messages.Add(new("user", "The user rewound the files to how they were before “" + Clip(turn.Text, 60) + "”. Re-read affected files before relying on earlier observations." +
-                (restored!.Conflicts.Length > 0 ? " Left as they are because they changed since: " + string.Join(", ", restored.Conflicts.Take(20)) : "")));
+                (restored!.Conflicts.Length > 0 ? " Left as they are because they changed since: " + string.Join(", ", restored.Conflicts.Take(20)) : "") +
+                (restored.NotPutBack.Length > 0 ? " Could not be put back: " + restored.NotPutBackWords : "")));
         }
         var done = new RewindDone(scope, turn.Text, restored, removed);
         session.State = "Ready";
@@ -195,7 +211,7 @@ public static class CodeTurnRewind
     static void Reconcile(CodeSession session, SnapshotRestore restored)
     {
         var scope = new CodeWorkspace(session.Workspace);
-        var conflicts = restored.Conflicts.Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var conflicts = restored.Conflicts.Concat(restored.NotPutBack.Select(f => f.Path)).Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var change in session.Changes.Where(c => !c.Restored))
         {
             if (conflicts.Contains(Norm(change.Path))) continue;
@@ -264,22 +280,19 @@ public static class CodeChangeScopes
     }
 
     /// <summary>The working tree against HEAD, as read-only changes (Before from HEAD, After from disk). Runs Git when you
-    /// ask for this view, with hooks and the file system monitor off.</summary>
+    /// ask for this view.</summary>
     public static async Task<IReadOnlyList<CodeChange>> NotCommitted(string workspace, CancellationToken ct)
     {
         var status = await CodeGit.FullStatus(workspace, ct);
         var scope = new CodeWorkspace(workspace);
-        var git = CodeCommand.ResolveExecutable("git", scope.Root);
         var list = new List<CodeChange>();
-        foreach (var file in status.Files.Take(200))
+        var shown = status.Files.Take(200).ToArray();
+        var asked = shown.Where(f => !f.Status.Contains('?') && !f.Status.StartsWith('A')).Select(f => f.PreviousPath ?? f.Path).Distinct(StringComparer.Ordinal).ToArray();
+        var committed = await Task.Run(() => CodeOwnGit.AtHead(scope.Root, asked, ct), ct);
+        foreach (var file in shown)
         {
             ct.ThrowIfCancellationRequested();
-            string? before = null;
-            if (!file.Status.Contains('?') && !file.Status.StartsWith('A'))
-            {
-                try { before = await CodeOwnedHelper.Run(git, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--literal-pathspecs", "show", "HEAD:" + (file.PreviousPath ?? file.Path)], "", scope.Root, ct, rawOutput: true); }
-                catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { before = null; }
-            }
+            string? before = committed.TryGetValue(file.PreviousPath ?? file.Path, out var bytes) ? new UTF8Encoding(false).GetString(bytes).TrimStart('﻿') : null;
             string after = "";
             try
             {

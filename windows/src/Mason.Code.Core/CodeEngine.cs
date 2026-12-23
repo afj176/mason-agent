@@ -146,6 +146,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return null; }
     }
+    /// <summary>What the command that just ended changed, its own commits included (docs/design/review-fixes.md §3).</summary>
+    SnapshotChange[] CommandChanges(CodeSession session, WorkspaceSnapshot before)
+    {
+        if (CommandSnapshot(session) is not { } after) return [];
+        try { return CodeSnapshots.Compare(store.SettingsRoot, session.Workspace, before, after, fresh: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return []; }
+    }
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
     {
         if(activeSession!=session || activeTurn==null)throw new InvalidOperationException("No active turn in this session.");
@@ -235,7 +242,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 finally{
                     if(session.Turns.Skip(turnsBefore).FirstOrDefault(t=>t.Role=="user") is {} started && before!=null){
-                        started.SnapshotBefore=before;started.SnapshotAfter=await Task.Run(()=>Snapshot(session));
+                        started.SnapshotBefore=before;started.SnapshotAfter=await Task.Run(()=>Snapshot(session,before));
                         try{store.Save(session);}catch(IOException){}
                     }
                 }
@@ -262,11 +269,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
         }
     }
-    Guid? Snapshot(CodeSession session)
+    /// <summary>Takes an undo snapshot. The one that ends a run is compared with the one it began with (<paramref name="since"/>).</summary>
+    Guid? Snapshot(CodeSession session,Guid? since=null)
     {
         // Undo is a convenience: a snapshot failure must never block or fail the run.
-        try{return CodeSnapshots.Capture(store.SettingsRoot,session.Workspace).Id;}
-        catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or DirectoryNotFoundException){diagnostic?.Invoke(e);return null;}
+        Guid? taken=null;
+        try{
+            var snapshot=CodeSnapshots.Capture(store.SettingsRoot,session.Workspace);taken=snapshot.Id;
+            if(since is {} before)CodeSnapshots.Finish(store.SettingsRoot,session.Workspace,before,snapshot);
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or DirectoryNotFoundException){diagnostic?.Invoke(e);}
+        return taken;
     }
     async Task RunTurn(CodeSession session,string input,CancellationToken cancellation,CodeFollowUp? followUp,CodeReviewComment[] review)
     {
@@ -799,8 +812,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         if (verified) { verified = false; session.Verification = "Project verification stale"; }
                     }
                     result = await Execute(scope, session, action, activity, services, cancellation);
-                    if (commandBefore != null && await Task.Run(() => CommandSnapshot(session)) is { } commandAfter)
-                        foreach (var made in CodeSnapshots.Diff(commandBefore, commandAfter))
+                    if (commandBefore != null)
+                        foreach (var made in await Task.Run(() => CommandChanges(session, commandBefore)))
                         {
                             if (!user.Edits.Any(e => StringComparer.OrdinalIgnoreCase.Equals(e.Path, made.Path)))
                                 commandFirst.Add(made.Path);
@@ -1370,7 +1383,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "apply_patch": return await ApplyPatch(scope, session, a, request => Review(request), ct);
             case "git_status":
                 CodeProtocol.Exact(a);
-                await Review(new(tool,"Inspect full Git status?","Git runs with your Windows account and may run repository-configured filters."));
+                await Review(new(tool,"Inspect full Git status?","Git runs with your Windows account; the repository's hooks and filters stay off."));
                 return new(JsonSerializer.Serialize(await CodeGit.FullStatus(scope.Root,ct)));
             case "repository_map":
                 CodeProtocol.Exact(a,"query");
