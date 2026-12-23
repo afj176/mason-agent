@@ -187,4 +187,4 @@ There is no account and no telemetry.
 
 ## License
 
-[MIT](LICENSE). Manrope is used under the SIL Open Font License 1.1; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). The downloads also contain the work of others: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) names each part and its licence.

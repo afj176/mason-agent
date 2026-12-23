@@ -1,11 +1,11 @@
 # Builds the Windows app and command line and runs the scripted coding checks on a pull request, before the merge
-# (all but the detached terminal check, which needs a real PC).
+# (all but the detached terminal check, which needs a real PC). Packaging runs beside them, on a machine of its own.
 # A release (release.yml) only builds and packages, so a failing check stops a pull request, never a release.
 name: Windows
 
 on:
   pull_request:
-    paths: ['windows/**', 'shared/discover/**', 'shared/models/**', 'shared/tests/cli_model_recovery.py', 'shared/tests/design-board.json', 'shared/tests/design-look.json', '.github/workflows/windows.yml']
+    paths: ['windows/**', 'shared/discover/**', 'shared/models/**', 'shared/tests/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 
 permissions:
@@ -14,6 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       # The runner's account is an elevated administrator, so every folder it makes is owned by the Administrators
       # group. Git can refuse such a repository ("dubious ownership"), which no user's PC does.
@@ -43,7 +44,17 @@ jobs:
           MASON_SKIP_TERMINAL_CHECK: '1'
         run: ./windows/scripts/Run-Checks.ps1
 
-      # The same script a release runs, without the installer, so a release cannot fail on a step no pull request ran.
+  # The same script a release runs, without the installer, so a release cannot fail on a step no pull request ran.
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Package as a release does
         shell: pwsh
         run: |

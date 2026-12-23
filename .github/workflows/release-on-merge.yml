@@ -15,15 +15,18 @@ on:
 permissions:
   contents: write
 
-# One release at a time, in merge order, so two merges never take the same version number.
+# One release at a time, so two merges never take the same version number. The rest wait in line: without "queue: max"
+# only the newest waiting run is kept, and closing any other pull request would drop a release that waits its turn.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   version:
     if: "github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'release: skip')"
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:

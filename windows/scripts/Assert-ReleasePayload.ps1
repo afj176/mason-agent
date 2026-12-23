@@ -23,5 +23,8 @@ foreach($file in 'Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.Core.
 foreach ($file in @('Microsoft.Playwright.dll','.playwright/node/win32_x64/node.exe','.playwright/node/LICENSE','.playwright/package/cli.js','.playwright/package/LICENSE')) {
     if (!(Test-Path -LiteralPath (Join-Path $payloadRoot $file) -PathType Leaf)) { throw "Missing browser verification dependency: $file" }
 }
+foreach ($file in @('licenses/packages.txt','licenses/Microsoft.NETCore.App.Runtime.win-x64/LICENSE.TXT','licenses/Microsoft.NETCore.App.Runtime.win-x64/THIRD-PARTY-NOTICES.TXT','licenses/Microsoft.WindowsAppSDK.WinUI/license.txt','licenses/Microsoft.Web.WebView2/LICENSE.txt','language-tools/typescript/LICENSE.txt','language-tools/typescript/ThirdPartyNoticeText.txt')) {
+    if (!(Test-Path -LiteralPath (Join-Path $payloadRoot $file) -PathType Leaf)) { throw "Missing licence of a shipped part: $file" }
+}
 $platforms = @(Get-ChildItem -LiteralPath (Join-Path $payloadRoot '.playwright/node') -Directory)
 if ($platforms.Count -ne 1 -or $platforms[0].Name -ne 'win32_x64') { throw 'The Windows payload must include only the Windows x64 browser driver.' }

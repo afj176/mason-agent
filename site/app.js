@@ -80,7 +80,14 @@
     for (var i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] > b[i]; }
     return true;
   }
-  function setText(selector, text) { document.querySelectorAll(selector).forEach(function (el) { el.textContent = text; }); }
+  // The page itself names no version, so it can never show an old one: the words appear once GitHub has answered.
+  function setVersion(selector, text) {
+    document.querySelectorAll(selector).forEach(function (el) {
+      el.textContent = text;
+      var line = el.closest("[data-version-line]");
+      if (line) line.hidden = false;
+    });
+  }
   function apply(found) {
     (found.assets || []).forEach(function (asset) {
       if (!(asset.size > 0) || typeof asset.browser_download_url !== "string") return;
@@ -101,14 +108,14 @@
     if (preview) {
       apply(preview);
       var previewVersion = versionOf(preview.name);
-      if (previewVersion) setText("[data-preview-version]", previewVersion);
+      if (previewVersion) setVersion("[data-preview-version]", previewVersion);
     }
     if (latest && typeof latest.tag_name === "string") {
       var version = versionOf(latest.tag_name);
       apply(latest);
       if (version) {
-        setText("[data-version]", version);
-        if ((latest.assets || []).some(function (asset) { return asset.name === "MasonAgent-macos.pkg"; })) setText("[data-preview-version]", version);
+        setVersion("[data-version]", version);
+        if ((latest.assets || []).some(function (asset) { return asset.name === "MasonAgent-macos.pkg"; })) setVersion("[data-preview-version]", version);
         document.querySelectorAll("[data-before]").forEach(function (el) { el.hidden = atLeast(version, el.getAttribute("data-before")); });
         document.querySelectorAll("[data-from]").forEach(function (el) { el.hidden = !atLeast(version, el.getAttribute("data-from")); });
       }

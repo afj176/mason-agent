@@ -20,7 +20,7 @@ python3 -m pip install --quiet --no-index --find-links "$work/wheels" --no-deps 
 
 cp "$config/package.json" "$config/package-lock.json" "$work/"
 npm ci --prefix "$work" --ignore-scripts --no-audit --no-fund >/dev/null
-cp "$work/node_modules/typescript/lib/typescript.js" "$work/node_modules/typescript/LICENSE.txt" "$target/typescript/"
+cp "$work/node_modules/typescript/lib/typescript.js" "$work/node_modules/typescript/LICENSE.txt" "$work/node_modules/typescript/ThirdPartyNoticeText.txt" "$target/typescript/"
 cp "$work"/node_modules/typescript/lib/lib.*.d.ts "$target/typescript/"
 
 [ -f "$target/python/jedi/__init__.py" ] && [ -f "$target/typescript/typescript.js" ] || { echo "The language tools are incomplete."; exit 1; }

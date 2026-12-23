@@ -26,6 +26,7 @@ foreach($name in 'mason.exe','mason.dll','mason.deps.json','mason.runtimeconfig.
 & (Join-Path $payload 'mason.exe') --help
 if($LASTEXITCODE -ne 0){throw 'Published CLI failed startup'}
 & (Join-Path $PSScriptRoot 'Build-CliLauncher.ps1') -Payload $payload
+& (Join-Path $PSScriptRoot 'Collect-Licenses.ps1') -Payload $payload -Assets (Join-Path $appRoot 'src/MasonAgent/obj/project.assets.json')
 & (Join-Path $PSScriptRoot 'Assert-ReleasePayload.ps1') -Payload $payload
 Confirm-Source
 if(!([Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $payload 'MasonAgent.dll')).ProductVersion).EndsWith("+$commit")){throw 'Published app has the wrong source revision.'}
@@ -33,9 +34,7 @@ $source=[ordered]@{Version=$Version;Commit=$commit;Tree=(git -C $appRoot rev-par
 [pscustomobject]$source | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'release-source.json') -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination $payload
-$notices=Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md'
-if(Test-Path -LiteralPath $notices){Copy-Item -LiteralPath $notices -Destination $payload}
-New-Item -ItemType Directory -Path (Join-Path $payload 'licenses') -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $appRoot 'src/MasonAgent/Assets/Fonts/LICENSE-Manrope.txt') -Destination (Join-Path $payload 'licenses')
 if(-not(Test-Path -LiteralPath (Join-Path $payload 'MasonAgent.exe')) -or -not(Test-Path -LiteralPath (Join-Path $payload 'MasonAgent.pri'))){throw 'Executable or WinUI resources missing'}
 # Mason Agent never ships the Postgres provider.

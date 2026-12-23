@@ -31,7 +31,10 @@ meson compile -C "$WORK/build"
 [ -n "${MASON_SKIP_TESTS:-}" ] || meson test -C "$WORK/build" --verbose
 DESTDIR="$WORK/root" meson install -C "$WORK/build" >/dev/null
 strip "$WORK/root/usr/bin/mason" "$WORK/root/usr/bin/mason-agent"
-install -Dm644 "$SOURCE/../LICENSE" "$WORK/root/usr/share/doc/mason-agent/copyright"
+# Debian keeps every licence of a package in this one file: Mason's own, then the parts made by others.
+mkdir -p "$WORK/root/usr/share/doc/mason-agent"
+{ cat "$SOURCE/../LICENSE"; echo; cat "$SOURCE/../THIRD-PARTY-NOTICES.md"; } > "$WORK/root/usr/share/doc/mason-agent/copyright"
+chmod 644 "$WORK/root/usr/share/doc/mason-agent/copyright"
 
 # ---- .deb ----
 # Library dependencies are read from the binaries, so the package asks for exactly what they link against.
@@ -62,7 +65,7 @@ PORTABLE="$WORK/mason-agent-$VERSION-linux-$ARCH"
 mkdir -p "$PORTABLE"
 cp -r "$WORK/root/usr/bin" "$WORK/root/usr/share" "$PORTABLE/"
 rm -rf "$PORTABLE/share/doc"
-cp "$SOURCE/../LICENSE" "$PORTABLE/"
+cp "$SOURCE/../LICENSE" "$SOURCE/../THIRD-PARTY-NOTICES.md" "$PORTABLE/"
 install -m755 "$SOURCE/packaging/install.sh" "$PORTABLE/install.sh"
 tar -C "$WORK" -czf "$DIST/mason-agent-$VERSION-linux-$ARCH.tar.gz" "mason-agent-$VERSION-linux-$ARCH"
 
