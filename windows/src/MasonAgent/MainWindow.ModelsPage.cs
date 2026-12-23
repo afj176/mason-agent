@@ -114,6 +114,7 @@ public sealed partial class MainWindow
     void ShowModels()
     {
         if (modelsPage == null || openMenus > 0 || modelsView == ModelsView.Connections || currentRoute != "Models and connections") return;
+        if (!libraryReadable) ReadLibrarySettings(); // the file may be right again
         var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), ModelsView.Discover => DiscoverPage(), _ => CardPage() };
         FreshenHead();
         var seen = modelsView + Seen(next);

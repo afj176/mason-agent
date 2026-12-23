@@ -116,7 +116,7 @@ public static partial class CodeUpdates
         var asset = SetupAsset(state) ?? throw new InvalidOperationException("This release has no Windows installer yet. Try again later, or use the download page.");
         if (ReadyInstaller(state) is { } ready && Verify(ready, asset)) return ready;
         var path = await Download(asset, Path.Combine(UpdatesFolder(root), state.Latest!), progress, ct, handler, SumsAsset(state));
-        Save(root, Load(root) with { Downloaded = path, DownloadedVersion = state.Latest });
+        Change(root, saved => saved with { Downloaded = path, DownloadedVersion = state.Latest });
         return path;
     }
 
@@ -153,54 +153,61 @@ public static partial class CodeUpdates
         return removed;
     }
 
-    static string Batch(string path) => "\"" + path.Replace("%", "%%") + "\"";
-
     /// <summary>
-    /// The relauncher: waits (up to two minutes) for process <paramref name="waitFor"/> to exit so Setup finds Mason closed,
-    /// runs the installer silently with a log, records its exit code beside the log, then, when <paramref name="relaunch"/>
-    /// is given, opens it through Explorer. Explorer starts Mason exactly as the Start menu does; started by Setup or by
-    /// this script directly, Windows' RedirectionGuard would refuse the junctions model folders use (see MasonAgent.iss).
+    /// The relauncher: waits (up to two minutes) for process MASON_WAIT_FOR to exit so Setup finds Mason closed, runs the
+    /// installer silently with a log, records its exit code beside the log, then, when MASON_REOPEN is given, opens it
+    /// through Explorer. Explorer starts Mason exactly as the Start menu does; started by Setup or by this script directly,
+    /// Windows' RedirectionGuard would refuse the junctions model folders use (see MasonAgent.iss).
+    /// No path stands in the script. It would be read in the PC's own code page, and a % in it would start a variable; a
+    /// path that comes from a variable goes in as it is, so the user's folder may have any name (docs/design/review-fixes.md §25).
+    /// Windows' own tools by full path: with Git's Unix tools first on PATH, "find" is GNU find, which fails on this search,
+    /// and the script would decide Mason had already exited. The exit code's file comes first on its line: "echo 0>file"
+    /// would redirect handle 0 instead of writing the code.
     /// </summary>
-    public static string RelaunchScript(string setup, string log, int waitFor, string? relaunch)
-    {
-        var lines = new List<string>
-        {
-            "@echo off",
-            "setlocal",
-            "set tries=0",
-            ":wait",
-            // Windows' own tools by full path: with Git's Unix tools first on PATH, "find" is GNU find, which fails on
-            // this search, and the script would decide Mason had already exited.
-            $"\"%SystemRoot%\\System32\\tasklist.exe\" /FI \"PID eq {waitFor}\" /NH 2>nul | \"%SystemRoot%\\System32\\find.exe\" \" {waitFor} \" >nul",
-            "if errorlevel 1 goto install",
-            "set /a tries+=1",
-            "if %tries% GEQ 120 goto install",
-            "\"%SystemRoot%\\System32\\PING.EXE\" -n 2 127.0.0.1 >nul",
-            "goto wait",
-            ":install",
-            $"{Batch(setup)} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG={Batch(log)}",
-            // Redirect first: "echo 0>file" would redirect handle 0 instead of writing the code.
-            $">{Batch(log + ".exit")} echo %errorlevel%",
-        };
-        if (relaunch != null) lines.Add($"\"%SystemRoot%\\explorer.exe\" {Batch(relaunch)}");
-        lines.Add("endlocal");
-        return string.Join("\r\n", lines) + "\r\n";
-    }
+    internal const string RelaunchScript = """
+        @echo off
+        set tries=0
+        :wait
+        "%SystemRoot%\System32\tasklist.exe" /FI "PID eq %MASON_WAIT_FOR%" /NH 2>nul | "%SystemRoot%\System32\find.exe" " %MASON_WAIT_FOR% " >nul
+        if errorlevel 1 goto install
+        set /a tries+=1
+        if %tries% GEQ 120 goto install
+        "%SystemRoot%\System32\PING.EXE" -n 2 127.0.0.1 >nul
+        goto wait
+        :install
+        "%MASON_SETUP%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="%MASON_SETUP_LOG%"
+        >"%MASON_SETUP_LOG%.exit" echo %errorlevel%
+        if defined MASON_REOPEN "%SystemRoot%\explorer.exe" "%MASON_REOPEN%"
 
-    /// <summary>Writes the relauncher next to the installer and starts it detached. Returns the installer log path.</summary>
-    public static string StartInstaller(string root, string setup, int waitFor, string? relaunch)
+        """;
+
+    /// <summary>Writes the relauncher next to the installer and returns how to start it.</summary>
+    internal static ProcessStartInfo Relauncher(string setup, string log, int waitFor, string? relaunch)
     {
-        var folder = Path.GetDirectoryName(Path.GetFullPath(setup))!;
-        var log = Path.Combine(folder, "setup-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".log");
+        var folder = Path.GetDirectoryName(setup)!;
         var script = Path.Combine(folder, "install-and-relaunch.cmd");
-        File.WriteAllText(script, RelaunchScript(Path.GetFullPath(setup), log, waitFor, relaunch), Encoding.ASCII);
-        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
-        var info = new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + script + "\"")
+        File.WriteAllText(script, RelaunchScript.ReplaceLineEndings("\r\n"), Encoding.ASCII);
+        // /s takes the outer quotes away and leaves the inner ones, which & and ^ in a folder's name need; ! is only a
+        // letter with /v:off.
+        var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"), "/d /e:on /v:off /s /c \"\"%MASON_RELAUNCHER%\"\"")
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder,
             RedirectStandardInput = false, RedirectStandardOutput = false, RedirectStandardError = false
         };
-        using var process = Process.Start(info) ?? throw new IOException("The installer helper could not be started.");
+        info.Environment["MASON_RELAUNCHER"] = script;
+        info.Environment["MASON_SETUP"] = setup;
+        info.Environment["MASON_SETUP_LOG"] = log;
+        info.Environment["MASON_WAIT_FOR"] = waitFor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        info.Environment["MASON_REOPEN"] = relaunch;
+        return info;
+    }
+
+    /// <summary>Starts the relauncher, detached. Returns the installer log path.</summary>
+    public static string StartInstaller(string root, string setup, int waitFor, string? relaunch)
+    {
+        setup = Path.GetFullPath(setup);
+        var log = Path.Combine(Path.GetDirectoryName(setup)!, "setup-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".log");
+        using var process = Process.Start(Relauncher(setup, log, waitFor, relaunch)) ?? throw new IOException("The installer helper could not be started.");
         return log;
     }
 }

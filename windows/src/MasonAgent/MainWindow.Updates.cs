@@ -10,7 +10,7 @@ namespace Mason;
 /// "A new Mason is out": the update card at the foot of the sidebar and Settings › General. The daily check (silent on
 /// failure) is CodeUpdates, shared with the CLI. Update downloads the installer from the pinned GitHub release and
 /// checks its SHA-256; Restart now stops owned models, hands over to a relauncher that runs Setup silently once Mason
-/// has exited, and opens Mason again through Explorer. A portable copy has no installer: Update opens the release page.
+/// has exited, and opens Mason again through Explorer. A copy that came as a ZIP: Update opens the release page.
 /// </summary>
 public sealed partial class MainWindow
 {
@@ -28,13 +28,15 @@ public sealed partial class MainWindow
     Border? updateCard;
     StackPanel? updateCardBody;
     readonly DispatcherTimer updateIdle = new() { Interval = TimeSpan.FromSeconds(1) };
+    /// <summary>Asks every hour whether a day has gone by since the last check, for a Mason that stays open.</summary>
+    readonly DispatcherTimer updateAgain = new() { Interval = TimeSpan.FromHours(1) };
     // Set only by review captures, so the card can be drawn in each state without a real release.
     bool updatePreview;
 
     /// <summary>A stack with 2 px between title and subtitle.</summary>
     static StackPanel Stack2(params UIElement[] items) { var p = new StackPanel { Spacing = 2 }; foreach (var i in items) p.Children.Add(i); return p; }
 
-    static bool PortableCopy => CodeUpdates.Portable(AppContext.BaseDirectory);
+    static bool ZipCopy { get; } = CodeUpdates.ZipCopy(AppContext.BaseDirectory);
 
     /// <summary>
     /// The update card (shared contract with the window shell, which places it at the sidebar foot above Add project and
@@ -63,7 +65,14 @@ public sealed partial class MainWindow
             if (restartWhenIdle && !WorkGoingOn) { updateIdle.Stop(); RestartToUpdate(); return; }
             RenderUpdateCard();
         };
-        Closed += (_, _) => { updateIdle.Stop(); updateDownload?.Cancel(); if (installOnClose != null) LaunchInstaller(installOnClose == "restart"); };
+        updateAgain.Tick += async (_, _) =>
+        {
+            // An update on its way stays the one that was chosen; the next start looks for a newer one.
+            bool busy = WorkGoingOn || updateDownload != null || installOnClose != null;
+            try { if (await Task.Run(() => CodeUpdates.CheckAgain(Store.Root, busy))) ShowUpdateNotice(); } catch (Exception) { }
+        };
+        updateAgain.Start();
+        Closed += (_, _) => { updateIdle.Stop(); updateAgain.Stop(); updateDownload?.Cancel(); if (installOnClose != null) LaunchInstaller(installOnClose == "restart"); };
         extraCaptures.Add(("update-available", () => PreviewUpdate(UpdateStage.Available)));
         extraCaptures.Add(("update-downloading", () => PreviewUpdate(UpdateStage.Downloading)));
         extraCaptures.Add(("update-ready", () => PreviewUpdate(UpdateStage.Ready)));
@@ -92,9 +101,9 @@ public sealed partial class MainWindow
         if (latest == null) { updateStage = UpdateStage.None; RenderUpdateCard(); return; }
         if (updateStage == UpdateStage.Failed && updateVersion == latest) { RenderUpdateCard(); return; }
         updateVersion = latest; updateNotes = state.Notes;
-        updateStage = CodeUpdates.ReadyInstaller(state) != null ? UpdateStage.Ready : UpdateStage.Available;
+        updateStage = !ZipCopy && CodeUpdates.ReadyInstaller(state) != null ? UpdateStage.Ready : UpdateStage.Available;
         RenderUpdateCard();
-        if (updateStage == UpdateStage.Available && state.AutoInstall && !PortableCopy && CodeUpdates.SetupAsset(state) != null) _ = DownloadUpdate(quiet: true);
+        if (updateStage == UpdateStage.Available && state.AutoInstall && !ZipCopy && CodeUpdates.SetupAsset(state) != null) _ = DownloadUpdate(quiet: true);
     }
 
     async Task DownloadUpdate(bool quiet)
@@ -186,8 +195,9 @@ public sealed partial class MainWindow
                 updateCardBody.Children.Add(Title($"Mason {v} is out"));
                 if (!string.IsNullOrWhiteSpace(updateNotes)) updateCardBody.Children.Add(Body(updateNotes));
                 var row = new Grid(); row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                var update = Accent("Update", async (_, _) => { if (updatePreview) return; if (PortableCopy) await OpenReleasePage(); else await DownloadUpdate(quiet: false); });
-                if (PortableCopy) ToolTipService.SetToolTip(update, "This is a portable copy: Update opens the release page to download it.");
+                if (ZipCopy && !updatePreview) updateCardBody.Children.Add(Body("This copy came as a ZIP. Get the new ZIP from the release page and copy its files over this one."));
+                var update = Accent("Update", async (_, _) => { if (updatePreview) return; if (ZipCopy) await OpenReleasePage(); else await DownloadUpdate(quiet: false); });
+                if (ZipCopy) ToolTipService.SetToolTip(update, "Opens the release page. This copy is in " + AppContext.BaseDirectory);
                 row.Children.Add(Actions(update, Link("What's new", async (_, _) => await OpenReleasePage())));
                 var later = Plain("Later", (_, _) =>
                 {
@@ -246,7 +256,7 @@ public sealed partial class MainWindow
         var saved = CodeUpdates.Load(Store.Root);
         var check = new ToggleSwitch { Header = "Check for updates", IsOn = saved.Enabled };
         var automatic = new ToggleSwitch { Header = "Install updates automatically", IsOn = saved.AutoInstall, IsEnabled = saved.Enabled };
-        ToolTipService.SetToolTip(automatic, PortableCopy ? "A portable copy has no installer; the card links to the release page instead." : "Downloads a new release on its own and shows Ready to install when it is verified.");
+        ToolTipService.SetToolTip(automatic, ZipCopy ? "This copy came as a ZIP, so it has no installer; the card opens the release page instead." : "Downloads a new release on its own and shows Ready to install when it is verified.");
         check.Toggled += async (_, _) =>
         {
             try

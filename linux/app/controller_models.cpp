@@ -143,7 +143,7 @@ bool Controller::install_update(bool relaunch) {
         if (relaunch) {
             // The models Mason started stop with it; the new version starts on its own a moment later.
             loaded_.clear();
-            updates::relaunch_later(updates::relaunch_target(update_kind_, program));
+            updates::relaunch_after_exit(updates::relaunch_target(update_kind_, program));
         }
         return true;
     } catch (const std::exception& error) {
@@ -174,20 +174,29 @@ void Controller::restart_to_update() {
     update_file_ = update_file_.empty() ? updates::downloaded(updates::load(home()), update_kind_, home()) : update_file_;
     const fs::path file = update_file_;
     const updates::Kind kind = update_kind_;
+    // Where this Mason was started from, read before the installer puts the new program there.
+    const fs::path program = updates::self();
     const auto alive = alive_;
     update.restart_waiting = true;
     changed.emit();
-    update_thread_ = std::thread([this, alive, file, kind] {
+    update_thread_ = std::thread([this, alive, file, kind, program] {
         std::string reason;
         try {
-            updates::install(file, kind, updates::self());
+            updates::install(file, kind, program);
         } catch (const std::exception& error) {
             reason = error.what();
         }
         if (!*alive) return;
-        post([this, alive, reason, kind] {
+        post([this, alive, reason, kind, program]() mutable {
             if (!*alive) return;
             update.restart_waiting = false;
+            if (reason.empty()) {
+                try {
+                    updates::relaunch_after_exit(updates::relaunch_target(kind, program));
+                } catch (const std::exception& error) {
+                    reason = error.what();
+                }
+            }
             if (!reason.empty()) {
                 update.stage = UpdateStage::Failed;
                 update.reason = reason;
@@ -195,7 +204,6 @@ void Controller::restart_to_update() {
                 return;
             }
             loaded_.clear();
-            updates::relaunch_later(updates::relaunch_target(kind, updates::self()));
             update = UpdateCard{};
             quit_requested.emit();
         });

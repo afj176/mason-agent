@@ -222,10 +222,10 @@ final class AppModel: ObservableObject {
     @Published var autoInstallUpdates = false
     /// Set while Restart now waits for a run to end.
     @Published var restartPending = false
-    var preparedUpdate: AppUpdate.Prepared?
+    /// The downloaded update that waits for Restart now, or for Mason to quit.
+    @Published var waitingUpdate = AppUpdate.Waiting()
     var updateTask: Task<Void, Never>?
     var updateLoopStarted = false
-    var installOnQuit = false
     var quitObserver: NSObjectProtocol?
 
     /// The Settings tab in view, so "Project settings" can open Settings on the Project tab.

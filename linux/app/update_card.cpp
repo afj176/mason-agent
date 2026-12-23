@@ -68,8 +68,13 @@ Gtk::Widget& MainWindow::update_card() {
     update_card_->set_margin_top(8);
     update_card_->set_margin_bottom(4);
     update_card_->set_visible(false);
-    // Restart now closes this window once the new version is installed; it starts again on its own.
-    controller_.quit_requested.connect([this] { gtk_window_close(GTK_WINDOW(window_)); });
+    // Restart now ends Mason once the new version is installed, whatever other window is open: the new one starts when
+    // this one is gone.
+    controller_.quit_requested.connect([this] {
+        GtkApplication* application = gtk_window_get_application(GTK_WINDOW(window_));
+        gtk_window_close(GTK_WINDOW(window_));
+        if (application) g_application_quit(G_APPLICATION(application));
+    });
     refresh_update_card();
     return *update_card_;
 }

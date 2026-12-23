@@ -345,7 +345,7 @@ extension AppModel {
                         self.updateCard = .downloading(version: release.version, done: done, total: total)
                     }
                 }
-                self?.preparedUpdate = prepared
+                self?.waitingUpdate.ready(prepared)
                 self?.updateCard = .ready(version: release.version)
             } catch is CancellationError {
                 self?.updateCard = .available(release)
@@ -386,7 +386,7 @@ extension AppModel {
     /// Restart now: stops the models this app started, puts the update in place and reopens Mason on this session.
     /// While a run is working it waits for the run to end.
     func restartForUpdate() {
-        guard preparedUpdate != nil else { return }
+        guard waitingUpdate.update != nil else { return }
         if runWorking {
             guard !restartPending else { return }
             restartPending = true
@@ -398,7 +398,7 @@ extension AppModel {
             }
             return
         }
-        guard let prepared = preparedUpdate else { return }
+        guard let prepared = waitingUpdate.take(quitting: false) else { return }
         AppUpdate.rememberSession(selection, home: dataHome)
         loaded.stopAll()
         do {
@@ -412,12 +412,12 @@ extension AppModel {
 
     /// When I quit: the update goes in place as Mason quits, without reopening it.
     func installUpdateWhenQuitting() {
-        guard preparedUpdate != nil else { return }
-        installOnQuit = true
+        waitingUpdate.chooseQuitting()
+        restartPending = false
         guard quitObserver == nil else { return }
         quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.installOnQuit, let prepared = self.preparedUpdate else { return }
+                guard let self, let prepared = self.waitingUpdate.take(quitting: true) else { return }
                 try? AppUpdate.installNow(prepared, waitFor: ProcessInfo.processInfo.processIdentifier, relaunch: false, home: self.dataHome)
             }
         }

@@ -153,30 +153,30 @@ internal static class UpdatesModelsChecks
               CodeUpdates.Tidy(Path.Combine(folder, "no-such-data"), "2.14.0") == 0,
             "Update cleanup: once this Mason is the latest release its own installer goes too, and nothing is offered from it");
         var portable = Directory.CreateDirectory(Path.Combine(folder, "portable")).FullName;
-        bool installed = !CodeUpdates.Portable(portable);
+        File.WriteAllText(Path.Combine(portable, "unins000.exe"), "");
+        bool installed = !CodeUpdates.ZipCopy(portable);
         File.WriteAllText(Path.Combine(portable, "portable.flag"), "");
-        check(installed && CodeUpdates.Portable(portable), "Update: a copy with portable.flag is portable (Update opens the release page)");
+        check(installed && CodeUpdates.ZipCopy(portable), "Update: a copy with portable.flag is portable (Update opens the release page)");
     }
 
     // ── The relauncher, run for real with this program standing in for Setup ────────────────────────────────────────
     static async Task Relauncher(string folder, Action<bool, string> check)
     {
-        Directory.CreateDirectory(Path.Combine(folder, "50% off"));
-        var setup = Environment.ProcessPath!;
+        var setup = UpdateInstallChecks.StandIn(Path.Combine(folder, "50% off"), CodeUpdates.SetupName("2.14.0"));
         var log = Path.Combine(folder, "50% off", "setup.log");
-        var script = CodeUpdates.RelaunchScript(setup, log, 4242, @"C:\Users\x\AppData\Local\Programs\MasonAgent\MasonAgent.exe");
-        check(script.Contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=") && script.Contains("PID eq 4242") && script.Contains("50%% off") &&
-              script.Contains("\"%SystemRoot%\\explorer.exe\" \"C:\\Users\\x\\AppData\\Local\\Programs\\MasonAgent\\MasonAgent.exe\"") && !CodeUpdates.RelaunchScript(setup, log, 1, null).Contains("explorer"),
-            "Relauncher: waits for the PID, runs Setup silently with a log, escapes % and reopens Mason through Explorer");
+        const string app = @"C:\Users\x\AppData\Local\Programs\MasonAgent\MasonAgent.exe";
+        var plan = CodeUpdates.Relauncher(setup, log, 4242, app); var script = File.ReadAllText(plan.Environment["MASON_RELAUNCHER"]!);
+        check(script.Contains("\"%MASON_SETUP%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=\"%MASON_SETUP_LOG%\"") && script.Contains("PID eq %MASON_WAIT_FOR%") &&
+              script.Contains("if defined MASON_REOPEN \"%SystemRoot%\\explorer.exe\" \"%MASON_REOPEN%\"") && !script.Contains(folder) &&
+              plan.Environment["MASON_WAIT_FOR"] == "4242" && plan.Environment["MASON_SETUP"] == setup && plan.Environment["MASON_SETUP_LOG"] == log && plan.Environment["MASON_REOPEN"] == app,
+            "Relauncher: waits for the PID, runs Setup silently with a log and reopens Mason through Explorer; no path stands in the script");
 
         // A short-lived process stands in for Mason; the script must wait for it before running "Setup".
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
         using var mason = Process.Start(new ProcessStartInfo(Path.Combine(system, "PING.EXE"), "-n 4 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
-        var path = Path.Combine(folder, "50% off", "install-and-relaunch.cmd");
-        File.WriteAllText(path, CodeUpdates.RelaunchScript(setup, log, mason.Id, null), Encoding.ASCII);
         // The stand-in Setup asks Windows whether that process is still running at the moment it starts, so the check
         // reads an exit state rather than comparing file times to the exit time.
-        var start = new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true };
+        var start = CodeUpdates.Relauncher(setup, log, mason.Id, null);
         start.Environment["MASON_FAKE_SETUP_WAITED"] = mason.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
         // Git's Unix tools first on PATH (a common Git for Windows choice) must not change how the script waits.
         var gitTools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "usr", "bin");

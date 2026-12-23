@@ -2170,7 +2170,7 @@ public sealed partial class MainWindow
                         Clear();
                         Show(await CodeLanguageServers.Command(rest, new CodeWorkspace(owner.Workspace), Store.Root, CancellationToken.None));
                         return true;
-                    case "/update": Clear(); Show(await CodeUpdates.Command(rest, Store.Root, CodeUpdates.CurrentVersion())); ShowUpdateNotice(); return true;
+                    case "/update": Clear(); Show(await CodeUpdates.Command(rest, Store.Root, CodeUpdates.CurrentVersion(), zipFolder: ZipCopy ? AppContext.BaseDirectory : null)); ShowUpdateNotice(); return true;
                     case "/skills":
                     {
                         var words = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

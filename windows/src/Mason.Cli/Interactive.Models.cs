@@ -616,9 +616,10 @@ internal sealed partial class Interactive
     /// installer runs once this session has ended, so the session ends here and mason is started again after.</summary>
     async Task<bool> UpdateCommand(string rest)
     {
+        var zipFolder = CodeUpdates.ZipCopy(AppContext.BaseDirectory) ? AppContext.BaseDirectory : null;
         if (!rest.Trim().Equals("install", StringComparison.OrdinalIgnoreCase))
         {
-            Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion(), canInstall: true));
+            Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion(), canInstall: true, zipFolder: zipFolder));
             return true;
         }
         var current = CodeUpdates.CurrentVersion();
@@ -629,12 +630,7 @@ internal sealed partial class Interactive
             Term.Line(state.Latest == null ? "  Could not reach GitHub to check for updates. This is Mason " + current + "." : "  Mason " + current + " is the latest release.");
             return true;
         }
-        var program = AppContext.BaseDirectory;
-        if (CodeUpdates.Portable(program) || CodeUpdates.Portable(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(program)) ?? program))
-        {
-            Term.Line($"  This is a portable copy, so it has no installer. Mason {latest} is on its release page: {state.Url}");
-            return true;
-        }
+        if (zipFolder != null) { Lines($"Mason {latest} is available: {state.Url}\n" + CodeUpdates.ZipSteps(latest, zipFolder)); return true; }
         if (CodeUpdates.SetupAsset(state) is not { } setup) { Term.Line(Term.Paint(Term.Yellow, $"  Mason {latest} has no Windows installer yet. Its release page: {state.Url}")); return true; }
         if (Mutex.TryOpenExisting(@"Local\MasonAgent.Desktop.App", out var open)) { open.Dispose(); Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open. Close it first (or update from its sidebar card), then run /update install again.")); return true; }
         Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", checked against the release"));

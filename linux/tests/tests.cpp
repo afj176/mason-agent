@@ -10548,7 +10548,7 @@ int main(int argc, char** argv) {
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},
-        {"restart after an update", test_restart_after_update},
+        {"restart after an update", test_restart_after_update}, {"the archive of an update", test_update_archive},
         {"pages of the project load only from this computer", test_page_rules},
         {"what is typed after /bg", test_bg_words}, {"/bg answers several runs", test_bg_runs},
         {"changes during a run", test_changes_during_a_run},

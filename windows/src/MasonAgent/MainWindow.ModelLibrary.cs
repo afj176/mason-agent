@@ -66,15 +66,16 @@ public sealed partial class MainWindow
         {
             var read = ModelLibrarySettings.ReadSaved(LibraryFile) ?? DiscoveredSettings();
             if (read.Locations == null || read.Locations.Count > 30 || read.Locations.Any(x => x == null || string.IsNullOrWhiteSpace(x.Path) || !Path.IsPathFullyQualified(x.Path))) throw new InvalidDataException("Invalid model location settings.");
-            librarySettings = NormalizeRuntimePaths(read);
+            librarySettings = NormalizeRuntimePaths(read); libraryReadable = true;
         }
         catch { librarySettings = new([], "", ""); libraryReadable = false; }
     }
+    static string LibraryUnread => "The model settings could not be read. Repair or remove this file first: " + LibraryFile;
     /// <summary>Saves the library settings. A runtime path chosen elsewhere meanwhile is kept unless this call edits it
     /// (0 llama.cpp, 1 Python, 2 the quantized runtime).</summary>
     void SaveLibrary(ModelLibrarySettings next, int editedRuntime = -1)
     {
-        if (!libraryReadable) throw new InvalidOperationException("Your model settings file can't be read. Repair or remove model-library.json, then open Mason again.");
+        if (!libraryReadable) throw new InvalidOperationException(LibraryUnread);
         next = next.MergeRuntimeSelection(ModelLibrarySettings.ReadSaved(LibraryFile) ?? next, editedRuntime);
         Store.Write("model-library.json", next);
         librarySettings = next;
@@ -369,7 +370,8 @@ public sealed partial class MainWindow
             return null;
         }
         try { ReloadRuntimePaths(); } catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException) { await Notice("Model settings", "Your model settings couldn't be read: " + error.Message); return null; }
-        if (!libraryReadable) { await Notice("Model settings", "Your model settings file can't be read. Repair or remove model-library.json, then open Mason again."); return null; }
+        if (!libraryReadable) ReadLibrarySettings();
+        if (!libraryReadable) { await Notice("Model settings", LibraryUnread); return null; }
         if (!ModelServing.HasRuntime(m, librarySettings)) { engineNote = "Set up the engine for " + ModelsPage.Name(m) + " here, then load it."; OpenModels(ModelsView.Engine); return null; }
 
         var setup = ModelsCard.Valid(chosen ?? SetupFor(m), ProfileOf(m));

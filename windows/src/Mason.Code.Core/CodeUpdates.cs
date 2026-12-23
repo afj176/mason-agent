@@ -95,19 +95,34 @@ public static partial class CodeUpdates
     public static bool Due(CodeUpdateState state, DateTimeOffset now) =>
         state.Enabled && (state.Checked is not { } at || now - at >= Interval || at - now > TimeSpan.FromHours(1));
 
-    public static void SetEnabled(string root, bool on) { var state = Load(root); Save(root, state with { Enabled = on }); }
+    /// <summary>Changes what is saved. A file that can't be read is put aside, and a new one begins.</summary>
+    static CodeUpdateState Change(string root, Func<CodeUpdateState, CodeUpdateState> change)
+    {
+        lock (gate) { var state = change(CodeSavedFile.ReadOrPutAside<CodeUpdateState>(File_(root)) ?? new()); Save(root, state); return state; }
+    }
+
+    public static void SetEnabled(string root, bool on) => Change(root, saved => saved with { Enabled = on });
     /// <summary>Settings › General › Install updates automatically.</summary>
-    public static void SetAutoInstall(string root, bool on) { var state = Load(root); Save(root, state with { AutoInstall = on }); }
+    public static void SetAutoInstall(string root, bool on) => Change(root, saved => saved with { AutoInstall = on });
     /// <summary>Hides the notice for this version only.</summary>
-    public static void Dismiss(string root, string version) { var state = Load(root); Save(root, state with { Dismissed = version }); }
+    public static void Dismiss(string root, string version) => Change(root, saved => saved with { Dismissed = version });
 
     /// <summary>The newer version to tell people about, or null.</summary>
     public static string? Newer(CodeUpdateState state, string current) => state.Enabled && IsNewer(state.Latest, current) ? state.Latest : null;
     /// <summary>The app's notice: newer and not dismissed.</summary>
     public static string? Notice(CodeUpdateState state, string current) => Newer(state, current) is { } latest && state.Dismissed != latest ? latest : null;
 
-    /// <summary>A portable copy (portable.flag beside the program) has no installer: Update opens the release page instead.</summary>
-    public static bool Portable(string programFolder) => File.Exists(Path.Combine(programFolder, "portable.flag"));
+    /// <summary>A copy that was unpacked from the ZIP, or made portable with portable.flag. Setup would install a second Mason
+    /// and leave this one as it is, so Update opens the release page instead (docs/design/review-fixes.md §25). Setup puts its
+    /// uninstaller beside the program it installs.</summary>
+    public static bool ZipCopy(string programFolder)
+    {
+        try { return File.Exists(Path.Combine(programFolder, "portable.flag")) || !Directory.EnumerateFiles(programFolder, "unins???.exe").Any(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+    }
+    /// <summary>How a ZIP copy gets the new version: its data and portable.flag stay where they are.</summary>
+    public static string ZipSteps(string version, string programFolder) =>
+        $"This copy came as a ZIP: get MasonAgent-{version}-win-x64.zip from that page, close Mason, and copy its files into {Path.TrimEndingDirectorySeparator(programFolder)}";
     public static string SetupName(string version) => $"MasonAgent-{version}-Setup-x64.exe";
     /// <summary>The Windows installer of the latest release, when the release has one.</summary>
     public static CodeReleaseAsset? SetupAsset(CodeUpdateState state) => state.Latest is { } v ? state.Assets?.FirstOrDefault(a => a.Name == SetupName(v)) : null;
@@ -187,6 +202,7 @@ public static partial class CodeUpdates
         var state = Load(root);
         var at = now ?? DateTimeOffset.UtcNow;
         if (!state.Enabled || !force && !Due(state, at)) return state;
+        Func<CodeUpdateState, CodeUpdateState> answer = saved => saved with { Checked = at };
         try
         {
             using var client = handler == null ? new HttpClient() : new HttpClient(handler, false);
@@ -198,21 +214,29 @@ public static partial class CodeUpdates
             response.EnsureSuccessStatusCode();
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellation));
             var release = json.RootElement.ValueKind == JsonValueKind.Object ? ParseRelease(json.RootElement) : null;
-            var saved = Load(root);
-            state = saved with { Checked = at, Latest = release?.Version, Url = release?.Url, Notes = release?.Notes, Assets = release?.Assets };
-            // A download for an older release is no longer the one to install.
-            if (state.DownloadedVersion != null && state.DownloadedVersion != state.Latest) state = state with { Downloaded = null, DownloadedVersion = null };
+            answer = saved =>
+            {
+                var found = saved with { Checked = at, Latest = release?.Version, Url = release?.Url, Notes = release?.Notes, Assets = release?.Assets };
+                // A download for an older release is no longer the one to install.
+                return found.DownloadedVersion != null && found.DownloadedVersion != found.Latest ? found with { Downloaded = null, DownloadedVersion = null } : found;
+            };
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException or InvalidOperationException or IOException)
-        {
-            state = Load(root) with { Checked = at };
-        }
-        try { Save(root, state); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return state;
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or OperationCanceledException or JsonException or InvalidOperationException or IOException) { }
+        try { return Change(root, answer); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return answer(Load(root)); }
+    }
+
+    /// <summary>For an app that stays open (docs/design/review-fixes.md §25): the same check, when a day has gone by since the last
+    /// one and Mason isn't <paramref name="busy"/>. Whether it looked.</summary>
+    public static async Task<bool> CheckAgain(string root, bool busy, HttpMessageHandler? handler = null, DateTimeOffset? now = null)
+    {
+        if (busy || !Due(Load(root), now ?? DateTimeOffset.UtcNow)) return false;
+        await Check(root, handler: handler, now: now);
+        return true;
     }
 
     /// <summary>/update: "", on, off or install (install is handled by the caller, which can show progress).</summary>
-    public static async Task<string> Command(string rest, string root, string current, HttpMessageHandler? handler = null, bool canInstall = false)
+    /// <param name="zipFolder">Where this copy is, when it came as a ZIP.</param>
+    public static async Task<string> Command(string rest, string root, string current, HttpMessageHandler? handler = null, bool canInstall = false, string? zipFolder = null)
     {
         switch (rest.Trim().ToLowerInvariant())
         {
@@ -224,7 +248,8 @@ public static partial class CodeUpdates
         var before = Load(root);
         if (!before.Enabled) return "Update checks are off. /update on switches them back on.";
         var state = await Check(root, force: true, handler: handler);
-        if (Newer(state, current) is { } latest) return $"Mason {latest} is available: {state.Url}" + (canInstall && SetupAsset(state) != null ? "\n/update install downloads, verifies and installs it." : "");
+        if (Newer(state, current) is { } latest)
+            return $"Mason {latest} is available: {state.Url}" + (zipFolder != null ? "\n" + ZipSteps(latest, zipFolder) : canInstall && SetupAsset(state) != null ? "\n/update install downloads, verifies and installs it." : "");
         if (state.Latest == null) return "Could not reach GitHub to check for updates. This is Mason " + current + ".";
         return "Mason " + current + " is the latest release.";
     }

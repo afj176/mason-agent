@@ -2,9 +2,12 @@
 
 #include <curl/curl.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -350,7 +353,15 @@ std::string notice(const State& state, bool respect_dismissed) {
 fs::path self() {
     std::error_code failure;
     const fs::path program = fs::read_symlink("/proc/self/exe", failure);
-    return failure ? fs::path() : program;
+    return failure ? fs::path() : program_path(program);
+}
+
+fs::path program_path(const fs::path& said) {
+    static const std::string replaced = " (deleted)";
+    const std::string path = said.string();
+    std::error_code failure;
+    if (!ends_with(path, replaced) || fs::exists(said, failure)) return said;
+    return path.substr(0, path.size() - replaced.size());
 }
 
 fs::path prefix_of(const fs::path& program) { return program.parent_path().parent_path(); }
@@ -482,7 +493,9 @@ std::string install(const fs::path& file, Kind kind, const fs::path& program) {
     if (const auto [status, output] = run({tar, "-xzf", file.string(), "-C", temp.string()}); status != 0) throw Error("The update could not be unpacked: " + last_line(output));
     fs::path script;
     std::error_code failure;
-    for (fs::recursive_directory_iterator it(temp, failure), end; !failure && it != end && it.depth() <= 1; it.increment(failure)) {
+    // At the top or in the one folder the archive has; the folders beside it are listed in any order.
+    for (fs::recursive_directory_iterator it(temp, failure), end; !failure && it != end; it.increment(failure)) {
+        if (it.depth() >= 1) it.disable_recursion_pending();
         if (it->path().filename() == "install.sh" && it->is_regular_file()) { script = it->path(); break; }
     }
     if (script.empty()) throw Error("The update has no install.sh.");
@@ -499,8 +512,9 @@ fs::path relaunch_target(Kind kind, const fs::path& program) {
 }
 
 namespace {
-/// Starts `arguments` in a new session, after `delay` seconds, and does not wait for it.
-void detach(const std::vector<std::string>& arguments, unsigned delay) {
+/// Starts `arguments` in a new session and does not wait for it. With `ends`, a pipe, it starts when nobody holds the
+/// pipe's second end any more, or after `longest` seconds.
+void detach(const std::vector<std::string>& arguments, const int* ends = nullptr, int longest = 0) {
     std::vector<char*> argv;
     for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
@@ -508,12 +522,20 @@ void detach(const std::vector<std::string>& arguments, unsigned delay) {
     if (child == 0) {
         setsid();
         if (fork() == 0) {
+            if (ends) {
+                close(ends[1]);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(longest);
+                pollfd other{ends[0], POLLIN, 0};
+                while (true) {
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                    if (left <= 0 || poll(&other, 1, static_cast<int>(left)) >= 0 || errno != EINTR) break;
+                }
+            }
             for (int fd = 3; fd < 1024; fd++) close(fd);
             const int null = ::open("/dev/null", O_RDWR);
             dup2(null, 0);
             dup2(null, 1);
             dup2(null, 2);
-            if (delay) sleep(delay);
             execvp(argv[0], argv.data());
             _exit(127);
         }
@@ -523,11 +545,18 @@ void detach(const std::vector<std::string>& arguments, unsigned delay) {
 }
 }  // namespace
 
-void relaunch_later(const fs::path& program) { detach({program.string()}, 1); }
+void relaunch_after_exit(const fs::path& program, int longest) {
+    if (access(program.c_str(), X_OK) != 0) throw Error("The new version is installed, but not where this one was. Close Mason and open it from your applications.");
+    // The second end stays open in this process alone, and closes when it has ended.
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) throw Error("The new version is installed, but Mason can't start it by itself. Close Mason and open it from your applications.");
+    detach({program.string()}, ends, longest);
+    close(ends[0]);
+}
 
 void open(const std::string& target) {
     const std::string opener = program_named("xdg-open");
-    if (!opener.empty()) detach({opener, target}, 0);
+    if (!opener.empty()) detach({opener, target});
 }
 
 std::string command(const std::string& rest, const fs::path& home, const std::function<std::string()>& get) {
