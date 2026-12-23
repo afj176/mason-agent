@@ -1,4 +1,5 @@
 #include "hooks.hpp"
+#include "rx.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -9,7 +10,6 @@
 #include <chrono>
 #include <cstring>
 #include <map>
-#include <regex>
 
 namespace mason::hooks {
 
@@ -161,8 +161,8 @@ bool matches(const std::string& matcher, const std::string& tool) {
     if (const auto found = aliases.find(tool); found != aliases.end()) names.insert(names.end(), found->second.begin(), found->second.end());
     for (const std::string& name : names) {
         try {
-            if (std::regex_match(name, std::regex(pattern))) return true;
-        } catch (const std::regex_error&) {
+            if (rx::regex_match(name, rx::regex(pattern))) return true;
+        } catch (const rx::regex_error&) {
             for (const std::string& part : split(pattern, '|')) {
                 if (trim(part) == name) return true;
             }

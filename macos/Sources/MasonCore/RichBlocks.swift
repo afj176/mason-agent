@@ -189,8 +189,9 @@ public enum Diagram: Equatable, Sendable {
     }
 
     public static func parse(_ source: String) -> Diagram {
+        // Spaces count as one, as Mermaid shows them; a long run of them would keep the patterns below busy for seconds.
         let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
             .filter { !$0.isEmpty && !$0.hasPrefix("%%") }
         guard let header = lines.first else { return .unsupported(kind: "") }
         let words = header.split(separator: " ").map(String.init)
@@ -433,6 +434,8 @@ public struct CodeHeader: Equatable, Sendable {
     }
 
     static func apply(_ text: String, to header: inout CodeHeader, search: Bool = false) {
+        // No path is this long, and looking for one in a long run of one letter takes seconds.
+        guard text.utf8.count <= 1024 else { return }
         guard let match = pathPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let pathRange = Range(match.range(at: 1), in: text) else { return }
         let path = String(text[pathRange])
@@ -486,7 +489,7 @@ public enum Syntax {
         while i < chars.count {
             let c = chars[i]
             let next = i + 1 < chars.count ? chars[i + 1] : "\0"
-            if (!hash && !html && c == "/" && next == "/") || (hash && c == "#") || (lang == "sql" && c == "-" && next == "-") || (html && c == "<" && line.dropFirst(i).hasPrefix("<!--")) {
+            if (!hash && !html && c == "/" && next == "/") || (hash && c == "#") || (lang == "sql" && c == "-" && next == "-") || (html && c == "<" && chars[i...].starts(with: "<!--")) {
                 flush(); tokens.append(Token(text: String(chars[i...]), kind: .comment)); return tokens
             }
             if !hash, !html, c == "/", next == "*" {
@@ -657,7 +660,7 @@ extension MarkdownBlock {
 
     /// How a finished block is shown: drawn, as its source with `RichBlocks.notDrawn` under it when it was meant to be
     /// drawn and cannot be, or as the code or text it is.
-    public enum Shown: Equatable, Sendable { case chart(ChartSpec), diagram(Diagram), table(TableData), notDrawn, code, text }
+    public enum Shown: Equatable { case chart(ChartSpec), diagram(Diagram), table(TableData), notDrawn, code, text }
 
     public var shown: Shown {
         switch kind {

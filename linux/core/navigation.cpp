@@ -5,7 +5,6 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
-#include <regex>
 #include <set>
 #include <sys/wait.h>
 #include <thread>
@@ -13,6 +12,7 @@
 
 #include "models.hpp"
 #include "shell.hpp"
+#include "rx.hpp"
 
 namespace mason {
 
@@ -29,8 +29,8 @@ bool source_file(const std::string& path) {
 }
 
 bool is_test(const std::string& path) {
-    static const std::regex pattern(R"((?:^|[/._-])tests?(?:[/._-]|$)|(?:Tests?|Checks|_test|\.spec|\.test)\.\w+$)", std::regex::icase);
-    return std::regex_search(path, pattern);
+    static const rx::regex pattern(R"((?:^|[/._-])tests?(?:[/._-]|$)|(?:Tests?|Checks|_test|\.spec|\.test)\.\w+$)", rx::regex::icase);
+    return rx::regex_search(path, pattern);
 }
 
 bool word_char(unsigned char c) { return std::isalnum(c) || c == '_' || c >= 0x80; }
@@ -52,7 +52,7 @@ NavigationResult query(const Workspace& workspace, const std::string& directory,
                             std::all_of(symbol.begin(), symbol.end(), [](unsigned char c) { return word_char(c); });
     if (!(mode == "definitions" || mode == "references" || mode == "tests") || !identifier) throw Error("Choose definitions, references or tests, and a single identifier.");
     // The symbol is only letters, digits and underscores, so it can go into the pattern as it is.
-    const std::regex declaration("\\b(?:class|interface|enum|def|func|function|fn|type|typealias|const|let|var|val|struct|protocol|trait|impl|module|namespace|record)\\s+" + symbol + "(?![A-Za-z0-9_])"
+    const rx::regex declaration("\\b(?:class|interface|enum|def|func|function|fn|type|typealias|const|let|var|val|struct|protocol|trait|impl|module|namespace|record)\\s+" + symbol + "(?![A-Za-z0-9_])"
                                  "|^[\\w:<>,*&\\s\\[\\]]+[\\s*&]" + symbol + "\\s*\\([^;]*\\)\\s*(?:const\\s*)?\\{?\\s*$");
     const FileListing listing = workspace.files(directory.empty() ? "." : directory, 4000);
     NavigationResult result;
@@ -77,7 +77,7 @@ NavigationResult query(const Workspace& workspace, const std::string& directory,
             if (!has_word(lines[i], symbol)) continue;
             const std::string trimmed = trim(lines[i]);
             if (starts_with(trimmed, "//") || starts_with(trimmed, "#") || starts_with(trimmed, "*")) continue;
-            const bool declared = std::regex_search(lines[i], declaration);
+            const bool declared = rx::regex_search(lines[i], declaration);
             if (mode == "definitions" ? !declared : mode == "tests" ? !test : declared) continue;
             result.hits.push_back({path, static_cast<int>(i) + 1, mode == "definitions" ? "definition candidate" : test ? "test reference candidate" : "reference candidate", utf8_prefix(trimmed, 320)});
         }
@@ -112,11 +112,11 @@ MapResult query(const Workspace& workspace, const std::string& query, const std:
     const std::string qualifier = parts.size() > 1 ? to_lower(parts[parts.size() - 2]) : "";
     const NavigationResult definitions = navigation::query(workspace, directory, name, "definitions", cancel);
     const NavigationResult references = navigation::query(workspace, directory, name, "references", cancel);
-    static const std::regex import_line(R"RX(^\s*(?:import|from|using|use|#\s*include|export\b.*\bfrom)\b|\brequire\s*\()RX");
+    static const rx::regex import_line(R"RX(^\s*(?:import|from|using|use|#\s*include|export\b.*\bfrom)\b|\brequire\s*\()RX");
     std::vector<MapMatch> groups[4];
     for (const NavigationHit& hit : definitions.hits) groups[0].push_back({hit.path, hit.line, hit.kind, name, hit.text});
     for (const NavigationHit& hit : references.hits) {
-        const bool imported = std::regex_search(hit.text, import_line);
+        const bool imported = rx::regex_search(hit.text, import_line);
         groups[imported ? 1 : hit.kind.rfind("test", 0) == 0 ? 3 : 2].push_back({hit.path, hit.line, imported ? "import candidate" : hit.kind, name, hit.text});
     }
     if (!qualifier.empty()) {

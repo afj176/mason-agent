@@ -254,7 +254,7 @@ public enum FileMentions {
                 }
                 out.append(c); i += 1; continue
             }
-            if !c.isWhitespace, previousIsBoundary(i) {
+            if !c.isWhitespace, c != "(", previousIsBoundary(i) {
                 var end = i
                 while end < chars.count, !chars[end].isWhitespace { end += 1 }
                 let word = chars[i..<end]

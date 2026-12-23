@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
+#include "rx.hpp"
 
 namespace mason::model_card {
 
@@ -505,8 +505,8 @@ std::string quant(const LocalModel& model, const MemoryProfile* profile) {
 
 std::string display_name(const LocalModel& model) {
     std::string name = model.name.substr(model.name.rfind('/') + 1);
-    static const std::regex part(R"(-\d{5}-of-\d{5}$)");
-    name = std::regex_replace(name, part, "");
+    static const rx::regex part(R"(-\d{5}-of-\d{5}$)");
+    name = rx::regex_replace(name, part, "");
     const std::string ending = to_lower(quant(model, nullptr));
     if (!ending.empty() && name.size() > ending.size() && ends_with(to_lower(name), ending)) name.resize(name.size() - ending.size());
     if (ends_with(to_lower(name), "-ud-")) name.resize(name.size() - 4);

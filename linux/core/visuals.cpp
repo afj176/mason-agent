@@ -4,10 +4,10 @@
 #include <cctype>
 #include <cmath>
 #include <map>
-#include <regex>
 #include <set>
 
 #include "live.hpp"
+#include "rx.hpp"
 
 namespace mason::visuals {
 
@@ -461,10 +461,10 @@ Drawing draw_chart(const Chart& chart, double width, double height) {
 
 bool looks_like_dates(const std::vector<std::string>& labels) {
     if (labels.size() < 2) return false;
-    static const std::regex date(
+    static const rx::regex date(
         R"(^\s*((jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(\s+'?\d{2,4})?|(mon|tue|wed|thu|fri|sat|sun)[a-z]*|\d{4}-\d{1,2}(-\d{1,2})?|\d{1,2}/\d{1,2}(/\d{2,4})?|q[1-4]\s*('?\d{2,4})?|(19|20)\d{2}(\s*q[1-4])?|(week|wk|day|month)\s*\d+|h[12]\s*\d{0,4})\s*$)",
-        std::regex::icase);
-    return std::all_of(labels.begin(), labels.end(), [](const std::string& label) { return std::regex_match(label, date); });
+        rx::regex::icase);
+    return std::all_of(labels.begin(), labels.end(), [](const std::string& label) { return rx::regex_match(label, date); });
 }
 
 std::optional<Chart> chart_from_table(const TableData& table) {
@@ -610,11 +610,11 @@ struct FlowParser {
     }
 
     bool read_link(const std::string& text, size_t& at, Edge& edge) {
-        static const std::regex worded(R"(^\s*(--|==|-\.)\s+([^>|]+?)\s+(-{2,}>|={2,}>|\.-+>|-{3,}|={3,}|\.-+))");
-        static const std::regex plain(R"(^\s*<?(-{2,}>|-{3,}|={2,}>|={3,}|-\.+->|-\.+-|--o|--x|~~~)\s*(\|([^|]*)\|)?)");
-        std::smatch match;
+        static const rx::regex worded(R"(^\s*(--|==|-\.)\s+([^>|]+?)\s+(-{2,}>|={2,}>|\.-+>|-{3,}|={3,}|\.-+))");
+        static const rx::regex plain(R"(^\s*<?(-{2,}>|-{3,}|={2,}>|={3,}|-\.+->|-\.+-|--o|--x|~~~)\s*(\|([^|]*)\|)?)");
+        rx::smatch match;
         const std::string rest = text.substr(at);
-        if (std::regex_search(rest, match, worded)) {
+        if (rx::regex_search(rest, match, worded)) {
             const std::string arrow = match[3].str();
             edge.label = unquote(match[2].str());
             edge.arrow = arrow.back() == '>';
@@ -623,7 +623,7 @@ struct FlowParser {
             at += static_cast<size_t>(match.length(0));
             return true;
         }
-        if (std::regex_search(rest, match, plain)) {
+        if (rx::regex_search(rest, match, plain)) {
             const std::string arrow = match[1].str();
             edge.label = match[3].matched ? unquote(match[3].str()) : "";
             edge.arrow = arrow.back() == '>';
@@ -714,15 +714,15 @@ Diagram parse_mermaid(const std::string& source) {
                 diagram.nodes[found->second].label = label;
             }
         };
-        static const std::regex declared(R"(^(participant|actor)\s+(.+?)(\s+as\s+(.+))?$)", std::regex::icase);
-        static const std::regex message(R"(^([^:]+?)\s*(-{1,2}>>|-{1,2}>|-{1,2}\)|-{1,2}x)\s*[+-]?\s*([^:]+?)\s*:\s*(.*)$)");
+        static const rx::regex declared(R"(^(participant|actor)\s+(.+?)(\s+as\s+(.+))?$)", rx::regex::icase);
+        static const rx::regex message(R"(^([^:]+?)\s*(-{1,2}>>|-{1,2}>|-{1,2}\)|-{1,2}x)\s*[+-]?\s*([^:]+?)\s*:\s*(.*)$)");
         for (const std::string& line : body) {
-            std::smatch match;
-            if (std::regex_match(line, match, declared)) {
+            rx::smatch match;
+            if (rx::regex_match(line, match, declared)) {
                 participant(unquote(match[2].str()), match[4].matched ? unquote(match[4].str()) : "");
                 continue;
             }
-            if (std::regex_match(line, match, message)) {
+            if (rx::regex_match(line, match, message)) {
                 Message item;
                 item.from = trim(match[1].str());
                 item.to = trim(match[3].str());
@@ -943,8 +943,8 @@ Drawing draw_diagram(const Diagram& diagram) {
 
 namespace {
 
-const std::regex& path_token() {
-    static const std::regex pattern(R"((?:^|[\s`'"(])((?:\.{0,2}/)?(?:[\w.@-]+/)*[\w.@-]*\.[A-Za-z0-9]{1,8})(?::(\d+)(?:[-–](\d+))?)?(?=$|[\s`'"),:;]))");
+const rx::regex& path_token() {
+    static const rx::regex pattern(R"((?:^|[\s`'"(])((?:\.{0,2}/)?(?:[\w.@-]+/)*[\w.@-]*\.[A-Za-z0-9]{1,8})(?::(\d+)(?:[-–](\d+))?)?(?=$|[\s`'"),:;]))");
     return pattern;
 }
 
@@ -979,9 +979,9 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
     rest = trim(rest);
     const auto take_path = [&](const std::string& token) {
         std::string value = token;
-        std::smatch match;
-        static const std::regex lines(R"(^(.*?)(?::|#L)(\d+)(?:[-–]L?(\d+))?$)");
-        if (std::regex_match(value, match, lines)) {
+        rx::smatch match;
+        static const rx::regex lines(R"(^(.*?)(?::|#L)(\d+)(?:[-–]L?(\d+))?$)");
+        if (rx::regex_match(value, match, lines)) {
             value = match[1].str();
             info.first = std::stoi(match[2].str());
             info.last = match[3].matched ? std::stoi(match[3].str()) : info.first;
@@ -1000,7 +1000,7 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
             continue;
         }
         if (token.front() == '{') continue;
-        const bool looks_path = token.find('/') != std::string::npos || std::regex_search(token, std::regex(R"(\.[A-Za-z0-9]{1,8}(:\d+(-\d+)?)?$)"));
+        const bool looks_path = token.find('/') != std::string::npos || rx::regex_search(token, rx::regex(R"(\.[A-Za-z0-9]{1,8}(:\d+(-\d+)?)?$)"));
         if (info.language.empty() && !looks_path) info.language = to_lower(token);
         else if (info.path.empty() && looks_path) take_path(token);
     }
@@ -1008,16 +1008,16 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
         // "In `src/checkout.js` (lines 18–22):" on the line before the fence.
         const std::string line = trim(line_before);
         if (!line.empty() && line.back() == ':') {
-            std::smatch match;
-            if (std::regex_search(line, match, path_token())) {
+            rx::smatch match;
+            if (rx::regex_search(line, match, path_token())) {
                 info.path = match[1].str();
                 if (match[2].matched) {
                     info.first = std::stoi(match[2].str());
                     info.last = match[3].matched ? std::stoi(match[3].str()) : info.first;
                 }
-                static const std::regex lines(R"(\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)", std::regex::icase);
-                std::smatch range;
-                if (info.first == 0 && std::regex_search(line, range, lines)) {
+                static const rx::regex lines(R"(\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)", rx::regex::icase);
+                rx::smatch range;
+                if (info.first == 0 && rx::regex_search(line, range, lines)) {
                     info.first = std::stoi(range[1].str());
                     info.last = range[2].matched ? std::stoi(range[2].str()) : info.first;
                 }
@@ -1159,19 +1159,19 @@ std::vector<std::vector<Piece>> highlight(const std::string& code, const std::st
 // ---- pictures and files ----
 
 namespace {
-const std::regex& image_pattern() {
-    static const std::regex pattern(R"(!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\))");
+const rx::regex& image_pattern() {
+    static const rx::regex pattern(R"(!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\))");
     return pattern;
 }
 }  // namespace
 
 std::vector<Picture> pictures(const std::string& text) {
     std::vector<Picture> found;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), image_pattern()); it != std::sregex_iterator(); ++it) found.push_back({trim((*it)[1].str()), trim((*it)[2].str())});
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), image_pattern()); it != rx::sregex_iterator(); ++it) found.push_back({trim((*it)[1].str()), trim((*it)[2].str())});
     return found;
 }
 
-std::string without_pictures(const std::string& text) { return trim(std::regex_replace(text, image_pattern(), "")); }
+std::string without_pictures(const std::string& text) { return trim(rx::regex_replace(text, image_pattern(), "")); }
 
 std::string file_badge(const std::string& path) {
     const size_t dot = path.find_last_of('.');
@@ -1189,9 +1189,9 @@ std::string more_in_changes(size_t files) {
 }
 
 std::vector<std::string> named_files(const std::string& text) {
-    static const std::regex pattern(R"((^|[\s`(\["'])((?:[\w.@-]+/)*[\w@-][\w.@-]*\.(?:html?|pdf|png|jpe?g|gif|webp|svg|csv))(?=$|[\s`)\]"',:;!?]|\.(?:\s|$)))", std::regex::icase);
+    static const rx::regex pattern(R"((^|[\s`(\["'])((?:[\w.@-]+/)*[\w@-][\w.@-]*\.(?:html?|pdf|png|jpe?g|gif|webp|svg|csv))(?=$|[\s`)\]"',:;!?]|\.(?:\s|$)))", rx::regex::icase);
     std::vector<std::string> found;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), pattern); it != rx::sregex_iterator(); ++it) {
         const std::string path = (*it)[2].str();
         const size_t at = static_cast<size_t>(it->position(2));
         if (at >= 3 && text.compare(at - 3, 3, "://") == 0) continue;
@@ -1217,6 +1217,8 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
         else out.push_back(span);
         plain.clear();
     };
+    // Once no closing mark was found, a later opening one has none either: a long line is not searched again for each.
+    bool star_closes = true, line_closes = true, link_closes = true;
     size_t at = 0;
     while (at < text.size()) {
         const char c = text[at];
@@ -1250,7 +1252,8 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
             }
         }
         if (c == '*' || c == '_') {
-            const bool opens = at + 1 < text.size() && text[at + 1] != ' ' && text[at + 1] != c && (c == '*' || at == 0 || !word_char(text[at - 1]));
+            bool& closes_again = c == '*' ? star_closes : line_closes;
+            const bool opens = closes_again && at + 1 < text.size() && text[at + 1] != ' ' && text[at + 1] != c && (c == '*' || at == 0 || !word_char(text[at - 1]));
             if (opens) {
                 size_t end = at + 1;
                 while ((end = text.find(c, end)) != std::string::npos) {
@@ -1258,6 +1261,7 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
                     if (closes) break;
                     end += text.compare(end, 2, std::string(2, c)) == 0 ? 2 : 1;
                 }
+                closes_again = end != std::string::npos;
                 if (end != std::string::npos && end > at + 1) {
                     flush();
                     Span inner = style;
@@ -1268,10 +1272,11 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
                 }
             }
         }
-        if (c == '[' && style.link.empty()) {
+        if (c == '[' && style.link.empty() && link_closes) {
             const size_t close = text.find("](", at + 1);
             const size_t end = close == std::string::npos ? std::string::npos : text.find(')', close + 2);
-            if (close != std::string::npos && end != std::string::npos && text.find('[', at + 1) > close) {
+            link_closes = end != std::string::npos;
+            if (end != std::string::npos && text.find('[', at + 1) > close) {
                 const std::string address = trim(text.substr(close + 2, end - close - 2));
                 if (!address.empty() && address.find(' ') == std::string::npos) {
                     flush();

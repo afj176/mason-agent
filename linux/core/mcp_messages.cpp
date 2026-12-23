@@ -1,8 +1,8 @@
 #include "mcp_messages.hpp"
 #include "mcp.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
-#include <regex>
 
 namespace mason::mcp {
 
@@ -33,8 +33,8 @@ AnswerError::AnswerError(const std::string& server, const json& error)
     }
     const std::string text = said(error);
     if (!contains_ci(text, "version") && !contains_ci(text, "protocol")) return;
-    static const std::regex pattern(R"(\b20\d\d-\d\d-\d\d\b)");
-    for (std::sregex_iterator match(text.begin(), text.end(), pattern), end; match != end; ++match) {
+    static const rx::regex pattern(R"(\b20\d\d-\d\d-\d\d\b)");
+    for (rx::sregex_iterator match(text.begin(), text.end(), pattern), end; match != end; ++match) {
         if (std::find(versions.begin(), versions.end(), match->str()) == versions.end()) versions.push_back(match->str());
     }
 }

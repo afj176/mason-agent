@@ -1,10 +1,10 @@
 #include "engine_devices.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <mutex>
-#include <regex>
 
 #include <unistd.h>
 
@@ -134,21 +134,21 @@ std::string backend(const std::string& id) {
 }
 
 std::optional<std::vector<EngineDevice>> parse(const std::string& output) {
-    static const std::regex numbers(R"(\((\d+) MiB, (\d+) MiB free\)\s*$)"), id(R"(^\s*([A-Za-z]+\d+)\s*:\s*(.*)$)"), uma(R"(ggml_([a-z]+): (\d+) = .*\| uma: ([01])\b)");
+    static const rx::regex numbers(R"(\((\d+) MiB, (\d+) MiB free\)\s*$)"), id(R"(^\s*([A-Za-z]+\d+)\s*:\s*(.*)$)"), uma(R"(ggml_([a-z]+): (\d+) = .*\| uma: ([01])\b)");
     std::map<std::string, bool> shared;
     std::optional<std::vector<EngineDevice>> found;
     for (const std::string& line : split(output, '\n', false)) {
         if (line.size() > 2000) continue;
-        std::smatch match, size;
-        if (std::regex_search(line, match, uma)) shared[match[1].str() + match[2].str()] = match[3].str() == "1";
+        rx::smatch match, size;
+        if (rx::regex_search(line, match, uma)) shared[match[1].str() + match[2].str()] = match[3].str() == "1";
         if (line.find("Available devices") != std::string::npos) {
             found.emplace();
             continue;
         }
         // The name may hold brackets of its own, so the numbers are matched from the end of the line.
-        if (!found || !std::regex_match(line, match, id)) continue;
+        if (!found || !rx::regex_match(line, match, id)) continue;
         const std::string rest = match[2].str();
-        if (!std::regex_search(rest, size, numbers)) continue;
+        if (!rx::regex_search(rest, size, numbers)) continue;
         EngineDevice device{match[1].str(), trim(rest.substr(0, static_cast<size_t>(size.position(0)))), std::stod(size[1].str()) * kMiB, std::stod(size[2].str()) * kMiB};
         // BLAS and remote entries are not a place for a model here.
         if (device.total_bytes > 0 && !starts_with(device.id, "RPC")) found->push_back(device);

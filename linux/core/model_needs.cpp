@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <utility>
 
 #include <unistd.h>
 
 #include "planning.hpp"
+#include "rx.hpp"
 
 namespace mason::needs {
 
@@ -110,12 +110,12 @@ std::optional<double> Table::context_bytes(const CachePlan& plan, bool cpu, int 
 }
 
 std::optional<Need> parse(const std::string& output, bool cpu) {
-    static const std::regex row(R"(^\s*([A-Za-z_]+\d*)\s+(\d+)\s+(\d+)\s+(\d+)\s*$)");
+    static const rx::regex row(R"(^\s*([A-Za-z_]+\d*)\s+(\d+)\s+(\d+)\s+(\d+)\s*$)");
     Need need;
     bool found = false;
     for (const std::string& line : split(output, '\n', false)) {
-        std::smatch match;
-        if (line.size() > 200 || !std::regex_match(line, match, row)) continue;
+        rx::smatch match;
+        if (line.size() > 200 || !rx::regex_match(line, match, row)) continue;
         const double model = std::stod(match[2].str()), context = std::stod(match[3].str()), compute = std::stod(match[4].str());
         if ((to_lower(match[1].str()) == "host") != cpu) {
             need.host += model + context + compute;

@@ -1,5 +1,6 @@
 #include "downloads.hpp"
 #include "abilities.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,7 +11,6 @@
 #include <condition_variable>
 #include <fcntl.h>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <signal.h>
 #include <sys/file.h>
@@ -81,14 +81,14 @@ std::optional<UnfinishedDownload> download_from(const json& item) {
     download.pid = item.value("pid", 0);
     download.stop = item.value("stop", "");
     download.problem = item.value("problem", "");
-    static const std::regex repository(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)"), revision("[a-f0-9]{40}"), hash("[a-f0-9]{64}");
-    if (!std::regex_match(download.repository.id, repository) || download.repository.id.find("..") != std::string::npos || !std::regex_match(download.repository.revision, revision)) return std::nullopt;
+    static const rx::regex repository(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)"), revision("[a-f0-9]{40}"), hash("[a-f0-9]{64}");
+    if (!rx::regex_match(download.repository.id, repository) || download.repository.id.find("..") != std::string::npos || !rx::regex_match(download.repository.revision, revision)) return std::nullopt;
     if (!item.contains("files") || !item["files"].is_array()) return std::nullopt;
     for (const json& file : item["files"]) {
         if (!file.is_object()) return std::nullopt;
         HubBuild build{file.value("file", ""), file.value("bytes", int64_t{0}), to_lower(file.value("sha256", ""))};
         // A saved name is a file name inside the repository, never a way out of Mason's model folder.
-        if (build.file.empty() || build.file.find("..") != std::string::npos || starts_with(build.file, "/") || build.bytes <= 0 || !std::regex_match(build.sha256, hash)) return std::nullopt;
+        if (build.file.empty() || build.file.find("..") != std::string::npos || starts_with(build.file, "/") || build.bytes <= 0 || !rx::regex_match(build.sha256, hash)) return std::nullopt;
         download.files.push_back(std::move(build));
     }
     if (download.files.empty()) return std::nullopt;
@@ -170,10 +170,10 @@ std::string shown_name(const HubRepository& repository, const HubBuild& build) {
         if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
     }
     // The last quantisation-shaped part of the name, so UD-Q4_K_XL or Q4_1 are named in full.
-    static const std::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
+    static const rx::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", rx::regex::icase);
     const std::string stem = fs::path(build.file).stem().string();
     std::string quant;
-    for (auto it = std::sregex_iterator(stem.begin(), stem.end(), shaped); it != std::sregex_iterator(); ++it) quant = it->str();
+    for (auto it = rx::sregex_iterator(stem.begin(), stem.end(), shaped); it != rx::sregex_iterator(); ++it) quant = it->str();
     std::transform(quant.begin(), quant.end(), quant.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     if (quant.empty()) quant = build.quant();
     if (!quant.empty()) shown += " " + quant;

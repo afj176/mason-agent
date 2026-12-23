@@ -173,12 +173,35 @@ public enum Keeping {
             if let name = first(lines, #"<h[1-6][^>]*>([^<]{1,60})"#) { return "Heading “" + clip(name, 40) + "”" }
             if let name = first(lines, #"<(section|nav|header|footer|main|form|canvas|script|style|table)\b"#) { return "The <" + name + "> element" }
             if let name = first(lines, #"\bid="([^"]{1,40})""#) { return "#" + name }
-            if let name = first(lines, #"^\s*([.#]?[A-Za-z][\w-]*(?:[\s>+~:.#-]+[\w-]+)*)\s*\{\s*$"#) { return "Style " + clip(name, 40) }
+            if let name = lines.lazy.compactMap(styleRule).first { return "Style " + clip(name, 40) }
             if let name = first(lines, #"(?:const|let|var)\s+([A-Za-z_$][\w$]*)"#) { return clip(name, 40) }
         }
         if !added.isEmpty, removed.isEmpty { return "New lines" }
         if added.isEmpty, !removed.isEmpty { return "Removed lines" }
         return "Changed lines"
+    }
+
+    /// The selector on a line that opens a style rule: `  .nav a {` → ".nav a"; nil for any other line. Read in one pass:
+    /// a line can be all dashes, and a pattern that lets a dash belong to a name or stand between two tries every way of
+    /// sharing them out.
+    static func styleRule(_ line: String) -> String? {
+        var text = line.unicodeScalars[...]
+        func trimEnd() { while let last = text.last, last.properties.isWhitespace { text.removeLast() } }
+        trimEnd()
+        guard text.last == "{" else { return nil }
+        text.removeLast(); trimEnd()
+        text = text.drop { $0.properties.isWhitespace }
+        func word(_ scalar: Unicode.Scalar) -> Bool {
+            if scalar == "-" || scalar == "_" || scalar.properties.isAlphabetic { return true }
+            switch scalar.properties.generalCategory {
+            case .decimalNumber, .connectorPunctuation, .nonspacingMark, .spacingMark, .enclosingMark: return true
+            default: return false
+            }
+        }
+        let name = text.first == "." || text.first == "#" ? text.dropFirst() : text
+        guard let first = name.first, first.isASCII, first.properties.isAlphabetic, let last = name.last, word(last),
+              name.allSatisfy({ word($0) || $0.properties.isWhitespace || ">+~:.#".unicodeScalars.contains($0) }) else { return nil }
+        return String(String.UnicodeScalarView(text))
     }
 
     /// What an operation did. `message` is the sentence to show; conflicts are named there in plain words.

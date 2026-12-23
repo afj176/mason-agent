@@ -76,28 +76,9 @@ static class ContextWindowChecks
         // ── speed ────────────────────────────────────────────────────────────────────────────
         var large = Grown(1000, 900); await Step(large, 1_048_576); // the first step also starts the store and the serializer
         // The app runs a session on its window's thread, so what matters is how long one step holds that thread.
-        var clock = Stopwatch.StartNew(); var (held, server2) = Window.Run(() => Step(large, 1_048_576)); clock.Stop();
+        var clock = Stopwatch.StartNew(); var (held, server2) = WindowThread.Run(() => Step(large, 1_048_576)); clock.Stop();
         check(large.State == "Completed" && server2.Chats[^1].GetProperty("messages").GetArrayLength() > 2000 && clock.Elapsed < TimeSpan.FromSeconds(8),
             $"a step in a session of 2,000 messages takes {clock.ElapsedMilliseconds:N0} ms of Mason's own time and holds the window for {held.TotalMilliseconds:N0} ms at most");
-    }
-    /// <summary>One thread with a queue, as the app's window has, that knows how long its longest turn took.</summary>
-    sealed class Window : SynchronizationContext
-    {
-        readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Work, object? State)> queue = [];
-        public override void Post(SendOrPostCallback work, object? state) => queue.Add((work, state));
-        public static (TimeSpan Longest, T Result) Run<T>(Func<Task<T>> work)
-        {
-            var longest = TimeSpan.Zero; T result = default!; Exception? failed = null;
-            var thread = new Thread(() =>
-            {
-                var window = new Window(); SetSynchronizationContext(window); Task<T>? running = null;
-                window.Post(_ => { running = work(); running.ContinueWith(_ => window.queue.CompleteAdding(), TaskScheduler.Default); }, null);
-                foreach (var (turn, state) in window.queue.GetConsumingEnumerable()) { var clock = Stopwatch.StartNew(); turn(state); if (clock.Elapsed > longest) longest = clock.Elapsed; }
-                try { result = running!.GetAwaiter().GetResult(); } catch (Exception e) { failed = e; }
-            });
-            thread.Start(); thread.Join();
-            return failed == null ? (longest, result) : throw failed;
-        }
     }
     /// <summary>A model that cannot say how large its context is.</summary>
     sealed class NoCounter : ICodeModel

@@ -1,10 +1,10 @@
 #include "step_out.hpp"
 
 #include "sandbox.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 
 namespace mason::step_out {
 
@@ -58,11 +58,11 @@ std::string with_hint(const std::string& result) {
 namespace {
 /// The host a failed connection names: a URL's host, or the name after "resolve host" / "getaddrinfo".
 std::string host_in(const std::string& output) {
-    static const std::regex url(R"(https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,}))");
-    static const std::regex named(R"((?:resolve host:?|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|host is known\.? \(?)\s*'?([A-Za-z0-9.-]+\.[A-Za-z]{2,}))", std::regex::icase);
-    std::smatch found;
-    if (std::regex_search(output, found, named)) return found[1].str();
-    if (std::regex_search(output, found, url)) return found[1].str();
+    static const rx::regex url(R"(https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,}))");
+    static const rx::regex named(R"((?:resolve host:?|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|host is known\.? \(?)\s*'?([A-Za-z0-9.-]+\.[A-Za-z]{2,}))", rx::regex::icase);
+    rx::smatch found;
+    if (rx::regex_search(output, found, named)) return found[1].str();
+    if (rx::regex_search(output, found, url)) return found[1].str();
     return "";
 }
 
@@ -153,9 +153,9 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         std::string refused_here;
         if (!refused) {
             // Only a path outside the project: a project file the program cannot write is the project's own problem.
-            static const std::regex absolute(R"((?:^|[\s'"`(:])(/[^\s'"`):]+))");
+            static const rx::regex absolute(R"((?:^|[\s'"`(:])(/[^\s'"`):]+))");
             bool outside = false;
-            for (std::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end && !outside; ++it) {
+            for (rx::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end && !outside; ++it) {
                 const std::string path = (*it)[1].str();
                 outside = !(path == workspace || starts_with(path, workspace + "/")) && !starts_with(path, "/tmp") && !starts_with(path, "/proc") && !starts_with(path, "/dev");
                 if (outside) refused_here = path;

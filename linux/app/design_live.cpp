@@ -9,13 +9,13 @@
 #include "design.hpp"
 #include "theme.hpp"
 #include "web.hpp"
+#include "rx.hpp"
 
 #include <unistd.h>
 
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <regex>
 #include <thread>
 
 #ifdef MASON_HAVE_WEBKIT
@@ -325,8 +325,8 @@ std::vector<design::Frame> MainWindow::design_frames(const design::Snapshot& sna
     for (const auto& [path, partial] : state->drawing()) {
         if (snapshot.find(path)) continue;
         const bool frame = design::is_frame_path(path, snapshot.folder) || design::is_frame_path(path, "design");
-        static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
-        if (!frame || std::regex_search(path, variant)) continue;
+        static const rx::regex variant("\\.v[0-9]+\\.(html?|svg)$", rx::regex::icase);
+        if (!frame || rx::regex_search(path, variant)) continue;
         frames.push_back(design::placed_frame(path, partial, snapshot, design_graph_));
     }
     return frames;
@@ -1639,8 +1639,8 @@ void MainWindow::design_capture_page() {
             const Workspace workspace(project);
             std::string stem = fs::path(page).stem().string();
             if (starts_with(page, "http://") || starts_with(page, "https://")) {
-                static const std::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)", std::regex::icase);
-                if (!std::regex_search(page, local)) throw Error("Mason captures pages on this computer only: a project page, or the address of its preview.");
+                static const rx::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)", rx::regex::icase);
+                if (!rx::regex_search(page, local)) throw Error("Mason captures pages on this computer only: a project page, or the address of its preview.");
                 stem = "page";
             }
             if (stem.empty()) stem = "page";

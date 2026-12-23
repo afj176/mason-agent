@@ -4,12 +4,12 @@
 
 #include <cstdio>
 #include <cstring>
-#include <regex>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "model.hpp"
+#include "rx.hpp"
 
 extern char** environ;
 
@@ -55,7 +55,7 @@ int stop_when_cancelled(void* token, curl_off_t, curl_off_t, curl_off_t, curl_of
     return is_cancelled(*static_cast<const CancelToken*>(token)) ? 1 : 0;
 }
 
-bool hex64(const std::string& text) { return std::regex_match(text, std::regex("[a-f0-9]{64}")); }
+bool hex64(const std::string& text) { return rx::regex_match(text, rx::regex("[a-f0-9]{64}")); }
 
 /// The first line of release notes that says something, without Markdown marks.
 std::string first_line(const std::string& body) {
@@ -225,10 +225,10 @@ bool pinned(const std::string& url, const std::string& tag, const std::string& n
 
 std::string sum_for(const std::string& sums, const std::string& name) {
     for (const std::string& line : split(sums, '\n', false)) {
-        static const std::regex entry(R"(^\s*([A-Fa-f0-9]{64})\s+\*?(\S+)\s*$)");
-        std::smatch match;
+        static const rx::regex entry(R"(^\s*([A-Fa-f0-9]{64})\s+\*?(\S+)\s*$)");
+        rx::smatch match;
         const std::string text = line;
-        if (std::regex_match(text, match, entry) && match[2].str() == name) return to_lower(match[1].str());
+        if (rx::regex_match(text, match, entry) && match[2].str() == name) return to_lower(match[1].str());
     }
     return "";
 }

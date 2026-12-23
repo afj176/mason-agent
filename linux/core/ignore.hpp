@@ -4,10 +4,10 @@
 // blocks reading or editing a path the model names.
 #pragma once
 #include "util.hpp"
+#include "rx.hpp"
 
 #include <map>
 #include <mutex>
-#include <regex>
 
 namespace mason {
 
@@ -22,7 +22,7 @@ public:
 
     struct Rule {
         std::string base;  ///< the folder of the file the rule came from, project-relative ("" for the project)
-        std::regex match;
+        rx::regex match;
         bool negate = false, directory_only = false, anchored = false;
     };
     /// Reads rules in gitignore syntax, for a file in folder `base`.

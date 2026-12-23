@@ -4,6 +4,7 @@
 #include "experiments.hpp"
 #include "gpu_lock.hpp"
 #include "models.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +12,6 @@
 #include <csignal>
 #include <fstream>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <thread>
 
@@ -37,7 +37,7 @@ namespace {
 fs::path folder(const std::string& id, const fs::path& home) { return home / "background-tasks" / id; }
 
 std::string checked(const std::string& id) {
-    if (!std::regex_match(id, std::regex("[a-f0-9]{8,32}"))) throw Error("That is not a task id.");
+    if (!rx::regex_match(id, rx::regex("[a-f0-9]{8,32}"))) throw Error("That is not a task id.");
     return id;
 }
 

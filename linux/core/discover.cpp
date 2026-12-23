@@ -5,12 +5,12 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <tuple>
 #include <unordered_set>
 
 #include "engine_devices.hpp"
 #include "hub_header.hpp"
+#include "rx.hpp"
 
 namespace mason::discover {
 
@@ -59,14 +59,14 @@ bool names_it(const std::string& id, const std::vector<std::string>& words) {
     return !words.empty() && std::all_of(words.begin(), words.end(), [&](const std::string& word) { return contains_ci(id, word); });
 }
 bool full_precision(const HubBuild& build) {
-    static const std::regex full("(^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])");
-    return std::regex_search(upper(build.file), full);
+    static const rx::regex full("(^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])");
+    return rx::regex_search(upper(build.file), full);
 }
 bool coarse(const HubBuild& build) {
-    static const std::regex bits("(^|[^A-Z0-9])[IT]?Q([1-8])(?![0-9])");
-    std::smatch found;
+    static const rx::regex bits("(^|[^A-Z0-9])[IT]?Q([1-8])(?![0-9])");
+    rx::smatch found;
     const std::string name = upper(build.file);
-    return std::regex_search(name, found, bits) && found[2].str()[0] < '4';
+    return rx::regex_search(name, found, bits) && found[2].str()[0] < '4';
 }
 std::string lower_first(std::string text) {
     if (!text.empty()) text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
@@ -114,10 +114,10 @@ const char* order_name(Order order) {
 // ---- names ----------------------------------------------------------------------------------------------------------
 
 std::string title(const std::string& id) {
-    static const std::regex left_out(R"(^(gguf|it|instruct|hf|bf16|fp?16|fp?32|fp8|a\d+(\.\d+)?b)$)", std::regex::icase);
+    static const rx::regex left_out(R"(^(gguf|it|instruct|hf|bf16|fp?16|fp?32|fp8|a\d+(\.\d+)?b)$)", rx::regex::icase);
     std::vector<std::string> kept;
     for (const std::string& word : parts_of(repo(id), "-_ ")) {
-        if (kept.empty() || !std::regex_match(word, left_out)) kept.push_back(word);
+        if (kept.empty() || !rx::regex_match(word, left_out)) kept.push_back(word);
     }
     return join(kept, " ");
 }
@@ -204,21 +204,21 @@ bool chats(const std::string& task) {
 }
 
 bool helper(const std::string& id, const std::vector<std::string>& tags) {
-    static const std::regex speeds(R"(^(draft|drafter|speculator|eagle\d?|dflash\d?)$)", std::regex::icase);
+    static const rx::regex speeds(R"(^(draft|drafter|speculator|eagle\d?|dflash\d?)$)", rx::regex::icase);
     const std::vector<std::string> words = parts_of(repo(id), "-_.");
     return std::any_of(tags.begin(), tags.end(), [](const std::string& tag) { return to_lower(tag) == "draft-model"; }) ||
-           std::any_of(words.begin(), words.end(), [](const std::string& word) { return std::regex_match(word, speeds); });
+           std::any_of(words.begin(), words.end(), [](const std::string& word) { return rx::regex_match(word, speeds); });
 }
 
 // ---- builds ---------------------------------------------------------------------------------------------------------
 
 bool plain_copy(const std::string& build, const std::string& model) {
-    static const std::regex format(R"(^([a-z0-9]|xs|xl|xxl|nl|ud|gguf|i1|imatrix|imat|(iq|q|tq)\d+|bf16|f16|f32|fp8|qat|unquantized|\d+bit)$)");
+    static const rx::regex format(R"(^([a-z0-9]|xs|xl|xxl|nl|ud|gguf|i1|imatrix|imat|(iq|q|tq)\d+|bf16|f16|f32|fp8|qat|unquantized|\d+bit)$)");
     const std::string name = to_lower(repo(build)), base = to_lower(repo(model)), by = to_lower(owner(build));
     const size_t at = name.find(base);
     if (at == std::string::npos) return false;
     const std::vector<std::string> rest = parts_of(name.substr(0, at) + " " + name.substr(at + base.size()), "-_. ");
-    return std::all_of(rest.begin(), rest.end(), [&](const std::string& word) { return word == by || std::regex_match(word, format); });
+    return std::all_of(rest.begin(), rest.end(), [&](const std::string& word) { return word == by || rx::regex_match(word, format); });
 }
 
 std::string build_of(const std::string& model, const std::vector<std::pair<std::string, bool>>& made) {
@@ -232,10 +232,10 @@ std::string build_of(const std::string& model, const std::vector<std::pair<std::
 }
 
 std::string quant(const std::string& name) {
-    static const std::regex shaped(R"((^|[^A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9]))");
-    std::smatch found;
+    static const rx::regex shaped(R"((^|[^A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9]))");
+    rx::smatch found;
     const std::string text = upper(name);
-    return std::regex_search(text, found, shaped) ? found[2].str() : "";
+    return rx::regex_search(text, found, shaped) ? found[2].str() : "";
 }
 
 std::vector<HubBuild> runnable(const std::optional<HubRepository>& repository) {
@@ -267,14 +267,14 @@ std::optional<HubRepository> whole_model(std::optional<HubRepository> repository
 
 std::string build_name(const HubBuild& build) {
     if (const std::string own = quant(build.file); !own.empty()) return own;
-    static const std::regex full(R"((^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9]))", std::regex::icase);
-    if (std::smatch found; std::regex_search(build.file, found, full)) {
+    static const rx::regex full(R"((^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9]))", rx::regex::icase);
+    if (rx::smatch found; rx::regex_search(build.file, found, full)) {
         std::string name = found[2].str();
         for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         return name;
     }
-    static const std::regex ending(R"((-\d+-of-\d+)?\.gguf$)", std::regex::icase);
-    const std::string file = std::regex_replace(fs::path(build.file).filename().string(), ending, "");
+    static const rx::regex ending(R"((-\d+-of-\d+)?\.gguf$)", rx::regex::icase);
+    const std::string file = rx::regex_replace(fs::path(build.file).filename().string(), ending, "");
     return file.substr(file.rfind('-') == std::string::npos ? 0 : file.rfind('-') + 1);
 }
 
@@ -479,13 +479,13 @@ std::string sentence(const std::vector<std::string>& parts) {
 // ---- scores ---------------------------------------------------------------------------------------------------------
 
 const Score* score(const Model& model, const std::string& key) {
-    static const std::regex with_tools(R"(\b(with|using)\b[^.;,]*\btools?\b)", std::regex::icase);
+    static const rx::regex with_tools(R"(\b(with|using)\b[^.;,]*\btools?\b)", rx::regex::icase);
     if (key.empty()) return nullptr;
     const Score* best = nullptr;
     std::tuple<bool, bool, double> rank;
     for (const Score& one : model.scores) {
         if (one.key() != key) continue;
-        const auto own = std::tuple(!one.verified, std::regex_search(one.notes, with_tools), one.value);
+        const auto own = std::tuple(!one.verified, rx::regex_search(one.notes, with_tools), one.value);
         if (!best || own < rank) best = &one, rank = own;
     }
     return best;
@@ -715,22 +715,22 @@ class Reading {
 public:
     explicit Reading(const std::string& text) : left(" " + text + " ") {}
     std::string left;
-    std::optional<std::smatch> take(const char* pattern) {
+    std::optional<rx::smatch> take(const char* pattern) {
         static std::mutex lock;
-        static std::map<std::string, std::regex> known;
-        const std::regex* words = nullptr;
+        static std::map<std::string, rx::regex> known;
+        const rx::regex* words = nullptr;
         {
             std::lock_guard<std::mutex> guard(lock);
             const auto [item, fresh] = known.try_emplace(pattern);
-            if (fresh) item->second = std::regex("(?:" + std::string(pattern) + R"()(?![\w-]))", std::regex::icase);
+            if (fresh) item->second = rx::regex("(?:" + std::string(pattern) + R"()(?![\w-]))", rx::regex::icase);
             words = &item->second;
         }
         read_ = left;
         // Only whole words: nothing that belongs to a name stands before them.
         for (size_t at = 0; at < read_.size(); at++) {
             if (at > 0 && (alnum(read_[at - 1]) || std::strchr("_.-", read_[at - 1]))) continue;
-            std::smatch found;
-            if (!std::regex_search(read_.cbegin() + static_cast<std::ptrdiff_t>(at), read_.cend(), found, *words, std::regex_constants::match_continuous)) continue;
+            rx::smatch found;
+            if (!rx::regex_search(read_.cbegin() + static_cast<std::ptrdiff_t>(at), read_.cend(), found, *words, rx::regex_constants::match_continuous)) continue;
             left = read_.substr(0, at) + " " + read_.substr(at + static_cast<size_t>(found.length()));
             return found;
         }
@@ -755,15 +755,15 @@ const std::unordered_set<std::string>& filler() {
 }  // namespace
 
 Ask parse(std::string text) {
-    static const std::regex link(R"(^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*))", std::regex::icase), exact(R"(^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$)");
+    static const rx::regex link(R"(^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*))", rx::regex::icase), exact(R"(^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$)");
     text = trim(utf8_prefix(trim(text), 200));
     Ask ask;
-    std::smatch found;
-    if (std::regex_search(text, found, link)) {
+    rx::smatch found;
+    if (rx::regex_search(text, found, link)) {
         ask.repository = found[1].str();
         return ask;
     }
-    if (std::regex_match(text, exact)) {
+    if (rx::regex_match(text, exact)) {
         ask.repository = text;
         return ask;
     }
@@ -789,10 +789,10 @@ Ask parse(std::string text) {
         if (const std::string build = quant(word); !build.empty()) {
             ask.quant = build;
             // What comes before the build is the model's own name.
-            static const std::regex maker_mark(R"((^|[-_.])ud$)", std::regex::icase);
+            static const rx::regex maker_mark(R"((^|[-_.])ud$)", rx::regex::icase);
             std::string before = word.substr(0, upper(word).find(build));
             const auto trimmed = [](std::string text) { while (!text.empty() && std::string("-_.").find(text.back()) != std::string::npos) text.pop_back(); return text; };
-            before = trimmed(std::regex_replace(trimmed(before), maker_mark, ""));
+            before = trimmed(rx::regex_replace(trimmed(before), maker_mark, ""));
             if (!before.empty()) name.push_back(before);
         } else name.push_back(word);
     }

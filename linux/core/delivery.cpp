@@ -1,10 +1,10 @@
 #include "delivery.hpp"
 
 #include "shell.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 
 namespace mason::delivery {
 
@@ -12,12 +12,12 @@ namespace {
 
 void check_branch(const std::string& name) {
     const bool lock = name.size() >= 5 && name.compare(name.size() - 5, 5, ".lock") == 0;
-    if (!std::regex_match(name, std::regex(R"([A-Za-z0-9][A-Za-z0-9_./-]{0,99})")) || name.find("..") != std::string::npos || name.find("//") != std::string::npos || name.back() == '/' || lock) {
+    if (!rx::regex_match(name, rx::regex(R"([A-Za-z0-9][A-Za-z0-9_./-]{0,99})")) || name.find("..") != std::string::npos || name.find("//") != std::string::npos || name.back() == '/' || lock) {
         throw Error("Use the target branch name, such as main.");
     }
 }
 
-bool is_commit(const std::string& value) { return std::regex_match(value, std::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})")); }
+bool is_commit(const std::string& value) { return rx::regex_match(value, rx::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})")); }
 
 std::string real(const std::string& path) {
     std::error_code ignored;
@@ -108,9 +108,9 @@ const char* const kUsage =
     "/deliver feedback send               The same, sent to the model as your next request";
 
 std::string repository(const std::string& remote) {
-    std::smatch match;
+    rx::smatch match;
     const std::string text = trim(remote);
-    if (!std::regex_match(text, match, std::regex(R"((?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?)", std::regex::icase))) throw Error("Choose a checkout with a GitHub origin.");
+    if (!rx::regex_match(text, match, rx::regex(R"((?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?)", rx::regex::icase))) throw Error("Choose a checkout with a GitHub origin.");
     for (const std::string& part : split(match[1].str(), '/')) {
         if (part == "." || part == "..") throw Error("Choose a checkout with a GitHub origin.");
     }

@@ -197,8 +197,8 @@ public enum ActivityScenes {
         // The patterns are fixed, so a bad one is a programming error caught by the tests.
         try! NSRegularExpression(pattern: pattern, options: options)
     }
-    static let passedCount = regex(#"(\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+)"#, [.caseInsensitive])
-    static let failedCount = regex(#"(\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+)"#, [.caseInsensitive])
+    static let passedCount = regex(#"(?<!\d)(\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+)"#, [.caseInsensitive])
+    static let failedCount = regex(#"(?<!\d)(\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+)"#, [.caseInsensitive])
     static let unittestRan = regex(#"^Ran (\d+) tests? in "#, [.anchorsMatchLines])
     static let unittestFailed = regex(#"^FAILED \(([^)]*)\)"#, [.anchorsMatchLines])
     static let failureLine = regex(#"^(?:[✗✕×✘]|●\s|FAIL\b|FAILED\b|ERROR\b|error(?:\s+[A-Z]+\d+)?:|[\w./\\-]+\(\d+(?:,\d+)?\):\s*error|Error:|AssertionError|Traceback|npm ERR!)"#, [.caseInsensitive])

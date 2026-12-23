@@ -1,6 +1,7 @@
 #include "sandbox.hpp"
 
 #include "agent.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -8,7 +9,6 @@
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <regex>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -214,9 +214,9 @@ void deny_read(const fs::path& home, const std::string& workspace, const std::st
 void forget_deny_read(const fs::path& home, const std::string& workspace, const std::string& path) { remove_rule(home, workspace, kRead, trim(path)); }
 
 void pass_env(const fs::path& home, const std::string& workspace, const std::string& name) {
-    static const std::regex valid("[A-Za-z_][A-Za-z0-9_]{0,127}");
+    static const rx::regex valid("[A-Za-z_][A-Za-z0-9_]{0,127}");
     const std::string value = trim(name);
-    if (!std::regex_match(value, valid)) throw Error("Give a variable name such as NPM_TOKEN.");
+    if (!rx::regex_match(value, valid)) throw Error("Give a variable name such as NPM_TOKEN.");
     add_rule(home, workspace, kEnv, value);
 }
 
@@ -507,7 +507,7 @@ std::vector<std::string> overlay_writes(const fs::path& upper, const std::string
 }
 
 std::vector<std::string> refused_paths(const std::string& output, const Policy& policy) {
-    static const std::regex absolute(R"((?:^|[\s'"`(:=])((?:/|~/)[^\s'"`):,]+))");
+    static const rx::regex absolute(R"((?:^|[\s'"`(:=])((?:/|~/)[^\s'"`):,]+))");
     std::vector<std::string> found;
     for (const std::string& line : split(output, '\n')) {
         if (!contains_ci(line, "Read-only file system") && !contains_ci(line, "Permission denied") && !contains_ci(line, "EROFS") && !contains_ci(line, "EACCES") &&
@@ -516,7 +516,7 @@ std::vector<std::string> refused_paths(const std::string& output, const Policy& 
         }
         // GNU tools quote filenames with typographic single quotes under UTF-8 locales.
         const auto normalized = replace_all(replace_all(line, "\xe2\x80\x98", "'"), "\xe2\x80\x99", "'");
-        for (std::sregex_iterator it(normalized.begin(), normalized.end(), absolute), end; it != end; ++it) {
+        for (rx::sregex_iterator it(normalized.begin(), normalized.end(), absolute), end; it != end; ++it) {
             std::string path = (*it)[1].str();
             while (!path.empty() && (path.back() == '.' || path.back() == ';')) path.pop_back();
             path = expand(path, policy.home, policy.workspace);

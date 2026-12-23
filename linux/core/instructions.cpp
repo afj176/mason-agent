@@ -1,8 +1,8 @@
 #include "instructions.hpp"
 #include "design.hpp"
+#include "rx.hpp"
 #include <algorithm>
 
-#include <regex>
 
 namespace mason::instructions {
 
@@ -72,14 +72,14 @@ std::string read_with_imports(const fs::path& file) {
     const std::string text = read_text(file);
     if (text.empty()) return "";
     // "@path" at the start of a line or after a space, outside code fences: the file is put in its place (one level).
-    static const std::regex import(R"((^|\s)@((?:~/|\.{0,2}/)?[A-Za-z0-9_\-./]+[A-Za-z0-9_\-]))");
+    static const rx::regex import(R"((^|\s)@((?:~/|\.{0,2}/)?[A-Za-z0-9_\-./]+[A-Za-z0-9_\-]))");
     std::string out;
     bool fenced = false;
     for (const std::string& line : split(text, '\n')) {
         if (starts_with(trim(line), "```")) fenced = !fenced;
         out += line + "\n";
         if (fenced) continue;
-        for (std::sregex_iterator it(line.begin(), line.end(), import), end; it != end; ++it) {
+        for (rx::sregex_iterator it(line.begin(), line.end(), import), end; it != end; ++it) {
             std::string target = (*it)[2].str();
             if (target.find('/') == std::string::npos && target.find('.') == std::string::npos) continue;  // an @mention, not a path
             fs::path path = starts_with(target, "~/") ? fs::path(home_dir()) / target.substr(2) : target[0] == '/' ? fs::path(target) : file.parent_path() / target;

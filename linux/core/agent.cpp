@@ -27,12 +27,12 @@
 #include "file_mentions.hpp"
 #include "turn_places.hpp"
 #include "sandbox.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <map>
-#include <regex>
 #include <set>
 #include <thread>
 
@@ -414,11 +414,11 @@ std::string system_prompt(const Session& session) {
 /// True when every non-empty line of old_text starts with a line number the way read_file and read_lines show them
 /// ("12\t" or "12: "): the model copied the numbers along with the text.
 bool numbered_lines(const std::string& text) {
-    static const std::regex numbered(R"(^\s*\d+(\t|: ))");
+    static const rx::regex numbered(R"(^\s*\d+(\t|: ))");
     int lines = 0;
     for (const std::string& line : split(text, '\n')) {
         if (trim(line).empty()) continue;
-        if (!std::regex_search(line, numbered)) return false;
+        if (!rx::regex_search(line, numbered)) return false;
         lines++;
     }
     return lines > 0;
@@ -457,8 +457,8 @@ std::optional<std::string> repair_arguments(const std::string& written) {
     const size_t open = text.find('{');
     if (open == std::string::npos) return std::nullopt;
     text = text.substr(open);
-    static const std::regex trailing(R"(,\s*([}\]]))");
-    text = std::regex_replace(text, trailing, "$1");
+    static const rx::regex trailing(R"(,\s*([}\]]))");
+    text = rx::regex_replace(text, trailing, "$1");
     // Close what was left open, outside strings.
     std::string closers;
     bool quoted = false, escaped = false;
@@ -1162,8 +1162,8 @@ void Agent::take_steering(Session& session) {
 bool Agent::about_a_page(const std::string& request, const Session& session) {
     std::string recent = request;
     for (size_t i = session.turns.size() > 3 ? session.turns.size() - 3 : 0; i < session.turns.size(); i++) recent += "\n" + session.turns[i].request;
-    static const std::regex page(R"re(\.html?\b|\b(web ?pages?|pages?|websites?|sites?|browsers?|css|html|front ?end|landing|dom|canvas|button|layout)\b)re", std::regex::icase);
-    return std::regex_search(recent, page);
+    static const rx::regex page(R"re(\.html?\b|\b(web ?pages?|pages?|websites?|sites?|browsers?|css|html|front ?end|landing|dom|canvas|button|layout)\b)re", rx::regex::icase);
+    return rx::regex_search(recent, page);
 }
 
 namespace {
@@ -1473,8 +1473,8 @@ bool Agent::escaped_twice(const std::string& path, const std::string& text) {
     if (!sources.count(to_lower(fs::path(path).extension().string()))) return false;
     int literal = 0;
     for (size_t at = text.find("\\n"); at != std::string::npos; at = text.find("\\n", at + 2)) literal++;
-    static const std::regex indented(R"(\\n(?:[ \t]{2,}|<))");
-    return literal >= 3 && std::regex_search(text, indented);
+    static const rx::regex indented(R"(\\n(?:[ \t]{2,}|<))");
+    return literal >= 3 && rx::regex_search(text, indented);
 }
 
 namespace seen_files {
@@ -2903,9 +2903,9 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
                 if (found == rows.end()) return;
                 helpers::Row& row = card.rows[found->second];
                 row.state = event.activity.state;
-                static const std::regex counted("\\(\\+(\\d+) \xE2\x88\x92(\\d+)\\)");
-                std::smatch match;
-                if (std::regex_search(event.activity.result, match, counted)) {
+                static const rx::regex counted("\\(\\+(\\d+) \xE2\x88\x92(\\d+)\\)");
+                rx::smatch match;
+                if (rx::regex_search(event.activity.result, match, counted)) {
                     row.added = std::stoi(match[1].str());
                     row.removed = std::stoi(match[2].str());
                 }

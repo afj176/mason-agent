@@ -2,6 +2,7 @@
 
 #include "model.hpp"
 #include "planning.hpp"
+#include "rx.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -16,7 +17,6 @@
 #include <fstream>
 #include <mutex>
 #include <random>
-#include <regex>
 #include <thread>
 
 namespace mason::mcp::oauth {
@@ -94,9 +94,9 @@ std::string random_text(size_t length) {
 
 /// "https://host:port" of a URL.
 std::string origin_of(const std::string& url) {
-    static const std::regex pattern(R"(^(https?://[^/?#]+))");
-    std::smatch match;
-    return std::regex_search(url, match, pattern) ? match[1].str() : "";
+    static const rx::regex pattern(R"(^(https?://[^/?#]+))");
+    rx::smatch match;
+    return rx::regex_search(url, match, pattern) ? match[1].str() : "";
 }
 
 std::string path_of(const std::string& url) {
@@ -110,8 +110,8 @@ std::string path_of(const std::string& url) {
 
 /// OAuth endpoints go over https, or plain http only on this computer.
 void check_secure(const std::string& url, const std::string& what) {
-    static const std::regex local(R"(^http://(127(\.\d{1,3}){3}|\[::1\]|localhost)(:\d{1,5})?(/.*)?$)");
-    if (starts_with(url, "https://") || std::regex_match(url, local)) return;
+    static const rx::regex local(R"(^http://(127(\.\d{1,3}){3}|\[::1\]|localhost)(:\d{1,5})?(/.*)?$)");
+    if (starts_with(url, "https://") || rx::regex_match(url, local)) return;
     throw Error("The " + what + " " + url + " is not https, so Mason will not sign in through it.");
 }
 
@@ -297,9 +297,9 @@ std::string challenge_of(const std::string& verifier) {
 Token sign_in(const fs::path& home, const std::string& endpoint, const std::string& www_authenticate, double seconds, const CancelToken& cancel) {
     // 1. The protected resource's metadata: from the 401's resource_metadata, else the well-known addresses.
     std::vector<std::string> places;
-    static const std::regex named(R"re(resource_metadata\s*=\s*"([^"]+)")re");
-    std::smatch match;
-    if (std::regex_search(www_authenticate, match, named)) places.push_back(match[1].str());
+    static const rx::regex named(R"re(resource_metadata\s*=\s*"([^"]+)")re");
+    rx::smatch match;
+    if (rx::regex_search(www_authenticate, match, named)) places.push_back(match[1].str());
     const std::string origin = origin_of(endpoint), path = path_of(endpoint);
     if (!path.empty()) places.push_back(origin + "/.well-known/oauth-protected-resource" + path);
     places.push_back(origin + "/.well-known/oauth-protected-resource");

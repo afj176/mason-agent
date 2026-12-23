@@ -4,12 +4,12 @@
 #include "model_memory.hpp"
 #include "models.hpp"
 #include "policy.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <chrono>
-#include <regex>
 #include <thread>
 #include <curl/curl.h>
 #include <cerrno>
@@ -88,9 +88,9 @@ size_t append_body(char* data, size_t size, size_t count, void* user) {
 }
 
 std::string host_of(const std::string& url) {
-    std::smatch match;
-    static const std::regex pattern(R"(^https?://([^/:?#]+))", std::regex::icase);
-    return std::regex_search(url, match, pattern) ? to_lower(match[1].str()) : "";
+    rx::smatch match;
+    static const rx::regex pattern(R"(^https?://([^/:?#]+))", rx::regex::icase);
+    return rx::regex_search(url, match, pattern) ? to_lower(match[1].str()) : "";
 }
 
 }  // namespace
@@ -379,9 +379,9 @@ size_t resume_header(char* data, size_t size, size_t count, void* user) {
 }
 /// "bytes 100-999/1000" → {100, 999, 1000}; nothing when it isn't that shape.
 std::optional<std::array<int64_t, 3>> content_range(const std::string& text) {
-    static const std::regex pattern(R"(^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$)", std::regex::icase);
-    std::smatch match;
-    if (!std::regex_match(text, match, pattern)) return std::nullopt;
+    static const rx::regex pattern(R"(^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$)", rx::regex::icase);
+    rx::smatch match;
+    if (!rx::regex_match(text, match, pattern)) return std::nullopt;
     try {
         return std::array<int64_t, 3>{std::stoll(match[1].str()), std::stoll(match[2].str()), std::stoll(match[3].str())};
     } catch (const std::exception&) {
@@ -706,25 +706,25 @@ std::string http_download(const std::string& first_url, const fs::path& file, in
 namespace {
 
 std::string server_host(const std::string& url) {
-    static const std::regex pattern(R"(^https?://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:\d{1,5})?(/.*)?$)");
-    std::smatch match;
+    static const rx::regex pattern(R"(^https?://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:\d{1,5})?(/.*)?$)");
+    rx::smatch match;
     const std::string trimmed = trim(url);
-    if (!std::regex_match(trimmed, match, pattern)) return "";
+    if (!rx::regex_match(trimmed, match, pattern)) return "";
     std::string host = to_lower(match[1].str());
     if (host.front() == '[') host = host.substr(1, host.size() - 2);
     return host;
 }
 
 bool loopback_host(const std::string& host) {
-    static const std::regex loopback(R"(127(\.\d{1,3}){3})");
-    return host == "localhost" || host == "::1" || std::regex_match(host, loopback);
+    static const rx::regex loopback(R"(127(\.\d{1,3}){3})");
+    return host == "localhost" || host == "::1" || rx::regex_match(host, loopback);
 }
 
 /// A host on the local network: a private or link-local address, a .local/.lan/.home.arpa name or a one-word name.
 bool lan_host(const std::string& host) {
-    std::smatch match;
-    static const std::regex four(R"((\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}))");
-    if (std::regex_match(host, match, four)) {
+    rx::smatch match;
+    static const rx::regex four(R"((\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}))");
+    if (rx::regex_match(host, match, four)) {
         const int a = std::stoi(match[1].str()), b = std::stoi(match[2].str());
         return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254);
     }
@@ -813,15 +813,15 @@ std::string remote_command(const std::string& arguments, const fs::path& home) {
 }
 
 std::string validated_endpoint(const std::string& text) {
-    static const std::regex pattern(R"(^(https?)://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:(\d{1,5}))?(/[^?#]*)?$)");
-    std::smatch match;
+    static const rx::regex pattern(R"(^(https?)://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:(\d{1,5}))?(/[^?#]*)?$)");
+    rx::smatch match;
     const std::string trimmed = trim(text);
-    if (!std::regex_match(trimmed, match, pattern)) throw Error("Use an http URL on this computer, such as http://127.0.0.1:8080.");
+    if (!rx::regex_match(trimmed, match, pattern)) throw Error("Use an http URL on this computer, such as http://127.0.0.1:8080.");
     std::string host = match[2].str();
     const std::string bare = host.front() == '[' ? host.substr(1, host.size() - 2) : host;
     // A literal loopback address only: a name such as 127.0.0.1.example.com resolves wherever its owner likes.
-    static const std::regex loopback(R"(127(\.\d{1,3}){3})");
-    if (!(to_lower(bare) == "localhost" || bare == "::1" || std::regex_match(bare, loopback))) {
+    static const rx::regex loopback(R"(127(\.\d{1,3}){3})");
+    if (!(to_lower(bare) == "localhost" || bare == "::1" || rx::regex_match(bare, loopback))) {
         // A server on another computer only when the user added it (§15).
         const std::string root = match[1].str() + "://" + host + (match[4].matched ? ":" + match[4].str() : "") + "/";
         const std::vector<RemoteServer> added = remote_servers(data_home());
@@ -1170,9 +1170,9 @@ bool port_listening(int port, int timeout_ms) {
 }
 
 bool local_port_open(const std::string& url) {
-    static const std::regex local(R"(^https?://(127\.0\.0\.1|localhost|\[::1\])(:(\d+))?(/|$))", std::regex::icase);
-    std::smatch match;
-    if (!std::regex_search(url, match, local)) return true;
+    static const rx::regex local(R"(^https?://(127\.0\.0\.1|localhost|\[::1\])(:(\d+))?(/|$))", rx::regex::icase);
+    rx::smatch match;
+    if (!rx::regex_search(url, match, local)) return true;
     const int port = match[3].matched ? std::stoi(match[3].str()) : (starts_with(to_lower(url), "https") ? 443 : 80);
     if (match[1].str() == "[::1]") return true;  // IPv6 loopback: left to the HTTP probe
     return port > 0 && port < 65536 ? port_listening(port) : true;
@@ -1264,16 +1264,16 @@ std::optional<ToolCall> call_from_json(const json& object, const std::vector<Too
 /// (a number, true, an array) is kept as that; anything else is text.
 std::vector<ToolCall> calls_from_parameters(const std::string& body, const std::vector<ToolSpec>& tools, std::string* why) {
     std::vector<ToolCall> calls;
-    static const std::regex function(R"(<function=([A-Za-z0-9_.\-]+)>([\s\S]*?)(?:</function>|$))");
-    static const std::regex parameter(R"(<parameter=([A-Za-z0-9_.\-]+)>\n?([\s\S]*?)\n?</parameter>)");
-    for (std::sregex_iterator it(body.begin(), body.end(), function), end; it != end; ++it) {
+    static const rx::regex function(R"(<function=([A-Za-z0-9_.\-]+)>([\s\S]*?)(?:</function>|$))");
+    static const rx::regex parameter(R"(<parameter=([A-Za-z0-9_.\-]+)>\n?([\s\S]*?)\n?</parameter>)");
+    for (rx::sregex_iterator it(body.begin(), body.end(), function), end; it != end; ++it) {
         const std::string name = (*it)[1].str(), inside = (*it)[2].str();
         if (!offered(tools, name)) {
             if (why) *why = "there is no tool named " + name + " here";
             continue;
         }
         json arguments = json::object();
-        for (std::sregex_iterator p(inside.begin(), inside.end(), parameter); p != end; ++p) {
+        for (rx::sregex_iterator p(inside.begin(), inside.end(), parameter); p != end; ++p) {
             const std::string value = (*p)[2].str();
             const json parsed = json::parse(value, nullptr, false);
             arguments[(*p)[1].str()] = !parsed.is_discarded() && !parsed.is_string() && !value.empty() && (parsed.is_number() || parsed.is_boolean() || parsed.is_array() || parsed.is_object()) ? parsed : json(value);
@@ -1332,10 +1332,10 @@ std::vector<ToolCall> calls_in_body(const std::string& body, const std::vector<T
             }
         } else if (value.is_string()) {
             // Almost-JSON: the name is read, the arguments are left for the agent to repair.
-            static const std::regex named(R"re("name"\s*:\s*"([A-Za-z0-9_.\-]+)"[\s\S]*?"(?:arguments|parameters)"\s*:\s*(\{[\s\S]*))re");
-            std::smatch found;
+            static const rx::regex named(R"re("name"\s*:\s*"([A-Za-z0-9_.\-]+)"[\s\S]*?"(?:arguments|parameters)"\s*:\s*(\{[\s\S]*))re");
+            rx::smatch found;
             const std::string written = value.get<std::string>();
-            if (std::regex_search(written, found, named) && offered(tools, found[1].str())) {
+            if (rx::regex_search(written, found, named) && offered(tools, found[1].str())) {
                 std::string arguments = found[2].str();
                 while (!arguments.empty() && (arguments.back() == '}' || std::isspace(static_cast<unsigned char>(arguments.back())))) arguments.pop_back();
                 calls.push_back({"recovered_" + new_id().substr(0, 8), found[1].str(), arguments + "}"});
@@ -1350,8 +1350,8 @@ std::vector<ToolCall> calls_in_body(const std::string& body, const std::vector<T
 }
 
 std::string escape_regex(const std::string& text) {
-    static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
-    return std::regex_replace(text, special, R"(\$&)");
+    static const rx::regex special(R"([.^$|()\[\]{}*+?\\])");
+    return rx::regex_replace(text, special, R"(\$&)");
 }
 
 }  // namespace
@@ -1363,9 +1363,9 @@ std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::st
     };
     // Tags the template writes around a call: <tool_call>…</tool_call>, <|tool_call_start|>…<|tool_call_end|>,
     // <｜tool▁call▁begin｜>…<｜tool▁call▁end｜>, and a lone opener such as [TOOL_CALLS] or <|python_tag|> that runs to the end.
-    static const std::regex tag(R"((<\|?[^<>\s"']{0,40}tool[^<>\s"']{0,40}\|?>|<｜[^｜]{0,40}tool[^｜]{0,40}｜>|\[TOOL_CALLS\]|<\|python_tag\|>|<function_calls>))", std::regex::icase);
+    static const rx::regex tag(R"((<\|?[^<>\s"']{0,40}tool[^<>\s"']{0,40}\|?>|<｜[^｜]{0,40}tool[^｜]{0,40}｜>|\[TOOL_CALLS\]|<\|python_tag\|>|<function_calls>))", rx::regex::icase);
     std::vector<std::string> found;
-    for (std::sregex_iterator it(chat_template.begin(), chat_template.end(), tag), end; it != end; ++it) {
+    for (rx::sregex_iterator it(chat_template.begin(), chat_template.end(), tag), end; it != end; ++it) {
         const std::string token = (*it)[1].str();
         if (std::find(found.begin(), found.end(), token) == found.end()) found.push_back(token);
     }
@@ -1395,8 +1395,8 @@ std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vec
     for (const auto& [open, close] : markers) {
         if (open.empty() || text.find(open) == std::string::npos) continue;
         std::vector<ToolCall> calls;
-        const std::regex between(escape_regex(open) + R"(([\s\S]*?))" + (close.empty() ? std::string("(?=" + escape_regex(open) + "|$)") : "(?:" + escape_regex(close) + "|$)"));
-        for (std::sregex_iterator it(text.begin(), text.end(), between), end; it != end; ++it) {
+        const rx::regex between(escape_regex(open) + R"(([\s\S]*?))" + (close.empty() ? std::string("(?=" + escape_regex(open) + "|$)") : "(?:" + escape_regex(close) + "|$)"));
+        for (rx::sregex_iterator it(text.begin(), text.end(), between), end; it != end; ++it) {
             const std::vector<ToolCall> found = calls_in_body((*it)[1].str(), tools, why);
             calls.insert(calls.end(), found.begin(), found.end());
             if (it->length(0) == 0) break;
@@ -1409,8 +1409,8 @@ std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vec
         if (!calls.empty()) return calls;
     }
     std::vector<ToolCall> calls;
-    static const std::regex fenced(R"(```[A-Za-z_]*\s*\n([\s\S]*?)```)");
-    for (std::sregex_iterator it(text.begin(), text.end(), fenced), end; it != end; ++it) {
+    static const rx::regex fenced(R"(```[A-Za-z_]*\s*\n([\s\S]*?)```)");
+    for (rx::sregex_iterator it(text.begin(), text.end(), fenced), end; it != end; ++it) {
         const std::string body = trim((*it)[1].str());
         if (body.empty() || (body.front() != '{' && body.front() != '[')) continue;
         const std::vector<ToolCall> found = calls_in_body(body, tools, why);

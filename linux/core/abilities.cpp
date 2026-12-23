@@ -4,12 +4,12 @@
 #include "computer.hpp"
 #include "model_memory.hpp"
 #include "gpu_lock.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cctype>
 #include <mutex>
-#include <regex>
 #include <set>
 
 #include <fcntl.h>
@@ -222,9 +222,9 @@ void apply_template(DeclaredAbilities& declared, const std::string& chat_templat
 TemplateReading read_template(const std::string& chat_template) {
     TemplateReading found;
     if (chat_template.empty()) return found;
-    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
+    static const rx::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
     found.tools = template_writes_tools(chat_template);
-    found.reasoning = std::regex_search(chat_template, thinking);
+    found.reasoning = rx::regex_search(chat_template, thinking);
     return found;
 }
 

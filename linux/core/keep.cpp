@@ -1,7 +1,6 @@
 #include "keep.hpp"
 
 #include <algorithm>
-#include <regex>
 #include <set>
 
 #include "harness.hpp"
@@ -9,6 +8,7 @@
 #include "shell.hpp"
 #include "turn_places.hpp"
 #include "workspace.hpp"
+#include "rx.hpp"
 
 namespace mason::keep {
 
@@ -124,10 +124,10 @@ std::vector<std::string> plain_lines(const std::string& text) {
     return split(normalized, '\n');
 }
 
-std::string first_match(const std::vector<std::string>& lines, const std::regex& pattern, int group) {
+std::string first_match(const std::vector<std::string>& lines, const rx::regex& pattern, int group) {
     for (const std::string& line : lines) {
-        std::smatch match;
-        if (std::regex_search(line, match, pattern)) return trim(match[group].str());
+        rx::smatch match;
+        if (rx::regex_search(line, match, pattern)) return trim(match[group].str());
     }
     return "";
 }
@@ -138,25 +138,25 @@ std::string clip(const std::string& text, size_t limit) { return utf8_length(tex
 std::string what_part(const std::vector<std::string>& added, const std::vector<std::string>& removed, const std::vector<std::string>& above) {
     // The function or class the part sits in, when the lines just above it declare one.
     for (const std::string& line : above) {
-        if (std::regex_search(line, std::regex(R"(^\S)")) && !std::regex_search(line, std::regex(R"((?:function\s+|def\s+|fn\s+|class\s+)[A-Za-z_$])"))) break;
-        std::smatch match;
-        if (std::regex_search(line, match, std::regex(R"((?:function\s+|def\s+|fn\s+)([A-Za-z_$][\w$]*))"))) return "Function " + match[1].str();
-        if (std::regex_search(line, match, std::regex(R"(class\s+([A-Za-z_$][\w$]*))"))) return "Class " + match[1].str();
+        if (rx::regex_search(line, rx::regex(R"(^\S)")) && !rx::regex_search(line, rx::regex(R"((?:function\s+|def\s+|fn\s+|class\s+)[A-Za-z_$])"))) break;
+        rx::smatch match;
+        if (rx::regex_search(line, match, rx::regex(R"((?:function\s+|def\s+|fn\s+)([A-Za-z_$][\w$]*))"))) return "Function " + match[1].str();
+        if (rx::regex_search(line, match, rx::regex(R"(class\s+([A-Za-z_$][\w$]*))"))) return "Class " + match[1].str();
     }
     for (const std::vector<std::string>* lines : {&added, &removed}) {
-        std::string name = first_match(*lines, std::regex(R"((?:function\s+|def\s+|fn\s+)([A-Za-z_$][\w$]*))"), 1);
+        std::string name = first_match(*lines, rx::regex(R"((?:function\s+|def\s+|fn\s+)([A-Za-z_$][\w$]*))"), 1);
         if (!name.empty()) return "Function " + name;
-        name = first_match(*lines, std::regex(R"(class\s+([A-Za-z_$][\w$]*))"), 1);
+        name = first_match(*lines, rx::regex(R"(class\s+([A-Za-z_$][\w$]*))"), 1);
         if (!name.empty()) return "Class " + name;
-        name = first_match(*lines, std::regex(R"(<h[1-6][^>]*>([^<]{1,60}))"), 1);
+        name = first_match(*lines, rx::regex(R"(<h[1-6][^>]*>([^<]{1,60}))"), 1);
         if (!name.empty()) return "Heading “" + clip(name, 40) + "”";
-        name = first_match(*lines, std::regex(R"(<(section|nav|header|footer|main|form|canvas|script|style|table)\b)"), 1);
+        name = first_match(*lines, rx::regex(R"(<(section|nav|header|footer|main|form|canvas|script|style|table)\b)"), 1);
         if (!name.empty()) return "The <" + name + "> element";
-        name = first_match(*lines, std::regex(R"(\bid="([^"]{1,40})\")"), 1);
+        name = first_match(*lines, rx::regex(R"(\bid="([^"]{1,40})\")"), 1);
         if (!name.empty()) return "#" + name;
-        name = first_match(*lines, std::regex(R"(^\s*([.#]?[A-Za-z][\w-]*(?:[\s>+~:.#-]+[\w-]+)*)\s*\{\s*$)"), 1);
+        name = first_match(*lines, rx::regex(R"(^\s*([.#]?[A-Za-z][\w-]*(?:[\s>+~:.#-]+[\w-]+)*)\s*\{\s*$)"), 1);
         if (!name.empty()) return "Style " + clip(name, 40);
-        name = first_match(*lines, std::regex(R"((?:const|let|var)\s+([A-Za-z_$][\w$]*))"), 1);
+        name = first_match(*lines, rx::regex(R"((?:const|let|var)\s+([A-Za-z_$][\w$]*))"), 1);
         if (!name.empty()) return clip(name, 40);
     }
     if (!added.empty() && removed.empty()) return "New lines";
@@ -459,11 +459,11 @@ std::string commit_message(const std::string& answer, const std::vector<File>& f
         if (!line.empty()) { first = line; break; }
     }
     first = replace_all(replace_all(first, "**", ""), "`", "");
-    static const std::regex sentence_end(R"([.!?](\s|$))");
-    std::smatch end;
-    if (std::regex_search(first, end, sentence_end)) first = first.substr(0, static_cast<size_t>(end.position(0)));
-    static const std::regex speaker(R"(^(I've|I have|I)\s+)", std::regex::icase);
-    first = std::regex_replace(first, speaker, "");
+    static const rx::regex sentence_end(R"([.!?](\s|$))");
+    rx::smatch end;
+    if (rx::regex_search(first, end, sentence_end)) first = first.substr(0, static_cast<size_t>(end.position(0)));
+    static const rx::regex speaker(R"(^(I've|I have|I)\s+)", rx::regex::icase);
+    first = rx::regex_replace(first, speaker, "");
     if (!first.empty() && first[0] >= 'a' && first[0] <= 'z') first[0] = static_cast<char>(first[0] - 'a' + 'A');
     const size_t words = split(trim(first), ' ', false).size();
     std::string subject;

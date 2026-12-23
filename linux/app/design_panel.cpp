@@ -6,9 +6,9 @@
 #include "browser.hpp"
 #include "design.hpp"
 #include "visuals.hpp"
+#include "rx.hpp"
 
 #include <cmath>
-#include <regex>
 #include <sstream>
 #include <thread>
 #include <tuple>
@@ -752,12 +752,12 @@ void MainWindow::refresh_design() {
                         well->property_rgba().signal_changed().connect([well, apply] { apply(well->get_rgba().to_string()); });
                         item->append(*well);
                     } else if (knob.kind == "length" || knob.kind == "number") {
-                        std::smatch parts;
-                        static const std::regex number("^(-?[0-9]*\\.?[0-9]+)([a-z%]*)$");
+                        rx::smatch parts;
+                        static const rx::regex number("^(-?[0-9]*\\.?[0-9]+)([a-z%]*)$");
                         const std::string trimmed = trim(value);
                         double at = 0;
                         std::string unit;
-                        if (std::regex_match(trimmed, parts, number)) {
+                        if (rx::regex_match(trimmed, parts, number)) {
                             at = std::stod(parts[1].str());
                             unit = parts[2].str();
                         }
@@ -1310,8 +1310,8 @@ void MainWindow::design_files_changed(const std::vector<std::string>& paths) {
     // frame, once per request, even in a project with no design/ yet and even when the panel was closed earlier.
     if (controller_.running) {
         for (const std::string& path : paths) {
-            static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
-            if (drawing.count(path) && !std::regex_search(path, variant)) {
+            static const rx::regex variant("\\.v[0-9]+\\.(html?|svg)$", rx::regex::icase);
+            if (drawing.count(path) && !rx::regex_search(path, variant)) {
                 design_drawing_started(path);
                 break;
             }

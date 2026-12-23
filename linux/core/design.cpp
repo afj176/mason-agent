@@ -3,6 +3,7 @@
 #include "browser.hpp"
 #include "computer.hpp"
 #include "design_board.hpp"
+#include "rx.hpp"
 #include "transfer.hpp"
 #include "web.hpp"
 
@@ -13,7 +14,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <poll.h>
-#include <regex>
 #include <set>
 #include <sys/inotify.h>
 #include <sys/wait.h>
@@ -35,9 +35,9 @@ std::string plural(size_t n, const char* one, const char* many) { return std::to
 
 /// A number in CSS text, or nothing.
 std::optional<double> number_in(const std::string& text) {
-    static const std::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)");
-    std::smatch match;
-    if (!std::regex_search(text, match, pattern)) return std::nullopt;
+    static const rx::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)");
+    rx::smatch match;
+    if (!rx::regex_search(text, match, pattern)) return std::nullopt;
     try {
         return std::stod(match[1].str());
     } catch (const std::exception&) {
@@ -97,11 +97,11 @@ std::string data_address(const Workspace& workspace, const std::string& path) {
 }
 
 /// Replaces every match of `pattern` in `text` with what `replace` makes of it.
-std::string replace_matches(const std::string& text, const std::regex& pattern, const std::function<std::string(const std::smatch&)>& replace) {
+std::string replace_matches(const std::string& text, const rx::regex& pattern, const std::function<std::string(const rx::smatch&)>& replace) {
     std::string out;
     auto begin = text.cbegin();
-    std::smatch match;
-    while (std::regex_search(begin, text.cend(), match, pattern)) {
+    rx::smatch match;
+    while (rx::regex_search(begin, text.cend(), match, pattern)) {
         out.append(begin, match[0].first);
         out += replace(match);
         begin = match[0].second;
@@ -111,9 +111,9 @@ std::string replace_matches(const std::string& text, const std::regex& pattern, 
 }
 
 std::string inline_urls(const Workspace& workspace, const std::string& folder, const std::string& css) {
-    static const std::regex url("url\\(\\s*([\"']?)([^\"')]+)\\1\\s*\\)", std::regex::icase);
-    return replace_matches(css, url, [&](const std::smatch& match) {
-        const std::string reference = match[2].str();
+    static const rx::regex url("url\\(\\s*(?:\"([^\"')]+)\"|'([^\"')]+)'|([^\"')]+))\\s*\\)", rx::regex::icase);
+    return replace_matches(css, url, [&](const rx::smatch& match) {
+        const std::string reference = match[1].str() + match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         const std::string path = resolve_reference(folder, reference);
         const std::string data = path.empty() ? "" : data_address(workspace, path);
@@ -122,9 +122,9 @@ std::string inline_urls(const Workspace& workspace, const std::string& folder, c
 }
 
 std::string attribute(const std::string& tag, const std::string& name) {
-    const std::regex pattern("\\b" + name + "\\s*=\\s*([\"'])(.*?)\\1", std::regex::icase);
-    std::smatch match;
-    if (std::regex_search(tag, match, pattern)) return match[2].str();
+    const rx::regex pattern("\\b" + name + "\\s*=\\s*(?:\"(.*?)\"|'(.*?)')", rx::regex::icase);
+    rx::smatch match;
+    if (rx::regex_search(tag, match, pattern)) return match[1].str() + match[2].str();
     return "";
 }
 
@@ -167,23 +167,23 @@ const std::vector<Preset>& presets() {
 }
 
 std::optional<std::pair<int, int>> parse_size(const std::string& text) {
-    static const std::regex pattern("^\\s*([0-9]{1,5})\\s*(?:x|X|×|\\*)\\s*([0-9]{1,5})\\s*$");
-    std::smatch match;
-    if (!std::regex_match(text, match, pattern)) return std::nullopt;
+    static const rx::regex pattern("^\\s*([0-9]{1,5})\\s*(?:x|X|×|\\*)\\s*([0-9]{1,5})\\s*$");
+    rx::smatch match;
+    if (!rx::regex_match(text, match, pattern)) return std::nullopt;
     const int width = std::stoi(match[1].str()), height = std::stoi(match[2].str());
     if (width < 1 || height < 1) return std::nullopt;
     return std::make_pair(width, height);
 }
 
 std::pair<int, int> frame_size(const std::string& text, bool svg, bool slide) {
-    static const std::regex meta("<meta\\b[^>]*name\\s*=\\s*[\"']mason:frame[\"'][^>]*>", std::regex::icase);
-    std::smatch match;
-    if (std::regex_search(text, match, meta)) {
+    static const rx::regex meta("<meta\\b[^>]*name\\s*=\\s*[\"']mason:frame[\"'][^>]*>", rx::regex::icase);
+    rx::smatch match;
+    if (rx::regex_search(text, match, meta)) {
         if (const auto size = parse_size(attribute(match[0].str(), "content"))) return *size;
     }
     if (svg) {
-        static const std::regex tag("<svg\\b[^>]*>", std::regex::icase);
-        if (std::regex_search(text, match, tag)) {
+        static const rx::regex tag("<svg\\b[^>]*>", rx::regex::icase);
+        if (rx::regex_search(text, match, tag)) {
             const std::string opening = match[0].str();
             const std::vector<std::string> box = split(replace_all(attribute(opening, "viewBox"), ",", " "), ' ', false);
             if (box.size() == 4) {
@@ -214,22 +214,22 @@ std::string declared_kind(const std::string& text) {
 
 std::string token_kind(const std::string& raw) {
     const std::string value = to_lower(trim(raw));
-    static const std::regex hex("^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$");
-    static const std::regex color("^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\\(");
-    static const std::regex length("^-?[0-9]*\\.?[0-9]+(px|rem|em|%|vw|vh|vmin|vmax|pt|ch|ex)$");
-    static const std::regex plain("^-?[0-9]*\\.?[0-9]+$");
-    if (std::regex_match(value, hex) || std::regex_search(value, color)) return "color";
-    if (std::regex_match(value, length)) return "length";
-    if (std::regex_match(value, plain)) return "number";
+    static const rx::regex hex("^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$");
+    static const rx::regex color("^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\\(");
+    static const rx::regex length("^-?[0-9]*\\.?[0-9]+(px|rem|em|%|vw|vh|vmin|vmax|pt|ch|ex)$");
+    static const rx::regex plain("^-?[0-9]*\\.?[0-9]+$");
+    if (rx::regex_match(value, hex) || rx::regex_search(value, color)) return "color";
+    if (rx::regex_match(value, length)) return "length";
+    if (rx::regex_match(value, plain)) return "number";
     return "other";
 }
 
 std::vector<Token> tokens_of(const std::string& css) {
-    static const std::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+)");
+    static const rx::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+)");
     std::vector<Token> found;
     std::set<std::string> seen;
     const std::string text = without_comments(css);
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), declaration); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), declaration); it != rx::sregex_iterator(); ++it) {
         const std::string name = (*it)[1].str(), value = trim((*it)[2].str());
         if (!seen.insert(name).second) continue;
         found.push_back({name, value, token_kind(value)});
@@ -238,10 +238,10 @@ std::vector<Token> tokens_of(const std::string& css) {
 }
 
 std::vector<Knob> frame_knobs(const std::string& text) {
-    static const std::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+);\\s*/\\*\\s*knob:\\s*([^,*]+?)\\s*(?:,\\s*(-?[0-9]*\\.?[0-9]+)\\s*(?:–|—|-|to)\\s*(-?[0-9]*\\.?[0-9]+)[a-z%]*\\s*)?\\*/");
+    static const rx::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+);\\s*/\\*\\s*knob:\\s*([^,*]+?)\\s*(?:,\\s*(-?[0-9]*\\.?[0-9]+)\\s*(?:–|—|-|to)\\s*(-?[0-9]*\\.?[0-9]+)[a-z%]*\\s*)?\\*/");
     std::vector<Knob> found;
     std::set<std::string> seen;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), declaration); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), declaration); it != rx::sregex_iterator(); ++it) {
         const std::string variable = (*it)[1].str();
         if (!seen.insert(variable).second) continue;
         Knob knob;
@@ -267,10 +267,10 @@ std::string system_name(const std::string& design_md, const std::string& folder_
         const std::string trimmed = trim(line);
         if (!starts_with(trimmed, "# ")) continue;
         std::string name = trim(trimmed.substr(2));
-        static const std::regex repeated("\\s*(?:-|–|—|:|·)?\\s*design system\\s*$", std::regex::icase);
-        name = trim(std::regex_replace(name, repeated, ""));
-        static const std::regex leading("^design system\\s*(?:-|–|—|:|·)?\\s*", std::regex::icase);
-        name = trim(std::regex_replace(name, leading, ""));
+        static const rx::regex repeated("\\s*(?:-|–|—|:|·)?\\s*design system\\s*$", rx::regex::icase);
+        name = trim(rx::regex_replace(name, repeated, ""));
+        static const rx::regex leading("^design system\\s*(?:-|–|—|:|·)?\\s*", rx::regex::icase);
+        name = trim(rx::regex_replace(name, leading, ""));
         if (!name.empty()) return name;
         break;
     }
@@ -320,7 +320,7 @@ Snapshot read(const std::string& project, const std::string& chosen) {
         if (is_frame_path(relative, snapshot.folder)) paths.push_back(relative);
     }
     std::sort(paths.begin(), paths.end());
-    static const std::regex variant("^(.*)\\.v([0-9]+)\\.(html?|svg)$", std::regex::icase);
+    static const rx::regex variant("^(.*)\\.v([0-9]+)\\.(html?|svg)$", rx::regex::icase);
     for (const std::string& path : paths) {
         Frame frame;
         frame.path = path;
@@ -342,8 +342,8 @@ Snapshot read(const std::string& project, const std::string& chosen) {
         }
         std::tie(frame.width, frame.height) = frame_size(text, svg, frame.kind == "slide");
         if (!svg) frame.declared = declared_kind(text);
-        std::smatch match;
-        if (std::regex_match(path, match, variant)) frame.variant_of = match[1].str() + "." + match[3].str();
+        rx::smatch match;
+        if (rx::regex_match(path, match, variant)) frame.variant_of = match[1].str() + "." + match[3].str();
         snapshot.frames.push_back(frame);
     }
     // Design systems: the folder's own DESIGN.md / tokens.css, and any folder under it with a DESIGN.md.
@@ -743,8 +743,8 @@ void announce_looked(const std::string& project, const View& view, const std::st
 std::optional<std::pair<std::string, std::string>> partial_write(const std::string& arguments) {
     // The string value of `key`, decoded as far as it has arrived.
     const auto value = [&](const std::string& key, bool* ended) -> std::optional<std::string> {
-        static const std::regex start_of("\"(path|content)\"\\s*:\\s*\"");
-        for (auto it = std::sregex_iterator(arguments.begin(), arguments.end(), start_of); it != std::sregex_iterator(); ++it) {
+        static const rx::regex start_of("\"(path|content)\"\\s*:\\s*\"");
+        for (auto it = rx::sregex_iterator(arguments.begin(), arguments.end(), start_of); it != rx::sregex_iterator(); ++it) {
             if ((*it)[1].str() != key) continue;
             std::string out;
             size_t at = static_cast<size_t>(it->position(0) + it->length(0));
@@ -863,22 +863,22 @@ std::string safe_svg(const std::string& text) {
     std::string out = text;
     // Whole elements that run code or embed HTML go, with what they hold; an unfinished one goes to the end.
     for (const char* tag : {"script", "foreignObject"}) {
-        const std::regex whole("<" + std::string(tag) + "\\b[\\s\\S]*?(</" + std::string(tag) + "\\s*>|$)", std::regex::icase);
-        out = std::regex_replace(out, whole, "");
-        const std::regex lone("<" + std::string(tag) + "\\b[^>]*/>", std::regex::icase);
-        out = std::regex_replace(out, lone, "");
+        const rx::regex whole("<" + std::string(tag) + "\\b[\\s\\S]*?(</" + std::string(tag) + "\\s*>|$)", rx::regex::icase);
+        out = rx::regex_replace(out, whole, "");
+        const rx::regex lone("<" + std::string(tag) + "\\b[^>]*/>", rx::regex::icase);
+        out = rx::regex_replace(out, lone, "");
     }
-    static const std::regex handler("\\s+on[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)", std::regex::icase);
-    out = std::regex_replace(out, handler, "");
-    static const std::regex script_link("\\s+(xlink:)?href\\s*=\\s*(\"\\s*javascript:[^\"]*\"|'\\s*javascript:[^']*')", std::regex::icase);
-    out = std::regex_replace(out, script_link, "");
+    static const rx::regex handler("\\s+on[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)", rx::regex::icase);
+    out = rx::regex_replace(out, handler, "");
+    static const rx::regex script_link("\\s+(xlink:)?href\\s*=\\s*(\"\\s*javascript:[^\"]*\"|'\\s*javascript:[^']*')", rx::regex::icase);
+    out = rx::regex_replace(out, script_link, "");
     // A part-written picture: cut at its last whole tag, then close what is still open.
     const size_t last = out.rfind('>');
     out = last == std::string::npos ? "" : out.substr(0, last + 1);
     std::vector<std::string> open;
-    static const std::regex tag("<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*)>");
-    for (auto it = std::sregex_iterator(out.begin(), out.end(), tag); it != std::sregex_iterator(); ++it) {
-        const std::smatch& match = *it;
+    static const rx::regex tag("<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*)>");
+    for (auto it = rx::sregex_iterator(out.begin(), out.end(), tag); it != rx::sregex_iterator(); ++it) {
+        const rx::smatch& match = *it;
         const std::string name = match[2].str(), rest = match[3].str();
         if (match[1].str() == "/") {
             const auto found = std::find(open.rbegin(), open.rend(), name);
@@ -920,10 +920,10 @@ std::vector<ReplyBlock> reply_blocks(const std::string& answer) {
 
 std::string reply_page_path(const Workspace& workspace, const std::string& html, int reply) {
     const std::string folder = folder_of(workspace.root());
-    static const std::regex title("<title[^>]*>([\\s\\S]*?)</title>", std::regex::icase);
-    std::smatch match;
+    static const rx::regex title("<title[^>]*>([\\s\\S]*?)</title>", rx::regex::icase);
+    rx::smatch match;
     std::string slug;
-    if (std::regex_search(html, match, title)) {
+    if (rx::regex_search(html, match, title)) {
         for (const char c : to_lower(trim(match[1].str()))) {
             if (std::isalnum(static_cast<unsigned char>(c))) slug += c;
             else if (!slug.empty() && slug.back() != '-') slug += '-';
@@ -1038,9 +1038,9 @@ TextEdit edit_text(const Workspace& workspace, Session& session, const std::stri
 }
 
 std::string with_variable(const std::string& text, const std::string& variable, const std::string& value) {
-    const std::regex declaration("(" + std::regex_replace(variable, std::regex("[-]"), "\\-") + "\\s*:\\s*)([^;}]+)");
-    std::smatch match;
-    if (!std::regex_search(text, match, declaration)) return text;
+    const rx::regex declaration("(" + rx::regex_replace(variable, rx::regex("[-]"), "\\-") + "\\s*:\\s*)([^;}]+)");
+    rx::smatch match;
+    if (!rx::regex_search(text, match, declaration)) return text;
     std::string out = text;
     const size_t at = static_cast<size_t>(match.position(2));
     // Keep the whitespace that ended the old value (a declaration may end with "}" on the next line).
@@ -1068,11 +1068,11 @@ std::string keep_knob(const Workspace& workspace, Session& session, const std::s
 
 std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string& original) {
     std::vector<std::pair<int, std::string>> found;
-    static const std::regex numbered("\\.v([0-9]+)\\.");
+    static const rx::regex numbered("\\.v([0-9]+)\\.");
     for (const Frame& frame : snapshot.frames) {
         if (frame.variant_of != original) continue;
-        std::smatch match;
-        const int number = std::regex_search(frame.path, match, numbered) ? std::stoi(match[1].str()) : 0;
+        rx::smatch match;
+        const int number = rx::regex_search(frame.path, match, numbered) ? std::stoi(match[1].str()) : 0;
         found.emplace_back(number, frame.path);
     }
     std::sort(found.begin(), found.end());
@@ -1161,15 +1161,15 @@ bool about_design(const std::string& request) {
     // A request that starts with "Design", as Start a design writes it, is design work (docs/design/run-fixes.md §6).
     if (starts_with(to_lower(trim(request)), "design ")) return true;
     if (text.find("design/") != std::string::npos || text.find("design system") != std::string::npos || text.find("view_design") != std::string::npos) return true;
-    static const std::regex asked("\\b(design|redesign|mock ?up|mockup|prototype|draw|sketch|wireframe)\\w*\\b[^.?!\\n]*\\b(page|screen|slide|deck|logo|icon|landing|homepage|frame|mockup|layout|ui|banner|poster)s?\\b");
-    return std::regex_search(text, asked);
+    static const rx::regex asked("\\b(design|redesign|mock ?up|mockup|prototype|draw|sketch|wireframe)\\w*\\b[^.?!\\n]*\\b(page|screen|slide|deck|logo|icon|landing|homepage|frame|mockup|layout|ui|banner|poster)s?\\b");
+    return rx::regex_search(text, asked);
 }
 
 bool about_design_system(const std::string& request) {
     const std::string text = to_lower(request);
     if (text.find("design system") == std::string::npos) return false;
-    static const std::regex make("\\b(make|create|build|write|extract|generate|set up|define)\\b");
-    return std::regex_search(text, make);
+    static const rx::regex make("\\b(make|create|build|write|extract|generate|set up|define)\\b");
+    return rx::regex_search(text, make);
 }
 
 // ---- cards -----------------------------------------------------------------------------------------------------
@@ -1223,9 +1223,9 @@ std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot
     }
     for (const Token& token : snapshot.tokens) {
         if (!contains_ci(token.name, "radius")) continue;
-        static const std::regex number("\\d*\\.?\\d+");
-        std::smatch found;
-        if (std::regex_search(token.value, found, number)) {
+        static const rx::regex number("\\d*\\.?\\d+");
+        rx::smatch found;
+        if (rx::regex_search(token.value, found, number)) {
             try {
                 card.radius = std::stod(found.str()) * (token.value.find("rem") != std::string::npos ? 16 : 1);
             } catch (const std::exception&) {
@@ -1286,17 +1286,17 @@ std::vector<std::string> network_references(const std::string& text) {
         if (starts_with(address, "//")) address = "https:" + address;
         const std::string low = to_lower(address);
         if (!(starts_with(low, "http://") || starts_with(low, "https://"))) return;
-        static const std::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)");
-        if (std::regex_search(low, local)) return;
+        static const rx::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)");
+        if (rx::regex_search(low, local)) return;
         if (std::find(found.begin(), found.end(), address) == found.end()) found.push_back(address);
     };
-    static const std::regex sources("\\b(?:src|poster|srcset|data)\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", std::regex::icase);
-    static const std::regex links("<link\\b[^>]*\\bhref\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", std::regex::icase);
-    static const std::regex urls("url\\(\\s*[\"']?\\s*((?:https?:)?//[^\"')\\s]+)", std::regex::icase);
-    static const std::regex imports("@import\\s+[\"']((?:https?:)?//[^\"']+)", std::regex::icase);
-    static const std::regex fetches("\\b(?:fetch|import|open)\\s*\\(\\s*(?:\"GET\"\\s*,\\s*|'GET'\\s*,\\s*)?[\"'`]((?:https?:)?//[^\"'`]+)", std::regex::icase);
-    for (const std::regex* pattern : {&sources, &links, &urls, &imports, &fetches}) {
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), *pattern); it != std::sregex_iterator(); ++it) add((*it)[1].str());
+    static const rx::regex sources("\\b(?:src|poster|srcset|data)\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", rx::regex::icase);
+    static const rx::regex links("<link\\b[^>]*\\bhref\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", rx::regex::icase);
+    static const rx::regex urls("url\\(\\s*[\"']?\\s*((?:https?:)?//[^\"')\\s]+)", rx::regex::icase);
+    static const rx::regex imports("@import\\s+[\"']((?:https?:)?//[^\"']+)", rx::regex::icase);
+    static const rx::regex fetches("\\b(?:fetch|import|open)\\s*\\(\\s*(?:\"GET\"\\s*,\\s*|'GET'\\s*,\\s*)?[\"'`]((?:https?:)?//[^\"'`]+)", rx::regex::icase);
+    for (const rx::regex* pattern : {&sources, &links, &urls, &imports, &fetches}) {
+        for (auto it = rx::sregex_iterator(text.begin(), text.end(), *pattern); it != rx::sregex_iterator(); ++it) add((*it)[1].str());
     }
     return found;
 }
@@ -1346,8 +1346,8 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
     std::string html = workspace.read(path);
     const std::string folder = fs::path(path).parent_path().generic_string();
     // Stylesheets: their text, with what they point at put inline.
-    static const std::regex link("<link\\b[^>]*>", std::regex::icase);
-    html = replace_matches(html, link, [&](const std::smatch& match) {
+    static const rx::regex link("<link\\b[^>]*>", rx::regex::icase);
+    html = replace_matches(html, link, [&](const rx::smatch& match) {
         const std::string tag = match[0].str();
         if (!contains_ci(attribute(tag, "rel"), "stylesheet")) {
             const std::string href = attribute(tag, "href");
@@ -1369,9 +1369,9 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
         return "<style>\n" + inline_urls(workspace, fs::path(sheet).parent_path().generic_string(), *css) + "\n</style>";
     });
     // Scripts: their text.
-    static const std::regex script("<script\\b([^>]*)\\bsrc\\s*=\\s*([\"'])(.*?)\\2([^>]*)>\\s*</script>", std::regex::icase);
-    html = replace_matches(html, script, [&](const std::smatch& match) {
-        const std::string reference = match[3].str();
+    static const rx::regex script("<script\\b([^>]*)\\bsrc\\s*=\\s*(?:\"(.*?)\"|'(.*?)')([^>]*)>\\s*</script>", rx::regex::icase);
+    html = replace_matches(html, script, [&](const rx::smatch& match) {
+        const std::string reference = match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         std::optional<std::string> code;
         try {
@@ -1382,12 +1382,13 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
         return "<script" + match[1].str() + match[4].str() + ">\n" + replace_all(*code, "</script", "<\\/script") + "\n</script>";
     });
     // Pictures, video and audio sources.
-    static const std::regex source("\\b(src|poster)\\s*=\\s*([\"'])(.*?)\\2", std::regex::icase);
-    html = replace_matches(html, source, [&](const std::smatch& match) {
-        const std::string reference = match[3].str();
+    static const rx::regex source("\\b(src|poster)\\s*=\\s*(?:\"(.*?)\"|'(.*?)')", rx::regex::icase);
+    html = replace_matches(html, source, [&](const rx::smatch& match) {
+        const std::string reference = match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         const std::string data = data_address(workspace, resolve_reference(folder, reference));
-        return data.empty() ? match[0].str() : match[1].str() + "=" + match[2].str() + data + match[2].str();
+        const std::string quote = match[2].matched ? "\"" : "'";
+        return data.empty() ? match[0].str() : match[1].str() + "=" + quote + data + quote;
     });
     // url() in style blocks and attributes.
     return inline_urls(workspace, folder, html);

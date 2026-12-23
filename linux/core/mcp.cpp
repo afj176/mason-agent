@@ -1,12 +1,12 @@
 #include "mcp.hpp"
 #include "mcp_environment.hpp"
 #include "mcp_links.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <map>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <unistd.h>
 
@@ -281,10 +281,10 @@ void validate(const McpServer& server) {
     }
     // Plain http only to a literal loopback address (a name could be pointed somewhere else); anything else is https,
     // and each new host asks before Mason talks to it (§11).
-    static const std::regex pattern(R"(^http://(127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(/[^#\s]*)?$)");
-    static const std::regex secure(R"(^https://[A-Za-z0-9.\-]+(:\d{1,5})?(/[^#\s]*)?$)");
+    static const rx::regex pattern(R"(^http://(127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(/[^#\s]*)?$)");
+    static const rx::regex secure(R"(^https://[A-Za-z0-9.\-]+(:\d{1,5})?(/[^#\s]*)?$)");
     const std::string endpoint = resolve(server.endpoint, server.name);
-    if (!std::regex_match(endpoint, pattern) && !std::regex_match(endpoint, secure)) {
+    if (!rx::regex_match(endpoint, pattern) && !rx::regex_match(endpoint, secure)) {
         throw Error("Register an MCP server by its https address, or its http address on this computer such as http://127.0.0.1:8088/mcp.");
     }
     for (const auto& [header, value] : server.headers) {

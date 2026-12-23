@@ -1,5 +1,6 @@
 #include "browser.hpp"
 #include "model.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <tuple>
@@ -11,7 +12,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <regex>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
@@ -535,10 +535,10 @@ std::string find() {
 
 std::string with_recorder(const std::string& html) {
     // After the doctype when there is one, so the page keeps its rendering mode.
-    static const std::regex doctype("<!doctype[^>]*>", std::regex::icase);
-    std::smatch match;
+    static const rx::regex doctype("<!doctype[^>]*>", rx::regex::icase);
+    rx::smatch match;
     std::string page = html;
-    if (std::regex_search(page, match, doctype)) page.insert(static_cast<size_t>(match.position(0) + match.length(0)), kRecorder);
+    if (rx::regex_search(page, match, doctype)) page.insert(static_cast<size_t>(match.position(0) + match.length(0)), kRecorder);
     else page = kRecorder + page;
     return page;
 }
@@ -724,9 +724,9 @@ Render render(const Workspace& workspace, const std::string& page, int width, in
 }
 
 Render render_page(const Workspace& workspace, const std::string& page, int width, int height, const fs::path& picture, const CancelToken& cancel) {
-    static const std::regex address("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/.*)?$", std::regex::icase);
-    std::smatch parts;
-    if (std::regex_match(page, parts, address)) {
+    static const rx::regex address("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/.*)?$", rx::regex::icase);
+    rx::smatch parts;
+    if (rx::regex_match(page, parts, address)) {
         const std::string host = to_lower(parts[1].str()) == "localhost" ? "127.0.0.1" : parts[1].str();
         const std::string path = parts[3].matched && !parts[3].str().empty() ? parts[3].str() : "/";
         return render_with(workspace, "http://" + host + parts[2].str(), path.substr(1), width, height, "", picture, 1, true, cancel);

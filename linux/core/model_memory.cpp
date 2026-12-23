@@ -2,6 +2,7 @@
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
 #include "planning.hpp"
+#include "rx.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <fstream>
 #include <map>
-#include <regex>
 #include <set>
 
 namespace mason {
@@ -47,10 +47,10 @@ std::string fixed(double value, int decimals) {
 // ---- reading metadata --------------------------------------------------------------------------------------------
 
 std::vector<fs::path> gguf_parts(const fs::path& file) {
-    static const std::regex part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
-    std::smatch match;
+    static const rx::regex part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
+    rx::smatch match;
     const std::string name = file.filename().string();
-    if (!std::regex_match(name, match, part)) return {file};
+    if (!rx::regex_match(name, match, part)) return {file};
     const int count = std::stoi(match[3].str());
     std::vector<fs::path> parts;
     std::error_code failure;

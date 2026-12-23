@@ -2,11 +2,11 @@
 #include "abilities.hpp"
 #include "git_state.hpp"
 #include "turn_places.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <map>
 #include <mutex>
-#include <regex>
 #include <set>
 
 namespace mason {
@@ -362,8 +362,8 @@ const std::vector<std::string> kCommandFolders = {".mason/commands", ".claude/co
 constexpr size_t kMaxBody = 8000, kMaxFiles = 64;
 
 bool valid_name(const std::string& name) {
-    static const std::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
-    return std::regex_match(name, pattern);
+    static const rx::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
+    return rx::regex_match(name, pattern);
 }
 
 std::vector<Definition> load(const fs::path& home, const std::string& workspace, const std::vector<std::string>& project_folders, const std::string& profile_folder) {

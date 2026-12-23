@@ -170,10 +170,12 @@ public sealed partial class CodeWeb
     {
         if (offset < 0) throw new ArgumentException("offset is 0 or more.");
         var (final, media, body, _) = await Get(Destination(url), ct);
-        string title = "", text;
-        if (media is "text/html" or "application/xhtml+xml") text = HtmlToText(body, final, out title);
-        else text = Collapse(body);
-        return Page(final, title, text, offset, pageChars);
+        // A long page takes a moment to read: never on the thread that asked, which may be the window's.
+        return await Task.Run(() =>
+        {
+            string title = "", text = media is "text/html" or "application/xhtml+xml" ? HtmlToText(body, final, out title) : CodePageText.Collapse(body);
+            return Page(final, title, text, offset, pageChars);
+        }, ct);
     }
 
     /// <summary>The tool result: source and title first, then one window of the text, then where more begins.</summary>
@@ -228,65 +230,8 @@ public sealed partial class CodeWeb
         return uri.Host.EndsWith("duckduckgo.com", StringComparison.OrdinalIgnoreCase) ? null : uri.AbsoluteUri;
     }
 
-    static string Inline(string html) => Regex.Replace(WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", "")), @"\s+", " ").Trim();
+    static string Inline(string html) => CodePageText.Inline(html);
 
-    [GeneratedRegex(@"<!--.*?-->", RegexOptions.Singleline)] private static partial Regex Comment();
-    [GeneratedRegex(@"<(script|style|noscript|svg|head|nav|footer|template|iframe)\b[^>]*>.*?</\1\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)] private static partial Regex Dropped();
-    [GeneratedRegex(@"<(script|style|noscript|svg|head|nav|footer|template|iframe)\b[^>]*/?>", RegexOptions.IgnoreCase)] private static partial Regex Unclosed();
-    [GeneratedRegex(@"<title\b[^>]*>(.*?)</title\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)] private static partial Regex Title();
-    [GeneratedRegex(@"<a\b([^>]*)>(.*?)</a\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)] private static partial Regex Anchor();
-    [GeneratedRegex(@"<h([1-6])\b[^>]*>(.*?)</h\1\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)] private static partial Regex Heading();
-    [GeneratedRegex(@"<li\b[^>]*>", RegexOptions.IgnoreCase)] private static partial Regex ListItem();
-    [GeneratedRegex(@"<(br|hr)\b[^>]*/?>|</?(p|div|section|article|main|header|aside|ul|ol|li|table|tr|blockquote|pre|dl|dt|dd|figure|figcaption|form|h[1-6])\b[^>]*>", RegexOptions.IgnoreCase)] private static partial Regex Block();
-    [GeneratedRegex(@"</?(td|th)\b[^>]*>", RegexOptions.IgnoreCase)] private static partial Regex Cell();
-    [GeneratedRegex(@"<[^>]*>")] private static partial Regex Tag();
-
-    /// <summary>Readable text from HTML: script, style, noscript, svg, head, nav and footer dropped; headings as # lines,
-    /// list items as "- ", links as [text](absolute url); entities decoded and whitespace collapsed.</summary>
-    public static string HtmlToText(string html, Uri page, out string title)
-    {
-        if (html.Length > 4 * MaxBytes) html = html[..(4 * MaxBytes)];
-        title = Title().Match(html) is { Success: true } t ? Inline(t.Groups[1].Value) : "";
-        html = Comment().Replace(html, " ");
-        // Drop the same element more than once so a nested one inside another dropped one goes too.
-        for (int pass = 0; pass < 3; pass++) html = Dropped().Replace(html, " ");
-        html = Unclosed().Replace(html, " ");
-        html = Anchor().Replace(html, m =>
-        {
-            var text = Inline(m.Groups[2].Value);
-            var href = Href().Match(m.Groups[1].Value) is { Success: true } h ? WebUtility.HtmlDecode(h.Groups[2].Success ? h.Groups[2].Value : h.Groups[3].Value).Trim() : "";
-            if (text.Length == 0) return " ";
-            if (href.Length == 0 || href.StartsWith('#') || href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) || !Uri.TryCreate(page, href, out var target) ||
-                target.Scheme is not ("http" or "https")) return " " + Escape(text) + " ";
-            return " [" + Escape(text) + "](" + target.AbsoluteUri + ") ";
-        });
-        html = Heading().Replace(html, m => "\n\n" + new string('#', m.Groups[1].Value[0] - '0') + " " + Escape(Inline(m.Groups[2].Value)) + "\n\n");
-        html = ListItem().Replace(html, "\n- ");
-        html = Cell().Replace(html, " ");
-        html = Block().Replace(html, "\n");
-        html = Tag().Replace(html, "");
-        // Placeholders keep link and heading brackets from being decoded into look-alikes of real markup.
-        html = WebUtility.HtmlDecode(html).Replace("\u0001", "<").Replace("\u0002", ">");
-        return Collapse(html);
-    }
-    static string Escape(string text) => text.Replace("<", "\u0001").Replace(">", "\u0002");
-
-    /// <summary>Spaces and tabs collapsed within a line, empty list markers removed, at most one blank line in a row.</summary>
-    public static string Collapse(string text)
-    {
-        var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(l => Regex.Replace(l.Replace(' ', ' '), @"[ \t\f\v]+", " ").Trim()).ToList();
-        var output = new StringBuilder(); int blank = 0;
-        foreach (var line in lines)
-        {
-            if (line.Length == 0 || line == "-") { blank++; continue; }
-            if (output.Length > 0) output.Append(blank > 0 && !(line.StartsWith("- ", StringComparison.Ordinal) && PreviousIsItem(output)) ? "\n\n" : "\n");
-            output.Append(line); blank = 0;
-        }
-        return output.ToString();
-    }
-    static bool PreviousIsItem(StringBuilder output)
-    {
-        int start = output.ToString().LastIndexOf('\n') + 1;
-        return output.Length - start >= 2 && output[start] == '-' && output[start + 1] == ' ';
-    }
+    /// <summary>Readable text from HTML: see <see cref="CodePageText.Read"/>.</summary>
+    public static string HtmlToText(string html, Uri page, out string title) => CodePageText.Read(html.Length > 4 * MaxBytes ? html[..(4 * MaxBytes)] : html, page, out title);
 }

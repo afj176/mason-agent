@@ -279,7 +279,7 @@ public struct DesignState: Equatable, Sendable {
     /// DESIGN.md's first `# ` heading, without "design system" said again: "# Kiln design system" → Kiln.
     public static func systemName(fromDesign text: String) -> String? {
         guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("# ") }) else { return nil }
-        var name = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        var name = line.dropFirst(2).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         name = name.replacingOccurrences(of: #"(?i)\s*[-—:·]?\s*design\s+system\s*$"#, with: "", options: .regularExpression)
         name = name.replacingOccurrences(of: #"(?i)^design\s+system\s*[-—:·]?\s*"#, with: "", options: .regularExpression)
         name = name.trimmingCharacters(in: .whitespaces)

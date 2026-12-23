@@ -1,8 +1,8 @@
 #include "experiments.hpp"
 
 #include "shell.hpp"
+#include "rx.hpp"
 
-#include <regex>
 
 namespace mason::experiments {
 
@@ -71,8 +71,8 @@ const char* const kUsage =
     "/experiment forget NAME           Drop the record; the worktree and branch are left for you to remove";
 
 std::string create_worktree(const Workspace& project, const std::string& destination, const std::string& branch, const std::string& revision) {
-    if (revision != "HEAD" && !std::regex_match(revision, std::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})"))) throw Error("Invalid base revision.");
-    if (!std::regex_match(branch, std::regex(R"(\w[\w/-]{0,100})")) || branch.find("..") != std::string::npos || branch.find("//") != std::string::npos || branch.back() == '/') {
+    if (revision != "HEAD" && !rx::regex_match(revision, rx::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})"))) throw Error("Invalid base revision.");
+    if (!rx::regex_match(branch, rx::regex(R"(\w[\w/-]{0,100})")) || branch.find("..") != std::string::npos || branch.find("//") != std::string::npos || branch.back() == '/') {
         throw Error("Use a new Git branch name.");
     }
     const fs::path target = fs::absolute(destination).lexically_normal();
@@ -131,7 +131,7 @@ Experiment capture(const Workspace& workspace, const std::string& name, const st
 
 void discard(const Experiment& experiment) {
     const Workspace parent(experiment.parent);
-    if (!std::regex_match(experiment.branch, std::regex(R"(mason/[\w/-]{1,100})"))) throw Error("Only a branch Mason made (mason/...) is removed this way.");
+    if (!rx::regex_match(experiment.branch, rx::regex(R"(mason/[\w/-]{1,100})"))) throw Error("Only a branch Mason made (mason/...) is removed this way.");
     std::error_code ignored;
     if (fs::exists(experiment.path, ignored)) git(parent, {"worktree", "remove", "--force", experiment.path});
     else git(parent, {"worktree", "prune"});
@@ -149,7 +149,7 @@ std::pair<int, int> counts(const std::string& patch) {
 }
 
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home) {
-    if (!std::regex_match(name, std::regex("[A-Za-z0-9][A-Za-z0-9_-]{0,40}"))) throw Error("Name the experiment with letters, digits, - or _ (up to 41 characters).");
+    if (!rx::regex_match(name, rx::regex("[A-Za-z0-9][A-Za-z0-9_-]{0,40}"))) throw Error("Name the experiment with letters, digits, - or _ (up to 41 characters).");
     const std::string root = real(workspace.root());
     std::vector<Experiment> all = load(home);
     for (const Experiment& item : all) {

@@ -1,12 +1,12 @@
 #include "workspace.hpp"
 #include "edits.hpp"
 #include "ignore.hpp"
+#include "rx.hpp"
 
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <regex>
 
 #include <algorithm>
 #include <set>
@@ -229,11 +229,11 @@ std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& quer
 
 std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matched_lines) const {
     if (query.pattern.empty() || query.pattern.size() > 400) throw Error("Search for a pattern of 1–400 characters.");
-    std::optional<std::regex> pattern;
+    std::optional<rx::regex> pattern;
     if (query.regex) {
         try {
-            pattern.emplace(query.pattern, query.case_sensitive ? std::regex::ECMAScript : std::regex::ECMAScript | std::regex::icase);
-        } catch (const std::regex_error& error) {
+            pattern.emplace(query.pattern, query.case_sensitive ? rx::regex::ECMAScript : rx::regex::ECMAScript | rx::regex::icase);
+        } catch (const rx::regex_error& error) {
             throw Error("The pattern is not a valid regular expression (" + std::string(error.what()) + "). Leave regex out to search for the text as written.");
         }
     }
@@ -280,7 +280,7 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
         auto matches = [&](size_t index) {
             if (rg_lines) return rg_lines->count(static_cast<int>(index) + 1) > 0;
             const std::string& text = lines[index];
-            return pattern ? std::regex_search(text, *pattern) : (query.case_sensitive ? text : to_lower(text)).find(needle) != std::string::npos;
+            return pattern ? rx::regex_search(text, *pattern) : (query.case_sensitive ? text : to_lower(text)).find(needle) != std::string::npos;
         };
         int shown_to = -1;  // the last line index already in `out` for this file
         for (size_t i = 0; i < lines.size(); i++) {

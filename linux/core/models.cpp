@@ -8,7 +8,6 @@
 #include <future>
 #include <map>
 #include <mutex>
-#include <regex>
 #include <thread>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -23,6 +22,7 @@
 #include "model_card.hpp"
 #include "model_memory.hpp"
 #include "shell.hpp"
+#include "rx.hpp"
 
 namespace mason {
 
@@ -46,8 +46,8 @@ std::string projector_for(const fs::path& weights) {
     if (!snapshot && !quant_folder) return "";
     // The model's stem: its name without the shard suffix, the quantisation and what follows it.
     std::string stem = to_lower(weights.stem().string());
-    static const std::regex shard("-\\d{5}-of-\\d{5}$");
-    stem = std::regex_replace(stem, shard, "");
+    static const rx::regex shard("-\\d{5}-of-\\d{5}$");
+    stem = rx::regex_replace(stem, shard, "");
     if (const std::string quant = to_lower(quant_in_name(stem)); !quant.empty()) {
         const size_t at = stem.find(quant);
         if (at != std::string::npos) stem = stem.substr(0, at);
@@ -56,13 +56,13 @@ std::string projector_for(const fs::path& weights) {
         if (ends_with(stem, tail)) stem.erase(stem.size() - 3);
     }
     while (!stem.empty() && (stem.back() == '-' || stem.back() == '_' || stem.back() == '.')) stem.pop_back();
-    static const std::regex generic("^mmproj(-(f16|bf16|f32))?\\.gguf$|^mmproj-model-.*\\.gguf$");
+    static const rx::regex generic("^mmproj(-(f16|bf16|f32))?\\.gguf$|^mmproj-model-.*\\.gguf$");
     std::vector<std::string> found;
     for (fs::directory_iterator it(parent, failure), end; !failure && it != end; it.increment(failure)) {
         if (!it->is_regular_file(failure)) continue;
         const std::string file = to_lower(it->path().filename().string());
         if (!starts_with(file, "mmproj") || !ends_with(file, ".gguf")) continue;
-        if (std::regex_match(file, generic) || (stem.size() >= 4 && file.find(stem) != std::string::npos)) found.push_back(it->path().string());
+        if (rx::regex_match(file, generic) || (stem.size() >= 4 && file.find(stem) != std::string::npos)) found.push_back(it->path().string());
     }
     if (found.empty()) return "";
     // F16 first, then BF16, then F32, as a download picks it.
@@ -116,14 +116,14 @@ std::string LocalModel::role_label() const {
 }
 
 std::string LocalModel::repository() const {
-    static const std::regex valid(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)");
+    static const rx::regex valid(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)");
     const fs::path file(path);
     // The Hugging Face cache names the repository in a folder above: models--org--name/snapshots/…
     for (const fs::path& part : file) {
         const std::string text = part.string();
         if (starts_with(text, "models--")) {
             const std::string id = replace_all(text.substr(8), "--", "/");
-            return std::regex_match(id, valid) ? id : "";
+            return rx::regex_match(id, valid) ? id : "";
         }
     }
     // Mason's downloads keep each repository in a folder named org--name.
@@ -135,7 +135,7 @@ std::string LocalModel::repository() const {
         const size_t split = name.find("--");
         if (split != std::string::npos && split > 0) {
             const std::string id = name.substr(0, split) + "/" + name.substr(split + 2);
-            return std::regex_match(id, valid) ? id : "";
+            return rx::regex_match(id, valid) ? id : "";
         }
     }
     return "";
@@ -290,7 +290,7 @@ std::vector<fs::path> trash_paths(const LocalModel& model) {
 }
 
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
-    static const std::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    static const rx::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once
     // The first folder that holds a file names it; a folder inside another doesn't list it again.
     for (const auto& [kind, source, root] : folders) {
@@ -308,9 +308,9 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             if (to_lower(file.extension().string()) != ".gguf" || fs::is_directory(file, ignored)) continue;
             LocalModel model{file.stem().string(), file.string(), 0, source};
             // Parts 2…n of a split model belong to part 1.
-            std::smatch numbered;
+            rx::smatch numbered;
             const std::string name = file.filename().string();
-            if (std::regex_search(name, numbered, part) && numbered[1].str() != "00001") {
+            if (rx::regex_search(name, numbered, part) && numbered[1].str() != "00001") {
                 std::string first = name;
                 first.replace(static_cast<size_t>(numbered.position(1)), 5, "00001");
                 if (fs::exists(file.parent_path() / first, ignored)) continue;
@@ -325,7 +325,7 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             const auto size = fs::file_size(real, ignored);
             // A split model counts all its parts.
             model.bytes = ignored ? 0 : std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file));
-            if (std::smatch split; model.problem.empty() && std::regex_search(name, split, part)) {
+            if (rx::smatch split; model.problem.empty() && rx::regex_search(name, split, part)) {
                 const size_t parts = gguf_parts(file).size(), wanted = static_cast<size_t>(std::stoi(split[2].str()));
                 if (parts < wanted) model.problem = "Needs local files: " + std::to_string(parts) + " of " + std::to_string(wanted) + " shards are present.";
             }
@@ -475,9 +475,9 @@ namespace llama {
 fs::path managed_folder() { return data_home() / "runtimes" / "llama.cpp"; }
 
 int build_number(const std::string& tag) {
-    static const std::regex pattern(R"(^b([0-9]{1,9})(-[0-9]+)?$)");
-    std::smatch match;
-    if (!std::regex_match(tag, match, pattern)) return 0;
+    static const rx::regex pattern(R"(^b([0-9]{1,9})(-[0-9]+)?$)");
+    rx::smatch match;
+    if (!rx::regex_match(tag, match, pattern)) return 0;
     try { return std::stoi(match[1].str()); } catch (const std::exception&) { return 0; }
 }
 
@@ -621,13 +621,13 @@ namespace {
 std::optional<Release> verified_asset(const json& release, const std::string& tag, const std::string& name) {
     if (!release.contains("assets") || !release["assets"].is_array()) return std::nullopt;
     const std::string url = "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name;
-    static const std::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
+    static const rx::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
     for (const auto& asset : release["assets"]) {
         if (!asset.is_object() || asset.value("name", "") != name || asset.value("browser_download_url", "") != url ||
             !asset.contains("size") || !asset["size"].is_number_integer() || !asset.contains("digest") || !asset["digest"].is_string()) continue;
         const auto size = asset["size"].get<int64_t>();
         const auto digest = asset["digest"].get<std::string>();
-        if (size > 0 && std::regex_match(digest, digest_pattern))
+        if (size > 0 && rx::regex_match(digest, digest_pattern))
             return Release{tag, name, url, to_lower(digest.substr(7)), size, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
     }
     return std::nullopt;
@@ -663,14 +663,14 @@ Release resolve_stable(const std::string& suffix, const std::function<std::strin
 
     // Only the numbered build referenced by the stable v-tag may be a prerelease.
     const std::string version = stable.value("tag_name", "");
-    if (!std::regex_match(version, std::regex(R"(v[0-9]+\.[0-9]+\.[0-9]+)"))) throw Error("No verified llama.cpp build for " + suffix + ".");
+    if (!rx::regex_match(version, rx::regex(R"(v[0-9]+\.[0-9]+\.[0-9]+)"))) throw Error("No verified llama.cpp build for " + suffix + ".");
     const auto pointer = verified_asset(stable, version, "nightly-tag.txt");
     if (!pointer || pointer->size > 32) throw Error("The stable llama.cpp release has no verified build reference.");
     const std::string bytes = fetch(pointer->url, pointer->size);
     Sha256 hash;
     hash.update(bytes.data(), bytes.size());
     const std::string tag = trim(bytes);
-    if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !std::regex_match(tag, std::regex("b[0-9]{1,9}")))
+    if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !rx::regex_match(tag, rx::regex("b[0-9]{1,9}")))
         throw Error("Could not verify the llama.cpp build reference for " + version + ".");
     const json build = json::parse(fetch(api + "tags/" + tag, 0), nullptr, false);
     if (auto result = build_release(build, suffix, tag)) return *result;
@@ -732,7 +732,7 @@ bool folder_in_use(const fs::path& folder) {
 }  // namespace
 
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int64_t, int64_t)>& bytes) {
-    if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
+    if (!rx::regex_match(release.tag, rx::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
     fs::create_directories(managed_folder());
     // The build already here is used as it is. A release has one build for each backend under the same tag: the CPU one
     // is not the Vulkan one, and keeps its folder while this gets a fresh one.
@@ -948,9 +948,9 @@ std::string runtime_too_old_text(const std::string& architecture) {
 RuntimeTooOld::RuntimeTooOld(const std::string& arch, const std::string& server) : Error(runtime_too_old_text(arch)), architecture(arch), runtime(server) {}
 
 std::string load_failure(const std::string& tail, std::string* architecture) {
-    static const std::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
-    std::smatch match;
-    if (std::regex_search(tail, match, unknown)) {
+    static const rx::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
+    rx::smatch match;
+    if (rx::regex_search(tail, match, unknown)) {
         if (architecture) *architecture = match[1].str();
         return runtime_too_old_text(match[1].str());
     }
@@ -975,9 +975,9 @@ std::string reader_off_text(bool too_new, bool sees) {
 ReaderFailed::ReaderFailed(bool newer) : Error(reader_off_text(newer, true)), too_new(newer) {}
 
 int load_percent(const std::string& line) {
-    static const std::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
-    std::smatch match;
-    if (!std::regex_search(line, match, percent)) return -1;
+    static const rx::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
+    rx::smatch match;
+    if (!rx::regex_search(line, match, percent)) return -1;
     const int value = std::stoi(match[1].str());
     return value <= 100 ? value : -1;
 }
@@ -1621,7 +1621,7 @@ namespace {
 bool has_tag(const HubModel& model, const char* tag) { return std::find(model.tags.begin(), model.tags.end(), tag) != model.tags.end(); }
 
 std::string checked_repository(const std::string& id) {
-    if (!std::regex_match(id, std::regex(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)")) || id.find("..") != std::string::npos) throw Error("Use a repository as OWNER/NAME.");
+    if (!rx::regex_match(id, rx::regex(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)")) || id.find("..") != std::string::npos) throw Error("Use a repository as OWNER/NAME.");
     return id;
 }
 
@@ -1767,7 +1767,7 @@ HubRepository hub_repository(const std::string& id, const json& info, const json
     repository.entry = entry;
     repository.id = id;
     repository.revision = info.is_object() ? info.value("sha", "") : "";
-    if (!std::regex_match(repository.revision, std::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
+    if (!rx::regex_match(repository.revision, rx::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
     if (info.contains("cardData") && info["cardData"].is_object() && info["cardData"].contains("license") && info["cardData"]["license"].is_string()) {
         repository.license = info["cardData"]["license"].get<std::string>();
     }
@@ -1785,7 +1785,7 @@ HubRepository hub_repository(const std::string& id, const json& info, const json
 std::vector<HubBuild> hub_builds(const json& siblings) {
     // A split model's parts ("…-00001-of-00003.gguf") become one build, under the name of its first part; they may sit
     // in a folder of their own (BF16/…). The parts must all be listed, or the build is left out.
-    static const std::regex split_part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    static const rx::regex split_part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
     std::vector<HubBuild> builds;
     std::map<std::string, std::vector<std::pair<int, HubBuild>>> splits;
     std::map<std::string, int> counts;
@@ -1798,14 +1798,14 @@ std::vector<HubBuild> hub_builds(const json& siblings) {
         if (starts_with(to_lower(fs::path(name).filename().string()), "imatrix")) continue;
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
-        if (!std::regex_match(hash, std::regex("[a-f0-9]{64}"))) continue;
+        if (!rx::regex_match(hash, rx::regex("[a-f0-9]{64}"))) continue;
         // A size no file has (none, below zero, over 100 TB) is not a file to offer, and would not add up.
         const json& given = file["lfs"].contains("size") ? file["lfs"]["size"] : file.contains("size") ? file["size"] : file;
         const double said = given.is_number() ? given.get<double>() : 0;
         if (!(said >= 1 && said <= 1e14)) continue;
         const int64_t size = static_cast<int64_t>(said);
-        std::smatch part;
-        if (std::regex_match(name, part, split_part)) {
+        rx::smatch part;
+        if (rx::regex_match(name, part, split_part)) {
             const std::string stem = part[1].str() + "|" + part[3].str();
             splits[stem].push_back({std::stoi(part[2].str()), HubBuild{name, size, hash}});
             counts[stem] = std::stoi(part[3].str());
