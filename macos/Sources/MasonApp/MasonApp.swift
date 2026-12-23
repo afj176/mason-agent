@@ -7,6 +7,8 @@ struct MasonAgentApp: App {
     @StateObject private var theme = ThemeStore.shared
     @AppStorage("appearance") private var appearance = AppearanceChoice.system.rawValue
 
+    init() { BrokenPipe.handle() }
+
     var body: some Scene {
         WindowGroup("Mason Agent") {
             RootView()

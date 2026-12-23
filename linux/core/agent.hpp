@@ -445,9 +445,9 @@ private:
     bool last_refused_ = false;
     /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow
     /// internet for this project, Keep blocked) and returns what came of it; nothing when the sandbox was not the cause.
-    /// `command` is what runs, `shown` what the user reads.
+    /// `command` is what ran, its folder included, and what runs again with the same time limit; `shown` is what the user reads.
     std::optional<std::pair<std::string, std::string>> ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
-                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
+                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, double seconds, const std::vector<std::string>& refused = {});
     /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
     bool resuming_ = false;
     /// When the request in progress began, and how long it has worked since (waits for the user left out).

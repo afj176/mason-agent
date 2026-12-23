@@ -147,7 +147,7 @@ public enum Hooks {
     /// One command with /bin/sh in `folder`, `input` on stdin, for at most `seconds`; it and what it started are ended
     /// at the deadline.
     static func execute(_ command: String, input: Data, folder: URL, seconds: TimeInterval, environment: [String: String]) -> (code: Int32, out: String, err: String, timedOut: Bool) {
-        signal(SIGPIPE, SIG_IGN)
+        BrokenPipe.handle()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]

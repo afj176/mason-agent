@@ -10463,6 +10463,9 @@ static void test_small_model_harness() {
 #include "sanitized_export_tests.inc"
 #include "turn_places_tests.inc"
 #include "mcp_server_tests.inc"
+#include "long_text_tests.inc"
+#include "sandbox_worktree_tests.inc"
+#include "sandbox_question_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10487,6 +10490,9 @@ int main(int argc, char** argv) {
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
+        {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},
+        {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
+        {"sandbox: the second try", test_second_try},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

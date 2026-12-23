@@ -457,7 +457,7 @@ final class McpStdio: McpLink, @unchecked Sendable {
         for variable in ["NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME"] { environment.removeValue(forKey: variable) }
         process.environment = environment
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
-        signal(SIGPIPE, SIG_IGN)
+        BrokenPipe.handle()
         do { try process.run() } catch { throw MasonError("\(server.name) could not be started: \(error.localizedDescription)") }
         // Close this side's copies of the server's ends, so its exit is seen as the end of its output.
         try? output.fileHandleForWriting.close()

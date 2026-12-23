@@ -223,6 +223,8 @@ public enum Shell {
     /// inherited signal mask. The wrapper also stops the group if Mason itself goes away.
     /// Inside the sandbox the wrapper may not signal Mason, so only "no such process" counts as Mason being gone.
     /// The wrapper silences its own messages (job-control notices) so only the command's output is returned.
+    /// When the command has ended, what it left running in its group has half a second for its last output and is then
+    /// ended too, so nothing keeps the output open (docs/design/review-fixes.md §25).
     /// Its fourth argument, when set, is the process-count limit for the whole tree (docs/design/sandbox.md §8).
     static let wrapper = """
         set -m
@@ -231,8 +233,12 @@ public enum Shell {
         "$1" -c "$2" <&5 >&3 2>&4 3>&- 4>&- 5<&- &
         child=$!
         exec 5<&-
-        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; sleep 0.2; done ) >/dev/null 2>&1 &
+        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; sleep 0.2; done ) >/dev/null 2>&1 3>&- 4>&- &
         wait $child
+        code=$?
+        for moment in 1 2 3 4 5; do kill -0 -$child || exit $code; sleep 0.1; done
+        kill -9 -$child
+        exit $code
         """
 
     /// One argument as the shell reads it literally: nothing inside is expanded or interpreted.
@@ -284,10 +290,6 @@ public enum Shell {
         process.standardInput = input ?? FileHandle.nullDevice
 
         let collected = OutputBuffer(limit: outputLimit)
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableBytes
-            if !data.isEmpty { collected.append(data); onOutput?(data) }
-        }
         let finished = AsyncSignal()
         process.terminationHandler = { _ in finished.fire() }
         do { try process.run() } catch {
@@ -295,21 +297,24 @@ public enum Shell {
             throw MasonError("The command could not start: \(error.localizedDescription)")
         }
         try? input?.close()
+        let reader = OutputReader(pipe) { data in collected.append(data); onOutput?(data) }
         // Every process the command starts is followed, so one that left the group is still ended (§8).
-        let tree = ProcessTree(root: process.processIdentifier)
+        let root = process.processIdentifier, tree = ProcessTree(root: root)
 
-        let stop: @Sendable () -> Void = { try? FileManager.default.removeItem(at: runFile) }
+        let stop: @Sendable () -> Void = {
+            try? FileManager.default.removeItem(at: runFile)
+            // The wrapper ends the command. Should it not be able to, all of it is ended from here: a stop always works.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if !finished.hasFired { tree.killAll(); kill(root, SIGKILL) } }
+        }
         let deadline = Task {
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             if !Task.isCancelled, process.isRunning { collected.markTimedOut(); stop() }
         }
         await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }
         deadline.cancel()
-        stop()
         // Before the rest of the output is read: a leftover process holding the pipe would keep it open.
         tree.killAll()
-        pipe.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest); onOutput?(rest) }
+        await reader.finish(within: 0.5)
         let (text, truncated, timedOut) = collected.snapshot()
         // Only a failed run's refusals are read: they are what the sandbox question is made from.
         let denials = await log?.finish(failed: !Task.isCancelled && (process.terminationStatus != 0 || timedOut)) ?? []
@@ -405,6 +410,7 @@ final class AsyncSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var fired = false
     private var waiter: CheckedContinuation<Void, Never>?
+    var hasFired: Bool { lock.lock(); defer { lock.unlock() }; return fired }
     func fire() {
         lock.lock(); fired = true; let pending = waiter; waiter = nil; lock.unlock()
         pending?.resume()

@@ -112,6 +112,7 @@ final class CLI: ModelSelection {
         """
 
     static func main() async -> Int32 {
+        BrokenPipe.handle()
         var values: [String: String] = [:]; var flags = Set<String>()
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "chat" { return await ChatCLI.run(Array(arguments.dropFirst())) }
@@ -121,7 +122,7 @@ final class CLI: ModelSelection {
         if arguments.first == "theme" { theme(arguments.dropFirst().joined(separator: " ")); return 0 }
         // A script operation prints JSON Lines and exits; everything else opens the interactive session.
         if let first = arguments.first, ScriptOperations.names.contains(first) {
-            return await ScriptOperations.run(arguments) { print($0); fflush(stdout) }
+            return await ScriptOperations.run(arguments) { print($0); if fflush(stdout) != 0, errno == EPIPE { BrokenPipe.end() } }
         }
         var index = 0
         while index < arguments.count {
@@ -130,9 +131,9 @@ final class CLI: ModelSelection {
             case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due", "--full-access": flags.insert(String(name.dropFirst(2)))
             case "--plan": flags.insert("read-only")
             case "--workspace", "--endpoint", "--model", "--max-steps":
-                guard index < arguments.count else { FileHandle.standardError.write(Data("\(name) needs a value.\n".utf8)); return 1 }
+                guard index < arguments.count else { Term.complain("\(name) needs a value."); return 1 }
                 values[String(name.dropFirst(2))] = arguments[index]; index += 1
-            default: FileHandle.standardError.write(Data("Unknown option \(name). Run mason --help.\n".utf8)); return 1
+            default: Term.complain("Unknown option \(name). Run mason --help."); return 1
             }
         }
         do {
@@ -183,7 +184,7 @@ final class CLI: ModelSelection {
             await KeptLanguageServers.stop()
             return 0
         } catch {
-            FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
+            Term.complain((error as? MasonError)?.description ?? error.localizedDescription)
             return 1
         }
     }

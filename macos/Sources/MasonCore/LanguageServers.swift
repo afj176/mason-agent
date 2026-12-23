@@ -359,21 +359,17 @@ public enum LanguageServers {
         process.standardOutput = pipe
         process.standardError = pipe
         let collected = OutputBuffer(limit: 256 * 1024)
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableBytes
-            if !data.isEmpty { collected.append(data) }
-        }
         let finished = AsyncSignal()
         process.terminationHandler = { _ in finished.fire() }
         do { try process.run() } catch { return (-1, "It could not start: \(error.localizedDescription)") }
+        let reader = OutputReader(pipe) { collected.append($0) }
         let deadline = Task {
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             if !Task.isCancelled, process.isRunning { process.terminate() }
         }
         await finished.wait()
         deadline.cancel()
-        pipe.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest) }
+        await reader.finish(within: 1)
         return (process.terminationStatus, collected.snapshot().0)
     }
 
@@ -485,13 +481,7 @@ final class LanguageSession: @unchecked Sendable {
     /// Starts the server in the project folder and greets it. Throws when it does not answer.
     func start(workspace: Workspace, sandboxed: Bool) async throws {
         let pipe = Pipe()
-        let descriptor = pipe.fileHandleForWriting.fileDescriptor
-        #if os(Linux)
-        signal(SIGPIPE, SIG_IGN)
-        #else
-        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
-        #endif
-        _ = descriptor
+        BrokenPipe.handle()
         locked { input = pipe.fileHandleForWriting }
         let command = server.command.map(ProjectWorkflows.quoted).joined(separator: " ") + " 2>/dev/null"
         let reading = pipe.fileHandleForReading

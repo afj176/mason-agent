@@ -1097,7 +1097,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
         if (sandboxed && result.exit_code != 0 && !result.timed_out) {
             Activity receipt;
-            if (const auto asked = ask_about_sandbox(command, subject, output, receipt, workspace, session, cancel, result.refused)) {
+            if (const auto asked = ask_about_sandbox(command, subject, output, receipt, workspace, session, cancel, command_seconds(arguments), result.refused)) {
                 stepped_out_ = !receipt.subject.empty();
                 return *asked;
             }
@@ -2977,7 +2977,7 @@ std::optional<std::string> Agent::stale(const Workspace& workspace, const std::s
 void Agent::see(const Workspace& workspace, const std::string& path, const std::string& text) { seen_[seen_key(workspace, path)] = text; }
 
 std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
-                                                                            const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused) {
+                                                                            const Workspace& workspace, Session& session, const CancelToken& cancel, double seconds, const std::vector<std::string>& refused) {
     using Outcome = std::pair<std::string, std::string>;
     const std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root(), refused);
     if (!found) return std::nullopt;
@@ -3029,7 +3029,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     const size_t heard = through ? through->receipts().size() : 0;
     CommandResult result;
     try {
-        result = shell::run(command, workspace, !outside, 120, cancel, nullptr, -1, through);
+        result = shell::run(command, workspace, !outside, seconds, cancel, nullptr, -1, through);
         result.output += network_note(heard);
     } catch (...) {
         record_command_changes(before, workspace, session);
@@ -3590,6 +3590,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
             }
+            const std::string in_place = in_folder.empty() ? *command : "cd " + shell::quote(in_folder) + " && " + *command;
             emit_({AgentEvent::Kind::Status, sandboxed ? "Running sandboxed command" : "Running command", {}});
             // The project is read before and after, so whatever the command changed can be shown and undone.
             const snapshot::Map before = snapshot::capture(workspace, snapshot_);
@@ -3597,7 +3598,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             NetworkRelay* through = sandboxed ? relay(session) : nullptr;
             const size_t heard = through ? through->receipts().size() : 0;
             try {
-                result = shell::run(in_folder.empty() ? *command : "cd " + shell::quote(in_folder) + " && " + *command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
+                result = shell::run(in_place, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
                 result.output += network_note(heard);
             } catch (const Error& refused) {
                 record_command_changes(before, workspace, session);
@@ -3616,7 +3617,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
             if (sandboxed && result.exit_code != 0 && !result.timed_out) {
-                if (const auto asked = ask_about_sandbox(*command, *command, output, activity, workspace, session, cancel, result.refused)) return finish(asked->first, asked->second);
+                if (const auto asked = ask_about_sandbox(in_place, *command, output, activity, workspace, session, cancel, command_seconds(arguments), result.refused)) return finish(asked->first, asked->second);
             }
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }

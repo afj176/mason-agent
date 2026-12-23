@@ -80,7 +80,12 @@ enum Term {
     }
     static func clip(_ text: String, _ width: Int) -> String { width < 2 || text.count <= width ? text : String(text.prefix(width - 1)) + "…" }
 
-    private static func put(_ text: String) { FileHandle.standardOutput.write(Data(text.utf8)) }
+    /// Nobody can read what mason says once a write fails: it ends, as other programs do in `mason … | head`.
+    private static func put(_ text: String) {
+        do { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) } catch { BrokenPipe.end() }
+    }
+    /// One line on standard error, for a command that could not be done.
+    static func complain(_ text: String) { try? FileHandle.standardError.write(contentsOf: Data((text + "\n").utf8)) }
     // In raw mode the terminal no longer turns "\n" into a new line at column one, so lines end with "\r\n".
     private static var newline: String { saved == nil ? "\n" : "\r\n" }
 

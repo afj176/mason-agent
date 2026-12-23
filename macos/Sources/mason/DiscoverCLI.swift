@@ -288,7 +288,7 @@ extension CLI {
             return try await cli.runDiscover(command, waits: true) ? 0 : 1
         } catch is CancellationError { Term.line(Term.paint(Term.yellow, "  Cancelled.")); return 0 }
         catch {
-            FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
+            Term.complain((error as? MasonError)?.description ?? error.localizedDescription)
             return 1
         }
     }

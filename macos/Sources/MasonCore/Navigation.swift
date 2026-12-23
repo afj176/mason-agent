@@ -127,6 +127,7 @@ public enum SymbolService {
 
     /// Runs a helper with the request on its standard input and returns what it printed. It gets thirty seconds.
     static func run(_ command: [String], input: Data) async throws -> String {
+        BrokenPipe.handle()
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = URL(fileURLWithPath: command[0])
         process.arguments = Array(command.dropFirst())

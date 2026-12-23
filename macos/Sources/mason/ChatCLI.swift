@@ -50,7 +50,7 @@ final class ChatCLI: ModelSelection {
     static func run(_ arguments: [String]) async -> Int32 {
         if arguments.contains("--help") || arguments.contains("-h") { print(usage); return 0 }
         if let unknown = arguments.first(where: { $0 != "--resume" }) {
-            FileHandle.standardError.write(Data("Unknown option \(unknown). Run mason chat --help.\n".utf8))
+            Term.complain("Unknown option \(unknown). Run mason chat --help.")
             return 1
         }
         do {
@@ -68,7 +68,7 @@ final class ChatCLI: ModelSelection {
             await chat.loop()
             return 0
         } catch {
-            FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
+            Term.complain((error as? MasonError)?.description ?? error.localizedDescription)
             return 1
         }
     }

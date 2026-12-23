@@ -306,11 +306,7 @@ final class Jobs: @unchecked Sendable {
             let descriptor = pipe.fileHandleForWriting.fileDescriptor
             // A line sent to a program that stopped reading must fail as an error, not block or end Mason.
             _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-            #if os(Linux)
-            signal(SIGPIPE, SIG_IGN)
-            #else
-            _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
-            #endif
+            BrokenPipe.handle()
         }
         let standardInput = reading
         let problem: String? = locked {
