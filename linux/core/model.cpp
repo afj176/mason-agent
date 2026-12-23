@@ -835,6 +835,15 @@ std::string validated_endpoint(const std::string& text) {
     return match[1].str() + "://" + host + (match[4].matched ? ":" + match[4].str() : "") + "/";
 }
 
+bool may_connect(const std::string& url) {
+    try {
+        validated_endpoint(url);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 // ---- streaming -------------------------------------------------------------------------------------------------
 
 namespace {

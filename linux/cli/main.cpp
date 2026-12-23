@@ -4271,7 +4271,7 @@ private:
         ChatTools made;
         made.home = home_;
         // A server that refused tools earlier in this run is sent none.
-        if (endpoint) made.calls_tools = chat::calls_tools(OpenAIClient(*endpoint));
+        if (endpoint) made.calls_tools = chat::calls_tools(*endpoint);
         return made;
     }
 

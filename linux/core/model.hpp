@@ -158,6 +158,8 @@ std::vector<RemoteServer> remote_servers(const fs::path& home);
 /// host name. Its key is sent to that host only.
 void add_remote_server(const fs::path& home, const std::string& url, const std::string& key = "");
 void remove_remote_server(const fs::path& home, const std::string& url);
+/// Whether requests may go to this address: a server on this computer, or one the user added.
+bool may_connect(const std::string& url);
 /// Whether a URL is a server on another computer.
 bool is_remote_url(const std::string& url);
 /// /remote [add URL [KEY] | remove URL]: what to print.

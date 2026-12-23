@@ -274,8 +274,10 @@ namespace {
 std::mutex refused_lock;
 std::set<std::string> refused;
 
+std::string connection(const ModelEndpoint& endpoint) { return endpoint.url + "|" + endpoint.model; }
+
 std::string connection(const ChatModel& model) {
-    if (const auto* client = dynamic_cast<const OpenAIClient*>(&model)) return client->endpoint().url + "|" + client->endpoint().model;
+    if (const auto* client = dynamic_cast<const OpenAIClient*>(&model)) return connection(client->endpoint());
     return model.name();
 }
 
@@ -284,6 +286,11 @@ std::string connection(const ChatModel& model) {
 bool calls_tools(const ChatModel& model) {
     std::lock_guard<std::mutex> guard(refused_lock);
     return refused.count(connection(model)) == 0;
+}
+
+bool calls_tools(const ModelEndpoint& endpoint) {
+    std::lock_guard<std::mutex> guard(refused_lock);
+    return refused.count(connection(endpoint)) == 0;
 }
 
 void mark_cannot_call_tools(const ChatModel& model) {

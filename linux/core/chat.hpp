@@ -132,6 +132,8 @@ constexpr const char* kNoTools = "This model can't call tools.";
 /// Whether a connection can take tools. Every connection is offered them (a call a model writes as text is recovered)
 /// until its server refuses a request that has them; it is then sent none for the rest of this run.
 bool calls_tools(const ChatModel& model);
+/// The same for a connection that may be gone by now: asking makes no client for it.
+bool calls_tools(const ModelEndpoint& endpoint);
 /// Remembers, for this run of the app or the CLI, that a connection refuses tools.
 void mark_cannot_call_tools(const ChatModel& model);
 /// A server refuses tools when it answers HTTP 501, or HTTP 400 or 422 with an error about tools or functions. Any other

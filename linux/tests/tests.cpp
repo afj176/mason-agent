@@ -10473,6 +10473,7 @@ static void test_small_model_harness() {
 #include "sandbox_question_tests.inc"
 #include "number_text_tests.inc"
 #include "undrawn_block_tests.inc"
+#include "removed_server_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10504,6 +10505,7 @@ int main(int argc, char** argv) {
         {"sandbox: the second try", test_second_try},
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
+        {"a removed model server", test_removed_server},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

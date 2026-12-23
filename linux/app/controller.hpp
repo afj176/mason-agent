@@ -618,6 +618,8 @@ private:
     std::string install_engine(const llama::Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel);
 
     LoadedModels loaded_;
+    /// A server taken off the list of model servers is not offered or used any more. Whether its model was in use.
+    bool drop_removed_servers();
     /// Shows the loaded model in use as `endpoint`, or none.
     void show_in_use();
     /// The model in use changed: a request waiting for one that reads images carries on.
