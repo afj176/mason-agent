@@ -309,6 +309,9 @@ menubutton.composer-icon > button, button.composer-icon { min-width: 28px; min-h
 .segmented { min-height: 28px; border-radius: 6px; background: alpha(@view_fg_color, 0.05); padding: 2px; }
 .segmented > button.segment { min-height: 24px; padding: 0 10px; border-radius: 5px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 .segmented > button.segment:checked { background: @card_bg_color; color: @window_fg_color; font-weight: 500; box-shadow: 0 1px 1px alpha(black, 0.06); }
+/* The row that adds a saved rule: its choices are as high as the text box and the button beside them. */
+.rule-line .segmented { min-height: 30px; }
+.rule-line .segmented > button.segment { min-height: 30px; font-size: 13px; }
 menubutton.composer-chip > button, button.composer-chip { min-height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 menubutton.thinking-chip > button { min-height: 26px; border: 1px solid @mason_seam; }
 menubutton.composer-chip > button:hover, button.composer-chip:hover { background: alpha(@view_fg_color, 0.05); }

@@ -1,4 +1,4 @@
-// The Settings page: saved approvals, agents and commands, MCP servers, and schedules, in one place.
+// The Settings page: saved rules, agents and commands, MCP servers, and schedules, in one place.
 #include <cmath>
 #include "window.hpp"
 
@@ -557,7 +557,9 @@ void SettingsPage::refresh() {
     } catch (const std::exception& error) {
         unreadable_schedules = error.what();
     }
-    const ApprovalRules rules(home, workspace);
+    // A background run's session follows the rules of the project it was started in.
+    const std::string rules_of = session ? session->listed_under() : "";
+    const ApprovalRules rules(home, rules_of);
     const std::vector<Definition> agents = workspace.empty() ? std::vector<Definition>{} : customization::agents(home, workspace);
     const std::vector<Definition> commands = workspace.empty() ? std::vector<Definition>{} : customization::commands(home, workspace);
 
@@ -588,8 +590,8 @@ void SettingsPage::refresh() {
         }
     }
     // The page is rebuilt only when what it lists changes, so typing in an entry is not interrupted.
-    std::string print = workspace + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
-    for (const auto& rule : rules.rules()) print += rule.tool + rule.prefix + "|";
+    std::string print = workspace + "|" + rules_of + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
+    for (const auto& rule : rules.rules()) print += (rule.allow ? "+" : "-") + rule.tool + rule.prefix + "|";
     print += policy ? policy->name + (policy->hooks ? "h" : "") + join(policy->disabled_tools, ",") + (policy->workflows ? join(*policy->workflows, ",") : "any") + std::to_string(policy->expires) + "|" : "nopolicy|";
     print += network_mode + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
@@ -667,18 +669,27 @@ void SettingsPage::refresh() {
         }
     }
 
-    // ---- saved approvals ----
-    AdwPreferencesGroup* approvals = group(content_, "Saved approvals", workspace.empty() ? "Open a project to see the rules saved for it."
-        : "Things Mason may do in " + project + " without asking. Rules only skip the question; they never widen the sandbox.");
-    if (!workspace.empty() && rules.rules().empty()) row(approvals, "No saved rules", "Choose Always Allow… on an approval to save one for this project.");
+    // ---- saved rules ----
+    AdwPreferencesGroup* saved = group(content_, "Saved rules", workspace.empty() ? "Open a project to see the rules saved for it."
+        : "What Mason may do in " + fs::path(rules_of).filename().string() + " without asking, and what it never does. Rules never widen the sandbox.");
+    if (!workspace.empty()) {
+        adw_preferences_group_add(saved, add_rule_row(new_rule_, [this, home, rules_of](const std::string& typed) {
+            ApprovalRules(home, rules_of).add(new_rule_.edits ? saved_rules::kEdits : "run_command", typed, new_rule_.allow);
+            Glib::signal_idle().connect_once([this] {
+                controller_.notice.emit("Rule saved.");
+                controller_.changed.emit();
+            });
+        }));
+        if (rules.rules().empty()) row(saved, "No saved rules", "Add one here, or choose Always Allow… on a question to stop being asked for that command, folder or MCP tool in this project.");
+    }
     for (size_t index = 0; index < rules.rules().size(); index++) {
         const auto& rule = rules.rules()[index];
         // The sandbox's own choices are listed under Sandbox.
         if (starts_with(rule.tool, "sandbox_")) continue;
-        AdwActionRow* line = row(approvals, std::string(rule.allow ? "Allow " : "Deny ") + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
-        button(line, "Revoke", [report, home, workspace, index] {
+        AdwActionRow* line = row(saved, std::string(rule.allow ? "Allow " : "Deny ") + replace_all(rule.tool, "_", " "), rule.covers());
+        button(line, "Revoke", [report, home, rules_of, index] {
             report([&] {
-                ApprovalRules current(home, workspace);
+                ApprovalRules current(home, rules_of);
                 if (index < current.rules().size()) current.remove(index);
             });
         });

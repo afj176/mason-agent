@@ -294,7 +294,7 @@ std::set<std::string> always_allowed(const fs::path& home, const std::string& wo
     std::set<std::string> hosts;
     const ApprovalRules saved(home, workspace);
     for (const ApprovalRules::Rule& rule : saved.rules()) {
-        if (rule.tool == "network") hosts.insert(to_lower(rule.prefix));
+        if (rule.tool == "network" && rule.allow) hosts.insert(to_lower(rule.prefix));
     }
     return hosts;
 }

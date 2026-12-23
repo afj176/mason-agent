@@ -24,6 +24,7 @@
 #include "keep.hpp"
 #include "live_view.hpp"
 #include "rich_view.hpp"
+#include "rule_widgets.hpp"
 
 #include <set>
 
@@ -55,7 +56,7 @@ Gtk::Widget* answer_view(const std::string& text);
 /// The same, with closed tables drawn by `table`.
 Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table);
 
-/// The Settings page: saved approvals, agents and commands, MCP servers, and schedules.
+/// The Settings page: saved rules, agents and commands, MCP servers, and schedules.
 class SettingsPage : public Gtk::ScrolledWindow {
 public:
     explicit SettingsPage(Controller& controller);
@@ -70,6 +71,7 @@ private:
     Gtk::Box page_{Gtk::Orientation::VERTICAL, 24};
     Gtk::Box content_{Gtk::Orientation::VERTICAL, 24};
     std::string shown_;  ///< A fingerprint of what is displayed, so unchanged state does not rebuild the page.
+    NewRule new_rule_;
     /// Appearance: light, dark or the system's, and the theme family with a light and dark preview of each.
     void build_appearance();
     void show_appearance();

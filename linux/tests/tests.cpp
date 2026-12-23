@@ -350,16 +350,16 @@ static void test_commands_and_rules() {
     SessionStore store(box.home);
     Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
     int asked = 0;
+    std::optional<std::string> offered;
     auto run = [&](const char* request) {
         ScriptedModel model;
-        model.replies = {call("run_shell", {{"command", "echo hello"}}), say("Ran it.")};
-        Agent(store, model, [&](const ApprovalRequest&) { asked++; return true; }, [](const AgentEvent&) {}).run(session, request);
+        model.replies = {call("run_shell", {{"command", "echo hello world"}}), say("Ran it.")};
+        Agent(store, model, [&](const ApprovalRequest& request) { asked++; offered = request.offer; return true; }, [](const AgentEvent&) {}).run(session, request);
     };
     run("Say hello");
     CHECK(asked == 1);
     CHECK(session.activities.back().state == "completed" && session.activities.back().result.find("hello") != std::string::npos);
-    CHECK(ApprovalRules::suggestion("run_shell", "echo hello world") == "echo hello");
-    CHECK(ApprovalRules::suggestion("edit_file", "src/app/main.cpp") == "src/app/");
+    CHECK(offered == "echo hello");
     ApprovalRules rules(store.home(), session.workspace);
     rules.add("run_shell", "echo hello");
     run("Again");
@@ -9284,7 +9284,9 @@ static void test_harness_like_codex_claude() {
         // Rules saved under an old name keep working.
         ApprovalRules rules(box.home, box.project.string());
         rules.add("run_shell", "git status");
-        CHECK(ApprovalRules(box.home, box.project.string()).decide("run_command", "git status -s") == std::optional<bool>(true));
+        ApprovalRequest renamed{"run_command", "", "", "git status -s"};
+        renamed.command = saved_rules::Command::line("git status -s", "/bin/bash", box.project.string(), box.project.string());
+        CHECK(ApprovalRules(box.home, box.project.string()).judge(renamed).answer == saved_rules::Answer::Allow);
     }
     {
         Sandbox old;
@@ -10316,52 +10318,34 @@ static void test_small_model_harness() {
     Sandbox box;
     fs::create_directories(box.home / "approval-rules");
 
-    // §3: a chained command runs without asking only when every part is allowed; cd parts are dropped.
+    // §3: a chained command runs without asking only when every part is allowed; cd parts are dropped. What a rule answers
+    // for is tested in saved_rules_tests.inc.
     {
+        using saved_rules::Answer;
+        const auto said = [&](const std::string& tool, const std::string& command) {
+            ApprovalRequest request{tool, "", "", command};
+            request.command = saved_rules::Command::line(command, "/bin/bash", "/rules-project", "/rules-project");
+            return ApprovalRules(box.home, "/rules-project").judge(request).answer;
+        };
         ApprovalRules rules(box.home, "/rules-project");
         rules.add("run_shell", "dotnet build");
         rules.add("run_shell", "git status");
-        CHECK(rules.allows("run_shell", "dotnet build -c Release"));
-        CHECK(rules.allows("run_shell", "dotnet build"));
-        CHECK(!rules.allows("run_shell", "dotnet buildx"));                       // word boundary
-        CHECK(!rules.allows("run_shell", "dotnet build && rm -rf out"));          // every part must be allowed
-        CHECK(!rules.allows("run_shell", "dotnet build; curl example.com"));
-        CHECK(!rules.allows("run_shell", "dotnet build | sh"));
-        CHECK(!rules.allows("run_shell", "dotnet build || reboot"));
-        CHECK(!rules.allows("run_shell", "dotnet build & reboot"));
-        CHECK(!rules.allows("run_shell", "git status\nnpm publish"));
-        CHECK(rules.allows("run_shell", "cd PerfMonitor && dotnet build"));      // a leading cd is dropped
-        CHECK(rules.allows("run_shell", "cd sub\ngit status && dotnet build 2>&1"));
-        CHECK(rules.allows("run_shell", "/usr/bin/dotnet build"));               // the program by its name
-        CHECK(rules.allows("run_command", "'dotnet' 'build' '-c' 'Release'"));    // run_shell and run_command share rules
-        CHECK(!rules.allows("run_shell", "dotnet build $(cat targets)"));         // $( always asks
-        CHECK(!rules.allows("run_shell", "dotnet build `cat targets`"));          // so does a backtick
-        CHECK(!rules.allows("run_shell", "dotnet build \"$(cat targets)\""));
-        CHECK(rules.allows("run_shell", "dotnet build '$(literal)'"));            // not expanded inside single quotes
-        rules.add("run_shell", "echo");
-        CHECK(rules.allows("run_shell", "echo \"a && rm -rf b; c\""));            // separators inside quotes are text
+        CHECK(said("run_shell", "dotnet build -c Release") == Answer::Allow && said("run_command", "dotnet build") == Answer::Allow);
+        CHECK(said("run_shell", "cd PerfMonitor && dotnet build") == Answer::Allow && said("run_shell", "cd sub\ngit status && dotnet build 2>&1") == Answer::Allow);
+        CHECK(said("run_shell", "dotnet buildx") == Answer::Ask && said("run_shell", "dotnet build && rm -rf out") == Answer::Ask);
         // A deny rule wins over any allow rule, for any part, and is kept.
         rules.add("run_shell", "git push", false);
-        CHECK(rules.decide("run_shell", "git status && git push origin main") == std::optional<bool>(false));
-        CHECK(ApprovalRules(box.home, "/rules-project").decide("run_shell", "cd x && git push") == std::optional<bool>(false));
-        CHECK(!ApprovalRules(box.home, "/rules-project").decide("run_shell", "npm test"));
-        CHECK(ApprovalRules(box.home, "/rules-project").decide("run_shell", "git status") == std::optional<bool>(true));
-        // Other tools keep matching by prefix.
+        CHECK(said("run_shell", "git status && git push origin main") == Answer::Deny && said("run_shell", "cd x && git push") == Answer::Deny);
+        CHECK(said("run_shell", "npm test") == Answer::Ask && said("run_shell", "git status") == Answer::Allow);
+        // A command given only as text can be refused, not allowed: nothing says how it is read.
+        CHECK(!rules.allows("run_shell", "git status") && rules.judge({"run_shell", "", "", "git push"}).answer == Answer::Deny);
         rules.add("edit_file", "src/");
         CHECK(rules.allows("edit_file", "src/app.cpp") && !rules.allows("edit_file", "tests/app.cpp"));
-        const auto parts = ApprovalRules::command_parts("cd a && b c | d; e 2>&1");
-        CHECK(parts && parts->size() == 3 && (*parts)[0] == (std::vector<std::string>{"b", "c"}) && (*parts)[2] == (std::vector<std::string>{"e", "2>&1"}));
-        CHECK(!ApprovalRules::command_parts("echo $(date)"));
-        CHECK(ApprovalRules::part_matches("git status", {"git", "status", "-s"}) && !ApprovalRules::part_matches("git status", {"git", "statusx"}) && !ApprovalRules::part_matches("git status", {"git"}));
+        // Other tools keep matching by prefix.
+        rules.add("mcp_call", "files/");
+        CHECK(rules.allows("mcp_call", "files/read") && !rules.allows("mcp_read", "files/read") && !rules.allows("mcp_call", "other/read"));
+        CHECK(rules.judge({"mcp_call", "", "", "other/read"}).offer == "other/" && rules.judge({"network", "", "", "example.com"}).offer == "example.com" && !rules.judge({"network", "", "", ""}).offer);
     }
-    // The offered rule: the first remaining part's program and its first argument when that is not an option; never a cd.
-    CHECK(ApprovalRules::suggestion("run_shell", "cd PerfMonitor && dotnet build") == "dotnet build");
-    CHECK(ApprovalRules::suggestion("run_shell", "git status") == "git status");
-    CHECK(ApprovalRules::suggestion("run_shell", "npm test -- --watch") == "npm test");
-    CHECK(ApprovalRules::suggestion("run_shell", "ls -la src") == "ls");
-    CHECK(ApprovalRules::suggestion("run_shell", "/usr/bin/make") == "make");
-    CHECK(ApprovalRules::suggestion("run_command", "'/usr/bin/git' 'status' '--short'") == "git status");
-    CHECK(ApprovalRules::suggestion("edit_file", "src/app/main.cpp") == "src/app/");
 
     // §2: about a tenth of the window in characters, 4,000 to 30,000, 32K when unknown.
     CHECK(result_budget::characters(0) == 13107 && result_budget::characters(32768) == 13107);
@@ -10502,6 +10486,7 @@ static void test_small_model_harness() {
 #include "undo_commit_tests.inc"
 #include "message_box_tests.inc"
 #include "session_list_tests.inc"
+#include "rules_in_runs_tests.inc"
 #include "visible_tests.inc"
 
 int main(int argc, char** argv) {
@@ -10511,7 +10496,9 @@ int main(int argc, char** argv) {
     if (const auto ended = maybe_on_screen(argc, argv)) return *ended;
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
+        {"saved rules: edits in a run", test_rules_edits_in_runs}, {"saved rules: commands in a run", test_rules_commands_in_runs}, {"saved rules: a copy follows its project", test_rules_follow_the_project},
         {"visible text", test_visible_text}, {"visible text: a terminal", test_terminal_output},
+        {"visible text: a background run's question", test_background_question},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
         {"computer use: typing and what is in front", test_typing_stops_when_another_app_comes_to_the_front}, {"computer use: keys and what is in front", test_keys_stop_when_another_app_comes_to_the_front}, {"computer use: clicks and what is in front", test_clicks_stop_when_another_app_comes_to_the_front},
         {"computer use: password boxes", test_password_boxes_take_no_keys}, {"computer use: a closed question", test_a_closed_question_leaves_the_other_session_alone},

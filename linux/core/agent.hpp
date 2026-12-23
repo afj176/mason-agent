@@ -17,6 +17,7 @@
 #include "question_line.hpp"
 #include "web.hpp"
 #include "policy.hpp"
+#include "saved_rules.hpp"
 #include "tools.hpp"
 #include "hooks.hpp"
 #include "model.hpp"
@@ -46,6 +47,11 @@ struct ApprovalRequest {
     std::string exact = "";
     /// The ask's tool when the model in use can't read a picture a step needs. `detail` names what it would look at.
     static constexpr const char* kReadImages = "read_images";
+    /// For the saved rules (docs/design/review-fixes.md §1): a command as its shell reads it, and the files an edit touches.
+    std::optional<saved_rules::Command> command = std::nullopt;
+    std::vector<std::string> files = {};
+    /// What "Always allow…" would save. Nothing when no rule could answer for this request; then it is not offered.
+    std::optional<std::string> offer = std::nullopt;
 };
 
 /// The ask's words for a command (small-model-harness.md §4), the same as Windows.
@@ -91,35 +97,26 @@ struct AgentEvent {
     std::string id = "", state = "";
 };
 
-/// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
-/// A rule with `allow` false is a deny rule (saved as "allow": false): it refuses without asking and wins over any
-/// allow rule. Commands are matched part by part (docs/design/small-model-harness.md §3); everything else by prefix.
+/// The answers a user saved for one project. They only skip the prompt or refuse; they never widen the sandbox. What a
+/// rule answers for is in saved_rules.hpp for commands and edits; any other rule answers for its own tool, for every
+/// subject that starts with its text. A rule with `allow` false refuses and wins (saved as "allow": false).
 class ApprovalRules {
 public:
-    struct Rule {
-        std::string tool, prefix;
-        bool allow = true;
-    };
+    using Rule = saved_rules::Rule;
     ApprovalRules(const fs::path& home, const std::string& workspace);
     const std::vector<Rule>& rules() const { return rules_; }
-    /// True when the rules let this run without asking.
+    /// What the rules say about a request, and what "Always allow…" would save for it. The files of an edit are looked up
+    /// in `folder`, which is the project's own unless the run works in a copy. A command given only as text can be refused
+    /// but not allowed: nothing says how it is read.
+    saved_rules::Verdict judge(const ApprovalRequest& request, const std::string& folder = "") const;
     bool allows(const std::string& tool, const std::string& subject) const;
-    /// What the rules decide: true (allowed), false (a deny rule matched) or nothing (ask the user).
-    std::optional<bool> decide(const std::string& tool, const std::string& subject) const;
-    void add(const std::string& tool, const std::string& prefix, bool allow = true);
+    /// Keeps a rule and returns it as it is kept; it takes the place of one for the same thing. Throws Error when the text
+    /// can't be a rule.
+    Rule add(const std::string& tool, const std::string& prefix, bool allow = true);
     void remove(size_t index);
-    /// The program and its first argument for a command ("git status", never a cd), the folder for a file.
-    static std::string suggestion(const std::string& tool, const std::string& subject);
-    /// Whether a tool's subject is a command line, matched part by part.
-    static bool is_command(const std::string& tool);
-    /// A command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
-    /// leading `cd DIR` parts dropped. Nothing when the command has $( or a backtick: that always asks.
-    static std::optional<std::vector<std::vector<std::string>>> command_parts(const std::string& command);
-    /// Whether a rule's words start a part's words: "dotnet build" matches "dotnet build -c Release", not
-    /// "dotnet buildx". The program is compared by name, so "/usr/bin/git status" is "git status".
-    static bool part_matches(const std::string& rule, const std::vector<std::string>& part);
 private:
     void persist() const;
+    std::string workspace_;
     fs::path file_;
     std::vector<Rule> rules_;
 };
@@ -306,10 +303,17 @@ private:
     std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace) const;
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
-    bool allowed(const ApprovalRequest& request, Session& session);
+    bool allowed(const ApprovalRequest& given, Session& session);
     /// What answers an ask without the user (docs/design/access.md): a saved rule (a deny rule first), then Full access
-    /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked.
-    std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session);
+    /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked; then
+    /// `offer` is what "Always allow…" would save.
+    std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session, std::optional<std::string>* offer = nullptr);
+    /// What the project's saved rules say about a request.
+    saved_rules::Verdict ruled(const ApprovalRequest& request, const Session& session) const;
+    /// A deny rule holds at every access level, also where nothing is asked (docs/design/review-fixes.md §1): these throw
+    /// saved_rules::Refused when one names a file the tool would change, or the command it would run.
+    void may_change(const std::string& tool, const std::vector<std::string>& files, const Session& session) const;
+    void may_run(const std::string& tool, const saved_rules::Command& command, const Session& session) const;
     /// The step note for the call in progress when Full access or the session allow answered its ask: "Allowed by Full access".
     std::string allowed_note_;
     /// Puts an entry on the session's and the request's "Mason caught" ledger and tells the app.

@@ -8,7 +8,7 @@
 
 namespace mason::app {
 
-/// Puts its children in rows, as many side by side as there is room for.
+/// Puts its children in rows, as many side by side as there is room for. A child that expands takes what is left of its row.
 class WrapRow : public Gtk::Widget {
 public:
     explicit WrapRow(int spacing = 8, int line_spacing = 8);

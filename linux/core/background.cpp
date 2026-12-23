@@ -675,7 +675,8 @@ std::pair<BackgroundTask, TaskStatus> numbered(const std::string& number, const 
 namespace {
 
 std::string list_line(size_t number, const BackgroundTask& task, const TaskStatus& status, const fs::path& home) {
-    const std::string state = state_line(task, status);
+    // The list says how to answer, so it holds the whole question. state_line is for a panel, which has room for its start.
+    const std::string state = status.state == kNeedsOk && status.approval ? std::string(kNeedsOk) + " · " + visible::line(status.approval->title) : state_line(task, status);
     std::string text = std::to_string(number) + "  " + state + "  ·  " + task.title();
     const std::string n = std::to_string(number);
     if (status.state == kNeedsOk) text += "\n   /bg allow " + n + " or /bg deny " + n;
@@ -689,7 +690,7 @@ std::string list_line(size_t number, const BackgroundTask& task, const TaskStatu
 std::string open_text(const BackgroundTask& task, const TaskStatus& status, const fs::path& home) {
     std::string text = task.title() + "\n" + state_line(task, status);
     text += "\n" + (task.isolated() ? "In worktree " + task.branch + " at " + task.run_in : std::string("In the project folder ") + task.workspace);
-    if (status.approval && !status.approval->detail.empty()) text += "\n" + status.approval->detail;
+    if (status.approval) text += "\n" + status.approval->title + (status.approval->detail.empty() ? "" : "\n" + status.approval->detail);
     for (const std::string& line : tail(task.id, 14, home)) {
         const json object = json::parse(line, nullptr, false);
         if (!object.is_object() || !object.contains("data") || !object["data"].is_object()) continue;

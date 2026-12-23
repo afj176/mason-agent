@@ -2,6 +2,7 @@
 // 720 px column of request bubbles and plain replies, and the same request box as a session. Attach, Options and
 // Tools live in its + menu; New chat and Delete chat in ⋯.
 #include "window.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -530,7 +531,7 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     card->add_css_class("approval-card");
     auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
     top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
-    auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
+    auto* heading = Gtk::make_managed<Gtk::Label>(visible::text(request.title));
     heading->set_xalign(0);
     heading->set_wrap(true);
     heading->set_hexpand(true);
@@ -538,7 +539,7 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     top->append(*heading);
     card->append(*top);
     if (!request.detail.empty()) {
-        auto* detail = text_label(utf8_prefix(request.detail, 1200));
+        auto* detail = text_label(visible::text(visible::part(request.detail, 1200)));
         detail->add_css_class("dim-label");
         if (request.tool != "network") detail->add_css_class("monospace");
         card->append(*detail);

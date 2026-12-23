@@ -165,7 +165,7 @@ Gtk::Widget* terminal_box(const Activity& call, bool full) {
     }
     std::string ending;
     if (call.state == "running") ending = "Running…";
-    else if (call.state == "denied") ending = "Declined";
+    else if (call.state == "denied") ending = call.rule.empty() ? "Declined" : call.rule;
     else if (call.state == "skipped") ending = "Skipped: the model asked for this exact call three times in a row";
     else if (summary.exit_code) ending = *summary.exit_code == 0 ? "Finished · exit 0" : "Exit " + std::to_string(*summary.exit_code);  // a nonzero exit is a result, not a failure to run
     else ending = call.state == "failed" ? "Failed" : "Finished";
@@ -278,6 +278,10 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                 break;
             }
             case Kind::Other: break;
+        }
+        // A step a saved rule refused says which one (review-fixes.md §1).
+        for (size_t i = scene.first; i <= scene.last() && i < activities.size(); i++) {
+            if (!activities[i].rule.empty()) detail = activities[i].rule;
         }
         auto* mark = words(glyph, failed && scene.kind != Kind::Read ? "step-glyph-bad" : glyph_css);
         mark->set_size_request(14, -1);

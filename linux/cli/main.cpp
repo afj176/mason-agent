@@ -924,8 +924,9 @@ private:
                 if (ends_with(title, " needs your OK")) {
                     // Named for the run that asks, which is not this session, with the way to answer or go to it.
                     const std::string run = title.substr(0, title.size() - std::string(" needs your OK").size());
-                    term::line("  " + paint(term::accent, "\u25cf Approval for " + run + ": " + body) +
+                    term::line("  " + paint(term::accent, "\u25cf Approval for " + run) +
                                paint(term::dim, number == 0 ? "  (another project)" : "  /bg allow " + n + " · /bg deny " + n + " · /bg open " + n + " goes to it"));
+                    if (const auto asked = background::status(id, store_.home()).approval) show_request({asked->tool, asked->title, asked->detail, asked->subject, asked->choices});
                     return;
                 }
                 term::line("  " + paint(term::accent, "\u25cf " + title) + paint(term::dim, "  " + body + (number == 0 ? "" : "  /bg apply " + n)));
@@ -1181,7 +1182,8 @@ private:
         const std::string mark = activity.state == "completed" ? paint(term::green, "✓") : exited ? paint(term::yellow, "•") : activity.state == "failed" ? paint(term::red, "✗")
                                : activity.state == "denied" ? paint(term::yellow, "⊘") : activity.state == "skipped" ? paint(term::yellow, "↻") : paint(term::dim, "·");
         const std::string label = label_of(activity.tool);
-        const std::string note = exited ? "  Exit " + std::to_string(*exit) : activity.state == "denied" ? "  declined" : activity.state == "skipped" ? "  skipped · repeated" : "";
+        const std::string note = exited ? "  Exit " + std::to_string(*exit) : activity.state == "denied" ? "  " + (activity.rule.empty() ? "declined" : term::clip(activity.rule, 80))
+                               : activity.state == "skipped" ? "  skipped · repeated" : "";
         term::line("  " + mark + " " + paint(term::bold, label) + " " + term::clip(replace_all(activity.subject, "\n", " "), std::max(10, term::width() - static_cast<int>(label.size() + note.size()) - 8)) + paint(term::dim, note));
         if (activity.state == "skipped" || (activity.tool != "run_shell" && activity.state != "failed")) return;
         std::vector<std::string> lines;
@@ -1354,44 +1356,24 @@ private:
     /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines.
     bool approve(const ApprovalRequest& request, const CancelToken& cancel) {
         if (!request.choices.empty()) return choose(request, cancel);
-        const std::string tool = label_of(request.tool), bar = paint(term::yellow, "  ▌ ");
+        const std::string bar = paint(term::yellow, "  ▌ ");
         term::line();
-        // small-model-harness.md §4: a command is headed "Run this command?" with the command as the model wrote it,
-        // wrapped (not clipped) up to about eight lines, and the shell and folder on a dim line under it.
-        const bool command = !request.heading.empty();
-        term::line(bar + paint(term::bold, command ? request.heading : "Review " + tool));
-        const std::vector<std::string> title = split(request.title, '\n');
-        if (command) {
-            const size_t width = static_cast<size_t>(std::max(20, term::width() - 8));
-            std::vector<std::string> wrapped;
-            for (const std::string& line : title) {
-                std::string rest = line;
-                do {
-                    wrapped.push_back(utf8_prefix(rest, width));
-                    rest = rest.substr(wrapped.back().size());
-                } while (!rest.empty());
-            }
-            for (size_t i = 0; i < wrapped.size() && i < 8; i++) term::line(bar + paint(term::cyan, wrapped[i]));
-            if (wrapped.size() > 8) term::line(bar + paint(term::dim, "… " + std::to_string(wrapped.size() - 8) + " more lines"));
-        } else {
-            for (size_t i = 0; i < title.size() && i < 6; i++) term::line(bar + term::clip(title[i], term::width() - 6));
-        }
-        const std::vector<std::string> detail = split(request.detail, '\n');
-        for (size_t i = 0; i < detail.size() && i < 40; i++) {
-            const std::string& row = detail[i];
-            term::line(bar + paint(!command && starts_with(row, "+") ? term::green : !command && starts_with(row, "-") ? term::red : term::dim, term::clip(row, term::width() - 6)));
-        }
-        if (detail.size() > 40) term::line(bar + paint(term::dim, "… " + std::to_string(detail.size() - 40) + " more lines"));
+        // small-model-harness.md §4: a command is headed "Run this command?" with the command as the model wrote it, and the
+        // shell and folder on a dim line under it.
+        term::line(bar + paint(term::bold, request.heading.empty() ? "Review " + label_of(request.tool) : request.heading));
+        show_request(request);
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return false; }
         // A command's ask (docs/design/access.md, board B): 1 Yes, 2 Yes, all commands this session, 3 Always allow, 4 No.
-        const bool commands = ApprovalRules::is_command(request.tool);
+        // "Always allow" only when a rule could answer for it; the other numbers stay as they are.
+        const bool commands = saved_rules::is_command(request.tool), rule = request.offer.has_value();
         while (true) {
             if (commands) {
-                term::line("  " + paint(term::accent, "1") + " Yes   " + paint(term::accent, "2") + " Yes, all commands this session   " + paint(term::accent, "3") + " Always allow \"" +
-                           ApprovalRules::suggestion(request.tool, request.subject) + "” in this project   " + paint(term::accent, "4") + " No");
+                term::line("  " + paint(term::accent, "1") + " Yes   " + paint(term::accent, "2") + " Yes, all commands this session   " +
+                           (rule ? paint(term::accent, "3") + " Always allow \"" + *request.offer + "\" in this project   " : "") + paint(term::accent, "4") + " No");
                 term::write("  " + paint(term::bold, "Allow?") + "  › ");
             } else {
-                term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + " always for this project…   " + paint(term::accent, "n") + " decline  › ");
+                term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + (rule ? paint(term::accent, "a") + " always for this project…   " : "") +
+                            paint(term::accent, "n") + " decline  › ");
             }
             term::drain_keys();
             char choice = 0;
@@ -1402,6 +1384,7 @@ private:
                 if (pressed == 3 || pressed == 27) choice = 'n';
                 else if (commands && pressed >= '1' && pressed <= '4') choice = "ysan"[pressed - '1'];
                 else if (std::string(commands ? "ysan" : "yan").find(static_cast<char>(std::tolower(pressed))) != std::string::npos) choice = static_cast<char>(std::tolower(pressed));
+                if (choice == 'a' && !rule) choice = 0;
             }
             if (choice == 'n') { term::line(paint(term::yellow, "declined")); return false; }
             if (choice == 'y') { term::line(paint(term::green, "allowed once")); return true; }
@@ -1414,24 +1397,45 @@ private:
             term::line("always");
             if (request.tool == "network") {
                 // A host is kept exactly as named, in the project's one list of always-allowed hosts.
-                ApprovalRules(store_.home(), session_.workspace).add("network", request.subject);
-                term::line(paint(term::green, "  Saved: always allow " + request.subject + " for this project") + paint(term::dim, "  ·  /rules lists and revokes"));
+                ApprovalRules(store_.home(), session_.listed_under()).add("network", request.subject);
+                term::line(paint(term::green, "  Saved: always allow " + request.subject + " for this project") + paint(term::dim, "  ·  /rules lists and removes them"));
                 return true;
             }
-            const std::string suggested = ApprovalRules::suggestion(request.tool, request.subject);
+            // What was offered, or what the user types instead.
+            const bool edit = !request.files.empty();
             term::raw(false);
-            term::write("  Allow " + tool + " when it starts with [" + paint(term::cyan, suggested) + "] (Enter keeps it, a single - cancels): ");
-            const std::optional<std::string> typed = read_line();
+            term::write((edit ? std::string("  Allow changes to [") : "  Allow " + label_of(request.tool) + " when it starts with [") + paint(term::cyan, *request.offer) + "] (Enter keeps it, a single - cancels): ");
+            const std::string typed = trim(read_line().value_or("-"));
             term::raw(true);
-            if (!typed || trim(*typed) == "-") continue;
-            try {
-                const std::string prefix = trim(*typed).empty() ? suggested : trim(*typed);
-                ApprovalRules(store_.home(), session_.workspace).add(request.tool, prefix);
-                term::line(paint(term::green, "  Saved: always allow " + tool + " · " + prefix) + paint(term::dim, "  ·  /rules lists and revokes"));
-                return true;
-            } catch (const Error& error) {
-                term::line(paint(term::red, std::string("  ") + error.what()));
-            }
+            if (typed != "-" && add_rule(edit ? saved_rules::kEdits : request.tool, typed.empty() ? *request.offer : typed, true)) return true;
+        }
+    }
+
+    /// What is asked about (docs/design/review-fixes.md §22). A command is shown whole, wrapped to the window; a long diff
+    /// says how much it leaves out.
+    static void show_request(const ApprovalRequest& request) {
+        const std::string bar = paint(term::yellow, "  ▌ ");
+        const int width = std::max(20, term::width() - 6);
+        const bool command = saved_rules::is_command(request.tool), edit = saved_rules::is_edit(request.tool);
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + (command ? paint(term::cyan, row) : row));
+        const std::vector<std::string> detail = edit ? term::lines_of(request.detail) : term::fold(request.detail, width);
+        const size_t shown = command ? detail.size() : std::min<size_t>(40, detail.size());
+        for (size_t i = 0; i < shown; i++) {
+            const std::string& row = detail[i];
+            term::line(bar + paint(edit && starts_with(row, "+") ? term::green : edit && starts_with(row, "-") ? term::red : term::dim, edit ? term::clip(row, width) : row));
+        }
+        if (const size_t more = detail.size() - shown; more > 0) term::line(bar + paint(term::dim, "… " + std::to_string(more) + (more == 1 ? " more line" : " more lines")));
+    }
+
+    /// Keeps a rule for this project, or says what is wrong with it. True when it is saved.
+    bool add_rule(const std::string& tool, const std::string& typed, bool allow) {
+        try {
+            const ApprovalRules::Rule rule = ApprovalRules(store_.home(), session_.listed_under()).add(tool, typed, allow);
+            term::line(paint(term::green, "  Saved: " + rule.label()) + paint(term::dim, "  ·  /rules lists and removes them"));
+            return true;
+        } catch (const std::exception& error) {
+            term::line(paint(term::red, std::string("  ") + error.what()));
+            return false;
         }
     }
 
@@ -2311,7 +2315,9 @@ private:
             {"/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"},
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
             {"/mcp import", "Register the servers in this project's .mcp.json"},
-            {"/rules [revoke NUMBER]", "Saved always-allow rules for this project"},
+            {"/rules [revoke NUMBER]", "Saved rules for this project, or remove one"},
+            {"/rules allow|deny COMMAND", "Never ask about commands that start with it, or never run them: /rules deny git push"},
+            {"/rules allow|deny edits PATH", "The same for changes to a file or a folder: /rules deny edits secrets/"},
             {"/model [NUMBER|NAME]", "List the loaded and connected models, or use one"},
             {"/models", "The model in use, other loaded models and the files on this computer"},
             {"/models list", "The files on this computer with what fits; choose one with the arrow keys"},
@@ -2694,21 +2700,38 @@ private:
         }
     }
 
+    /// /rules: the project's saved rules (docs/design/review-fixes.md §1), and adding or removing one.
     void rules(const std::string& rest) {
-        ApprovalRules saved(store_.home(), session_.workspace);
-        if (starts_with(to_lower(rest), "revoke")) {
-            const int number = std::atoi(trim(rest.substr(6)).c_str());
-            if (number < 1 || static_cast<size_t>(number) > saved.rules().size()) throw Error("Use /rules revoke NUMBER from the /rules list.");
-            const ApprovalRules::Rule removed = saved.rules()[static_cast<size_t>(number) - 1];
-            saved.remove(static_cast<size_t>(number) - 1);
-            term::line(paint(term::dim, "  Revoked: " + label_of(removed.tool) + " · " + removed.prefix));
+        const std::string text = trim(rest);
+        const size_t gap = text.find_first_of(" \t\n");
+        const std::string verb = to_lower(text.substr(0, gap)), given = gap == std::string::npos ? "" : trim(text.substr(gap));
+        ApprovalRules saved(store_.home(), session_.listed_under());
+        if (verb.empty()) {
+            if (saved.rules().empty()) {
+                term::line(paint(term::dim, "  No saved rules. Add one with /rules allow COMMAND or /rules deny COMMAND; for changes to files, /rules allow edits PATH or /rules deny edits PATH."));
+                return;
+            }
+            term::line();
+            for (size_t i = 0; i < saved.rules().size(); i++) {
+                const ApprovalRules::Rule& rule = saved.rules()[i];
+                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (rule.allow ? paint(term::green, "allow") : paint(term::red, "deny ")) + "  " + label_of(rule.tool) + "  " +
+                           paint(term::cyan, !rule.prefix.empty() ? rule.prefix : rule.idle() ? "(any, no longer used)" : "(any)"));
+            }
+            term::line(paint(term::dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
             return;
         }
-        if (saved.rules().empty()) { term::line(paint(term::dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
-        for (size_t i = 0; i < saved.rules().size(); i++) {
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (saved.rules()[i].allow ? paint(term::green, "allow") : paint(term::red, "deny ")) + "  " + label_of(saved.rules()[i].tool) + "  " + paint(term::cyan, saved.rules()[i].prefix));
+        if (verb == "revoke") {
+            const bool number = !given.empty() && given.size() < 6 && given.find_first_not_of("0123456789") == std::string::npos;
+            const size_t index = number ? static_cast<size_t>(std::atoi(given.c_str())) : 0;
+            if (index < 1 || index > saved.rules().size()) throw Error("Use /rules revoke NUMBER from the /rules list.");
+            const ApprovalRules::Rule removed = saved.rules()[index - 1];
+            saved.remove(index - 1);
+            term::line(paint(term::dim, "  Revoked: " + removed.label()));
+            return;
         }
-        term::line(paint(term::dim, "  Remove one with /rules revoke NUMBER. Rules never widen the sandbox."));
+        if (verb != "allow" && verb != "deny") throw Error("Use /rules, /rules allow or deny COMMAND, /rules allow or deny edits PATH, or /rules revoke NUMBER.");
+        const bool edits = to_lower(given) == saved_rules::kEdits || starts_with(to_lower(given), std::string(saved_rules::kEdits) + " ");
+        add_rule(edits ? saved_rules::kEdits : "run_command", edits ? trim(given.substr(std::string(saved_rules::kEdits).size())) : given, verb == "allow");
     }
 
     // ---- models ------------------------------------------------------------------------------------------------

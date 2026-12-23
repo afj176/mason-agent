@@ -9,6 +9,7 @@
 #include "step_out.hpp"
 #include "experiments.hpp"
 #include "sanitized.hpp"
+#include "visible.hpp"
 
 #include <array>
 
@@ -2197,7 +2198,7 @@ Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
     }
     auto* name = Gtk::make_managed<Gtk::Label>();
     name->set_markup("<b>" + escape(label_of(activity.tool)) + "</b>");
-    auto* subject = dim_label(replace_all(activity.subject, "\n", " ") + (activity.state == "denied" ? "  · declined" : activity.state == "skipped" ? "  · Skipped · repeated" : ""));
+    auto* subject = dim_label(replace_all(activity.subject, "\n", " ") + (activity.state == "denied" ? "  · " + (activity.rule.empty() ? "declined" : activity.rule) : activity.state == "skipped" ? "  · Skipped · repeated" : ""));
     subject->set_wrap(false);
     subject->set_ellipsize(Pango::EllipsizeMode::MIDDLE);
     subject->set_hexpand(true);
@@ -2368,14 +2369,14 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
         card->set_margin_bottom(4);
         auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
         top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
-        auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
+        auto* heading = Gtk::make_managed<Gtk::Label>(visible::text(request.title));
         heading->set_xalign(0);
         heading->set_hexpand(true);
         heading->set_wrap(true);
         heading->add_css_class("heading");
         top->append(*heading);
         card->append(*top);
-        if (!request.detail.empty()) card->append(*text_label(utf8_prefix(request.detail, 1200)));
+        if (!request.detail.empty()) card->append(*text_label(visible::text(visible::part(request.detail, 1200))));
         auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
         for (size_t i = 0; i < request.choices.size(); i++) {
             auto* button = Gtk::make_managed<Gtk::Button>(request.choices[i]);
@@ -2400,8 +2401,8 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     outer->set_margin_end(24);
     outer->set_margin_top(8);
     outer->set_margin_bottom(4);
-    const bool command = !request.heading.empty();
-    auto* heading = Gtk::make_managed<Gtk::Label>(command ? request.heading : "Review " + tool);
+    const bool command = saved_rules::is_command(request.tool);
+    auto* heading = Gtk::make_managed<Gtk::Label>(request.heading.empty() ? "Review " + tool : request.heading);
     heading->set_xalign(0);
     heading->set_hexpand(true);
     heading->set_wrap(true);
@@ -2411,43 +2412,36 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     top->append(*heading);
     card->append(*top);
     if (command) {
-        // The command as the model wrote it, in a monospace box that wraps and scrolls past about eight lines; the
-        // shell and the folder on one small line under it; anything more (why it steps outside the sandbox) below.
-        auto* script = Gtk::make_managed<Gtk::Label>(utf8_prefix(request.title, 20000));
-        script->set_xalign(0);
-        script->set_yalign(0);
-        script->set_wrap(true);
-        script->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
-        script->set_selectable(true);
-        script->set_hexpand(true);
-        script->add_css_class("monospace");
-        auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-        scroll->set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
-        scroll->set_child(*script);
-        scroll->set_max_content_height(8 * 20);
-        scroll->set_propagate_natural_height(true);
-        scroll->add_css_class("command-box");
-        card->append(*scroll);
+        // The command as the model wrote it; the shell and the folder on one small line under it; anything more (why it
+        // steps outside the sandbox) below.
+        card->append(*command_box(request.title));
         const size_t first_break = request.detail.find('\n');
-        auto* where = dim_label(request.detail.substr(0, first_break));
-        where->add_css_class("caption");
-        where->set_xalign(0);
-        where->set_wrap(true);
-        card->append(*where);
+        if (!request.detail.empty()) {
+            auto* where = dim_label(visible::text(request.detail.substr(0, first_break)));
+            where->add_css_class("caption");
+            where->set_xalign(0);
+            where->set_wrap(true);
+            card->append(*where);
+        }
         if (first_break != std::string::npos && !trim(request.detail.substr(first_break)).empty()) {
-            auto* more = text_label(utf8_prefix(trim(request.detail.substr(first_break)), 1200));
+            auto* more = text_label(visible::text(visible::part(trim(request.detail.substr(first_break)), 1200)));
             more->add_css_class("caption");
             card->append(*more);
         }
     } else {
-    auto* title = text_label(utf8_prefix(request.title, 1200));
+    auto* title = text_label(visible::text(visible::part(request.title, 1200)));
     title->add_css_class("monospace");
     card->append(*title);
     }
     if (!command && !request.detail.empty()) {
         auto* lines = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-        const std::vector<std::string> detail = split(request.detail, '\n');
-        for (size_t i = 0; i < detail.size() && i < 200; i++) {
+        std::vector<std::string> detail = split(replace_all(visible::text(request.detail), "\r\n", "\n"), '\n');
+        if (detail.size() > 200) {
+            const size_t more = detail.size() - 200;
+            detail.resize(200);
+            detail.push_back("… " + std::to_string(more) + (more == 1 ? " more line" : " more lines"));
+        }
+        for (size_t i = 0; i < detail.size(); i++) {
             auto* line = text_label(detail[i].empty() ? " " : detail[i]);
             line->add_css_class("monospace");
             line->add_css_class("caption");
@@ -2464,50 +2458,19 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     auto* allow = Gtk::make_managed<Gtk::Button>("Allow Once");
     allow->add_css_class("suggested-action");
     allow->signal_clicked().connect([this] { controller_.answer(true); });
-    auto* always = Gtk::make_managed<Gtk::MenuButton>();
-    always->set_label("Always Allow…");
-    auto* rule = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
-    rule->set_margin(12);
-    auto* rule_title = Gtk::make_managed<Gtk::Label>("Always allow " + tool + " when it starts with");
-    rule_title->set_xalign(0);
-    auto* prefix = Gtk::make_managed<Gtk::Entry>();
-    prefix->set_text(ApprovalRules::suggestion(request.tool, request.subject));
-    prefix->set_width_chars(36);
-    prefix->add_css_class("monospace");
-    // The Windows words, with Linux's place for the list (Settings › Saved approvals): a command rule is matched part
-    // by part (small-model-harness.md §3).
-    auto* note = dim_label(ApprovalRules::is_command(request.tool)
-                               ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Settings."
-                               : "Saved for this project in your Mason profile. Remove it in Settings.");
-    note->set_max_width_chars(40);
-    note->set_wrap(true);
-    note->set_xalign(0);
-    note->add_css_class("caption");
-    auto* save = Gtk::make_managed<Gtk::Button>("Save Rule and Allow");
-    save->add_css_class("suggested-action");
-    save->signal_clicked().connect([this, prefix] {
-        const std::string text = trim(prefix->get_text());
-        if (!text.empty()) controller_.answer(true, text);
-    });
-    rule->append(*rule_title);
-    rule->append(*prefix);
-    rule->append(*note);
-    rule->append(*save);
-    auto* popover = Gtk::make_managed<Gtk::Popover>();
-    popover->set_child(*rule);
-    always->set_popover(*popover);
+    Gtk::Widget* always = always_allow(request, [this](const std::string& typed) { controller_.allow_always(typed); });
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     auto* decline = Gtk::make_managed<Gtk::Button>("Decline");
     decline->signal_clicked().connect([this] { controller_.answer(false); });
     buttons->append(*allow);
     // A command's ask (docs/design/access.md, board B): this command and every later one in the session, in memory only.
-    if (ApprovalRules::is_command(request.tool)) {
+    if (command) {
         auto* session_wide = Gtk::make_managed<Gtk::Button>(access_tools::kAllowAllCommands);
         session_wide->signal_clicked().connect([this] { controller_.allow_commands_this_session(); });
         buttons->append(*session_wide);
     }
-    buttons->append(*always);
+    if (always) buttons->append(*always);
     buttons->append(*spacer);
     buttons->append(*decline);
     card->append(*buttons);
@@ -2527,11 +2490,15 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
     heading->set_wrap(true);
     heading->add_css_class("heading");
     card->append(*heading);
-    auto* title = text_label(utf8_prefix(asked.title, 600));
-    title->add_css_class("monospace");
-    card->append(*title);
+    if (saved_rules::is_command(asked.tool) && asked.choices.empty()) {
+        card->append(*command_box(asked.title));
+    } else {
+        auto* title = text_label(visible::text(visible::part(asked.title, 600)));
+        title->add_css_class("monospace");
+        card->append(*title);
+    }
     if (!asked.detail.empty()) {
-        auto* detail = dim_label(utf8_prefix(asked.detail, 600));
+        auto* detail = dim_label(visible::text(visible::part(asked.detail, 600)));
         detail->set_wrap(true);
         detail->set_xalign(0);
         detail->add_css_class("caption");

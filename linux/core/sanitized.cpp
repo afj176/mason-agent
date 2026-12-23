@@ -172,6 +172,7 @@ private:
         made.subject = clean(from.subject);
         made.state = from.state;
         made.result = clean(from.result);
+        made.rule = clean(from.rule);
         if (const std::optional<helpers::Card> helper = helpers::Card::from_text(from.helper)) {
             helpers::Card card = *helper;
             card.task = clean(card.task);

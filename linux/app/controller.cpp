@@ -26,6 +26,7 @@
 #include "updates.hpp"
 #include "step_out.hpp"
 #include "session_lock.hpp"
+#include "visible.hpp"
 
 #include <gio/gio.h>
 #include <fstream>
@@ -864,7 +865,7 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
     const auto found = std::find_if(current->milestones.begin(), current->milestones.end(), [&](const Milestone& item) { return item.id == id; });
     if (found == current->milestones.end()) return;
     const bool automatic = current->permission == Permission::Auto;
-    const bool allowed = auto_or_full(current->permission) || ApprovalRules(store_->home(), current->workspace).allows("run_workflow", "workflow " + found->workflow);
+    const bool allowed = auto_or_full(current->permission) || ApprovalRules(store_->home(), current->listed_under()).allows("run_workflow", "workflow " + found->workflow);
     if (plan_thread_.joinable()) plan_thread_.join();
     milestone_busy = id;
     plan_cancel_ = make_cancel();
@@ -1309,7 +1310,7 @@ bool Controller::begin(const message_box::Outgoing& message) {
                         approval = request;
                         // Stop came before the question could be shown: the answer is no.
                         if (cancel->load()) answer(false);
-                        else notification.emit("Mason needs your approval", request.title);
+                        else notification.emit("Mason needs your approval", visible::line(request.title));
                     });
                     std::unique_lock<std::mutex> guard(approval_lock_);
                     approval_answered_.wait(guard, [&] { return approval_answer_.has_value(); });
@@ -1434,23 +1435,20 @@ void Controller::ask_commands_again() {
     changed.emit();
 }
 
-void Controller::answer(bool allow, const std::string& always_prefix) {
-    if (!approval) return;
-    if (allow && !always_prefix.empty() && store_) {
-        // The rule is for the project of the session that asked, which need not be the one in view.
-        const Session* current = nullptr;
-        for (const Session& item : sessions_) {
-            if (item.id == running_session) current = &item;
-        }
-        if (!current) current = session();
-        if (current) {
-            try {
-                ApprovalRules(store_->home(), current->workspace).add(approval->tool, always_prefix);
-            } catch (const std::exception& error) {
-                notice.emit(error.what());
-            }
-        }
+void Controller::allow_always(const std::string& typed) {
+    if (!approval || !store_) return;
+    // The session that asked need not be the one in view.
+    const Session* current = nullptr;
+    for (const Session& item : sessions_) {
+        if (item.id == running_session) current = &item;
     }
+    if (!current) current = session();
+    if (current) ApprovalRules(store_->home(), current->listed_under()).add(approval->files.empty() ? approval->tool : saved_rules::kEdits, typed);
+    answer(true);
+}
+
+void Controller::answer(bool allow) {
+    if (!approval) return;
     approval.reset();
     {
         std::lock_guard<std::mutex> guard(approval_lock_);
@@ -1637,7 +1635,7 @@ bool Controller::begin_chat(const message_box::Outgoing& message) {
             tools.calls_tools = chat::calls_tools(model);
             // A question waits for the user's answer on the card in the conversation; stopping the chat answers no.
             tools.approve = [this, cancel](const ApprovalRequest& request) {
-                post([this, request] { chat_approval = request; changed.emit(); notification.emit("Mason needs your approval", request.title); });
+                post([this, request] { chat_approval = request; changed.emit(); notification.emit("Mason needs your approval", visible::line(request.title)); });
                 std::unique_lock<std::mutex> guard(approval_lock_);
                 approval_answered_.wait(guard, [&] { return chat_answer_.has_value() || is_cancelled(cancel); });
                 const ChatAnswer answer = chat_answer_.value_or(ChatAnswer::No);
@@ -1952,7 +1950,7 @@ void Controller::background_answer(const std::string& id, bool allow, int choice
         if (!state.approval) throw Error("This run is not waiting for your OK.");
         background::decide(id, state.approval->id, allow, store_->home(), choice);
         const bool chosen = choice >= 0 && static_cast<size_t>(choice) < state.approval->choices.size();
-        notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + state.approval->title);
+        notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + visible::line(state.approval->title));
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }

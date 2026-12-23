@@ -96,3 +96,31 @@ static void test_terminal_output() {
     }
     CHECK(wide.size() == 1 && read.find("│ a<U+202E> │ b │") != std::string::npos);
 }
+
+static void test_background_question() {
+    // A background run is answered from the list, so its question is all there: the end of a long command too, and a line
+    // break that would end a comment.
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    const bool made = shell::run("git init -q . && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm start", workspace, false).exit_code == 0;
+    CHECK(made);
+    if (!made) return;
+    const ModelEndpoint endpoint{"http://127.0.0.1:1", "m", ""};
+    const auto bg = [&](const std::string& words) { return background::bg_command(words, workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home); };
+    const std::string first = "echo " + std::string(300, 'a') + " # fine", command = first + "\necho \x1b[2Kthe end";
+    const std::string id = background::start("/bin/true", workspace, "Say it.", endpoint, Permission::ReviewEdits, box.home);
+    ScriptedModel model;
+    model.replies = {call("run_command", {{"command", command}}), say("Then not.")};
+    std::thread worker([&] { background::work(id, box.home, &model); });
+    const auto asked = [&] { return background::status(id, box.home).state == background::kNeedsOk; };
+    for (int i = 0; i < 500 && !asked(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(asked());
+    if (asked()) {
+        CHECK(starts_with(bg(""), "1  Needs your OK · " + first + "␊echo ␛[2Kthe end  ·  Say it.\n"));
+        CHECK(bg("open 1").find("\n" + command + "\n") != std::string::npos);
+        bg("deny 1");
+    } else {
+        background::cancel(id, box.home);
+    }
+    worker.join();
+}

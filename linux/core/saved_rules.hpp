@@ -37,9 +37,9 @@ Reads reads(const std::string& shell);
 /// A command the rules are asked about: its text, how it is read, the folder it runs in and the project. `words` holds
 /// the program and its arguments when no shell reads them.
 struct Command {
-    std::string text;
+    std::string text = "";
     Reads shell = Reads::Unknown;
-    std::string folder, project;
+    std::string folder = "", project = "";
     std::vector<std::string> words = {};
     static Command line(const std::string& text, const std::string& shell, const std::string& project, const std::string& folder);
     static Command program(const std::vector<std::string>& words, const std::string& project, const std::string& folder);
@@ -90,5 +90,10 @@ Rule make(const std::string& tool, bool allow, const std::string& typed, const s
 std::string denied(const Rule& rule);
 /// What the model hears: what the rule names, and not to look for a way around it.
 std::string refusal(const Rule& rule);
+/// Thrown when a rule refuses a command or an edit. Its message is for the model.
+struct Refused : Error {
+    explicit Refused(const Rule& rule) : Error(refusal(rule)), shown(denied(rule)) {}
+    std::string shown;  ///< What the step shows.
+};
 
 }  // namespace mason::saved_rules

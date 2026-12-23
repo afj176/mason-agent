@@ -501,7 +501,8 @@ void LiveView::refresh(Row& row, const live::Item& item) {
                 row.frame_time->set_text(running || seconds > 0 ? live::elapsed(seconds) : "");
             }
             row.label->set_markup(escape(live::tool_label(item.tool, subject, item.activity ? 0 : item.lines, running)) +
-                                  (item.state == "denied" ? "  <span alpha=\"60%\">· declined</span>" : item.state == "skipped" ? "  <span alpha=\"60%\">· skipped, repeated</span>" : ""));
+                                  (item.state == "denied" ? "  <span alpha=\"60%\">· " + escape(item.activity && !item.activity->rule.empty() ? item.activity->rule : "declined") + "</span>"
+                                   : item.state == "skipped" ? "  <span alpha=\"60%\">· skipped, repeated</span>" : ""));
             if (item.activity && !running) row.body->set_text(item.activity->result.empty() ? "No output." : utf8_prefix(item.activity->result, 6000));
             if (row.search_note && item.state == "failed" && !row.search_note->get_visible()) {
                 const std::string why = item.activity ? trim(item.activity->result) : "";

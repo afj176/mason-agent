@@ -172,8 +172,11 @@ public:
     live::Waiting waiting_steers;
     /// Runs the follow-ups a stopped or failed request left waiting.
     void run_queued();
-    /// Answers the pending approval. A non-empty prefix also saves an always-allow rule for the project.
-    void answer(bool allow, const std::string& always_prefix = "");
+    /// Answers the pending approval.
+    void answer(bool allow);
+    /// "Always Allow…": keeps the rule for the project of the session that asked, and allows. Throws Error with what is
+    /// wrong with the rule; then the question still waits.
+    void allow_always(const std::string& typed);
     /// "Allow all commands this session" on a command's ask: allows it and every later command of the asking session,
     /// in memory only (docs/design/access.md, board B).
     void allow_commands_this_session();

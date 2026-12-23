@@ -1,6 +1,7 @@
 #include "discover_page.hpp"
 
 #include <cmath>
+#include <utility>
 #ifdef MASON_HAVE_WEBP
 #include <webp/decode.h>
 #endif
@@ -160,7 +161,12 @@ int WrapRow::lay_out(int width, const std::function<void(Gtk::Widget&, int, int,
     int x = 0, y = 0, tall = 0;
     const auto end_line = [&] {
         if (place) {
-            for (const auto& [child, at, wide, high] : line) place(*child, at, y + (tall - high) / 2, wide, high);
+            int left = std::max(0, width - (x - spacing_)), moved = 0;
+            for (const auto& [child, at, wide, high] : line) {
+                const int more = child->get_hexpand() ? std::exchange(left, 0) : 0;
+                place(*child, at + moved, y + (tall - high) / 2, wide + more, high);
+                moved += more;
+            }
         }
         line.clear();
     };

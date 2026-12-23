@@ -212,6 +212,7 @@ json to_json(const Session& session) {
         json item = {{"id", activity.id}, {"tool", activity.tool}, {"subject", activity.subject}, {"state", activity.state}, {"result", activity.result}};
         if (!activity.image.empty()) item["image"] = activity.image;
         if (!activity.helper.empty()) item["helper"] = json::parse(activity.helper, nullptr, false);
+        if (!activity.rule.empty()) item["rule"] = activity.rule;
         activities.push_back(std::move(item));
     }
     json turns = json::array();
@@ -405,6 +406,7 @@ Session session_from_json(const json& value) {
         Activity activity{item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")};
         activity.image = item.value("image", "");
         if (item.contains("helper") && item["helper"].is_object()) activity.helper = item["helper"].dump();
+        if (item.contains("rule") && item["rule"].is_string()) activity.rule = item["rule"].get<std::string>();
         session.activities.push_back(std::move(activity));
     }
     for (const json& item : value.value("turns", json::array())) {

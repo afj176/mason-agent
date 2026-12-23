@@ -48,6 +48,8 @@ struct Activity {
     std::string image = "";
     /// For delegate_task: the helper's card as JSON (helpers::Card), updated while the helper works.
     std::string helper = "";
+    /// For a denied step a saved rule refused: "Denied by project rule · git push".
+    std::string rule = "";
 };
 
 /// Something Mason caught and dealt with during a run: a repaired reply, a stopped loop, a corrected path.
