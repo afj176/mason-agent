@@ -45,9 +45,8 @@ public static class CodeHooks
             // The event arrives on stdin from a file; the project folder is named the way Claude Code names it.
             var script = "set \"MASON_PROJECT_DIR=" + folder + "\"&& set \"CLAUDE_PROJECT_DIR=" + folder + "\"&& (" + command + ") < \"" + events + "\"";
             var ran = await CodeCommand.Run(cmd, ["/d", "/s", "/c", script], folder, ct, timeout: TimeSpan.FromSeconds(seconds));
-            return (ran.ExitCode, ran.Output);
+            return ran.TimedOut ? null : (ran.ExitCode, ran.Output);
         }
-        catch (TimeoutException) { return null; }
         finally { try { File.Delete(events); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 

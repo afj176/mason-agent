@@ -48,7 +48,8 @@ public sealed partial class CodeEngine
                 live.Compare = result; CodeDesign.RaiseLive(scope.Root);
                 if (result.Diffs.Count > 0) return result.Check();
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or ArgumentException or Microsoft.Playwright.PlaywrightException or TimeoutException or UnauthorizedAccessException or InvalidDataException)
+            // The comparison is Mason's own look at the page: without one, the run ends as it would have.
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
             { diagnostic?.Invoke(e); }
         }
         return null;
@@ -108,9 +109,9 @@ public sealed partial class CodeEngine
                     if (File.Exists(scope.Resolve(one.File))) done = one.File;
                     design.Variant(new(frame, one.File, one.Activity.Id, done != null ? "done" : "failed"));
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
-                    one.Activity.State = "Failed"; one.Activity.Result = e.Message;
+                    one.Activity.State = "Failed"; one.Activity.Result = CodeToolFailure.Words(e);
                     design.Variant(new(frame, one.File, one.Activity.Id, "failed"));
                 }
                 CodeDesign.Raise(session.Workspace, [one.File]);

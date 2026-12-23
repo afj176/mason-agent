@@ -6,7 +6,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Mason.Code;
 
-public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncated);
+public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncated)
+{
+    /// <summary>docs/design/review-fixes.md §7: Mason stopped the command at its time limit. Output is what it printed until then.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool TimedOut { get; init; }
+}
 
 /// <summary>Noninteractive Windows commands, assigned to a kill-on-close job before the first instruction runs.</summary>
 public static class CodeCommand
@@ -74,8 +79,8 @@ public static class CodeCommand
         return null;
     }
     /// <summary>Runs a command with the user's account and environment (Windows has no command sandbox since 2026-12-10):
-    /// stdin is NUL or the terminal, stdout and stderr go to a bounded log, the whole tree ends with the job on timeout,
-    /// cancellation or exit.</summary>
+    /// stdin is NUL or the terminal, stdout and stderr go to a log of which the ends are kept, the whole tree ends with the
+    /// job on timeout, cancellation or exit. A command stopped at its time limit gives back what it printed.</summary>
     public static async Task<CodeCommandResult> Run(string executable, IReadOnlyList<string> arguments, string directory, CancellationToken cancellation,
         TimeSpan? timeout=null,Action<Func<string>>? observeLog=null,Action<Func<int,bool>>? observeOwner=null,CodeTerminalInput? terminal=null)
     {
@@ -97,7 +102,8 @@ public static class CodeCommand
                 try{
                     long size=RandomAccess.GetLength(live);
                     var bytes=new byte[(int)Math.Min(size,8000)];
-                    return Encoding.UTF8.GetString(bytes,0,RandomAccess.Read(live,bytes,size-bytes.Length));
+                    int read=RandomAccess.Read(live,bytes,size-bytes.Length);
+                    return CodeCommandOutput.Text(bytes.AsSpan(0,read),CodeCommandOutput.Cut.End|(size>bytes.Length?CodeCommandOutput.Cut.Start:0));
                 }catch(ObjectDisposedException){return "";}
             });
             using var input = CreateFile("NUL", 0x80000000, 3, ref security, 3, 0x80, IntPtr.Zero);
@@ -132,7 +138,7 @@ public static class CodeCommand
             finally { CloseHandle(info.Thread); }
             var duration=timeout??TimeSpan.FromSeconds(120);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation); deadline.CancelAfter(duration);
-            bool truncated = false; uint nativeExit = 0;
+            string stopped = ""; bool timedOut = false; uint nativeExit = 0; long freed = 0;
             try
             {
                 while (true)
@@ -140,16 +146,17 @@ public static class CodeCommand
                     var wait = WaitForSingleObject(nativeProcess, 0);
                     if (wait == uint.MaxValue) throw new Win32Exception();
                     if (wait == 0) { if (!GetExitCodeProcess(nativeProcess, out nativeExit)) throw new Win32Exception(); break; }
-                    if (new FileInfo(log).Length > 256 * 1024) { truncated = true; job.Dispose(); break; }
+                    if (!CodeCommandOutput.Free(output, ref freed)) { stopped = "\n[Stopped: the command printed more than 1 GiB.]"; break; }
                     await Task.Delay(100, deadline.Token);
                 }
             }
-            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { throw new TimeoutException($"Command exceeded {duration.TotalSeconds:0} seconds and its owned process tree was stopped."); }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { timedOut = true; stopped = $"\n[Stopped: the command exceeded {duration.TotalSeconds:0} seconds.]"; }
             // Close the job before reading so still-running descendants cannot continue writing to the log.
-            var exit = truncated ? -1 : unchecked((int)nativeExit);job.Dispose();
+            var exit = stopped.Length > 0 ? -1 : unchecked((int)nativeExit);job.Dispose();
+            for (int wait = 0; stopped.Length > 0 && wait < 40 && WaitForSingleObject(nativeProcess, 0) != 0; wait++) await Task.Delay(50, cancellation);
             using var read = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var (text, clipped) = await ReadHeadAndTail(read, cancellation);
-            return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated);
+            return new(exit, text + stopped, clipped) { TimedOut = timedOut };
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
     }
@@ -200,21 +207,15 @@ public static class CodeCommand
         var head = await Bytes(0, (int)Math.Min(length, 2L * OutputEnd));
         bool bom = head.Length >= 2 && head[0] == 255 && head[1] == 254;
         bool utf16 = bom || head.Length >= 8 && Enumerable.Range(0, Math.Min(head.Length / 2, 30)).Count(i => head[i * 2 + 1] == 0) * 2 > Math.Min(head.Length / 2, 30);
-        string Decode(byte[] bytes, int skip = 0) => utf16 ? Encoding.Unicode.GetString(bytes, skip, (bytes.Length - skip) & ~1) : Encoding.UTF8.GetString(bytes, skip, bytes.Length - skip);
+        string Decode(byte[] bytes, int skip = 0, CodeCommandOutput.Cut cut = 0) => utf16 ? Encoding.Unicode.GetString(bytes, skip, (bytes.Length - skip) & ~1) : CodeCommandOutput.Text(bytes.AsSpan(skip), cut);
         if (length <= 2L * OutputEnd) return (Decode(head, bom ? 2 : 0), false);
         head = head[..OutputEnd];
         long tailStart = length - OutputEnd;
         if (utf16 && (tailStart & 1) != 0) tailStart++;
         var tail = await Bytes(tailStart, (int)(length - tailStart));
         long omitted = tailStart - OutputEnd;
-        var text = Decode(head, bom ? 2 : 0);
-        var end = Decode(tail);
-        if (!utf16)
-        {
-            // Cut at line or character boundaries so neither end starts or stops inside a UTF-8 sequence.
-            text = text.TrimEnd('�');
-            end = end.TrimStart('�');
-        }
+        var text = Decode(head, bom ? 2 : 0, CodeCommandOutput.Cut.End);
+        var end = Decode(tail, 0, CodeCommandOutput.Cut.Start);
         return (text + $"\n[… {Math.Max(1, (omitted + 512) / 1024):N0} KiB omitted …]\n" + end, true);
     }
     [DllImport("kernel32.dll",SetLastError=true)]

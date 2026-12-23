@@ -123,6 +123,8 @@ public static partial class CodeScenes
             {
                 // A command that could not run keeps its runtime failure and shows no exit code.
                 if (root.TryGetProperty("Failure", out var failure) && failure.ValueKind == JsonValueKind.Object) exit = null;
+                // Nor does one Mason stopped at its time limit; its output says so.
+                else if (root.TryGetProperty("TimedOut", out var over) && over.ValueKind == JsonValueKind.True) exit = null;
                 else if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
                 if (root.TryGetProperty("Truncated", out var clipped) && clipped.ValueKind is JsonValueKind.True) truncated = true;
                 output = CodeActivityText.Result(activity);

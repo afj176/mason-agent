@@ -171,7 +171,10 @@ internal static class CodeIsolatedBrowser
         string observed;
         try { observed=await act(page,ct); }
         catch(Exception) when(scriptErrors==null && !ct.IsCancellationRequested && scriptFailure!=null) { throw new InvalidDataException(scriptFailure); }
-        if (page.Url != url && (!Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin)) throw new InvalidDataException("The page navigated away from the project.");
+        const string left = "The page navigated away from the project.";
+        bool away = page.Url != url && (!Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin);
+        if (away && scriptErrors == null) throw new InvalidDataException(left);
+        if (away) scriptErrors!.Add(left);
         if(scriptErrors!=null){
             scriptErrors.AddRange(allScript.Distinct().Take(20));
             scriptErrors.AddRange(errors.Where(e=>allScript.IsEmpty || !e.StartsWith("JavaScript error",StringComparison.Ordinal)));

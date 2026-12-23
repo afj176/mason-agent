@@ -164,7 +164,7 @@ public static class CodeMilestones
             if (!allowWorkflow) throw new UnauthorizedAccessException("Select Auto to run the project workflow.");
             await using var services = new CodeRunServices(workspace, token, []);
             var result = await services.Workflow(item.Workflow, token);
-            if (result.ExitCode != 0 || result.Truncated) throw new InvalidOperationException($"Workflow {item.Workflow} exited {result.ExitCode}. {result.Output[..Math.Min(result.Output.Length, 1800)]}");
+            if (result.ExitCode != 0) throw new InvalidOperationException($"Workflow {item.Workflow} exited {result.ExitCode}. {result.Output[..Math.Min(result.Output.Length, 1800)]}");
             detail = $"{item.Workflow} · exit 0\n" + result.Output[..Math.Min(result.Output.Length, 2000)];
         }
         else if (detail.Length is < 1 or > 2000) throw new ArgumentException("Record what you observed in 1–2,000 characters.");

@@ -71,7 +71,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
             var result=await job.Task;
             if(result.ExitCode==0)unverified.Remove(job.Key);
             else unverified[job.Key]="Command failed";
-            return new(JsonSerializer.Serialize(new{id,state="Exited",result.ExitCode,result.Output,result.Truncated}),Failed:result.ExitCode!=0);
+            return new(JsonSerializer.Serialize(new{id,state=result.TimedOut?"Stopped":"Exited",result.ExitCode,result.Output,result.Truncated}),Failed:result.ExitCode!=0);
         }catch(OperationCanceledException)when(stop&&!ct.IsCancellationRequested){if(unverified.GetValueOrDefault(job.Key)=="Outcome pending")unverified.Remove(job.Key);return new(JsonSerializer.Serialize(new{id,state="Stopped"}));}
     }
     public bool NeedsCollection=>jobs.Values.Any(j=>!j.Collected);
@@ -109,10 +109,12 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         };
         Enabled.UnionWith(tools);
     }
+    /// <summary>How long a workflow may run; checks make it short.</summary>
+    internal static TimeSpan WorkflowLimit {get;set;}=TimeSpan.FromSeconds(CodeCommand.DefaultTimeoutSeconds);
     public Task<CodeCommandResult> Workflow(string name,CancellationToken ct)
     {
         if(!Workflows.Workflows.TryGetValue(name,out var flow))throw new ArgumentException("Unknown project workflow.");
-        return CodeCommand.Run(CodeCommand.ResolveExecutable(flow.Executable,scope.Root),flow.Arguments,scope.Resolve(flow.Directory,true),ct);
+        return CodeCommand.Run(CodeCommand.ResolveExecutable(flow.Executable,scope.Root),flow.Arguments,scope.Resolve(flow.Directory,true),ct,WorkflowLimit);
     }
     public async ValueTask DisposeAsync()
     {

@@ -69,7 +69,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     async Task<bool> CanLook(CodeSession session, CancellationToken ct)
     {
         if (model is not ICodeImageReader reader) return false;
-        if (await reader.ReadsImages(ct)) return true;
+        // A server that does not say reads none for now: what the tool found is still its result.
+        try { if (await reader.ReadsImages(ct)) return true; }
+        catch (HttpRequestException) { return false; }
         if (OfferImages is not { } offer || Unattended || session.EditScope != null || session.AskedForImages) return false;
         session.AskedForImages = true;
         var (state, detail) = (session.State, session.Detail);
@@ -828,20 +830,22 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         CodePanels.Open(session, tab, user: false);
                     }
                 }
-                catch (OperationCanceledException) { activity.State = "Interrupted"; activity.Result = "Operation cancelled. Inspect workspace changes before retrying."; Save(); throw; }
-                catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or InvalidOperationException or FormatException or KeyNotFoundException or JsonException or System.ComponentModel.Win32Exception)
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { activity.State = "Interrupted"; activity.Result = "Operation cancelled. Inspect workspace changes before retrying."; Save(); throw; }
+                // docs/design/review-fixes.md §7: whatever else went wrong is this call's result, and the run goes on.
+                catch (Exception error)
                 {
+                    if (!CodeToolFailure.Known(error)) try { diagnostic?.Invoke(error); } catch { /* Diagnostics cannot suppress the failure receipt. */ }
                     if (activity.Authorization == "Declined") declined.Add(action);
-                    invalidPath = error is CodeWorkspacePathException or CodeWorkspaceDirectoryException;
+                    invalidPath = error is CodeWorkspacePathException;
                     if (error is CodeSnippetMismatchException or CodeStaleEditException)
                         Caught(CodeCaught.StaleEdit, activity.Id, error is CodeStaleEditException ? "The file changed on disk since the model saw it; Mason sent the current text back." : "The text to replace did not match the file; Mason sent the closest lines back.");
                     else if (error is CodeRepeatException) Caught(CodeCaught.Loop, activity.Id, "Skipped a repeated " + action.Tool.Replace('_', ' ') + " that kept returning the same result.");
                     else if (error.Message == CodeProtocol.EscapedTwiceMessage) Caught(CodeCaught.EscapedWrite, activity.Id, "Refused to write text whose line breaks were escaped twice.");
                     else if (invalidPath) Caught(CodeCaught.PathFix, activity.Id, "Rejected a path outside the project and told the model to use a workspace-relative one.");
                     activity.State = error is UnauthorizedAccessException ? "Denied" : error is CodeRepeatException ? "Skipped" : "Failed";
-                    activity.Result = invalidPath
+                    activity.Result = invalidPath || error is CodeWorkspaceDirectoryException
                         ? error.Message + " The selected workspace root is '.'. Correct the argument using a workspace-relative path. For a new root-level file, use its filename directly."
-                        : error.Message;
+                        : CodeToolFailure.Words(error);
                     result = new(activity.Result);
                 }
                 bool successfulRead = activity.State == "Completed" && action.Tool is ("read_file" or "open_file" or "list_files" or "search_text" or "search_files" or "search_next" or "read_lines");
@@ -950,10 +954,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             session.Detail = $"Mason paused this request at its {stepLimit}-step limit. Completed edits and receipts are kept.";
             Save();
         }
-        catch (OperationCanceledException) { session.LiveMessage = ""; session.State = "Stopped";
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { session.LiveMessage = ""; session.State = "Stopped";
             endCode = callerCancellation.IsCancellationRequested ? CodeRunEnding.Stopped : CodeRunEnding.TimeLimit;
             session.Detail = callerCancellation.IsCancellationRequested?"Stopped · completed edits are retained. Pending operations will not be replayed.":$"Mason paused this request at its {TimeLimitWords()} time limit. Completed edits and receipts are kept."; Save(); }
-        catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error.Message; if (error is HttpRequestException) endCode ??= CodeRunEnding.ModelUnavailable; Save(); }
+        catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error is OperationCanceledException ? CodeToolFailure.TookTooLong : error.Message; if (error is HttpRequestException) endCode ??= CodeRunEnding.ModelUnavailable; Save(); }
         finally
         {
             CancelChecks();
@@ -990,7 +994,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         {
             if (session.Mode != "build" || session.EditScope != null || session.Permission < CodePermission.Auto) return null;
             try { await RunHooks(phase); return null; }
-            catch (Exception e) when (e is not OperationCanceledException) { return e.Message; }
+            catch (Exception e) when (e is not OperationCanceledException || !cancellation.IsCancellationRequested) { return CodeToolFailure.Words(e); }
         }
         async Task RunHooks(string phase)
         {
@@ -1004,7 +1008,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Activities.Add(hook);Save();
                 try{
                     var run=await services.Workflow(name,cancellation);hook.Result=JsonSerializer.Serialize(run);hook.ExitCode=run.ExitCode;
-                    if(run.ExitCode!=0||run.Truncated)throw new InvalidOperationException("Workflow hook "+name+" failed. "+run.Output);
+                    if(run.ExitCode!=0)throw new InvalidOperationException("Workflow hook "+name+" failed. "+run.Output);
                     hook.State="Completed";
                 }catch(Exception e){hook.State="Failed";hook.Result=e.Message;throw;}finally{Save();}
             }
@@ -1456,7 +1460,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var said = JsonSerializer.Serialize(command);
                 var text = new System.Text.StringBuilder("exit " + command.ExitCode + "\n" + command.Output);
                 if (command.Truncated) text.Append("\n[Output clipped.]");
-                return new(said) { ModelContent = text.ToString(), ExitCode = command.ExitCode };
+                // A command Mason stopped at its time limit did not finish: a failed step, with what it printed so far.
+                return new(said, Failed: command.TimedOut) { ModelContent = text.ToString(), ExitCode = command.TimedOut ? null : command.ExitCode };
                 static string Deadline(TimeSpan timeout) => timeout.TotalSeconds % 60 == 0 && timeout.TotalSeconds >= 60
                     ? (timeout.TotalMinutes == 1 ? "1 minute" : timeout.TotalMinutes.ToString("0") + " minutes")
                     : timeout.TotalSeconds.ToString("0") + " seconds";

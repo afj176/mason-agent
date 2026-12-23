@@ -15,7 +15,14 @@ public static class CodeComputerUse
     // The DOM is observed inside a disposable offline Edge context.
     // Element handles bind actions to the observed node, even when page scripts reorder controls.
     const string Controls="button:visible, a[href]:visible, input:not([type=password]):not([type=hidden]):not([type=file]):visible, select:visible, textarea:visible, [role=button]:visible";
+    /// <summary>A page a click has just replaced is looked at once it is there (docs/design/review-fixes.md §7).</summary>
     static async Task<(ComputerObservation Observation,IElementHandle[] Handles)> Observe(IPage page)
+    {
+        for(int attempt=0;;attempt++)
+            try{return await Look(page);}
+            catch(PlaywrightException error) when(attempt<2 && CodeToolFailure.Moved(error)){await CodePageCheck.Settle(page);}
+    }
+    static async Task<(ComputerObservation Observation,IElementHandle[] Handles)> Look(IPage page)
     {
         var handles=(await page.Locator(Controls).ElementHandlesAsync()).Take(64).ToArray();
         var selectors=new List<string>();
@@ -41,11 +48,11 @@ public static class CodeComputerUse
         return(new ComputerObservation(Clip(await body.InnerTextAsync(),4500),Clip(await body.AriaSnapshotAsync(),5000)+"\nVisible elements\n"+Clip(outputs,2500),[..selectors]),handles);
     }
 
-    public static Task<string> Run(CodeWorkspace workspace,string path,string task,ICodeBrowserOperator model,string artifacts,CancellationToken ct,CodePreviewServer? live=null)
+    public static async Task<string> Run(CodeWorkspace workspace,string path,string task,ICodeBrowserOperator model,string artifacts,CancellationToken ct,CodePreviewServer? live=null)
     {
         if(string.IsNullOrWhiteSpace(task)||task.Length>2400)throw new ArgumentException("Provide a bounded browser task.");
         var trace=new List<string>();
-        return CodeIsolatedBrowser.Interact(workspace,path,async(page,token)=>{
+        try{return await CodeIsolatedBrowser.Interact(workspace,path,async(page,token)=>{
             Directory.CreateDirectory(artifacts);
             var explicitOutcome=System.Text.RegularExpressions.Regex.Match(task,@"(?i)\b(?:after observing|until you see|after you see)\s+(.+?)[.!]?\s*$");
             string? previousState=null;ComputerAction? previousAction=null;
@@ -91,6 +98,7 @@ public static class CodeComputerUse
                 }finally{foreach(var handle in handles)await handle.DisposeAsync();}
             }
             throw new InvalidDataException("Computer-use action budget reached before completion.");
-        },ct,live);
+        },ct,live);}
+        catch(Exception error) when(trace.Count>0 && !ct.IsCancellationRequested){throw new InvalidDataException(CodeToolFailure.Words(error)+" Done until then: "+string.Join("; ",trace)+".",error);}
     }
 }

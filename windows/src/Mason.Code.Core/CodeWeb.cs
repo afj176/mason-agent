@@ -14,7 +14,7 @@ public sealed record CodeWebReceipt(string Host, string Outcome);
 /// name is resolved here, every address must pass <see cref="CodeNetworkPolicy.Public"/>, and the connection is made to
 /// one of those vetted addresses, so a DNS answer that changes afterwards cannot reach this computer or the local
 /// network. Each new host is put to <c>allow</c> first, and again for every redirect to a different host. GET only, no
-/// cookies, credentials or Referer, 20 seconds, at most 2 MB read.
+/// cookies, credentials or Referer, 20 seconds (not counting the time a question waits), at most 2 MB read.
 /// </summary>
 public sealed partial class CodeWeb
 {
@@ -28,15 +28,18 @@ public sealed partial class CodeWeb
     readonly Func<string, CancellationToken, Task<bool>> allow;
     readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send;
     readonly Func<string, CancellationToken, Task<IPAddress[]>> resolve;
+    readonly TimeSpan limit;
     readonly List<CodeWebReceipt> receipts = [];
     public IReadOnlyList<CodeWebReceipt> Receipts { get { lock (receipts) return receipts.ToArray(); } }
 
     /// <param name="allow">Asked once per host before anything is sent to it; false denies.</param>
     /// <param name="send">Tests only: answers a request without the network.</param>
     /// <param name="resolve">Tests only: looks a name up without DNS.</param>
+    /// <param name="limit">Tests only: how long a page may take.</param>
     public CodeWeb(Func<string, CancellationToken, Task<bool>> allow, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null,
-        Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null)
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, TimeSpan? limit = null)
     {
+        this.limit = limit ?? Timeout;
         this.allow = allow; this.send = send; this.resolve = resolve ?? ((host, ct) => Dns.GetHostAddressesAsync(host, ct));
     }
 
@@ -70,16 +73,20 @@ public sealed partial class CodeWeb
     /// <summary>Follows up to five redirects, asking again whenever the host changes, and returns the final page.</summary>
     public async Task<(Uri Final, string MediaType, string Body, long Bytes)> Get(Uri start, CancellationToken ct)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(Timeout);
+        // docs/design/review-fixes.md §7: the clock stands still while a host is being asked about.
+        var clock = new System.Diagnostics.Stopwatch();
         var uri = start; string? allowedHost = null;
         for (int hop = 0; ; hop++)
         {
             var host = CodeNetworkPolicy.Host(uri.IdnHost, uri.Port);
             if (host != allowedHost)
             {
+                clock.Stop();
                 if (!await allow(host, ct)) { Record(host, "denied"); throw new UnauthorizedAccessException("The user did not allow reading " + host + ". Do not ask for it again in this request."); }
                 allowedHost = host;
             }
+            clock.Start();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(clock.Elapsed < limit ? limit - clock.Elapsed : TimeSpan.Zero);
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, uri);
@@ -108,7 +115,7 @@ public sealed partial class CodeWeb
                 Record(host, "allowed · " + Size(bytes.Length));
                 return (uri, media, text, bytes.Length);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { Record(host, "timed out"); throw new TimeoutException(uri.AbsoluteUri + " did not answer within 20 seconds."); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { Record(host, "timed out"); throw new TimeoutException(uri.AbsoluteUri + $" did not answer within {limit.TotalSeconds:0} seconds."); }
             catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
             {
                 Record(host, "error: " + e.Message);

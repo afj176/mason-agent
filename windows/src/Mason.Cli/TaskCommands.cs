@@ -54,8 +54,8 @@ internal static class TaskCommands
             var spec=tasks.Spec(task);
             if(spec.Terminal!=null){
                 worker.Phase("Running","Terminal · "+spec.Terminal.Executable);
-                var result=await tasks.Terminal(task,spec,stop.Token);worker.Phase(result.ExitCode==0 && !result.Truncated?"Completed":"Failed","Terminal exit "+result.ExitCode);
-                return result.ExitCode==0 && !result.Truncated?0:2;
+                var result=await tasks.Terminal(task,spec,stop.Token);worker.Phase(result.ExitCode==0?"Completed":"Failed",result.TimedOut?"The terminal was stopped after 30 minutes.":"Terminal exit "+result.ExitCode);
+                return result.ExitCode==0?0:2;
             }
             var options=spec.Models;
             tasks.ForgetKeys(spec);
