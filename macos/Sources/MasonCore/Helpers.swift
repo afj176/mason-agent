@@ -234,9 +234,9 @@ extension Agent {
         helper.reasoning = session.reasoning
         helper.automaticCompaction = session.automaticCompaction
         await child.run(&helper, request: brief)
-        try Task.checkCancellation()
 
-        // What the helper changed is part of this request: it shows, is checked and can be undone with it.
+        // What the helper changed is part of this request: it shows, is checked and can be undone with it, also when the
+        // user stopped the run while the helper worked (docs/design/review-fixes.md §25).
         let turn = session.turns.count - 1
         var changed: [[String: Any]] = []
         for change in helper.turns.last?.changes ?? [] {
@@ -262,6 +262,7 @@ extension Agent {
         let trace = progress.change {
             $0.running = false; $0.done = done; $0.summary = summary; $0.stoppedBecause = reason; $0.checks = checks
         }
+        if Task.isCancelled { return (.failed, "Stopped by the user.", trace) }
         var report: [String: Any] = [
             "done": done, "summary": summary, "files_changed": changed,
             "checks": checks.map { ["what": $0.what, "passed": $0.passed] as [String: Any] },
