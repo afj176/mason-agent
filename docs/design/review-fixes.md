@@ -278,7 +278,8 @@ open. When loading fails or is cancelled, the text goes back to that session's b
   running or that the user picked in settings. Failing to remove one is not an error.
 - llama-server's saved prompts get a limit: an eighth of the computer's memory, at most 8 GB, in steps of 256 MB
   (`--cache-ram`), when the build knows the option and the user's own arguments don't name it. For a model that uses
-  system or shared memory, the fit leaves that much free.
+  system or shared memory, the size Mason suggests leaves that much free when it can. The model comes first: whether a
+  size fits is judged without the saved prompts, and the server gets what is left beside the model, at least 256 MB.
 
 ## 22. What a terminal shows
 

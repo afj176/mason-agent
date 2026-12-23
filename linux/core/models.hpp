@@ -129,11 +129,13 @@ Release latest(const CancelToken& cancel = nullptr, bool vulkan = false, int bey
 /// Throws when a build that is too old for a model here is the newest there is.
 void require_newer(const Release& release, int beyond);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
-/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept. `bytes` hears how
-/// much of the download is here.
+/// name when the build's folder is in use) and returns the llama-server path. The other builds stay until this one has
+/// answered. `bytes` hears how much of the download is here.
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr, const std::function<void(int64_t, int64_t)>& bytes = nullptr);
-/// Removes managed builds older than `kept` that no running process uses, once the new build has served a reply.
-void prune_older(const std::string& kept);
+/// Once a build Mason installed has served a reply, the ones it replaces go (docs/design/review-fixes.md §21): never a newer
+/// one, the one chosen in settings, one a running process uses, a link, or anything else in that folder. One that can't go
+/// now is left for the next time.
+void prune_older(const std::string& answered);
 
 /// The architectures a llama.cpp build can load, read from the bytes of its libllama (or llama-server when it is
 /// linked in one piece): every architecture name llama.cpp knows is stored there as text.
@@ -260,6 +262,8 @@ public:
     ModelServer& operator=(const ModelServer&) = delete;
     bool running() const;
     void stop();
+    /// Waits until the servers that were stopped have ended, a few seconds at most: what they held is free again then.
+    static void wait_for_stopped(const CancelToken& cancel = nullptr);
 
     LocalModel model;
     ModelEndpoint endpoint;
@@ -277,7 +281,8 @@ public:
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader);
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader,
+                                                      const std::vector<std::string>& prompts);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;

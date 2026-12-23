@@ -8,7 +8,9 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
+#include <utility>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -21,6 +23,7 @@
 #include "engine_devices.hpp"
 #include "model_card.hpp"
 #include "model_memory.hpp"
+#include "saved_prompts.hpp"
 #include "shell.hpp"
 #include "rx.hpp"
 
@@ -773,15 +776,56 @@ std::string install(const Release& release, const std::function<void(const std::
     return server;
 }
 
-void prune_older(const std::string& kept) {
-    const int build = build_of(kept);
-    const fs::path keep = build_folder_of(kept);
-    if (build == 0) return;
-    for (const fs::path& folder : managed_builds()) {
-        if (folder == keep || build_number(folder.filename().string()) >= build || folder_in_use(folder)) continue;
-        std::error_code ignored;
-        fs::remove_all(folder, ignored);
+namespace {
+/// What a build is called while it is removed, so one is there whole or not at all, also when Mason is closed meanwhile.
+constexpr const char* kGoing = ".removing-";
+bool is_link(const fs::path& path) {
+    std::error_code failure;
+    return fs::is_symlink(path, failure);
+}
+}  // namespace
+
+void prune_older(const std::string& answered) {
+    const fs::path root = managed_folder();
+    const int build = build_of(answered);
+    // A link leads to a folder that isn't Mason's own.
+    if (build == 0 || is_link(root) || is_link(root.parent_path())) return;
+    std::error_code failure;
+    // Without its settings Mason doesn't know which build was chosen, so nothing goes.
+    const fs::path settings = data_home() / "preferences.json";
+    if (fs::exists(settings, failure)) {
+        try {
+            if (!json::parse(read_file(settings), nullptr, false).is_object()) return;
+        } catch (const std::exception&) {
+            return;
+        }
     }
+    std::set<fs::path> kept;
+    for (const std::string& runtime : {answered, Preferences::load().runtime, find()}) kept.insert(build_folder_of(runtime).filename());
+    std::vector<fs::path> going;
+    // What was left of an earlier removal.
+    for (fs::directory_iterator it(root, failure), end; !failure && it != end; it.increment(failure)) {
+        const std::string name = it->path().filename().string();
+        const size_t mark = name.find(kGoing);
+        if (mark != std::string::npos && build_number(name.substr(0, mark)) > 0 && !is_link(it->path())) going.push_back(it->path());
+    }
+    for (const fs::path& folder : managed_builds()) {
+        const int number = build_number(folder.filename().string());
+        if (number > build || kept.count(folder.filename()) || is_link(folder) || folder_in_use(folder)) continue;
+        // Another Mason may be unpacking the same release for another chip.
+        if (number == build && server_in(folder).empty()) continue;
+        const fs::path aside = root / (folder.filename().string() + kGoing + new_id().substr(0, 8));
+        std::error_code stays;
+        fs::rename(folder, aside, stays);
+        if (!stays) going.push_back(aside);
+    }
+    if (going.empty()) return;
+    std::thread([going] {
+        for (const fs::path& folder : going) {
+            std::error_code ignored;
+            fs::remove_all(folder, ignored);
+        }
+    }).detach();
 }
 
 // ---- what a build can load ----
@@ -1054,6 +1098,22 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
     }
 }
 
+namespace {
+/// The servers Mason told to stop, by their logs, and until when they are waited for.
+std::vector<std::pair<fs::path, std::chrono::steady_clock::time_point>> stopped_servers;
+std::mutex stopped_lock;
+}  // namespace
+
+void ModelServer::wait_for_stopped(const CancelToken& cancel) {
+    std::unique_lock<std::mutex> guard(stopped_lock);
+    const auto waiting = stopped_servers;
+    guard.unlock();
+    for (const auto& [log, until] : waiting) shell::wait_for_end(log, until, cancel);
+    if (is_cancelled(cancel)) return;
+    guard.lock();
+    std::erase_if(stopped_servers, [&](const auto& server) { return std::find(waiting.begin(), waiting.end(), server) != waiting.end(); });
+}
+
 std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                 const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache) {
     if (!model.startable()) throw Error(model.name + " is not a chat model: " + model.verdict() + ".");
@@ -1065,6 +1125,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::string architecture = header.architecture;
         if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
     }
+    // The engine is asked about it beside the other questions, so it takes no time of its own.
+    auto limited = std::async(std::launch::async, [runtime, python = model.transformers] { return !python && saved_prompts::limited(runtime); });
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
     // when the GPU can be read before and after.
     const std::string key = abilities::key_of_file(model.path);
@@ -1087,9 +1149,10 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
     // The engine is always told which chip: the one the reading chose for this model.
     MemoryReading before = recent_memory(std::chrono::seconds(2));
+    const MemoryProfile profile = read_profile(model);
     {
         const std::optional<ModelRecord> record = records::find(key);
-        before = model_card::room_for({before, {}, {}}, model, read_profile(model), runtime, record ? &*record : nullptr).memory;
+        before = model_card::room_for({before, {}, {}}, model, profile, runtime, record ? &*record : nullptr).memory;
     }
     // An engine that was asked and has no chip to use runs it on the processor whatever was typed, and the start is
     // kept as one.
@@ -1106,8 +1169,19 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::vector<std::string> known = llama::lacks(data_home(), runtime);
         if (std::find(known.begin(), known.end(), model.path) != known.end()) reader_note = off(true);
     }
+    // What the prompts it keeps may take is worked out for every try: the size can be smaller by then.
+    const auto prompts = [&, says = limited.get()](bool reader) {
+        if (!says) return std::vector<std::string>{};
+        wait_for_stopped(cancel);
+        return saved_prompts::arguments(model_card::system_share([&](const model_card::Settings& settings) {
+            MemoryProfile seen = model_card::under(model, profile, settings, runtime, before);
+            if (!reader) seen.workspace_bytes -= std::exchange(seen.projector_bytes, 0);
+            return seen;
+        }, {context, cpu_only, cache}, before));
+    };
     while (!server) try {
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, has_reader && reader_note.empty());
+        const bool reader = has_reader && reader_note.empty();
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, reader, prompts(reader));
     } catch (const Cancelled&) {
         throw;
     } catch (const ReaderFailed& error) {
@@ -1141,6 +1215,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     }
     if (failed_at > 0) server->note = records::stepped_down(server->context, failed_at);
     server->reader_note = reader_note;
+    // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
+    if (!model.transformers) llama::prune_older(runtime);
     forget_memory_reading();
     abilities::register_server(server->endpoint, model.path);
     try {
@@ -1184,7 +1260,7 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                         const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache,
-                                                        const std::string& devices, bool with_reader) {
+                                                        const std::string& devices, bool with_reader, const std::vector<std::string>& prompts) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -1211,6 +1287,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->devices = devices;
     cache.apply(arguments);
     if (with_reader) arguments.insert(arguments.end(), {"--mmproj", model.projector()});
+    arguments.insert(arguments.end(), prompts.begin(), prompts.end());
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
 
@@ -1518,6 +1595,10 @@ bool ModelServer::running() const { return shell::is_running(pid_); }
 void ModelServer::stop() {
     if (pid_ > 0) {
         shell::stop_owned(pid_);
+        {
+            std::lock_guard<std::mutex> guard(stopped_lock);
+            stopped_servers.emplace_back(log, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        }
         forget_memory_reading();  // its memory is free again
     }
     pid_ = 0;

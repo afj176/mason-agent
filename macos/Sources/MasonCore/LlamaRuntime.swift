@@ -213,7 +213,7 @@ public enum LlamaRuntime {
     }
 
     /// A folder name for a release that is not in use: the tag, or the tag with -2, -3… when a build is already there.
-    /// A build already installed is never deleted, so a model it is serving keeps running.
+    /// A build already installed is never replaced in its folder, so a model it is serving keeps running.
     public static func freshFolder(for tag: String, in folder: URL = managedFolder) -> URL {
         var target = folder.appendingPathComponent(tag), count = 2
         while FileManager.default.fileExists(atPath: target.path) { target = folder.appendingPathComponent("\(tag)-\(count)"); count += 1 }
@@ -230,7 +230,8 @@ public enum LlamaRuntime {
     }
 
     /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder and returns
-    /// the llama-server path. Older builds stay where they are. `work` gets each step with how far it is.
+    /// the llama-server path. Older builds stay until this one has served a reply (LlamaBuilds). `work` gets each step with
+    /// how far it is.
     public static func install(_ release: Release, progress: @escaping (String) -> Void, work: @escaping (EngineWork) -> Void = { _ in }) async throws -> String {
         if let path = installed(for: release) { return path }
         try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)

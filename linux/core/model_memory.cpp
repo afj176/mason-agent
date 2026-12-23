@@ -4,6 +4,7 @@
 #include "numbers.hpp"
 #include "planning.hpp"
 #include "rx.hpp"
+#include "saved_prompts.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -450,6 +451,7 @@ MemoryReading MemoryReading::processor() const {
     MemoryReading system{"System memory", system_free_bytes, system_total_bytes, false};
     system.system_free_bytes = system_free_bytes;
     system.system_total_bytes = system_total_bytes;
+    system.prompt_bytes = prompt_bytes;
     return system;
 }
 
@@ -502,10 +504,14 @@ MemoryReading read_memory() {
         std::lock_guard<std::mutex> guard(reading_lock);
         began = reading_age;
     }
+    // What a server that was stopped held is free once it has ended.
+    ModelServer::wait_for_stopped();
     const std::string server = llama::find();
     const SystemGraphics system = devices::read_system();
     const auto engine = devices::ask(server, [&](const std::vector<EngineDevice>& named) { return devices::measured(named, system); });
-    const MemoryReading reading = devices::combine(engine, server.empty() ? "" : llama::backend_of(server), system);
+    MemoryReading reading = devices::combine(engine, server.empty() ? "" : llama::backend_of(server), system);
+    reading.prompt_bytes = saved_prompts::room(server, system.system.total_bytes);
+    for (MemoryReading& card : reading.cards) card.prompt_bytes = reading.prompt_bytes;
     std::lock_guard<std::mutex> guard(reading_lock);
     if (began == reading_age) last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
     return reading;

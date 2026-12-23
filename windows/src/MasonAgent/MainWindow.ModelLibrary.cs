@@ -85,6 +85,14 @@ public sealed partial class MainWindow
     {
         if (libraryReadable) librarySettings = librarySettings.MergeRuntimeSelection(NormalizeRuntimePaths(ModelLibrarySettings.ReadSaved(LibraryFile) ?? DiscoveredSettings()));
     }
+    /// <summary>The build in use is gone: the terminal installed another one, and removed this one when that had answered.</summary>
+    async Task FollowRuntime()
+    {
+        var before = librarySettings.LlamaServer;
+        if (before.Length == 0 || File.Exists(before)) return;
+        try { ReloadRuntimePaths(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return; }
+        if (librarySettings.LlamaServer != before) await RefreshRuntimeFacts();
+    }
     async Task RefreshRuntimeFacts()
     {
         var settings = librarySettings;
@@ -480,7 +488,7 @@ public sealed partial class MainWindow
         if (gpuRead != null || loadedPreview != null) return;
         // Every program it asks has a limit of its own, so a slow engine still gives a reading: the computer's own.
         using var ct = new CancellationTokenSource(); gpuRead = ct;
-        try { var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
+        try { await FollowRuntime(); var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
         catch (OperationCanceledException) { return; }
         finally { gpuRead = null; }
         ModelsChanged?.Invoke();

@@ -1301,6 +1301,8 @@ final class AppModel: ObservableObject {
     func start(_ model: LocalModel, setup chosen: CardSetup? = nil, alongside: Bool = false, waiting: Bool = false, runtime build: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
         guard model.startable else { notice = model.cannotRun ?? model.verdict; return }
+        // The build in use is gone: the terminal installed another one, and removed this one when that had answered.
+        if let path = runtimePath, !FileManager.default.isExecutableFile(atPath: path) { runtimePath = LlamaRuntime.find() }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (build ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
         let busy = waiting ? chatRunning : runWorking
@@ -1439,8 +1441,9 @@ final class AppModel: ObservableObject {
         Task { await refreshModels() }
     }
 
-    /// Installs the newest llama.cpp if needed (older builds stay), then loads `model` on it when given. With a
-    /// model running on the old build, it asks `Reload <model> on b<new>?` instead of reloading by itself.
+    /// Installs the newest llama.cpp if needed (the old build stays until the new one has served a reply), then loads
+    /// `model` on it when given. With a model running on the old build, it asks `Reload <model> on b<new>?` instead of
+    /// reloading by itself.
     func installRuntime(then model: LocalModel? = nil) {
         guard modelBusy == nil else { return }
         modelsPage.engineWork = .finding

@@ -1,5 +1,6 @@
 // Running shell commands for the agent, optionally inside a sandbox.
 #pragma once
+#include <chrono>
 #include "workspace.hpp"
 
 namespace mason {
@@ -82,6 +83,9 @@ void trim_log(const char* path, char* buffer, const LogCap& limits);
 void prune_server_logs(const fs::path& folder, size_t keep = 10);
 bool is_running(int pid);
 void stop_owned(int pid);
+/// Waits until a program that was stopped has ended and given its memory back: it and its watcher hold a lock on its log
+/// for as long as they run. Not longer than `until`.
+void wait_for_end(const fs::path& log, std::chrono::steady_clock::time_point until, const CancelToken& cancel = nullptr);
 
 }  // namespace shell
 }  // namespace mason

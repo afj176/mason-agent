@@ -351,6 +351,13 @@ void prune_server_logs(const fs::path& folder, size_t keep) {
     }
 }
 
+void wait_for_end(const fs::path& log, std::chrono::steady_clock::time_point until, const CancelToken& cancel) {
+    const int fd = open(log.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK && !is_cancelled(cancel) && std::chrono::steady_clock::now() < until) usleep(10'000);
+    close(fd);
+}
+
 namespace {
 /// Closes every descriptor but the standard ones. For a forked child, so it allocates nothing.
 void close_inherited() {

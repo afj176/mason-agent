@@ -48,6 +48,9 @@ struct Loaded {
 /// A loaded model's entry, with what it takes at these settings. `at` gives its profile under settings (`under`).
 Loaded loaded(const std::string& name, const std::string& path, const std::function<MemoryProfile(const Settings&)>& at, const Settings& settings, const MemoryReading& memory,
               const std::string& devices, bool in_use);
+/// What a start takes of the computer's own memory in bytes, to know what is left beside it: all of it on the processor or
+/// on a chip that shares that memory, and on a card with its own what isn't there. Nothing when the file doesn't say.
+std::optional<double> system_share(const std::function<MemoryProfile(const Settings&)>& at, const Settings& settings, const MemoryReading& memory);
 
 /// Where memory stands: everything loaded by Mason, and what other apps hold.
 struct Room {
@@ -160,7 +163,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
           const std::optional<Settings>& running, bool loading, const Room& room, const ModelRecord* record = nullptr, bool gguf = true);
 
 /// "Up to 64K", "Spills at 32K", "Checked when it loads": the lists' fit for a model with these memory needs, in
-/// `memory` (Room::free_for): its best fit (sizes::best_fit) when that sits wholly in the memory.
+/// `memory` (Room::free_for): the most that fits (sizes::most_fit) when that sits wholly in the memory.
 struct Fits {
     std::string text;
     Tone tone = Tone::Muted;

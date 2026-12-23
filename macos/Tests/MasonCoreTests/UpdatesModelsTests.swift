@@ -314,6 +314,7 @@ final class UpdatesModelsTests: XCTestCase {
         import sys, time, json
         from http.server import BaseHTTPRequestHandler, HTTPServer
         args = sys.argv[1:]
+        if "--help" in args: sys.exit(0)
         open("\(seen.path)", "a").write(" ".join(args) + "\\n")
         mode = open("\(mode.path)").read()
         if "--mmproj" in args and mode != "ok":

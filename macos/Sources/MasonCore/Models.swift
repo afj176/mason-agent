@@ -581,7 +581,21 @@ public final class ModelServer {
         #endif
     }
     /// Removing the run file tells the watcher to stop the server; see `start`.
-    public func stop() { ModelServer.stop(endpoint, runFile) }
+    public func stop() {
+        ModelServer.leavingLock.lock()
+        if process.isRunning, !ModelServer.leaving.contains(where: { $0.process === process }) { ModelServer.leaving.append((process, use.bytes)) }
+        ModelServer.leavingLock.unlock()
+        ModelServer.stop(endpoint, runFile)
+    }
+    /// The servers told to stop that haven't ended yet, and what each of them holds.
+    private static let leavingLock = NSLock()
+    private static var leaving: [(process: Process, bytes: Int64)] = []
+    /// What they hold together. It is free in a moment, so a model that takes their place can count on it.
+    static var leavingBytes: Int64 {
+        leavingLock.lock(); defer { leavingLock.unlock() }
+        leaving.removeAll { !$0.process.isRunning }
+        return leaving.reduce(0) { $0 + $1.bytes }
+    }
     static func stop(_ endpoint: ModelEndpoint, _ runFile: URL) {
         StoppedServers.shared.add(endpoint)
         try? FileManager.default.removeItem(at: runFile)
@@ -632,6 +646,8 @@ public final class ModelServer {
             do {
                 let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, reader: readerNote == nil ? reader : nil, stage: stage, progress: progress)
                 server.cache = cache; server.cpuOnly = cpuOnly; server.readerNote = readerNote
+                // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
+                if !model.transformers { Task.detached(priority: .background) { LlamaBuilds.pruneOlder(than: runtime) } }
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
@@ -673,6 +689,8 @@ public final class ModelServer {
             stage(.ready)
             return server
         }
+        // The engine is asked about it beside the other questions, so it takes no time of its own.
+        async let limited = SavedPrompts.limited(runtime)
         // A build that does not know the model's architecture is not started at all.
         try RuntimeGate.require(model, runtime: runtime)
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
@@ -693,8 +711,12 @@ public final class ModelServer {
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         let processor = cpuOnly || MacMemory.read().processor
         // A started model with a companion file reads pictures or sound (run-fixes.md §4).
-        let arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
-            + engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
+        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
+        arguments += engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
+        if await limited {
+            let need = needed(model, runtime: runtime, tokens: tokens, processor: processor, cache: cache, reader: reader != nil)
+            arguments += SavedPrompts.arguments(beside: need)
+        }
         process.arguments = arguments
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
@@ -735,6 +757,17 @@ public final class ModelServer {
         }
         stage(.ready)
         return server
+    }
+
+    /// All a start takes of this Mac's memory, as the Models page counts it. Of a file Mason can't estimate it is the rough
+    /// estimate from its size; nil when the file says nothing.
+    static func needed(_ model: LocalModel, runtime: String, tokens: Int, processor: Bool, cache: CachePlan, reader: Bool) -> Int64? {
+        var profile = ModelMemory.read(model, runtime: runtime)
+        if !reader { profile = profile.withoutProjector }
+        let seen = processor ? profile.onProcessor : cache.configured(profile)
+        if let low = ModelMemory.assess(seen, memory: nil, context: tokens).lowGiB { return Int64(bounded: low * ModelMemory.gib) }
+        guard profile.weightBytes > 0 else { return nil }
+        return PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)
     }
 
     /// llama-server's arguments for a model.

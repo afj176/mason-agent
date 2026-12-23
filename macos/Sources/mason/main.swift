@@ -1717,7 +1717,7 @@ final class CLI: ModelSelection {
         guard let path = try await installRuntime(force: true) else { return }
         Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path))
         if Preferences.load().llamaServer != nil { Term.line(Term.paint(Term.dim, "  Your chosen llama-server stays in use. /models runtime mason switches to this build.")); return }
-        // A model running on the old build is reloaded only when asked; the old build stays installed.
+        // A model running on the old build is reloaded only when asked; the old build stays until the new one has served a reply.
         guard path != oldRuntime, let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
         guard confirm(RuntimeCheck.reloadQuestion(running.model.name, tag: tag)) else { Term.line(Term.paint(Term.dim, "  \(running.model.name) keeps running on the old build until you start it again.")); return }
         if try await start(running.model, context: running.context, cpuOnly: running.cpuOnly, cache: running.cache) == false, let oldRuntime {

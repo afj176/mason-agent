@@ -55,6 +55,8 @@ public struct ModelMemoryProfile: Equatable, Codable {
     public var needs: [String: [Int: Double]] = [:]
     /// Which of `needs` counts for the settings this profile stands for (CachePlan.configured).
     public var needName = "f16"
+    /// A Transformers folder, whose server keeps no prompts; nil for a model llama.cpp runs.
+    public var transformers: Bool? = nil
 
     /// The same model on the processor, for which the engine has its own figures.
     public var onProcessor: ModelMemoryProfile { var other = withoutCopy; other.needName = ModelNeeds.processorName; return other }
@@ -107,11 +109,20 @@ public struct MemoryReading: Equatable {
     public var label: String
     /// The model runs on the processor, so no line speaks of graphics.
     public var processor: Bool
-    public init(freeBytes: Double, totalBytes: Double, label: String, ceilingBytes: Double? = nil, processor: Bool = false) {
+    /// How much of it would go to the prompts llama-server keeps (SavedPrompts), when they get all they may take.
+    public var promptBytes: Double
+    public init(freeBytes: Double, totalBytes: Double, label: String, ceilingBytes: Double? = nil, processor: Bool = false, promptBytes: Double = 0) {
         self.freeBytes = freeBytes; self.totalBytes = totalBytes; self.label = label
-        self.ceilingBytes = ceilingBytes ?? totalBytes; self.processor = processor
+        self.ceilingBytes = ceilingBytes ?? totalBytes; self.processor = processor; self.promptBytes = promptBytes
     }
 
+    /// The same memory with that room left; nil when they need none of it. The server of a Transformers folder keeps none.
+    func leavingPrompts(_ profile: ModelMemoryProfile) -> MemoryReading? {
+        guard promptBytes > 0, profile.transformers != true else { return nil }
+        var other = self
+        other.freeBytes = max(0, freeBytes - promptBytes); other.promptBytes = 0
+        return other
+    }
     public var freeGiB: Double { freeBytes / ModelMemory.gib }
     public var totalGiB: Double { totalBytes / ModelMemory.gib }
     public var ceilingGiB: Double { ceilingBytes / ModelMemory.gib }
@@ -631,6 +642,7 @@ public enum ModelMemory {
     public static func readSafetensors(_ folder: URL) -> ModelMemoryProfile {
         var profile = (try? parseSafetensors(folder)) ?? unknown(unreadable)
         profile.chatTemplate = folderTemplates(folder)
+        profile.transformers = true
         return profile
     }
 

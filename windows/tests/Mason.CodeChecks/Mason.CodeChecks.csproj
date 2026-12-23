@@ -23,9 +23,12 @@
     <Compile Include="../../src/MasonAgent/ModelDiscovery.cs" Link="ModelDiscovery.cs" />
     <Compile Include="../../src/MasonAgent/ModelDownloads.cs" Link="ModelDownloads.cs" />
     <Compile Include="../../src/MasonAgent/DownloadRetry.cs" Link="DownloadRetry.cs" />
+    <Compile Include="../../src/MasonAgent/SavedPrompts.cs" Link="SavedPrompts.cs" />
+    <Compile Include="../../src/MasonAgent/ModelServing.cs" Link="ModelServing.cs" />
     <Compile Include="../../src/MasonAgent/DiskSpace.cs" Link="DiskSpace.cs" />
     <Compile Include="../../src/MasonAgent/ModelAdapters.cs" Link="ModelAdapters.cs" />
     <Compile Include="../../src/MasonAgent/LlamaRuntime.cs" Link="LlamaRuntime.cs" />
+    <Compile Include="../../src/MasonAgent/LlamaBuilds.cs" Link="LlamaBuilds.cs" />
     <Compile Include="../../src/MasonAgent/ModelMemory.cs" Link="ModelMemory.cs" />
     <Compile Include="../../src/MasonAgent/ChatLibrary.cs" Link="ChatLibrary.cs" />
     <Compile Include="../../src/MasonAgent/ChatWorkspace.cs" Link="ChatWorkspace.cs" />

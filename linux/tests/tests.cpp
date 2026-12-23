@@ -53,6 +53,7 @@
 #include "sandbox.hpp"
 #include "models.hpp"
 #include "model_memory.hpp"
+#include "saved_prompts.hpp"
 #include "scenes.hpp"
 #include "catalogue.hpp"
 #include "web.hpp"
@@ -5147,6 +5148,7 @@ args = sys.argv
 if '--list-devices' in args:
     if 'MASON_FAKE_DEVICES' not in os.environ: sys.exit(1)
     print('Available devices:\n' + os.environ['MASON_FAKE_DEVICES'], flush=True); sys.exit(0)
+if '--help' in args: print(os.environ.get('MASON_FAKE_HELP', '-h')); sys.exit(0)
 if 'MASON_FAKE_ARGS' in os.environ: open(os.environ['MASON_FAKE_ARGS'], 'w').write(' '.join(args[1:]))
 port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
@@ -10488,6 +10490,7 @@ static void test_small_model_harness() {
 #include "rules_in_runs_tests.inc"
 #include "visible_tests.inc"
 #include "page_rules_tests.inc"
+#include "saved_prompt_tests.inc"
 #include "llama_build_tests.inc"
 #include "server_key_tests.inc"
 #include "background_command_tests.inc"
@@ -10531,6 +10534,8 @@ int main(int argc, char** argv) {
         {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
         {"downloads that break", test_downloads_that_break},
+        {"saved prompts", test_saved_prompts},
+        {"replaced llama.cpp builds", test_replaced_builds},
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},

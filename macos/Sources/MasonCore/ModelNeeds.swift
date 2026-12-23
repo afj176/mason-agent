@@ -152,7 +152,7 @@ public enum ModelNeeds {
 
     /// The program's output, or nil when it failed, took too long or the task was cancelled. The output goes to a file,
     /// so a talkative engine never fills a pipe nobody reads.
-    private static func run(_ tool: String, _ arguments: [String], timeout: TimeInterval) async -> String? {
+    static func run(_ tool: String, _ arguments: [String], timeout: TimeInterval) async -> String? {
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("mason-needs-" + UUID().uuidString + ".txt")
         guard FileManager.default.createFile(atPath: output.path, contents: nil), let handle = try? FileHandle(forWritingTo: output) else { return nil }
         defer { try? handle.close(); try? FileManager.default.removeItem(at: output) }

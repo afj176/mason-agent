@@ -213,13 +213,16 @@ public static partial class LlamaRuntime
             if (ParseRelease(release) is { } parsed) yield return parsed;
     }
 
+    /// <summary>In the name of a folder a release is being unpacked into.</summary>
+    internal const string Installing = ".partial-";
+
     /// <summary>Downloads, verifies and unpacks a release into Mason's runtime folder. Returns the new llama-server.exe.
     /// <paramref name="part"/> hears how much of all its files has arrived, 0 to 1.</summary>
     public static async Task<string> Install(HttpClient http, LlamaRelease release, string backend, Action<string> progress, CancellationToken ct, Action<double>? part = null)
     {
         var assets = release.For(backend) ?? throw new InvalidOperationException("This release has no " + BackendLabel(backend) + " build for Windows x64.");
         var target = System.IO.Path.Combine(ManagedRoot, release.Tag + "-" + backend);
-        var staging = target + ".partial-" + Guid.NewGuid().ToString("N")[..8];
+        var staging = target + Installing + Guid.NewGuid().ToString("N")[..8];
         Directory.CreateDirectory(staging);
         try
         {

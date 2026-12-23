@@ -2329,7 +2329,7 @@ void Controller::read_memory_now() {
             // While a model loads it fills the memory: the reading from before says what it will have.
             if (!starting_path.empty() && memory.usable()) return;
             const bool moved = now.device != memory.device || now.devices != memory.devices || now.engine != memory.engine || std::abs(now.total_bytes - memory.total_bytes) > 0.04 * kGiB ||
-                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB;
+                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB || now.prompt_bytes != memory.prompt_bytes;
             memory = now;
             if (moved) memory_changed.emit();
         }, false);
@@ -2640,6 +2640,8 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         notice.emit(name + " can't be loaded. " + model.verdict() + ".");
         return;
     }
+    // The build is gone when the terminal installed another one and that has answered since.
+    if (std::error_code missing; !runtime_path.empty() && !fs::exists(runtime_path, missing)) runtime_path = llama::find();
     // Transformers weights run through Python, not llama.cpp.
     if (runtime_path.empty() && !model.transformers) {
         notice.emit("Install llama.cpp first; it runs GGUF models.");
@@ -2829,7 +2831,8 @@ void Controller::trash_model(const LocalModel& model) {
 }
 
 void Controller::install_runtime() {
-    // With a llama.cpp already here this is the update, which keeps the old build and offers to reload.
+    // With a llama.cpp already here this is the update, which keeps the old build until the new one has answered, and offers
+    // to reload.
     if (!runtime_path.empty()) {
         update_runtime();
         return;

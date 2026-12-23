@@ -37,6 +37,12 @@ public sealed class OwnedModelProcess : IModelHost
         if (IsRunning && !TerminateJobObject(job, 1)) throw new Win32Exception();
         Dispose();
     }
+    /// <summary>Waits for a server that was stopped to be gone, at most <paramref name="limit"/>.</summary>
+    public static async Task Ended(int processId, TimeSpan limit, CancellationToken ct)
+    {
+        try { using var process = Process.GetProcessById(processId); await process.WaitForExitAsync(ct).WaitAsync(limit, ct).ConfigureAwait(false); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or TimeoutException) { }
+    }
     readonly SafeFileHandle nativeProcess;
     public uint ExitCode { get { if(!GetExitCodeProcess(nativeProcess,out var code))throw new Win32Exception();return code; } }
     public Process Process { get; }

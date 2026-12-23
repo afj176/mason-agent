@@ -243,14 +243,14 @@ internal sealed partial class Interactive
         if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
         // Placed by hand (--kv, --gpu-layers or cpu), else by Mason: the size typed, the one that loaded last time, or the best fit.
         bool byHand = advanced || gpu == false;
-        var record = RecordOf(model); int best = ModelsCard.Best(Tiles(model, reading, record), record).Tokens;
+        var record = RecordOf(model); var tiles = Tiles(model, reading, record); int best = ModelsCard.Best(tiles, record).Tokens;
         var start = StartSetup(model, reading, context, fresh: gpu == true);
         if (byHand) start = new LaunchPreset(context ?? start.Context, gpu != false, CachePlan.Parse(kv, layers, null, raw?.Blocks ?? 0)) { ByHand = true };
         if (gguf && !start.ByHand && ModelsCard.Problem(reading.Sample, raw, start.Context) is { } problem)
             Term.Line("  " + Term.Paint(Term.Yellow, "▲ " + problem.Title + ". " + problem.Text) + (problem.Backend != null ? Term.Paint(Term.Dim, " /models runtime gets it.") : ""));
         if (setup || preview || advanced)
         {
-            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), reading.Sample?.SystemFreeGiB)) Term.Line("  " + line);
+            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), reading.Sample?.SystemFreeGiB, tiles.FirstOrDefault(t => t.Tokens == best)?.LargerFits != true)) Term.Line("  " + line);
             if (start is { Gpu: true, ByHand: true } && raw != null) Term.Line(Term.Paint(Term.Dim, "  " + (start.Cache ?? new()).Explain(raw)));
             if (preview || (setup && !Term.Interactive)) return;
             var stops = Stops(model, alongside);

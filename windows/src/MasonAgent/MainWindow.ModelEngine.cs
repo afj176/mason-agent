@@ -177,6 +177,7 @@ public sealed partial class MainWindow
     async Task RefreshLlamaNotice(bool force)
     {
         if (loadedPreview != null) return;
+        await FollowRuntime();
         var server = librarySettings.LlamaServer;
         try
         {
@@ -200,7 +201,7 @@ public sealed partial class MainWindow
         if (release?.For(backend) is not { } files) { await Notice("llama.cpp", "No llama.cpp release has a " + LlamaRuntime.BackendLabel(backend) + " build for Windows yet."); return false; }
         if (beyond > 0 && release.Build <= beyond && backend == LlamaRuntime.BackendKey(librarySettings.LlamaServer)) { await Notice("llama.cpp", $"You have b{beyond}, the newest llama.cpp there is. Mason looks for a newer one every day."); return false; }
         if (!await AskFirst("Install llama.cpp " + release.Tag + "?", LlamaRuntime.BackendLabel(backend) + "\n" + string.Join("\n", files.Select(a => a.Name + " · " + HubFormat.Size(a.Size)))
-            + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays on disk, and a loaded model keeps using it until you reload it.", "Download and install")) return false;
+            + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays " + (LlamaRuntime.IsManaged(librarySettings.LlamaServer) ? "installed until the new one has served a reply" : "on disk") + ", and a loaded model keeps using it until you reload it.", "Download and install")) return false;
         var before = librarySettings.LlamaServer; var label = runtimeFacts.BuildLabel;
         bool worked = await EngineWork($"Downloading llama.cpp {release.Tag}…", async ct =>
         {

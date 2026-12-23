@@ -554,9 +554,7 @@ public enum ContextAdvice {
     /// nil when no size does both. There is no ceiling: a model that holds a million tokens is offered them when
     /// they fit.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
-        let best = ContextSizes.bestFit(sizes, floor: ContextSizes.codingFloor(sizes, record: record),
-                                        fits: { fits($0, profile: profile, memory: memory, record: record) },
-                                        enough: { ContextSizes.enoughForCoding($0, record: record) })
+        let best = ContextSizes.bestFit(sizes, profile: profile, memory: memory, record: record)
         return best.fits && best.enough ? best.tokens : nil
     }
 
@@ -564,7 +562,10 @@ public enum ContextAdvice {
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
         if best.fits {
-            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(memory.processor ? "Largest that fits in memory" : "Best fit"): \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
+            let onProcessor = best.largest ? "Largest that fits in memory" : ModelCard.suggested
+            let what = memory.processor ? onProcessor : "Best fit"
+            let why = note(best.tokens, profile: profile, memory: memory, record: record)
+            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(what): \(size) · \(why)")
         }
         return ContextRecommendation(gpu: false, context: best.tokens, text: "No size fits this Mac's memory now. \(size) is the least for coding sessions.")
     }

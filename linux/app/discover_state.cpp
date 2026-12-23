@@ -121,7 +121,7 @@ const discover::Pc& DiscoverState::pc() {
     const model_card::Room room = controller_.room();
     std::string key = std::to_string(shapes_) + "|" + controller_.runtime_path + (controller_.engine_read() ? "*" : "");
     const auto add = [&](double bytes) { key += "|" + std::to_string(static_cast<int64_t>(bytes / (64 * 1024 * 1024))); };
-    for (const double bytes : {room.memory.free_bytes, room.memory.total_bytes, room.memory.system_free_bytes, room.memory.system_total_bytes}) add(bytes);
+    for (const double bytes : {room.memory.free_bytes, room.memory.total_bytes, room.memory.system_free_bytes, room.memory.system_total_bytes, room.memory.prompt_bytes}) add(bytes);
     for (const MemoryReading& card : room.memory.cards) add(card.free_bytes);
     for (const model_card::Loaded& loaded : room.loaded) key += "|" + loaded.path + (loaded.in_use ? "*" : "");
     for (const LocalModel& model : controller_.local_models) key += "|" + model.path;

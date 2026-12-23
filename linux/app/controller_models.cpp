@@ -436,11 +436,6 @@ void Controller::cancel_load() {
 }
 
 void Controller::model_ready_now() {
-    // The new build has served a reply: older builds nothing uses can go.
-    if (const ModelServer* now = loaded_.in_use(); now && !now->model.transformers && loaded_.all().size() == 1 && llama::managed(runtime_path)) {
-        const std::string kept = runtime_path;
-        std::thread([kept] { llama::prune_older(kept); }).detach();
-    }
     send_held();
 }
 

@@ -2846,7 +2846,7 @@ private:
 
     /// "Best fit", "Suggested", "Largest that fits in memory" or "Too big for this computer": the card's labels.
     static std::string best_label(const sizes::BestFit& best) {
-        return best.too_big ? "Too big for this computer" : best.processor ? "Largest that fits in memory" : best.partly ? "Suggested" : "Best fit";
+        return best.too_big ? "Too big for this computer" : best.processor && best.largest ? "Largest that fits in memory" : best.processor || best.partly ? "Suggested" : "Best fit";
     }
 
     /// A model that is already answering: the one used last, else the first local server found. Which one, and why, is
