@@ -64,13 +64,39 @@ public static class CodeShells
             throw new InvalidOperationException("The selected shell is unavailable. Select an installed shell again; no fallback shell was substituted.");
         var arguments = kind switch
         {
-            CodeShellKind.GitBash => new[] { "--noprofile", "--norc", "-c", script },
+            CodeShellKind.GitBash => new[] { "--noprofile", "--norc", "-c", ForBash(script) },
             CodeShellKind.PowerShell => new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script },
             CodeShellKind.CommandPrompt => new[] { "/d", "/s", "/c", script },
             _ => throw new ArgumentException("Unsupported shell selection.")
         };
         return new(Path.GetFullPath(executable), arguments);
     }
+    /// <summary>Git Bash undoes its command line with rules of its own: it halves backslashes, also those that stand before no
+    /// quote, and reads a script that starts with a drive letter differently. Doubled backslashes and a blank in front bring
+    /// the script to bash as it was written, which the saved rules rely on (docs/design/review-fixes.md §1).</summary>
+    internal static string ForBash(string script)
+    {
+        var sent = new System.Text.StringBuilder(" ", script.Length + 16); int backslashes = 0;
+        foreach (var c in script)
+        {
+            if (c == '\\') { backslashes++; continue; }
+            // Before a quote CodeCommand.CommandLine doubles them itself.
+            sent.Append('\\', c == '"' ? backslashes : backslashes * 2).Append(c); backslashes = 0;
+        }
+        return sent.Append('\\', backslashes).ToString();
+    }
+    /// <summary>How the saved rules read a command of this session.</summary>
+    public static CodeRuleShell Reads(CodeSession session) => Effective(session) switch
+    {
+        CodeShellKind.GitBash => CodeRuleShell.Posix, CodeShellKind.PowerShell => CodeRuleShell.PowerShell,
+        CodeShellKind.CommandPrompt => CodeRuleShell.CommandPrompt, _ => CodeRuleShell.Unknown
+    };
+    /// <summary>How the saved rules read what is typed into a program: null when it is not a shell.</summary>
+    public static CodeRuleShell? Reads(string executable) => Path.GetFileNameWithoutExtension(executable).ToLowerInvariant() switch
+    {
+        "bash" or "sh" or "zsh" or "dash" or "ksh" or "wsl" => CodeRuleShell.Posix, "powershell" or "pwsh" => CodeRuleShell.PowerShell,
+        "cmd" => CodeRuleShell.CommandPrompt, _ => null
+    };
     public static string Describe(CodeSession session) => "Operating system: Windows. Selected shell: " + Name(Effective(session)) +
         (session.Shell == CodeShellKind.Direct ? ". No shell: run_command runs one program with its arguments, without pipes, redirection or chains. Use list_files for inventory." :
         ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session)):session.ShellExecutable) + ". run_command runs each command line in it: use " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+

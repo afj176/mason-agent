@@ -6,7 +6,7 @@ public sealed partial class CodeEngine
 {
     /// <summary>apply_patch (docs/design/harness-parity.md §6): the Codex patch format, with the same staleness check, review
     /// and undo as edit_file. Every file is checked first; nothing is written unless all of it applies.</summary>
-    async Task<CodeToolResult> ApplyPatch(CodeWorkspace scope, CodeSession session, JsonElement a, Func<CodeApproval, Task> review, CancellationToken ct)
+    async Task<CodeToolResult> ApplyPatch(CodeWorkspace scope, CodeSession session, JsonElement a, Func<CodeApproval, Task> review, Action<string> refuse, CancellationToken ct)
     {
         if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, call request_access with the reason.");
         CodeProtocol.Allowed(a, [], "input", "patch");
@@ -23,6 +23,7 @@ public sealed partial class CodeEngine
             var path = scope.Relative(exists ? full : scope.ResolveAgentCreate(requested, directory: false));
             if (session.EditScope is { } allowedFiles && !allowedFiles.Contains(path.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException(CodeHelpers.Refusal(allowedFiles));
+            refuse(path);
             files.Add(new(full, path, exists ? scope.Read(path) : null));
             return files[^1];
         }
@@ -73,7 +74,7 @@ public sealed partial class CodeEngine
                     shown++;
                 }
             }
-            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path, Exact = CodeContext.Hash(input.Trim()) });
+            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path, Files = planned.Select(p => p.Path).ToArray(), Exact = CodeContext.Hash(input.Trim()) });
             CodeEdits.StillAsShown(scope, session, planned.Select(p => (p.Path, p.Before)));
         }
         ct.ThrowIfCancellationRequested();

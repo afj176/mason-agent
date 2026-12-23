@@ -22,17 +22,18 @@ public sealed partial class MainWindow
         void Say(string message, InfoBarSeverity severity = InfoBarSeverity.Success) { status.Message = message; status.Severity = severity; status.IsOpen = true; }
         void Fail(Exception e) => Say(e.Message, InfoBarSeverity.Error);
 
-        // ── G4 approval rules ──────────────────────────────────────────────────────────────────────
-        var rulesHost = new StackPanel { Spacing = 4 };
+        // ── G4 saved rules ─────────────────────────────────────────────────────────────────────────
+        var rulesHost = new StackPanel { Spacing = 4 }; string rulesHome = CodeApprovalRules.Home(session);
         void RenderRules()
         {
             rulesHost.Children.Clear();
-            var rules = CodeApprovalRules.Load(Store.Root, scope.Root).ToArray();
-            if (rules.Length == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved approvals", "Choose Always allow on an approval to stop being asked for that command, folder or MCP tool in this project.")); return; }
+            rulesHost.Children.Add(AddRuleRow(scope.Root, rule => { CodeApprovalRules.Add(Store.Root, rulesHome, rule); RenderRules(); Say("Rule saved."); }));
+            var rules = CodeApprovalRules.Load(Store.Root, rulesHome).ToArray();
+            if (rules.Length == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved rules", "Add one here, or choose Always allow… on a question to stop being asked for that command, folder or MCP tool in this project.")); return; }
             foreach (var rule in rules)
             {
-                var revoke = SubtleButton("Revoke", (_, _) => { try { CodeApprovalRules.Remove(Store.Root, scope.Root, rule); RenderRules(); Say("Rule revoked."); } catch (Exception e) { Fail(e); } }, "\uE711");
-                rulesHost.Children.Add(SettingsCard(rule.Allow ? "\uE73E" : "\uE711", (rule.Allow ? "Allow " : "Deny ") + rule.Tool.Replace('_', ' '), (rule.Subject.Length == 0 ? "Any request" : "Starts with " + rule.Subject) + " · saved " + rule.Created.ToLocalTime().ToString("d"), revoke));
+                var revoke = SubtleButton("Revoke", (_, _) => { try { CodeApprovalRules.Remove(Store.Root, rulesHome, rule); RenderRules(); Say("Rule revoked."); } catch (Exception e) { Fail(e); } }, "\uE711");
+                rulesHost.Children.Add(SettingsCard(rule.Allow ? "\uE73E" : "\uE711", (rule.Allow ? "Allow " : "Deny ") + rule.Tool.Replace('_', ' '), rule.Covers + " · saved " + rule.Created.ToLocalTime().ToString("d"), revoke));
             }
         }
         RenderRules();
@@ -225,7 +226,7 @@ public sealed partial class MainWindow
         var page = SettingsPage(
             PageHeader("Harness settings", "Approvals, agents, skills, tools and schedules for " + Path.GetFileName(scope.Root)),
             status,
-            SettingsGroup("Approvals you saved"), rulesHost,
+            SettingsGroup("Saved rules"), rulesHost,
             SettingsGroup("Agents and commands"), Row(IconButton("\uE77B", "New agent", async (_, _) => await CreateDefinition(true)), IconButton("\uE756", "New command", async (_, _) => await CreateDefinition(false)), Button("Refresh", (_, _) => RenderDefinitions())), definitionsHost,
             SettingsGroup("Skills"), skillActions, skillsHost,
             SettingsGroup("Tools"), Muted("Switch a tool off and Mason will not use it in this project.", 12), toolsHost,

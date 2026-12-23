@@ -39,8 +39,8 @@ internal sealed partial class Interactive
                 int n = Array.IndexOf(CodeBackground.List(tasks, projectScope.Root), id) + 1;
                 if (kind == CodeBackground.Watcher.DoneKind) { Term.Line(Term.Paint(Term.Accent, "  " + CodeBackground.Watcher.Words(spec.Name, kind)) + Term.Paint(Term.Dim, $"  ·  /bg apply {n} reviews its files")); return; }
                 // The run asking is named, so an OK is never given to the wrong request.
-                var asking = tasks.Status(id).Decision?.Approval.Description.ReplaceLineEndings(" ") ?? "";
-                Term.Line(Term.Paint(Term.Yellow, "  Approval for " + spec.Name) + Term.Paint(Term.Dim, (asking.Length > 0 ? ": " + Term.Clip(asking, 70) : "") + $"  ·  /bg allow {n} or /bg deny {n}  ·  /bg open {n} goes to it"));
+                Term.Line(Term.Paint(Term.Yellow, "  Approval for " + spec.Name) + Term.Paint(Term.Dim, $"  ·  /bg allow {n} or /bg deny {n}  ·  /bg open {n} goes to it"));
+                if (tasks.Status(id).Decision is { } waiting) ShowRequest(waiting.Approval);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException) { }
         });
@@ -156,7 +156,12 @@ internal sealed partial class Interactive
                 else Term.Line(Term.Paint(Term.Dim, "  /resume lists it to continue."));
                 return;
             }
-            if (CodeBackground.State(status) == CodeBackground.NeedsOk && line != said) { Term.Status(""); Term.Line("  " + Term.Paint(Term.Yellow, line)); said = line; }
+            if (CodeBackground.State(status) == CodeBackground.NeedsOk && line != said)
+            {
+                int n = Array.IndexOf(CodeBackground.List(tasks, projectScope.Root), id) + 1;
+                Term.Status(""); Term.Line("  " + Term.Paint(Term.Yellow, CodeBackground.NeedsOk) + Term.Paint(Term.Dim, $"  ·  /bg allow {n} or /bg deny {n}")); said = line;
+                if (status.Decision is { } waiting) ShowRequest(waiting.Approval);
+            }
             Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Term.Clip(line, Math.Max(20, Term.Width - 30))}  ·  Esc stops watching");
             if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) { Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Still running in the background. /bg lists it.")); return; }
             if (!Term.Interactive) { Term.Line("  " + line); return; }

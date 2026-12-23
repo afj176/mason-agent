@@ -672,6 +672,13 @@ public sealed record CodeApproval(string Tool, string Description, string Detail
     /// <summary>What exactly was asked, where the subject names only the file or the tool: an edit's text, a call's arguments,
     /// a command's folder. A "no" holds for this and nothing else in the run (review-fixes.md §8).</summary>
     [JsonIgnore] public string? Exact {get;init;}
+    /// <summary>A command as its shell reads it, for the saved rules (<see cref="CodeCommandRules"/>).</summary>
+    [JsonIgnore] public CodeRuleCommand? Command {get;init;}
+    /// <summary>The files an edit touches, for the saved rules (<see cref="CodeEditRules"/>).</summary>
+    [JsonIgnore] public IReadOnlyList<string>? Files {get;init;}
+    readonly string? offer; readonly bool judged;
+    /// <summary>What "Always allow…" would save. Null when no rule could answer for this request; then it is not offered.</summary>
+    [JsonIgnore] public string? Offer {get=>judged?offer:Command!=null||Files!=null||CodeCommandRules.IsCommandTool(Tool)||CodeEditRules.IsEditTool(Tool)?null:RuleSubject;init{offer=value;judged=true;}}
     /// <summary>A short headline for a question with choices.</summary>
     public string? Title {get;init;}
     /// <summary>Buttons in order, the last one keeping things as they are. Empty for an ordinary Allow/Decline approval. The host sets

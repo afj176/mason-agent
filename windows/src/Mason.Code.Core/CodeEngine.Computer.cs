@@ -247,7 +247,7 @@ public sealed partial class CodeEngine
                             if (!CodeComputerAllows.ClipboardRead(session.Id))
                             {
                                 if (Unattended) throw new StepFailure(CodeComputerText.ClipboardDeclined);
-                                var ask = new CodeApproval("read_clipboard", CodeComputerText.ClipboardTitle, "Mason reads the text on the clipboard and gives it to the model.") { Subject = "clipboard" };
+                                var ask = new CodeApproval("read_clipboard", CodeComputerText.ClipboardTitle, "Mason reads the text on the clipboard and gives it to the model.") { Subject = "clipboard", Offer = null };
                                 session.State = "Awaiting review"; session.Detail = "Review required · clipboard"; store.Save(session); Changed();
                                 bool allowed = await AskUser(ask, running.Token); session.State = "Running";
                                 if (!allowed) throw new StepFailure(CodeComputerText.ClipboardDeclined);

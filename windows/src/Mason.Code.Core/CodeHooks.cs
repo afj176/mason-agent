@@ -237,7 +237,7 @@ public sealed class CodeHookRun(IReadOnlyList<CodeHookCommand> commands, string 
         if (CodeHooks.ProjectApproval(found) is { } ask)
         {
             bool allowed;
-            if (CodeApprovalRules.Match(CodeApprovalRules.Load(settingsRoot, project), ask.Tool, ask.RuleSubject) is { } rule) allowed = rule.Allow;
+            if (CodeApprovalRules.Match(CodeApprovalRules.Load(settingsRoot, CodeApprovalRules.Home(session)), ask.Tool, ask.RuleSubject) is { } rule) allowed = rule.Allow;
             else
             {
                 var notify = new CodeHookRun(found.Where(c => !c.Project).ToList(), project, session.Id.ToString());

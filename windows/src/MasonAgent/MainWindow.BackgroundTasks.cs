@@ -189,7 +189,7 @@ public sealed partial class MainWindow
             var name = Text(spec.Name, 14); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; name.TextTrimming = TextTrimming.CharacterEllipsis; name.MaxLines = 1;
             var head = Toolbar(name, Pill(state, PillTone(state)));
             var line = Muted(CodeBackground.Line(status) + (spec.Branch != null ? " · in worktree " + spec.Branch : spec.Warning != null ? " · " + spec.Warning : ""), 12);
-            line.TextWrapping = TextWrapping.Wrap; line.MaxLines = 3;
+            line.TextWrapping = TextWrapping.Wrap; line.MaxLines = 3; line.TextTrimming = TextTrimming.CharacterEllipsis;
             var body = new StackPanel { Spacing = 8 };
             body.Children.Add(head); body.Children.Add(line);
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -360,7 +360,10 @@ public sealed partial class MainWindow
         dialogOpen = true;
         try
         {
-            var body = Stack(CodeNote(request.Approval.Description), CodeNote(request.Approval.Detail));
+            // The whole request, as a question in the thread shows it: a dialog scrolls, so nothing is left out.
+            var asked = new TextBlock { Text = CodeVisible.Text(request.Approval.Description), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+            if (CodeCommandRules.IsCommandTool(request.Approval.Tool)) { asked.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"); asked.FontSize = 12.5; }
+            var body = Stack(asked, CodeNote(CodeVisible.Text(request.Approval.Detail)));
             if (request.Approval.Jpeg is { } jpeg)
             {
                 using var bytes = new MemoryStream(Convert.FromBase64String(jpeg)); using var stream = bytes.AsRandomAccessStream();

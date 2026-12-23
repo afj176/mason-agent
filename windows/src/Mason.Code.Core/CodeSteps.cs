@@ -115,6 +115,7 @@ public static class CodeSteps
                     break;
                 }
             }
+            if (calls.Select(CodeApprovalRules.Denied).LastOrDefault(words => words != null) is { } rule) rows[^1] = rows[^1] with { Detail = rule };
         }
         return rows;
     }
@@ -141,7 +142,7 @@ public static class CodeSteps
         if (output.Length == 1 && output[0].Length == 0) output = [];
         var tail = lines > 0 && output.Length > lines ? output[^lines..] : output;
         bool failed = CodeScenes.Failed(call) || summary.ExitCode is not (null or 0);
-        string ending = call.State is "Running" or "Pending" ? "Running…" : summary.ExitCode is { } exit ? (exit == 0 ? "Finished · exit 0" : "Exit " + exit) : call.State == "Denied" ? "Declined" : failed ? "Didn't work" : "Finished";
+        string ending = call.State is "Running" or "Pending" ? "Running…" : summary.ExitCode is { } exit ? (exit == 0 ? "Finished · exit 0" : "Exit " + exit) : call.State == "Denied" ? CodeApprovalRules.Denied(call) ?? "Declined" : failed ? "Didn't work" : "Finished";
         return (CommandText(call), tail, ending, failed);
     }
 

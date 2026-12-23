@@ -434,7 +434,7 @@ public static class CodeLiveLabels
         // A frame finished: "Drew home.html".
         activity.State == "Completed" && FrameOf(activity.Tool, PathOf(activity)) is { } frame ? CodeDesign.Words.DrewFrame(Path.GetFileName(frame)) :
         activity.Tool is CodeComputer.Tool or CodeComputer.FindTool or CodeComputer.ActTool && CodeComputerResult.Read(activity.Result) is { } used ? CodeComputerText.Used(used.App ?? "the computer", used.Steps.Count(s => s.State != CodeComputerStep.NotRun)) :
-        activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
+        activity.State == "Denied" ? label + " · " + (CodeApprovalRules.Denied(activity) ?? "declined") : activity.State == "Skipped" ? label + " · skipped" : label;
     public static int CountLines(string text) => text.Length == 0 ? 0 : text.Count(c => c == '\n') + (text.EndsWith('\n') ? 0 : 1);
 }
 

@@ -10474,11 +10474,18 @@ static void test_small_model_harness() {
 #include "number_text_tests.inc"
 #include "undrawn_block_tests.inc"
 #include "removed_server_tests.inc"
+#include "restart_tests.inc"
+#include "session_lock_tests.inc"
+#include "session_changes_tests.inc"
+#include "text_call_tests.inc"
+#include "cut_off_reply_tests.inc"
+#include "saved_rules_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
+        {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
         {"rewind and fork: the request's place", test_turn_places}, {"rewind and fork: a shortened conversation", test_turn_places_shortened}, {"rewind and fork: sessions without places", test_turn_places_of_old_sessions},
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},

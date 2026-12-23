@@ -3,16 +3,20 @@ using System.Text.Json;
 
 namespace Mason.Code;
 
-/// <summary>A saved answer to an approval: this tool, for subjects starting with <see cref="Subject"/>, in one project.</summary>
+/// <summary>A saved answer to an approval, in one project: this tool, for what <see cref="Subject"/> names.</summary>
 public sealed record CodeApprovalRule(string Tool, string Subject, bool Allow, DateTimeOffset Created)
 {
-    public string Label => (Allow ? "Always allow " : "Always deny ") + Tool.Replace('_', ' ') + (Subject.Length == 0 ? " (any)" : " · " + Subject);
+    public string Label => (Allow ? "Always allow " : "Always deny ") + Tool.Replace('_', ' ') + (Subject.Length == 0 ? " (any" + (Idle ? ", no longer used)" : ")") : " · " + Subject);
+    /// <summary>What the rule is for, as the list in the settings shows it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public string Covers => Subject.Length == 0 ? Idle ? "Any, no longer used" : "Any" : CodeEditRules.IsEditTool(Tool) ? Subject : "Starts with " + Subject;
+    /// <summary>A rule for commands or edits that names nothing. It can refuse, but it no longer allows anything.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool Idle => Allow && Subject.Trim().Length == 0 && (CodeCommandRules.IsCommandTool(Tool) || CodeEditRules.IsEditTool(Tool));
 }
 
 /// <summary>
-/// Per-project approval rules stored in the Mason profile, outside the project. Rules are matched by tool and subject
-/// prefix: the command line for commands, the relative path for edits, the server and tool for MCP. A deny rule
-/// always wins over an allow rule. Rules only skip or refuse the prompt.
+/// Per-project approval rules stored in the Mason profile, outside the project. A rule for commands names the first words
+/// of a command (<see cref="CodeCommandRules"/>), a rule for edits a file or folder (<see cref="CodeEditRules"/>), and the
+/// others the start of their subject, such as the server and tool for MCP. A deny rule always wins over an allow rule.
 /// </summary>
 public static class CodeApprovalRules
 {
@@ -55,132 +59,65 @@ public static class CodeApprovalRules
         Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
     }
 
-    /// <summary>The rule that decides this request, deny first, or null when the user must be asked.</summary>
-    public static CodeApprovalRule? Match(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject)
+    /// <summary>The project whose rules a session follows: a background run works in a copy of the project, and a helper in
+    /// its parent's folder.</summary>
+    public static string Home(CodeSession session) => CodeStore.Home(session.HelperParent ?? session);
+
+    /// <summary>The rule that decides this request, deny first, or null when the user must be asked. Command text whose
+    /// shell is not known can only be refused by a rule (docs/design/review-fixes.md §1); give a <see cref="CodeRuleCommand"/>
+    /// for one that can be allowed.</summary>
+    public static CodeApprovalRule? Match(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject) =>
+        CodeCommandRules.IsCommandTool(tool) ? Match(rules, tool, new CodeRuleCommand(subject, CodeRuleShell.Unknown, ".", "."))
+        : CodeEditRules.IsEditTool(tool) ? CodeEditRules.Judge(rules, tool, ".", [subject], new AsWritten()).Rule
+        : Named(rules, tool, subject);
+
+    /// <summary>The rule that decides this command, deny first, or null when the user must be asked.</summary>
+    public static CodeApprovalRule? Match(IReadOnlyList<CodeApprovalRule> rules, string tool, CodeRuleCommand command) => CodeCommandRules.Judge(rules, tool, command).Rule;
+
+    sealed class AsWritten : CodeRuleLookups { public override string Real(string path) => path; }
+
+    /// <summary>Everything that is not a command or an edit: the subject starts with the rule's.</summary>
+    static CodeApprovalRule? Named(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject)
     {
-        if (IsCommand(tool)) return MatchCommand(rules, subject);
         bool Applies(CodeApprovalRule r) => (CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
         return rules.FirstOrDefault(r => !r.Allow && Applies(r)) ?? rules.FirstOrDefault(r => r.Allow && Applies(r));
     }
 
-    static bool IsCommand(string tool) => CodeSchema.Canonical(tool) is "run_command" or "run_shell";
-
-    /// <summary>small-model-harness.md §3: a chained command runs without asking only when every part is allowed; any
-    /// denied part denies it. A part with $( or a backtick always asks.</summary>
-    static CodeApprovalRule? MatchCommand(IReadOnlyList<CodeApprovalRule> rules, string command)
+    /// <summary>What the rules say about a request, and what "Always allow…" would save for it.</summary>
+    public static CodeRuleVerdict Judge(IReadOnlyList<CodeApprovalRule> rules, CodeApproval request, string project)
     {
-        var commandRules = rules.Where(r => r.Tool == "*" || IsCommand(r.Tool)).ToArray();
-        var parts = CommandParts(command);
-        if (parts == null) return commandRules.FirstOrDefault(r => !r.Allow && r.Subject.Length == 0);
-        foreach (var part in parts)
-            if (commandRules.FirstOrDefault(r => !r.Allow && PartMatches(r.Subject, part)) is { } denied) return denied;
-        if (parts.Count == 0) return null;
-        CodeApprovalRule? first = null;
-        foreach (var part in parts)
-        {
-            var allowed = commandRules.FirstOrDefault(r => r.Allow && PartMatches(r.Subject, part));
-            if (allowed == null) return null;
-            first ??= allowed;
-        }
-        return first;
+        if (request.Command is { } command) return CodeCommandRules.Judge(rules, request.Tool, command);
+        if (request.Files is { } files) return CodeEditRules.Judge(rules, request.Tool, project, files);
+        var rule = Match(rules, request.Tool, request.RuleSubject);
+        return new(rule == null ? CodeRuleAnswer.Ask : rule.Allow ? CodeRuleAnswer.Allow : CodeRuleAnswer.Deny, rule, Offer: request.Offer);
     }
 
-    /// <summary>A rule matches a part when its words start the part's words: "dotnet build" matches
-    /// "dotnet build -c Release" but not "dotnet buildx". The program is compared by name, so
-    /// "C:\Program Files\dotnet\dotnet.exe build" is "dotnet build".</summary>
-    static bool PartMatches(string rule, IReadOnlyList<string> part)
+    /// <summary>A rule typed by hand (the settings, /rules, or the text beside "Always allow…"): the rule, or why it can't
+    /// be one.</summary>
+    public static (CodeApprovalRule? Rule, string? Problem) Make(string tool, bool allow, string typed, string project)
     {
-        var words = Words(rule);
-        if (words.Count == 0) return true;
-        if (words.Count > part.Count) return false;
-        for (int i = 0; i < words.Count; i++)
-            if (!string.Equals(i == 0 ? Program(words[0]) : words[i], i == 0 ? Program(part[0]) : part[i], StringComparison.OrdinalIgnoreCase)) return false;
-        return true;
+        var text = typed.Trim(); string? problem = null;
+        if (CodeEditRules.IsEditTool(tool)) (text, problem) = CodeEditRules.Read(typed, project);
+        else if (CodeCommandRules.IsCommandTool(tool)) problem = CodeCommandRules.Problem(text);
+        else if (text.Length == 0) problem = "Type what the rule is for.";
+        return problem != null ? (null, problem) : (new(CodeEditRules.IsEditTool(tool) ? CodeEditRules.Tool : tool, text, allow, DateTimeOffset.UtcNow), null);
     }
 
-    static string Program(string word)
-    {
-        var name = Path.GetFileName(word.Replace('/', '\\').TrimEnd('\\'));
-        foreach (var ext in new[] { ".exe", ".cmd", ".bat", ".com", ".ps1" })
-            if (name.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return name[..^ext.Length];
-        return name;
-    }
+    /// <summary>The rule "Always allow…" saves for a request: what was offered, or what the user typed instead.</summary>
+    public static (CodeApprovalRule? Rule, string? Problem) Make(CodeApproval request, string typed, string project) =>
+        Make(request.Files != null ? CodeEditRules.Tool : request.Tool, true, typed.Trim().Length == 0 ? request.Offer ?? "" : typed, project);
 
-    static bool IsChangeDirectory(IReadOnlyList<string> part) =>
-        part.Count > 0 && Program(part[0]).ToLowerInvariant() is "cd" or "chdir" or "pushd" or "popd" or "set-location" or "sl";
+    const string DeniedBy = "Denied by project rule · ";
+    /// <summary>What a step a rule refused shows.</summary>
+    public static string Denied(CodeApprovalRule rule) => DeniedBy + (rule.Subject.Length == 0 ? "any" : rule.Subject);
+    /// <summary>The same words from a finished step, or null when no rule refused it.</summary>
+    public static string? Denied(CodeActivity activity) => activity.State == "Denied" && activity.Authorization.StartsWith(DeniedBy, StringComparison.Ordinal) ? activity.Authorization : null;
 
-    /// <summary>The command split into parts at &amp;&amp;, ||, ;, |, &amp; and line breaks outside quotes, each part as its
-    /// words, with "cd DIR" parts dropped; null when the command has $( or a backtick.</summary>
-    public static IReadOnlyList<IReadOnlyList<string>>? CommandParts(string command)
+    /// <summary>What the model hears when a rule refuses: what the rule names, and not to look for a way around it.</summary>
+    public static string Refusal(CodeApprovalRule rule, bool edit)
     {
-        var parts = new List<IReadOnlyList<string>>();
-        var current = new StringBuilder();
-        char quote = '\0';
-        void Close() { var words = Words(current.ToString()); current.Clear(); if (words.Count > 0 && !IsChangeDirectory(words)) parts.Add(words); }
-        for (int i = 0; i < command.Length; i++)
-        {
-            char c = command[i];
-            if (quote == '\'') { if (c == '\'') quote = '\0'; current.Append(c); continue; }
-            if (c == '`' || (c == '$' && i + 1 < command.Length && command[i + 1] == '(')) return null;
-            if (quote == '"') { if (c == '"') quote = '\0'; current.Append(c); continue; }
-            if (c is '"' or '\'') { quote = c; current.Append(c); continue; }
-            if (c is ';' or '\n' or '\r') { Close(); continue; }
-            if (c == '|') { Close(); if (i + 1 < command.Length && command[i + 1] == '|') i++; continue; }
-            if (c == '&')
-            {
-                // 2>&1 and &> are redirections, not separators.
-                bool redirect = (i > 0 && command[i - 1] is '>' or '<') || (i + 1 < command.Length && command[i + 1] == '>');
-                if (redirect) { current.Append(c); continue; }
-                Close(); if (i + 1 < command.Length && command[i + 1] == '&') i++; continue;
-            }
-            current.Append(c);
-        }
-        Close();
-        return parts;
-    }
-
-    static List<string> Words(string text)
-    {
-        var words = new List<string>(); var current = new StringBuilder(); char quote = '\0';
-        foreach (var c in text)
-        {
-            if (quote != '\0') { if (c == quote) quote = '\0'; else current.Append(c); continue; }
-            if (c is '"' or '\'') { quote = c; continue; }
-            if (char.IsWhiteSpace(c)) { if (current.Length > 0) { words.Add(current.ToString()); current.Clear(); } continue; }
-            current.Append(c);
-        }
-        if (current.Length > 0) words.Add(current.ToString());
-        return words;
-    }
-
-    /// <summary>The broadest sensible subject to offer for "always allow": the program and its first argument for a
-    /// command ("git status", "npm test"), never a cd; the folder for an edit; the server and tool for MCP.</summary>
-    public static string Suggest(string tool, string subject)
-    {
-        if (IsCommand(tool))
-        {
-            var part = (CommandParts(subject) ?? [Words(subject)]).FirstOrDefault(p => p.Count > 0 && !IsChangeDirectory(p));
-            if (part == null) return subject.Trim();
-            var program = Program(part[0]);
-            return part.Count > 1 && !part[1].StartsWith('-') && !part[1].StartsWith('/') ? program + " " + part[1] : program;
-        }
-        if (tool is "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory")
-        {
-            var slash = subject.Replace('\\', '/').LastIndexOf('/');
-            return slash > 0 ? subject[..(slash + 1)] : "";
-        }
-        return subject;
-    }
-
-    static IEnumerable<string> Tokens(string commandLine)
-    {
-        var current = new StringBuilder(); bool quoted = false;
-        foreach (var c in commandLine)
-        {
-            if (c == '"') { quoted = !quoted; current.Append(c); continue; }
-            if (char.IsWhiteSpace(c) && !quoted) { if (current.Length > 0) { yield return current.ToString(); current.Clear(); } continue; }
-            current.Append(c);
-        }
-        if (current.Length > 0) yield return current.ToString();
+        bool any = rule.Subject.Trim().Length == 0;
+        return "A saved rule for this project says never to " + (edit ? "change " + (any ? "any file" : rule.Subject) : "run " + (any ? "any command" : "\"" + rule.Subject + "\""))
+            + ". Don't try it another way. If the request needs it, ask the user.";
     }
 }

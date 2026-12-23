@@ -493,7 +493,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 var offered=new HashSet<string>(CodeSchema.Available(session));
                 if (Unattended && session.Permission == CodePermission.WorkspaceEdits && services.Hooks?.Any != true &&
-                    !CodeSessionAllows.Commands(session.Id) && !CodeApprovalRules.Load(store.SettingsRoot, scope.Root).Any())
+                    !CodeSessionAllows.Commands(session.Id) && !CodeApprovalRules.Load(store.SettingsRoot, CodeApprovalRules.Home(session)).Any(r => r.Allow && !r.Idle && (r.Tool == "*" || CodeCommandRules.IsCommandTool(r.Tool))))
                     offered.ExceptWith(["run_command", "run_shell", "start_job", "start_terminal"]);
                 if(services.Skills.Length>0)offered.Add("read_skill");
                 // computer-use.md §11.2: offered only when computer use is on, and never to a helper.
@@ -1190,7 +1190,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var launch=new TerminalLaunch(S(a,"executable"),a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected text arguments.")).ToArray(),S(a,"directory"));
                     // Like run_command, a terminal's program runs with the user's account, so it is asked about unless a rule allows it.
                     var terminalLine=CodeCommand.CommandLine(launch.Executable,launch.Arguments);
-                    await Review(new(tool,terminalLine,"in "+launch.Directory+"\n\nStarts a terminal with your Windows account until it is stopped."){Subject=terminalLine,Exact=launch.Directory});
+                    await Review(new(tool,terminalLine,"in "+launch.Directory+"\n\nStarts a terminal with your Windows account until it is stopped."){Subject=terminalLine,Exact=launch.Directory,Command=CodeRuleCommand.Program(scope.Root,scope.Resolve(launch.Directory,true),launch.Executable,launch.Arguments)});
                     var started=tasks.Start(Path.Combine(AppContext.BaseDirectory,"mason.exe"),scope.Root,"Terminal · "+launch.Executable,"","terminal",CodePermission.Auto,terminal:launch);
                     session.Terminals.Add(started);return new(JsonSerializer.Serialize(new{id=started}));
                 }
@@ -1198,7 +1198,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var id=Guid.Parse(S(a,"id"));
                 if(!session.Terminals.Contains(id) || !string.Equals(tasks.Spec(id).Workspace,scope.Root,StringComparison.OrdinalIgnoreCase))throw new UnauthorizedAccessException("Unknown terminal in this session.");
                 if(tool=="terminal_stop")tasks.Cancel(id);
-                if(tool=="terminal_input")tasks.SendLine(id,a.GetProperty("eof").GetBoolean()?null:S(a,"line"));
+                if(tool=="terminal_input"){
+                    // A line typed into a shell is a command like any other (docs/design/review-fixes.md §1).
+                    if(!a.GetProperty("eof").GetBoolean() && tasks.Spec(id).Terminal is {} typed && CodeShells.Reads(typed.Executable) is {} reads)
+                        Refuse(new(tool,"",""){Command=new(S(a,"line"),reads,scope.Root,scope.Root)});
+                    tasks.SendLine(id,a.GetProperty("eof").GetBoolean()?null:S(a,"line"));
+                }
                 if(tool=="terminal_status"){
                     // Waiting here lets a model watch a long build without spinning through its steps.
                     int waitMs=a.GetProperty("wait_ms").GetInt32();
@@ -1289,7 +1294,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var argv=a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected argument string.")).ToArray();
                     // Like run_command, a job runs with the user's account, so it is asked about unless a rule allows it.
                     var jobLine=CodeCommand.CommandLine(S(a,"executable"),argv);
-                    await Review(new(tool,jobLine,"in "+S(a,"directory")+"\n\nRuns in the background with your Windows account for up to 30 minutes."){Subject=jobLine,Exact=S(a,"directory")});
+                    await Review(new(tool,jobLine,"in "+S(a,"directory")+"\n\nRuns in the background with your Windows account for up to 30 minutes."){Subject=jobLine,Exact=S(a,"directory"),Command=CodeRuleCommand.Program(scope.Root,scope.Resolve(S(a,"directory"),true),S(a,"executable"),argv)});
                     return new(JsonSerializer.Serialize(new{id=services.Start(S(a,"executable"),argv,S(a,"directory")),state="Starting"}));
                 }
                 if(tool is "poll_job" or "stop_job"){
@@ -1298,6 +1303,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if(tool=="run_workflow"){
                     CodeProtocol.Exact(a,"name");
+                    if(services.Workflows.Workflows.TryGetValue(S(a,"name"),out var asks))Refuse(new(tool,"",""){Command=CodeRuleCommand.Program(scope.Root,scope.Root,asks.Executable,asks.Arguments)});
                     await Review(new(tool,"Run the project workflow "+S(a,"name")+"?","Runs the workflow from mason.workflows.json with your Windows account."){Subject=S(a,"name")});
                     var run=await services.Workflow(S(a,"name"),ct);
                     return new(JsonSerializer.Serialize(run),Failed:run.ExitCode!=0);
@@ -1389,7 +1395,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "search_next":
                 CodeProtocol.Exact(a,"cursor");
                 return new(await Task.Run(()=>services.Search.Next(a.GetProperty("cursor") is {ValueKind:JsonValueKind.Number} n?n.GetRawText():S(a,"cursor"),ct),ct));
-            case "apply_patch": return await ApplyPatch(scope, session, a, request => Review(request), ct);
+            case "apply_patch": return await ApplyPatch(scope, session, a, request => Review(request), path => Refuse(new(tool, "", "") { Files = [path] }), ct);
             case "git_status":
                 CodeProtocol.Exact(a);
                 await Review(new(tool,"Inspect full Git status?","Git runs with your Windows account; the repository's hooks and filters stay off."));
@@ -1433,7 +1439,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // does not read "already exists" as an unfinished step and ask again. Nothing to review, nothing to create.
                 if (folder == ".")
                     return new(JsonSerializer.Serialize(new { path = ".", state = "Directory already exists", guidance = RootDirectoryGuidance }));
-                if (session.Permission == CodePermission.ReviewEdits) await Review(new(tool, "Create directory " + folder, "Create missing directory components inside the selected workspace. Existing files are preserved."));
+                Refuse(new(tool, "", "") { Files = [folder] });
+                if (session.Permission == CodePermission.ReviewEdits) await Review(new(tool, "Create directory " + folder, "Create missing directory components inside the selected workspace. Existing files are preserved.") { Subject = folder, Files = [folder] });
                 ct.ThrowIfCancellationRequested();
                 var pathCreated = scope.CreateDirectory(folder, out bool directoryCreated);
                 return new(JsonSerializer.Serialize(new { path = pathCreated, state = directoryCreated ? "Directory created" : "Directory already exists" }))
@@ -1464,7 +1471,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var resolvedCommand = shellCommand == null ? CodeCommand.ResolveCommand(direct?[0] ?? S(a, "executable"), given, scope.Root) : default;
                 var executable = shellCommand?.Executable ?? resolvedCommand.Executable;
                 var arguments = shellCommand?.Arguments ?? resolvedCommand.Arguments;
-                if (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000) throw new ArgumentException("Command arguments exceed the resource bound.");
+                if (shellCommand == null && (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000)) throw new ArgumentException("Command arguments exceed the resource bound.");
                 // §4: the ask shows the command as the model wrote it (the script, or the program as given and its
                 // arguments), never the shell's own path and flags; rules match the same text.
                 var commandSubject = line ? S(a, "command").Trim() : CodeCommand.CommandLine(S(a, "executable"), given);
@@ -1473,7 +1480,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var commandDetail = (shellCommand != null ? CodeShells.Name(CodeShells.Effective(session)) + " · " : "") + where +
                     "\n\nRuns with your Windows account. Interactive input is unavailable. Stops after " + Deadline(commandTimeout) + ".";
                 activity.Authorization = "Review required";
-                await Review(new(tool, commandSubject, commandDetail) { Subject = commandSubject, Exact = commandFolder });
+                var asked = shellCommand != null ? new CodeRuleCommand(S(a, "command"), CodeShells.Reads(session), directory, scope.Root) : CodeRuleCommand.Program(scope.Root, directory, direct?[0] ?? S(a, "executable"), given);
+                await Review(new(tool, commandSubject, commandDetail) { Subject = commandSubject, Command = asked, Exact = commandFolder });
                 ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); Changed();
                 var command = await CodeCommand.Run(executable, arguments, directory, ct, commandTimeout);
                 // Clipped output is still output: only the exit code says whether the command worked. A nonzero exit is a
@@ -1520,7 +1528,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if (session.Permission < CodePermission.Auto || session.Mode != "build")
                 await Review(new(tool, "Check " + page + " in a browser?", "Opens " + page + " in an offline headless Edge with a fresh profile and carries out " + steps.Length + (steps.Length == 1 ? " step" : " steps") + ". Nothing outside this project is reachable from the page.") { Subject = page });
             session.Detail = "Checking " + page + " in a browser"; Changed();
-            var checkedPage = await CodePageCheck.Run(scope, page, steps, ct, saveCaptures: session.Mode == "build" && session.Permission != CodePermission.ReadOnly);
+            var checkedPage = await CodePageCheck.Run(scope, page, steps, ct, saveCaptures: session.Mode == "build" && session.Permission != CodePermission.ReadOnly && Rules(new(tool, "", "") { Files = [CodeDesign.Folder + "/assets"] }).Answer != CodeRuleAnswer.Deny);
             var pageReport = CodePageCheck.Report(checkedPage, scope.Relative(scope.Resolve(page)));
             // computer-use.md §6: a screenshot step's picture goes to a model that reads images.
             if (checkedPage.Screenshot is { } pageShot && await CanLook(session, ct))
@@ -1592,6 +1600,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             string path = scope.Relative(exists ? scope.Resolve(requestedPath) : scope.ResolveAgentCreate(requestedPath, directory: false));
             if (session.EditScope is { } allowedFiles && !allowedFiles.Contains(path.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException(CodeHelpers.Refusal(allowedFiles));
+            Refuse(new(tool, "", "") { Files = [path] });
             foreach (var text in whole ? [S(a, "content")] : edits.Select(r => r.NewText))
                 if (CodeProtocol.EscapedTwice(path, text)) throw new InvalidDataException(CodeProtocol.EscapedTwiceMessage);
             var prior = exists ? scope.Read(path) : null;
@@ -1626,7 +1635,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 string diff = prior == null ? S(a, "content") : whole ? string.Join("\n", CodeProtocol.Diff(prior.Content, next!).Where(r => r.Kind != ' ').Take(120).Select(r => r.Kind + " " + r.Text))
                     : string.Join("\n\n", edits.Select(e => "Replace" + (e.ReplaceAll ? " every match of" : "") + ":\n" + e.OldText + "\nWith:\n" + e.NewText));
-                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path, Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
+                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path, Files = [path], Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
                 CodeEdits.StillAsShown(scope, session, [(path, prior)]);
             }
             ct.ThrowIfCancellationRequested();
@@ -1679,7 +1688,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if(!languages.Answers.TryGetValue(server.Name,out bool allowed))
             {
                 var request=new CodeApproval("inspect_symbol","Start "+server.Name+" to check this request's edits?","Starts "+string.Join(" ",server.Command)+" on this project with your Windows account and environment, until this request ends, so the errors it finds in each edit go back to the model. Some language servers run the project's build."){Subject="language server "+server.Name};
-                if(CodeApprovalRules.Match(CodeApprovalRules.Load(store.SettingsRoot,scope.Root),request.Tool,request.RuleSubject) is {} rule)allowed=rule.Allow;
+                if(Rules(request).Rule is {} rule)allowed=rule.Allow;
                 else if(CodeAccess.IsFull(session))allowed=true;
                 else
                 {
@@ -1691,15 +1700,21 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if(!allowed)return (null,null,null);
             return (null,server.Name,c=>CodeLanguageServers.Errors(scope,server,path,text,languages,c));
         }
+        CodeRuleVerdict Rules(CodeApproval request)=>CodeApprovalRules.Judge(CodeApprovalRules.Load(store.SettingsRoot,CodeApprovalRules.Home(session)),request,scope.Root);
+        // docs/design/review-fixes.md §1: a deny rule holds at every access level, also where nothing is asked.
+        CodeRuleVerdict Refuse(CodeApproval request)
+        {
+            var said=Rules(request);
+            if(said is not {Answer:CodeRuleAnswer.Deny,Rule:{} rule})return said;
+            activity.Authorization=CodeApprovalRules.Denied(rule);
+            throw new UnauthorizedAccessException(request.Command!=null||request.Files!=null?CodeApprovalRules.Refusal(rule,edit:request.Files!=null):"A saved project rule denies this operation. Do not retry it; ask the user if it is required.");
+        }
         async Task Review(CodeApproval request,bool allowRule=true)
         {
             // Saved project rules answer the prompt; a deny rule always wins.
-            if(CodeApprovalRules.Match(CodeApprovalRules.Load(store.SettingsRoot,scope.Root),request.Tool,request.RuleSubject) is {} rule && (allowRule || !rule.Allow))
-            {
-                activity.Authorization=(rule.Allow?"Allowed by project rule · ":"Denied by project rule · ")+(rule.Subject.Length==0?"any":rule.Subject);
-                if(!rule.Allow)throw new UnauthorizedAccessException("A saved project rule denies this operation. Do not retry it; ask the user if it is required.");
-                return;
-            }
+            var said=Refuse(request);
+            if(allowRule&&said.Rule is {} rule){activity.Authorization="Allowed by project rule · "+(rule.Subject.Length==0?"any":rule.Subject);return;}
+            request=request with{Offer=allowRule?said.Offer:null};
             // §12: a PreToolUse hook that allowed this call answers for the user; otherwise Notification hooks hear that Mason is asking.
             // access.md: Full access answers every ask, and "Allow all commands this session" answers commands; deny rules came first.
             if(CodeAccess.IsFull(session)){activity.Authorization=CodeFullAccess.Note;return;}

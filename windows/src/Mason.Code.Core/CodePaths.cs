@@ -60,11 +60,11 @@ public static class CodePaths
         }
     }
 
-    /// <summary>The final physical path of a path's nearest existing folder, with the rest of the path after it.</summary>
+    /// <summary>The final physical path of a path's nearest existing file or folder, with the rest of the path after it.</summary>
     internal static string Physical(string path)
     {
         path = Path.GetFullPath(path); var suffix = new Stack<string>(); var existing = path;
-        while (!Directory.Exists(existing))
+        while (!Path.Exists(existing))
         {
             suffix.Push(Path.GetFileName(existing)); existing = Path.GetDirectoryName(existing) ?? throw new DirectoryNotFoundException("Cannot resolve the path " + path + ".");
         }

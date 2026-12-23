@@ -490,7 +490,7 @@ internal sealed partial class Interactive
     static string Label(CodeActivity activity) => activity.Tool.Replace('_', ' ');
     static string Subject(CodeActivity activity)
     {
-        var text = CodeActivityText.Command(activity).ReplaceLineEndings(" ");
+        var text = CodeVisible.Text(CodeActivityText.Command(activity)).ReplaceLineEndings(" ");
         return text == Label(activity) ? "" : text;
     }
 
@@ -507,7 +507,7 @@ internal sealed partial class Interactive
         if (CodeComputer.IsTool(activity.Tool) && ShowComputer(activity)) return;
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
-        var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+        var lines = CodeVisible.Text(CodeActivityText.Result(activity)).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
         int limit = activity.State == "Failed" ? 10 : 6;
         var output = new List<string>();
         if (lines.Length > limit) output.Add(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
@@ -555,7 +555,7 @@ internal sealed partial class Interactive
         ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
-        var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+        var lines = CodeVisible.Text(CodeActivityText.Result(activity)).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
         int limit = activity.State == "Failed" ? 10 : 6;
         if (lines.Length > limit) Term.Line(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
         foreach (var line in lines.TakeLast(limit)) Term.Line(Term.Paint(Term.Dim, "    │ " + Term.Clip(line, Term.Width - 8)));
@@ -680,14 +680,7 @@ internal sealed partial class Interactive
         if (request.Tool == CodeComputer.AccessTool && choices.Length == 3) return AskApp(request, choices, cancellation);
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, choices.Length >= 2 && CodeApprovalChoices.Title(request) is { } title ? title : "Review " + tool));
-        foreach (var line in request.Description.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
-        var detail = request.Detail.ReplaceLineEndings("\n").Split('\n');
-        foreach (var line in detail.Take(40))
-        {
-            string style = line.StartsWith('+') ? Term.Green : line.StartsWith('-') ? Term.Red : Term.Dim;
-            Term.Line(bar + Term.Paint(style, Term.Clip(line, Term.Width - 6)));
-        }
-        if (detail.Length > 40) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - 40} more lines"));
+        ShowRequest(request);
         if (request.Jpeg != null) Term.Line(bar + Term.Paint(Term.Dim, "A screenshot is attached to this request; it can be viewed in the desktop app."));
         if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return choices.Length >= 2 ? CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length) : false; }
         // A question with named choices: the same choices as the app, numbered; Esc keeps the last.
@@ -700,15 +693,15 @@ internal sealed partial class Interactive
             Term.Line(picked == '\0' ? "cancelled" : choices[index]);
             return CodeApprovalChoices.Choose(request, index, choices.Length);
         }
-        // access.md board C: a command offers once, all commands this session, always, no.
+        // access.md board C: a command offers once, all commands this session, always, no. Always only when a rule could answer.
         if (CodeSessionAllows.IsCommand(request))
         {
             while (true)
             {
                 Term.Line("  " + Term.Paint(Term.Accent, "1") + " Yes   " + Term.Paint(Term.Accent, "2") + " Yes, all commands this session   " +
-                          Term.Paint(Term.Accent, "3") + " Always allow \"" + CodeApprovalRules.Suggest(request.Tool, request.RuleSubject) + "\" in this project   " + Term.Paint(Term.Accent, "4") + " No");
+                          (request.Offer is { } offer ? Term.Paint(Term.Accent, "3") + " Always allow \"" + offer + "\" in this project   " : "") + Term.Paint(Term.Accent, "4") + " No");
                 Term.Write("  › ");
-                char pick = Choose("1234yan\x1b", cancellation);
+                char pick = Choose(request.Offer != null ? "1234yan\x1b" : "124yn\x1b", cancellation);
                 if (pick is '\0') { Term.Line("cancelled"); return false; }
                 if (pick is '4' or 'n' or '\x1b') { Term.Line(Term.Paint(Term.Yellow, "declined")); return false; }
                 if (pick is '1' or 'y') { Term.Line(Term.Paint(Term.Green, "allowed once")); return true; }
@@ -720,19 +713,13 @@ internal sealed partial class Interactive
                     return true;
                 }
                 Term.Line("always");
-                string prefix = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject);
-                Term.Write($"  Allow {tool} when it starts with [{Term.Paint(Term.Cyan, prefix)}] (Enter keeps it, a single - cancels): ");
-                string? typed = Console.ReadLine();
-                if (typed?.Trim() == "-") continue;
-                string subject = string.IsNullOrWhiteSpace(typed) ? prefix : typed.Trim();
-                try { CodeApprovalRules.Add(host, scope.Root, new(request.Tool, subject, true, DateTimeOffset.UtcNow)); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + tool + " · " + subject)); return true; }
-                catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); }
+                if (SaveRule(request)) return true;
             }
         }
         while (true)
         {
-            Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} always for this project…   {Term.Paint(Term.Accent, "n")} decline  › ");
-            char choice = Choose("yan\x1b", cancellation);
+            Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {(request.Offer != null ? Term.Paint(Term.Accent, "a") + " always for this project…   " : "")}{Term.Paint(Term.Accent, "n")} decline  › ");
+            char choice = Choose(request.Offer != null ? "yan\x1b" : "yn\x1b", cancellation);
             if (choice is '\0') { Term.Line("cancelled"); return false; }
             if (choice is 'n' or '\x1b') { Term.Line(Term.Paint(Term.Yellow, "declined")); return false; }
             if (choice == 'y') { Term.Line(Term.Paint(Term.Green, "allowed once")); return true; }
@@ -743,18 +730,7 @@ internal sealed partial class Interactive
                 try { CodeNetworkSettings.Allow(host, scope.Root, request.RuleSubject); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + request.RuleSubject + " in this project") + Term.Paint(Term.Dim, "  ·  /network lists them")); return true; }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); continue; }
             }
-            string suggested = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject);
-            Term.Write($"  Allow {tool} when it starts with [{Term.Paint(Term.Cyan, suggested)}] (Enter keeps it, a single - cancels): ");
-            var typed = Console.ReadLine()?.Trim();
-            if (typed is null or "-") continue;
-            try
-            {
-                var rule = new CodeApprovalRule(request.Tool, typed.Length == 0 ? suggested : typed, true, DateTimeOffset.UtcNow);
-                CodeApprovalRules.Add(host, scope.Root, rule);
-                Term.Line(Term.Paint(Term.Green, "  Saved: " + rule.Label) + Term.Paint(Term.Dim, "  ·  /rules lists and revokes"));
-                return true;
-            }
-            catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); }
+            if (SaveRule(request)) return true;
         }
     }
 
@@ -947,7 +923,7 @@ internal sealed partial class Interactive
         foreach (var family in ThemeFamilies.All)
         {
             bool current = family == Term.Theme;
-            string swatch = Term.Styled ? $"\x1b[38;2;{(family.Dark.Accent >> 16) & 0xFF};{(family.Dark.Accent >> 8) & 0xFF};{family.Dark.Accent & 0xFF}m■{Term.Reset} \x1b[38;2;{(family.Light.Accent >> 16) & 0xFF};{(family.Light.Accent >> 8) & 0xFF};{family.Light.Accent & 0xFF}m■{Term.Reset}" : "";
+            string swatch = Term.Styled ? $"{Term.Mark}[38;2;{(family.Dark.Accent >> 16) & 0xFF};{(family.Dark.Accent >> 8) & 0xFF};{family.Dark.Accent & 0xFF}m■{Term.Reset} {Term.Mark}[38;2;{(family.Light.Accent >> 16) & 0xFF};{(family.Light.Accent >> 8) & 0xFF};{family.Light.Accent & 0xFF}m■{Term.Reset}" : "";
             Term.Line($"  {(current ? Term.Paint(Term.Accent + Term.Bold, "›") : " ")} {swatch} {family.Slug.PadRight(12)}{(current ? Term.Paint(Term.Dim, "current") : "")}");
         }
         Term.Line(Term.Paint(Term.Dim, "  /theme NAME chooses one. It is shared with Mason Agent's Appearance setting."));
@@ -993,7 +969,6 @@ internal sealed partial class Interactive
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/rewind [N] [files|conversation]", "Go back to before one of your messages (Esc Esc on an empty prompt)"),
             ("/compact", "Summarize a long conversation to free context"),
-            ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/languages [all|install NAME]", "The language server that checks each language's edits; install one"),
             ("/agent [name|none]", "Use a custom agent from .mason/agents"),
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
@@ -1006,7 +981,7 @@ internal sealed partial class Interactive
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
         ];
-        rows = [.. rows[..^2], .. HarnessHelp, .. WebSearchHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
+        rows = [.. rows[..^2], .. RulesHelp, .. HarnessHelp, .. WebSearchHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
         Term.Line();
         foreach (var (command, text) in rows) Term.Line($"  {Term.Paint(Term.Accent, command.PadRight(36))} {Term.Paint(Term.Dim, text)}");
         Term.Line();
@@ -1143,21 +1118,6 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Green, $"  ✓ {result.Restored} restored, {result.Created} created, {result.Deleted} deleted") +
             (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : "") +
             (result.NotPutBack.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  could not be put back: {result.NotPutBackWords}") : ""));
-    }
-
-    void Rules(string rest)
-    {
-        var rules = CodeApprovalRules.Load(host, scope.Root).ToList();
-        if (rest.StartsWith("revoke", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!int.TryParse(rest[6..].Trim(), out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");
-            CodeApprovalRules.Remove(host, scope.Root, rules[number - 1]);
-            Term.Line(Term.Paint(Term.Dim, "  Revoked: " + rules[number - 1].Label)); return;
-        }
-        if (rules.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
-        Term.Line();
-        for (int i = 0; i < rules.Count; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(rules[i].Allow ? Term.Paint(Term.Green, "allow") : Term.Paint(Term.Red, "deny "))}  {rules[i].Tool.Replace('_', ' ')}  {Term.Paint(Term.Cyan, rules[i].Subject.Length == 0 ? "(any)" : rules[i].Subject)}");
-        Term.Line(Term.Paint(Term.Dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
     }
 
     void Agent(string rest)

@@ -1434,7 +1434,7 @@ public sealed partial class MainWindow
         {
             CaptureViewer(null);
             // The real card (Approve builds it); the capture never answers it.
-            _ = Approve(new CodeApproval("edit_file", "Edit catalog.py", "Adds a cursor parameter to catalog() and keeps the offset API.") { Subject = "catalog.py" }, CancellationToken.None);
+            _ = Approve(new CodeApproval("edit_file", "Edit catalog.py", "Adds a cursor parameter to catalog() and keeps the offset API.") { Subject = "catalog.py", Offer = "catalog.py" }, CancellationToken.None);
         }));
         extraCaptures.Add(("computer-ask-paint", () =>
         {
@@ -1499,7 +1499,7 @@ public sealed partial class MainWindow
         {
             CaptureViewer(null); if (session == null) return;
             CodeAccess.Apply(session, CodePermission.Auto); ShowAccess();
-            _ = Approve(new CodeApproval("run_command", "gcc -O2 -Wall -Wextra -o bubbles bubbles.c -lm", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet"), CancellationToken.None);
+            _ = Approve(new CodeApproval("run_command", "gcc -O2 -Wall -Wextra -o bubbles bubbles.c -lm", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet") { Offer = "gcc" }, CancellationToken.None);
         }));
         extraCaptures.Add(("code-commands-allowed", () =>
         {
@@ -1519,6 +1519,21 @@ public sealed partial class MainWindow
             levelChip.Flyout.ShowAt(levelChip); captureFlyout = (levelMenu, levelFlyout);
         }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
+        // review-fixes.md §1: a question that no saved rule could answer, and a project's saved rules with the row that adds one.
+        extraCaptures.Add(("code-command-ask-once", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            CodeAccess.Apply(session, CodePermission.Auto); ShowAccess();
+            _ = Approve(new CodeApproval("run_command", "git log --oneline > history.txt\nprintf 'done\u001b[2K\r' | tee -a \"$HOME/\u202egol.txt\"", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet"), CancellationToken.None);
+        }));
+        extraCaptures.Add(("code-saved-rules", () =>
+        {
+            pendingApproval?.TrySetResult(false);
+            CaptureViewer(null); if (session == null) return;
+            var at = DateTimeOffset.UtcNow;
+            CodeApprovalRules.Save(store.SettingsRoot, session.Workspace, [new("run_command", "dotnet test", true, at), new("run_command", "git push", false, at), new(CodeEditRules.Tool, "src/", true, at), new(CodeEditRules.Tool, "secrets/", false, at)]);
+            CaptureViewer("harness");
+        }));
         // Steps open in place (steps-and-rewind.md §2): the latest run's Worked card open, scrolled into view.
         extraCaptures.Add(("code-steps", () =>
         {
@@ -1808,7 +1823,7 @@ public sealed partial class MainWindow
                 backgroundAskFor = asking.Status.Decision.Id;
                 var spec = tasks.Spec(asking.Id); var id = asking.Id; var pending = asking.Status.Decision;
                 backgroundAsk.Title = "Approval for " + spec.Name;
-                backgroundAsk.Message = pending.Approval.Description.ReplaceLineEndings(" ");
+                backgroundAsk.Message = CodeVisible.Line(pending.Approval.Description);
                 var message = CodeNote("");
                 backgroundAsk.ActionButton = null;
                 backgroundAsk.Content = Row(
@@ -3101,36 +3116,24 @@ public sealed partial class MainWindow
             FrameworkElement detail;
             if (isCommand)
             {
-                var commandLine = new TextBlock { Text = request.Description, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                var commandLine = new TextBlock { Text = CodeVisible.Text(request.Description), FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
                 var commandBox = new Border { Child = new ScrollViewer { Content = commandLine, MaxHeight = 150, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled },
                     Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 8, 10, 8) };
-                var where = CodeNote(request.Detail, 12); where.TextWrapping = TextWrapping.Wrap;
+                var where = CodeNote(CodeVisible.Text(request.Detail), 12); where.TextWrapping = TextWrapping.Wrap;
                 detail = Stack(commandBox, where);
             }
             else
             {
-                var described = new TextBlock { Text = request.Description, Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap };
-                var scroll = CodeScroll(Stack(described, CodeNote(request.Detail))); scroll.MaxHeight = 190; detail = scroll;
+                var described = new TextBlock { Text = CodeVisible.Text(request.Description), Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap };
+                var scroll = CodeScroll(Stack(described, CodeNote(CodeVisible.Text(request.Detail)))); scroll.MaxHeight = 190; detail = scroll;
             }
             var toolName = request.Tool.Replace('_', ' ');
             var allow = IconButton("\uE73E", "Allow once", (_, _) => completion.TrySetResult(true), true);
             var decline = IconButton("\uE711", "Decline", (_, _) => completion.TrySetResult(false));
-            // G4: "Always allow" saves a project rule; the suggested subject is the program and first argument, the folder or the server.
-            var rule = new TextBox { Header = "Allow when it starts with", Text = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject), FontFamily = new FontFamily("Cascadia Mono, Consolas"), MinWidth = 320 };
-            var ruleNote = new TextBlock { Text = isCommand ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Harness settings." : "Saved for this project in your Mason profile. Remove it in Harness settings.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
-            var always = new Button { Content = Row(Glyph("\uE8FB"), new TextBlock { Text = "Always allow…" }) };
-            var saveRule = Button("Save rule and allow", (_, _) =>
-            {
-                try
-                {
-                    if (owner != null) CodeApprovalRules.Add(store.SettingsRoot, owner.Workspace, new(request.Tool, rule.Text.Trim(), true, DateTimeOffset.UtcNow));
-                    always.Flyout?.Hide(); completion.TrySetResult(true);
-                }
-                catch (Exception e) { ruleNote.Text = e.Message; }
-            }, true);
-            always.Flyout = new Flyout { Content = Stack(new TextBlock { Text = "Always allow " + toolName, Style = Token("MasonBodyStrong") }, rule, ruleNote, saveRule) };
+            // "Always allow…" saves a project rule for the start of the command, the folder or the server.
+            var always = AlwaysAllow(store.SettingsRoot, request, owner, () => completion.TrySetResult(true));
             // A host is kept exactly, not as a prefix: one list per project for commands and the web tools.
-            if (request.Tool == "network")
+            if (request.Tool == "network" && always != null)
             {
                 always.Flyout = null;
                 always.Content = new TextBlock { Text = "Always for this project" };
@@ -3142,7 +3145,6 @@ public sealed partial class MainWindow
                 allow.Content = Row(Glyph(""), new TextBlock { Text = "Once" });
                 decline.Content = Row(Glyph(""), new TextBlock { Text = "No" });
             }
-            AutomationProperties.SetName(always, "Always allow " + toolName + " in this project");
             AutomationProperties.SetName(allow, "Allow " + toolName + " once"); AutomationProperties.SetName(decline, "Decline " + toolName);
             var icon = MascotImage(PoseApproval, 28, "waiting for your decision");
             var heading = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
@@ -3179,10 +3181,10 @@ public sealed partial class MainWindow
                 AutomationProperties.SetName(allowSession, CodeSessionAllows.Button);
                 // Beside an open side panel the four don't fit on one line.
                 var answers = new WrapRow { Spacing = 8, LineSpacing = 8 };
-                foreach (var answer in new[] { allow, allowSession, always, decline }) answers.Children.Add(answer);
+                foreach (var answer in always == null ? new[] { allow, allowSession, decline } : [allow, allowSession, always, decline]) answers.Children.Add(answer);
                 approvalBody.Children.Add(answers);
             }
-            else approvalBody.Children.Add(Row(allow, always, decline));
+            else approvalBody.Children.Add(always == null ? Row(allow, decline) : Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
             // No wider than the message box under it.
@@ -3190,7 +3192,7 @@ public sealed partial class MainWindow
             approvalHost.Content = approvalCard; FadeIn(approvalCard);
             var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
             TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
-            Notifications.Show("Mason needs your review", (owner?.Title ?? "Coding session") + " · " + request.Description, window, PoseApproval);
+            Notifications.Show("Mason needs your review", (owner?.Title ?? "Coding session") + " · " + CodeVisible.Line(request.Description), window, PoseApproval);
             try { return await completion.Task; }
             finally { approvalHost.Content = null; pendingApproval = null; TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
         }
