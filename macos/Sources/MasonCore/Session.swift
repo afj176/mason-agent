@@ -315,14 +315,19 @@ public struct Compacted: Codable, Equatable, Identifiable {
     public var after: Int?
     /// True when clearing old tool results made enough room, so no summary was written (run-fixes.md §3).
     public var cleared: Bool?
+    /// What a chat says about how a message was sent, in place of the sizes (ChatContext).
+    public var said: String?
     public init(at: Int, before: Int?, after: Int?, cleared: Bool = false) { self.at = at; self.before = before; self.after = after; self.cleared = cleared ? true : nil }
+    init(said: String) { at = 0; self.said = said }
 
     public static let label = "Context compacted"
     /// "Context compacted · 26k → 14k", or "Context compacted" when the sizes are not known; "Cleared old tool results
     /// to make room" when no summary was needed.
     public var line: String {
+        if let said { return said }
         if cleared == true { return Compaction.clearedLine }
-        guard let before, let after, before > 0, after > 0 else { return Compacted.label }
+        // What the last steps added is not in the count before, so a summary can come out larger than it.
+        guard let before, let after, after > 0, before > after else { return Compacted.label }
         return Compacted.label + " · " + LiveStrip.compact(before) + " → " + LiveStrip.compact(after)
     }
     /// The prompt after a compaction, estimated from how much of the conversation's text is left.
@@ -349,6 +354,8 @@ public struct Session: Codable, Identifiable {
     public var activities: [Activity] = []
     public var turns: [Turn] = []
     public var promptTokens: Int?
+    /// How many messages that count covers; what came after them is estimated (PromptSize).
+    public var countedMessages: Int?
     /// Told to the model with the next request: what the user undid or redid outside the conversation.
     public var pendingNote: String?
     /// The custom agent whose instructions frame each request, if one is selected.

@@ -125,6 +125,7 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 8) {
             if model.modelChip.isLoading || model.held.holds(model.chatBox) { HoldLine(chat: true) }
             else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
+            else if let note = model.chat?.contextNote { Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted) }
             composerBox
         }
         .frame(maxWidth: Size.thread)

@@ -1814,6 +1814,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         for (const ToolSpec& tool : offered) {
             if (std::none_of(recoverable.begin(), recoverable.end(), [&](const ToolSpec& listed) { return listed.name == tool.name; })) recoverable.push_back(tool);
         }
+        // Set while a prompt the server turned down as longer than its context is shortened and asked again.
+        std::exception_ptr too_long;
+        // Whether the next prompt is the first one since the conversation was shortened.
+        bool just_shortened = false;
+        // Whether the model's server counts what it is sent, as far as this session knows.
+        bool counts = std::any_of(session.turns.begin(), session.turns.end(), [](const Turn& turn) { return turn.peak_prompt_tokens > 0; });
         // docs/design/harness-like-codex-claude.md §1: no step limit (0) goes on until the model answers or the user stops it.
         for (int step = 0; action_limit <= 0 || step < action_limit; step++) {
             check_cancel(cancel);
@@ -1821,31 +1827,26 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             step_note_ = limits_line(step + 1, action_limit, used_ms(), time_limit);
             // A message the user sent while the model worked joins the conversation before the next model call.
             if (depth_ == 0) take_steering(session);
+            const int tokens_before = prompt_size::next(session.prompt_tokens, session.messages, run_offered, counts);
             if (!session.automatic_compaction) {
                 // Off: never summarized by itself; a full context stops the run, with the originals kept.
-                if (compaction::full(session.prompt_tokens, window_)) throw Error(compaction::kFullMessage);
-            } else if (compaction::needed(session, window_)) {
+                if (session.prompt_tokens > 0 && compaction::full(tokens_before, window_)) throw Error(compaction::kFullMessage);
+            } else if (compaction::needed(session, tokens_before, window_)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
-                // What the last accepted prompt held, and how much of it was not the messages (the tools, the template),
-                // so the size after is the messages left plus that.
-                const int tokens_before = session.prompt_tokens;
-                const int overhead = std::max(0, tokens_before - compaction::estimate_tokens(session.messages));
+                // The last accepted prompt ended before the model's last reply. One that was turned down, or that no server
+                // counted, is taken whole.
+                const bool whole = too_long || session.prompt_tokens == 0;
+                const prompt_size::Measure measure(session.messages, run_offered, whole ? tokens_before : session.prompt_tokens, whole ? 0 : prompt_size::since_last_reply(session.messages));
                 // docs/design/run-fixes.md §3, like Claude Code: old tool results are cleared first. When that leaves the
                 // prompt under 60% of the window, no summary is asked for.
-                bool enough = false;
-                if (compaction::clear_old_results(session.messages) > 0) {
-                    const int cleared_to = compaction::estimate_tokens(session.messages) + overhead;
-                    if (cleared_to < window_ * compaction::kClearedEnough) {
-                        const std::string clearing = begin_check("Compacting the conversation");
-                        end_check(&session, clearing, compaction::kClearedLine, kNoteState);
-                        session.prompt_tokens = cleared_to;
-                        if (!session.turns.empty()) session.turns.back().cleared++;
-                        store_.save(session);
-                        unchanged_reads.clear();
-                        enough = true;
-                    }
-                }
-                if (!enough && compaction::cut(session.messages, 6) >= 3) {  // else nothing is old enough yet
+                // What the model has not answered yet stays: a result it never saw would only be asked for again.
+                const size_t waiting = compaction::unanswered(session);
+                const std::vector<ChatMessage> uncleared = session.messages;
+                const bool cleared = compaction::clear_old_results(session.messages, std::max(compaction::kKeptResults, waiting)) > 0;
+                bool shortened = false, left_whole = false;
+                const bool enough = cleared && measure(session.messages) < window_ * compaction::kClearedEnough;
+                const size_t keep = std::max(waiting, compaction::beside_summary(session.messages, 6, window_));
+                if (!enough && compaction::worth_a_summary(session.messages, compaction::cut(session.messages, keep), window_)) {  // else nothing is old enough yet
                     emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
                     const std::string compacting = begin_check("Compacting the conversation");
                     // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
@@ -1853,26 +1854,29 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     // (docs/design/review-fixes.md §7), else with the newest steps that fit.
                     bool compacted = false;
                     bool kept_newest = false;
-                    bool left_whole = false;
                     try {
-                        compacted = compaction::compact(session, model_, 6, cancel);
+                        compacted = compaction::compact(session, model_, keep, cancel, false, window_);
                     } catch (const Cancelled&) {
                         throw;
                     } catch (const std::exception&) {
                         try {
-                            compacted = compaction::compact(session, model_, 6, cancel, true);
+                            compacted = compaction::compact(session, model_, keep, cancel, true, window_);
                         } catch (const Cancelled&) {
                             throw;
                         } catch (const std::exception&) {
                             left_whole = compaction::has_room(tokens_before, window_);
-                            if (left_whole) session.summary_again_at = tokens_before + window_ / 20;
-                            else kept_newest = compaction::keep_newest(session, window_, 6);
+                            if (left_whole) {
+                                session.messages = uncleared;
+                                session.summary_again_at = tokens_before + window_ / 20;
+                            } else {
+                                kept_newest = compaction::keep_newest(session, window_, keep);
+                            }
                         }
                     }
                     // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
                     // 26K → 14K", not a "Mason caught" entry.
-                    const bool shortened = kept_newest || compacted;
-                    end_check(&session, compacting, shortened ? compaction::line(tokens_before, compaction::estimate_tokens(session.messages) + overhead) : compaction::kNotShortened, kNoteState);
+                    shortened = kept_newest || compacted;
+                    end_check(&session, compacting, shortened ? compaction::line(tokens_before, measure.usual(session.messages)) : compaction::kNotShortened, kNoteState);
                     if (kept_newest) {
                         store_.save(session);
                         unchanged_reads.clear();
@@ -1884,9 +1888,39 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     }
                     else if (!left_whole) session.prompt_tokens = 0;
                 }
+                const bool more = !enough && !left_whole && compaction::make_room(session, measure, window_);
+                just_shortened = !left_whole && (shortened || cleared || more);
+                if (shortened) {
+                    if (more) store_.save(session);
+                } else if (just_shortened) {
+                    end_check(&session, begin_check("Compacting the conversation"), compaction::kClearedLine, kNoteState);
+                    session.prompt_tokens = measure(session.messages);
+                    session.turns.back().cleared++;
+                    store_.save(session);
+                    unchanged_reads.clear();
+                } else if (too_long) {
+                    // Nothing older is left to shorten. What the server turned down would be turned down again.
+                    std::rethrow_exception(too_long);
+                }
             }
             const std::vector<ToolSpec>& sent = run_offered;
-            ModelReply reply = ask_model(session, sent, cancel);
+            ModelReply reply;
+            try {
+                reply = ask_model(session, sent, cancel);
+                too_long = nullptr;
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception& error) {
+                // Mason cannot count every prompt before it is sent. One the server turns down as longer than its context is
+                // shortened and asked once more (docs/design/review-fixes.md §9).
+                const std::optional<prompt_size::Refusal> refusal = prompt_size::refusal(error);
+                if (too_long || !refusal) throw;
+                if (!session.automatic_compaction) throw Error(compaction::kFullMessage);
+                too_long = std::current_exception();
+                window_ = prompt_size::learn(*refusal, session.prompt_tokens, session.messages, window_);
+                step--;  // The model did not see it.
+                continue;
+            }
             // Calls the model wrote as text instead of through the tool-call channel are read in its template's format
             // (docs/design/harness-parity.md §3), and the words beside them are the reply's text. One that was meant but
             // cannot be read goes back with the reason.
@@ -1900,7 +1934,14 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (!written.calls.empty() && !trim(reply.text).empty()) session.turns.back().notes.push_back({"text", reply.text, session.activities.size(), 0, ""});
             }
             for (const std::string& name : read_arguments(reply)) note(session, "format", "The arguments of a " + name + " call were not valid JSON and were repaired.");
-            if (reply.prompt_tokens > 0) session.prompt_tokens = reply.prompt_tokens;
+            // An older count says nothing about a prompt that came back without one.
+            counts = reply.prompt_tokens > 0;
+            session.prompt_tokens = reply.prompt_tokens;
+            // Still over three quarters right after it was shortened, as with long rules in a small context: the next summary
+            // waits until the conversation has grown.
+            const int took = counts ? reply.prompt_tokens : prompt_size::next(0, session.messages, run_offered, false);
+            if (just_shortened && compaction::needed(took, window_)) session.summary_again_at = took + window_ / 20;
+            just_shortened = false;
             session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
             if (reply.tokens_per_second > 0) session.tokens_per_second = session.turns.back().tokens_per_second = reply.tokens_per_second;
             report_progress(session);
@@ -3904,7 +3945,7 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
             reply = model_.stream(sent, tools, sink, cancel);
             break;
         } catch (const ModelUnavailable& error) {
-            if (!error.retryable()) throw;
+            if (!error.retryable() || prompt_size::refusal(error)) throw;
             if (attempt >= kModelRetries) throw ModelDropped(std::string(error.what()) + " Mason tried " + std::to_string(kModelRetries) + " more times.", error.status);
             const double seconds = error.retry_after > 0 ? error.retry_after : static_cast<double>(1 << attempt);
             emit_({AgentEvent::Kind::Status, "The model server dropped the step; trying again in " + std::to_string(static_cast<int>(std::ceil(seconds))) + " s", {}});

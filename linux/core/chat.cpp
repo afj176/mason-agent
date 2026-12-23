@@ -15,6 +15,7 @@
 #include <optional>
 #include <map>
 #include <set>
+#include <utility>
 
 #include <algorithm>
 
@@ -466,19 +467,25 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
     }
 }
 
-/// Shortens a long chat before its next answer. A summary that does not come is asked for once more; then the message
-/// goes with the whole chat while that still fits, else with its newest part (docs/design/review-fixes.md §7).
+/// Shortens a long chat before its next answer: the newest messages stay word for word, four at most, and a summary
+/// stands for the rest. One that does not come is asked for once more. What still does not fit goes without its oldest
+/// part, so a message that fits by itself is always sent (docs/design/review-fixes.md §7, §9).
 bool shorten(Session& chat, ChatModel& model, int prompt_tokens, int window, const CancelToken& cancel) {
+    const int beside = std::max(0, prompt_tokens - compaction::next_prompt(0, chat.messages));  // the tools and the template
+    const size_t keep = compaction::beside_summary(chat.messages, 4, window);
+    bool shortened = false;
     for (const bool smaller : {false, true}) {
         try {
-            return compaction::compact(chat, model, 4, cancel, smaller);
+            shortened = compaction::compact(chat, model, keep, cancel, smaller);
+            break;
         } catch (const Cancelled&) {
             throw;
         } catch (const std::exception&) {
             check_cancel(cancel);
         }
     }
-    return !compaction::has_room(prompt_tokens, window) && compaction::keep_newest(chat, window, 4);
+    if (!compaction::has_room(compaction::next_prompt(0, chat.messages) + beside, window) && compaction::keep_newest(chat, window, 1)) return true;
+    return shortened;
 }
 
 }  // namespace
@@ -522,23 +529,38 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         const std::string label = typed.empty() ? attachments.front().name : typed;
         conversation.title = utf8_length(label) > 55 ? utf8_prefix(label, 55) + "…" : label;
     }
-    // A request that was stopped leaves a question without an answer; the next message joins it, so turns keep alternating.
-    if (conversation.messages.back().role == "user") conversation.messages.back().content += "\n\n" + content;
-    else conversation.messages.push_back({"user", content, {}, ""});
+    ChatMessage message{"user", content, {}, ""};
     for (const ChatAttachment& file : attachments) {
-        if (!file.image.empty()) conversation.messages.back().images.push_back(file.image);
+        if (!file.image.empty()) message.images.push_back(file.image);
+    }
+    // A request that was stopped leaves a question without an answer; the next message joins it, so turns keep alternating.
+    // A question too long to be sent with this one stays behind, or it would stop every later message too.
+    if (ChatMessage& last = conversation.messages.back(); last.role != "user") {
+        conversation.messages.push_back(message);
+    } else if (const int room = model.context_window(); room > 0 && !compaction::has_room(compaction::next_prompt(0, {conversation.messages.front(), last, message}), room)) {
+        conversation.archived.push_back(std::exchange(last, message));
+    } else {
+        last.content += "\n\n" + content;
+        last.images.insert(last.images.end(), message.images.begin(), message.images.end());
     }
     conversation.model = model.name();
     store.save(conversation);
 
     const int window = model.context_window();
+    // A chat shortened for a message that then gets no answer is as it was before, as it is in the store.
+    struct Whole {
+        ChatConversation& conversation;
+        std::optional<ChatConversation> before;
+        ~Whole() { if (before) conversation = std::move(*before); }
+    } whole{conversation, std::nullopt};
     if (!conversation.automatic_compaction) {
         if (compaction::full(conversation.prompt_tokens, window)) throw Error(compaction::kChatFullMessage);
-    } else if (compaction::needed(conversation.prompt_tokens, window)) {
+    } else if (const int prompt = compaction::next_prompt(conversation.prompt_tokens, conversation.messages); compaction::needed(prompt, window)) {
         Session holder;
         holder.messages = conversation.messages;
         holder.archived = conversation.archived;
-        if (shorten(holder, model, conversation.prompt_tokens, window, cancel)) {
+        if (shorten(holder, model, prompt, window, cancel)) {
+            whole.before = conversation;
             conversation.messages = holder.messages;
             conversation.archived = holder.archived;
             conversation.compactions++;
@@ -598,6 +620,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             reply = model.stream(conversation.messages, sent, sink, cancel);
         }
         check_cancel(cancel);
+        whole.before.reset();
         keep_thinking(reply);
         if (reply.tool_calls.empty() && !sent.empty()) {
             WrittenCalls written = written_calls(reply.text, sent, model.template_markers(), reply.finish_reason == "length");

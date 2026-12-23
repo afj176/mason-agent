@@ -43,7 +43,7 @@ core_sources = files(
   'core/rx.cpp',
   'core/sandbox_worktree.cpp',
   'core/session_changes.cpp',
-  'core/written_json.cpp', 'core/written_calls.cpp',
+  'core/written_json.cpp', 'core/prompt_size.cpp', 'core/written_calls.cpp',
   'core/own_git.cpp',
   'core/snapshot_compare.cpp',
   'core/put_back.cpp',

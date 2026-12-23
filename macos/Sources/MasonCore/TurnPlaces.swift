@@ -70,6 +70,8 @@ public enum TurnPlaces {
         let instructions = session.messages.first?.role == "system" ? 1 : 0
         session.messages = Array(session.messages.prefix(place))
         session.turns = Array(session.turns.prefix(index))
+        // The count was of the conversation with what was taken back.
+        session.promptTokens = nil
         guard let earlier = session.earlier else { return nil }
         let left = Earlier(summary: earlier.summary, requests: Compaction.requests(session))
         session.earlier = left

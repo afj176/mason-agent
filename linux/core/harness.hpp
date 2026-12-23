@@ -5,6 +5,7 @@
 #include <unordered_set>
 
 #include "model.hpp"
+#include "prompt_size.hpp"
 #include "workspace.hpp"
 
 namespace mason {
@@ -139,6 +140,8 @@ size_t characters(int window);
 /// at line breaks when one is near, with "[N characters left out of the middle to fit the model's context. …]" saying
 /// how to get the rest for this tool.
 std::string fit(const std::string& tool, const std::string& text, int window);
+/// The same with a cap of `most` characters.
+std::string fit_in(const std::string& tool, const std::string& text, size_t most);
 /// How to get what was left out, for one tool.
 std::string how_to_get_more(const std::string& tool);
 }  // namespace result_budget
@@ -149,10 +152,14 @@ std::string how_to_get_more(const std::string& tool);
 /// model's context. The messages it replaces are kept in the session's archive; nothing is thrown away.
 namespace compaction {
 
-/// Compaction starts by itself when the last request used this share of the model's context.
+/// Compaction starts by itself when the next prompt takes this share of the model's context.
 constexpr double kThreshold = 0.75;
-bool needed(const Session& session, int window);
+/// About how many tokens the next prompt takes: the last accepted one, and what was said since. All of it by its size
+/// when no server counted yet.
+int next_prompt(int prompt_tokens, const std::vector<ChatMessage>& messages);
 bool needed(int prompt_tokens, int window);
+/// The same for a session whose next prompt takes this much. After a summary that did not help, the next one waits.
+bool needed(const Session& session, int prompt, int window);
 /// Whether an unshortened prompt can still be sent when no summary came: about an eighth of the context is left for the reply.
 bool has_room(int prompt_tokens, int window);
 /// What a coding run stops with when its context is full and automatic compaction is off (the same words as Windows).
@@ -166,9 +173,22 @@ std::pair<bool, std::string> auto_text(const std::string& argument, bool current
 /// Where the kept tail begins when `keep` recent messages stay as they are. A tool result is never separated from
 /// the assistant message that asked for it.
 size_t cut(const std::vector<ChatMessage>& messages, size_t keep);
+/// How many of the newest messages stay word for word beside a summary: `most`, or fewer when they take more than a third
+/// of the context.
+size_t beside_summary(const std::vector<ChatMessage>& messages, size_t most, int window);
+/// How many of the newest messages the model has not answered yet: the calls whose results it has not seen, or the request,
+/// and all that follows. They stay as they are while the rest is shortened.
+size_t unanswered(const Session& session);
+/// Whether what stands before `start` is worth a summary: two messages, or one that takes more than a third of the context.
+/// A request that fits no prompt would stop every later one too.
+bool worth_a_summary(const std::vector<ChatMessage>& messages, size_t start, int window);
+/// The most requests one summary makes. A longer history gives up its oldest part first: a session that grew in a large
+/// context can go on in a small one.
+constexpr size_t kMaxParts = 64;
 /// Summarises everything before the most recent `keep` messages. Returns false when there was nothing to compact.
 /// `smaller` asks for a shorter summary in smaller pieces: the retry after a failed compaction (agent-loop.md §17).
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr, bool smaller = false);
+/// `window` is the context's size when it is not what the model's server says (0: ask it).
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr, bool smaller = false, int window = 0);
 /// When summarizing failed twice: archives the oldest messages without a summary, keeping the newest that fit in
 /// about half the context (at least the last `keep`), with a note saying so. Returns false when nothing was archived.
 bool keep_newest(Session& session, int window, size_t keep);
@@ -197,10 +217,14 @@ bool carries_summary(const std::string& content);
 /// What a cleared result says: "[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need
 /// it.]", naming the tool and its main argument.
 std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines);
-/// Replaces each tool result older than the newest kKeptResults and longer than kClearAbove characters with
+/// Replaces each tool result older than the newest `kept` and longer than kClearAbove characters with
 /// cleared_text. Edits and writes keep their first line. The user's messages, the model's words, the plan and the
 /// user's answers are never cleared. Returns how many results changed.
-size_t clear_old_results(std::vector<ChatMessage>& messages);
+size_t clear_old_results(std::vector<ChatMessage>& messages, size_t kept = kKeptResults);
+/// What the model has not answered yet can fill a small context by itself. Its older results are then cleared too, until the
+/// prompt has room. The newest one stays, and gives up its middle when it alone is too long, as after a change to a
+/// smaller context.
+bool make_room(Session& session, const prompt_size::Measure& measure, int window);
 /// The note the kept messages start with after keep_newest.
 constexpr const char* kKeptNewest = "Earlier steps of this conversation were archived without a summary, because summarizing them failed. Read files again if you need them.";
 

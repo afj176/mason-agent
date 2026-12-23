@@ -974,6 +974,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { session.LiveMessage = ""; session.State = "Stopped";
             endCode = callerCancellation.IsCancellationRequested ? CodeRunEnding.Stopped : CodeRunEnding.TimeLimit;
             session.Detail = callerCancellation.IsCancellationRequested?"Stopped · completed edits are retained. Pending operations will not be replayed.":$"Mason paused this request at its {TimeLimitWords()} time limit. Completed edits and receipts are kept."; Save(); }
+        // docs/design/review-fixes.md §7: the server kept dropping what was asked between two replies. The same pause, with Continue.
+        catch (CodeModelDroppedException error) { session.LiveMessage = ""; session.State = "Stopped"; endCode = CodeRunEnding.ModelDropped; session.Detail = error.Message; Save(); }
         catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error is OperationCanceledException ? CodeToolFailure.TookTooLong : error.Message; if (error is HttpRequestException) endCode ??= CodeRunEnding.ModelUnavailable; Save(); }
         finally
         {
@@ -1053,7 +1055,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             session.State = previousState; session.Detail = previousDetail; Save();
         }
         catch (OperationCanceledException) { session.State = previousState; session.Detail = "Compaction stopped · history and previous checkpoints retained"; Save(); }
-        catch (Exception error) { session.State = previousState; session.Detail = error.Message; Save(); }
+        catch (Exception error) { session.State = previousState; session.Detail = ((error as CodeModelDroppedException)?.InnerException ?? error).Message; Save(); }
         void Save() { session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); }
     }
     /// <summary>Two identical calls in a row returned the same result, and neither was a poll that waited for its job.</summary>

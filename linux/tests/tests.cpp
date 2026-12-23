@@ -1064,7 +1064,8 @@ static void test_compaction() {
     for (int number = 1; number <= 4; number++) answers.replies.push_back(say("Answer."));
     for (int number = 1; number <= 4; number++) Agent(store, answers, nullptr, [](const AgentEvent&) {}).run(busy, "question " + std::to_string(number));
     busy.prompt_tokens = 900;
-    CHECK(compaction::needed(busy, 1000) && !compaction::needed(busy, 4000) && !compaction::needed(busy, 0));
+    const int next = compaction::next_prompt(busy.prompt_tokens, busy.messages);
+    CHECK(compaction::needed(busy, next, 1000) && !compaction::needed(busy, next, 4000) && !compaction::needed(busy, next, 0));
     ScriptedModel model;
     model.window = 1000;
     model.replies = {say("Earlier: two questions were answered."), say("Five.")};
@@ -10452,7 +10453,8 @@ static void test_small_model_harness() {
         Agent(store, model, nullptr, [&](const AgentEvent& event) { events.push_back(event); }).run(busy, "fifth question");
         CHECK(busy.compactions == 1);
         const auto line = std::find_if(busy.turns.back().notes.begin(), busy.turns.back().notes.end(), [](const TurnNote& note) { return note.kind == "check" && note.state == kNoteState; });
-        CHECK(line != busy.turns.back().notes.end() && line->text.rfind("Context compacted · 900 → ", 0) == 0);
+        // The 900 tokens of the last prompt, and what was said since.
+        CHECK(line != busy.turns.back().notes.end() && line->text.rfind("Context compacted · 9", 0) == 0 && line->text.find(" → ") != std::string::npos);
         CHECK(std::none_of(busy.caught.begin(), busy.caught.end(), [](const Caught& entry) { return entry.kind == "compaction"; }));
         CHECK(std::none_of(events.begin(), events.end(), [](const AgentEvent& event) { return event.kind == AgentEvent::Kind::Caught; }));
         // Live and replayed, it is a check row in the note state: no mark, no time.
@@ -10480,6 +10482,10 @@ static void test_small_model_harness() {
 #include "model_reply_tests.inc"
 #include "tool_failure_tests.inc"
 #include "after_no_tests.inc"
+#include "web_page_text_tests.inc"
+#include "prompt_size.hpp"
+#include "prompt_size_tests.inc"
+#include "small_context_tests.inc"
 #include "number_text_tests.inc"
 #include "undrawn_block_tests.inc"
 #include "removed_server_tests.inc"
@@ -10539,6 +10545,11 @@ int main(int argc, char** argv) {
         {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},
         {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
         {"after a no", test_after_no}, {"after a no: hosts", test_after_no_hosts},
+        {"web page text", test_web_page_text},
+        {"how large a prompt is", test_prompt_size},
+        {"small context: a long chat", test_long_chat}, {"small context: a long run", test_long_run_in_small_context},
+        {"small context: smaller than before", test_smaller_context}, {"small context: a prompt that is turned down", test_refused_prompt},
+        {"small context: what the model has not answered yet", test_unanswered_results}, {"small context: a server that sends no counts", test_server_without_counts},
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},

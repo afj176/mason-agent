@@ -68,6 +68,19 @@ static class ContextWindowChecks
         check(moved.State == "Completed" && moved.Checkpoints.Count == 1 && small.Chats.Count is > 1 and <= 66 && Tokens(small.Chats[^1]) < 8_192 * 3 / 4,
             $"a session of 2,000 messages goes on in a context of 8,192 tokens after {small.Chats.Count - 1} summary calls: {moved.State}, {moved.Detail}");
 
+        // ── one reply that reads more than the context holds ─────────────────────────────────
+        var hungry = Grown(0, 0); bool read = false;
+        File.WriteAllText(Path.Combine(hungry.Workspace, "long.txt"), string.Concat(Enumerable.Range(0, 3000).Select(i => $"line {i} {new string('x', 50)}\n")));
+        var reader = new ScriptedModelServer((chat, _) =>
+        {
+            if (Said(chat, "system").Contains("condense a coding session")) return Words("## The request\nRead it.\n## What's left\nNothing.");
+            if (read) return Words("Done.");
+            read = true; return Calls("tool_calls", Enumerable.Range(0, 12).Select(i => Call("read_file", new { path = "long.txt", offset = i * 240 + 1, limit = 240 })).ToArray());
+        }) { Context = 32_768 };
+        await new CodeEngine(store, reader.Coder(), (_, _) => Task.FromResult(true), () => { }).Run(hungry, "Read it.", default);
+        check(hungry.State == "Completed" && hungry.Activities.Count(a => a.Tool == "read_file" && a.State == "Completed") == 12 && Tokens(reader.Chats[^1]) < 32_768 * 7 / 8,
+            $"a reply that reads more than the context holds does not end the run: {hungry.State}, {hungry.Detail}, then {Tokens(reader.Chats[^1]):N0} tokens");
+
         // ── an unknown context ───────────────────────────────────────────────────────────────
         var system = new CodeMessage("system", "Rules."); string? said = null;
         try { await CodeContext.Prepare(Grown(100, 100), system, new NoCounter(), () => { }, _ => { }, default); } catch (InvalidOperationException e) { said = e.Message; }

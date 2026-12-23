@@ -1899,7 +1899,7 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(chat.compactions, 1)
         XCTAssertTrue(full.seen[1].contains { $0.content.contains("four questions were answered") })
         XCTAssertTrue(full.seen[1].last!.content.contains("Question 5"))
-        XCTAssertFalse(chat.archived?.isEmpty ?? true, "the replaced messages are kept")
+        XCTAssertEqual(chat.messages.filter { $0.role == "user" }.map(\.content), (1...5).map { "Question \($0)" }, "the messages stay in the conversation")
     }
 }
 

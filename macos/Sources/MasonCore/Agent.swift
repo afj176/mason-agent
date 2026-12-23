@@ -1204,6 +1204,8 @@ public final class Agent {
             modelSwitched = false
             // The compaction whose "after" waits for the model's count of the next prompt.
             var measuring: UUID?
+            // Set while a prompt the server refused as too long for its context is shortened and asked again.
+            var tooLong: Error?
             // No step limit unless the user set one, or the run is unattended (§1).
             let limit = effectiveStepLimit, began = Date()
             var step = 0
@@ -1215,24 +1217,26 @@ public final class Agent {
                     window = await model.contextWindow()
                     session.contextWindow = window
                 }
+                let promptSize = PromptSize.next(session)
                 if !session.compactsAutomatically {
                     // Off: never summarized by itself; a full context stops the run, with the originals kept.
-                    if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
-                } else if Compaction.needed(session, window: window), session.promptTokens ?? 0 >= summaryAgainAt || !Compaction.hasRoom(promptTokens: session.promptTokens, window: window) {
+                    if Compaction.full(promptTokens: promptSize, window: window) { throw MasonError(Compaction.fullMessage) }
+                } else if Compaction.needed(promptTokens: promptSize, window: window), promptSize ?? 0 >= summaryAgainAt || !Compaction.hasRoom(promptTokens: promptSize, window: window) {
                     emit(.check(LiveWords.compacting))
                     emit(.modelCallStarted("compaction"))
                     let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
                     // Old tool results are cleared first; a summary is written only when that is not enough (run-fixes.md §3).
-                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window) { emit(.status($0)) }
+                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window, tools: runOffered) { emit(.status($0)) }
                     if done == "kept" {
                         // The conversation still fits as it is; it is tried again once it has grown.
-                        summaryAgainAt = (session.promptTokens ?? 0) + (window ?? 0) / 20
+                        summaryAgainAt = (promptSize ?? 0) + (window ?? 0) / 20
                     } else if !done.isEmpty {
+                        summaryAgainAt = 0
                         // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
                         let mark = Compacted(at: session.activities.count, before: promptBefore,
-                                             after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
+                                             after: Compacted.estimate(before: promptSize, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
                                              cleared: done == "cleared")
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
                         measuring = mark.id
@@ -1241,7 +1245,11 @@ public final class Agent {
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
                     }
-                    else { session.promptTokens = nil }
+                    else {
+                        // Nothing older is left to shorten. What the server refused would be refused again.
+                        if let tooLong { throw tooLong }
+                        session.promptTokens = nil
+                    }
                 }
                 // Messages the user sent while the model worked go in before this call (agent-loop.md §7).
                 let steering = takeSteering()
@@ -1270,14 +1278,27 @@ public final class Agent {
                 var sent = session.messages
                 if let line = Agent.limitsLine(step: step, of: limit, worked: workedSince(began), of: timeLimit) { Agent.addStepNote(line, to: &sent) }
                 if empties > 0 { Agent.addStepNote(Agent.emptyReply, to: &sent) }
-                var reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
-                    thinking.see(delta)
-                    switch delta {
-                    case .text(let text): emit(.text(text))
-                    case .reasoning(let text): emit(.reasoning(text))
-                    case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
-                    case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                var reply: ModelReply
+                do {
+                    reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
+                        thinking.see(delta)
+                        switch delta {
+                        case .text(let text): emit(.text(text))
+                        case .reasoning(let text): emit(.reasoning(text))
+                        case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
+                        case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                        }
                     }
+                    tooLong = nil
+                } catch {
+                    // Mason cannot count every prompt before it is sent. One the server refuses as too long is shortened and
+                    // asked once more (docs/design/review-fixes.md §9).
+                    guard tooLong == nil, let refusal = PromptSize.refusal(error) else { throw error }
+                    if !session.compactsAutomatically { throw MasonError(Compaction.fullMessage) }
+                    tooLong = error
+                    window = PromptSize.learn(refusal, &session, window: window)
+                    step -= 1 // The model did not see it.
+                    continue
                 }
                 if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
                 // The thinking stays with the reply, for the conversation to show above it.
@@ -1317,7 +1338,9 @@ public final class Agent {
                     }
                 }
                 if let tokens = reply.promptTokens {
-                    session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens)
+                    session.promptTokens = tokens; session.countedMessages = session.messages.count; peakPrompt = max(peakPrompt, tokens)
+                    // Still over three quarters right after a summary: the next one waits until the conversation has grown.
+                    if measuring != nil, Compaction.needed(promptTokens: tokens, window: window) { summaryAgainAt = tokens + (window ?? 0) / 20 }
                     // The first prompt after a compaction is its real "after".
                     if let id = measuring, !session.turns.isEmpty, let index = session.turns[session.turns.count - 1].compacted?.firstIndex(where: { $0.id == id }) {
                         session.turns[session.turns.count - 1].compacted?[index].after = tokens

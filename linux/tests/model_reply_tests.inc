@@ -153,7 +153,7 @@ void test_empty_summaries() {
     // When it no longer fits, the newest steps are kept.
     SummaryModel full;
     full.summaries = {""};
-    const Session kept = run(full, 9500, 0, 100);
+    const Session kept = run(full, 500, 1300, 100);
     CHECK(!kept.archived.empty() && std::any_of(kept.messages.begin(), kept.messages.end(), [](const ChatMessage& message) { return compaction::carries_summary(message.content); }));
 
     // Chat: the message is answered either way.

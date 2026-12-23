@@ -65,6 +65,9 @@ static class TextCallChecks
         }
         var (two, _, before) = ToolCallRecovery.RecoverAll("Both files.\n<tool_call>" + read + "</tool_call>\n<tool_call>" + read.Replace("a.txt", "b.txt") + "</tool_call>", Tools, qwen);
         check(two.Count == 2 && before == "Both files.", "several calls are read in order, and the words before them are kept");
+        foreach (var words in new[] { "", "First the file." })
+            check(ToolCallRecovery.RecoverAll(words + "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>read_file\n```json\n" + arguments + "\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>", Tools, deepseek) is { Calls.Count: 1 } marked && marked.Before == words,
+                "the marks around a call are not the words before it: \"" + words + "\"");
 
         // ── mentions ─────────────────────────────────────────────────────────────────────────
         string[] answers =

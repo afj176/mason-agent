@@ -47,9 +47,10 @@ public enum ResultBudget {
         }
     }
 
-    /// The text a tool call hands the model, sized to the window.
-    public static func forModel(_ text: String, tool: String, window: Int?) -> String {
-        fit(text, limit: characters(window: window), more: more(tool))
+    /// The text a tool call hands the model, sized to the window, and to `room` when that is less: what a chat's context
+    /// still holds after the other results for this answer.
+    public static func forModel(_ text: String, tool: String, window: Int?, room: Int = .max) -> String {
+        fit(text, limit: min(room, characters(window: window)), more: more(tool))
     }
 
     /// 12345 → "12,345".

@@ -257,7 +257,8 @@ struct Session {
     std::vector<Activity> activities;
     std::vector<Turn> turns;
     int prompt_tokens = 0;
-    /// Set when no summary came: the prompt has to grow to this before one is asked for again. Known while Mason runs only.
+    /// Set when no summary came, or when the prompt was still large after one: it has to grow to this before another is
+    /// asked for. Known while Mason runs only.
     int summary_again_at = 0;
     /// Told to the model with the next request: what the user undid or redid outside the conversation.
     std::string pending_note;

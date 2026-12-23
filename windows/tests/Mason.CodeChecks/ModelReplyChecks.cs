@@ -132,7 +132,7 @@ static class ModelReplyChecks
         check(recovers.Asked >= 2 && once.Checkpoints.Single().Summary is "## The request\nRead everything.", "an empty summary is asked for once more");
         var keeps = Long(78); var empties = new Summaries(8000, "");
         var whole = await CodeContext.Prepare(keeps, system, empties, () => { }, _ => { }, default);
-        check(empties.Asked == 2 && keeps.Checkpoints.Count == 0 && whole.Length == keeps.Messages.Count + 1 && keeps.Activities.Last() is { Tool: "context_compaction", State: "Skipped" }, "a second empty one leaves the conversation as it is while it still fits");
+        check(empties.Asked == 2 && keeps.Checkpoints.Count == 0 && whole.Length == keeps.Messages.Count + 1 && keeps.Activities.Last() is { Tool: "context_compaction", State: "Skipped" } skipped && CodeCompactionLine.For(skipped) == "No summary came from the model, so nothing was shortened", "a second empty one leaves the conversation as it is while it still fits");
         await CodeContext.Prepare(keeps, system, empties, () => { }, _ => { }, default);
         check(empties.Asked == 2, "it is not asked for again at the next step");
         foreach (var gone in new Exception[] { new HttpRequestException("The model server is not answering."), new TimeoutException("The model server sent nothing."), new IOException("The reply stopped.") })

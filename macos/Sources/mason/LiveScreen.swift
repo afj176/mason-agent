@@ -88,7 +88,9 @@ final class LiveScreen: @unchecked Sendable {
             case .marker(let text):
                 // The same muted line as Windows: "  ── Context compacted · 26k → 14k ──".
                 if last == .text { lines.append("") }
-                lines.append(Term.paint(Term.dim, "  ── " + text + " ──"))
+                // A whole sentence about a chat is wrapped and stands without the dashes.
+                if text.count > 60 { lines += Term.wrap(text, max(30, Term.width - 4)).map { Term.paint(Term.dim, "  " + $0) } }
+                else { lines.append(Term.paint(Term.dim, "  ── " + text + " ──")) }
                 last = .row
             case .partial:
                 break

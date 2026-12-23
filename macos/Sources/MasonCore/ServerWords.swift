@@ -26,7 +26,9 @@ enum ServerWords {
         return ((try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]).flatMap(error(in:))
     }
 
-    static func reported(_ words: String) -> MasonError { MasonError("The model server reported: " + (words.isEmpty ? "an error" : short(words))) }
+    /// How an error a server sent inside a reply starts.
+    static let start = "The model server reported: "
+    static func reported(_ words: String) -> MasonError { MasonError(start + (words.isEmpty ? "an error" : short(words))) }
 
     private static func words(_ value: Any) -> String {
         if let text = value as? String { return text.trimmingCharacters(in: .whitespacesAndNewlines) }

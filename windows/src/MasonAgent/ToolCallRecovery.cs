@@ -134,7 +134,7 @@ public static partial class ToolCallRecovery
             }
         }
         if (calls.Count > 32) return ([], "Your reply held more than 32 tool calls. Send at most 32 at a time.", text);
-        return calls.Count > 0 ? (calls, null, FenceAtEnd().Replace(text[..first], "").Trim()) : ([], problem, text);
+        return calls.Count > 0 ? (calls, null, OpeningAtEnd().Replace(text[..first], "").Trim()) : ([], problem, text);
     }
     const string Again = ". Call the tool again through the tool-call channel, or write it as JSON with name and arguments.";
 
@@ -359,5 +359,6 @@ public static partial class ToolCallRecovery
     [GeneratedRegex(@"\G\s*<function=([A-Za-z0-9_.:-]+)>")] private static partial Regex Function();
     /// <summary>A tool's name where a call has it: before its arguments, a tag, a line break or the end, not in a sentence.</summary>
     [GeneratedRegex(@"\G(?:(?:function)?\s*<[^<>]*sep[^<>]*>\s*|<invoke name=""|functions\.)?(?<name>[A-Za-z_][A-Za-z0-9_.:-]*)(?=[ \t]*(?:[\r\n{\[<(:""]|$))")] private static partial Regex Named();
-    [GeneratedRegex(@"```[A-Za-z_]*\s*$")] private static partial Regex FenceAtEnd();
+    /// <summary>What opens a call right before it: a code fence, or the mark some templates put before the first of several.</summary>
+    [GeneratedRegex(@"(?:```[A-Za-z_]*|<｜[^｜<>]*｜>)\s*$")] private static partial Regex OpeningAtEnd();
 }

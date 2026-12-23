@@ -71,6 +71,7 @@ public static class CodeContext
         if (model is not ICodeContextModel context || session.PromptTokens is not int prompt ||
             session.ContextTokens is not int window || window - prompt > Reserve(window) + 256)
             return;
+        context = new CodeSteadyModel(context);
 
         // Count one short action and a receipt with the same tokenizer near the limit.
         // These messages are used solely for measurement.
@@ -301,6 +302,7 @@ public static class CodeContext
             if (force) throw new InvalidOperationException("This model adapter does not support coding compaction.");
             return messages;
         }
+        context = new CodeSteadyModel(context, progress);
         // docs/design/review-fixes.md §9: the measured prompt decides, never a count of messages or characters.
         var before = await context.Measure(messages, false, ct);
         // small-model-harness.md §6: the reading shows the last prompt that fit, never more than the window; a prompt

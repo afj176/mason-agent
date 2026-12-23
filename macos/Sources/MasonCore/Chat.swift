@@ -41,7 +41,13 @@ public struct ChatConversation: Codable, Identifiable, Equatable {
     /// Text the user pinned to this conversation; the model is given it with every message.
     public var reference: String?
     public var promptTokens: Int?
-    /// Messages a compaction replaced with a summary, oldest first.
+    /// What Mason estimated for the prompt that count is of, so the next one can be measured the same way.
+    public var promptEstimate: Int?
+    /// What stands for the older messages when the model is asked. They stay in `messages`.
+    public var summary: ChatSummary?
+    /// What the user is told about how the last message was sent, when it was not sent with everything before it.
+    public var notice: String?
+    /// Messages an earlier version of Mason replaced with a summary, oldest first.
     public var archived: [ChatMessage]?
     public var compactions: Int?
     /// The conversation's tool switches; nil is the defaults.
@@ -412,8 +418,8 @@ public enum Chat {
     }
 
     /// Sends one message and appends the answer. The conversation is saved before the model is asked and again after,
-    /// so a stopped or failed request keeps the question. A long conversation is compacted first when the model's
-    /// context is nearly full.
+    /// so a stopped or failed request keeps the question. A long conversation is shortened for the model first when its
+    /// context is nearly full (ChatContext).
     public static func send(_ conversation: inout ChatConversation, text: String, attachments: [ChatAttachment] = [], model: ChatModel, store: ChatStore,
                             tools: ChatTools? = nil, onText: @escaping (String) -> Void) async throws {
         try await stream(&conversation, text: text, attachments: attachments, model: model, store: store, tools: tools, onEvent: { event in
@@ -437,7 +443,8 @@ public enum Chat {
         guard !typed.isEmpty || !attachments.isEmpty else { throw MasonError("Type a message first.") }
         guard attachments.count <= ChatAttachment.maxPerMessage else { throw MasonError("Attach at most \(ChatAttachment.maxPerMessage) files to one message.") }
         let content = compose(typed, attachments: attachments)
-        guard content.count <= 400_000 else { throw MasonError("That message is too long for a chat.") }
+        guard content.utf8.count <= ChatContext.mostText else { throw MasonError("That message is too long for a chat.") }
+        let before = conversation
         // Tools are offered by the conversation's switches; without a ChatTools there are none.
         var offered = tools.map { offeredTools(conversation, model: model, home: $0.home) } ?? []
         let intro = offered.isEmpty ? systemPrompt : toolPrompt(offered, skills: tools.map { skills(home: $0.home) } ?? [], home: tools?.home ?? DataHome.url)
@@ -451,25 +458,21 @@ public enum Chat {
             let label = typed.isEmpty ? (attachments.first?.name ?? "New chat") : typed
             conversation.title = label.count > 55 ? String(label.prefix(55)) + "…" : label
         }
-        // A request that was stopped leaves a question without an answer; the next message joins it, so turns keep alternating.
-        if conversation.messages.last?.role == "user" { conversation.messages[conversation.messages.count - 1].content += "\n\n" + content }
-        else { conversation.messages.append(ChatMessage(role: "user", content: content)) }
+        var message = ChatMessage(role: "user", content: content)
         let pictures = attachments.compactMap(\.image)
-        if !pictures.isEmpty { conversation.messages[conversation.messages.count - 1].images = (conversation.messages[conversation.messages.count - 1].images ?? []) + pictures }
+        if !pictures.isEmpty { message.images = pictures }
+        conversation.messages.append(message)
         conversation.model = model.name
         try store.save(conversation)
 
-        let window = await model.contextWindow()
-        if !conversation.compactsAutomatically {
-            if Compaction.full(promptTokens: conversation.promptTokens, window: window) { throw MasonError(Compaction.chatFullMessage) }
-        } else if Compaction.needed(promptTokens: conversation.promptTokens, window: window) {
-            var holder = Session(workspace: "")
-            holder.messages = conversation.messages; holder.archived = conversation.archived
-            if try await Compaction.compact(&holder, model: model, keep: 4) {
-                conversation.messages = holder.messages; conversation.archived = holder.archived
-                conversation.compactions = (conversation.compactions ?? 0) + 1
-            }
-            conversation.promptTokens = nil
+        // A long conversation is shortened for the model and goes on (docs/design/review-fixes.md §25).
+        var context = ChatContext(tools: offered, window: await model.contextWindow())
+        if context.join(&conversation) { try store.save(conversation) }
+        do { try await context.prepare(&conversation, model: model, onEvent: onEvent) }
+        catch {
+            // Stop keeps the question. A message a full chat cannot take goes back to the user.
+            if !Task.isCancelled { conversation = before; try? store.save(conversation) }
+            throw error
         }
         // Up to eight rounds of tools; after that the model is sent no tools, so it must answer.
         var reader: WebReader?
@@ -477,25 +480,35 @@ public enum Chat {
         do {
             for round in 0...maxToolRounds {
                 var tooled = round < maxToolRounds ? offered : []
-                var reply: ModelReply
-                do {
-                    onEvent(.modelCallStarted("step"))
-                    reply = try await model.stream(messages: conversation.messages, tools: tooled, onDelta: onDelta)
-                } catch where !tooled.isEmpty && Chat.refusesTools(error) {
-                    // The server will not take tools: remember it for this run, and ask once more without them.
-                    Chat.markCannotCallTools(model)
-                    offered = []; tooled = []
-                    conversation.messages[0].content = systemPrompt + pinned
-                    onEvent(.modelCallStarted("step"))
-                    reply = try await model.stream(messages: conversation.messages, tools: [], onDelta: onDelta)
+                var answered: ModelReply?
+                while answered == nil {
+                    do {
+                        onEvent(.modelCallStarted("step"))
+                        answered = try await model.stream(messages: context.request(conversation), tools: tooled, onDelta: onDelta)
+                    } catch {
+                        if let refusal = PromptSize.refusal(error) {
+                            // Larger than the context: the older messages give way. A message that does not fit by itself goes
+                            // back to the user, so it does not stand in the way of the next one.
+                            guard let why = try await context.refused(refusal, &conversation, model: model, onEvent: onEvent) else { continue }
+                            guard round == 0 else { throw error }
+                            conversation = before
+                            throw MasonError(why + " " + ToolFailure.words(error))
+                        }
+                        guard !tooled.isEmpty, Chat.refusesTools(error) else { throw error }
+                        // The server will not take tools: remember it for this run, and ask once more without them.
+                        Chat.markCannotCallTools(model)
+                        offered = []; tooled = []; context.tools = 0
+                        conversation.messages[0].content = systemPrompt + pinned
+                    }
                 }
+                guard var reply = answered else { return }
                 try Task.checkCancellation()
                 if reply.toolCalls.isEmpty, !tooled.isEmpty {
                     let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled, markers: await model.toolCallMarkers(), lengthLimit: reply.finishReason == "length")
                     if !written.calls.isEmpty { reply.toolCalls = written.calls; reply.text = written.before }
                 }
                 reply.readCalls()
-                if let tokens = reply.promptTokens { conversation.promptTokens = tokens }
+                if let tokens = reply.promptTokens { context.counted(tokens, &conversation) }
                 guard let tools, !tooled.isEmpty, !reply.toolCalls.isEmpty else {
                     guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The model returned an empty answer. Try again, or choose another model.") }
                     var answer = ChatMessage(role: "assistant", content: reply.text)
@@ -526,7 +539,7 @@ public enum Chat {
                     onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))
                     tools.onStep(made)
-                    conversation.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(state == .completed ? result : "Error: " + result, tool: call.name, window: window), toolCallId: call.id))
+                    conversation.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(state == .completed ? result : "Error: " + result, tool: call.name, window: context.window, room: context.room(conversation)), toolCallId: call.id))
                     try store.save(conversation)
                 }
             }

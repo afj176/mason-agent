@@ -501,8 +501,9 @@ std::string with_commas(size_t number) {
 }
 }  // namespace
 
-std::string fit(const std::string& tool, const std::string& text, int window) {
-    const size_t cap = characters(window);
+std::string fit(const std::string& tool, const std::string& text, int window) { return fit_in(tool, text, characters(window)); }
+
+std::string fit_in(const std::string& tool, const std::string& text, size_t cap) {
     if (utf8_length(text) <= cap) return text;
     const size_t head = cap * 2 / 3, tail = cap - head;
     // Byte positions of the head's end and the tail's start, on character boundaries.
@@ -602,6 +603,23 @@ std::string tokens_text(long long tokens) {
 }
 }  // namespace
 
+/// What a message weighs in a prompt, at about four bytes a token; a picture counts as a thousand tokens.
+static size_t bytes_of(const ChatMessage& message) {
+    size_t size = message.content.size() + 16 + message.images.size() * 4000;
+    for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
+    return size;
+}
+
+int next_prompt(int prompt_tokens, const std::vector<ChatMessage>& messages) {
+    size_t bytes = 0;
+    for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
+        bytes += bytes_of(*message);
+        // The last accepted prompt ended where the model's last reply begins.
+        if (prompt_tokens > 0 && message->role == "assistant") break;
+    }
+    return prompt_tokens + static_cast<int>(std::min<size_t>(bytes / 4, 1u << 30));
+}
+
 std::string line(int before, int after) {
     if (before <= 0 || after <= 0) return kLineLabel;
     return std::string(kLineLabel) + " · " + tokens_text(before) + " → " + tokens_text(after);
@@ -617,9 +635,7 @@ int estimate_tokens(const std::vector<ChatMessage>& messages) {
 }
 
 bool needed(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && prompt_tokens >= window * kThreshold; }
-bool needed(const Session& session, int window) {
-    return needed(session.prompt_tokens, window) && !(session.prompt_tokens < session.summary_again_at && has_room(session.prompt_tokens, window));
-}
+bool needed(const Session& session, int prompt, int window) { return needed(prompt, window) && !(prompt < session.summary_again_at && has_room(prompt, window)); }
 
 bool has_room(int prompt_tokens, int window) { return window - prompt_tokens >= std::clamp(window / 8, 256, 4096); }
 
@@ -639,13 +655,47 @@ size_t cut(const std::vector<ChatMessage>& messages, size_t keep) {
     return start;
 }
 
+size_t beside_summary(const std::vector<ChatMessage>& messages, size_t most, int window) {
+    size_t bytes = 0, keep = 0;
+    while (keep < most && keep < messages.size()) {
+        bytes += bytes_of(messages[messages.size() - 1 - keep]);
+        if (keep > 0 && window > 0 && bytes / 4 > static_cast<size_t>(window) / 3) break;
+        keep++;
+    }
+    return keep;
+}
+
+/// The place of the request being worked on, 0 when a summary took it.
+static size_t request_at(const Session& session) {
+    return session.turns.empty() ? 0 : static_cast<size_t>(std::max<std::ptrdiff_t>(0, session.turns.back().first_message.value_or(0)));
+}
+
+size_t unanswered(const Session& session) {
+    const std::vector<ChatMessage>& messages = session.messages;
+    // An empty reply is no answer.
+    const auto answers = [](const ChatMessage& message) { return message.role == "assistant" && (!message.tool_calls.empty() || !trim(message.content).empty()); };
+    size_t from = messages.size();
+    while (from > 0 && !answers(messages[from - 1])) from--;
+    const bool results = std::any_of(messages.begin() + static_cast<std::ptrdiff_t>(from), messages.end(), [](const ChatMessage& message) { return message.role == "tool"; });
+    from = results && from > 0 ? from - 1 : std::max(from, request_at(session));
+    return messages.size() - std::min(from, messages.size() - 1);
+}
+
+bool worth_a_summary(const std::vector<ChatMessage>& messages, size_t start, int window) {
+    return start >= 3 || (start == 2 && window > 0 && bytes_of(messages[1]) / 4 > static_cast<size_t>(window) / 3);
+}
+
+/// A long request as it stands beside a summary: its start and its end.
+static std::string ends_of(const std::string& request) {
+    return utf8_length(request) <= 512 ? request : utf8_prefix(request, 256) + " ... " + utf8_suffix(request, 256);
+}
+
 // Derive the latest corrections directly from turns, including after a failed digest.
 std::string recent_requests(const Session& session) {
     std::vector<std::string> recent;
     for (auto it = session.turns.rbegin(); it != session.turns.rend() && recent.size() < 3; ++it) {
         if (it->undone) continue;
-        recent.push_back(utf8_length(it->request) <= 512 ? it->request :
-            utf8_prefix(it->request, 256) + " ... " + utf8_suffix(it->request, 256));
+        recent.push_back(ends_of(it->request));
     }
     if (recent.empty()) return "";
     std::reverse(recent.begin(), recent.end());
@@ -666,13 +716,13 @@ static std::string continuity_notes(const Session& session, size_t start) {
     return info;
 }
 
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller) {
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller, int window) {
     if (session.messages.size() <= 1 || session.messages.front().role != "system") return false;
+    if (window <= 0) window = model.context_window();
     const size_t start = cut(session.messages, keep);
-    if (start < 3) return false;  // fewer than two older messages
+    if (!worth_a_summary(session.messages, start, window)) return false;
     // docs/design/harness-parity.md §9: the whole history, in chunks sized to the context, each folded into the summary
     // so far; a fixed outline; up to about 3K tokens.
-    const int window = model.context_window();
     size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
     if (smaller) chunk_limit = std::max<size_t>(3000, chunk_limit / 3);
     std::vector<std::string> chunks(1);
@@ -680,6 +730,10 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
         const std::string clipped = utf8_length(piece) > chunk_limit ? utf8_prefix(piece, chunk_limit - 100) : piece;
         if (!chunks.back().empty() && utf8_length(chunks.back()) + utf8_length(clipped) > chunk_limit) chunks.emplace_back();
         chunks.back() += (chunks.back().empty() ? "" : "\n\n") + clipped;
+    }
+    if (chunks.size() > kMaxParts) {
+        chunks.erase(chunks.begin(), chunks.end() - static_cast<std::ptrdiff_t>(kMaxParts));
+        chunks.front() = "[earlier messages omitted]\n\n" + chunks.front();
     }
     const RequestPurpose purpose("digest");
     std::string summary;
@@ -727,21 +781,17 @@ bool keep_newest(Session& session, int window, size_t keep) {
     if (session.messages.size() <= 2 || session.messages.front().role != "system") return false;
     // About four characters a token; the kept steps may fill half the context.
     const size_t budget = window > 0 ? static_cast<size_t>(window) * 2 : 64000;
-    auto size_of = [](const ChatMessage& message) {
-        size_t size = message.content.size() + 16;
-        for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
-        return size;
-    };
     size_t start = session.messages.size();
     size_t used = 0;
     while (start > 1) {
-        const size_t size = size_of(session.messages[start - 1]);
+        const size_t size = bytes_of(session.messages[start - 1]);
         if (session.messages.size() - start >= keep && used + size > budget) break;
         used += size;
         start--;
     }
-    // A tool result never starts the kept part without the call that asked for it.
+    // A tool result never starts the kept part without the call that asked for it; the last step stays whole.
     while (start < session.messages.size() && session.messages[start].role == "tool") start++;
+    if (start == session.messages.size() && keep > 0) start = cut(session.messages, 1);
     if (start <= 1) return false;
     session.earlier = Session::Earlier{std::string(kKeptNewest) + continuity_notes(session, start), recent_requests(session)};
     const std::string continuity = session.earlier->text();
@@ -767,7 +817,14 @@ std::string cleared_text(const std::string& tool, const std::string& subject, si
     return "[Cleared to save room: " + named + ", " + std::to_string(lines) + (lines == 1 ? " line" : " lines") + ". Run it again if you need it.]";
 }
 
-size_t clear_old_results(std::vector<ChatMessage>& messages) {
+namespace {
+/// The plan and the user's answers are the user's and the model's own words, not output to read again.
+bool own_words(const std::string& tool) { return tool.find("plan") != std::string::npos || starts_with(tool, "ask"); }
+/// The newest result is never cut to less than this many characters.
+constexpr size_t kLeastResult = 400;
+}  // namespace
+
+size_t clear_old_results(std::vector<ChatMessage>& messages, size_t kept) {
     std::map<std::string, const ToolCall*> calls;
     for (const ChatMessage& message : messages) {
         for (const ToolCall& call : message.tool_calls) calls[call.id] = &call;
@@ -776,12 +833,11 @@ size_t clear_old_results(std::vector<ChatMessage>& messages) {
     size_t seen = 0, changed = 0;
     for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
         if (message->role != "tool") continue;
-        if (++seen <= kKeptResults) continue;
+        if (++seen <= kept) continue;
         if (utf8_length(message->content) <= kClearAbove || starts_with(message->content, "[Cleared to save room")) continue;
         const auto found = calls.find(message->tool_call_id);
         const std::string tool = found == calls.end() ? "tool" : found->second->name;
-        // The plan and the user's answers are the user's and the model's own words, not output to read again.
-        if (tool.find("plan") != std::string::npos || starts_with(tool, "ask")) continue;
+        if (own_words(tool)) continue;
         if (records::tool_family(tool) == "edit") {
             // An edit or a write keeps its one-line result.
             const std::string first = trim(split(message->content, '\n').front());
@@ -808,6 +864,39 @@ size_t clear_old_results(std::vector<ChatMessage>& messages) {
         changed++;
     }
     return changed;
+}
+
+bool make_room(Session& session, const prompt_size::Measure& measure, int window) {
+    std::vector<ChatMessage>& messages = session.messages;
+    const auto crowded = [&] { return !has_room(measure.usual(messages), window); };
+    bool cleared = false;
+    // A request that fitted no prompt can stand between such results and the next request. It would stop every later one.
+    for (size_t index = messages.size() - unanswered(session); index < request_at(session) && crowded(); index++) {
+        const std::string shorter = ends_of(messages[index].content);
+        if (messages[index].role != "user" || carries_summary(messages[index].content) || shorter.size() >= messages[index].content.size()) continue;
+        messages[index].content = shorter;
+        cleared = true;
+    }
+    // The oldest results give way one at a time, so as many of the newest stay as fit.
+    size_t kept = std::max(kKeptResults, unanswered(session));
+    while (kept > 1 && crowded()) cleared = clear_old_results(messages, --kept) > 0 || cleared;
+    const auto newest = std::find_if(messages.rbegin(), messages.rend(), [](const ChatMessage& message) { return message.role == "tool"; });
+    if (newest == messages.rend() || !crowded()) return cleared;
+    std::string tool = "tool";
+    for (const ChatMessage& message : messages) {
+        for (const ToolCall& call : message.tool_calls) {
+            if (call.id == newest->tool_call_id) tool = call.name;
+        }
+    }
+    if (own_words(tool)) return cleared;
+    const std::string whole = newest->content;
+    for (size_t most = result_budget::characters(window);; most = std::max<size_t>(kLeastResult, most / 2)) {
+        if (const std::string fitted = result_budget::fit_in(tool, whole, most); fitted.size() < whole.size()) {
+            newest->content = fitted;
+            cleared = true;
+        }
+        if (most <= kLeastResult || !crowded()) return cleared;
+    }
 }
 
 }  // namespace compaction
