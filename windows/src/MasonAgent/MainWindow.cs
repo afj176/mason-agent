@@ -98,23 +98,7 @@ public sealed partial class MainWindow : Window
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.K, VirtualKeyModifiers.Control, FocusTitleSearch));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.N, VirtualKeyModifiers.Control, () => newCodeSession?.Invoke(null)));
-        AppWindow.Closing += async (_, e) =>
-        {
-            if(codeOperation != null || aiOperation != null || modelScanBusy?.Invoke() == true)
-            {
-                codeOperation?.Cancel(); aiOperation?.Cancel(); modelScanCancel?.Invoke();
-                e.Cancel = true; status.Text = "Stopping active work. Close again when it finishes."; return;
-            }
-            if(!downloadsClosed && modelDownloads != null)
-            {
-                e.Cancel = true; if(downloadsClosing) return; downloadsClosing = true;
-                try { await modelDownloads.DisposeAsync(); }
-                catch(Exception error) { await Notice("Downloads paused", error.Message); }
-                finally { downloadsClosed = true; }
-                Close(); return;
-            }
-            modelServing.Dispose();
-        };
+        WatchClosing();
     }
 
     /// <summary>Content area above a slim status strip: window status on the left, page context on the right. The session

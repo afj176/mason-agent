@@ -12,7 +12,6 @@ public sealed partial class MainWindow
     ModelDownloads? modelDownloads;
     HubClient? modelHub;
     DownloadSettings downloadSettings = new(Path.Combine(Store.Root, "Models"));
-    bool downloadsClosing, downloadsClosed;
     string hubToken = "";
     /// <summary>Why this window has no download queue, in plain words; null when it has.</summary>
     string? downloadsProblem;

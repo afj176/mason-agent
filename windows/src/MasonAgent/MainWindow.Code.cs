@@ -1870,6 +1870,7 @@ public sealed partial class MainWindow
         currentCodeSession = () => session;
         codeBusy = () => codeOperation != null;
         codeRunOnScreen = () => working == session && page.Visibility == Visibility.Visible;
+        runningSession = () => working?.Title;
         // The session list marks the sessions that wait for an answer.
         codeAsks = questions.Waits; questions.Changed += RefreshSidebar;
         newCodeSession = owner =>
@@ -3355,7 +3356,8 @@ public sealed partial class MainWindow
             if (sendingHeld) return; sendingHeld = true;
             try
             {
-                while (ModelReady && held.Next is { } next)
+                // Once Mason closes nothing starts any more: what waits is in the draft of its session.
+                while (closing?.Begun != true && ModelReady && held.Next is { } next)
                 {
                     if (store.Find(next.Session) == null) { held.Remove(next); continue; }
                     if (!modelLoaded || ModelGateFor(CurrentModel()).Gate != CodeModelGate.Ready) { GiveBack(); return; }
@@ -3432,7 +3434,7 @@ public sealed partial class MainWindow
             }
             // Files named with @ go to the model with the request, like "Reference selected file".
             if (input.Contains('@') && CodeFileMentions.Attach(owner, input, await FilesOf(owner)).Count > 0) RenderReferences();
-            if (codeOperation != null || aiOperation != null) return; // something else started meanwhile
+            if (codeOperation != null || aiOperation != null || closing?.Begun == true) return; // something else started meanwhile
             var active = owner; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; working = active; untold.Remove(active.Id);
             if (active == session) { followTail = true; pendingTranscriptTail = true; draftSave.Stop(); }
             Enable(); if (active == session) designPanel.Reload(null);

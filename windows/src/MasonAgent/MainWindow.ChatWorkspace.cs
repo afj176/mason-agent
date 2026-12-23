@@ -643,6 +643,7 @@ public sealed partial class MainWindow
         // The box shows the message being edited, or the one being written.
         void ShowBox() { if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
         cancelEdit.Click += (_, _) => CancelEdit();
+        answeredChat = () => busy ? conversation.Title : null;
         void CancelEdit() { if (busy || conversation.Edit == null) return; conversation.Edit = null; ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length; }
         // Sends what is in the box, or an earlier message again (Retry). What is being typed then stays in the box.
         async Task Send(ChatTurn? again = null)

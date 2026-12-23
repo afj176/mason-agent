@@ -73,6 +73,8 @@ if(args.Length==2 && args[0]=="--server-question-checks"){int count=0;await Serv
 if(args.Length==2 && args[0]=="--taskbar-checks"){int count=0;TaskbarChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" taskbar checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-history-checks"){int count=0;ChatHistoryChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat history checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat text checks passed.");return;}
+if(args.Length==2 && args[0]=="--crash-log-checks"){int count=0;CrashLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" crash log checks passed.");return;}
+if(args.Length==2 && args[0]=="--closing-checks"){int count=0;await ClosingChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" closing checks passed.");return;}
 if(args.Length==2 && args[0]=="--typed-text-checks"){int count=0;TypedTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed text checks passed.");return;}
 if(args.Length==2 && args[0]=="--session-question-checks"){int count=0;await SessionQuestionChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" session question checks passed.");return;}
 if(args.Length==2 && args[0]=="--held-message-checks"){int count=0;HeldMessageChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" held message checks passed.");return;}
@@ -366,6 +368,8 @@ try
     HeldMessageChecks.Run(Check);
     await SessionQuestionChecks.Run(Check);
     TypedTextChecks.Run(root, Check);
+    await ClosingChecks.Run(Check);
+    CrashLogChecks.Run(root, Check);
     await DesignLiveChecks.Run(root,Check);
     await ComputerUseChecks.Run(root,Check);
     await ComputerUseChecks.Focus(root,Check);

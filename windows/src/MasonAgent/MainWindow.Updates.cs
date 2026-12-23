@@ -60,7 +60,7 @@ public sealed partial class MainWindow
         updateIdle.Tick += (_, _) =>
         {
             if (updateStage != UpdateStage.Ready) { updateIdle.Stop(); return; }
-            if (restartWhenIdle && codeOperation == null) { updateIdle.Stop(); RestartToUpdate(); return; }
+            if (restartWhenIdle && !WorkGoingOn) { updateIdle.Stop(); RestartToUpdate(); return; }
             RenderUpdateCard();
         };
         Closed += (_, _) => { updateIdle.Stop(); updateDownload?.Cancel(); if (installOnClose != null) LaunchInstaller(installOnClose == "restart"); };
@@ -126,7 +126,7 @@ public sealed partial class MainWindow
     void RestartToUpdate()
     {
         if (updatePreview) return;
-        if (codeOperation != null) { restartWhenIdle = true; updateIdle.Start(); RenderUpdateCard(); return; }
+        if (WorkGoingOn) { restartWhenIdle = true; updateIdle.Start(); RenderUpdateCard(); return; }
         var state = CodeUpdates.Load(Store.Root);
         if (CodeUpdates.ReadyInstaller(state) is not { } path || CodeUpdates.SetupAsset(state) is not { } asset || !CodeUpdates.Verify(path, asset))
         {
@@ -134,7 +134,7 @@ public sealed partial class MainWindow
             RenderUpdateCard(); return;
         }
         installOnClose = "restart";
-        Close();
+        _ = closing.Request();
     }
 
     /// <summary>Stops models Mason owns and starts the relauncher, which waits for this process to exit.</summary>
@@ -217,9 +217,9 @@ public sealed partial class MainWindow
             case UpdateStage.Ready:
             {
                 updateCardBody.Children.Add(Title("Ready to install"));
-                updateCardBody.Children.Add(Body(installOnClose == "quit" ? $"Verified. Mason {v} installs when you quit." : restartWhenIdle ? "Verified. Mason restarts when this run ends and reopens this session." : "Verified. Mason restarts and reopens this session."));
-                bool working = codeOperation != null;
-                var restart = Accent(working || restartWhenIdle ? "Restart when this run ends" : "Restart now", (_, _) => RestartToUpdate());
+                bool working = WorkGoingOn; string work = working && runningSession?.Invoke() == null ? "answer" : "run";
+                updateCardBody.Children.Add(Body(installOnClose == "quit" ? $"Verified. Mason {v} installs when you quit." : restartWhenIdle ? $"Verified. Mason restarts when this {work} ends and reopens this session." : "Verified. Mason restarts and reopens this session."));
+                var restart = Accent(working || restartWhenIdle ? $"Restart when this {work} ends" : "Restart now", (_, _) => RestartToUpdate());
                 restart.IsEnabled = !restartWhenIdle;
                 var quit = Plain("When I quit", (_, _) => { if (updatePreview) return; installOnClose = "quit"; restartWhenIdle = false; RenderUpdateCard(); });
                 updateCardBody.Children.Add(installOnClose == "quit" ? Actions(restart) : Actions(restart, quit));
