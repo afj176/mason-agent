@@ -45,6 +45,14 @@ public static class CodeAsks
     public const string AccessDescription = "The access level is Plan, so you cannot change files or run commands. When the request needs that, call this with a short reason. " +
         "The request stops; the user picks a level and their choice continues it.";
 
+    /// <summary>What a call asks the user, or null for every other call. One the reply stopped inside of asks nothing.</summary>
+    public static CodeAsk? Of(CodeAction action) => action.Unfinished ? null : action.Tool switch
+    {
+        "ask_user" => ReadQuestion(action.Arguments),
+        "request_access" => ReadAccess(action.Arguments),
+        _ => null
+    };
+
     /// <summary>Reads ask_user's arguments: question, and optional options (2–4 short answers) and recommended (1-based).</summary>
     public static CodeAsk ReadQuestion(JsonElement arguments)
     {

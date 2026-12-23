@@ -5,7 +5,12 @@ using System.Text.Json;
 
 namespace Mason;
 
-public sealed record AiToolCall(string Id, string Name, string Arguments);
+public sealed record AiToolCall(string Id, string Name, string Arguments)
+{
+    /// <summary>The reply stopped inside this call (docs/design/review-fixes.md §6): <see cref="Arguments"/> holds what was
+    /// complete, and it is not run.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool Cut { get; init; }
+}
 public sealed record AiMessage(string Role, string Content)
 {
     [System.Text.Json.Serialization.JsonIgnore] public string? Jpeg {get;init;}
@@ -25,6 +30,8 @@ public sealed record AiChatResult(string FinishReason, int Characters, string? O
     /// <summary>The model wrote what looked like a tool call as text and it could not be read: the reason, which goes back
     /// to the model (harness-parity §3).</summary>
     public string? UnreadableToolCall { get; init; }
+    /// <summary>The words before a call that was recovered from the text; the call itself is not shown again.</summary>
+    public string? BeforeToolCall { get; init; }
     public IReadOnlyList<AiToolCall> ToolCalls { get; init; } = [];
     public string PerformanceSummary => (GenerationTokensPerSecond is double speed ? $"{speed:0.0} tok/s generation" : CompletionTokens is int tokens && RequestSeconds is > 0 ? $"{tokens / RequestSeconds.Value:0.0} tok/s request average" : "Speed unavailable") +
         (TimeToFirstTokenSeconds is double first ? $" · first token {first:0.00}s" : "") +
@@ -41,6 +48,8 @@ public sealed record AiChatResult(string FinishReason, int Characters, string? O
     }.Where(part => part != null));
 }
 public sealed class ChatNoFinalAnswerException() : IOException(ChatCompletionFeedback.NoFinalAnswerDetail);
+/// <summary>The reply held neither words nor thinking nor a call.</summary>
+public sealed class ChatEmptyReplyException() : IOException("The model returned an empty response.");
 
 /// <summary>One request contract shared by native Chat and the other chat callers. Null sampling values use server defaults.</summary>
 public sealed class ChatGenerationOptions
@@ -71,7 +80,12 @@ public sealed class ChatGenerationOptions
     [System.Text.Json.Serialization.JsonIgnore]
     public JsonElement? ResponseSchema { get; set; }
     public bool ParseReasoning { get; set; } = true;
+    /// <summary>How long the server may send nothing before the reply is given up. A long reply that keeps arriving has no
+    /// limit (docs/design/review-fixes.md §25).</summary>
     public int TimeoutMinutes { get; set; } = 15;
+    /// <summary>The same in finer steps, for checks.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TimeSpan? Silence { get; set; }
     public int AnswerReservePercent { get; set; } = 25;
     // Resolved for one request, never saved as a user preference.
     [System.Text.Json.Serialization.JsonIgnore]
@@ -262,20 +276,28 @@ public sealed partial class LocalAiClient
         int read; while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
         return JsonDocument.Parse(buffer.ToArray());
     }
-    public async Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct)
+    /// <summary>One question to the server under a time limit of its own. Running out of it is the server's failure; it never
+    /// looks like the user's Stop (docs/design/review-fixes.md §7).</summary>
+    static async Task<T> Within<T>(int seconds, Func<CancellationToken, Task<T>> work, CancellationToken ct)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(15));
-        using var models = await ChatJson(profile, key, "v1/models", null, deadline.Token).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+        try { return await work(deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested) { throw new HttpRequestException($"The model server did not answer within {seconds} seconds.", error); }
+    }
+    public Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct) => Within(15, token => ReadServer(profile, key, token), ct);
+    async Task<ChatServerInfo> ReadServer(AiEndpointProfile profile, string key, CancellationToken ct)
+    {
+        using var models = await ChatJson(profile, key, "v1/models", null, ct).ConfigureAwait(false);
         JsonElement model = default;
         bool verified = models != null && models.RootElement.TryGetProperty("data", out var list) && (model = list.EnumerateArray().FirstOrDefault(m => m.TryGetProperty("id", out var id) && id.GetString() == profile.Model)).ValueKind == JsonValueKind.Object;
         if (models != null && !verified) throw new InvalidOperationException("This server no longer lists the saved model ID. Start this model in Models or choose its current connection; a different model will not be substituted.");
         static int? Positive(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var number) && number > 0 ? number : null;
         var meta = model.ValueKind == JsonValueKind.Object && model.TryGetProperty("meta", out var metadata) ? metadata : default;
         bool textAdapter=model.ValueKind==JsonValueKind.Object&&model.TryGetProperty("owned_by",out var owner)&&owner.GetString()=="mason-transformers";
-        using var props = await ChatJson(profile, key, "props", null, deadline.Token).ConfigureAwait(false);
+        using var props = await ChatJson(profile, key, "props", null, ct).ConfigureAwait(false);
         if (props == null)
         {
-            var markers = await OllamaCallMarkers(profile, key, deadline.Token).ConfigureAwait(false);
+            var markers = await OllamaCallMarkers(profile, key, ct).ConfigureAwait(false);
             bool counter = textAdapter && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("chat_token_count", out var protocol) && protocol.ValueKind == JsonValueKind.String && protocol.GetString() == "v1";
             var decoder = Positive(meta, "n_ctx_output");
             if (counter && (Positive(meta, "n_ctx") == null || !meta.TryGetProperty("n_ctx_output", out var window) || window.ValueKind != JsonValueKind.Null && decoder == null))
@@ -319,12 +341,13 @@ public sealed partial class LocalAiClient
         if (measured == null) return null;
         var budget = measured with { Output = output }; budget.Validate(); return budget;
     }
-    public async Task<ChatTokenBudget?> MeasureChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft = false)
+    public Task<ChatTokenBudget?> MeasureChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft = false) =>
+        Within(30, token => CountChat(profile, key, messages, options, server, token, allowEmptyDraft), ct);
+    async Task<ChatTokenBudget?> CountChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct, bool allowEmptyDraft)
     {
         if (!server.ExactContext) return null;
         ValidateChatMessages(allowEmptyDraft && messages.Count > 0 && messages[^1] is { Role: "user", Content.Length: 0 }
             ? messages.Select((m, i) => i == messages.Count - 1 ? m with { Content = "(empty draft)" } : m).ToArray() : messages);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(30));
         var body = options.Body(profile, messages, 1, server.Llama, server.RestrictedTextAdapter);
         if (server.ManagedTokenCount)
         {
@@ -335,7 +358,7 @@ public sealed partial class LocalAiClient
             ct.ThrowIfCancellationRequested();
             lock (slot)
                 if (slot.Key == inputKey && slot.Count != null) return slot.Count;
-            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, deadline.Token).ConfigureAwait(false);
+            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, ct).ConfigureAwait(false);
             if (counted == null) throw new InvalidOperationException("The Transformers token counter is unavailable. Restart this managed model; no approximate count is substituted.");
             var value = counted.RootElement;
             if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("model", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != profile.Model ||
@@ -351,10 +374,10 @@ public sealed partial class LocalAiClient
         // The same template input is measured once (live-runs.md): context preparation, the step and its plan reuse it.
         var cacheKey = MeasureKey(profile, server, body);
         lock (Measured) if (Measured.TryGetValue(cacheKey, out var known) && DateTime.UtcNow - known.At < TimeSpan.FromMinutes(2)) return new(known.Tokens, server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window."), 1);
-        using var applied = await ChatJson(profile, key, "apply-template", body, deadline.Token).ConfigureAwait(false);
+        using var applied = await ChatJson(profile, key, "apply-template", body, ct).ConfigureAwait(false);
         if (applied == null) throw new InvalidOperationException("This llama.cpp server cannot apply its chat template for token budgeting. Update the runtime before sending; no approximate token count is substituted.");
         var prompt = applied.RootElement.GetProperty("prompt").GetString()!;
-        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, deadline.Token).ConfigureAwait(false);
+        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, ct).ConfigureAwait(false);
         if (tokens == null) throw new InvalidOperationException("This server cannot tokenize its prompt. Update the llama.cpp runtime.");
         var context = server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window.");
         int tokenCount = tokens.RootElement.GetProperty("tokens").GetArrayLength();
@@ -393,8 +416,10 @@ public sealed partial class LocalAiClient
         var endpoint = ValidateEndpoint(profile.Endpoint);
         if (string.IsNullOrWhiteSpace(profile.Model)) throw new ArgumentException("Select and save an exact model ID.");
         options ??= new(); options.Validate(); ValidateChatMessages(messages);
+        // The limit counts silence: everything the server sends starts it again.
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        timeout.CancelAfter(TimeSpan.FromMinutes(options.TimeoutMinutes));
+        var silence = options.Silence ?? TimeSpan.FromMinutes(options.TimeoutMinutes);
+        timeout.CancelAfter(silence);
         var body = JsonSerializer.Serialize(options.Body(profile, messages, maxTokens, server?.Llama == true, server?.RestrictedTextAdapter == true));
         HttpRequestMessage Request()
         {
@@ -409,14 +434,15 @@ public sealed partial class LocalAiClient
         try
         {
             using var response = await SendWhileLoading(Request, timeout.Token).ConfigureAwait(false);
-            // agent-loop.md §4: a server that rejects tools[] says so in its error; the coding agent then uses its JSON format.
-            if (!response.IsSuccessStatusCode && options?.ToolDefinitions.HasValue == true && (int)response.StatusCode is 400 or 422 or 500 or 501)
+            if (!response.IsSuccessStatusCode)
             {
+                int status = (int)response.StatusCode;
                 string said; try { said = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false); } catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException) { said = ""; }
-                if (said.Contains("tool", StringComparison.OrdinalIgnoreCase)) throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {(int)response.StatusCode}).");
+                // agent-loop.md §4: a server that rejects tools[] says so in its error; the coding agent then uses its JSON format.
+                if (options.ToolDefinitions.HasValue && status is 400 or 422 or 500 or 501 && said.Contains("tool", StringComparison.OrdinalIgnoreCase)) throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {status}).");
+                throw new Mason.Code.CodeModelHttpException(ServerWords(said) is { Length: > 0 } words ? $"The model server returned HTTP {status}. {words}" : $"Local chat returned HTTP {status}; " + (status is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
+                    response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
             }
-            if (!response.IsSuccessStatusCode) throw new Mason.Code.CodeModelHttpException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
-                response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                 throw new InvalidDataException("The endpoint did not return an event stream.");
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
@@ -425,24 +451,43 @@ public sealed partial class LocalAiClient
             var result = await ReadChatStream(stream, part=>{
                 if(answer!=null && answer.Length<200_000)answer.Append(part);
                 onText(part);
-            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta).ConfigureAwait(false);
+            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta,()=>timeout.CancelAfter(silence)).ConfigureAwait(false);
             // A model that wrote its call as text (wrong tags, a fenced block) still gets its action executed.
             if(answer!=null && result.ToolCalls.Count==0)
             {
-                var (recovered,problem)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? []);
-                if(recovered.Count>0)result=result with{FinishReason="tool_calls",ToolCalls=options.ParallelToolCalls?recovered:recovered.Take(1).ToArray(),RecoveredToolCall=true};
+                var (recovered,problem,before)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? [],result.FinishReason=="length");
+                if(recovered.Count>0)result=result with{ToolCalls=options.ParallelToolCalls?recovered:recovered.Take(1).ToArray(),RecoveredToolCall=true,BeforeToolCall=before};
                 else if(problem!=null)result=result with{UnreadableToolCall=problem};
             }
             return result with { TimeToFirstTokenSeconds = result.TimeToFirstTokenSeconds + headersSeconds, RequestSeconds = requestClock.Elapsed.TotalSeconds };
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-        { throw new TimeoutException($"Local chat exceeded its {options.TimeoutMinutes}-minute deadline. Partial output is incomplete."); }
-        catch (IOException e) when (e is not ChatNoFinalAnswerException and not Mason.Code.CodeModelStreamCutException && !cancellation.IsCancellationRequested)
+        { throw new TimeoutException($"The model server sent nothing for {options.TimeoutMinutes} {(options.TimeoutMinutes == 1 ? "minute" : "minutes")}, so Mason stopped waiting. Partial output is incomplete."); }
+        catch (IOException e) when (e is not ChatNoFinalAnswerException and not ChatEmptyReplyException and not Mason.Code.CodeModelStreamCutException && !cancellation.IsCancellationRequested)
         { throw new Mason.Code.CodeModelStreamCutException("The model server's reply stopped before it ended: " + e.Message, e); }
     }
 
+    /// <summary>What a model server says about its own error, in its words: the message of an error object, or the plain text
+    /// it answered with. A web page says nothing.</summary>
+    static string ServerWords(string answer)
+    {
+        var said = answer.Trim();
+        try { using var json = JsonDocument.Parse(said); said = ServerWords(json.RootElement); }
+        catch (JsonException) { if (said.StartsWith('<')) return ""; }
+        return said.Length <= 600 ? said : said[..600] + "…";
+    }
+    static string ServerWords(JsonElement error)
+    {
+        if (error.ValueKind == JsonValueKind.String) return error.GetString()!.Trim();
+        if (error.ValueKind == JsonValueKind.Object)
+            foreach (var field in new[] { "error", "message", "detail" })
+                if (error.TryGetProperty(field, out var inner) && ServerWords(inner) is { Length: > 0 } words) return words;
+        return error.ValueKind == JsonValueKind.Array ? error.GetRawText() : "";
+    }
+
     // Incremental UTF-8 and SSE parsing. No ReadLineAsync allocation on an unbounded peer line.
-    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null)
+    /// <param name="received">Told about everything the server sends, so the caller can count its silence.</param>
+    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null,Action? received=null)
     {
         var decoder = new UTF8Encoding(false, true).GetDecoder();
         var bytes = new byte[4096]; var chars = new char[8192];
@@ -458,17 +503,19 @@ public sealed partial class LocalAiClient
             var payload = data.ToString(); data.Clear();
             if (payload == "[DONE]")
             {
-                if (finish == null) throw new InvalidDataException("The stream ended without a completion result. Partial output is incomplete.");
-                if(hasTool&&calls.Any(c=>string.IsNullOrWhiteSpace(c.Id)||c.Id.Length>128||string.IsNullOrWhiteSpace(c.Name)||c.Name.Length>64||c.Arguments.Length==0))throw new InvalidDataException("The streamed tool call was incomplete; no action is executable.");
-                if(finish=="tool_calls"&&!hasTool)throw new InvalidDataException("The server finished a tool response without a tool call.");
-                if (finish == "stop" && output == 0 && thinking == 0&&!hasTool) throw new InvalidDataException("The model returned an empty response.");
+                // Some servers end a reply without saying why; others say tool_calls when none came through.
+                if(finish==null||finish=="tool_calls"&&!hasTool)finish=hasTool?"tool_calls":"stop";
+                // The length limit can fall inside a call before even its name arrived; there is nothing to answer then.
+                if(finish=="length"){calls.RemoveAll(c=>string.IsNullOrWhiteSpace(c.Name));hasTool=calls.Count>0;}
+                if(hasTool&&calls.Any(c=>string.IsNullOrWhiteSpace(c.Id)||c.Id.Length>128||string.IsNullOrWhiteSpace(c.Name)||c.Name.Length>64))throw new InvalidDataException("The streamed tool call was incomplete; no action is executable.");
+                if (finish == "stop" && output == 0 && thinking == 0&&!hasTool) throw new ChatEmptyReplyException();
                 // Other consumers also require an actual answer before accepting a natural stop as success.
                 if (finish == "stop" && output == 0&&!hasTool) throw new ChatNoFinalAnswerException();
                 ended = true; return;
             }
             using var json = JsonDocument.Parse(payload);
             var root = json.RootElement;
-            if (root.TryGetProperty("error", out _)) throw new InvalidDataException("The model server reported an error within the stream.");
+            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException("The model server reported: " + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
             if (root.TryGetProperty("timings", out var timings) && timings.ValueKind == JsonValueKind.Object &&
                 timings.TryGetProperty("predicted_per_second", out var rate) && rate.ValueKind == JsonValueKind.Number && rate.TryGetDouble(out double perSecond) && double.IsFinite(perSecond) && perSecond > 0)
                 generationRate = perSecond;
@@ -483,7 +530,11 @@ public sealed partial class LocalAiClient
                 if (observedModel != null && current != observedModel) throw new InvalidDataException("The server changed model identity during the answer.");
                 observedModel = current;
             }
-            var choices = root.GetProperty("choices");
+            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
+            {
+                if (ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException("The model server reported: " + words);
+                return;
+            }
             if (choices.GetArrayLength() == 0) return; // Optional usage-only event.
             if (finish != null) throw new InvalidDataException("The stream supplied answer data after its completion result.");
             if (choices.GetArrayLength() != 1 || choices[0].GetProperty("index").GetInt32() != 0) throw new InvalidDataException("Expected one streamed answer.");
@@ -535,6 +586,7 @@ public sealed partial class LocalAiClient
         {
             var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
             if (read == 0) throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
+            received?.Invoke();
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);
             for (int i = 0; i < decoded; i++)
             {
@@ -547,10 +599,16 @@ public sealed partial class LocalAiClient
                     var value = line[5..]; if (value.StartsWith(' ')) value = value[1..];
                     data.Append(value);
                 }
+                // Older llama.cpp servers send an error as a field of its own.
+                else if (line.StartsWith("error:", StringComparison.Ordinal)) throw new InvalidDataException("The model server reported: " + ServerWords(line[6..]));
                 if (ended) break;
             }
         }
         return new(finish!, output, observedModel, thinking, promptTokens, completionTokens, generationRate, firstSeconds, streamClock.Elapsed.TotalSeconds)
-        { ToolCalls=calls.Select(c=>new AiToolCall(c.Id,c.Name,c.Arguments.ToString())).ToArray() };
+        { ToolCalls=calls.Select((c,i)=>Read(c.Id,c.Name,c.Arguments.ToString(),i==calls.Count-1)).ToArray() };
+        // docs/design/review-fixes.md §6: a call the reply stopped inside of is marked, and holds only what was complete.
+        // Arguments that are not JSON stay as they came; the caller sends them back to the model.
+        AiToolCall Read(string id,string name,string written,bool last)=>string.IsNullOrWhiteSpace(written)?new(id,name,"{}"){Cut=last&&finish=="length"}:
+            Mason.Code.CodeWrittenJson.Arguments(written,finish=="length") is {} read?new(id,name,read.Json){Cut=read.Cut}:new(id,name,written);
     }
 }

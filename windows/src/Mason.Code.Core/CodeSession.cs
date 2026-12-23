@@ -637,6 +637,9 @@ public sealed partial class CodeStore : IDisposable
 
 public sealed record CodeAction(string Message, string? Tool, JsonElement Arguments)
 {
+    /// <summary>A reply with neither words nor a call; it may hold thinking (docs/design/review-fixes.md §7).</summary>
+    public static readonly CodeAction Empty = new("", null, default);
+    [JsonIgnore] public bool IsEmpty => Tool == null && CodeThinkSplitter.Words(Message).Length == 0;
     public string PerformanceSummary { get; init; } = "";
     public string? ReasoningContent { get; init; }
     /// <summary>The model wrote this call as text and Mason recovered it instead of the native tool format.</summary>
@@ -645,6 +648,8 @@ public sealed record CodeAction(string Message, string? Tool, JsonElement Argume
     public CodeAction[] More { get; init; } = [];
     /// <summary>agent-loop.md §17: a closing answer the model ran out of room for; its text is kept as far as it got.</summary>
     public bool CutShort { get; init; }
+    /// <summary>The reply stopped inside this call (docs/design/review-fixes.md §6). It is not run: its result says so.</summary>
+    public bool Unfinished { get; init; }
 }
 public interface ICodeModel
 {

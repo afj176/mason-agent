@@ -107,7 +107,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         progress?.Invoke("Waiting for local model · first response data");
         // The live turn (live-runs.md): the message shows as it streams, the tool row as soon as its name is complete.
         var sink = CodeLive.Sink.Value; var live = sink == null ? null : new CodeActionStream(sink);
-        var result = await client.StreamChat(profile, key, request, output, chunk =>
+        var result = await Reply(() => client.StreamChat(profile, key, request, output, chunk =>
         {
             buffer.Append(chunk);
             live?.Feed(chunk);
@@ -134,15 +134,28 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 }
             }
             catch (JsonException) { /* Incomplete JSON is expected while streaming; final parse remains strict. */ }
-        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server);
+        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server));
+        if (result == null) return CodeAction.Empty;
         InferenceCompleted?.Invoke(result);
-        var completion = ChatCompletionFeedback.From(result, plan);
-        if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
-            ? $"The model exhausted its {output:N0}-token action budget. Split the work into smaller complete tool calls."
-            : completion.Detail, buffer.ToString());
-        try { return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary }; }
+        if (string.IsNullOrWhiteSpace(buffer.ToString())) return CodeAction.Empty;
+        try
+        {
+            // docs/design/review-fixes.md §6: the calls that were complete run; the one the reply stopped inside of does not.
+            if (CodeWrittenJson.Calls(buffer.ToString(), result.FinishReason == "length") is { } begun) return begun with { PerformanceSummary = result.PerformanceSummary };
+            var completion = ChatCompletionFeedback.From(result, plan);
+            if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
+                ? $"The model exhausted its {output:N0}-token action budget. Split the work into smaller complete tool calls."
+                : completion.Detail, buffer.ToString());
+            return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary };
+        }
         catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         { throw new CodeResponseException("Invalid action JSON: " + error.Message, buffer.ToString()); }
+    }
+    /// <summary>One reply, or null when it held nothing or only thinking: the run asks again (docs/design/review-fixes.md §7).</summary>
+    static async Task<AiChatResult?> Reply(Func<Task<AiChatResult>> ask)
+    {
+        try { return await ask(); }
+        catch (Exception nothing) when (nothing is ChatEmptyReplyException or ChatNoFinalAnswerException) { return null; }
     }
     /// <summary>Servers and models that rejected tools[] (agent-loop.md §4), so later steps go straight to the JSON format.</summary>
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string,bool> ToolsRejected=new(StringComparer.Ordinal);
@@ -165,7 +178,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             progress?.Invoke($"{phase} · {clock.Elapsed:mm\\:ss}");
         }
         var sink=CodeLive.Sink.Value;CodeActionStream? streamedArguments=null;
-        var result=await client.StreamChat(profile,key,request,output,part=>
+        var result=await Reply(()=>client.StreamChat(profile,key,request,output,part=>
         {
             // A reply is never refused for its length (docs/design/harness-parity.md §5).
             text.Append(part);
@@ -177,21 +190,25 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             sink?.Reasoning(part);
             Status("Reasoning before the next action");
         },options,server,count=>Status($"Generating tool arguments · {count:N0} characters"),
-        name=>{if(sink!=null)streamedArguments=new CodeActionStream(sink,argumentsOnly:true,tool:name);},part=>streamedArguments?.Feed(part));
+        name=>{if(sink!=null)streamedArguments=new CodeActionStream(sink,argumentsOnly:true,tool:name);},part=>streamedArguments?.Feed(part)));
+        var thought=thinking.Length==0?null:thinking.ToString();
+        if(result==null)return CodeAction.Empty with { ReasoningContent=thought };
         InferenceCompleted?.Invoke(result);
         if(result.ObservedModel!=profile.Model)throw new InvalidDataException("Native response model identity did not match the selected model; no action was accepted.");
-        var completion=ChatCompletionFeedback.From(result,plan);
-        // agent-loop.md §17: a closing answer (words, no call started) that ran out of room is kept as far as it got,
-        // and the run says it was cut short instead of failing.
-        if(completion.State!="Complete"&&result.FinishReason=="length"&&result.ToolCalls.Count==0&&result.UnreadableToolCall==null&&streamedArguments==null&&
-            !result.RecoveredToolCall&&text.ToString().Trim() is {Length:>0} partial)
+        // docs/design/review-fixes.md §6: the calls of a reply that stopped at its length limit are read like any other's.
+        // The complete ones run; the one it stopped inside of is marked and goes back to the model.
+        if(result.ToolCalls.Count==0&&result.UnreadableToolCall==null)
         {
-            onMessage(partial);
-            return new CodeAction(partial,null,default){ CutShort=true,ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary };
+            if(string.IsNullOrWhiteSpace(text.ToString()))return CodeAction.Empty with { ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary };
+            // agent-loop.md §17: a closing answer (words, no call started) that ran out of room is kept as far as it got,
+            // and the run says it was cut short instead of failing.
+            if(result.FinishReason=="length")
+            {
+                var partial=text.ToString().Trim();
+                onMessage(partial);
+                return new CodeAction(partial,null,default){ CutShort=true,ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary };
+            }
         }
-        if(completion.State!="Complete")throw new CodeResponseException(result.FinishReason == "length"
-            ? $"The model exhausted its {output:N0}-token native action budget. Split the work into smaller complete tool calls."
-            : completion.Detail,text.ToString());
         try
         {
             // harness-parity §3: a call written as text that could not be read goes back to the model with the reason.
@@ -202,14 +219,19 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             {
                 JsonElement arguments=default;
                 if(call!=null){using var parsed=JsonDocument.Parse(call.Arguments.Length==0?"{}":call.Arguments,new JsonDocumentOptions { MaxDepth=16 });arguments=parsed.RootElement.Clone();}
-                return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } }));
+                return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } })) with { Unfinished=call?.Cut==true };
             }
             // A call read from the text: the words before it are the message, the call itself is not shown again.
-            var said=result.RecoveredToolCall?ToolCallRecovery.Before(text.ToString(),server.CallMarkers):text.ToString();
-            var action=Envelope(result.ToolCalls.FirstOrDefault(),said);
-            var more=result.ToolCalls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
+            var said=result.BeforeToolCall??text.ToString();
+            // finish ends the request, so beside other calls it waits: the model answers once it has read their results.
+            var calls=result.ToolCalls.Where(c=>c.Name!="finish").ToArray();
+            if(calls.Length==0)calls=result.ToolCalls.OrderBy(c=>c.Cut).Take(1).ToArray();
+            // One the reply stopped inside of has nothing to run; the model is asked for it again.
+            if(calls is [{Cut:true,Name:"finish"}])throw new CodeResponseException(CodeCutCallException.Words,text.ToString());
+            var action=Envelope(calls.FirstOrDefault(),said);
+            var more=calls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
             if(said.Length>0)onMessage(said);
-            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
+            return action with { ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
         }
         catch(Exception error)when(error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         {throw new CodeResponseException("Invalid native coding action: "+error.Message,text+"\n"+string.Join("\n",result.ToolCalls.Select(t=>t.Arguments)));}

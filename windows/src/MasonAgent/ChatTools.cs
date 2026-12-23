@@ -237,7 +237,10 @@ public static class ChatTools
             if (result.ToolCalls.Count == 0 || last) return result;
             var call = result.ToolCalls[0];
             var step = new ChatToolStep { Tool = call.Name };
-            var answer = await Execute(call.Name, call.Arguments, session, switches, step, ct);
+            string answer;
+            // docs/design/review-fixes.md §6: a call the reply stopped inside of is not run; the model reads why.
+            if (call.Cut) { answer = CodeCutCallException.Words; step.Failed = true; step.Outcome = "not run · the reply was cut off"; }
+            else answer = await Execute(call.Name, call.Arguments, session, switches, step, ct);
             onStep(step);
             messages.Add(new("assistant", "") { ToolCalls = [call] });
             messages.Add(new("tool", answer.Length == 0 ? "(empty)" : answer) { ToolCallId = call.Id });

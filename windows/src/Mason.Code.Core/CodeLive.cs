@@ -338,6 +338,12 @@ public sealed class CodeThinkSplitter
         return output;
     }
     public IEnumerable<(bool Reasoning, string Text)> Flush() { var rest = held; held = ""; return rest.Length == 0 ? [] : [(inside, rest)]; }
+    /// <summary>What a whole reply says outside its thinking.</summary>
+    public static string Words(string text)
+    {
+        var splitter = new CodeThinkSplitter();
+        return string.Concat(splitter.Split(text).Concat(splitter.Flush()).Where(part => !part.Reasoning).Select(part => part.Text)).Trim();
+    }
 }
 
 /// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>

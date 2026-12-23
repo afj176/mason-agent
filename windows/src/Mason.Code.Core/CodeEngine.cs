@@ -519,14 +519,15 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeMessage system=frozen;
                 CodeAction action;
                 CodeAsk? ask=null;
+                string? badAsk=null;
                 CodeTurn turn;
                 if (pendingCalls.Count > 0)
                 {
                     // harness-speed §2: a later call from the same model response. It runs in order without a model call and
                     // is part of the same step.
                     action=pendingCalls.Dequeue();step--;turn=batchTurn!;
-                    if (action.Tool == "ask_user") ask = CodeAsks.ReadQuestion(action.Arguments);
-                    else if (action.Tool == "request_access") ask = CodeAsks.ReadAccess(action.Arguments);
+                    // The calls before it already ran, so a question asked badly is this call's result, not a rejected response.
+                    try { ask = CodeAsks.Of(action); } catch (CodeResponseException bad) { badAsk = bad.Message; }
                     session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "", tool = new { name = action.Tool, arguments = action.Arguments } }, CodeProtocol.ModelJson)) { Continues = true });
                     // §4: a later call on a file whose earlier call in the same response failed depends on it, so it waits.
                     if (FileOf(action) is { } dependent && failedFiles.Contains(dependent))
@@ -590,8 +591,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     cancellation.ThrowIfCancellationRequested();
                     // §3: an older name runs as the offered tool, and is recorded and shown under the offered name.
                     action = CodeToolAliases.Offered(action) with { More = action.More.Select(CodeToolAliases.Offered).ToArray() };
-                    if (action.Tool == "ask_user") ask = CodeAsks.ReadQuestion(action.Arguments);
-                    else if (action.Tool == "request_access") ask = CodeAsks.ReadAccess(action.Arguments);
+                    ask = CodeAsks.Of(action);
                 }
                 catch (CodeModelDroppedException error)
                 {
@@ -633,7 +633,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Turns.Add(turn);
                 session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = action.Message, tool = action.Tool == null ? null : new { name = action.Tool, arguments = action.Arguments } }, CodeProtocol.ModelJson)) { ReasoningContent=action.ReasoningContent });
                 Save();
-                if(action.More.Length>0){foreach(var more in action.More)pendingCalls.Enqueue(more);batchTurn=turn;}
+                if(action.More.Length>0){foreach(var more in action.More)if(more.Tool!=null)pendingCalls.Enqueue(more);batchTurn=turn;}
                 }
                 if (action.Tool == null)
                 {
@@ -749,6 +749,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 string? hookNote = null;
                 try
                 {
+                    if (action.Unfinished) throw new CodeCutCallException();
+                    if (badAsk != null) throw new ArgumentException(badAsk);
                     if (declined.Any(previous => SameOperation(previous, action)))
                     {
                         activity.Authorization = "Previously declined";
@@ -887,7 +889,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 modelReceipt = CodeResultBudget.Fit(action.Tool, activity.State, modelReceipt, session.ContextTokens);
                 session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, CodeHookRun.Join(note, hookNote))));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
-                if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
+                if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || action.Unfinished || badAsk != null || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
                     NotRunQueued(NotRun);
                 // Pictures read_file returned go to the model after the response's results, as images (harness-parity §13).
                 if (result.Image is { } picture) pendingImages.Add((result.ImagePath ?? "", picture));
