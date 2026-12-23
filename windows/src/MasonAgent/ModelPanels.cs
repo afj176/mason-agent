@@ -34,6 +34,8 @@ public static class ModelPanels
     /// <summary>The download the panel shows: one that stopped, then one that moves, then what waits or is paused.</summary>
     public static ModelDownload? First(IEnumerable<ModelDownload> queue) =>
         queue.Where(j => !j.Terminal).OrderBy(j => Stopped(j) ? 0 : j.Active ? 1 : j.State == "Queued" ? 2 : 3).FirstOrDefault();
+    /// <summary>The sentence under a download's bar: why it stopped, or why nothing arrives right now. Empty while all is well.</summary>
+    public static string Says(ModelDownload job) => Stopped(job) ? job.Detail : job.State == "Downloading" ? job.Notice : "";
     /// <summary>"9.6 of 18.4 GB · 3 min left": the panel leaves the speed to the Files tab.</summary>
     public static string Progress(ModelDownload job) => string.Join(" · ", ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond).Split(" · ").Where(part => !part.EndsWith("/s", StringComparison.Ordinal)));
 
@@ -48,14 +50,14 @@ public static class ModelPanels
         var sizes = models.Order().ToArray(); string foot = ModelsPage.Size(left) + " free" + on + (coming > 0 ? " when this is done" : "");
         return sizes.Length > 0 && left < sizes[(sizes.Length - 1) / 2] ? new(foot, ModelsPage.Size(left) + " left" + on, "Most of your models are bigger than that.") : new(foot);
     }
-    /// <summary>The disk a folder is on: its free bytes and "C:". Null when Windows can't say.</summary>
-    public static (long Free, string Drive)? Space(string folder)
+    /// <summary>The disk a folder is on: its free bytes and "C:" or "\\server\share". Null when Windows can't say.</summary>
+    public static (long Free, string Drive)? Space(string folder) => DiskSpace.Free(folder) is { } free ? (free, DiskSpace.Name(folder)) : null;
+    /// <summary>For the terminal: a network folder whose computer is away takes its time to say so, and isn't waited for.</summary>
+    public static Disk DiskOf(string folder, IEnumerable<ModelDownload> queue, IEnumerable<long> models)
     {
-        try { var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!); return (drive.AvailableFreeSpace, drive.Name.TrimEnd('\\')); }
-        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException) { return null; }
+        var asked = Task.Run(() => Space(folder));
+        return DiskOf(asked.Wait(TimeSpan.FromSeconds(DiskSpace.Remote(folder) ? 2 : 30)) ? asked.Result : null, queue, models);
     }
-    public static Disk DiskOf(string folder, IEnumerable<ModelDownload> queue, IEnumerable<long> models) =>
-        DiskOf(Space(folder), queue, models);
     public static Disk DiskOf((long Free, string Drive)? space, IEnumerable<ModelDownload> queue, IEnumerable<long> models) =>
         space is { } at ? DiskLeft(at.Free, queue.Where(Coming).Sum(j => Math.Max(0, j.Total - j.Received)), models, at.Drive) : new("");
 

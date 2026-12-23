@@ -81,15 +81,19 @@ public struct Sha256 {
     #endif
 }
 
-/// A resumed download the server could not continue (a range that does not line up, or no range at all): the bytes
-/// on disk are dropped and the file is fetched again from the start.
-struct DownloadRestart: Error {}
+/// A resumed download the server could not continue (a range that does not line up, or no bytes where the ones here end):
+/// the bytes on disk are dropped and the file is fetched again from the start.
+struct DownloadRestart: Error {
+    /// The file isn't the one those bytes came from any more.
+    let changed: Bool
+}
 
 /// Streams a file to disk and returns its SHA-256. Redirects are followed only to the hosts given.
 /// With `resumeFrom` above zero the file already holds that many bytes and `digest` has hashed them: the rest is asked
 /// for with a Range header (and If-Range with the ETag of the first answer). A 206 that starts where the file ends and
 /// has the declared total continues it; a 200 means the range was ignored or the file changed, so the file is
-/// emptied and written from the start; any other answer throws DownloadRestart.
+/// emptied and written from the start; a range that doesn't fit throws DownloadRestart. An answer that isn't about the
+/// file, or a connection that breaks, leaves the bytes as they are and says in `broke` what happened (DownloadRetry).
 final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let allowedHosts: [String]
     /// Tests only: plain http to 127.0.0.1.
@@ -100,9 +104,14 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var expected: Int64 = 0
     var resumeFrom: Int64 = 0
     var status = 0
-    /// True when a resume had to start again from the first byte.
+    /// True when a resume had to start again from the first byte; `onRestart` hears it at once, with whether the file changed.
     var restarted = false
+    var onRestart: ((Bool) -> Void)?
+    /// Why it broke off, when asking again can help.
+    var broke: DownloadBreak?
     var etag: String?
+    /// The ETag the bytes here came with.
+    var asked: String?
     var onResponse: ((String?) -> Void)?
     var lastReport = Date.distantPast
     var report: ((Int64, Int64) -> Void)?
@@ -130,13 +139,14 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                   onResponse: ((String?) -> Void)? = nil, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         guard allowed(url) else { throw MasonError("Refusing to download from \(url.host ?? "an unknown host").") }
         if resumeFrom == 0 || !FileManager.default.fileExists(atPath: file.path) { _ = FileManager.default.createFile(atPath: file.path, contents: nil) }
-        handle = try FileHandle(forWritingTo: file)
         defer { try? handle?.close() }
-        if resumeFrom > 0 {
+        try DownloadRetry.onDisk {
+            handle = try FileHandle(forWritingTo: file)
+            guard resumeFrom > 0 else { return }
             try handle?.truncate(atOffset: UInt64(resumeFrom))
             try handle?.seek(toOffset: UInt64(resumeFrom))
-            digest = seed
         }
+        if resumeFrom > 0 { digest = seed; asked = Downloader.strong(ifRange) }
         self.resumeFrom = resumeFrom; received = resumeFrom
         expected = expectedBytes; report = progress; self.onResponse = onResponse
         progress(received, max(expected, received))
@@ -146,7 +156,7 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if resumeFrom > 0 {
             request.setValue("bytes=\(resumeFrom)-", forHTTPHeaderField: "Range")
-            if let tag = Downloader.strong(ifRange) { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+            if let asked { request.setValue(asked, forHTTPHeaderField: "If-Range") }
         }
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
@@ -156,7 +166,7 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 task.resume()
             }
         } onCancel: { lock.lock(); let running = task; lock.unlock(); running?.cancel() }
-        if expectedBytes > 0, received != expectedBytes { throw MasonError("The download ended early (\(received) of \(expectedBytes) bytes).") }
+        if expectedBytes > 0, received != expectedBytes { broke = .lost; throw MasonError("The download ended early (\(received) of \(expectedBytes) bytes).") }
         return digest
     }
 
@@ -181,24 +191,31 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let http = response as? HTTPURLResponse
         status = http?.statusCode ?? 0
         etag = http?.value(forHTTPHeaderField: "ETag")
-        if resumeFrom > 0 {
-            if status == 206 {
-                guard let range = Downloader.contentRange(http?.value(forHTTPHeaderField: "Content-Range")), range.start == resumeFrom, expected <= 0 || range.total == expected else {
-                    failure = DownloadRestart(); completionHandler(.cancel); return
-                }
-            } else if status == 200 {
-                // The range was ignored, or the file behind the ETag changed: the whole file comes again, from byte 0.
-                do { try handle?.truncate(atOffset: 0); try handle?.seek(toOffset: 0) } catch { failure = MasonError("Could not write the download: \(error.localizedDescription)"); completionHandler(.cancel); return }
-                digest = Sha256(); received = 0; restarted = true
-            } else {
-                failure = DownloadRestart(); completionHandler(.cancel); return
+        let changed = asked != nil && Downloader.strong(etag) != nil && etag != asked
+        if resumeFrom > 0, status == 206 {
+            let range = Downloader.contentRange(http?.value(forHTTPHeaderField: "Content-Range"))
+            guard let range, range.start == resumeFrom, expected <= 0 || range.total == expected, !changed else {
+                failure = DownloadRestart(changed: changed || (expected > 0 && range?.total != expected)); completionHandler(.cancel); return
             }
-        } else if status != 200 { completionHandler(.cancel); return }
+            etag = etag ?? asked
+        } else if resumeFrom > 0, status == 200 {
+            // The range was ignored, or the file behind the ETag changed: the whole file comes again, from byte 0.
+            do { try DownloadRetry.onDisk { try handle?.truncate(atOffset: 0); try handle?.seek(toOffset: 0) } } catch { failure = error; completionHandler(.cancel); return }
+            digest = Sha256(); received = 0; restarted = true; onRestart?(changed)
+        } else if resumeFrom > 0, status == 416 {
+            // The server has no bytes where the ones here end.
+            failure = DownloadRestart(changed: true); completionHandler(.cancel); return
+        } else if status != 200 {
+            // An answer that isn't the file says nothing against the bytes here.
+            let first = dataTask.originalRequest?.url
+            if let http { broke = DownloadBreak(http, stored: http.url?.host != first?.host || http.url?.port != first?.port) }
+            completionHandler(.cancel); return
+        }
         onResponse?(etag)
         completionHandler(.allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        do { try handle?.write(contentsOf: data) } catch { failure = MasonError("Could not write the download: \(error.localizedDescription)"); dataTask.cancel(); return }
+        do { try DownloadRetry.onDisk { try handle?.write(contentsOf: data) } } catch { failure = error; dataTask.cancel(); return }
         digest.update(data); received += Int64(data.count)
         if expected > 0, received > expected { failure = MasonError("The download is larger than declared."); dataTask.cancel(); return }
         if Date().timeIntervalSince(lastReport) > 0.3 { lastReport = Date(); report?(received, max(expected, received)) }
@@ -210,7 +227,12 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         else if status != 200 && status != 206 && status != 0 {
             pending.resume(throwing: MasonError(status == 401 || status == 403 ? "Access was refused (HTTP \(status)). The repository may need you to accept its terms on its model page." : "The download failed (HTTP \(status))."))
         }
-        else if let error { pending.resume(throwing: (error as NSError).code == NSURLErrorCancelled ? CancellationError() as Error : MasonError("The download failed: \(error.localizedDescription)")) }
+        else if let error {
+            let code = (error as NSError).code
+            if code == NSURLErrorCancelled { pending.resume(throwing: CancellationError()); return }
+            broke = status == 0 && code == NSURLErrorTimedOut ? .silent : .lost
+            pending.resume(throwing: MasonError("The download failed: \(error.localizedDescription)"))
+        }
         else { pending.resume(returning: digest.hex()) }
     }
 }
@@ -412,23 +434,25 @@ public enum Hub {
     /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
     /// A paused download of the same file at the same revision continues where it stopped; one of another revision,
     /// size or hash is dropped and fetched again. Stopping (pause, quit, a network error) keeps the bytes for later;
-    /// a file that does not match its hash is deleted.
-    public static func download(_ build: HubBuild, from repository: HubRepository, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
-        try await download(build, from: repository, site: Hub.site, allowLoopbackHTTP: false, progress: progress)
+    /// a file that does not match its hash is deleted. A connection that breaks is asked for again after a wait
+    /// (DownloadRetry); `note` gets the sentence to show meanwhile, and nil when bytes arrive again.
+    public static func download(_ build: HubBuild, from repository: HubRepository, note: @escaping (String?) -> Void = { _ in }, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        try await download(build, from: repository, site: Hub.site, allowLoopbackHTTP: false, note: note, progress: progress)
     }
 
-    /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1.
+    /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1, and so is `sleep`, how a second passes.
     /// A split build downloads its parts one after another into the same folder (llama.cpp loads them from the first)
     /// and reports progress over all of them; the first part's file is returned.
     static func download(_ build: HubBuild, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL = ModelLibrary.downloadFolder,
+                         sleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }, note: @escaping (String?) -> Void = { _ in },
                          progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
         guard !build.parts.isEmpty else {
-            return try await downloadFile(build, of: nil, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder, progress: progress)
+            return try await downloadFile(build, of: nil, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder, sleep: sleep, note: note, progress: progress)
         }
         var before: Int64 = 0, first: URL?
         for part in build.parts {
             let offset = before
-            let file = try await downloadFile(part, of: build, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder) { done, _ in
+            let file = try await downloadFile(part, of: build, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder, sleep: sleep, note: note) { done, _ in
                 progress(offset + done, build.bytes)
             }
             first = first ?? file
@@ -438,9 +462,9 @@ public enum Hub {
     }
 
     static func downloadFile(_ build: HubBuild, of whole: HubBuild?, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL,
-                             progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+                             sleep: @escaping (UInt64) async throws -> Void, note: @escaping (String?) -> Void, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
         let target = PartialDownloads.target(build.file, repository: repository.id, folder: folder)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try DownloadRetry.onDisk { try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true) }
         if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes {
             PartialDownloads.discard(target)
             DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
@@ -457,43 +481,55 @@ public enum Hub {
             state = PartialDownload(build, of: repository, whole: whole)
             PartialDownloads.write(state, target)
         }
-        var startedAgain = false
-        while true {
-            var have = PartialDownloads.received(target)
-            if have > build.bytes { try? FileManager.default.removeItem(at: partial); have = 0 }
+        let notes = DownloadNote(note)
+        defer { notes.end() }
+        var have = PartialDownloads.received(target)
+        if have > build.bytes { try? FileManager.default.removeItem(at: partial); have = 0 }
+        // The hash covers the whole file: the bytes already here are hashed first, then each new one as it comes.
+        var digest = have > 0 ? try DownloadRetry.onDisk { try PartialDownloads.hashPrefix(partial, count: have) } : Sha256()
+        progress(have, build.bytes)
+        var retry = DownloadRetry(), restarts = 0, whole = have > 0 && have == build.bytes
+        // Whatever ends this loop early (pause, quit, the network) keeps the bytes and the state, so the download can resume.
+        while !whole {
+            // A connection that keeps breaking and a server that can't go on would otherwise fetch the same bytes for ever.
+            if restarts > 3 { throw MasonError(DownloadRetry.tooOften) }
+            let downloader = Downloader(allowedHosts: hosts, allowLoopbackHTTP: allowLoopbackHTTP), before = have
+            downloader.onRestart = { notes.say($0 ? DownloadRetry.changed : DownloadRetry.notContinued, stays: true) }
+            var broke: DownloadBreak?
             do {
-                // The hash covers the whole file: the bytes already here are hashed first.
-                let seed = have > 0 ? try PartialDownloads.hashPrefix(partial, count: have) : Sha256()
-                let digest: String
-                if have == build.bytes, have > 0 {
-                    progress(have, build.bytes)
-                    digest = seed.hex()
-                } else {
-                    let downloader = Downloader(allowedHosts: hosts, allowLoopbackHTTP: allowLoopbackHTTP)
-                    digest = try await downloader.download(url, to: partial, expectedBytes: build.bytes, resumeFrom: have, digest: seed, ifRange: state.etag,
-                                                           onResponse: { [state] etag in var seen = state; seen.etag = etag; PartialDownloads.write(seen, target) }, progress: progress)
-                    state.etag = downloader.etag
-                }
-                guard digest == build.sha256.lowercased() else {
-                    PartialDownloads.discard(target)
-                    throw MasonError("\(build.file) didn't match the published file, so it was discarded.")
-                }
-                break
-            } catch is DownloadRestart where !startedAgain {
-                // The server did not continue the bytes here: once, the file comes again from the start.
-                startedAgain = true
+                _ = try await downloader.download(url, to: partial, expectedBytes: build.bytes, resumeFrom: have, digest: digest, ifRange: state.etag,
+                                                  onResponse: { [state] etag in var seen = state; seen.etag = etag; PartialDownloads.write(seen, target) },
+                                                  progress: { done, total in if done != before { notes.arrived() }; progress(done, total) })
+                whole = true
+            } catch let restart as DownloadRestart {
+                // The server did not continue the bytes here: the file comes again from the start.
+                restarts += 1
                 try? FileManager.default.removeItem(at: partial)
-                state.etag = nil
+                have = 0; digest = Sha256(); state.etag = nil
                 PartialDownloads.write(state, target)
+                notes.say(restart.changed ? DownloadRetry.changed : DownloadRetry.notContinued, stays: true)
                 continue
-            } catch is DownloadRestart {
-                PartialDownloads.discard(target)
-                throw MasonError("Hugging Face did not continue the download.")
+            } catch {
+                if downloader.broke == nil, downloader.status == 401 || downloader.status == 403 { throw MasonError(DownloadRetry.refused(repository.id)) }
+                if (error as? MasonError)?.description == DownloadRetry.full { DownloadRetry.makeRoom(partial) }
+                guard !(error is CancellationError), let why = downloader.broke else { throw error }
+                broke = why
             }
-            // Anything else (pause, quit, the network) keeps the bytes and the state, so the download can resume.
+            if downloader.restarted { restarts += 1 }
+            if downloader.status == 200 || downloader.status == 206 { state.etag = downloader.etag }
+            have = downloader.received; digest = downloader.digest
+            guard let broke else { break }
+            if have > (downloader.restarted ? 0 : before) { retry.arrived() }
+            guard let seconds = retry.next(broke) else { throw MasonError(DownloadRetry.kept(broke)) }
+            for left in stride(from: seconds, to: 0, by: -1) { notes.say(DownloadRetry.line(broke, left)); try await sleep(1_000_000_000) }
+            notes.say(DownloadRetry.line(broke, 0))
+        }
+        guard digest.hex() == build.sha256.lowercased() else {
+            PartialDownloads.discard(target)
+            throw MasonError("\(build.file) didn't match the published file, so it was discarded.")
         }
         try? FileManager.default.removeItem(at: target)
-        try FileManager.default.moveItem(at: partial, to: target)
+        try DownloadRetry.onDisk { try FileManager.default.moveItem(at: partial, to: target) }
         try? FileManager.default.removeItem(at: PartialDownloads.state(target))
         // What the card says the model is for, kept for the model's detail and readiness.
         DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))

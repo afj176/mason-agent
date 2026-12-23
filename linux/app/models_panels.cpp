@@ -234,12 +234,12 @@ void ModelsPage::refresh_files_panel() {
         }
     }
 
-    std::string print = (first ? first->key() + (elsewhere ? "|elsewhere" : "|" + first->problem) : c.download ? c.download->key : "") + "|" + std::to_string(others) + (disk.title.empty() ? "" : "|disk") + (all.models ? "" : looking ? "|looking" : "|none");
+    std::string print = (first ? first->key() + (elsewhere ? "|elsewhere" : "|" + first->problem) : c.download ? c.download->key + (c.download->note.empty() ? "" : "|note") : "") + "|" + std::to_string(others) + (disk.title.empty() ? "" : "|disk") + (all.models ? "" : looking ? "|looking" : "|none");
     for (size_t i = 0; i < rows.size(); i++) print += "|" + paths[i] + rows[i].fit + rows[i].size;
     if (print != files_part_shown_) {
         files_part_shown_ = print;
         panel_bar_ = nullptr;
-        panel_line_ = disk_title_ = disk_text_ = nullptr;
+        panel_line_ = panel_note_ = disk_title_ = disk_text_ = nullptr;
         clear(files_part_);
         if (first || c.download) {
             const std::string name = model_card::display_name(coming_model(first ? first->key() : c.download->key));
@@ -258,6 +258,10 @@ void ModelsPage::refresh_files_panel() {
             words->append(*panel_bar_);
             if (stopped) words->append(*wrapped(first->problem, {"mp-small-text", "mp-tight"}));
             if (elsewhere) words->append(*wrapped("Downloading in another Mason window", {"mp-note"}));
+            if (!first && !c.download->note.empty()) {
+                panel_note_ = wrapped(c.download->note, {"mp-note"});
+                words->append(*panel_note_);
+            }
             if (others > 0) words->append(*label("and " + std::to_string(others) + " more", {"mp-note"}));
             line->append(*words);
             if (first && !elsewhere) {
@@ -328,6 +332,7 @@ void ModelsPage::refresh_files_panel() {
         say(*panel_line_, first ? bytes_of(done, total) : progress_text(*c.download, false));
         panel_bar_->set_parts({{first ? total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0 : c.download->fraction, stopped ? "mason_fit_tight" : "accent_bg_color"}});
     }
+    if (panel_note_) say(*panel_note_, c.download->note);
     if (disk_title_) say(*disk_title_, disk.title), say(*disk_text_, disk.text);
 }
 

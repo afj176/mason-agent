@@ -2399,7 +2399,7 @@ final class CLI: ModelSelection {
     func fetch(_ build: HubBuild, from repository: HubRepository) async throws -> Bool {
         Term.line("  \(Term.paint(Term.bold, repository.id)) · \(build.file) · \(ByteText.size(build.bytes)) · license \(repository.license.isEmpty ? "not stated" : repository.license)")
         Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
-        if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
+        if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. If the download is refused, accept them at https://huggingface.co/\(repository.id) and download the file there.")) }
         if !build.isProjector, let projector = repository.projectorForDownload {
             Term.line(Term.paint(Term.dim, "  With its picture reader, \(projector.file) · \(ByteText.size(projector.bytes)), so it can look at pages and pictures"))
         }

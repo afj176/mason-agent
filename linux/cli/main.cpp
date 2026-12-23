@@ -4014,7 +4014,7 @@ private:
     bool fetch(const HubBuild& build, const HubRepository& repository) {
         term::line("  " + paint(term::bold, repository.id) + " · " + build.file + " · " + byte_text(build.bytes) + " · license " + (repository.license.empty() ? "not stated" : repository.license));
         term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
-        if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
+        if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. If the download is refused, accept them at https://huggingface.co/" + repository.id + " and download the file there."));
         // A repository whose card says image-text-to-text: its projector comes along, so the model reads pictures
         // (docs/design/run-fixes.md §4).
         std::optional<HubBuild> companion;
@@ -4031,12 +4031,17 @@ private:
         try {
             file = busy<fs::path>("Downloading " + download.name, [&](const auto& progress, const CancelToken& cancel) {
                 auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                // While nothing arrives the line says only why, so it isn't cut off.
+                bool waiting = false;
                 return downloads::run(download, [&](int64_t done, int64_t total) {
                     const auto now = std::chrono::steady_clock::now();
-                    if (now - last < std::chrono::milliseconds(250)) return;
+                    if (waiting || now - last < std::chrono::milliseconds(250)) return;
                     last = now;
                     progress("Downloading " + download.name + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
-                }, cancel, store_.home());
+                }, cancel, store_.home(), downloads::Source(), [&](const std::string& note) {
+                    waiting = !note.empty();
+                    if (waiting) progress(note);
+                });
             }, "Esc to pause");
         } catch (const DownloadPaused& paused) {
             term::line(paint(term::yellow, std::string("  ⏸ ") + paused.what()) + paint(term::dim, "  /models resume continues it · /models cancel deletes it"));
@@ -4044,6 +4049,11 @@ private:
         } catch (const Cancelled&) {
             term::line(paint(term::dim, "  Cancelled " + download.name + " and deleted its partial file."));
             return false;
+        } catch (const Error& error) {
+            // One that stopped by itself stays on the list.
+            const auto left = downloads::find(download.key(), store_.home());
+            if (!left || left->problem.empty()) throw;
+            throw Error(std::string(error.what()) + " /models resume tries again.");
         }
         term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
         if (std::any_of(download.files.begin(), download.files.end(), [](const HubBuild& part) { return part.is_projector(); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));

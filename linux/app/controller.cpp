@@ -2903,23 +2903,23 @@ void Controller::run_download(const UnfinishedDownload& job) {
     const fs::path folder = home();
     download = first;
     run_task(download_task_, "Downloading " + job.name, [this, job, alive, folder](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        const auto began = std::chrono::steady_clock::now();
-        const int64_t had = job.done();
+        // The speed is that of the connection there is now: it leaves out the bytes a resume found on disk, and a wait
+        // starts the measure again.
+        auto began = std::chrono::steady_clock::now();
+        int64_t had = job.done();
         auto last = began - std::chrono::seconds(1);
-        auto report = [&](int64_t done, int64_t all) {
+        DownloadState state;
+        state.name = job.name;
+        state.key = job.key();
+        state.done = had;
+        state.total = job.total();
+        auto show = [&] {
             const auto now = std::chrono::steady_clock::now();
-            if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
-            DownloadState state;
-            state.name = job.name;
-            state.key = job.key();
-            state.done = done;
-            state.total = all;
-            state.fraction = all > 0 ? static_cast<double>(state.done) / static_cast<double>(all) : 0;
-            // The speed counts this session's bytes only, not the ones a resume found on disk.
+            state.fraction = state.total > 0 ? static_cast<double>(state.done) / static_cast<double>(state.total) : 0;
             const double seconds = std::chrono::duration<double>(now - began).count();
             state.bytes_per_second = seconds > 1 ? static_cast<double>(std::max<int64_t>(0, state.done - had)) / seconds : 0;
-            state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
+            state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(state.total - state.done) / state.bytes_per_second : -1;
             post([this, state] {
                 if (!download) return;
                 const bool pausing = download->pausing;
@@ -2927,8 +2927,20 @@ void Controller::run_download(const UnfinishedDownload& job) {
                 download->pausing = pausing;
             });
         };
+        auto report = [&](int64_t done, int64_t all) {
+            if (done < state.done) had = done;
+            state.done = done;
+            state.total = all;
+            if (std::chrono::steady_clock::now() - last >= std::chrono::milliseconds(250) && *alive) show();
+        };
+        auto note = [&](const std::string& text) {
+            state.note = text;
+            began = std::chrono::steady_clock::now();
+            had = state.done;
+            if (*alive) show();
+        };
         try {
-            downloads::run(job, report, cancel, folder);
+            downloads::run(job, report, cancel, folder, downloads::Source(), note);
         } catch (const Cancelled&) {
             return [this] {
                 download.reset();

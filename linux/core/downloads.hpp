@@ -45,7 +45,12 @@ namespace downloads {
 struct Source {
     std::string base = "https://huggingface.co/";
     std::vector<std::string> hosts = {"huggingface.co", "hf.co"};
+    /// How a second of waiting passes, for the tests; empty for a real one.
+    std::function<void()> second = nullptr;
 };
+/// Gets the sentence to show while nothing arrives ("Connection lost. Trying again in 8 seconds."), and an empty one when
+/// bytes arrive again.
+using Note = std::function<void(const std::string& note)>;
 
 /// Mason's model folder for this repository's file, and the partial file beside it.
 fs::path target_of(const std::string& repository, const HubBuild& build);
@@ -87,15 +92,15 @@ size_t forget_files(const std::vector<fs::path>& files, const fs::path& home = d
 std::string file_url(const HubRepository& repository, const std::string& file, const Source& source = Source());
 /// One file, resuming its partial when the bytes there belong to the same published file (revision, SHA-256, size);
 /// anything else starts again from nothing. Verifies the SHA-256 of the whole file before it takes the file's name.
-/// A mismatch deletes the partial; an interruption or Cancelled keeps it. Returns the file.
+/// A mismatch deletes the partial; whatever else goes wrong keeps it. Returns the file.
 fs::path fetch_file(const HubRepository& repository, const HubBuild& build, const std::function<void(int64_t done, int64_t total)>& progress,
-                    const CancelToken& cancel, const Source& source = Source(), DownloadResult* result = nullptr);
+                    const CancelToken& cancel, const Source& source = Source(), DownloadResult* result = nullptr, const Note& note = nullptr);
 
 /// Runs (or resumes) a download: every file in turn, each from where it stopped. Stops for `cancel` or for a pause
 /// asked through request_stop, keeping the partial files (throws DownloadPaused); a cancel asked through request_stop
 /// deletes them (throws Cancelled). Returns the model file.
 fs::path run(UnfinishedDownload download, const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel,
-             const fs::path& home = data_home(), const Source& source = Source());
+             const fs::path& home = data_home(), const Source& source = Source(), const Note& note = nullptr);
 
 }  // namespace downloads
 

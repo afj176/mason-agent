@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "download_retry.hpp"
 #include "gpu_lock.hpp"
 #include "generation.hpp"
 #include "model_memory.hpp"
@@ -92,6 +93,11 @@ std::string host_of(const std::string& url) {
     rx::smatch match;
     static const rx::regex pattern(R"(^https?://([^/:?#]+))", rx::regex::icase);
     return rx::regex_search(url, match, pattern) ? to_lower(match[1].str()) : "";
+}
+/// The host with its port, to tell one server from another.
+std::string place_of(const std::string& url) {
+    const size_t start = url.find("://");
+    return start == std::string::npos ? "" : to_lower(url.substr(start + 3, url.find('/', start + 3) - start - 3));
 }
 
 }  // namespace
@@ -359,11 +365,20 @@ struct ResumeSink {
     std::map<std::string, std::string> headers;
     std::string status_line;
     bool decided = false, appending = false, mismatch = false;
+    bool other = false;          ///< a mismatch because the file itself isn't the one those bytes came from
     std::string etag;
     const std::function<void(const std::string&)>* on_etag = nullptr;
     const std::function<void(int64_t, int64_t)>* progress = nullptr;
+    DownloadNote* note = nullptr;
     CURL* curl = nullptr;
     std::string failure;
+    int disk_error = 0;          ///< the errno, when it was the disk that failed
+    void disk_failed() {
+        disk_error = errno;
+        failure = DownloadRetry::disk_words(disk_error);
+    }
+    /// Both name the file, and not the same one.
+    bool changed() const { return !known_etag.empty() && !etag.empty() && etag != known_etag; }
 };
 size_t resume_header(char* data, size_t size, size_t count, void* user) {
     ResumeSink* sink = static_cast<ResumeSink*>(user);
@@ -404,9 +419,9 @@ size_t resume_writer(char* data, size_t size, size_t count, void* user) {
             // carries the ETag the first bytes came with.
             const auto range = sink->headers.count("content-range") ? content_range(sink->headers["content-range"]) : std::nullopt;
             const bool same_place = range && (*range)[0] == sink->offset && (sink->expected <= 0 || ((*range)[2] == sink->expected && (*range)[1] == sink->expected - 1));
-            const bool same_file = sink->known_etag.empty() || sink->etag.empty() || sink->etag == sink->known_etag;
-            if (sink->offset == 0 || !same_place || !same_file) {
+            if (sink->offset == 0 || !same_place || sink->changed()) {
                 sink->mismatch = true;
+                sink->other = sink->changed() || !range || (sink->expected > 0 && (*range)[2] != sink->expected);
                 return 0;
             }
             sink->appending = true;
@@ -417,12 +432,14 @@ size_t resume_writer(char* data, size_t size, size_t count, void* user) {
             sink->appending = false;
             sink->hash = Sha256();
             sink->received = 0;
+            if (sink->offset > 0) sink->note->say(sink->changed() ? DownloadRetry::changed : DownloadRetry::not_continued, true);
         }
         sink->file = std::fopen(sink->path->c_str(), sink->appending ? "ab" : "wb");
         if (!sink->file) {
-            sink->failure = "Cannot write " + sink->path->string() + ".";
+            sink->disk_failed();
             return 0;
         }
+        if (sink->appending && sink->etag.empty()) sink->etag = sink->known_etag;
         if (*sink->on_etag) (*sink->on_etag)(sink->etag);
     }
     if (sink->expected > 0 && sink->received + static_cast<int64_t>(bytes) > sink->expected) {
@@ -430,11 +447,12 @@ size_t resume_writer(char* data, size_t size, size_t count, void* user) {
         return 0;
     }
     if (std::fwrite(data, 1, bytes, sink->file) != bytes) {
-        sink->failure = "Could not write the download to disk.";
+        sink->disk_failed();
         return 0;
     }
     sink->hash.update(data, bytes);
     sink->received += static_cast<int64_t>(bytes);
+    sink->note->arrived();
     if (*sink->progress) (*sink->progress)(sink->received, std::max(sink->expected, sink->received));
     return bytes;
 }
@@ -457,112 +475,163 @@ std::pair<Sha256, int64_t> hash_of_file(const fs::path& path, const CancelToken&
     std::fclose(in);
     return {hash, size};
 }
+/// What is on disk of a download: its hash so far, its length, and the ETag it came with. Kept from one try to the next,
+/// so nothing is read twice.
+struct Part {
+    Sha256 hash;
+    int64_t bytes = 0;
+    std::string etag;
+};
+/// How one try ended when it didn't break off: with the whole file, or because the bytes here can't be continued.
+enum class Ended { Whole, Changed, NotContinued };
+
+/// Asks once for the rest of a file, following its redirects. Throws DownloadInterrupted when it breaks off; `part` then
+/// says what has arrived.
+Ended ask_for_rest(const std::string& first_url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts, Part& part, DownloadResult& result,
+                   const std::function<void(const std::string&)>& on_etag, const std::function<void(int64_t, int64_t)>& progress, DownloadNote& note, const CancelToken& cancel) {
+    std::string url = first_url;
+    for (int hop = 0; hop < 8; hop++) {
+        if (!host_allowed(url, allowed_hosts)) throw Error("Refusing to download from " + (host_of(url).empty() ? std::string("an unknown host") : host_of(url)) + ".");
+        Handle handle;
+        if (!handle.curl) throw Error("The network library could not start.");
+        const int64_t offset = part.bytes;
+        ResumeSink sink;
+        sink.path = &file;
+        sink.kept = part.hash;
+        sink.offset = offset;
+        sink.expected = expected_bytes;
+        sink.known_etag = part.etag;
+        sink.on_etag = &on_etag;
+        sink.progress = &progress;
+        sink.note = &note;
+        sink.curl = handle.curl;
+        std::vector<std::string> headers;
+        if (offset > 0) {
+            headers.push_back("Range: bytes=" + std::to_string(offset) + "-");
+            // If-Range takes a strong ETag only: with a weak one the server could not promise the same bytes.
+            if (!part.etag.empty() && !starts_with(part.etag, "W/")) headers.push_back("If-Range: " + part.etag);
+        }
+        char error[CURL_ERROR_SIZE] = "";
+        handle.set_headers(headers);
+        curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(handle.curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(handle.curl, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(handle.curl, CURLOPT_CONNECTTIMEOUT, 30L);
+        curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(handle.curl, CURLOPT_HEADERFUNCTION, resume_header);
+        curl_easy_setopt(handle.curl, CURLOPT_HEADERDATA, &sink);
+        curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, resume_writer);
+        curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
+        curl_easy_setopt(handle.curl, CURLOPT_ERRORBUFFER, error);
+        watch_cancel(handle.curl, &cancel);
+        const CURLcode code = curl_easy_perform(handle.curl);
+        // The last bytes go to the disk only now, and a full one says so only now.
+        if (sink.file && std::fclose(sink.file) != 0 && sink.failure.empty()) sink.disk_failed();
+        if (sink.disk_error == ENOSPC || sink.disk_error == EDQUOT) DownloadRetry::make_room(file);
+        long status = 0;
+        curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &status);
+        if (sink.decided && !sink.mismatch) {
+            part = {sink.hash, sink.received, sink.etag};
+            result.etag = sink.etag;
+            result.resumed = sink.appending;
+            if (!sink.appending && offset > 0) result.restarted = true;
+        }
+        if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
+        if (!sink.failure.empty()) throw Error(sink.failure);
+        // The rest the server offered is of another file, or of the same file from another place: start again.
+        if (sink.mismatch) return sink.other ? Ended::Changed : Ended::NotContinued;
+        if (status == 416 && offset > 0) return Ended::Changed;
+        if (status >= 400) {
+            const int wait = DownloadRetry::asked(sink.headers);
+            if (status == 429 || (status == 503 && wait > 0)) throw DownloadInterrupted(DownloadRetry::busy, wait);
+            const bool denied = status == 401 || status == 403;
+            // A refusal by the host that keeps the files is about the address, which runs out; Hugging Face gives a new one.
+            if (status >= 500 || status == 408 || (denied && place_of(url) != place_of(first_url))) throw DownloadInterrupted(DownloadRetry::silent);
+            if (denied) throw DownloadRefused("Access was refused (HTTP " + std::to_string(status) + ").");
+            throw Error("The download failed (HTTP " + std::to_string(status) + ").");
+        }
+        if (code != CURLE_OK) throw DownloadInterrupted(status == 0 && code == CURLE_OPERATION_TIMEDOUT ? DownloadRetry::silent : DownloadRetry::lost);
+        if (status >= 300) {
+            char* next = nullptr;
+            curl_easy_getinfo(handle.curl, CURLINFO_REDIRECT_URL, &next);
+            if (!next) throw Error("The download was redirected without a destination.");
+            url = next;
+            continue;
+        }
+        if (status != 200 && status != 206) throw Error("The download failed (HTTP " + std::to_string(status) + ").");
+        if (!sink.decided && expected_bytes <= 0) {
+            // An empty body: nothing was written, which only fits an empty file.
+            std::FILE* empty = std::fopen(file.c_str(), "wb");
+            if (empty) std::fclose(empty);
+            part = {};
+        }
+        if (expected_bytes > 0 && (!sink.decided || sink.received != expected_bytes)) throw DownloadInterrupted(DownloadRetry::lost);
+        return Ended::Whole;
+    }
+    throw Error("Too many download redirects.");
+}
 }  // namespace
 
-DownloadResult http_download_resume(const std::string& first_url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
+DownloadResult http_download_resume(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                                     const std::string& etag, const std::function<void(const std::string&)>& on_etag,
-                                    const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
+                                    const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel, const DownloadWaits& waits) {
     ensure_curl();
     DownloadResult result;
     std::error_code failure;
-    // A file already as long as the published one needs no request: only its hash.
-    auto [kept, offset] = hash_of_file(file, cancel);
-    if (offset > 0 && expected_bytes > 0 && offset > expected_bytes) {
+    Part part;
+    std::tie(part.hash, part.bytes) = hash_of_file(file, cancel);
+    part.etag = etag;
+    const auto start_over = [&] {
         fs::remove(file, failure);
-        kept = Sha256();
-        offset = 0;
+        part = {};
         result.restarted = true;
-    }
-    if (offset > 0 && offset == expected_bytes) {
-        result.sha256 = kept.hex();
+    };
+    if (part.bytes > 0 && expected_bytes > 0 && part.bytes > expected_bytes) start_over();
+    // A file already as long as the published one needs no request: only its hash.
+    if (part.bytes > 0 && part.bytes == expected_bytes) {
+        result.sha256 = part.hash.hex();
         result.etag = etag;
         result.resumed = true;
-        if (progress) progress(offset, expected_bytes);
+        if (progress) progress(part.bytes, expected_bytes);
         return result;
     }
-    // At most one fresh start: a server that won't give the rest gets asked for the whole file once.
-    for (int attempt = 0; attempt < 2; attempt++) {
-        std::string url = first_url;
-        bool fresh_start = false;
-        for (int hop = 0; hop < 8; hop++) {
-            if (!host_allowed(url, allowed_hosts)) throw Error("Refusing to download from " + (host_of(url).empty() ? std::string("an unknown host") : host_of(url)) + ".");
-            Handle handle;
-            if (!handle.curl) throw Error("The network library could not start.");
-            ResumeSink sink;
-            sink.path = &file;
-            sink.kept = kept;
-            sink.offset = offset;
-            sink.expected = expected_bytes;
-            sink.known_etag = etag;
-            sink.on_etag = &on_etag;
-            sink.progress = &progress;
-            sink.curl = handle.curl;
-            std::vector<std::string> headers;
-            if (offset > 0) {
-                headers.push_back("Range: bytes=" + std::to_string(offset) + "-");
-                // If-Range takes a strong ETag only: with a weak one the server could not promise the same bytes.
-                if (!etag.empty() && !starts_with(etag, "W/")) headers.push_back("If-Range: " + etag);
+    DownloadRetry retry;
+    DownloadNote note(waits.say);
+    int restarts = 0;
+    while (true) {
+        // A connection that keeps breaking and a server that can't go on would otherwise fetch the same bytes for ever.
+        if (restarts > 3) throw Error(DownloadRetry::too_often);
+        const int64_t before = part.bytes;
+        const bool restarted = std::exchange(result.restarted, false);
+        try {
+            const Ended ended = ask_for_rest(url, file, expected_bytes, allowed_hosts, part, result, on_etag, progress, note, cancel);
+            if (ended == Ended::Whole) {
+                result.restarted = result.restarted || restarted;
+                result.sha256 = part.hash.hex();
+                note.end();
+                return result;
             }
-            char error[CURL_ERROR_SIZE] = "";
-            handle.set_headers(headers);
-            curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
-            curl_easy_setopt(handle.curl, CURLOPT_NOSIGNAL, 1L);
-            curl_easy_setopt(handle.curl, CURLOPT_FOLLOWLOCATION, 0L);
-            curl_easy_setopt(handle.curl, CURLOPT_CONNECTTIMEOUT, 30L);
-            curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-            curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_TIME, 60L);
-            curl_easy_setopt(handle.curl, CURLOPT_HEADERFUNCTION, resume_header);
-            curl_easy_setopt(handle.curl, CURLOPT_HEADERDATA, &sink);
-            curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, resume_writer);
-            curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
-            curl_easy_setopt(handle.curl, CURLOPT_ERRORBUFFER, error);
-            watch_cancel(handle.curl, &cancel);
-            const CURLcode code = curl_easy_perform(handle.curl);
-            if (sink.file) std::fclose(sink.file);
-            long status = 0;
-            curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &status);
-            if (sink.decided && !sink.mismatch) {
-                result.etag = sink.etag;
-                result.resumed = sink.appending;
-                if (!sink.appending && offset > 0) result.restarted = true;
+            restarts++;
+            start_over();
+            note.say(ended == Ended::Changed ? DownloadRetry::changed : DownloadRetry::not_continued, true);
+        } catch (const DownloadInterrupted& broke) {
+            if (part.bytes > (result.restarted ? 0 : before)) retry.arrived();
+            if (result.restarted) restarts++;
+            result.restarted = result.restarted || restarted;
+            const auto seconds = retry.next(broke.wait);
+            if (!seconds) throw DownloadInterrupted(DownloadRetry::kept(broke.what()));
+            for (int left = *seconds; left > 0; left--) {
+                note.say(DownloadRetry::line(broke.what(), left));
+                if (waits.second) waits.second();
+                for (int tenth = 0; tenth < 10; tenth++) {
+                    if (is_cancelled(cancel)) throw Cancelled();
+                    if (!waits.second) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
             }
-            if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
-            if (!sink.failure.empty()) throw Error(sink.failure);
-            // The rest the server offered is of another file, or of the same file from another place: start again.
-            if (sink.mismatch || (status == 416 && offset > 0)) {
-                fresh_start = true;
-                break;
-            }
-            if (code != CURLE_OK) throw DownloadInterrupted("The download stopped: " + std::string(error[0] ? error : curl_easy_strerror(code)));
-            if (status >= 300 && status < 400) {
-                char* next = nullptr;
-                curl_easy_getinfo(handle.curl, CURLINFO_REDIRECT_URL, &next);
-                if (!next) throw Error("The download was redirected without a destination.");
-                url = next;
-                continue;
-            }
-            if (status == 401 || status == 403) throw Error("Access was refused (HTTP " + std::to_string(status) + "). The repository may need you to accept its terms on its model page.");
-            if (status >= 500) throw DownloadInterrupted("The download stopped: the server answered HTTP " + std::to_string(status) + ".");
-            if (status != 200 && status != 206) throw Error("The download failed (HTTP " + std::to_string(status) + ").");
-            if (!sink.decided) {
-                // An empty body: nothing was written, which only fits an empty file.
-                if (expected_bytes > 0) throw DownloadInterrupted("The download stopped before any data arrived.");
-                std::FILE* empty = std::fopen(file.c_str(), "wb");
-                if (empty) std::fclose(empty);
-            }
-            if (expected_bytes > 0 && sink.received != expected_bytes) {
-                throw DownloadInterrupted("The download ended early (" + std::to_string(sink.received) + " of " + std::to_string(expected_bytes) + " bytes).");
-            }
-            result.sha256 = (sink.decided ? sink.hash : Sha256()).hex();
-            return result;
+            note.say(DownloadRetry::line(broke.what(), 0));
         }
-        if (!fresh_start) throw Error("Too many download redirects.");
-        fs::remove(file, failure);
-        kept = Sha256();
-        offset = 0;
-        result.restarted = true;
     }
-    throw Error("The server would not send the file from the start.");
 }
 
 namespace {

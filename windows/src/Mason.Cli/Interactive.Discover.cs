@@ -332,7 +332,7 @@ internal sealed partial class Interactive
         }
         catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or ArgumentException or UnauthorizedAccessException) { return ("The download couldn’t start. " + e.Message, false, null); }
     }
-    static string JobBar(ModelDownload j, int width) => Bar(width, (j.Percent / 100, Term.Accent)) + "  " + Dim($"{j.Percent.ToString("0", CultureInfo.InvariantCulture)}%, {ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond)}");
+    static string JobBar(ModelDownload j, int width) => Bar(width, (j.Percent / 100, Term.Accent)) + "  " + Dim($"{j.Percent.ToString("0", CultureInfo.InvariantCulture)}%, {DownloadProgress(j)}");
     async Task DiscoverGet(string which, string build)
     {
         await ReadDiscoverPc(); if (await Listed(which) is not { } m) return; HubVariant? chosen = null;

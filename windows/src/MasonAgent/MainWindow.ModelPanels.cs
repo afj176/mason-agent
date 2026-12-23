@@ -107,7 +107,22 @@ public sealed partial class MainWindow
         });
     /// <summary>Review captures draw a disk of their own.</summary>
     (long Free, string Drive)? spacePreview;
-    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? ModelPanels.Space(downloadSettings.Folder), Queue(), runs.Select(m => m.Bytes));
+    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? SpaceHere(), Queue(), runs.Select(m => m.Bytes));
+    (string Folder, DateTime At, (long Free, string Drive)? Space) spaceSeen = ("", default, null); bool spaceAsked;
+    /// <summary>What the downloads' disk has left. A network folder is asked beside the window, because a computer that is
+    /// away takes its time to say so; until there is an answer nothing is said.</summary>
+    (long Free, string Drive)? SpaceHere()
+    {
+        string folder = downloadSettings.Folder; if (!DiskSpace.Remote(folder)) return ModelPanels.Space(folder);
+        if (!spaceAsked && (spaceSeen.Folder != folder || DateTime.UtcNow - spaceSeen.At > TimeSpan.FromSeconds(10))) Ask();
+        return spaceSeen.Folder == folder ? spaceSeen.Space : null;
+        async void Ask()
+        {
+            spaceAsked = true; var known = spaceSeen;
+            try { spaceSeen = (folder, DateTime.UtcNow, await Task.Run(() => ModelPanels.Space(folder))); } finally { spaceAsked = false; }
+            if (spaceSeen.Folder != known.Folder || spaceSeen.Space != known.Space) ModelsChanged?.Invoke();
+        }
+    }
 
     Border FilesPanel(LocalModel? onCard)
     {
@@ -140,7 +155,7 @@ public sealed partial class MainWindow
     {
         bool stopped = job.State == "Needs attention"; var name = System.Text.RegularExpressions.Regex.Replace(job.Name, "(?i)-GGUF$", "");
         var words = Down(7, Columns("* auto", 12, Txt(name, 13, strong: true), Txt(stopped ? "Stopped" : ModelPanels.Progress(job), 12, stopped ? Ink.Warn : Ink.Muted)), Meter(job.Percent / 100, stopped ? Ink.Warn : Ink.Accent, 5));
-        if (stopped) words.Children.Add(Wrapped(job.Detail, 12, Ink.Warn));
+        if (ModelPanels.Says(job) is { Length: > 0 } says) words.Children.Add(Wrapped(says, 12, stopped ? Ink.Warn : Ink.Muted));
         if (more > 0) words.Children.Add(Txt($"and {more} more", 12, Ink.Muted));
         var again = ModelsPage.DownloadActions(job.State).FirstOrDefault(a => a is "Resume" or "Retry");
         var act = again == null ? null : Act(again, () => DownloadAction(job.Id, again), false, 26); if (act != null) Accessible(act, again + " " + name);

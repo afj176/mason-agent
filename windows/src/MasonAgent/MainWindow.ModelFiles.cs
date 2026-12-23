@@ -65,7 +65,7 @@ public sealed partial class MainWindow
 
         bool ours = Path.TrimEndingDirectorySeparator(downloadSettings.Folder).Equals(Path.Combine(Store.Root, "Models"), StringComparison.OrdinalIgnoreCase);
         var change = Link("Change", async () => { if (await ChangeDownloadFolder()) await ScanModels(); }, 13); change.HorizontalAlignment = HorizontalAlignment.Left; Accessible(change, "Change where new downloads go");
-        var target = Wrapped((ours ? "Mason’s folder" : downloadSettings.Folder) + FreeSpace(downloadSettings.Folder), 12); ToolTipService.SetToolTip(target, downloadSettings.Folder);
+        var target = Wrapped((ours ? "Mason’s folder" : downloadSettings.Folder) + FreeSpace(), 12); ToolTipService.SetToolTip(target, downloadSettings.Folder);
         var downloads = Down(3, Txt("New downloads go to", 13, strong: true), target, change);
 
         var common = CommonFiles();
@@ -113,11 +113,7 @@ public sealed partial class MainWindow
         return ToolsUnder ? Down(20, side, main, below) : Top(Columns("276 *", 28, side, main));
     }
     bool Matched(string text) => filesFilter.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(w => text.Contains(w, StringComparison.OrdinalIgnoreCase));
-    static string FreeSpace(string folder)
-    {
-        try { var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!); return " · " + ModelsPage.Size(drive.AvailableFreeSpace) + " free on " + drive.Name.TrimEnd('\\'); }
-        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException) { return ""; }
-    }
+    string FreeSpace() => SpaceHere() is { } space ? " · " + ModelsPage.Size(space.Free) + " free on " + space.Drive : "";
     void ShowFolder(string path, bool select = false)
     {
         try
@@ -141,7 +137,7 @@ public sealed partial class MainWindow
         var title = Txt(name, 13, strong: true); var quant = Txt(QuickSetup.Quant(job.Variant), 12, Ink.Muted, mono: true); var bar = Meter(job.Percent / 100, failed ? Ink.Warn : Ink.Accent, 4);
         var far = Txt(ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond), 12, failed ? Ink.Warn : Ink.Muted);
         var words = ToolsUnder ? Down(6, Columns("auto *", 8, title, quant), bar, far) : Down(7, Columns("auto * auto", 8, title, quant, far), bar);
-        if (failed) words.Children.Add(Txt(job.Detail, 12, Ink.Muted));
+        if (ModelPanels.Says(job) is { Length: > 0 } says) words.Children.Add(Wrapped(says, 12));
         var row = Panel(Columns("auto * auto", 14, Pose(PoseDownloading, 40, "downloading"), words, actions), new Thickness(14, 10, 14, 10), 12); row.Margin = new Thickness(0, 12, 0, 0); row.Tag = job.Id; return row;
     }
 

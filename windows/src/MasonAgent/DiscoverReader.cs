@@ -4,8 +4,8 @@ using Mason.Code;
 
 namespace Mason;
 
-/// <summary>Hugging Face asked Mason to slow down.</summary>
-public sealed class HubBusyException(string message) : IOException(message);
+/// <summary>Hugging Face asked Mason to slow down, and for how long when it said so.</summary>
+public sealed class HubBusyException(string message, TimeSpan? wait = null) : IOException(message) { public TimeSpan? Wait => wait; }
 /// <summary>Hugging Face answered that something isn't there, or isn't open to this person.</summary>
 public sealed class HubMissingException(string message) : IOException(message);
 

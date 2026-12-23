@@ -11,6 +11,8 @@ final class AskedServer: @unchecked Sendable {
         var status = 200, headers: [String: String] = [:], body = Data()
         /// The length it names, when that is not what it sends: a connection that breaks off.
         var length: Int?
+        /// It hangs up without a word.
+        var gone = false
         init(_ status: Int = 200, _ body: String = "", headers: [String: String] = [:], length: Int? = nil) { self.init(status, Data(body.utf8), headers: headers, length: length) }
         init(_ status: Int = 200, _ body: Data, headers: [String: String] = [:], length: Int? = nil) { self.status = status; self.body = body; self.headers = headers; self.length = length }
     }
@@ -89,6 +91,7 @@ final class AskedServer: @unchecked Sendable {
         request.body = Data(received[end.upperBound...])
         lock.lock(); kept.append(request); lock.unlock()
         let given = answer(request)
+        if given.gone { return }
         var head = "HTTP/1.1 \(given.status) Answer\r\nContent-Length: \(given.length ?? given.body.count)\r\nConnection: close\r\n"
         for (name, value) in given.headers { head += "\(name): \(value)\r\n" }
         let bytes = [UInt8](Data((head + "\r\n").utf8) + given.body)

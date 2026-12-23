@@ -506,7 +506,7 @@ public sealed partial class MainWindow
         {
             var jobs = Queue();
             if (downloadsPreview == null) foreach (var j in jobs) if (j.State == "Ready in library") _ = RegisterDownload(j);
-            var now = string.Join(",", jobs.Where(j => !j.Terminal).Select(j => j.State + j.Received)) + "|" + jobs.Count(j => j.Terminal);
+            var now = string.Join(",", jobs.Where(j => !j.Terminal).Select(j => j.State + j.Received + j.Notice)) + "|" + jobs.Count(j => j.Terminal);
             if (now != moved) { moved = now; ModelsChanged?.Invoke(); }
         };
         downloads.Start();

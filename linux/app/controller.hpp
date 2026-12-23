@@ -47,6 +47,8 @@ struct DownloadState {
     std::string key;
     /// Pause was pressed and the download is stopping.
     bool pausing = false;
+    /// Why nothing arrives right now: "Connection lost. Trying again in 8 seconds."
+    std::string note;
 };
 
 class DiscoverState;

@@ -36,9 +36,8 @@ final class BackgroundDownload: @unchecked Sendable {
     let build: HubBuild
     let repository: HubRepository
     private let lock = NSLock()
-    private var received: Int64 = 0, ended: End?
-    private var began: Int64 = 0
-    private let started = Date()
+    private var ended: End?
+    private let meter: DownloadMeter
     private var task: Task<Void, Never>?
     private let total: Int64
 
@@ -48,15 +47,14 @@ final class BackgroundDownload: @unchecked Sendable {
         let files = [repository.projectorForDownload, build].compactMap { $0 }
         total = files.reduce(0) { $0 + $1.bytes }
         // What was here already doesn't count toward the speed.
-        began = files.reduce(0) { $0 + PartialDownloads.received($1, repository: repository.id) }
-        received = began
+        meter = DownloadMeter(received: files.reduce(0) { $0 + PartialDownloads.received($1, repository: repository.id) })
         task = Task { [self] in
             var end: End
             do {
                 var before: Int64 = 0, file: URL?
                 for one in files {
                     let offset = before
-                    file = try await Hub.download(one, from: repository) { done, _ in self.set(offset + done) }
+                    file = try await Hub.download(one, from: repository, note: { self.meter.say($0) }) { done, _ in self.meter.moved(to: offset + done) }
                     before += one.bytes
                 }
                 end = file.map { .ready($0) } ?? .stopped("")
@@ -66,15 +64,10 @@ final class BackgroundDownload: @unchecked Sendable {
             done(end)
         }
     }
-    private func set(_ bytes: Int64) { lock.lock(); received = max(received, bytes); lock.unlock() }
     private func finish(_ end: End) { lock.lock(); ended = end; lock.unlock() }
     var end: End? { lock.lock(); defer { lock.unlock() }; return ended }
     var isRunning: Bool { end == nil }
-    var progress: DiscoverDownload {
-        lock.lock(); defer { lock.unlock() }
-        let seconds = Date().timeIntervalSince(started)
-        return DiscoverDownload(name: name, received: received, total: total, bytesPerSecond: seconds > 1 && received > began ? Double(received - began) / seconds : nil)
-    }
+    var progress: DiscoverDownload { DiscoverDownload(name: name, received: meter.received, total: total, bytesPerSecond: meter.bytesPerSecond, note: meter.note) }
     func matches(_ text: String) -> Bool { name.localizedCaseInsensitiveContains(text) || build.file.localizedCaseInsensitiveContains(text) || repository.id.localizedCaseInsensitiveContains(text) }
     /// Stops it and waits until its bytes are kept.
     func stop() async { task?.cancel(); await task?.value }
@@ -217,7 +210,7 @@ extension CLI {
             while going.isRunning {
                 do { try await Task.sleep(nanoseconds: 200_000_000) } catch { await going.stop(); break }
                 let now = going.progress
-                progress("Getting \(name) · \(Int(now.fraction * 100))% · " + ModelsWords.downloadLine(done: now.received, total: now.total, bytesPerSecond: now.bytesPerSecond))
+                progress("Getting \(name) · \(Int(now.fraction * 100))% · " + now.line)
             }
             return going.end ?? .paused
         }

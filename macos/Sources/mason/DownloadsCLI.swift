@@ -51,14 +51,18 @@ extension CLI {
         if let going = getting, going.isRunning { throw MasonError("\(going.name) is still downloading, and one download runs at a time. /models pause stops it.") }
         do {
             return try await busy("Downloading \(build.file)", stop: "Esc to pause") { progress in
-                try await Hub.download(build, from: repository) { done, total in
-                    progress("Downloading \(build.file) · \(total > 0 ? Int(Double(done) / Double(total) * 100) : 0)% · \(ByteText.size(done)) of \(ByteText.size(total))")
+                // While nothing arrives the line says only why: behind a long file name it would be cut off.
+                let waiting = Box(false)
+                return try await Hub.download(build, from: repository, note: { waiting.value = $0 != nil; if let note = $0 { progress(note) } }) { done, total in
+                    if !waiting.value { progress("Downloading \(build.file) · \(total > 0 ? Int(Double(done) / Double(total) * 100) : 0)% · \(ByteText.size(done)) of \(ByteText.size(total))") }
                 }
             }
         } catch is CancellationError {
             Term.line(Term.paint(Term.yellow, "  " + PartialDownloads.pausedLine(received: PartialDownloads.received(build, repository: repository.id), total: build.bytes))
                       + Term.paint(Term.dim, " · /models resume continues it · /models cancel deletes it"))
             return nil
+        } catch let error as MasonError where PartialDownloads.received(build, repository: repository.id) > 0 {
+            throw MasonError(error.description + " /models resume tries again.")
         }
     }
 

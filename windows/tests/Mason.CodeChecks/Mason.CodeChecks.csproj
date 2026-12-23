@@ -22,6 +22,8 @@
     <Compile Include="../../src/MasonAgent/ModelCompatibility*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/MasonAgent/ModelDiscovery.cs" Link="ModelDiscovery.cs" />
     <Compile Include="../../src/MasonAgent/ModelDownloads.cs" Link="ModelDownloads.cs" />
+    <Compile Include="../../src/MasonAgent/DownloadRetry.cs" Link="DownloadRetry.cs" />
+    <Compile Include="../../src/MasonAgent/DiskSpace.cs" Link="DiskSpace.cs" />
     <Compile Include="../../src/MasonAgent/ModelAdapters.cs" Link="ModelAdapters.cs" />
     <Compile Include="../../src/MasonAgent/LlamaRuntime.cs" Link="LlamaRuntime.cs" />
     <Compile Include="../../src/MasonAgent/ModelMemory.cs" Link="ModelMemory.cs" />

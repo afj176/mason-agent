@@ -462,7 +462,6 @@ extension AppModel {
     func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?) {
         guard download == nil else { return }
         let files = [projector, build].compactMap { $0 }
-        let started = Date()
         let running = RunningDownload(build: build, repository: repository, projector: projector)
         let total = running.total
         modelsPage.running = running
@@ -472,17 +471,20 @@ extension AppModel {
         let already = files.reduce(Int64(0)) { $0 + PartialDownloads.received($1, repository: repository.id) }
         download = DownloadState(received: already, total: total)
         refreshPausedDownloads()
+        let meter = DownloadMeter(received: already)
+        // Comes from the download's own thread. One that arrives after the end changes nothing.
+        let show: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.download != nil else { return }
+                self.download = DownloadState(received: meter.received, total: total, bytesPerSecond: meter.bytesPerSecond, note: meter.note)
+            }
+        }
         modelsPage.downloadTask = Task {
             do {
                 var before: Int64 = 0
                 for file in files {
                     let offset = before
-                    _ = try await Hub.download(file, from: repository) { [weak self] done, _ in
-                        Task { @MainActor in
-                            let all = offset + done, seconds = Date().timeIntervalSince(started)
-                            self?.download = DownloadState(received: all, total: total, bytesPerSecond: seconds > 1 && all > already ? Double(all - already) / seconds : nil)
-                        }
-                    }
+                    _ = try await Hub.download(file, from: repository, note: { meter.say($0); show() }) { done, _ in meter.moved(to: offset + done); show() }
                     before += file.bytes
                 }
                 self.download = nil

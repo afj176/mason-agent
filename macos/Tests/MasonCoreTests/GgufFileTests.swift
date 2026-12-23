@@ -292,10 +292,10 @@ final class GgufFileTests: XCTestCase {
         XCTAssertEqual(file.declared.toolCalls, true); XCTAssertEqual(file.declared.vision, true)
         XCTAssertEqual(file.profile.layerBytes.count, 4); XCTAssertEqual(file.profile.projectorBytes, Double(2 * mb))
         XCTAssertEqual(HubFile.kept(build, in: listed), file, "kept while Mason is open")
-        for _ in 0..<100 where server.seen.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+        for _ in 0..<100 where server.seen.first?.sent == nil { try await Task.sleep(nanoseconds: 50_000_000) }
         let seen = try XCTUnwrap(server.seen.first)
         XCTAssertEqual(server.seen.count, 1); XCTAssertEqual(seen.range, "bytes=0-67108863")
-        XCTAssertLessThan(seen.sent, whole.count / 2, "it stops when the list ends")
+        XCTAssertLessThan(try XCTUnwrap(seen.sent), whole.count / 2, "it stops when the list ends")
 
         // The card has nothing to load, and says where the figures come from.
         let memory = CardMemory.now(loaded: [])

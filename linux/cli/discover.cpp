@@ -637,7 +637,15 @@ void DiscoverTerminal::run_queue(const CancelToken& stop) {
                 });
                 before = done;
                 last = now;
-            }, stop, host_.home);
+            }, stop, host_.home, downloads::Source(), [&](const std::string& note) {
+                // A wait starts the measure of the speed again.
+                before = -1;
+                std::lock_guard<std::mutex> held(lock_);
+                update([&](Job& job) {
+                    job.note = note;
+                    job.speed = 0;
+                });
+            });
         } catch (const DownloadPaused& paused) {
             // It keeps its reason when nobody paused it.
             const auto left = downloads::find(what.key(), host_.home);
@@ -653,6 +661,7 @@ void DiscoverTerminal::run_queue(const CancelToken& stop) {
         update([&](Job& job) {
             job.state = state;
             job.problem = problem;
+            job.note.clear();
         });
     }
 }
@@ -669,6 +678,7 @@ std::string DiscoverTerminal::job_bar(const Job& job, int width) {
     const double part = job.total > 0 ? static_cast<double>(job.done) / static_cast<double>(job.total) : 0;
     char percent[16];
     std::snprintf(percent, sizeof percent, "%.0f%%, ", std::floor(part * 100));
+    if (!job.note.empty()) return bar(width, {{part, term::accent}}) + "  " + dim(percent + job.note);
     std::string said = percent + models_view::gb_number(static_cast<double>(job.done)) + " of " + models_view::gb_text(static_cast<double>(job.total));
     if (job.state == "waiting") said += ", waiting for the one before it";
     if (job.speed > 0 && job.done < job.total) {

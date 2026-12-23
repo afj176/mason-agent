@@ -1,5 +1,6 @@
 #include "downloads.hpp"
 #include "abilities.hpp"
+#include "download_retry.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
@@ -325,10 +326,10 @@ std::string file_url(const HubRepository& repository, const std::string& file, c
 }
 
 fs::path fetch_file(const HubRepository& repository, const HubBuild& build, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel,
-                    const Source& source, DownloadResult* result) {
+                    const Source& source, DownloadResult* result, const Note& note) {
     const fs::path target = target_of(repository.id, build);
     std::error_code failure;
-    fs::create_directories(target.parent_path(), failure);
+    if (!fs::create_directories(target.parent_path(), failure) && failure) throw Error(DownloadRetry::disk_words(failure.value()));
     if (size_of(target) == build.bytes) return target;
     const fs::path partial = partial_of(repository.id, build), meta = meta_of(partial);
     const std::string sha256 = to_lower(build.sha256);
@@ -347,22 +348,22 @@ fs::path fetch_file(const HubRepository& repository, const HubBuild& build, cons
     }
     const auto write_meta = [&](const std::string& tag) {
         // The same shape as on macOS: what the bytes are, and the ETag the first answer gave.
-        write_file_atomic(meta, json{{"repository", repository.id}, {"revision", repository.revision}, {"file", build.file}, {"bytes", build.bytes}, {"sha256", sha256},
-                                     {"etag", tag}, {"task", repository.pipeline_tag}, {"tags", repository.tags}, {"updated", now_iso()}}.dump(1));
+        const json what = {{"repository", repository.id}, {"revision", repository.revision}, {"file", build.file}, {"bytes", build.bytes}, {"sha256", sha256},
+                           {"etag", tag}, {"task", repository.pipeline_tag}, {"tags", repository.tags}, {"updated", now_iso()}};
+        try {
+            write_file_atomic(meta, what.dump(1));
+        } catch (const Error&) {
+            const auto space = fs::space(meta.parent_path(), failure);
+            throw Error(DownloadRetry::disk_words(!failure && space.available < 65536 ? ENOSPC : EIO));
+        }
     };
     write_meta(etag);
     const std::string url = file_url(repository, build.file, source);
     DownloadResult outcome;
     try {
-        outcome = http_download_resume(url, partial, build.bytes, source.hosts, etag, [&](const std::string& tag) { write_meta(tag); }, progress, cancel);
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const DownloadInterrupted&) {
-        throw;
-    } catch (...) {
-        // Refused, larger than declared, not a file: the bytes are no use to a later resume.
-        remove_partial(partial);
-        throw;
+        outcome = http_download_resume(url, partial, build.bytes, source.hosts, etag, [&](const std::string& tag) { write_meta(tag); }, progress, cancel, {note, source.second});
+    } catch (const DownloadRefused&) {
+        throw Error(DownloadRetry::refused(repository.id));
     }
     if (result) *result = outcome;
     if (outcome.sha256 != sha256) {
@@ -370,12 +371,12 @@ fs::path fetch_file(const HubRepository& repository, const HubBuild& build, cons
         throw Error("The download of " + build.file + " didn't match the published file, so it was discarded.");
     }
     fs::rename(partial, target, failure);
-    if (failure) throw Error("Could not save " + target.string() + ": " + failure.message());
+    if (failure) throw Error(DownloadRetry::disk_words(failure.value()));
     fs::remove(meta, failure);
     return target;
 }
 
-fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel, const fs::path& home, const Source& source) {
+fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel, const fs::path& home, const Source& source, const Note& note) {
     if (download.files.empty()) throw Error("Nothing to download.");
     for (const UnfinishedDownload& other : unfinished(home)) {
         if (other.key() == download.key() && other.running() && other.pid != static_cast<int>(::getpid())) throw Error(download.name + " is downloading in another Mason window.");
@@ -427,11 +428,18 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
         if (watcher.joinable()) watcher.join();
     };
     // `problem` is empty for a pause asked for, and says why for one that stopped by itself.
-    const auto paused = [&](const std::string& why, const std::string& problem) {
+    const auto stopped = [&](const std::string& problem) {
         download.pid = 0;
         download.stop.clear();
         download.problem = problem;
-        remember(download, home);
+        try {
+            remember(download, home);
+        } catch (const std::exception&) {
+            // Why it stopped matters more than that the list couldn't be written.
+        }
+    };
+    const auto paused = [&](const std::string& why, const std::string& problem) {
+        stopped(problem);
         return DownloadPaused(why);
     };
     const int64_t total = download.total();
@@ -439,7 +447,7 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
     try {
         int64_t before = 0;
         for (const HubBuild& build : download.files) {
-            saved.push_back(fetch_file(download.repository, build, [&](int64_t done, int64_t) { if (progress) progress(before + done, total); }, inner, source));
+            saved.push_back(fetch_file(download.repository, build, [&](int64_t done, int64_t) { if (progress) progress(before + done, total); }, inner, source, nullptr, note));
             before += build.bytes;
         }
     } catch (const Cancelled&) {
@@ -451,15 +459,12 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
         throw paused("Paused " + download.name + " at " + byte_text(download.done()) + " of " + byte_text(total) + ".", "");
     } catch (const DownloadInterrupted& error) {
         stop_watching();
-        throw paused(std::string(error.what()) + " Retry continues from " + byte_text(download.done()) + ".", error.what());
+        throw paused(error.what(), error.what());
     } catch (const std::exception& error) {
         // A file that did not match what was published, a full disk, a refused request: kept in the list as needing
         // attention, so Retry can try again and Cancel clears it.
         stop_watching();
-        download.pid = 0;
-        download.stop.clear();
-        download.problem = error.what();
-        remember(download, home);
+        stopped(error.what());
         throw;
     } catch (...) {
         stop_watching();

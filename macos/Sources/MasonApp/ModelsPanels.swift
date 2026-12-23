@@ -304,7 +304,7 @@ struct PanelDownload: View {
                 Button(DownloadsWords.retry) { model.retryDownload(failed) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.download != nil)
             }
         } else if let download = model.download, let running = page.running {
-            row(running.repository.id, download.brief, download.fraction, Brand.accent, more) { EmptyView() }
+            row(running.repository.id, download.brief, download.fraction, Brand.accent, note: download.note, more) { EmptyView() }
         } else if let paused = page.paused.first {
             row(paused.download.repository, PartialDownloads.pausedLine(received: paused.received, total: paused.total), paused.fraction, Brand.muted, more) {
                 Button(ModelsWords.resume) { model.resumeDownload(paused) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.download != nil)
@@ -314,12 +314,14 @@ struct PanelDownload: View {
 
     func share(_ received: Int64, _ total: Int64) -> Double { total > 0 ? Double(received) / Double(total) : 0 }
 
-    func row<Action: View>(_ repository: String, _ line: String, _ fraction: Double, _ color: Color, why: String? = nil, _ more: Int,
+    /// `why` says why it stopped; `note` why nothing arrives while Mason tries again.
+    func row<Action: View>(_ repository: String, _ line: String, _ fraction: Double, _ color: Color, why: String? = nil, note: String? = nil, _ more: Int,
                            @ViewBuilder _ action: () -> Action) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 7) {
                 PanelProgress(title: ModelPicks.name(repository), line: line, fraction: fraction, color: color, lineColor: why == nil ? Brand.muted : color)
                 if let why { Text(why).font(.system(size: 12)).foregroundStyle(color).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(why) }
+                if let note { Text(note).font(.system(size: 12).monospacedDigit()).foregroundStyle(Brand.muted).lineLimit(3).fixedSize(horizontal: false, vertical: true) }
                 if more > 0 { Text("and \(more) more").font(.system(size: 12)).foregroundStyle(Brand.muted) }
             }
             action()

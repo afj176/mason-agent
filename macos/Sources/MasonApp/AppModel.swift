@@ -17,6 +17,8 @@ struct DownloadState: Equatable {
     var received: Int64
     var total: Int64
     var bytesPerSecond: Double?
+    /// Why nothing arrives right now: "Connection lost. Trying again in 8 seconds."
+    var note: String?
     var fraction: Double { total > 0 ? Double(received) / Double(total) : 0 }
     var detail: String { ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond) }
     /// Without the speed, for the panel.

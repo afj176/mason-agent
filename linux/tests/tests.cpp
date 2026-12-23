@@ -6936,8 +6936,8 @@ static void test_resumable_downloads() {
     const fs::path target = downloads::target_of(repository.id, build), partial = downloads::partial_of(repository.id, build);
     CHECK(target.parent_path() == home / "Models" / "owner--Coder-GGUF" && partial.filename() == "Coder-Q4_K_M.gguf.partial");
 
-    // How the server answers: "cut" drops the connection after 200 KB, "range" honours Range, "ignore" always sends
-    // the whole file, "other" answers the range for a file with another ETag.
+    // How the server answers: "cut" drops the connection after 200 KB and doesn't answer after that, "range" honours
+    // Range, "ignore" always sends the whole file, "other" answers the range for a file with another ETag.
     std::string mode = "cut";
     std::mutex mode_lock;
     std::string etag = "\"abc123\"";
@@ -6960,10 +6960,10 @@ static void test_resumable_downloads() {
                                   std::to_string(content.size()) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body};
         }
         RawHttp::Reply reply{"HTTP/1.1 200 OK\r\nETag: " + tag + "\r\nContent-Length: " + std::to_string(content.size()) + "\r\nConnection: close\r\n\r\n" + content};
-        if (how == "cut") reply.cut = reply.raw.find("\r\n\r\n") + 4 + 200 * 1024;
+        if (how == "cut") reply.cut = range.empty() ? reply.raw.find("\r\n\r\n") + 4 + 200 * 1024 : 0;
         return reply;
     });
-    const downloads::Source source{server.url(), {"127.0.0.1"}};
+    const downloads::Source source{server.url(), {"127.0.0.1"}, [] {}};
     const auto set_mode = [&](const std::string& how) {
         std::lock_guard<std::mutex> hold(mode_lock);
         mode = how;
@@ -6982,7 +6982,7 @@ static void test_resumable_downloads() {
         try {
             downloads::run(job, nullptr, nullptr, home, source);
         } catch (const DownloadPaused& stopped) {
-            paused = std::string(stopped.what()).find("Retry continues from") != std::string::npos;
+            paused = std::string(stopped.what()) == "Connection lost. What is here so far is kept.";
         }
         CHECK(paused);
         std::error_code ignored;
@@ -7204,7 +7204,7 @@ static void test_resumable_downloads() {
     }
 
     // Only Hugging Face hosts, as before: a test server is reached only when it is named outright.
-    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, downloads::Source{server.url(), {"huggingface.co", "hf.co"}}));
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, downloads::Source{server.url(), {"huggingface.co", "hf.co"}, [] {}}));
 }
 
 /// Auto on a model that says it thinks: it thinks for planning only, decided per request, not by a server setting.
@@ -10486,6 +10486,7 @@ static void test_small_model_harness() {
 #include "text_call_tests.inc"
 #include "cut_off_reply_tests.inc"
 #include "saved_rules_tests.inc"
+#include "download_break_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10513,6 +10514,7 @@ int main(int argc, char** argv) {
         {"run fixes: starting a design", test_run_fixes_start_design},
         {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
+        {"downloads that break", test_downloads_that_break},
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},

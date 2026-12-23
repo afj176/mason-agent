@@ -55,9 +55,23 @@ long http_post_lines(const std::string& url, const std::vector<std::string>& hea
 std::string http_download(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
 
-/// The connection dropped or the server failed part way (no answer, a 5xx): the bytes already written are good to resume.
+/// The connection dropped, or the answer says nothing about the file (none came, a 5xx, too many requests): the bytes
+/// already written are good to resume. The message says which in plain words (DownloadRetry).
 struct DownloadInterrupted : Error {
+    explicit DownloadInterrupted(const std::string& message, int seconds = 0) : Error(message), wait(seconds) {}
+    /// Seconds the server asked to wait; 0 when it named no time.
+    int wait = 0;
+};
+/// Hugging Face wants to know who is asking, or its model's terms accepted first.
+struct DownloadRefused : Error {
     using Error::Error;
+};
+/// What a download says while nothing arrives, and how a second of waiting passes.
+struct DownloadWaits {
+    /// "Connection lost. Trying again in 8 seconds."; an empty text when bytes arrive again. May be empty.
+    std::function<void(const std::string& note)> say;
+    /// Tests let a second pass at once. Empty: a real one.
+    std::function<void()> second;
 };
 /// What a resumable download did: the SHA-256 of the whole file, the ETag the server named it by, and whether the bytes
 /// already on disk were kept (resumed) or thrown away (restarted) because the server ignored the range or the file changed.
@@ -69,11 +83,12 @@ struct DownloadResult {
 /// strong `etag`) and appends to it. Starts again from nothing when the server sends the whole file instead (200), says
 /// the range can't be served (416), or its Content-Range, size or ETag says the file is not the one those bytes came
 /// from. The hash covers the whole file: the bytes already there are read first. `on_etag` hears the server's ETag
-/// before any byte is written. Throws DownloadInterrupted when the transfer breaks, Cancelled when cancelled; either way
-/// the bytes received so far stay in `file`.
+/// before any byte is written. A transfer that breaks is asked for again after a wait, from where it stopped (DownloadRetry);
+/// `waits` says so meanwhile. Throws DownloadInterrupted when that didn't help, DownloadRefused for a 401 or 403, Cancelled
+/// when cancelled, also during a wait; either way the bytes received so far stay in `file`.
 DownloadResult http_download_resume(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                                     const std::string& etag, const std::function<void(const std::string& etag)>& on_etag,
-                                    const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
+                                    const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel, const DownloadWaits& waits = {});
 
 /// One request of a ranged read: `take` gets the bytes of a 200 or 206 answer as they arrive and returns false when it
 /// has enough. The answer's status, and where a redirect leads.

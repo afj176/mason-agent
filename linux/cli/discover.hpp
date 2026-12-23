@@ -57,6 +57,8 @@ private:
     struct Job {
         mason::UnfinishedDownload what;
         std::string name, state = "waiting", problem = "";
+        /// Why nothing arrives right now: "Connection lost. Trying again in 8 seconds."
+        std::string note = "";
         int64_t done = 0, total = 0;
         double speed = 0;
         bool said = false;

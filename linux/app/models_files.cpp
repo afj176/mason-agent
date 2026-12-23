@@ -496,19 +496,21 @@ Gtk::Widget* ModelsPage::file_row(const LocalModel& model, const model_card::Roo
 
 void ModelsPage::fill_downloads() {
     Controller& c = controller_;
-    std::string print = c.download ? c.download->key + (c.download->pausing ? "p" : "") : "";
+    std::string print = c.download ? c.download->key + (c.download->pausing ? "p" : "") + (c.download->note.empty() ? "" : "n") : "";
     for (const UnfinishedDownload& item : c.paused_downloads) print += "|" + item.key() + (item.running() ? "r" : "") + item.problem + std::to_string(item.done());
     if (print == downloads_shown_) {
         // Only the bytes moved.
         if (c.download && download_bar_) {
             download_bar_->set_parts({{c.download->fraction, "accent_bg_color"}});
             download_line_->set_text(progress_text(*c.download));
+            if (download_note_) download_note_->set_text(c.download->note);
         }
         return;
     }
     downloads_shown_ = print;
     download_bar_ = nullptr;
     download_line_ = nullptr;
+    download_note_ = nullptr;
     clear(downloads_);
     if (!c.download && c.paused_downloads.empty()) return;
     auto add = [&](const std::string& key, double fraction, const char* colour, const std::string& said, const char* tone, const std::string& problem, const std::vector<Gtk::Widget*>& actions) {
@@ -533,15 +535,16 @@ void ModelsPage::fill_downloads() {
         auto* bar = Gtk::make_managed<SegmentBar>(5);
         bar->set_parts({{fraction, colour}});
         words->append(*bar);
-        if (!problem.empty()) words->append(*wrapped(problem, {"mp-small-text", "mp-tight"}));
+        Gtk::Label* why = problem.empty() ? nullptr : wrapped(problem, {"mp-small-text", tone});
+        if (why) words->append(*why);
         line->append(*words);
         for (Gtk::Widget* action : actions) line->append(*action);
         downloads_.append(*line);
-        return std::pair(bar, text);
+        return std::tuple(bar, text, why);
     };
     if (c.download) {
         const DownloadState& state = *c.download;
-        std::tie(download_bar_, download_line_) = add(state.key, state.fraction, "accent_bg_color", progress_text(state), "mp-muted", "",
+        std::tie(download_bar_, download_line_, download_note_) = add(state.key, state.fraction, "accent_bg_color", progress_text(state), "mp-muted", state.note,
             {button("Pause", [this] { controller_.pause_download(); }, false, !state.pausing), button("Cancel", [this, key = state.key] { controller_.cancel_download(key); })});
     }
     // One that stopped by itself says why, with Retry.

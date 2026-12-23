@@ -303,7 +303,7 @@ struct DownloadRows: View {
         if model.download != nil || !page.failed.isEmpty || !page.paused.isEmpty {
             VStack(spacing: 8) {
                 if let download = model.download, let running = page.running {
-                    DownloadRow(name: running.name, fraction: download.fraction, color: Brand.accent, line: download.detail) {
+                    DownloadRow(name: running.name, fraction: download.fraction, color: Brand.accent, line: download.detail, note: download.note) {
                         QuietButton(title: ModelsWords.pause) { model.pauseDownload() }.disabled(page.downloadTask == nil)
                         QuietButton(title: ModelsWords.cancel) { model.cancelDownload() }
                     }
@@ -311,7 +311,7 @@ struct DownloadRows: View {
                 ForEach(page.failed) { failed in
                     let total = failed.download.total
                     DownloadRow(name: failed.download.name, fraction: total > 0 ? Double(failed.received) / Double(total) : 0, color: Brand.fitOver,
-                                line: DownloadsWords.line(.attention, received: failed.received, total: total) + ". " + failed.problem) {
+                                line: DownloadsWords.line(.attention, received: failed.received, total: total), note: failed.problem) {
                         QuietButton(title: DownloadsWords.retry) { model.retryDownload(failed) }.disabled(model.download != nil)
                         QuietButton(title: ModelsWords.cancel) { model.cancelFailedDownload(failed) }
                     }
@@ -334,6 +334,8 @@ struct DownloadRow<Buttons: View>: View {
     let fraction: Double
     let color: Color
     let line: String
+    /// Why it stopped, or why nothing arrives right now.
+    var note: String?
     @ViewBuilder var buttons: () -> Buttons
 
     var body: some View {
@@ -345,13 +347,14 @@ struct DownloadRow<Buttons: View>: View {
                     Text(line).font(.system(size: 12).monospacedDigit()).foregroundStyle(Brand.muted).lineLimit(1).help(line)
                 }
                 SegmentBar(fraction: fraction, color: color, height: 4)
+                if let note { Text(note).font(.system(size: 12).monospacedDigit()).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             }
             HStack(spacing: 6) { buttons() }.fixedSize()
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .modelsCard(radius: 10)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(name + ", " + line)
+        .accessibilityLabel([name, line, note].compactMap { $0 }.joined(separator: ", "))
     }
 }
 

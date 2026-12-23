@@ -58,7 +58,7 @@ internal sealed partial class Interactive
     }
 
     static string DownloadName(ModelDownload j) => (j.Name + " " + QuickSetup.Quant(j.Variant)).Trim();
-    static string DownloadProgress(ModelDownload j) => ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
+    static string DownloadProgress(ModelDownload j) => j is { State: "Downloading", Notice.Length: > 0 } ? j.Notice : ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
 
     /// <summary>The DOWNLOADS lines under /models: every download not yet finished, paused ones included.</summary>
     void DownloadsSection()

@@ -230,7 +230,7 @@ public final class DiscoverLines {
     }
     /// "━━━━━━━━──  83%, 0.1 of 0.1 GB · 38 MB/s".
     public func progress(_ download: DiscoverDownload, _ width: Int) -> String {
-        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(bounded: download.fraction * 100))%, " + ModelsWords.downloadLine(done: download.received, total: download.total, bytesPerSecond: download.bytesPerSecond))
+        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(bounded: download.fraction * 100))%, " + download.line)
     }
 
     /// How a build sits here and, with `says`, that it is on this computer, with the numbers and words of the model card.
@@ -366,6 +366,10 @@ public struct DiscoverDownload: Equatable {
     public var received: Int64
     public var total: Int64
     public var bytesPerSecond: Double?
-    public init(name: String, received: Int64, total: Int64, bytesPerSecond: Double? = nil) { self.name = name; self.received = received; self.total = total; self.bytesPerSecond = bytesPerSecond }
+    /// Why nothing arrives right now.
+    public var note: String?
+    public init(name: String, received: Int64, total: Int64, bytesPerSecond: Double? = nil, note: String? = nil) { self.name = name; self.received = received; self.total = total; self.bytesPerSecond = bytesPerSecond; self.note = note }
     public var fraction: Double { total > 0 ? min(1, max(0, Double(received) / Double(total))) : 0 }
+    /// "0.1 of 0.1 GB · 38 MB/s", or why nothing arrives: "Connection lost. Trying again in 8 seconds."
+    public var line: String { note ?? ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond) }
 }
