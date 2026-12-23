@@ -39,11 +39,14 @@ internal sealed partial class Interactive
         finally { Console.CancelKeyPress -= stop; }
     }
 
-    /// <summary>What a run left out of a folder that isn't trusted: a line of its own in a terminal; a script reads it on
-    /// stderr, apart from the answer.</summary>
+    static bool saidLeftOut;
+    /// <summary>What a run left out of a folder that isn't trusted: a line of its own in a terminal; a script reads it once,
+    /// on stderr, apart from the answers.</summary>
     internal static void SayLeftOut()
     {
-        if (Term.Interactive) Term.Line(Term.Paint(Term.Dim, "  ── " + CodeTrust.LeftOut + " ──"));
-        else Console.Error.WriteLine(CodeTrust.LeftOut);
+        if (Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "  ── " + CodeTrust.LeftOut + " ──")); return; }
+        if (saidLeftOut) return;
+        saidLeftOut = true;
+        Console.Error.WriteLine(CodeTrust.LeftOut);
     }
 }

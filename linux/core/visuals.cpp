@@ -1491,7 +1491,7 @@ std::vector<std::pair<size_t, size_t>> wrap_ranges(const std::string& text, size
 
 }  // namespace
 
-std::vector<std::string> table_lines(const TableData& table, bool rules, int width, bool styled) {
+std::vector<std::string> table_lines(const TableData& table, bool rules, int width, bool styled, const std::string& escape) {
     const size_t columns = table.headers.size();
     if (columns == 0) return {};
     std::vector<PlainCell> heads;
@@ -1545,12 +1545,12 @@ std::vector<std::string> table_lines(const TableData& table, bool rules, int wid
             for (size_t i = start; i < end; i++) {
                 const bool want = styled && (head || cell.bold[i]);
                 if (want != on) {
-                    shown += want ? "\x1b[1m" : "\x1b[22m";
+                    shown += escape + (want ? "[1m" : "[22m");
                     on = want;
                 }
                 shown += cell.text[i];
             }
-            if (on) shown += "\x1b[22m";
+            if (on) shown += escape + "[22m";
             const size_t length = utf8_length(cell.text.substr(start, end - start));
             const std::string space(widths[c] > length ? widths[c] - length : 0, ' ');
             out.push_back(numbers[c] ? space + shown : shown + space);

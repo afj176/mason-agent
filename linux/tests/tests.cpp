@@ -7641,7 +7641,7 @@ static void test_rich_replies() {
             const std::vector<std::string> wrapped_terminal = term::rich("| **Approach** | **Why** | Cost |\n|---|---|---|\n| **Temporary structures** | Scaffolding that holds the walls while the concrete sets, then comes down once the structure carries itself | **1,200** |\n",
                                                                          "", true, 50);
             bool all_fit = true;
-            for (const std::string& line : wrapped_terminal) all_fit = all_fit && utf8_length(std::regex_replace(line, std::regex("\x1b\\[[0-9;]*m"), "")) <= 50;
+            for (const std::string& line : wrapped_terminal) all_fit = all_fit && utf8_length(term::bare(line)) <= 50;
             CHECK(all_fit && wrapped_terminal.size() > 6);
         }
     }
@@ -10502,6 +10502,7 @@ static void test_small_model_harness() {
 #include "undo_commit_tests.inc"
 #include "message_box_tests.inc"
 #include "session_list_tests.inc"
+#include "visible_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10510,6 +10511,7 @@ int main(int argc, char** argv) {
     if (const auto ended = maybe_on_screen(argc, argv)) return *ended;
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
+        {"visible text", test_visible_text}, {"visible text: a terminal", test_terminal_output},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
         {"computer use: typing and what is in front", test_typing_stops_when_another_app_comes_to_the_front}, {"computer use: keys and what is in front", test_keys_stop_when_another_app_comes_to_the_front}, {"computer use: clicks and what is in front", test_clicks_stop_when_another_app_comes_to_the_front},
         {"computer use: password boxes", test_password_boxes_take_no_keys}, {"computer use: a closed question", test_a_closed_question_leaves_the_other_session_alone},

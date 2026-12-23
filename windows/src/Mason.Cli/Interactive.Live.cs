@@ -44,7 +44,9 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                     if (!Term.Ansi)
                     {
                         if (from == 0 && text.Length > 0) Term.Raw(Environment.NewLine);
-                        if (text.Length > from) { Term.Raw(text[from..]); printed[item.Id] = text.Length; }
+                        // The first half of a line break waits for the second.
+                        int whole = !done && text.EndsWith('\r') ? text.Length - 1 : text.Length;
+                        if (whole > from) { Term.Raw(text[from..whole]); printed[item.Id] = whole; }
                         if (!done) return;
                         Term.Raw(Environment.NewLine); texts.Add(text); closed.Add(item.Id); break;
                     }

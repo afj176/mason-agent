@@ -301,7 +301,7 @@ internal sealed partial class Interactive
         string bar = Term.Paint(Term.Yellow, "  ▌ ");
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, request.Title));
-        foreach (var line in request.Detail.ReplaceLineEndings("\n").Split('\n').Take(12)) Term.Line(bar + Term.Paint(Term.Dim, Term.Clip(line, Term.Width - 6)));
+        foreach (var line in CodeVisible.Wrap(request.Detail, Math.Max(20, Term.Width - 6))) Term.Line(bar + Term.Paint(Term.Dim, line));
         if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return ChatApprovalAnswer.No; }
         string always = request.Kind == "host" ? "always (Chat)" : "always";
         Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} {always}   {Term.Paint(Term.Accent, "n")} no  › ");

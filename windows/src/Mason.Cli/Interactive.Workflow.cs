@@ -179,9 +179,9 @@ internal sealed partial class Interactive
         CodeTrust.FirstStart(home);
         IReadOnlyList<(string Name, string Outcome)> started;
         try { started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now); }
-        catch (IOException e) { Console.Error.WriteLine(e.Message); return 1; }
+        catch (IOException e) { Console.Error.WriteLine(CodeVisible.Text(e.Message)); return 1; }
         if (started.Count == 0) Console.WriteLine("No schedule is due.");
-        foreach (var (name, outcome) in started) Console.WriteLine(name + ": " + outcome);
+        foreach (var (name, outcome) in started) Console.WriteLine(CodeVisible.Text(name + ": " + outcome));
         return started.Any(s => s.Outcome != "started") ? 2 : 0;
     }
 

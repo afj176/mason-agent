@@ -408,9 +408,9 @@ void test_discover_reader() {
 void test_discover_terminal() {
     CHECK(term::plain("Nova\x1b[31m 9B\x1b]0;own\x07\r\n\tnow") == "Nova[31m 9B]0;ownnow");
     CHECK(term::plain("a\u202Eb\u200Bc\u2028d") == "abcd" && term::plain("“Qwen4”, größer 模型") == "“Qwen4”, größer 模型");
-    CHECK(term::columns("模型 9B") == 7 && term::columns("\x1b[1mbold\x1b[0m") == 4 && term::columns("e\u0301") == 1);
+    CHECK(term::columns("模型 9B") == 7 && term::columns(term::bold + "bold" + term::reset) == 4 && term::columns("e\u0301") == 1);
     CHECK(term::cut("模型模型", 5) == "模型…" && term::cut("short", 5) == "short" && term::cut("longer", 5) == "long…");
-    CHECK(term::fill("模型", 6) == "模型  " && term::fill("\x1b[1mlonger\x1b[0m", 4) == "lon…");
+    CHECK(term::fill("模型", 6) == "模型  " && term::fill(term::bold + "longer" + term::reset, 4) == "lon…");
     CHECK(term::columns(term::fill("模型模型", 4)) == 4);
 }
 

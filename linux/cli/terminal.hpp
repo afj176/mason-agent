@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include <ctime>
 #include <glib.h>
@@ -22,6 +23,7 @@
 #include "pixel_icon.hpp"
 #include "theme.hpp"
 #include "util.hpp"
+#include "visible.hpp"
 #include "visuals.hpp"
 
 namespace term {
@@ -29,17 +31,31 @@ namespace term {
 inline const bool styled = isatty(1) && (!std::getenv("NO_COLOR") || !*std::getenv("NO_COLOR"));
 inline const bool interactive = isatty(0) && isatty(1);
 
-inline const char* const reset = "\x1b[0m";
-inline const char* const bold = "\x1b[1m";
-inline const char* const dim = "\x1b[2m";
-/// The theme family's accent; use_theme sets it from the family saved in appearance.json.
-inline const char* accent = "\x1b[38;2;180;184;255m";
-inline const char* const green = "\x1b[38;2;120;200;140m";
-inline const char* const red = "\x1b[38;2;240;120;120m";
-inline const char* const yellow = "\x1b[38;2;230;190;110m";
-inline const char* const cyan = "\x1b[38;2;130;190;220m";
+/// Stands in Mason's own colours for the escape character until they are printed (docs/design/review-fixes.md §22): a
+/// character for private use, another one on every start, so no text from a model or a project can know it.
+inline const std::string mark = [] {
+    char bytes[8] = {};
+    g_unichar_to_utf8(static_cast<gunichar>(0xE000 + g_random_int_range(0, 0x1900)), bytes);
+    return std::string(bytes);
+}();
+/// A style by its codes: "1" is bold, "38;2;R;G;B" a colour.
+inline std::string style(const std::string& codes) { return mark + "[" + codes + "m"; }
+/// What every text goes through on its way out: Mason's styles, and nothing else a terminal acts on. The moves of the
+/// cursor are added after it.
+inline std::string shown(const std::string& text) { return mason::visible::print(text, mark); }
 
-inline std::string paint(const std::string& style, const std::string& text) { return styled && !text.empty() ? style + text + reset : text; }
+inline const std::string reset = style("0");
+inline const std::string bold = style("1");
+inline const std::string dim = style("2");
+inline const std::string italic = style("3");
+/// The theme family's accent; use_theme sets it from the family saved in appearance.json.
+inline std::string accent = style("38;2;180;184;255");
+inline const std::string green = style("38;2;120;200;140");
+inline const std::string red = style("38;2;240;120;120");
+inline const std::string yellow = style("38;2;230;190;110");
+inline const std::string cyan = style("38;2;130;190;220");
+
+inline std::string paint(const std::string& look, const std::string& text) { return styled && !text.empty() ? look + text + reset : text; }
 
 inline int width() {
     winsize size{};
@@ -47,8 +63,10 @@ inline int width() {
     return 100;
 }
 inline std::string clip(const std::string& text, int limit) {
-    if (limit < 2 || static_cast<int>(mason::utf8_length(text)) <= limit) return text;
-    return mason::utf8_prefix(text, static_cast<size_t>(limit - 1)) + "…";
+    // A sign can be longer than the character it stands for.
+    const std::string whole = mason::visible::text(text);
+    if (limit < 2 || static_cast<int>(mason::utf8_length(whole)) <= limit) return whole;
+    return mason::utf8_prefix(whole, static_cast<size_t>(limit - 1)) + "…";
 }
 /// Someone else's words without anything a terminal would act on: no control, format or line break characters.
 inline std::string plain(const std::string& text) {
@@ -64,31 +82,33 @@ inline std::string plain(const std::string& text) {
 }
 /// Text without its colours.
 inline std::string bare(const std::string& styled_text) {
+    const std::string start = mark + "[";
     std::string out;
-    for (size_t i = 0; i < styled_text.size(); i++) {
-        if (styled_text[i] == '\x1b' && i + 1 < styled_text.size() && styled_text[i + 1] == '[') {
-            while (i < styled_text.size() && styled_text[i] != 'm') i++;
-        } else {
-            out += styled_text[i];
-        }
+    size_t from = 0;
+    for (size_t at = styled_text.find(start); at != std::string::npos; at = styled_text.find(start, from)) {
+        out.append(styled_text, from, at - from);
+        const size_t end = styled_text.find('m', at);
+        if (end == std::string::npos) return out;
+        from = end + 1;
     }
-    return out;
+    return out.append(styled_text, from, std::string::npos);
 }
 inline int columns_of(gunichar c) { return g_unichar_iszerowidth(c) ? 0 : g_unichar_iswide(c) ? 2 : 1; }
 /// The width of text, styled or not, in columns of the terminal.
 inline int columns(const std::string& text) {
-    const std::string words = bare(text);
+    const std::string words = bare(mason::visible::text(text));
     int count = 0;
     for (const char* at = words.c_str(); *at; at = g_utf8_next_char(at)) count += columns_of(g_utf8_get_char(at));
     return count;
 }
 /// Plain text cut to a width in columns.
 inline std::string cut(const std::string& text, int width) {
-    if (columns(text) <= width) return text;
+    const std::string whole = mason::visible::text(text);
+    if (columns(whole) <= width) return whole;
     if (width < 1) return "";
     std::string out;
     int used = 0;
-    for (const char* at = text.c_str(); *at; at = g_utf8_next_char(at)) {
+    for (const char* at = whole.c_str(); *at; at = g_utf8_next_char(at)) {
         used += columns_of(g_utf8_get_char(at));
         if (used > width - 1) break;
         out.append(at, static_cast<size_t>(g_utf8_next_char(at) - at));
@@ -122,9 +142,41 @@ inline std::vector<std::string> wrap(const std::string& text, int columns) {
     if (!current.empty()) lines.push_back(current);
     return lines;
 }
+/// The lines of someone else's text, as they are shown.
+inline std::vector<std::string> lines_of(const std::string& text) { return mason::split(mason::replace_all(mason::visible::text(text), "\r\n", "\n"), '\n'); }
+/// All of a text in lines of at most `width` columns, broken at a blank where there is one. Nothing is left out, and a line
+/// that goes on is indented.
+inline std::vector<std::string> fold(const std::string& text, int width) {
+    std::vector<std::string> lines;
+    for (const std::string& line : lines_of(text)) {
+        size_t from = 0;
+        while (true) {
+            const std::string lead = from > 0 ? "  " : "";
+            size_t at = from, blank = 0;
+            int used = static_cast<int>(lead.size());
+            while (at < line.size()) {
+                const char* const here = line.c_str() + at;
+                const int wide = *here == '\t' ? 8 : columns_of(g_utf8_get_char(here));
+                if (used + wide > width && at > from) break;
+                if (*here == ' ') blank = at;
+                used += wide;
+                at += static_cast<size_t>(g_utf8_next_char(here) - here);
+            }
+            if (at >= line.size()) {
+                lines.push_back(lead + line.substr(from));
+                break;
+            }
+            const size_t end = line[at] == ' ' ? at + 1 : blank > from ? blank + 1 : at;
+            lines.push_back(lead + line.substr(from, end - from));
+            from = end;
+        }
+    }
+    return lines;
+}
 inline std::string pad(const std::string& text, size_t columns) {
-    const size_t length = mason::utf8_length(text);
-    return length >= columns ? text : text + std::string(columns - length, ' ');
+    const std::string whole = mason::visible::text(text);
+    const size_t length = mason::utf8_length(whole);
+    return length >= columns ? whole : whole + std::string(columns - length, ' ');
 }
 inline std::string left_pad(const std::string& text, size_t columns) { return text.size() >= columns ? text : std::string(columns - text.size(), ' ') + text; }
 /// Right-aligns text to `columns` characters, counting multi-byte characters such as ● once.
@@ -138,8 +190,8 @@ inline int height() {
     return 24;
 }
 /// The selected cell of a picker: accent background with the family's on-accent text.
-inline const char* selected = "\x1b[1;48;2;180;184;255;38;2;21;27;48m";
-inline const char* const inverse = "\x1b[7m";
+inline std::string selected = style("1;48;2;180;184;255;38;2;21;27;48");
+inline const std::string inverse = style("7");
 
 /// The theme family chosen in Mason Agent's Appearance or with /theme (appearance.json), used for the accent colour.
 inline const mason::theme::Family* family = &mason::theme::default_family();
@@ -157,13 +209,10 @@ inline bool light_background() {
 inline std::string rgb_code(uint32_t c) { return std::to_string((c >> 16) & 0xFF) + ";" + std::to_string((c >> 8) & 0xFF) + ";" + std::to_string(c & 0xFF); }
 
 inline void use_theme(const mason::theme::Family& chosen) {
-    static std::string accent_code, selected_code;
     family = &chosen;
     const mason::theme::Tokens& tokens = chosen.tokens(!light_background());
-    accent_code = "\x1b[38;2;" + rgb_code(tokens.accent) + "m";
-    selected_code = "\x1b[1;48;2;" + rgb_code(tokens.accent) + ";38;2;" + rgb_code(tokens.on_accent) + "m";
-    accent = accent_code.c_str();
-    selected = selected_code.c_str();
+    accent = style("38;2;" + rgb_code(tokens.accent));
+    selected = style("1;48;2;" + rgb_code(tokens.accent) + ";38;2;" + rgb_code(tokens.on_accent));
 }
 
 /// The app icon drawn with half blocks (two pixel rows per line) in 24-bit colour, one string per line.
@@ -180,10 +229,10 @@ inline std::vector<std::string> picture() {
             const char* upper = top + x * 6;
             const char* lower = bottom + x * 6;
             const bool upper_clear = upper[0] == '.', lower_clear = lower[0] == '.';
-            if (upper_clear && lower_clear) line += std::string(reset) + " ";
-            else if (lower_clear) line += std::string(reset) + "\x1b[38;2;" + rgb(upper) + "m▀";
-            else if (upper_clear) line += std::string(reset) + "\x1b[38;2;" + rgb(lower) + "m▄";
-            else line += "\x1b[38;2;" + rgb(upper) + "m\x1b[48;2;" + rgb(lower) + "m▀";
+            if (upper_clear && lower_clear) line += reset + " ";
+            else if (lower_clear) line += reset + style("38;2;" + rgb(upper)) + "▀";
+            else if (upper_clear) line += reset + style("38;2;" + rgb(lower)) + "▄";
+            else line += style("38;2;" + rgb(upper)) + style("48;2;" + rgb(lower)) + "▀";
         }
         lines.push_back(line + reset);
     }
@@ -197,6 +246,8 @@ inline std::vector<std::string> rows;
 inline std::string status;
 inline bool raw_on = false;
 inline bool cursor_hidden = false;
+/// Half a line break at the end of what streamed last.
+inline std::string half;
 inline termios saved{};
 inline void put(const std::string& text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
@@ -220,8 +271,8 @@ inline std::string draw_region() {
     const bool any = region_lines() > 0;
     if (any && !cursor_hidden) { out += "\x1b[?25l"; cursor_hidden = true; }
     if (!any && cursor_hidden) { out += "\x1b[?25h"; cursor_hidden = false; }
-    for (size_t i = 0; i < rows.size(); i++) out += rows[i] + std::string(reset) + (i + 1 < rows.size() || !status.empty() ? "\r\n" : "");
-    if (!status.empty()) out += std::string(dim) + status + reset;
+    for (size_t i = 0; i < rows.size(); i++) out += shown(rows[i] + reset) + (i + 1 < rows.size() || !status.empty() ? "\r\n" : "");
+    if (!status.empty()) out += shown(dim + status + reset);
     return out;
 }
 }  // namespace detail
@@ -231,8 +282,13 @@ inline void line(const std::string& text = "") {
     std::lock_guard<std::mutex> guard(detail::lock);
     // In raw mode the terminal no longer turns "\n" into a new line at column one.
     const std::string newline = detail::raw_on ? "\r\n" : "\n";
+    std::string whole = mason::replace_all(text, "\r\n", "\n");
+    // Text that was cut into lines keeps the first half of a Windows line break at the end of each.
+    for (const std::string& end : {std::string("\r"), "\r" + reset}) {
+        if (mason::ends_with(whole, end)) whole.erase(whole.size() - end.size(), 1);
+    }
     std::string out = detail::clear_region();
-    out += mason::replace_all(text, "\n", newline) + newline;
+    out += shown(mason::replace_all(whole, "\n", newline)) + newline;
     out += detail::draw_region();
     detail::put_frame(out);
 }
@@ -243,7 +299,7 @@ inline void write(const std::string& text) {
     detail::rows.clear();
     detail::status.clear();
     out += detail::draw_region();
-    detail::put_frame(out + text);
+    detail::put_frame(out + shown(text));
 }
 /// Replaces the transient status line; an empty value removes it. Ignored when output is not a terminal.
 inline void set_status(const std::string& text) {
@@ -264,11 +320,20 @@ inline void set_rows(const std::vector<std::string>& rows) {
     detail::rows = rows;
     detail::put_frame(out + detail::draw_region());
 }
-/// Writes text exactly as it is, for output that is not a terminal (answer text streamed straight through).
+/// Writes text straight through, for output that is not a terminal (an answer as it streams). The first half of a line
+/// break waits for the second; alone it would show as a carriage return.
 inline void raw_text(const std::string& text) {
     std::lock_guard<std::mutex> guard(detail::lock);
-    detail::put(text);
+    std::string whole = std::exchange(detail::half, "") + text;
+    if (mason::ends_with(whole, "\r")) {
+        whole.pop_back();
+        detail::half = "\r";
+    }
+    detail::put(shown(whole));
 }
+
+/// Says what went wrong, on the error output.
+inline void problem(const std::string& text) { std::fputs((mason::visible::text(text) + "\n").c_str(), stderr); }
 
 /// Raw mode delivers each key as it is pressed, without echo, and Ctrl+C as a key instead of a signal.
 inline void raw(bool on) {
@@ -360,7 +425,7 @@ inline void full_screen(bool on) {
 inline void screen(const std::vector<std::string>& lines) {
     std::lock_guard<std::mutex> guard(detail::lock);
     std::string frame = "\x1b[H";
-    for (size_t i = 0; i < lines.size(); i++) frame += (i > 0 ? "\r\n" : "") + lines[i] + "\x1b[K";
+    for (size_t i = 0; i < lines.size(); i++) frame += (i > 0 ? "\r\n" : "") + shown(lines[i]) + "\x1b[K";
     detail::put_frame(frame + "\x1b[J");
 }
 
@@ -368,7 +433,7 @@ inline void screen(const std::vector<std::string>& lines) {
 inline void draw(const std::vector<std::string>& lines, int& drawn) {
     std::lock_guard<std::mutex> guard(detail::lock);
     std::string out = drawn > 0 ? "\x1b[" + std::to_string(drawn) + "A" : "";
-    for (const std::string& text : lines) out += "\r\x1b[2K" + text + "\r\n";
+    for (const std::string& text : lines) out += "\r\x1b[2K" + shown(text) + "\r\n";
     const int extra = drawn - static_cast<int>(lines.size());
     for (int i = 0; i < extra; i++) out += "\r\x1b[2K\r\n";
     if (extra > 0) out += "\x1b[" + std::to_string(extra) + "A";
@@ -378,12 +443,12 @@ inline void draw(const std::vector<std::string>& lines, int& drawn) {
 /// Replaces the line `up` lines above the cursor and puts the cursor back.
 inline void rewrite_above(int up, const std::string& text) {
     std::lock_guard<std::mutex> guard(detail::lock);
-    detail::put("\x1b[" + std::to_string(up) + "A\r\x1b[2K" + text + "\x1b[" + std::to_string(up) + "B\r");
+    detail::put("\x1b[" + std::to_string(up) + "A\r\x1b[2K" + shown(text) + "\x1b[" + std::to_string(up) + "B\r");
 }
-/// Replaces the line the cursor is on, without a newline.
-inline void overwrite(const std::string& text) {
+/// Replaces the line the cursor is on, without a newline, and puts the cursor `back` characters before its end.
+inline void overwrite(const std::string& text, size_t back = 0) {
     std::lock_guard<std::mutex> guard(detail::lock);
-    detail::put("\r\x1b[2K" + text);
+    detail::put("\r\x1b[2K" + shown(text) + (back > 0 ? "\x1b[" + std::to_string(back) + "D" : ""));
 }
 
 inline std::string inline_markdown(const std::string& text) {
@@ -394,15 +459,15 @@ inline std::string inline_markdown(const std::string& text) {
     std::string words;
     for (size_t i = 0; i < spans.size(); i++) {
         const mason::visuals::Span& span = spans[i];
-        std::string style;
-        if (span.bold) style += bold;
-        if (span.italic) style += "\x1b[3m";
-        if (span.code) style += cyan;
-        out += style.empty() ? span.text : style + span.text + reset;
+        std::string look;
+        if (span.bold) look += bold;
+        if (span.italic) look += italic;
+        if (span.code) look += cyan;
+        out += look.empty() ? span.text : look + span.text + reset;
         if (span.link.empty()) continue;
         words += span.text;
         if (i + 1 < spans.size() && spans[i + 1].link == span.link) continue;
-        if (span.link != words) out += std::string(dim) + " (" + span.link + ")" + reset;
+        if (span.link != words) out += dim + " (" + span.link + ")" + reset;
         words.clear();
     }
     return out;
@@ -412,7 +477,7 @@ inline std::string inline_markdown(const std::string& text) {
 inline std::vector<std::string> markdown(const std::string& text) {
     std::vector<std::string> lines;
     bool code = false;
-    for (const std::string& raw_line : mason::split(mason::replace_all(text, "\r\n", "\n"), '\n')) {
+    for (const std::string& raw_line : mason::split(mason::replace_all(mason::visible::text(text), "\r\n", "\n"), '\n')) {
         const std::string trimmed = mason::trim(raw_line);
         if (mason::starts_with(trimmed, "```")) {
             code = !code;
@@ -424,7 +489,7 @@ inline std::vector<std::string> markdown(const std::string& text) {
             continue;
         }
         if (mason::starts_with(trimmed, "#")) {
-            lines.push_back(paint(std::string(bold) + accent, mason::trim(trimmed.substr(trimmed.find_first_not_of('#') == std::string::npos ? trimmed.size() : trimmed.find_first_not_of('#')))));
+            lines.push_back(paint(bold + accent, mason::trim(trimmed.substr(trimmed.find_first_not_of('#') == std::string::npos ? trimmed.size() : trimmed.find_first_not_of('#')))));
             continue;
         }
         const std::string indent = raw_line.substr(0, raw_line.find_first_not_of(" \t") == std::string::npos ? 0 : raw_line.find_first_not_of(" \t"));
@@ -449,10 +514,10 @@ inline std::vector<std::string> markdown(const std::string& text) {
 /// The colour of a piece of code, as the app colours it (rich-replies.md §8).
 inline std::string code_colour(mason::visuals::Token kind) {
     switch (kind) {
-        case mason::visuals::Token::Keyword: return "\x1b[38;2;199;155;230m";
-        case mason::visuals::Token::Name: return "\x1b[38;2;130;170;230m";
-        case mason::visuals::Token::String: return "\x1b[38;2;120;200;140m";
-        case mason::visuals::Token::Number: return "\x1b[38;2;230;150;110m";
+        case mason::visuals::Token::Keyword: return style("38;2;199;155;230");
+        case mason::visuals::Token::Name: return style("38;2;130;170;230");
+        case mason::visuals::Token::String: return green;
+        case mason::visuals::Token::Number: return style("38;2;230;150;110");
         case mason::visuals::Token::Comment: return dim;
         default: return "";
     }
@@ -463,9 +528,11 @@ inline std::string code_colour(mason::visuals::Token kind) {
 /// an SVG under `<root>/.mason/out` and named in one line. Pictures are one line too. The rest is Markdown as before.
 /// With `columns`, a table wraps its text columns to fit that many characters. A chart, diagram or table that can't be
 /// drawn is its source, with a line under it that says so (docs/design/review-fixes.md §10).
-inline std::vector<std::string> rich(const std::string& text, const std::string& root, bool colour, int columns = 0) {
+inline std::vector<std::string> rich(const std::string& reply, const std::string& root, bool colour, int columns = 0) {
     namespace visuals = mason::visuals;
-    const auto tint = [colour](const std::string& style, const std::string& words) { return colour && !words.empty() ? style + words + reset : words; };
+    // Before it is laid out, so the columns of a table are as wide as what they show.
+    const std::string text = mason::visible::text(reply);
+    const auto tint = [colour](const std::string& look, const std::string& words) { return colour && !words.empty() ? look + words + reset : words; };
     std::vector<std::string> lines;
     std::string line_before;
     const std::filesystem::path base = root.empty() ? std::filesystem::current_path() : std::filesystem::path(root);
@@ -519,7 +586,7 @@ inline std::vector<std::string> rich(const std::string& text, const std::string&
                 continue;
             }
             // Cells show their words without Markdown markers (bold on a terminal) and wrap to fit the width.
-            for (const std::string& row : visuals::table_lines(*table, colour, columns, colour)) lines.push_back(row);
+            for (const std::string& row : visuals::table_lines(*table, colour, columns, colour, mark)) lines.push_back(row);
             lines.push_back("");
             continue;
         }

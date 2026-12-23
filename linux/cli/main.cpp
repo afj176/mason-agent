@@ -463,7 +463,7 @@ void theme_command(const std::string& asked) {
     term::line();
     for (const theme::Family& item : theme::families()) {
         const bool current = &item == term::family;
-        const std::string swatch = term::styled ? "\x1b[38;2;" + term::rgb_code(item.dark.accent) + "m■" + term::reset + " \x1b[38;2;" + term::rgb_code(item.light.accent) + "m■" + term::reset : "";
+        const std::string swatch = term::styled ? term::style("38;2;" + term::rgb_code(item.dark.accent)) + "■" + term::reset + " " + term::style("38;2;" + term::rgb_code(item.light.accent)) + "■" + term::reset : "";
         term::line("  " + (current ? paint(std::string(term::accent) + term::bold, "›") : std::string(" ")) + " " + swatch + " " + term::pad(item.slug(), 12) + (current ? paint(term::dim, "current") : ""));
     }
     term::line(paint(term::dim, "  Mode: " + theme::saved_mode(data_home())));
@@ -649,7 +649,7 @@ public:
         if (discover_) discover_->stop();
         loaded_.clear();
         // Every save is on disk before the program ends; one that could not be written is said.
-        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) std::cerr << "Mason could not save: " << failed << "\n";
+        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) term::problem("Mason could not save: " + failed);
     }
 
     /// `mason discover [TEXT]`: the full-screen browser, or printed lists for text, a pipe or a small window.
@@ -719,7 +719,7 @@ private:
         auto draw = [&] {
             if (!design::start_placeholder_shows(text)) { term::overwrite(prompt() + text); return; }
             const std::string hint = design::kStartPlaceholder;
-            term::overwrite(prompt() + text + paint(term::dim, hint) + "\x1b[" + std::to_string(utf8_length(hint)) + "D");
+            term::overwrite(prompt() + text + paint(term::dim, hint), utf8_length(hint));
         };
         draw();
         while (true) {
@@ -1185,7 +1185,7 @@ private:
         term::line("  " + mark + " " + paint(term::bold, label) + " " + term::clip(replace_all(activity.subject, "\n", " "), std::max(10, term::width() - static_cast<int>(label.size() + note.size()) - 8)) + paint(term::dim, note));
         if (activity.state == "skipped" || (activity.tool != "run_shell" && activity.state != "failed")) return;
         std::vector<std::string> lines;
-        for (const std::string& line : split(activity.result, '\n', false)) {
+        for (const std::string& line : term::lines_of(activity.result)) {
             if (!trim(line).empty()) lines.push_back(line);
         }
         const size_t limit = activity.state == "failed" ? 10 : 6;
@@ -1214,9 +1214,10 @@ private:
                 const FileChange& change = turn->changes[i];
                 const std::string mark = paint(term::accent, change.deleted() ? "D" : change.created() ? "A" : "M");
                 const std::string source = change.by_command ? paint(term::dim, "  by a command") : "";
-                if (change.opaque()) { term::line("  " + mark + " " + change.path + "  " + paint(term::dim, "binary or large file") + source); continue; }
+                const std::string name = visible::line(change.path);
+                if (change.opaque()) { term::line("  " + mark + " " + name + "  " + paint(term::dim, "binary or large file") + source); continue; }
                 const DiffCounts counts = diff_counts(change.before, change.deleted() ? "" : change.after);
-                term::line("  " + mark + " " + change.path + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
+                term::line("  " + mark + " " + name + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
             }
             term::line(paint(term::dim, "  /diff shows the changes · /undo puts the files back"));
             drew_lines(*turn);
@@ -1446,11 +1447,12 @@ private:
         };
         // Computer use's ask (computer-use.md §11.4, board D): the numbered choices with periods, the warning in amber.
         const bool app_ask = request.tool == "request_app_access";
+        const int width = std::max(20, term::width() - 6);
         term::line();
-        term::line(bar + paint(term::bold, request.title));
-        for (const std::string& line : split(request.detail, '\n')) {
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + paint(term::bold, row));
+        for (const std::string& line : term::lines_of(request.detail)) {
             const bool warning = line == computer::kWarnCommands || line == computer::kWarnFiles || line == computer::kWarnSettings;
-            term::line(bar + (warning ? paint(term::yellow, term::clip(line, term::width() - 6)) : term::clip(line, term::width() - 6)));
+            for (const std::string& row : term::fold(line, width)) term::line(bar + (warning ? paint(term::yellow, row) : row));
         }
         if (!term::interactive) {
             term::line(bar + "Kept blocked: there is no terminal to ask.");
@@ -2571,7 +2573,8 @@ private:
             for (size_t i = 0; i < shown; i++) {
                 const file_mentions::TreeRow& row = rows[i];
                 const std::string mark = row.mark.empty() ? "" : paint(term::yellow, row.mark) + " ";
-                term::line("  " + std::string(static_cast<size_t>(row.depth) * 2, ' ') + mark + (row.folder ? paint(term::dim, row.name) : row.name));
+                const std::string name = visible::line(row.name);
+                term::line("  " + std::string(static_cast<size_t>(row.depth) * 2, ' ') + mark + (row.folder ? paint(term::dim, name) : name));
             }
             if (rows.size() > shown) term::line(paint(term::dim, "  … " + std::to_string(rows.size() - shown) + " more. /files TEXT finds a file."));
             return;
@@ -2582,7 +2585,7 @@ private:
             return;
         }
         last_files_ = found;
-        for (size_t i = 0; i < found.size(); i++) term::line(term::left_pad(std::to_string(i + 1), 3) + "  " + marked(found[i]) + found[i]);
+        for (size_t i = 0; i < found.size(); i++) term::line(term::left_pad(std::to_string(i + 1), 3) + "  " + marked(found[i]) + visible::line(found[i]));
     }
 
     /// /files show PATH|N [LINE]: 200 lines from LINE, with dim line numbers.
@@ -2662,14 +2665,14 @@ private:
         for (const FileChange& change : merged) {
             if (change.opaque()) {
                 term::line();
-                term::line("  " + paint(term::bold, change.path) + paint(term::dim, std::string("  binary or large file, ") + (change.deleted() ? "deleted" : change.created() ? "created" : "changed")));
+                term::line("  " + paint(term::bold, visible::line(change.path)) + paint(term::dim, std::string("  binary or large file, ") + (change.deleted() ? "deleted" : change.created() ? "created" : "changed")));
                 continue;
             }
             const std::string after = change.deleted() ? "" : change.after;
             const std::vector<DiffLine> rows = diff_lines(change.before, after);
             const DiffCounts counts = diff_counts(change.before, after);
             term::line();
-            term::line("  " + paint(term::bold, change.path) + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) +
+            term::line("  " + paint(term::bold, visible::line(change.path)) + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) +
                        (change.deleted() ? paint(term::dim, "  deleted") : change.created() ? paint(term::dim, "  new file") : "") + (change.by_command ? paint(term::dim, "  by a command") : ""));
             // Two lines of context around each change, with gaps marked.
             std::vector<bool> keep(rows.size(), false);
@@ -3119,7 +3122,7 @@ private:
             const DeclaredAbilities declared = declared_of(model);
             const std::string quant = model_card::quant(model, &profile_of(model)), name = model_card::display_name(model) + (quant.empty() ? "" : "  " + quant);
             std::string fits = "Doesn't run here";
-            const char* style = term::dim;
+            std::string style = term::dim;
             if (runs) {
                 const model_card::Room own = room_of(now, model);
                 const model_card::Fits fit = model_card::fits(model_card::under(model, profile_of(model), {}, runtime, own.memory), own.free_for(model.path));
@@ -3201,7 +3204,7 @@ private:
 
     // ---- step 1: the list ----
 
-    static const char* tone_style(Tone tone) {
+    static const std::string& tone_style(Tone tone) {
         switch (tone) {
             case Tone::Good: return term::green;
             case Tone::Tight: return term::yellow;
@@ -3428,8 +3431,8 @@ private:
             if (verdict == sizes::Verdict::Fits) mark = "●";
             else if (verdict == sizes::Verdict::JustFits) mark = "◐";
             else if (verdict == sizes::Verdict::TooBig) mark = fit.lower_bound ? "✕" : "○";
-            const char* tone = tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
-            auto cell = [&](const std::string& text, const char* style) {
+            const std::string& tone = tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
+            auto cell = [&](const std::string& text, const std::string& style) {
                 if (i != chosen) return paint(style, term::right_align(text, 7) + " ");
                 return term::styled ? paint(term::selected, term::right_align(text, 7) + " ") : term::right_align("[" + text + "]", 8);
             };
@@ -3734,7 +3737,7 @@ private:
         for (int i = 0; i < 4; i++) {
             const std::string name = kStartStages[i];
             std::string piece;
-            const char* style = term::dim;
+            std::string style = term::dim;
             if (done || i < current) { piece = "✓ " + name; style = term::green; }
             else if (i == current) { piece = (failed ? "✗ " : std::string(kSpinner[frame % 10]) + " ") + name; style = failed ? term::red : term::accent; }
             else piece = "· " + name;
@@ -4327,10 +4330,10 @@ private:
     /// One key: y once, a always, n no. Esc or Ctrl+C is no.
     ChatAnswer approve(const ApprovalRequest& request, const CancelToken& cancel) {
         const std::string bar = paint(term::yellow, "  ▌ ");
+        const int width = std::max(20, term::width() - 6);
         term::line();
-        term::line(bar + paint(term::bold, request.title));
-        const std::vector<std::string> detail = split(request.detail, '\n');
-        for (size_t i = 0; i < detail.size() && i < 20; i++) term::line(bar + paint(term::dim, term::clip(detail[i], term::width() - 6)));
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + paint(term::bold, row));
+        for (const std::string& row : term::fold(request.detail, width)) term::line(bar + paint(term::dim, row));
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return ChatAnswer::No; }
         const bool host = request.tool == "network";
         term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + (host ? " always in Chat   " : " always   ") + paint(term::accent, "n") + " no  › ");
@@ -4597,7 +4600,7 @@ int main(int argc, char** argv) {
             theme_command(join(std::vector<std::string>(arguments.begin() + 1, arguments.end()), " "));
             return 0;
         } catch (const std::exception& error) {
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
@@ -4611,7 +4614,7 @@ int main(int argc, char** argv) {
             if (name == "--resume") resume_chat = true;
             else if ((name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) (name == "--endpoint" ? url : id) = arguments[++i];
             else {
-                std::cerr << "Unknown option " << name << ", or it needs a value. Run mason chat --help.\n";
+                term::problem("Unknown option " + name + ", or it needs a value. Run mason chat --help.");
                 return 1;
             }
         }
@@ -4638,7 +4641,7 @@ int main(int argc, char** argv) {
             return 0;
         } catch (const std::exception& error) {
             term::raw(false);
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
@@ -4669,13 +4672,13 @@ int main(int argc, char** argv) {
                 result = 0;
             } catch (const std::exception& error) {
                 term::raw(false);
-                std::cerr << error.what() << "\n";
+                term::problem(error.what());
             }
             cli.shutdown();
             return result;
         } catch (const std::exception& error) {
             term::raw(false);
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
@@ -4702,7 +4705,7 @@ int main(int argc, char** argv) {
         else if ((name == "--workspace" || name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) {
             (name == "--workspace" ? workspace_path : name == "--endpoint" ? endpoint_url : model_id) = arguments[++i];
         } else {
-            std::cerr << "Unknown option " << name << ", or it needs a value. Run mason --help.\n";
+            term::problem("Unknown option " + name + ", or it needs a value. Run mason --help.");
             return 1;
         }
     }
@@ -4714,7 +4717,7 @@ int main(int argc, char** argv) {
             for (const Schedule& schedule : schedules::due(schedules::read_list(store.home()))) {
                 const std::string outcome = schedules::start(schedule, store.home(), background::own_program(), true);
                 if (outcome.empty()) continue;  // the app has this one
-                std::cout << schedule.name << " in " << schedule.workspace << ": " << outcome << std::endl;
+                term::line(schedule.name + " in " + schedule.workspace + ": " + outcome);
                 any = true;
             }
             if (!any) std::cout << "No schedule is due.\n";
@@ -4774,7 +4777,7 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& error) {
         term::raw(false);
-        std::cerr << error.what() << "\n";
+        term::problem(error.what());
         return 1;
     }
 }

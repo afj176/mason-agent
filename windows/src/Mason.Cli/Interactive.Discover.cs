@@ -27,7 +27,7 @@ internal sealed partial class Interactive
     static string Plain(string text) => string.Concat(text.EnumerateRunes().Where(r => Rune.GetUnicodeCategory(r) is not (UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)).Select(r => r.ToString()));
     static int Columns(Rune r) => Rune.GetUnicodeCategory(r) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format ? 0
         : r.Value is >= 0x1100 and <= 0x115F or >= 0x2E80 and <= 0xA4CF or >= 0xAC00 and <= 0xD7A3 or >= 0xF900 and <= 0xFAFF or >= 0xFE30 and <= 0xFE6F or >= 0xFF00 and <= 0xFF60 or >= 0xFFE0 and <= 0xFFE6 or >= 0x1F300 and <= 0x1FAFF or >= 0x20000 and <= 0x3FFFD ? 2 : 1;
-    static string Bare(string styled) => Regex.Replace(styled, "\x1b\\[[0-9;]*m", "");
+    static string Bare(string styled) => Regex.Replace(styled, Term.Mark + "\\[[0-9;]*m", "");
     static int Columns(string styled) => Bare(styled).EnumerateRunes().Sum(Columns);
     /// <summary>Plain text cut to a width in terminal columns.</summary>
     static string Cut(string text, int width)

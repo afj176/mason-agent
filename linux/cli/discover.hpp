@@ -76,7 +76,7 @@ private:
     static std::string accent(const std::string& text) { return term::paint(term::accent, text); }
     static std::string heading(const std::string& text) { return term::paint(std::string(term::accent) + term::bold, text); }
     static std::string warn(const std::string& text) { return term::paint(term::yellow, text); }
-    static const char* ink(Tone tone) { return tone == Tone::Good ? term::green : tone == Tone::Tight ? term::yellow : tone == Tone::Over ? term::red : term::dim; }
+    static const std::string& ink(Tone tone) { return tone == Tone::Good ? term::green : tone == Tone::Tight ? term::yellow : tone == Tone::Over ? term::red : term::dim; }
     static std::string lower_first(std::string text) {
         if (!text.empty() && static_cast<unsigned char>(text[0]) < 128) text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
         return text;
@@ -107,7 +107,7 @@ private:
     std::string about_line(const Model& model, bool licence = false);
     std::string result_line(const Model& model);
     std::string ask_line(const mason::discover::Ask& ask);
-    static std::string bar(int width, const std::vector<std::pair<double, const char*>>& parts);
+    static std::string bar(int width, const std::vector<std::pair<double, std::string>>& parts);
     std::vector<std::string> fit_lines(const Model& model, const Fit& fit, bool own, int width);
     static std::vector<std::string> abilities(const Model& model);
     std::vector<std::pair<std::string, mason::HubBuild>> ladder(const Model& model, const mason::discover::Ask* ask = nullptr);

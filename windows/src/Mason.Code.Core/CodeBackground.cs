@@ -101,7 +101,7 @@ public static partial class CodeBackground
         {
             Running when status.WaitingFor is { Length: > 0 } model => "Waiting for " + model + " to be free",
             Running or WaitingForGpu => state + " · step " + status.Step + " · Mason caught " + status.Caught,
-            NeedsOk => NeedsOk + (status.Decision is { } waiting ? " · " + waiting.Approval.Description.ReplaceLineEndings(" ") : ""),
+            NeedsOk => NeedsOk + (status.Decision is { } waiting ? " · " + CodeVisible.Line(waiting.Approval.Description) : ""),
             Done => Done + " · " + FilesChanged(),
             _ => state + (CodeRunEnding.Look(status.Ending)?.Headline is { } headline ? " · " + headline : "") + (status.Detail.Length > 0 ? " · " + status.Detail.ReplaceLineEndings(" ") : "")
         };

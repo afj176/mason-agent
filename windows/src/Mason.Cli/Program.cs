@@ -12,11 +12,11 @@ try{
     if(args.Length>0&&args[0]=="theme"){Term.Start();Interactive.Theme(string.Join(' ',args[1..]));return 0;}
     if(args.Length>0&&args[0]=="discover"){
         try{return await Interactive.StartDiscover(args[1..]);}
-        catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(e.Message);return 1;}
+        catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(CodeVisible.Text(e.Message));return 1;}
     }
     if(!help&&(args.Length==0?!Console.IsInputRedirected:args[0]=="chat"||args[0].StartsWith("--",StringComparison.Ordinal))){
         try{return args.Length>0&&args[0]=="chat"?await Interactive.StartChat(args[1..]):await Interactive.Start(args);}
-        catch(Exception e) when(e is ArgumentException or DirectoryNotFoundException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(e.Message);return 1;}
+        catch(Exception e) when(e is ArgumentException or DirectoryNotFoundException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(CodeVisible.Text(e.Message));return 1;}
     }
     if(args.Length==0||help){
         Console.WriteLine(Interactive.Usage);
@@ -107,7 +107,7 @@ try{
     }
     var host=Path.GetFullPath(Interactive.DataHome());
     CodeTrust.FirstStart(host);
-    if(trust&&CodeTrust.Trust(host,scope.Root) is {} note)Console.Error.WriteLine(note);
+    if(trust&&CodeTrust.Trust(host,scope.Root) is {} note)Console.Error.WriteLine(CodeVisible.Text(note));
     using var store=CodeTerminalStores.Journal(profile,host,values.ContainsKey("resume"));
     var session=values.TryGetValue("resume",out var id)?store.Find(Guid.Parse(id))??throw new InvalidOperationException("No saved session has that id."):store.New(scope.Root);
     if(!scope.Root.Equals(session.Workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Resumed workspace mismatch.");

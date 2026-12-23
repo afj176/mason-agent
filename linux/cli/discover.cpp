@@ -222,7 +222,7 @@ std::string DiscoverTerminal::ask_line(const discover::Ask& ask) {
     return join(parts, ", ");
 }
 
-std::string DiscoverTerminal::bar(int width, const std::vector<std::pair<double, const char*>>& parts) {
+std::string DiscoverTerminal::bar(int width, const std::vector<std::pair<double, std::string>>& parts) {
     std::string bar;
     double sum = 0;
     int at = 0;
@@ -266,7 +266,7 @@ std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const F
     }
     const std::string mark = !best.empty() ? best : fit.wholly() ? "" : warn("slower");
     lines.push_back(bold(card->headline) + (mark.empty() ? "" : "   " + mark));
-    std::vector<std::pair<double, const char*>> parts;
+    std::vector<std::pair<double, std::string>> parts;
     for (const model_card::Segment& segment : card->segments) {
         using Kind = model_card::Segment::Kind;
         parts.push_back({segment.share, segment.kind == Kind::Model ? term::accent : segment.kind == Kind::Context ? term::cyan : term::dim});
@@ -297,7 +297,7 @@ std::vector<std::pair<std::string, HubBuild>> DiscoverTerminal::ladder(const Mod
 }
 
 std::string DiscoverTerminal::build_line(const Model& model, const HubBuild& build, const std::string& label, bool chosen, bool names) {
-    const char* style = label == "Best fit" ? term::green : "";
+    const std::string style = label == "Best fit" ? term::green : "";
     return (chosen ? accent("› ") : "  ") + paint(style, term::right_align(models_view::gb_text(discover::bytes_of(*model.build, build)), 8)) + "  " + fill(fit_word(fit_here(model, &build)), 12) + "  " +
            (names ? fill(dim(cut(plain(discover::build_name(build)), 10)), 12) : "") + paint(style, lower_first(label));
 }
@@ -1187,7 +1187,7 @@ void DiscoverTerminal::Browser::draw(int width, int height) {
     if (reading_) top += "   " + term::bare(spinner()) + " Reading what’s new on Hugging Face";
     else if (!all_.problem_.empty() && sight_ == Sight::Home) top += "   " + (all_.day_ ? "From " + term::short_date(all_.day_->at) + ". " : std::string()) + all_.problem_ + " Press r to try again.";
     edge(bold("Discover") + "   " + dim(top));
-    const char* frame = typing_ ? term::accent : term::dim;
+    const std::string& frame = typing_ ? term::accent : term::dim;
     page.push_back("  " + paint(frame, "╭" + ruled(inner - 2) + "╮"));
     std::string shown = plain(typed_);
     while (term::columns(shown) > inner - 8) shown = shown.substr(utf8_prefix(shown, 1).size());

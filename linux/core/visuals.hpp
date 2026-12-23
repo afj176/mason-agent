@@ -197,7 +197,7 @@ bool numeric_column(const TableData& table, size_t column);
 /// The table as aligned columns for a terminal, numbers to the right; box rules only when `rules`. Cells show their
 /// words without Markdown markers. With `width`, text columns wrap so each line fits that many characters (numbers
 /// never wrap). With `styled`, the header and **bold** words are bold.
-std::vector<std::string> table_lines(const TableData& table, bool rules, int width = 0, bool styled = false);
+std::vector<std::string> table_lines(const TableData& table, bool rules, int width = 0, bool styled = false, const std::string& escape = "\x1b");
 /// Rows sorted by one column (numbers by value), for Preview.
 TableData sorted(const TableData& table, size_t column, bool descending);
 /// The tables a reply holds, with no row limit below ~2000 (Preview shows them all).

@@ -25,7 +25,7 @@ internal static class TaskCommands
         }
         if(action=="task-start") {
             string exe=Path.Combine(AppContext.BaseDirectory,"mason.exe");
-            if(trust&&CodeTrust.Trust(home,Get("workspace")) is {} note)Console.Error.WriteLine(note);
+            if(trust&&CodeTrust.Trust(home,Get("workspace")) is {} note)Console.Error.WriteLine(CodeVisible.Text(note));
             string prompt=args.ContainsKey("prompt-file") ? File.ReadAllText(Get("prompt-file")) : Get("prompt");
             // B2: a background run works in its own worktree unless --same-folder (or the folder has no Git).
             var place=await CodeBackground.Prepare(Get("workspace"),home,prompt,args.ContainsKey("same-folder"),ct);

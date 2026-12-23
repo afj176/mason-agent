@@ -170,8 +170,8 @@ public sealed partial class MainWindow
         var always = IconButton("\uE8FB", request.Kind == "host" ? "Always in Chat" : "Always", (_, _) => Answer(ChatApprovalAnswer.Always));
         var no = IconButton("\uE711", "No", (_, _) => Answer(ChatApprovalAnswer.No));
         AutomationProperties.SetName(once, "Allow once: " + request.Title); AutomationProperties.SetName(always, "Always allow: " + request.Title); AutomationProperties.SetName(no, "Decline: " + request.Title);
-        var detail = CodeNote(request.Detail); detail.TextWrapping = TextWrapping.Wrap;
-        var heading = Row(MascotImage(PoseApproval, 40, "waiting for your decision"), new TextBlock { Text = request.Title, Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+        var detail = CodeNote(CodeVisible.Text(request.Detail)); detail.TextWrapping = TextWrapping.Wrap;
+        var heading = Row(MascotImage(PoseApproval, 40, "waiting for your decision"), new TextBlock { Text = CodeVisible.Text(request.Title), Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
         card = ChatSurface(Stack(heading, detail, Row(once, always, no)), new Thickness(14, 12, 14, 12));
         host.Children.Add(card); FadeIn(card);
         cancellation.Register(() => DispatcherQueue.TryEnqueue(() => { host.Children.Remove(card); answer.TrySetCanceled(cancellation); }));

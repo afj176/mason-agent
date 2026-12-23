@@ -5,6 +5,7 @@
 #include "gpu_lock.hpp"
 #include "models.hpp"
 #include "rx.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -549,7 +550,8 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
         log("task.started", {{"session", session.id}, {"workspace", spec->run_in}, {"branch", spec->branch}, {"mode", permission_key(spec->permission)}});
         Agent agent(store, turns,
                     [&](const ApprovalRequest& request) {
-                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, utf8_length(request.detail) > 4000 ? utf8_prefix(request.detail, 4000) : request.detail, request.subject, request.choices};
+                        // A command is in the title, which is kept whole.
+                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, visible::part(request.detail, 4000), request.subject, request.choices};
                         change([&](TaskStatus& status) { status.state = kNeedsOk; status.approval = approval; });
                         log("approval.required", {{"id", approval.id}, {"tool", approval.tool}, {"title", approval.title}, {"subject", approval.subject}});
                         bool allowed = false;
@@ -636,7 +638,7 @@ std::string progress_words(const TaskStatus& status) {
 
 std::string state_line(const BackgroundTask&, const TaskStatus& status) {
     if (status.state == kRunning) return std::string(kRunning) + " · " + progress_words(status);
-    if (status.state == kNeedsOk) return std::string(kNeedsOk) + (status.approval ? " · " + clip(status.approval->title, 80) : "");
+    if (status.state == kNeedsOk) return std::string(kNeedsOk) + (status.approval ? " · " + clip(visible::line(status.approval->title), 80) : "");
     if (status.state == kDone) return std::string(kDone) + " · " + plural(static_cast<int>(status.files.size()), "file changed", "files changed") + " · Mason caught " + std::to_string(status.caught);
     if (status.state == kStopped || status.state == kFailed) return status.state + (status.detail.empty() ? "" : " · " + clip(status.detail, 100));
     return status.state;
@@ -655,7 +657,7 @@ void Watcher::poll(const fs::path& home, const Notify& notify) {
         const bool changed = seen == seen_.end() || seen->second != key;
         seen_[task.id] = key;
         if (!primed_ || !changed || !notify) continue;
-        if (status.state == kNeedsOk && status.approval) notify(task.id, task.title() + " needs your OK", status.approval->title);
+        if (status.state == kNeedsOk && status.approval) notify(task.id, task.title() + " needs your OK", visible::line(status.approval->title));
         else if (status.state == kDone) notify(task.id, task.title() + " is done", done_line(task, status));
     }
     primed_ = true;

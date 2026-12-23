@@ -12,6 +12,8 @@ internal static class Term
     public static bool Styled { get; private set; }
     /// <summary>The console understands escape sequences (cursor movement), whether or not NO_COLOR turned colour off.</summary>
     public static bool Ansi { get; private set; }
+    /// <summary>Stands in Mason's own colours for the escape character, until they are printed (CodeVisible.Print).</summary>
+    public static readonly char Mark = (char)(0xE000 + Random.Shared.Next(0x1900));
     public static bool Interactive => !Console.IsInputRedirected && !Console.IsOutputRedirected;
     public static int Width { get { try { return Math.Clamp(Console.WindowWidth, 40, 200); } catch (IOException) { return 100; } } }
 
@@ -49,15 +51,19 @@ internal static class Term
         Theme = family;
         var tokens = family.For(dark: Mode switch { "Light" => false, "Dark" => true, _ => !LightBackground });
         static string Rgb(uint c) => $"{(c >> 16) & 0xFF};{(c >> 8) & 0xFF};{c & 0xFF}";
-        Accent = $"\x1b[38;2;{Rgb(tokens.Accent)}m";
-        Selected = $"\x1b[48;2;{Rgb(tokens.Accent)}m\x1b[38;2;{Rgb(tokens.OnAccent)}m\x1b[1m";
+        Accent = $"{Mark}[38;2;{Rgb(tokens.Accent)}m";
+        Selected = $"{Mark}[48;2;{Rgb(tokens.Accent)}m{Mark}[38;2;{Rgb(tokens.OnAccent)}m{Mark}[1m";
     }
 
-    public const string Reset = "\x1b[0m", Bold = "\x1b[1m", Dim = "\x1b[2m", Italic = "\x1b[3m";
-    public static string Accent { get; private set; } = "\x1b[38;2;180;184;255m";
-    public static string Selected { get; private set; } = "\x1b[48;2;180;184;255m\x1b[38;2;21;27;48m\x1b[1m";
-    public const string Green = "\x1b[38;2;120;200;140m", Red = "\x1b[38;2;240;120;120m", Yellow = "\x1b[38;2;230;190;110m", Cyan = "\x1b[38;2;130;190;220m";
+    public static readonly string Reset = Mark + "[0m", Bold = Mark + "[1m", Dim = Mark + "[2m", Italic = Mark + "[3m";
+    public static string Accent { get; private set; } = Mark + "[38;2;180;184;255m";
+    public static string Selected { get; private set; } = Mark + "[48;2;180;184;255m" + Mark + "[38;2;21;27;48m" + Mark + "[1m";
+    public static readonly string Green = Mark + "[38;2;120;200;140m", Red = Mark + "[38;2;240;120;120m", Yellow = Mark + "[38;2;230;190;110m", Cyan = Mark + "[38;2;130;190;220m";
     public static string Paint(string style, string text) => Styled && text.Length > 0 ? style + text + Reset : text;
+
+    /// <summary>What every line goes through on its way out: Mason's colours, and nothing else a terminal acts on
+    /// (docs/design/review-fixes.md §22). The moves of the cursor are added after it.</summary>
+    static string Shown(string text) => Mason.Code.CodeVisible.Print(text, Mark);
 
     // Each redraw is one write (live-runs.md): the text is built first, wrapped in synchronized output so the terminal
     // paints it at once, then written to the console in a single call. No clear-then-draw flashes between writes.
@@ -73,7 +79,7 @@ internal static class Term
         raw.Write(bytes, 0, bytes.Length); raw.Flush();
     }
     static void Erase(StringBuilder frame) { if (status.Length > 0) frame.Append("\r\x1b[2K"); }
-    static void Draw(StringBuilder frame) { if (status.Length > 0) frame.Append(Styled ? Dim + status + Reset : status); }
+    static void Draw(StringBuilder frame) { if (status.Length > 0) frame.Append(Shown(Styled ? Dim + status + Reset : status)); }
     static string NewLine => Ansi ? "\r\n" : Environment.NewLine;
 
     /// <summary>Writes complete lines above the status line.</summary>
@@ -82,7 +88,7 @@ internal static class Term
         lock (Gate)
         {
             var frame = new StringBuilder(); Erase(frame);
-            frame.Append(text).Append(NewLine);
+            frame.Append(Shown(text)).Append(NewLine);
             Draw(frame); Emit(frame);
         }
     }
@@ -92,17 +98,17 @@ internal static class Term
         lock (Gate)
         {
             var frame = new StringBuilder(); Erase(frame);
-            foreach (var line in lines) frame.Append(line).Append(NewLine);
+            foreach (var line in lines) frame.Append(Shown(line)).Append(NewLine);
             Draw(frame); Emit(frame);
         }
     }
     /// <summary>Writes text without a newline; the status line must be cleared by the caller's flow (prompts).</summary>
     public static void Write(string text)
     {
-        lock (Gate) { var frame = new StringBuilder(); Erase(frame); status = ""; frame.Append(text); Emit(frame); }
+        lock (Gate) { var frame = new StringBuilder(); Erase(frame); status = ""; frame.Append(Shown(text)); Emit(frame); }
     }
     /// <summary>Text straight through as it arrives, for output that is not a terminal.</summary>
-    public static void Raw(string text) { lock (Gate) { Console.Out.Write(text); Console.Out.Flush(); } }
+    public static void Raw(string text) { lock (Gate) { Console.Out.Write(Shown(text)); Console.Out.Flush(); } }
     /// <summary>Replaces the transient status line. An empty value removes it. Ignored when output is not a terminal; redrawn only when it changes.</summary>
     public static void Status(string text)
     {
@@ -138,7 +144,7 @@ internal static class Term
         {
             var frame = new StringBuilder(); Erase(frame);
             if (previous > 0) frame.Append($"\x1b[{previous}A");
-            foreach (var line in lines) frame.Append("\r\x1b[2K").Append(line).Append("\r\n");
+            foreach (var line in lines) frame.Append("\r\x1b[2K").Append(Shown(line)).Append("\r\n");
             for (int i = lines.Count; i < previous; i++) frame.Append("\r\x1b[2K\n");
             if (previous > lines.Count) frame.Append($"\x1b[{previous - lines.Count}A");
             Draw(frame); Emit(frame);
@@ -162,7 +168,7 @@ internal static class Term
     /// <summary>Draws a full screen from its first line, in one write and without scrolling.</summary>
     public static void Screen(IReadOnlyList<string> lines)
     {
-        lock (Gate) { var frame = new StringBuilder("\x1b[H"); for (int i = 0; i < lines.Count; i++) frame.Append(i > 0 ? "\r\n" : "").Append(lines[i]).Append("\x1b[K"); frame.Append("\x1b[J"); Emit(frame); }
+        lock (Gate) { var frame = new StringBuilder("\x1b[H"); for (int i = 0; i < lines.Count; i++) frame.Append(i > 0 ? "\r\n" : "").Append(Shown(lines[i])).Append("\x1b[K"); frame.Append("\x1b[J"); Emit(frame); }
     }
 
     /// <summary>
@@ -182,9 +188,9 @@ internal static class Term
                 string upper = top.Substring(x * 6, 6), lower = bottom.Substring(x * 6, 6);
                 static string Rgb(string hex) => $"{Convert.ToInt32(hex[..2], 16)};{Convert.ToInt32(hex[2..4], 16)};{Convert.ToInt32(hex[4..], 16)}";
                 if (upper == "......" && lower == "......") line.Append(Reset).Append(' ');
-                else if (lower == "......") line.Append(Reset).Append($"\x1b[38;2;{Rgb(upper)}m▀");
-                else if (upper == "......") line.Append(Reset).Append($"\x1b[38;2;{Rgb(lower)}m▄");
-                else line.Append($"\x1b[38;2;{Rgb(upper)}m\x1b[48;2;{Rgb(lower)}m▀");
+                else if (lower == "......") line.Append(Reset).Append($"{Mark}[38;2;{Rgb(upper)}m▀");
+                else if (upper == "......") line.Append(Reset).Append($"{Mark}[38;2;{Rgb(lower)}m▄");
+                else line.Append($"{Mark}[38;2;{Rgb(upper)}m{Mark}[48;2;{Rgb(lower)}m▀");
             }
             lines[row] = line.Append(Reset).ToString();
         }
@@ -205,7 +211,7 @@ internal static class Term
     /// </summary>
     public static IEnumerable<string> Markdown(string text, bool save = true)
     {
-        var lines = text.ReplaceLineEndings("\n").Split('\n');
+        var lines = Mason.Code.CodeVisible.Text(text).ReplaceLineEndings("\n").Split('\n');
         for (int i = 0; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd();
@@ -298,9 +304,9 @@ internal static class Term
         foreach (var token in Mason.Code.RichCode.Tokens(code, language))
             line.Append(token.Kind switch
             {
-                Mason.Code.RichTokenKind.Keyword => Paint("\x1b[38;2;197;155;224m", token.Text),
+                Mason.Code.RichTokenKind.Keyword => Paint(Mark + "[38;2;197;155;224m", token.Text),
                 Mason.Code.RichTokenKind.String => Paint(Green, token.Text),
-                Mason.Code.RichTokenKind.Number => Paint("\x1b[38;2;232;160;127m", token.Text),
+                Mason.Code.RichTokenKind.Number => Paint(Mark + "[38;2;232;160;127m", token.Text),
                 Mason.Code.RichTokenKind.Comment => Paint(Dim, token.Text),
                 Mason.Code.RichTokenKind.Function => Paint(Cyan, token.Text),
                 _ => token.Text
