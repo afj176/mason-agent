@@ -79,6 +79,7 @@ if(args.Length==2 && args[0]=="--closing-checks"){int count=0;await ClosingCheck
 if(args.Length==2 && args[0]=="--typed-text-checks"){int count=0;TypedTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed text checks passed.");return;}
 if(args.Length==2 && args[0]=="--session-question-checks"){int count=0;await SessionQuestionChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" session question checks passed.");return;}
 if(args.Length==2 && args[0]=="--held-message-checks"){int count=0;HeldMessageChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" held message checks passed.");return;}
+if(args.Length==2 && args[0]=="--kept-rows-checks"){int count=0;KeptRowsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" kept rows checks passed.");return;}
 if(args.Length==2 && args[0]=="--rich-block-checks"){int count=0;RichBlockChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rich block checks passed.");return;}
 if(args.Length==2 && args[0]=="--saved-rules-checks"){int count=0;await SavedRulesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" saved rules checks passed.");return;}
 if(args.Length==2 && args[0]=="--full-access-checks"){int count=0;await FullAccessChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" full access checks passed.");return;}
@@ -369,6 +370,7 @@ try
     HeldMessageChecks.Run(Check);
     await SessionQuestionChecks.Run(Check);
     TypedTextChecks.Run(root, Check);
+    KeptRowsChecks.Run(Check);
     await ClosingChecks.Run(Check);
     CrashLogChecks.Run(root, Check);
     await DesignLiveChecks.Run(root,Check);

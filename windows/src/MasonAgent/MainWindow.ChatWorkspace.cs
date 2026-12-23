@@ -904,7 +904,7 @@ public sealed partial class MainWindow
         async Task Delete(ChatConversation target)
         {
             if (dialogOpen) return;
-            if (busy && target == conversation) { status.Text = "Stop the current answer before deleting this chat."; return; }
+            if (busy && target == conversation) { status.Text = "Stop the answer before deleting this chat."; return; }
             dialogOpen = true;
             try
             {

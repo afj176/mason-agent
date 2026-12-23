@@ -29,6 +29,24 @@ public sealed partial class MainWindow
         public string RunKey { get; set; } = "";
         /// <summary>The changes listed now, for the header's Undo these / Keep these.</summary>
         public IReadOnlyList<CodeChange> Listed { get; set; } = [];
+        /// <summary>Whether a comment is being written: a run doesn't open another tab over it.</summary>
+        public required Func<bool> Commenting { get; init; }
+    }
+
+    /// <summary>A comment open under a line of the changes. It stays the same box while the run goes on.</summary>
+    sealed class CommentCard
+    {
+        /// <summary>The comment as it would be saved, and as it is saved (null until then).</summary>
+        public required CodeReviewComment Comment { get; set; }
+        public CodeReviewComment? Saved { get; set; }
+        /// <summary>The line it stands under, of the old text when Original.</summary>
+        public required int At { get; set; }
+        public required bool Original { get; init; }
+        public required TextBox Note { get; init; }
+        public required FrameworkElement View { get; init; }
+        /// <summary>Just opened: it gets the focus next.</summary>
+        public bool Opening { get; set; }
+        public string Key { get; } = "comment " + Guid.NewGuid();
     }
 
     ChangesPanel BuildChangesPanel(CodeStore store, Func<CodeSession?> current, Action changed, Action<string> openFile, Func<Task> sendNow, Action<string> say)
@@ -49,11 +67,12 @@ public sealed partial class MainWindow
         Grid.SetColumnSpan(filterRow, 2); view.Children.Add(filterRow);
         IReadOnlyList<CodeChange> committed = []; string? committedFor = null; bool loading = false;
         var files = new StackPanel { Spacing = 1 };
+        var fileScroll = new ScrollViewer { Content = files, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         var tally = new TextBlock { Style = Token("MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(8), FontSize = 11.5 };
         var list = new Grid { Padding = new Thickness(8) };
         list.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         list.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        list.Children.Add(new ScrollViewer { Content = files, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        list.Children.Add(fileScroll);
         Grid.SetRow(tally, 1); list.Children.Add(tally);
         var listEdge = new Border { Child = list, BorderBrush = null, Style = Token("MasonSidebar"), Background = null };
         Grid.SetRow(listEdge, 1); view.Children.Add(listEdge);
@@ -98,6 +117,10 @@ public sealed partial class MainWindow
         Grid.SetColumn(body, 1); Grid.SetRow(body, 1); view.Children.Add(body);
 
         ChangesPanel panel = null!;
+        // A step of a run changes only the rows that differ (docs/design/review-fixes.md §25).
+        KeptRows scopeRows = new(segments), fileRows = new(files, fileScroll), lineRows = new(lines, scroll);
+        // The comments open under the lines of the file on screen, and that file as it was when its lines were drawn.
+        var cards = new List<CommentCard>(); CodeSession? cardsOf = null; CodeChange drawn = new(); bool behind = false;
         bool ReadOnly() => panel.Scope == CodeChangeScope.NotCommitted;
         IReadOnlyList<CodeChange> Items(CodeSession s) => panel.Scope switch
         {
@@ -113,7 +136,7 @@ public sealed partial class MainWindow
             try { committed = await CodeChangeScopes.NotCommitted(s.Workspace, CancellationToken.None); committedFor = s.Workspace; }
             catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { committed = []; committedFor = s.Workspace; say(e.Message); }
             finally { loading = false; }
-            if (current() == s && panel.Scope == CodeChangeScope.NotCommitted) Render();
+            if (current() == s && panel.Scope == CodeChangeScope.NotCommitted) Render(true);
         }
         void Choose(CodeChangeScope scope)
         {
@@ -150,29 +173,32 @@ public sealed partial class MainWindow
             else if (e.Key == VirtualKey.Enter && ctrl) { KeepShown(); e.Handled = true; }
         };
 
-        Button FileRow(CodeChange change, bool selected)
+        KeptRow FileRow(CodeChange change, bool selected)
         {
             var (_, added, removed) = CodeChangeDecisions.Size(new CodeSession(), [change]);
-            FrameworkElement mark;
-            string right; string rightStyle = "MasonMonoMuted";
-            if (change.Decision == CodeChangeDecisions.Kept) { mark = new TextBlock { Text = "✓", Style = Token("MasonMarkGlyphPassed"), FontSize = 12 }; right = "kept"; }
-            else if (change.Decision == CodeChangeDecisions.Undone) { mark = new TextBlock { Text = "↺", Style = Token("MasonMarkGlyphFailed"), FontSize = 12 }; right = "undone"; }
-            else { mark = new Ellipse { Width = 7, Height = 7, Style = Token(selected ? "MasonDotAccent" : "MasonDotNeutral"), VerticalAlignment = VerticalAlignment.Center }; ((Ellipse)mark).Width = ((Ellipse)mark).Height = 7; right = removed > 0 && added == 0 ? "−" + removed : "+" + added; rightStyle = removed > 0 && added == 0 ? "MasonRemovedText" : "MasonAddedText"; }
-            var name = new TextBlock { Text = System.IO.Path.GetFileName(change.Path), FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-            if (change.Decision == CodeChangeDecisions.Undone) { name.TextDecorations = Windows.UI.Text.TextDecorations.Strikethrough; name.Style = Token("MasonCaptionTertiary"); name.FontSize = 12.5; }
-            var size = new TextBlock { Text = right, Style = Token(rightStyle) };
-            var line = new Grid { ColumnSpacing = 6 };
-            line.ColumnDefinitions.Add(new() { Width = new GridLength(14) }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            mark.HorizontalAlignment = HorizontalAlignment.Center; line.Children.Add(mark);
-            Grid.SetColumn(name, 1); line.Children.Add(name); Grid.SetColumn(size, 2); line.Children.Add(size);
-            var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow"), Height = 28, Padding = new Thickness(8, 0, 8, 0), CornerRadius = new CornerRadius(5) };
-            ToolTipService.SetToolTip(row, change.Path);
-            AutomationProperties.SetName(row, change.Path + ", " + (change.Decision ?? "to review"));
-            row.Click += (_, _) => { panel.Selected = change.Path; Render(); };
-            return row;
+            return new(change.Path, $"{change.Decision} {added} {removed} {selected}", () =>
+            {
+                FrameworkElement mark;
+                string right; string rightStyle = "MasonMonoMuted";
+                if (change.Decision == CodeChangeDecisions.Kept) { mark = new TextBlock { Text = "✓", Style = Token("MasonMarkGlyphPassed"), FontSize = 12 }; right = "kept"; }
+                else if (change.Decision == CodeChangeDecisions.Undone) { mark = new TextBlock { Text = "↺", Style = Token("MasonMarkGlyphFailed"), FontSize = 12 }; right = "undone"; }
+                else { mark = new Ellipse { Width = 7, Height = 7, Style = Token(selected ? "MasonDotAccent" : "MasonDotNeutral"), VerticalAlignment = VerticalAlignment.Center }; ((Ellipse)mark).Width = ((Ellipse)mark).Height = 7; right = removed > 0 && added == 0 ? "−" + removed : "+" + added; rightStyle = removed > 0 && added == 0 ? "MasonRemovedText" : "MasonAddedText"; }
+                var name = new TextBlock { Text = System.IO.Path.GetFileName(change.Path), FontSize = 12.5, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+                if (change.Decision == CodeChangeDecisions.Undone) { name.TextDecorations = Windows.UI.Text.TextDecorations.Strikethrough; name.Style = Token("MasonCaptionTertiary"); name.FontSize = 12.5; }
+                var size = new TextBlock { Text = right, Style = Token(rightStyle) };
+                var line = new Grid { ColumnSpacing = 6 };
+                line.ColumnDefinitions.Add(new() { Width = new GridLength(14) }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                mark.HorizontalAlignment = HorizontalAlignment.Center; line.Children.Add(mark);
+                Grid.SetColumn(name, 1); line.Children.Add(name); Grid.SetColumn(size, 2); line.Children.Add(size);
+                var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow"), Height = 28, Padding = new Thickness(8, 0, 8, 0), CornerRadius = new CornerRadius(5) };
+                ToolTipService.SetToolTip(row, change.Path);
+                AutomationProperties.SetName(row, change.Path + ", " + (change.Decision ?? "to review"));
+                row.Click += (_, _) => { panel.Selected = change.Path; Render(); };
+                return row;
+            });
         }
 
-        FrameworkElement LineRow(CodeChange change, CodeDiffLine line, CodeSession s)
+        FrameworkElement LineRow(CodeDiffLine line, CodeSession s)
         {
             var grid = new Grid { MinHeight = 22 };
             if (line.Kind == '+') grid.Style = Token("MasonDiffAddedRow"); else if (line.Kind == '-') grid.Style = Token("MasonDiffRemovedRow");
@@ -183,39 +209,44 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(numberButton, "Comment on line " + number);
             var text = new TextBlock { Text = (line.Kind is '+' or '-' ? "" : "") + line.Text, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, LineHeight = 22, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
             grid.Children.Add(numberButton); Grid.SetColumn(text, 1); grid.Children.Add(text);
-            var holder = new StackPanel();
-            holder.Children.Add(grid);
-            var existing = ReadOnly() ? null : s.ReviewComments.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && c.Line == number && c.Original == (line.After == null));
-            if (existing != null) holder.Children.Add(CommentBox(change, line, existing, s));
             numberButton.Click += (_, _) =>
             {
-                if (holder.Children.Count > 1 || ReadOnly()) return;
-                if (number == null) return;
-                holder.Children.Add(CommentBox(change, line, null, s));
+                if (number is not { } at || ReadOnly() || cards.Any(c => c.At == at && c.Original == (line.After == null))) return;
+                cards.Add(CommentBox(CodeReviewComment.OnDiff(drawn, line, ""), at, s)); Render(true);
             };
-            return holder;
+            return grid;
         }
 
-        FrameworkElement CommentBox(CodeChange change, CodeDiffLine line, CodeReviewComment? comment, CodeSession s)
+        // Someone is writing in it, or it holds words that are not saved yet.
+        static bool Typing(CommentCard card) => card.Opening || card.Note.FocusState != FocusState.Unfocused || Unsaved(card);
+        static bool Unsaved(CommentCard card) => Typed(card.Note).Trim() is { Length: > 0 } words && card.Comment with { Note = words } != card.Saved;
+        bool SaveCard(CommentCard card, CodeSession s)
         {
-            var note = new TextBox { Text = comment?.Note ?? "", PlaceholderText = "What should change here?", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 40, MaxHeight = 140, FontSize = 13 };
-            AutomationProperties.SetName(note, "Comment on line " + (line.After ?? line.Before));
-            var id = comment?.Id;
-            bool Save()
+            var words = Typed(card.Note).Trim();
+            if (words.Length == 0) return false;
+            // Nothing new was written: a comment that was sent or removed meanwhile isn't put back.
+            if (!Unsaved(card)) return s.ReviewComments.Contains(card.Saved!);
+            try
             {
-                var words = Typed(note).Trim();
-                if (words.Length == 0) return false;
-                try
-                {
-                    var made = id is { } known ? (s.ReviewComments.FirstOrDefault(c => c.Id == known) ?? CodeReviewComment.OnDiff(change, line, words)) with { Note = words } : CodeReviewComment.OnDiff(change, line, words);
-                    id = made.Id;
-                    var next = s.ReviewComments.Where(c => c.Id != made.Id).Append(made).ToList();
-                    SaveReviewDrafts(s, next, changed);
-                    return true;
-                }
-                catch (Exception e) when (e is ArgumentException or IOException or InvalidOperationException) { say(e.Message); return false; }
+                var made = card.Comment with { Note = words };
+                SaveReviewDrafts(s, s.ReviewComments.Where(c => c.Id != made.Id).Append(made).ToList(), changed);
+                card.Comment = card.Saved = made;
+                return true;
             }
-            note.LostFocus += (_, _) => Save();
+            catch (Exception e) when (e is ArgumentException or IOException or InvalidOperationException) { say(e.Message); return false; }
+        }
+        // Another file or session shows: what was typed is saved first.
+        void CloseCards()
+        {
+            foreach (var card in cards.ToArray()) if (cardsOf is { } owner && Unsaved(card) && store.Find(owner.Id) != null) SaveCard(card, owner);
+            cards.Clear(); drawn = new();
+        }
+
+        CommentCard CommentBox(CodeReviewComment comment, int at, CodeSession s)
+        {
+            bool opening = comment.Note.Length == 0;
+            var note = new TextBox { Text = comment.Note, PlaceholderText = "What should change here?", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 40, MaxHeight = 140, FontSize = 13 };
+            AutomationProperties.SetName(note, "Comment on line " + at);
             var delete = new Button { Content = "Delete", Style = Token("MasonToolButton"), FontSize = 12, Height = 26 };
             var fix = new Button { Content = "Ask Mason to fix", Style = Token("MasonPrimaryButton"), FontSize = 12, Height = 26 };
             var words = new TextBlock { Text = "Sent with your next message — or now:", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
@@ -226,15 +257,23 @@ public sealed partial class MainWindow
             stack.Children.Add(note); stack.Children.Add(actions);
             var card = new Border { Child = stack, Style = Token("MasonResultCard"), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(54, 6, 14, 6) };
             Fluent.Float(card, 8);
+            var made = new CommentCard { Comment = comment, Saved = opening ? null : comment, At = at, Original = comment.Original, Note = note, View = card, Opening = opening };
+            note.GotFocus += (_, _) => made.Opening = false;
+            note.LostFocus += (_, _) =>
+            {
+                if (!cards.Contains(made)) return;
+                SaveCard(made, s);
+                if (behind) DispatcherQueue.TryEnqueue(() => Render(true));
+            };
             delete.Click += (_, _) =>
             {
-                try { if (id is { } known) SaveReviewDrafts(s, s.ReviewComments.Where(c => c.Id != known).ToList(), changed); }
+                try { if (s.ReviewComments.Any(c => c.Id == made.Comment.Id)) SaveReviewDrafts(s, s.ReviewComments.Where(c => c.Id != made.Comment.Id).ToList(), changed); }
                 catch (Exception e) when (e is IOException or InvalidOperationException) { say(e.Message); return; }
-                Render();
+                cards.Remove(made); Render(true);
             };
-            fix.Click += async (_, _) => { if (Save()) await sendNow(); };
-            if (comment == null) DispatcherQueue.TryEnqueue(() => note.Focus(FocusState.Programmatic));
-            return card;
+            fix.Click += async (_, _) => { if (SaveCard(made, s)) await sendNow(); };
+            if (opening) DispatcherQueue.TryEnqueue(() => note.Focus(FocusState.Programmatic));
+            return made;
         }
 
         FrameworkElement HunkHeader(CodeChange change, CodeHunk hunk, bool canUndo)
@@ -254,7 +293,6 @@ public sealed partial class MainWindow
 
         void RenderFile(CodeSession s, CodeChange change)
         {
-            lines.Children.Clear();
             fileName.Text = change.Path;
             bool open = change.Decision != CodeChangeDecisions.Undone && !change.Restored;
             var parts = CodeChangeDecisions.Hunks(change).Count;
@@ -262,10 +300,16 @@ public sealed partial class MainWindow
             undoFile.IsEnabled = open; keepFile.IsEnabled = open && change.Decision == null;
             // Not committed is read-only: it shows the working tree against the last commit, nothing to keep or undo here.
             undoFile.Visibility = keepFile.Visibility = open && !ReadOnly() ? Visibility.Visible : Visibility.Collapsed;
-            if (!open) { lines.Children.Add(new TextBlock { Text = "This file is back as it was before this session.", Style = Token("MasonBodySecondary"), Margin = new Thickness(14, 8, 14, 8) }); return; }
-            var rows = CodeProtocol.Diff(change.Before, change.After).ToList();
-            var hunks = CodeChangeDecisions.Hunks(change);
+            KeepComments(s, change, open);
+            // The rows wanted now, and beside each the number of its line before and after.
+            var wanted = new List<KeptRow>(); var numbers = new List<(int? Before, int? After)>();
+            void Add(string key, string look, Func<FrameworkElement> build, int? before = null, int? after = null) { wanted.Add(new(change.Path + "\n" + key, look, build)); numbers.Add((before, after)); }
+            void AddPart(CodeHunk part, bool canUndo) => Add("part " + part.Index, part.Title + canUndo, () => HunkHeader(change, part, canUndo));
+            if (!open) Add("back", "", () => new TextBlock { Text = "This file is back as it was before this session.", Style = Token("MasonBodySecondary"), Margin = new Thickness(14, 8, 14, 8) });
+            var rows = open ? CodeProtocol.Diff(change.Before, change.After).ToList() : [];
+            var hunks = open ? CodeChangeDecisions.Hunks(change) : [];
             bool split = hunks.Count > 1;
+            if (hunks.Count == 1) AddPart(hunks[0], false);
             int hunk = -1;
             const int Context = 3;
             for (int i = 0; i < rows.Count; i++)
@@ -275,7 +319,7 @@ public sealed partial class MainWindow
                 if (changedRow && (i == 0 || rows[i - 1].Kind is not ('+' or '-')))
                 {
                     hunk++;
-                    if (split && hunk < hunks.Count) lines.Children.Add(HunkHeader(change, hunks[hunk], !ReadOnly()));
+                    if (split && hunk < hunks.Count) AddPart(hunks[hunk], !ReadOnly());
                 }
                 if (!changedRow)
                 {
@@ -287,54 +331,95 @@ public sealed partial class MainWindow
                     {
                         int end = i; while (end + 1 < rows.Count && rows[end + 1].Kind is not ('+' or '-') && !((rows.FindIndex(end + 1, r => r.Kind is '+' or '-') is var n && n >= 0 && n - (end + 1) <= Context))) end++;
                         int folded = end - i + 1;
-                        lines.Children.Add(new TextBlock { Text = "⋯ " + folded + (folded == 1 ? " unchanged line" : " unchanged lines"), Style = Token("MasonCaptionTertiary"), Margin = new Thickness(54, 4, 0, 4) });
+                        Add("fold " + i, folded.ToString(), () => new TextBlock { Text = "⋯ " + folded + (folded == 1 ? " unchanged line" : " unchanged lines"), Style = Token("MasonCaptionTertiary"), Margin = new Thickness(54, 4, 0, 4) }, row.Before, row.After);
                         i = end; continue;
                     }
                 }
-                lines.Children.Add(LineRow(change, row, s));
+                Add(row.Kind == '@' ? "gap " + i : $"line {row.Before},{row.After}", row.Kind + row.Text, () => LineRow(row, s), row.Before, row.After);
+                if ((row.After ?? row.Before) is not { } number || ReadOnly() || cards.Any(c => c.At == number && c.Original == (row.After == null))) continue;
+                if (s.ReviewComments.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && c.Line == number && c.Original == (row.After == null) && !cards.Any(k => k.Comment.Id == c.Id)) is { } comment)
+                    cards.Add(CommentBox(comment, number, s));
             }
-            if (!split && hunks.Count == 1) lines.Children.Insert(0, HunkHeader(change, hunks[0], false));
+            foreach (var card in cards)
+            {
+                int under = CodeReviewLines.Under(numbers, card.Original, card.At) + 1;
+                wanted.Insert(under, new(card.Key, "", () => card.View)); numbers.Insert(under, (null, null));
+            }
+            lineRows.Show(wanted);
+            drawn = new() { Path = change.Path, Before = change.Before, After = change.After, AfterHash = change.AfterHash };
         }
 
-        void Render()
+        // The open comments of a file that is drawn again. When its text changed, one that is being written goes with its line; the
+        // others are taken from the session again.
+        void KeepComments(CodeSession s, CodeChange change, bool open)
         {
-            files.Children.Clear(); lines.Children.Clear(); segments.Children.Clear();
-            if (current() is not { } s) { panel.Listed = []; return; }
-            // A new run (or another session) goes back to the default scope: This run after a run.
-            string runKey = s.Id + "|" + CodeChangeScopes.LatestRun(store, s)?.Id;
-            if (runKey != panel.RunKey) { panel.RunKey = runKey; panel.ScopeChosen = false; committedFor = null; }
+            if (ReadOnly() || !change.Path.Equals(drawn.Path, StringComparison.OrdinalIgnoreCase)) { CloseCards(); return; }
+            bool newText = change.Before != drawn.Before || change.After != drawn.After;
+            foreach (var card in cards.ToArray())
+            {
+                if (Typing(card))
+                {
+                    if (!newText) continue;
+                    card.At = (card.Original ? CodeReviewLines.Now(drawn.Before, change.Before, card.At) : CodeReviewLines.Now(drawn.After, change.After, card.At)).Line;
+                    card.Comment = CodeReviewLines.Follow(card.Comment, drawn, change);
+                    AutomationProperties.SetName(card.Note, "Comment on line " + card.At);
+                }
+                else if (newText || !open || card.Saved is { } saved && !s.ReviewComments.Contains(saved)) cards.Remove(card);
+            }
+        }
+
+        // step: the run went on, nobody asked for another view.
+        void Render(bool step = false)
+        {
+            var now = current();
+            if (now != cardsOf) { CloseCards(); cardsOf = now; }
+            if (now is not { } s) { panel.Listed = []; scopeRows.Show([]); fileRows.Show([]); lineRows.Show([]); return; }
+            // While a comment is being written its file stays, even when a new run would list other changes. That follows when it is done.
+            behind = step && panel.Selected == drawn.Path && cards.Any(Typing);
             bool repository = CodeChangeScopes.IsRepository(s.Workspace);
-            if (!panel.ScopeChosen) panel.Scope = CodeChangeScopes.Default(store, s);
-            if (panel.Scope == CodeChangeScope.NotCommitted && !repository) panel.Scope = CodeChangeScopes.Default(store, s);
-            if (panel.Scope == CodeChangeScope.NotCommitted && committedFor != s.Workspace) LoadCommitted(s);
+            if (!behind)
+            {
+                // A new run (or another session) goes back to the default scope: This run after a run.
+                string runKey = s.Id + "|" + CodeChangeScopes.LatestRun(store, s)?.Id;
+                if (runKey != panel.RunKey) { panel.RunKey = runKey; panel.ScopeChosen = false; committedFor = null; }
+                if (!panel.ScopeChosen) panel.Scope = CodeChangeScopes.Default(store, s);
+                if (panel.Scope == CodeChangeScope.NotCommitted && !repository) panel.Scope = CodeChangeScopes.Default(store, s);
+                if (panel.Scope == CodeChangeScope.NotCommitted && committedFor != s.Workspace) LoadCommitted(s);
+            }
+            var scopes = new List<KeptRow>();
             foreach (var scope in new[] { CodeChangeScope.ThisRun, CodeChangeScope.WholeSession, CodeChangeScope.NotCommitted })
             {
                 if (scope == CodeChangeScope.NotCommitted && !repository) continue;
                 bool on = scope == panel.Scope;
-                var segment = new Button { Content = CodeChangeScopes.Name(scope), Style = Token(on ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, FontSize = 12, Padding = new Thickness(10, 0, 10, 0) };
-                AutomationProperties.SetName(segment, CodeChangeScopes.Name(scope) + (on ? ", selected" : ""));
-                var chosen = scope; segment.Click += (_, _) => Choose(chosen);
-                segments.Children.Add(segment);
+                scopes.Add(new(scope.ToString(), on.ToString(), () =>
+                {
+                    var segment = new Button { Content = CodeChangeScopes.Name(scope), Style = Token(on ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, FontSize = 12, Padding = new Thickness(10, 0, 10, 0) };
+                    AutomationProperties.SetName(segment, CodeChangeScopes.Name(scope) + (on ? ", selected" : ""));
+                    var chosen = scope; segment.Click += (_, _) => Choose(chosen);
+                    return segment;
+                }));
             }
+            scopeRows.Show(scopes);
             var all = Items(s);
             panel.Listed = all;
             caption.Text = loading && panel.Scope == CodeChangeScope.NotCommitted ? "Reading Git…" : CodeChangeScopes.Caption(store, s, panel.Scope, all.Count);
-            if (panel.Selected == null || !all.Any(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)))
+            if (!behind && (panel.Selected == null || !all.Any(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase))))
                 panel.Selected = (all.FirstOrDefault(c => c.Decision == null && !c.Restored) ?? all.FirstOrDefault())?.Path;
-            foreach (var item in all) files.Children.Add(FileRow(item, item.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)));
+            fileRows.Show([.. all.Select(item => FileRow(item, item.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)))]);
             tally.Text = all.Count == 0 ? "" : panel.Scope switch
             {
                 CodeChangeScope.ThisRun => CodeChangeScopes.Footer(store, s, all),
                 CodeChangeScope.NotCommitted => "Read-only: your working tree against the last commit.",
                 _ => CodeChangeDecisions.Tally(s)
             };
-            bool any = all.Count > 0;
+            bool any = all.Count > 0 || behind;
             empty.Text = panel.Scope == CodeChangeScope.NotCommitted ? (loading ? "Reading Git…" : "Nothing changed since the last commit.") : "Nothing to review. Files Mason changes in this session appear here.";
             empty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
             headEdge.Visibility = scroll.Visibility = foot.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
             if (Shown(s) is { } change) RenderFile(s, change);
+            else if (!behind) { CloseCards(); lineRows.Show([]); }
         }
-        panel = new ChangesPanel { View = view, Refresh = Render };
+        panel = new ChangesPanel { View = view, Refresh = () => Render(true), Commenting = () => cards.Any(Typing) };
         Render();
         return panel;
     }

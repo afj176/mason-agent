@@ -22,13 +22,16 @@ public sealed partial class MainWindow
     double SidebarWidth => preferences.SidebarWidth > 0 ? Math.Clamp(preferences.SidebarWidth, 200, 400) : DefaultSidebarWidth;
     readonly PanelDivider sidebarSeam = new() { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, -3, 0) };
     readonly Border sidebar = new() { Style = Token("MasonSidebar") };
-    StackPanel sidebarGroups = new() { Spacing = 0 };
+    // The open sidebar and its rail are made once. What changes later changes only its own rows, so the list keeps its place
+    // and the focus (docs/design/review-fixes.md §25).
+    FrameworkElement? sidebarRail, sidebarBody;
+    KeptRows? sidebarGroups;
     readonly Grid paletteLayer = new() { Visibility = Visibility.Collapsed };
     bool sidebarFolded; // folded for the review panel, without changing the saved choice
     readonly HashSet<Guid> sidebarShowAll = [];
     bool sidebarAllChats;
     Button? sidebarModels, sidebarSettings;
-    Panel? updateCardHost;
+    Ellipse? sidebarModelsDot;
 
     // Hooks the Code and Chat pages fill in.
     Func<CodeSession?>? currentCodeSession;
@@ -42,7 +45,7 @@ public sealed partial class MainWindow
     /// <summary>Whether a session's run waits for an answer (docs/design/review-fixes.md §5).</summary>
     Func<Guid, bool>? codeAsks;
 
-    /// <summary>Redraws the sidebar's lists; the pages call it when sessions, chats or the selection change.</summary>
+    /// <summary>Brings the sidebar's lists up to date; the pages call it when sessions, chats or the selection change.</summary>
     void RefreshSidebar() { if (sidebar.Child != null) DispatcherQueue.TryEnqueue(RenderSidebar); }
 
     FrameworkElement BuildSidebar()
@@ -119,7 +122,27 @@ public sealed partial class MainWindow
         bool rail = SidebarRail;
         sidebar.Width = rail ? RailWidth : SidebarWidth;
         sidebarSeam.Visibility = rail ? Visibility.Collapsed : Visibility.Visible;
-        sidebar.Child = rail ? BuildRail() : BuildSidebarBody();
+        if (sidebar.Child == null)
+        {
+            var both = new Grid();
+            both.Children.Add(sidebarBody = BuildSidebarBody()); both.Children.Add(sidebarRail = BuildRail());
+            sidebar.Child = both;
+        }
+        sidebarRail!.Visibility = rail ? Visibility.Visible : Visibility.Collapsed;
+        sidebarBody!.Visibility = rail ? Visibility.Collapsed : Visibility.Visible;
+        if (!rail) FillSidebar();
+    }
+
+    void FillSidebar()
+    {
+        sidebarModels!.Style = Token(currentRoute == "Models and connections" ? "MasonSidebarRowSelected" : "MasonSidebarAction");
+        sidebarModelsDot!.Visibility = RuntimeUpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetName(sidebarModels, RuntimeUpdateAvailable ? "Models, a runtime update is available" : "Models");
+        sidebarSettings!.Style = Token(currentRoute == "Settings" ? "MasonSidebarRowSelected" : "MasonSidebarAction");
+        var rows = new List<KeptRow>();
+        FillSessionGroups(rows);
+        FillChatGroup(rows);
+        sidebarGroups!.Show(rows);
     }
 
     FrameworkElement BuildRail()
@@ -155,35 +178,26 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(newSession, "New session"); ToolTipService.SetToolTip(newSession, "New session (Ctrl+N)");
         top.Children.Add(newSession);
         top.Children.Add(SidebarRow("Search", "", OpenSearchPalette, name: "Search (Ctrl+K)"));
-        sidebarModels = SidebarRow("Models", "", () => Navigate("Models"), currentRoute == "Models and connections");
-        if (RuntimeUpdateAvailable && sidebarModels.Content is StackPanel modelsLine)
-        {
-            // A newer llama.cpp is ready to install: a 6 px dot at the right end of the Models row (board 5 B).
-            var dot = new Ellipse { Style = Token("MasonDotAccent"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 2, 0) };
-            dot.Width = dot.Height = 6;
-            var line = new Grid(); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            sidebarModels.Content = null; line.Children.Add(modelsLine); Grid.SetColumn(dot, 1); line.Children.Add(dot);
-            sidebarModels.Content = line; sidebarModels.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            AutomationProperties.SetName(sidebarModels, "Models, a runtime update is available");
-        }
+        sidebarModels = SidebarRow("Models", "", () => Navigate("Models"));
+        // A newer llama.cpp is ready to install: a 6 px dot at the right end of the Models row (board 5 B).
+        sidebarModelsDot = new Ellipse { Style = Token("MasonDotAccent"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 2, 0) };
+        sidebarModelsDot.Width = sidebarModelsDot.Height = 6;
+        var modelsLine = (FrameworkElement)sidebarModels.Content; sidebarModels.Content = null;
+        var line = new Grid(); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        line.Children.Add(modelsLine); Grid.SetColumn(sidebarModelsDot, 1); line.Children.Add(sidebarModelsDot);
+        sidebarModels.Content = line; sidebarModels.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         top.Children.Add(sidebarModels);
         grid.Children.Add(top);
 
-        sidebarGroups = new StackPanel { Spacing = 0 }; // a fresh list each time: the old one stays with the old sidebar
-        FillSessionGroups();
-        FillChatGroup();
-        var scroll = new ScrollViewer { Content = sidebarGroups, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Margin = new Thickness(0, 0, -4, 0), Padding = new Thickness(0, 0, 4, 0) };
+        var groups = new StackPanel { Spacing = 0 };
+        var scroll = new ScrollViewer { Content = groups, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Margin = new Thickness(0, 0, -4, 0), Padding = new Thickness(0, 0, 4, 0) };
         Grid.SetRow(scroll, 1); grid.Children.Add(scroll);
+        sidebarGroups = new(groups, scroll);
 
         var bottom = new StackPanel { Spacing = 2, Padding = new Thickness(0, 6, 0, 0) };
-        // UpdateCard hands back the same card each time: take it from the previous sidebar first. Its Parent reads null once
-        // the old sidebar has left the window, so the old host is remembered rather than asked for.
-        var updateCard = UpdateCard();
-        updateCardHost?.Children.Remove(updateCard);
-        if (updateCard.Parent is Panel previousHost) previousHost.Children.Remove(updateCard);
-        bottom.Children.Add(updateCard); updateCardHost = bottom;
+        bottom.Children.Add(UpdateCard());
         bottom.Children.Add(SidebarRow("Add project", "", () => _ = addCodeProject?.Invoke()));
-        sidebarSettings = SidebarRow("Settings", "", () => Navigate("Settings"), currentRoute == "Settings");
+        sidebarSettings = SidebarRow("Settings", "", () => Navigate("Settings"));
         var fold = new Button { Content = Glyph("", 14), Style = Token("MasonIconSquare") };
         fold.Click += (_, _) => ToggleSidebar();
         ToolTipService.SetToolTip(fold, "Fold the sidebar (Ctrl+B)"); AutomationProperties.SetName(fold, "Fold the sidebar");
@@ -196,7 +210,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>One caps label per project, then its sessions, newest first. Eight show; the rest behind "Show N more".</summary>
-    void FillSessionGroups()
+    void FillSessionGroups(List<KeptRow> rows)
     {
         if (codeStore is not { } store) return;
         var current = currentRoute == "Code" ? currentCodeSession?.Invoke() : null;
@@ -206,107 +220,119 @@ public sealed partial class MainWindow
             .OrderByDescending(g => g.Sessions.FirstOrDefault()?.Updated ?? DateTimeOffset.MinValue).ToArray();
         foreach (var (project, sessions) in projects)
         {
-            var label = new TextBlock { Text = ProjectLabel(project, store.Projects).ToUpperInvariant(), Style = Token("MasonGroupLabel") };
-            ToolTipService.SetToolTip(label, project.Workspace);
-            var add = new Button { Content = Glyph("", 12), Style = Token("MasonIconSquare"), Width = 22, Height = 22, Margin = new Thickness(0, 10, 4, 0), Opacity = 0 };
-            add.Click += (_, _) => newCodeSession?.Invoke(project);
-            ToolTipService.SetToolTip(add, "New session in " + project.Name); AutomationProperties.SetName(add, "New session in " + project.Name);
-            var head = new Grid { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
-            head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            head.Children.Add(label); Grid.SetColumn(add, 1); head.Children.Add(add);
-            head.PointerEntered += (_, _) => add.Opacity = 1; head.PointerExited += (_, _) => add.Opacity = 0;
-            add.GotFocus += (_, _) => add.Opacity = 1; add.LostFocus += (_, _) => add.Opacity = 0;
-            var menu = Fluent.Acrylic(new MenuFlyout());
-            var newItem = new MenuFlyoutItem { Text = "New session", Icon = new FontIcon { Glyph = "" } }; newItem.Click += (_, _) => newCodeSession?.Invoke(project);
-            var removeItem = new MenuFlyoutItem { Text = "Remove project from Mason…", Icon = new FontIcon { Glyph = "" } };
-            removeItem.Click += async (_, _) => { if (removeCodeProject != null) await removeCodeProject(project); };
-            menu.Items.Add(newItem); menu.Items.Add(removeItem);
-            head.ContextFlyout = menu;
-            sidebarGroups.Children.Add(head);
+            string label = ProjectLabel(project, store.Projects).ToUpperInvariant();
+            rows.Add(new("project " + project.Id, label + "\n" + project.Workspace, () =>
+            {
+                var name = new TextBlock { Text = label, Style = Token("MasonGroupLabel") };
+                ToolTipService.SetToolTip(name, project.Workspace);
+                var add = new Button { Content = Glyph("", 12), Style = Token("MasonIconSquare"), Width = 22, Height = 22, Margin = new Thickness(0, 10, 4, 0), Opacity = 0 };
+                add.Click += (_, _) => newCodeSession?.Invoke(project);
+                ToolTipService.SetToolTip(add, "New session in " + project.Name); AutomationProperties.SetName(add, "New session in " + project.Name);
+                var head = new Grid { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+                head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                head.Children.Add(name); Grid.SetColumn(add, 1); head.Children.Add(add);
+                head.PointerEntered += (_, _) => add.Opacity = 1; head.PointerExited += (_, _) => add.Opacity = 0;
+                add.GotFocus += (_, _) => add.Opacity = 1; add.LostFocus += (_, _) => add.Opacity = 0;
+                var menu = Fluent.Acrylic(new MenuFlyout());
+                var newItem = new MenuFlyoutItem { Text = "New session", Icon = new FontIcon { Glyph = "" } }; newItem.Click += (_, _) => newCodeSession?.Invoke(project);
+                var removeItem = new MenuFlyoutItem { Text = "Remove project from Mason…", Icon = new FontIcon { Glyph = "" } };
+                removeItem.Click += async (_, _) => { if (removeCodeProject != null) await removeCodeProject(project); };
+                menu.Items.Add(newItem); menu.Items.Add(removeItem);
+                head.ContextFlyout = menu;
+                return head;
+            }));
             bool all = sidebarShowAll.Contains(project.Id);
             foreach (var session in all ? sessions : sessions.Take(8))
-                sidebarGroups.Children.Add(SessionRow(store, session, session.Id == current?.Id));
+                rows.Add(SessionRow(store, session, session.Id == current?.Id));
             if (sessions.Length == 0)
-                sidebarGroups.Children.Add(SidebarRow("Start a session", null, () => newCodeSession?.Invoke(project)));
+                rows.Add(new("start " + project.Id, "", () => SidebarRow("Start a session", null, () => newCodeSession?.Invoke(project))));
             if (sessions.Length > 8)
-            {
-                var more = SidebarRow(all ? "Show fewer" : "Show " + (sessions.Length - 8) + " more", null, () => { if (!sidebarShowAll.Remove(project.Id)) sidebarShowAll.Add(project.Id); RenderSidebar(); });
-                ((TextBlock)more.Content).Style = Token("MasonCaptionTertiary");
-                sidebarGroups.Children.Add(more);
-            }
+                rows.Add(MoreRow("more " + project.Id, all ? "Show fewer" : "Show " + (sessions.Length - 8) + " more", () => { if (!sidebarShowAll.Remove(project.Id)) sidebarShowAll.Add(project.Id); RenderSidebar(); }));
         }
         // A file that can't be read is left out of the lists above and named under them (review-fixes.md §25).
         foreach (var line in store.Unreadable)
         {
             var file = store.UnreadableFiles.First(f => line.Contains(System.IO.Path.GetFileName(f)));
-            var note = SidebarRow(line, null, () => { try { ShowInFolder(file); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { } }, name: line + ". Shows the file in its folder.");
-            var words = (TextBlock)note.Content; words.Style = Token("MasonCaptionTertiary"); words.TextWrapping = TextWrapping.Wrap; words.TextTrimming = TextTrimming.None;
-            note.Height = double.NaN; note.Padding = new Thickness(note.Padding.Left, 6, note.Padding.Right, 6);
-            ToolTipService.SetToolTip(note, file);
-            sidebarGroups.Children.Add(note);
+            rows.Add(new("unreadable " + line, file, () =>
+            {
+                var note = SidebarRow(line, null, () => { try { ShowInFolder(file); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { } }, name: line + ". Shows the file in its folder.");
+                var words = (TextBlock)note.Content; words.Style = Token("MasonCaptionTertiary"); words.TextWrapping = TextWrapping.Wrap; words.TextTrimming = TextTrimming.None;
+                note.Height = double.NaN; note.Padding = new Thickness(note.Padding.Left, 6, note.Padding.Right, 6);
+                ToolTipService.SetToolTip(note, file);
+                return note;
+            }));
         }
     }
 
     /// <summary>A 30 px session row: the title, and a dot when its run left changes nobody has kept or undone yet.</summary>
-    Button SessionRow(CodeStore store, CodeSessionSummary session, bool selected)
+    KeptRow SessionRow(CodeStore store, CodeSessionSummary session, bool selected)
     {
-        var title = new TextBlock { Text = session.Title, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        var line = new Grid { ColumnSpacing = 8 };
-        line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        line.Children.Add(title);
-        bool running = session.Running;
+        bool running = session.Running, asks = codeAsks?.Invoke(session.Id) == true;
         // Keep automatically has no review step, so it never leaves a dot.
         bool review = !running && session.Review;
-        string? meaning = null;
-        bool asks = codeAsks?.Invoke(session.Id) == true;
-        if (running && !asks) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
-        // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot, and one whose
-        // run waits for an answer shows it instead of the ring.
-        else if (asks || session.Ask != null)
+        return new("session " + session.Id, $"{session.Title}\n{running} {asks} {session.Ask} {review} {selected}", () =>
         {
-            var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Needs you", Style = Token("MasonAsksPillText") } };
-            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = asks ? "waiting for your answer" : session.Ask == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
-        }
-        else if (review)
-        {
-            var dot = new Ellipse { Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center, Style = Token(selected ? "MasonDotAccent" : "MasonDotNeutral") };
-            dot.Width = dot.Height = 6; Grid.SetColumn(dot, 1); line.Children.Add(dot); meaning = "changes to review";
-        }
-        var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow") };
-        row.Click += (_, _) => { if (store.Find(session.Id) is { } full) openCodeSession?.Invoke(full); else RefreshSidebar(); };
-        AutomationProperties.SetName(row, session.Title + (meaning != null ? ", " + meaning : "") + (selected ? ", current" : ""));
-        ToolTipService.SetToolTip(row, session.Title);
-        var menu = Fluent.Acrylic(new MenuFlyout());
-        var rename = new MenuFlyoutItem { Text = "Rename…", Icon = new FontIcon { Glyph = "" } }; rename.Click += async (_, _) => { if (renameCodeSession != null && store.Find(session.Id) is { } full) await renameCodeSession(full); };
-        var delete = new MenuFlyoutItem { Text = "Delete session…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteCodeSession != null && store.Find(session.Id) is { } full) await deleteCodeSession(full); };
-        menu.Items.Add(rename); menu.Items.Add(delete);
-        row.ContextFlyout = menu;
-        return row;
+            var title = new TextBlock { Text = session.Title, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+            var line = new Grid { ColumnSpacing = 8 };
+            line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            line.Children.Add(title);
+            string? meaning = null;
+            if (running && !asks) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
+            // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot, and one whose
+            // run waits for an answer shows it instead of the ring.
+            else if (asks || session.Ask != null)
+            {
+                var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Needs you", Style = Token("MasonAsksPillText") } };
+                Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = asks ? "waiting for your answer" : session.Ask == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
+            }
+            else if (review)
+            {
+                var dot = new Ellipse { Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center, Style = Token(selected ? "MasonDotAccent" : "MasonDotNeutral") };
+                dot.Width = dot.Height = 6; Grid.SetColumn(dot, 1); line.Children.Add(dot); meaning = "changes to review";
+            }
+            var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow") };
+            row.Click += (_, _) => { if (store.Find(session.Id) is { } full) openCodeSession?.Invoke(full); else RefreshSidebar(); };
+            AutomationProperties.SetName(row, session.Title + (meaning != null ? ", " + meaning : "") + (selected ? ", current" : ""));
+            ToolTipService.SetToolTip(row, session.Title);
+            var menu = Fluent.Acrylic(new MenuFlyout());
+            var rename = new MenuFlyoutItem { Text = "Rename…", Icon = new FontIcon { Glyph = "" } }; rename.Click += async (_, _) => { if (renameCodeSession != null && store.Find(session.Id) is { } full) await renameCodeSession(full); };
+            var delete = new MenuFlyoutItem { Text = "Delete session…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteCodeSession != null && store.Find(session.Id) is { } full) await deleteCodeSession(full); };
+            menu.Items.Add(rename); menu.Items.Add(delete);
+            row.ContextFlyout = menu;
+            return row;
+        });
     }
 
-    /// <summary>Chats live in the sidebar too: New chat, then the latest conversations.</summary>
-    void FillChatGroup()
+    /// <summary>"Show 3 more" and "Show fewer" under a list.</summary>
+    static KeptRow MoreRow(string key, string text, Action click) => new(key, text, () =>
     {
-        sidebarGroups.Children.Add(new TextBlock { Text = "CHATS", Style = Token("MasonGroupLabel") });
-        sidebarGroups.Children.Add(SidebarRow("New chat", "", () => { Navigate("Chat"); newNativeChat?.Invoke(); }));
+        var more = SidebarRow(text, null, click);
+        ((TextBlock)more.Content).Style = Token("MasonCaptionTertiary");
+        return more;
+    });
+
+    /// <summary>Chats live in the sidebar too: New chat, then the latest conversations.</summary>
+    void FillChatGroup(List<KeptRow> rows)
+    {
+        rows.Add(new("chats", "", () => new TextBlock { Text = "CHATS", Style = Token("MasonGroupLabel") }));
+        rows.Add(new("new chat", "", () => SidebarRow("New chat", "", () => { Navigate("Chat"); newNativeChat?.Invoke(); })));
         if (nativeChatLibrary is not { } chats) return;
         var current = currentRoute == "Chat" ? currentChat?.Invoke() : null;
         var all = chats.State.Conversations.OrderByDescending(c => c.Updated).ToArray();
         foreach (var chat in sidebarAllChats ? all : all.Take(6))
         {
             var chosen = chat;
-            var row = SidebarRow(chat.Title, null, () => openChatConversation?.Invoke(chosen), chat == current);
-            var menu = Fluent.Acrylic(new MenuFlyout());
-            var delete = new MenuFlyoutItem { Text = "Delete chat…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteChatConversation != null) await deleteChatConversation(chosen); };
-            menu.Items.Add(delete); row.ContextFlyout = menu;
-            sidebarGroups.Children.Add(row);
+            rows.Add(new("chat " + chat.Id, chat.Title + "\n" + (chat == current), () =>
+            {
+                var row = SidebarRow(chat.Title, null, () => openChatConversation?.Invoke(chosen), chat == current);
+                var menu = Fluent.Acrylic(new MenuFlyout());
+                var delete = new MenuFlyoutItem { Text = "Delete chat…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteChatConversation != null) await deleteChatConversation(chosen); };
+                menu.Items.Add(delete); row.ContextFlyout = menu;
+                return row;
+            }));
         }
         if (all.Length > 6)
-        {
-            var more = SidebarRow(sidebarAllChats ? "Show fewer" : "Show " + (all.Length - 6) + " more", null, () => { sidebarAllChats = !sidebarAllChats; RenderSidebar(); });
-            ((TextBlock)more.Content).Style = Token("MasonCaptionTertiary");
-            sidebarGroups.Children.Add(more);
-        }
+            rows.Add(MoreRow("more chats", sidebarAllChats ? "Show fewer" : "Show " + (all.Length - 6) + " more", () => { sidebarAllChats = !sidebarAllChats; RenderSidebar(); }));
     }
 
     // ── Search palette (Ctrl+K) ───────────────────────────────────────────────────────────────────────

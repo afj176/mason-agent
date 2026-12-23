@@ -2395,7 +2395,8 @@ public sealed partial class MainWindow
                 var frame = written.FirstOrDefault(p => designPanel.State?.Drawing.ContainsKey(p) == true) ?? written[0];
                 var owner = session.HelperParent ?? session;
                 int request = owner.Turns.Count(t => t.Role == "user");
-                if (CodeDesign.Live(owner.Id).OpenForDrawing(request) && panelMode != "design") OpenPanel("design");
+                // A review comment being typed is not covered: the tab opens once it is done.
+                if (!(panelMode == "changes" && changesPanel.Commenting()) && CodeDesign.Live(owner.Id).OpenForDrawing(request) && panelMode != "design") OpenPanel("design");
                 // Parity: one frame written alone is focused; while a run draws several, the canvas shows all of them.
                 var requestFrames = (owner.Turns.LastOrDefault(t => t.Role == "user")?.Edits.Select(e => CodeDesign.Normalize(e.Path)) ?? [])
                     .Concat(designPanel.State?.Drawing.Keys ?? []).Where(p => CodeDesign.IsFrame(p, folder)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
