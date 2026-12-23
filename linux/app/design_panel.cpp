@@ -4,6 +4,7 @@
 #include "window.hpp"
 
 #include "browser.hpp"
+#include "loopback_gate.hpp"
 #include "design.hpp"
 #include "numbers.hpp"
 #include "visuals.hpp"
@@ -20,8 +21,6 @@
 namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
-GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr);
-
 /// A frame's web view at its true size, shown scaled. WebKit's own zoom keeps text above a smallest size (about 9px
 /// on screen), so a 16px button read 27px at a third of the size; laid out at the frame's width and scaled by GTK,
 /// the page renders and reads exactly as the frame is at any zoom, media queries included. Input is scaled too.
@@ -1131,7 +1130,7 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     const std::string cut = design::partial_frame(partial);
     if (!tile.pages) {
         if (!cut.empty() && cut != tile.loaded) {
-            webkit_web_view_load_html(web, cut.c_str(), nullptr);
+            show_html(tile.view, cut);
             tile.loaded = cut;
         }
         return;
@@ -1143,7 +1142,7 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     if (shown) webkit_web_view_evaluate_javascript(web, kSaveScroll, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!partial.empty()) {
         // A long write streams: the part written so far, with the frame's own address for its links.
-        if (!cut.empty() && cut != tile.loaded) webkit_web_view_load_html(web, cut.c_str(), address.c_str());
+        if (!cut.empty() && cut != tile.loaded) show_html(tile.view, cut, address);
         tile.loaded = cut.empty() ? tile.loaded : cut;
         return;
     }
@@ -1151,14 +1150,14 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     if (design_history_ && !design_version_.empty() && tile.path == design_focus_ && !design_version_before_) {
         try {
             const std::string text = design::version_text(Workspace(session->workspace).root(), tile.path, design_version_);
-            webkit_web_view_load_html(web, text.c_str(), address.c_str());
+            show_html(tile.view, text, address);
             tile.loaded = "version";
             return;
         } catch (const std::exception&) {
         }
     }
-    if (tile.loaded == "file" && shown) webkit_web_view_reload(web);
-    else webkit_web_view_load_uri(web, address.c_str());
+    if (tile.loaded == "file" && shown) reload_page(tile.view);
+    else show_address(tile.view, address);
     tile.loaded = "file";
 #else
     // No built-in web view: the frame is drawn by the browser into a picture.

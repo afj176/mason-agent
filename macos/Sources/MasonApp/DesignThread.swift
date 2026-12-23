@@ -188,21 +188,26 @@ struct InlineSVG: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        // Its own policy keeps the picture from loading anything, so it needn't wait for the gate. That holds what comes of
+        // a click on a link in it.
+        _ = LoopbackGate(configuration)
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         let view = WKWebView(frame: .zero, configuration: configuration)
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak view] rules, _ in
-            if let rules { view?.configuration.userContentController.add(rules) }
-        }
+        view.navigationDelegate = context.coordinator
         return view
     }
 
-    /// The page last drawn, so a redraw happens only when the picture grew.
-    final class Coordinator { var shown = "" }
+    /// Remembers the page last drawn, so a redraw happens only when the picture grew, and lets the picture lead nowhere.
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var shown = ""
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(navigationAction.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
+        }
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func updateNSView(_ view: WKWebView, context: Context) {
-        let page = "<!doctype html><style>html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#fff}svg{max-width:100%;max-height:100%}</style>" + svg
+        let page = DesignInline.page(svg)
         guard context.coordinator.shown != page else { return }
         context.coordinator.shown = page
         view.loadHTMLString(page, baseURL: nil)

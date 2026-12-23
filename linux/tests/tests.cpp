@@ -2163,7 +2163,6 @@ static void test_extra_tools() {
             shell::run("python3 ask.py " + shell::quote(relay->socket_path().string()) + " registry.npmjs.org", workspace, false, 40);
             CHECK(asked == std::vector<std::string>{"registry.npmjs.org.evil.example"});  // the always-allowed host was not asked about
         }
-        CHECK(json::parse(preview::kLoopbackOnly, nullptr, false).is_array());
     }
 
     // A chat carries its reasoning level, output limit and pinned reference.
@@ -10488,6 +10487,7 @@ static void test_small_model_harness() {
 #include "session_list_tests.inc"
 #include "rules_in_runs_tests.inc"
 #include "visible_tests.inc"
+#include "page_rules_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10545,6 +10545,7 @@ int main(int argc, char** argv) {
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},
         {"restart after an update", test_restart_after_update},
+        {"pages of the project load only from this computer", test_page_rules},
         {"changes during a run", test_changes_during_a_run},
         {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},

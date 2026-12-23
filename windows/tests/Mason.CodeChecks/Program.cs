@@ -61,6 +61,7 @@ if(args.Length==2 && args[0]=="--computer-focus-checks"){int count=0;await Compu
 if(args.Length==2 && args[0]=="--computer-use-checks"){int count=0;await ComputerUseChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" computer use checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-checks"){int count=0;await DesignChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" design checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-live-checks"){int count=0,failed=0;await DesignLiveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else{failed++;Environment.ExitCode=1;}});Console.WriteLine(count+" design live checks passed"+(failed>0?", "+failed+" failed.":"."));return;}
+if(args.Length==2 && args[0]=="--web-view-checks"){int count=0;await WebViewChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" web view checks passed.");return;}
 if(args.Length==2 && args[0]=="--run-fixes-checks"){int count=0;await RunFixesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run fixes checks passed.");return;}
 if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOffReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" cut-off reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
@@ -371,6 +372,7 @@ try
     await ClosingChecks.Run(Check);
     CrashLogChecks.Run(root, Check);
     await DesignLiveChecks.Run(root,Check);
+    await WebViewChecks.Run(root,Check);
     await ComputerUseChecks.Run(root,Check);
     await ComputerUseChecks.Focus(root,Check);
     await HarnessParityModelChecks.Run(root,Check);

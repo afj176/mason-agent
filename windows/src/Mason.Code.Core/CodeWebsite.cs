@@ -13,6 +13,15 @@ public sealed class CodeWebsite(CodeWorkspace workspace)
         [".svg"]="image/svg+xml",[".ico"]="image/x-icon",[".avif"]="image/avif",[".woff"]="font/woff",[".woff2"]="font/woff2",
         [".ttf"]="font/ttf",[".otf"]="font/otf"
     };
+    /// <summary>How the app starts the browser of its web views, so that a page shown in Mason reaches only this computer.
+    /// Mason answers what a page asks for, but a page has ways out that don't ask: a name looked up or a connection opened
+    /// ahead of time, a web socket, a call between browsers. A name alone can carry something away. So the browser looks up
+    /// no other computer's name, and what is meant for one goes to a proxy that doesn't exist.</summary>
+    public static readonly string[] BrowserArguments=[
+        "--proxy-server=http://discard.invalid:9","--proxy-bypass-list=<-loopback>;localhost;127.0.0.0/8;[::1]",
+        // "?" stands for one character, so no name of another computer ends like this.
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.?.?.? , EXCLUDE ::1",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"];
     public static bool IsPage(string path)=>Path.GetExtension(path).ToLowerInvariant() is ".html" or ".htm";
     public string? StartPage(string? selected=null)
     {

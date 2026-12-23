@@ -288,16 +288,14 @@ struct FileReader: View {
 final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var problem = ""
     let view: WKWebView
+    private let gate: LoopbackGate
     private var pages: PagePreview?
 
     override init() {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        gate = LoopbackGate(configuration)
         view = WKWebView(frame: .zero, configuration: configuration)
         super.init()
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
-            if let rules { self?.view.configuration.userContentController.add(rules) }
-        }
         view.navigationDelegate = self
     }
 
@@ -308,7 +306,7 @@ final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
             let served = try pages ?? PagePreview(workspace: folder)
             pages = served
             guard let url = URL(string: served.address(of: path)) else { problem = "\(path) could not be shown."; return }
-            view.load(URLRequest(url: url))
+            gate.load { [view] in _ = view.load(URLRequest(url: url)) }
         } catch {
             problem = "The project's pages could not be served."
         }
@@ -318,7 +316,7 @@ final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
 
     func stop() {
         view.stopLoading()
-        view.loadHTMLString("", baseURL: nil)
+        gate.load { [view] in _ = view.loadHTMLString("", baseURL: nil) }
         pages?.stop(); pages = nil
     }
 
@@ -336,6 +334,8 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
     @Published var serving = false
     @Published var busy = false
     let view: WKWebView
+    /// A page here may load only from this computer: its own requests to other hosts are blocked too.
+    private let gate: LoopbackGate
     /// The project page shown, or empty when a server's address is shown.
     var page = ""
     private var pages: PagePreview?
@@ -344,14 +344,10 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
 
     override init() {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.addUserScript(WKUserScript(source: SitePreview.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        gate = LoopbackGate(configuration)
         view = WKWebView(frame: .zero, configuration: configuration)
         super.init()
-        // A page here may load only from this computer: its own requests to other hosts are blocked too.
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
-            if let rules { self?.view.configuration.userContentController.add(rules) }
-        }
         configuration.userContentController.add(self, name: "mason")
         view.navigationDelegate = self
     }
@@ -382,14 +378,14 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
             guard let url = URL(string: text), WebsiteState.loopback(url) else { note = "The Website panel shows this project's pages and servers on this computer (127.0.0.1 or localhost), not the web."; return }
             page = ""
             note = "Showing \(text)."
-            view.load(URLRequest(url: url))
+            gate.load { [view] in _ = view.load(URLRequest(url: url)) }
             return
         }
         guard let folder = try? Workspace(path: root), folder.exists(text), ["html", "htm"].contains((text as NSString).pathExtension.lowercased()),
               let pages, let url = URL(string: pages.address(of: text)) else { note = "\(text) is not an HTML page in this project."; return }
         page = text
         note = "Showing \(text)."
-        view.load(URLRequest(url: url))
+        gate.load { [view] in _ = view.load(URLRequest(url: url)) }
     }
 
     func togglePick() {

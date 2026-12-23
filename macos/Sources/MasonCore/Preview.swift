@@ -85,9 +85,20 @@ public enum SitePreview {
         })();
         """#
 
-    /// Content rules for the Website panel's web view: nothing is loaded from anywhere but this computer.
+    /// Content rules for the web views that show the project's pages: nothing is loaded from anywhere but this computer.
+    /// WebKit takes only a small part of regular expressions here and refuses the whole list otherwise: no `|`, and `$`
+    /// only at the very end. So every address has a rule of its own.
     public static let loopbackOnly = #"""
-        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^(about|data|blob):"},"action":{"type":"ignore-previous-rules"}}]
+        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+        {"trigger":{"url-filter":"^https?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^https?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^https?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}]
         """#
 
     /// Run in the page when the user chooses to pick an element.

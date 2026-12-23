@@ -4,12 +4,19 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
+using Windows.Foundation;
 using Windows.System;
 
 namespace Mason;
 
 public sealed partial class MainWindow
 {
+    /// <summary>The browser of one of the app's web views, with its data in this folder of Mason's own. Views with the same
+    /// folder share it. It reaches only this computer (<see cref="CodeWebsite.BrowserArguments"/>).</summary>
+    static IAsyncOperation<CoreWebView2Environment> LocalBrowser(params string[] folder)=>
+        CoreWebView2Environment.CreateWithOptionsAsync(null,Path.Combine([Store.Root,..folder]),
+            new(){AdditionalBrowserArguments=string.Join(' ',CodeWebsite.BrowserArguments.Select(a=>a.Contains(' ')?$"\"{a}\"":a))});
+
     // bare: a file tab's Preview shows only the page (and any problem), as on macOS and Linux; the browser bar and
     // element picking belong to the Website tab.
     void BuildCodeBrowser(CodeViewerEntry entry,ContentControl host,CodeTab tab,CodeWorkspace workspace,Action save,Action<string,string> open, CodeSession owner, Action<CodeSession,DeveloperEvidence>? attach, bool bare=false)
@@ -76,8 +83,7 @@ public sealed partial class MainWindow
             if(started || token.IsCancellationRequested)return;
             started=true;
             try{
-                string folder=Path.Combine(Store.Root,"code-webview",site.Origin.Host);
-                var env=await CoreWebView2Environment.CreateWithOptionsAsync(null,folder,null);
+                var env=await LocalBrowser("code-webview",site.Origin.Host);
                 if(token.IsCancellationRequested)return;
                 await view.EnsureCoreWebView2Async(env);
                 if(token.IsCancellationRequested)return;

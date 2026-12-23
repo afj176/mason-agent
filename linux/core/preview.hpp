@@ -16,8 +16,12 @@ namespace preview {
 /// warnings, and waits to be armed; once armed, the next click picks an element instead of using it, and the pick is
 /// posted to the app as JSON through the message handler named "mason".
 extern const char* const kScript;
-/// Content rules for the Website panel's web view: nothing is loaded from anywhere but this computer.
+/// Content rules for the web views that show the project's pages: nothing is loaded from anywhere but this computer.
+/// WebKit takes only a small part of regular expressions here and refuses the whole list otherwise: no `|`, and `$` only
+/// at the very end. So every address has a rule of its own.
 extern const char* const kLoopbackOnly;
+/// True for an address on this computer, which is all these views go to.
+bool loopback(const std::string& address);
 /// Run in the page when the user chooses to pick an element.
 extern const char* const kArm;
 extern const char* const kDisarm;

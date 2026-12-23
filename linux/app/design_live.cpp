@@ -5,6 +5,7 @@
 #include "window.hpp"
 
 #include "browser.hpp"
+#include "loopback_gate.hpp"
 #include "computer.hpp"
 #include "design.hpp"
 #include "theme.hpp"
@@ -25,7 +26,6 @@
 namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
-GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr);
 GtkWidget* scaled_frame_view(GtkWidget* view, int width, int height, double scale);
 void set_frame_scale(GtkWidget* view, int width, int height, double scale);
 #endif
@@ -449,7 +449,6 @@ void MainWindow::refresh_design_thumbs() {
     if (!design_play_pages_ && fs::is_directory(fs::path(root) / snapshot->folder, failure)) design_play_pages_ = std::make_shared<browser::PageServer>(Workspace((fs::path(root) / snapshot->folder).string()));
     for (DesignThumb& thumb : design_thumbs_) {
         if (!thumb.view) continue;
-        WebKitWebView* web = WEBKIT_WEB_VIEW(thumb.view);
         const auto partial = drawing.find(thumb.path);
         const design::Frame* on_disk = snapshot->find(thumb.path);
         const design::Frame sized = on_disk ? *on_disk : partial != drawing.end() ? design::drawing_frame(thumb.path, partial->second) : design::Frame{};
@@ -465,11 +464,11 @@ void MainWindow::refresh_design_thumbs() {
         if (partial != drawing.end()) {
             const std::string cut = design::partial_frame(partial->second);
             if (cut.empty() || cut == thumb.loaded) continue;
-            webkit_web_view_load_html(web, cut.c_str(), base.empty() ? nullptr : base.c_str());
+            show_html(thumb.view, cut, base);
             thumb.loaded = cut;
         } else if (on_disk && thumb.loaded != "file:" + on_disk->size() + std::to_string(snapshot->frames.size())) {
             if (base.empty()) continue;
-            webkit_web_view_load_uri(web, base.c_str());
+            show_address(thumb.view, base);
             thumb.loaded = "file:" + on_disk->size() + std::to_string(snapshot->frames.size());
         }
     }
@@ -1372,7 +1371,7 @@ Gtk::Widget* MainWindow::design_history_strip(const design::Frame& frame) {
                 const std::string text = design::version_text(root, frame.path, version.file);
                 const std::string inside_path = frame.path.substr(std::min(frame.path.size(), design::folder_of(session->workspace).size() + 1));
                 const std::string base = design_play_pages_ ? design_play_pages_->address_of(inside_path) : "";
-                webkit_web_view_load_html(WEBKIT_WEB_VIEW(view), text.c_str(), base.empty() ? nullptr : base.c_str());
+                show_html(view, text, base);
             } catch (const std::exception&) {
             }
             auto* clip = Gtk::make_managed<Gtk::ScrolledWindow>();
@@ -1940,7 +1939,7 @@ void MainWindow::build_play_view() {
     }), nullptr);
     if (design_play_pages_) {
         const std::string inside = design_play_trail_.back().substr(std::min(design_play_trail_.back().size(), snapshot->folder.size() + 1));
-        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), design_play_pages_->address_of(inside).c_str());
+        show_address(view, design_play_pages_->address_of(inside));
     }
     auto* clip = Gtk::make_managed<Gtk::ScrolledWindow>();
     clip->set_policy(Gtk::PolicyType::EXTERNAL, Gtk::PolicyType::EXTERNAL);

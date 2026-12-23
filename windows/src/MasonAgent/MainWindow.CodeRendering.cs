@@ -86,11 +86,14 @@ public sealed partial class MainWindow
         {
             if (svgPainter == null)
             {
-                svgPainter = new WebView2 { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false, IsTabStop = false, DefaultBackgroundColor = Microsoft.UI.Colors.Transparent };
+                svgPainter = new WebView2 { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false, IsTabStop = false, DefaultBackgroundColor = Microsoft.UI.Colors.Transparent,
+                    // The browser draws all the same, but the page itself is never seen: the title bar above it is see-through.
+                    Opacity = 0 };
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(svgPainter, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
                 Grid.SetRowSpan(svgPainter, 100); Grid.SetColumnSpan(svgPainter, 100);
-                root.Children.Insert(0, svgPainter); // under everything else, so it is never seen
-                await svgPainter.EnsureCoreWebView2Async();
+                // Last, because a screen reader finds nothing of what comes after it.
+                root.Children.Add(svgPainter);
+                await svgPainter.EnsureCoreWebView2Async(await LocalBrowser("reply-webview"));
                 var settings = svgPainter.CoreWebView2.Settings;
                 settings.IsScriptEnabled = false; settings.AreDefaultContextMenusEnabled = false; settings.AreDevToolsEnabled = false; settings.IsWebMessageEnabled = false;
                 svgPainter.CoreWebView2.NavigationStarting += (_, e) => { if (!e.Uri.StartsWith("data:", StringComparison.Ordinal) && e.Uri != "about:blank") e.Cancel = true; };

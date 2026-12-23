@@ -70,7 +70,11 @@ endif
 
 # The tests read the cases every platform shares (shared/tests) from the source tree.
 shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() / '..' / 'shared') + '"'
-tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep, cpp_args: shared_source_define)
+# Where the app shows pages in a web view, WebKit itself reads the rules they load by (tests/page_rules_webkit.cpp).
+rules_webkit = get_option('app') ? dependency('webkitgtk-6.0', required: false) : dependency('', required: false)
+rules_sources = rules_webkit.found() ? files('tests/page_rules_webkit.cpp') : []
+rules_args = rules_webkit.found() ? ['-DMASON_HAVE_WEBKIT'] : []
+tests = executable('mason-tests', files('tests/tests.cpp'), rules_sources, dependencies: [core_dep, rules_webkit], cpp_args: [shared_source_define] + rules_args)
 # A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
 # tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.
 test('engine', tests, timeout: 900, env: ['MASON_BROWSER_SECONDS=120'])
@@ -87,6 +91,13 @@ if get_option('app')
   gnome = import('gnome')
   app_resources = gnome.compile_resources('mason-resources', 'app/mason.gresource.xml', source_dir: ['packaging', '../windows/src/MasonAgent/Assets'])
   app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_panels.cpp', 'app/models_files.cpp', 'app/models_engine.cpp', 'app/model_menu.cpp', 'app/discover_state.cpp', 'app/discover_page.cpp', 'app/discover_model.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/controller_messages.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/access_tools.cpp', 'app/changes_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp', 'app/design_panel.cpp', 'app/design_canvas.cpp', 'app/design_look.cpp', 'app/design_live.cpp', 'app/live_view.cpp', 'app/rich_view.cpp', 'app/rule_widgets.cpp', 'app/steps_view.cpp', 'app/thread_actions.cpp', 'app/asks_panel.cpp', 'app/files_panel.cpp', 'app/computer_ui.cpp')
+  app_sources += files('app/loopback_gate.cpp')
+  # Follows links in that view on a screen (tests/page_links_webkit.cpp); without one the test is skipped.
+  if webkit.found()
+    page_links = executable('mason-page-links', files('tests/page_links_webkit.cpp', 'app/loopback_gate.cpp'), dependencies: [core_dep, webkit], include_directories: include_directories('app'), cpp_args: app_args)
+    test('links in project pages', page_links, timeout: 180)
+  endif
+  app_sources += files('app/trust_question.cpp')
   # A small GTK window for the computer-use end-to-end check (tests/computer-fixture.c); never installed.
   if add_languages('c', required: false, native: false)
     executable('mason-computer-fixture', files('tests/computer-fixture.c'), dependencies: dependency('gtk4'), install: false)

@@ -40,8 +40,7 @@ public sealed partial class MainWindow
     /// by <see cref="CodeDesignCanvas.Serve"/>), no new windows, downloads, permissions or external schemes.</summary>
     static async Task<Microsoft.Web.WebView2.Core.CoreWebView2> StartDesignView(WebView2 web, Func<string?> workspace)
     {
-        string folder = Path.Combine(Store.Root, "code-webview", CodeDesignCanvas.Domain);
-        var env = await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateWithOptionsAsync(null, folder, null);
+        var env = await LocalBrowser("code-webview", CodeDesignCanvas.Domain);
         await web.EnsureCoreWebView2Async(env);
         var core = web.CoreWebView2 ?? throw new InvalidOperationException("The WebView2 runtime did not initialize.");
         core.Settings.AreHostObjectsAllowed = false;

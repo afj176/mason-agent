@@ -186,7 +186,7 @@ public sealed partial class MainWindow
             if (started || token.IsCancellationRequested) return; started = true;
             try
             {
-                var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, System.IO.Path.Combine(Store.Root, "reply-webview"), null);
+                var env = await LocalBrowser("reply-webview");
                 if (token.IsCancellationRequested) return;
                 await view.EnsureCoreWebView2Async(env);
                 var core = view.CoreWebView2; if (core == null || token.IsCancellationRequested) return;

@@ -492,9 +492,11 @@ struct DiagramDrawing: View {
 struct PictureCard: View {
     @EnvironmentObject var model: AppModel
     let picture: ReplyPicture
+    /// Whether a picture on the web has been read and is shown.
+    @State private var read = false
 
     var url: URL? {
-        if picture.source.hasPrefix("http://") || picture.source.hasPrefix("https://") || picture.source.hasPrefix("file://") { return URL(string: picture.source) }
+        if picture.source.hasPrefix("file://") { return URL(string: picture.source) }
         if picture.source.hasPrefix("/") { return URL(fileURLWithPath: picture.source) }
         guard let root = model.session?.workspace, model.pane == .code else { return nil }
         return URL(fileURLWithPath: root).appendingPathComponent(picture.source)
@@ -502,23 +504,66 @@ struct PictureCard: View {
 
     var body: some View {
         BlockCard(label: picture.alt.isEmpty ? (picture.source as NSString).lastPathComponent : picture.alt, showing: model.isShowing(picture.source)) {
-            Button("Open") { model.openInPreview(PreviewItem(kind: .picture, title: picture.alt, source: picture.source, fromConversation: true)) }
+            if read || WebPictures.address(picture.source) == nil {
+                Button("Open") { model.openInPreview(PreviewItem(kind: .picture, title: picture.alt, source: picture.source, fromConversation: true)) }
+            }
         } content: {
-            PictureView(url: url).frame(maxWidth: 480, maxHeight: 360, alignment: .leading).padding(10)
+            Group {
+                if let address = WebPictures.address(picture.source) { WebPictureView(address: address, read: $read) } else { PictureView(url: url) }
+            }
+            .frame(maxWidth: 480, maxHeight: 360, alignment: .leading).padding(10)
         }
         .frame(maxWidth: 500, alignment: .leading)
     }
 }
 
-/// A picture from a file or the web, fitted.
+extension AppModel {
+    /// Which sites the pictures of the reply in view may be read from without asking.
+    var pictureSites: (String) -> Bool {
+        let home = dataHome
+        if pane == .chat { return { [chat] host in chat.map { WebPictures.allows(host, in: $0, home: home) } ?? false } }
+        return { [session] host in session.map { WebPictures.allows(host, in: $0, home: home) } ?? false }
+    }
+}
+
+/// A picture on the web: its address as a link, and the picture instead once Mason may read it and has.
+struct WebPictureView: View {
+    @EnvironmentObject var model: AppModel
+    let address: URL
+    @Binding var read: Bool
+    @State private var image: NSImage?
+    /// What was read already: the thread draws its rows again as they scroll by.
+    private static let seen = NSCache<NSURL, NSImage>()
+
+    var body: some View {
+        // A stack, not a Group: the task belongs to it, and does not start again when the picture takes the link's place.
+        ZStack(alignment: .topLeading) {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Link(address.absoluteString, destination: address)
+                    .font(.system(size: 12)).multilineTextAlignment(.leading).lineLimit(6)
+                    .help("Open it in your browser")
+            }
+        }
+        .task(id: address) {
+            image = Self.seen.object(forKey: address as NSURL)
+            if image == nil, let data = await WebPictures.read(address, allows: model.pictureSites), let made = NSImage(data: data), !Task.isCancelled {
+                Self.seen.setObject(made, forKey: address as NSURL)
+                image = made
+            }
+            read = image != nil
+        }
+    }
+}
+
+/// A picture from a file, fitted.
 struct PictureView: View {
     let url: URL?
 
     var body: some View {
         if let url, url.isFileURL, let image = NSImage(contentsOf: url) {
             Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-        } else if let url, !url.isFileURL {
-            AsyncImage(url: url) { image in image.resizable().aspectRatio(contentMode: .fit) } placeholder: { ProgressView() }
         } else {
             Text("The picture could not be found.").font(.system(size: 12)).foregroundStyle(Brand.muted)
         }
@@ -602,7 +647,10 @@ struct PreviewItemView: View {
             let diagram = Diagram.parse(item.source)
             if diagram.drawable { ScrollView([.horizontal, .vertical]) { DiagramDrawing(diagram: diagram).padding(16) } } else { notDrawn("mermaid") }
         case .picture:
-            PictureView(url: url(item.source)).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Group {
+                if let address = WebPictures.address(item.source) { WebPictureView(address: address, read: .constant(false)) } else { PictureView(url: url(item.source)) }
+            }
+            .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .pdf:
             PDFHost(url: url(item.source))
         case .page:
@@ -617,7 +665,7 @@ struct PreviewItemView: View {
     }
 
     func url(_ source: String) -> URL? {
-        if source.hasPrefix("http://") || source.hasPrefix("https://") || source.hasPrefix("file://") { return URL(string: source) }
+        if source.hasPrefix("file://") { return URL(string: source) }
         if source.hasPrefix("/") { return URL(fileURLWithPath: source) }
         guard let root = model.session?.workspace else { return nil }
         return URL(fileURLWithPath: root).appendingPathComponent(source)

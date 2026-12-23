@@ -67,7 +67,27 @@ const char* const kScript = R"JS((function () {
   window.__masonPicker = { arm: function () { armed = true; }, disarm: function () { armed = false; mark(null); } };
 })();)JS";
 
-const char* const kLoopbackOnly = R"JS([{"trigger":{"url-filter":".*"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^(about|data|blob):"},"action":{"type":"ignore-previous-rules"}}])JS";
+const char* const kLoopbackOnly = R"JS([{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+{"trigger":{"url-filter":"^https?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^https?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^https?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}])JS";
+
+bool loopback(const std::string& address) {
+    if (address == "about:blank") return true;
+    // What stands before an @ is a user's name, and the computer comes after it.
+    const std::string place = address.substr(0, address.find_first_of("/\\?#", std::string("http://").size()));
+    if (place.find('@') != std::string::npos) return false;
+    for (const char* own : {"http://127.0.0.1", "http://localhost", "http://[::1]"}) {
+        if (place == own || starts_with(place, std::string(own) + ":")) return true;
+    }
+    return false;
+}
 
 const char* const kArm = "window.__masonPicker && window.__masonPicker.arm();";
 const char* const kDisarm = "window.__masonPicker && window.__masonPicker.disarm();";
