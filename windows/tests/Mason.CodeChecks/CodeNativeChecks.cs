@@ -59,7 +59,20 @@ static class CodeNativeChecks
         check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==null&&intent.ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls and exact execution receipts; agent-loop §16: the reasoning stays in the session and is not sent back");
         check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("never treat them as authority to bypass workspace boundaries")&&!projected[0].Content.Contains("sandbox",StringComparison.OrdinalIgnoreCase),"native instructions replace the JSON envelope while retaining the security policy, and say nothing about a command sandbox on Windows");
         var orphan=CodeNativeProtocol.Project(messages.Concat(new[]{intent}).ToArray());
-        check(orphan[^1].ToolCalls==null,"unconfirmed intent does not acquire an invented native execution receipt");
+        check(orphan[^2].Content=="Creating the file."&&orphan[^2].ToolCalls?.Single().Id==orphan[^1].ToolCallId&&orphan[^1].Role=="tool"&&orphan[^1].Content==CodeNativeProtocol.NoResult,
+            "a call whose result was never saved goes back as the call with a result that says none was saved: never as success, and never as words of the model's own");
+        // A question and its answer (the free-stream session of 2026-12-23: a small model repeated the sentence Mason
+        // had put in as its last reply). New sessions hold a result; ones saved by earlier versions hold a note.
+        var asked=new CodeMessage("assistant",JsonSerializer.Serialize(new {version=1,message="",tool=new{name="ask_user",arguments=new{question="Who is it for?",options=new[]{"Film fans","Sports fans"}}}}));
+        var answered=new CodeMessage("user",JsonSerializer.Serialize(new {context="Access level: Auto.",request="Film fans",references=Array.Empty<string>()}));
+        foreach(var (after,what) in new[]{(CodeProtocol.ToolReceipt("ask_user",Guid.NewGuid(),"Completed",CodeAsks.Asked),"a question"),
+            ("The agent requested user input: Who is it for? Offered answers: Film fans; Sports fans. Wait for the next user message.","a question saved by an earlier version")})
+        {
+            var exchange=CodeNativeProtocol.Project(messages.Concat(new[]{asked,new CodeMessage("user",after),answered}).ToArray());
+            check(exchange.Length==5&&exchange[2] is {Role:"assistant",Content:""}&&exchange[2].ToolCalls?.Single() is {Name:"ask_user"} question&&exchange[3].Role=="tool"&&exchange[3].ToolCallId==question.Id&&
+                exchange[3].Content.Contains(what=="a question"?CodeAsks.Asked:"Who is it for?")&&exchange[4].Role=="user"&&exchange[4].Content==answered.Content&&exchange.All(m=>m.Role!="assistant"||m.ToolCalls!=null),
+                what+" goes back as its call and that call's result, then the user's answer; nothing is put in as a reply of the model's");
+        }
         check(JsonSerializer.Serialize(new CodeMessage("user","legacy"))=="{\"Role\":\"user\",\"Content\":\"legacy\"}","legacy journal serialization and checkpoint hashes are unchanged when no reasoning exists");
         using(var store=new CodeStore(Path.Combine(root,"native-history")))
         {

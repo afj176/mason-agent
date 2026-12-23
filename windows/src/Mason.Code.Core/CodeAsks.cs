@@ -30,6 +30,14 @@ public static class CodeAsks
     /// <summary>What ask_user and request_access get in `mason exec` and in background or scheduled runs, where nobody is
     /// watching (docs/design/agent-loop.md §12). The run carries on; the same words on every platform.</summary>
     public const string NobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
+    /// <summary>What ask_user and request_access return when someone is there to answer. The call gets a result like any
+    /// other, so the model reads its question and the user's next message as one exchange (the words macOS uses).</summary>
+    public const string Asked = "Asked the user. The request stops here; their reply will come as the next message.";
+    public const string AccessAsked = "Asked the user for more access. The request stops here; their choice will come as the next message.";
+    /// <summary>Sessions saved by earlier versions hold a plain note after the question in place of a result. It is read
+    /// as that call's result, so an old session continues the same way as a new one.</summary>
+    public static bool IsEarlierNote(string? tool, string content) => tool is "ask_user" or "request_access" &&
+        (content.StartsWith("The agent requested user input: ", StringComparison.Ordinal) || content.StartsWith("The agent asked the user for more access: ", StringComparison.Ordinal));
 
     public const string AskDescription = "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). " +
         "Give 2–4 short answers in options when the choice has clear answers; mark the one you suggest with recommended. " +
