@@ -80,6 +80,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, needsModelChoice ? "choose with /model" : "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
         UpdateNotice();
+        if (library.UnreadNotice.Length > 0) Term.Line(Term.Paint(Term.Yellow, "  " + library.UnreadNotice));
         if (resume && conversation.Turns.Count > 0) ShowRecent(conversation);
         if (profile == null && !needsModelChoice) NoModelHelp();
         while (true)
@@ -239,7 +240,7 @@ internal sealed partial class Interactive
         var user = new ChatTurn { Text = input, RequestText = content, Attachments = attached };
         var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = profile!.DisplayName, BudgetSummary = prepared.Plan.Summary };
         chat.Turns.Add(user); chat.Turns.Add(answer); chat.Updated = DateTimeOffset.UtcNow; chat.ProfileId = profile.Id;
-        if (chat.Title == "New conversation") chat.Title = input.Length > 54 ? input[..54] + "…" : input;
+        if (chat.Title == "New conversation") chat.Title = ChatConversation.TitleFrom(input);
         chat.DraftAttachments.Clear(); SaveChats();
 
         // Text from every round is kept: a preamble before a tool call stays in the answer.

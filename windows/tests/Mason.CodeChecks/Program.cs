@@ -56,6 +56,8 @@ if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOff
 if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
 if(args.Length==2 && args[0]=="--model-reply-checks"){int count=0;await ModelReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--taskbar-checks"){int count=0;TaskbarChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" taskbar checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-history-checks"){int count=0;ChatHistoryChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat history checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat text checks passed.");return;}
 if(args.Length==2 && args[0]=="--rich-block-checks"){int count=0;RichBlockChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rich block checks passed.");return;}
 if(args.Length==2 && args[0]=="--full-access-checks"){int count=0;await FullAccessChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" full access checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
@@ -328,6 +330,8 @@ try
     await RunFixesChecks.Run(root,Check);
     TaskbarChecks.Run(Check);
     RichBlockChecks.Run(Check);
+    ChatHistoryChecks.Run(Path.Combine(root, "chat-history"), Check);
+    ChatTextChecks.Run(Check);
     await DesignLiveChecks.Run(root,Check);
     await ComputerUseChecks.Run(root,Check);
     await HarnessParityModelChecks.Run(root,Check);

@@ -83,9 +83,13 @@ public sealed partial class MainWindow
         PanelDivider previewSeam = null!;
         chatPreviewShowing = () => previewPanel?.Visibility == Visibility.Visible ? previewDrawn : null;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
+        // Saved chats that can't be read are named here for as long as they are in the file.
+        var unreadChats = Muted("", 11); ToolTipService.SetToolTip(unreadChats, "Left as it is in " + System.IO.Path.Combine(Store.Root, "chat-library.json"));
+        void ShowUnread() { unreadChats.Text = library.UnreadNotice; unreadChats.Visibility = unreadChats.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible; }
+        ShowUnread();
         void Save()
         {
-            try { library.Save(); RefreshSidebar(); }
+            try { library.Save(); RefreshSidebar(); ShowUnread(); }
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
@@ -130,7 +134,7 @@ public sealed partial class MainWindow
             using var cancellation = new CancellationTokenSource(); usageCancellation = cancellation;
             try
             {
-                var input = ChatRequests.UserContent(message.Text, selected.DraftAttachments);
+                var input = ChatRequests.UserContent(Typed(message), selected.DraftAttachments);
                 int? before = editing.HasValue ? selected.Turns.FindIndex(t => t.Id == editing) : null;
                 var request = ChatRequests.BuildRaw(selected, input, before);
                 if (!ChatCompactor.FitsWire(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
@@ -184,6 +188,7 @@ public sealed partial class MainWindow
             Sampling("Seed · -1 for random",-1,int.MaxValue,1,g=>g.Seed,(g,v)=>g.Seed=v.HasValue?(int)v:null));
         var timeoutChoice = new NumberBox { Header = "Stop waiting after silence · minutes", Minimum = 1, Maximum = 120, SmallChange = 1 };
         var stops = new TextBox { Header = "Stop sequences · one per line, up to eight", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 70, MaxLength = 2056 };
+        var stopsReason = ReasonLine();
         var jsonOutput = new ToggleSwitch { Header = "Output format", OffContent = "Text / Markdown", OnContent = "JSON object" };
         var parseReasoning = new ToggleSwitch { Header = "Separate reasoning from the answer", OffContent = "Raw model output", OnContent = "Reasoning in its own section" };
         void LoadSettings()
@@ -199,7 +204,7 @@ public sealed partial class MainWindow
             Text("Compaction protects source-quoted facts and separately checks the digest for omissions and contradictions before use. A failed or uncertain check discards it; unchanged history is used if it fits, otherwise Send is blocked with recovery guidance. Review the validation record beside the context meter. Originals stay saved.", 12),
             Text("Automatic uses the shared window left after the exact prompt, or the independent output window for encoder–decoder models, with no fixed app output ceiling. Servers without exact token discovery manage their own Automatic output. Reasoning caps leave answer headroom; unused thinking space is available for the answer.", 12),
             new Expander { Header="Sampling & penalties", Content=sampling, HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
-            new Expander { Header="Output & advanced", Content=Stack(answerSpace,jsonOutput,stops,parseReasoning,timeoutChoice), HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
+            new Expander { Header="Output & advanced", Content=Stack(answerSpace,jsonOutput,Stack2(stops,stopsReason),parseReasoning,timeoutChoice), HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
             resetSettings, Text("Settings are saved with this conversation. PDF and images are preview only for this text connection.", 12)), Width = 410, MaxHeight = 620 } };
         var settingsButton = ChatIcon("Conversation settings", "\uE713", (_, _) => { }); settingsButton.Flyout = Fluent.Acrylic(options);
         settingsButton.Content = MotifIcon(Fluent.Motif.Settings, 16);
@@ -249,12 +254,16 @@ public sealed partial class MainWindow
         webTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Web = webTools.IsOn; SaveSoon(); ToolSwitches(); } };
         skillTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Skills = skillTools.IsOn; SaveSoon(); ToolSwitches(); } };
         mcpTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Mcp = mcpTools.IsOn; SaveSoon(); ToolSwitches(); } };
-        system.TextChanged += (_, _) => { if (!loading) { conversation.SystemPrompt = system.Text; QueueContextUsage(); SaveSoon(); } };
+        system.TextChanged += (_, _) => { if (!loading) { conversation.SystemPrompt = Typed(system); QueueContextUsage(); SaveSoon(); } };
         autoCompact.Toggled += (_, _) => { if (!loading) { conversation.AutomaticCompaction = autoCompact.IsOn; RenderTranscript(); QueueContextUsage(); SaveSoon(); } };
         tokens.ValueChanged += (_, _) => { if (!loading && (double.IsNaN(tokens.Value) || double.IsFinite(tokens.Value) && tokens.Value is >= 1 and <= int.MaxValue && tokens.Value == Math.Truncate(tokens.Value))) { conversation.MaxTokens = double.IsNaN(tokens.Value) ? null : (int)tokens.Value; BudgetPreview(); SaveSoon(); } };
         answerSpace.ValueChanged += (_, _) => { if (!loading && double.IsFinite(answerSpace.Value) && answerSpace.Value is >= 1 and <= 100 && answerSpace.Value == Math.Truncate(answerSpace.Value)) { conversation.Generation.AnswerReservePercent = (int)answerSpace.Value; BudgetPreview(); SaveSoon(); } };
         timeoutChoice.ValueChanged += (_, _) => { if (!loading && double.IsFinite(timeoutChoice.Value)) { conversation.Generation.TimeoutMinutes=(int)timeoutChoice.Value; SaveSoon(); } };
-        stops.TextChanged += (_, _) => { if (!loading) { conversation.Generation.Stop=stops.Text.Split('\n').Select(s=>s.TrimEnd('\r')).Where(s=>s.Length>0).ToArray(); SaveSoon(); } };
+        stops.TextChanged += (_, _) =>
+        {
+            var (typed, problem) = ChatStops.FromBox(stops.Text); ShowReason(stopsReason, problem);
+            if (!loading) { conversation.Generation.Stop = typed; SaveSoon(); }
+        };
         jsonOutput.Toggled += (_, _) => { if (!loading) { conversation.Generation.JsonOutput=jsonOutput.IsOn; SaveSoon(); } };
         parseReasoning.Toggled += (_, _) => { if (!loading) { conversation.Generation.ParseReasoning=parseReasoning.IsOn; SaveSoon(); } };
         void ServerControls()
@@ -299,7 +308,7 @@ public sealed partial class MainWindow
         {
             if (busy) return;
             var before = conversation.Updated;
-            try { library.Refresh(); }
+            try { library.Refresh(); ShowUnread(); }
             catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException) { state.Text = "History could not be refreshed: " + error.Message; return; }
             if (!saved.Conversations.Contains(conversation)) conversation = saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New();
             if (conversation.Updated != before) { title.Text = conversation.Title; RenderTranscript(); }
@@ -385,7 +394,7 @@ public sealed partial class MainWindow
             if (mine) content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
             else content.Children.Add(ReplyBody(turn));
             foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
-            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in Preview", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
+            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text.ReplaceLineEndings("\n"))), ChatIcon("Open message in Preview", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
             if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) { var retry = Button("Retry", async (_, _) => await Retry()); actions.Children.Add(retry); lastActions.Add(retry); }
             if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user"))
             {
@@ -488,7 +497,7 @@ public sealed partial class MainWindow
         libraryToggle.Visibility = Visibility.Collapsed;
         history.SelectionChanged += (_, _) => { if (!refreshingHistory && !busy && history.SelectedItem is ChatHistoryItem item) Select(item.Conversation); };
         historySearch.TextChanged += (_, _) => History();
-        message.TextChanged += (_, _) => { if (!loading) { conversation.Draft = message.Text; BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
+        message.TextChanged += (_, _) => { if (!loading) { conversation.Draft = Typed(message); BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
         newChat = Button("New chat", (_, _) => New(), true); newChat.HorizontalAlignment = HorizontalAlignment.Stretch;
         newChat.Content = Row(new FontIcon { Glyph = "\uE710", FontSize = 12 }, new TextBlock { Text = "New chat" });
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(newChat, "New chat");
@@ -633,7 +642,7 @@ public sealed partial class MainWindow
             if (busy || aiOperation != null) { state.Text = "Finish or cancel the active AI request first."; return; }
             if (CurrentModel() is not AiEndpointProfile profile) { ProfileState(); return; }
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showChatGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            var input = retryInput ?? message.Text.Trim(); if (string.IsNullOrWhiteSpace(input)) return;
+            var input = (retryInput ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
             var attached = conversation.DraftAttachments.ToList(); int before = replaceAt ?? (editing.HasValue ? conversation.Turns.FindIndex(t => t.Id == editing) : conversation.Turns.Count);
             AiMessage[] request; string content, key;
             try
@@ -710,7 +719,7 @@ public sealed partial class MainWindow
             var user = pendingUser;
             var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = plan.Summary };
             conversation.Turns.Add(user); conversation.Turns.Add(answer); conversation.Updated = DateTimeOffset.UtcNow;
-            if (conversation.Title == "New conversation") conversation.Title = input.Length > 54 ? input[..54] + "…" : input;
+            if (conversation.Title == "New conversation") conversation.Title = ChatConversation.TitleFrom(input);
             title.Text = conversation.Title; conversation.Draft = ""; conversation.DraftAttachments.Clear();
             chatStreaming = answer; chatLiveView = liveView;
             // Editing or retrying an earlier message replaces the turns after it: the one rebuild happens before any token.
@@ -861,7 +870,7 @@ public sealed partial class MainWindow
         var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
         // The model in use is shared: when it changes, this page follows.
         Guid? asked = null;
-        ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state);
+        ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state); compose.Children.Add(unreadChats);
         Grid.SetRow(compose, 1); centerBody.Children.Add(compose);
         var more = new Button { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 }, Style = Token("MasonIconSquare") }; var menu = Fluent.Acrylic(new MenuFlyout()); more.Flyout = menu;
         void Menu(string text, RoutedEventHandler action) { var item = new MenuFlyoutItem { Text = text }; item.Click += action; menu.Items.Add(item); }
@@ -876,7 +885,7 @@ public sealed partial class MainWindow
             {
                 var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = "conversation" }; picker.FileTypeChoices.Add("Markdown", new List<string> { ".md" }); WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
                 var file = await picker.PickSaveFileAsync(); if (file == null) return;
-                await Windows.Storage.FileIO.WriteTextAsync(file, "# " + conversation.Title + "\n\n" + string.Join("\n\n", conversation.Turns.Select(t => "## " + (t.Role == "user" ? "You" : t.Model) + " · " + t.State + "\n\n" + t.Text + (t.Attachments.Count > 0 ? "\n\nAttachments: " + string.Join(", ", t.Attachments.Select(a => a.Name)) : "")))); state.Text = "Conversation exported.";
+                await Windows.Storage.FileIO.WriteTextAsync(file, "# " + conversation.Title + "\n\n" + string.Join("\n\n", conversation.Turns.Select(t => "## " + (t.Role == "user" ? "You" : t.Model) + " · " + t.State + "\n\n" + t.Text.ReplaceLineEndings("\n") + (t.Attachments.Count > 0 ? "\n\nAttachments: " + string.Join(", ", t.Attachments.Select(a => a.Name)) : "")))); state.Text = "Conversation exported.";
             }
             catch (Exception error) { state.Text = "Export failed: " + error.Message; }
         });

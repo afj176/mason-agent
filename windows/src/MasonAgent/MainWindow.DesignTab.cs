@@ -852,7 +852,7 @@ public sealed partial class MainWindow
             content.Children.Add(note); content.Children.Add(buttons);
             var flyout = new Flyout { Content = content, Placement = FlyoutPlacementMode.Bottom };
             cancel.Click += (_, _) => flyout.Hide();
-            void Add() { if (note.Text.Trim().Length == 0) return; flyout.Hide(); AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, note.Text.Trim())); }
+            void Add() { if (note.Text.Trim().Length == 0) return; flyout.Hide(); AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, Typed(note).Trim())); }
             add.Click += (_, _) => Add();
             note.KeyDown += (_, e) =>
             {

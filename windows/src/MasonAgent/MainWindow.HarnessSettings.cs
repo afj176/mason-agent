@@ -63,7 +63,7 @@ public sealed partial class MainWindow
             try
             {
                 // Read the boxes on the UI thread; only the file work runs on the worker (a TextBox read off-thread throws).
-                string nameText = name.Text, descriptionText = description.Text, bodyText = body.Text; bool askOnlyOn = askOnly.IsOn;
+                string nameText = name.Text, descriptionText = description.Text, bodyText = Typed(body); bool askOnlyOn = askOnly.IsOn;
                 var path = await Task.Run(() => CodeCustomization.Create(scope.Root, agent, nameText, descriptionText, bodyText, askOnlyOn));
                 RenderDefinitions(); Say("Created " + Path.GetRelativePath(scope.Root, path) + ".");
             }
@@ -182,7 +182,7 @@ public sealed partial class MainWindow
             if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Schedule a run", Content = new ScrollViewer { Content = content, MaxHeight = 520 }, PrimaryButtonText = "Schedule", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
             try
             {
-                var schedule = new CodeSchedule(Guid.NewGuid(), name.Text.Trim(), scope.Root, prompt.Text.Trim(), connections[model.SelectedIndex].Id, auto.IsOn, (ScheduleCadence)cadence.Selected, TimeOnly.FromTimeSpan(time.Time), (DayOfWeek)Math.Max(0, day.SelectedIndex)) { LastRun = DateTimeOffset.Now };
+                var schedule = new CodeSchedule(Guid.NewGuid(), name.Text.Trim(), scope.Root, Typed(prompt).Trim(), connections[model.SelectedIndex].Id, auto.IsOn, (ScheduleCadence)cadence.Selected, TimeOnly.FromTimeSpan(time.Time), (DayOfWeek)Math.Max(0, day.SelectedIndex)) { LastRun = DateTimeOffset.Now };
                 CodeSchedules.Save(Store.Root, CodeSchedules.Load(Store.Root).Append(schedule).ToList());
                 RenderSchedules(); Say("Scheduled “" + schedule.Name + "” · next " + schedule.Next(DateTimeOffset.Now).ToString("g") + ".");
             }

@@ -44,7 +44,7 @@ public sealed partial class MainWindow
                 try
                 {
                     if (string.IsNullOrWhiteSpace(note.Text)) throw new ArgumentException("Enter your feedback first.");
-                    var next = comment with { Note = note.Text.Trim() };
+                    var next = comment with { Note = Typed(note).Trim() };
                     if (stale)
                     {
                         if (file == null) throw new InvalidOperationException("The file must be available to select its current line.");
@@ -91,7 +91,7 @@ public sealed partial class MainWindow
             if (string.IsNullOrWhiteSpace(note.Text)) return false;
             try
             {
-                SaveReviewDrafts(session, [..session.ReviewComments, comment with { Note = note.Text.Trim() }], changed);
+                SaveReviewDrafts(session, [..session.ReviewComments, comment with { Note = Typed(note).Trim() }], changed);
                 finished = true;
                 return true;
             }

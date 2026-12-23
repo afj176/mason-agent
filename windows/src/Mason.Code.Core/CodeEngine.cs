@@ -332,7 +332,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 ? request with { Images = requestImages.Select(i => CodeDocuments.DataUrl(i, File.ReadAllBytes(i))).ToArray() }
                 : request with { Content = request.Content + "\n" + CodeDocuments.RequestImagesNote(requestImages) };
         }
-        if (session.Title == "New session") session.Title = input.Length > 55 ? input[..55] + "…" : input;
+        if (session.Title == "New session") { var title = input.ReplaceLineEndings(" "); session.Title = title.Length > 55 ? title[..55] + "…" : title; }
         session.ViewerDismissed = false;
         session.Draft = ""; session.State = "Running"; session.Detail = "Preparing workspace context…"; session.RepeatStop = null; session.Ending = null;
         session.Verification = null;

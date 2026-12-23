@@ -1684,7 +1684,7 @@ public sealed partial class MainWindow
             try{if(project!=null)store.SetProjectShell(project.Id,kind);session.Shell = kind; session.ShellExecutable = executable; ShowShell(); ShowAccess(); Enable(); Save();}catch(Exception error){state.Text=error.Message;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;}
         };
         agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; ShowAccess(); Enable(); Save(); } };
-        draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = draft.Text; draftSave.Stop(); draftSave.Start(); } };
+        draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = Typed(draft); draftSave.Stop(); draftSave.Start(); } };
         draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
         // access.md: Shift+Tab in the message box moves to the next access level (Tab alone still moves focus).
         draft.PreviewKeyDown += (_, e) =>
@@ -2672,7 +2672,7 @@ public sealed partial class MainWindow
                     {
                         var request = turn;
                         container = RequestWithActions(turn.Text,
-                            copy: () => { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(request.Text); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); state.Text = "Copied your message."; },
+                            copy: () => { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(request.Text.ReplaceLineEndings("\n")); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); state.Text = "Copied your message."; },
                             edit: () => { draft.Text = request.Text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; },
                             rewind: () => _ = RewindTo(request),
                             running: () => codeOperation != null || session?.State is "Running" or "Awaiting review");
@@ -3209,7 +3209,7 @@ public sealed partial class MainWindow
         {
             if(liveEngine==null || session!=liveOwner || session==null)return;
             try{
-                liveEngine.SendWhileRunning(session,draft.Text,steer,includeReview: true);draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
+                liveEngine.SendWhileRunning(session,Typed(draft),steer,includeReview: true);draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
             }catch(Exception error){state.Text=error.Message;}
         }
         // B1: the request runs in the background, in its own worktree, through the task worker. A folder without Git asks once.
@@ -3220,7 +3220,7 @@ public sealed partial class MainWindow
             if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            string input = draft.Text.Trim(); if (input.Length == 0) return;
+            string input = Typed(draft).Trim(); if (input.Length == 0) return;
             var owner = session; var home = CodeStore.Home(owner);
             try
             {
@@ -3266,11 +3266,11 @@ public sealed partial class MainWindow
             if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
-            if (custom == null && await BoxCommand(draft.Text.Trim())) return;
+            if (custom == null && await BoxCommand(Typed(draft).Trim())) return;
             if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            string input = custom != null ? "" : draft.Text.Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
+            string input = custom != null ? "" : Typed(draft).Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
             // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
             if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }
             if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }

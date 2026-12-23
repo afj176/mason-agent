@@ -24,7 +24,8 @@ public static class ChatContent
     static bool EndsParagraph(string line) => line.TrimStart() is var text && (text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith('#') || text.StartsWith('>'));
     public static List<ChatBlock> Blocks(string markdown)
     {
-        var lines = markdown.Replace("\r", "").Split('\n'); var blocks = new List<ChatBlock>();
+        // A lone \r is a line break too: messages typed in Chat were saved with it.
+        var lines = markdown.ReplaceLineEndings("\n").Split('\n'); var blocks = new List<ChatBlock>();
         for (int i = 0; i < lines.Length && blocks.Count < 500; i++)
         {
             var line = lines[i]; if (string.IsNullOrWhiteSpace(line)) continue;

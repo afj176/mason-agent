@@ -203,7 +203,7 @@ public sealed partial class MainWindow
             var id = comment?.Id;
             bool Save()
             {
-                var words = note.Text.Trim();
+                var words = Typed(note).Trim();
                 if (words.Length == 0) return false;
                 try
                 {

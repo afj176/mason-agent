@@ -85,7 +85,7 @@ public sealed partial class MainWindow
             {
                 try
                 {
-                    var next = new CodeMilestone(old?.Id ?? Guid.NewGuid(), title.Text, decision.Text,
+                    var next = new CodeMilestone(old?.Id ?? Guid.NewGuid(), title.Text, Typed(decision),
                         paths.Text.Split(['\r','\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
                         prereqs.SelectedItems.OfType<ListViewItem>().Select(x => (Guid)x.Tag).ToArray(), workflow.Text);
                     Persist(CodeMilestones.Put(scope, session.Milestones, next)); Render(next.Id);
@@ -103,7 +103,7 @@ public sealed partial class MainWindow
                 var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Record human review",
                     Content = observation, PrimaryButtonText = "Record observation", CloseButtonText = "Cancel" };
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-                note = observation.Text;
+                note = Typed(observation);
             }
             var plan = session.Milestones;
             message.Text = item.Workflow.Length == 0 ? "Recording observation…" : $"Running {item.Workflow}…";
