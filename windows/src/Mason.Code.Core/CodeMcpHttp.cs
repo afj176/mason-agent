@@ -156,10 +156,10 @@ internal sealed class CodeMcpHttp : IAsyncDisposable
             {
                 try
                 {
-                    using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync(token), Encoding.UTF8);
-                    var buffer = new char[8192]; var lines = new CodeMcpLines(); int count;
-                    while ((count = await reader.ReadAsync(buffer, token)) > 0)
-                        foreach (var (text, longer) in lines.Add(buffer, count)) if (Line(text, longer) is { } found) return found;
+                    using var events = await stream.Content.ReadAsStreamAsync(token);
+                    var buffer = new byte[CodeMcpLines.Piece]; var lines = new CodeMcpLines(); int count;
+                    while ((count = await events.ReadAsync(buffer, token)) > 0)
+                        foreach (var (text, longer) in lines.Add(buffer.AsSpan(0, count))) if (Line(text, longer) is { } found) return found;
                     var (rest, broken) = lines.Rest();
                     if ((rest.Length > 0 ? Line(rest, broken) : null) is { } early) return early;
                     if (Event() is { } answer) return answer;

@@ -305,7 +305,8 @@ std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
                 row.kind = ToolRow::Kind::Connector;
                 row.id = server.name;
                 row.name = server.name;
-                row.detail = server.is_program() ? "Local program" : "HTTP on this computer";
+                const std::string host = mcp::remote_host(server);
+                row.detail = server.is_program() ? "Local program" : host.empty() ? "HTTP on this computer" : "HTTPS on " + host;
                 if (!server.tools.empty()) row.detail += " · " + std::to_string(server.tools.size()) + (server.tools.size() == 1 ? " tool" : " tools");
                 row.on = server.enabled;
                 rows.push_back(row);

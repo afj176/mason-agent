@@ -391,6 +391,7 @@ struct McpSection: View {
                                 Text(server.name).fontWeight(.medium)
                                 Text(server.transport).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                 Text(server.tools.isEmpty ? "No tools allowed yet" : "May call: " + server.tools.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+                                if let names = McpEnvironment.names(server) { Text("Environment: " + names).font(.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
                             if server.executable == nil {
@@ -423,7 +424,7 @@ struct McpSection: View {
                 }
                 HStack {
                     TextField("Name", text: $newName).frame(width: 110)
-                    TextField("https://HOST/mcp, http://127.0.0.1:PORT/mcp, or the full path of a program and its arguments", text: $newAddress)
+                    TextField("https://HOST/mcp, http://127.0.0.1:PORT/mcp, or [--env NAME=VALUE] PROGRAM and its arguments", text: $newAddress)
                     Button("Add") { add() }.disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newAddress.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             } header: {
@@ -443,8 +444,7 @@ struct McpSection: View {
     /// Registers the project's .mcp.json servers, with no tools allowed yet.
     func importProject() {
         do {
-            let done = try Mcp.importServers(importable, home: DataHome.url)
-            if !done.skipped.isEmpty { model.notice = "Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", ") }
+            if let project { model.notice = try Mcp.importProject(project, home: DataHome.url) }
         } catch { model.notice = model.describe(error) }
         load()
     }
@@ -471,11 +471,8 @@ struct McpSection: View {
     }
 
     func add() {
-        let words = newAddress.split(separator: " ").map(String.init)
-        guard let first = words.first else { return }
-        let name = newName.trimmingCharacters(in: .whitespaces)
-        let server = first.hasPrefix("/") ? McpServer(name: name, executable: first, arguments: Array(words.dropFirst())) : McpServer(name: name, endpoint: first)
         do {
+            let server = try McpEnvironment.typed([newName.trimmingCharacters(in: .whitespaces)] + McpEnvironment.words(newAddress))
             try Mcp.validate(server)
             var all = try Mcp.all(home: DataHome.url)
             all.append(server)

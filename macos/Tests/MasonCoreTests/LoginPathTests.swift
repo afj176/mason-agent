@@ -161,8 +161,11 @@ final class LoginPathTests: XCTestCase {
         XCTAssertEqual(installer.output, "found it\n")
         XCTAssertEqual(LanguageServers.find("mason-test-tool", home: folder), folder.path + "/tools/mason-test-tool")
         XCTAssertEqual(SymbolService.onPath("mason-test-tool"), folder.path + "/tools/mason-test-tool")
-        try #"{"mcpServers": {"notes": {"command": "mason-test-tool"}}}"#.write(to: folder.appendingPathComponent(".mcp.json"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(Mcp.projectServers(folder).first?.executable, folder.path + "/tools/mason-test-tool")
+        // A project of its own: a server's program inside the project is passed over.
+        let project = folder.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try #"{"mcpServers": {"notes": {"command": "mason-test-tool"}}}"#.write(to: project.appendingPathComponent(".mcp.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(Mcp.projectServers(project).first?.executable, folder.path + "/tools/mason-test-tool")
         let link = try McpStdio(McpServer(name: "notes", executable: "/bin/sh", arguments: ["-c", "mason-test-tool > \(folder.path)/said"]))
         for _ in 0..<200 where link.process.isRunning { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("said"), encoding: .utf8), "found it\n")

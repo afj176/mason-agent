@@ -368,7 +368,7 @@ public enum ToolRows {
                             on: skill.enabled, locked: false, alwaysOn: false, tools: []))
         }
         for server in (try? Mcp.all(home: home)) ?? [] {
-            let how = server.executable == nil ? "HTTP on this computer" : "Local program"
+            let how = server.executable != nil ? "Local program" : server.remoteHost.map { "HTTPS on " + $0 } ?? "HTTP on this computer"
             let count = server.tools.isEmpty ? "" : " · \(server.tools.count) tool\(server.tools.count == 1 ? "" : "s")"
             made.append(Row(kind: .connector, id: server.name, name: server.name, detail: how + count, on: server.enabled, locked: false, alwaysOn: false, tools: []))
         }

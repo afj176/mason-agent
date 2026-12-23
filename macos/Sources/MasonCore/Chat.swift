@@ -309,7 +309,8 @@ public enum Chat {
         var outcome: String
         switch state {
         case .denied: outcome = "denied"
-        case .failed: outcome = "error: " + String(result.prefix(160))
+        // A tool of an MCP server says itself what went wrong, for the model to read (docs/design/review-fixes.md §20).
+        case .failed: outcome = call.name == "mcp_call" && result.hasPrefix("{") ? "the tool reported an error" : "error: " + String(result.prefix(160))
         default:
             if call.name == "web_fetch", let line = result.split(separator: "\n").first(where: { $0.hasPrefix("Size: ") }) { outcome = "allowed · " + line.dropFirst(6) }
             else if call.name == "web_search" {
@@ -375,7 +376,8 @@ public enum Chat {
                     if answer == .no { return (.denied, "The user declined this MCP call. Do not retry it.") }
                     if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_call", prefix: subject) }
                 }
-                return (.completed, try await Mcp.request(server, .call(tool: tool, arguments: parsed)))
+                let said = try await Mcp.call(server, tool: tool, arguments: parsed, home: home)
+                return (said.failed ? .failed : .completed, said.text)
             default:
                 throw MasonError("Unknown tool \(call.name).")
             }

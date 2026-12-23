@@ -575,7 +575,7 @@ void MainWindow::show_add_tools(const std::string& section) {
         name->set_hexpand(true);
         name->set_placeholder_text("files");
         gtk_accessible_update_property(GTK_ACCESSIBLE(name->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Name", -1);
-        auto* how = Gtk::make_managed<Gtk::DropDown>(Gtk::StringList::create({"Local program", "HTTP on this computer"}));
+        auto* how = Gtk::make_managed<Gtk::DropDown>(Gtk::StringList::create({"Local program", "HTTP or HTTPS"}));
         gtk_accessible_update_property(GTK_ACCESSIBLE(how->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "How it runs", -1);
         auto* where_label = caption("Program and arguments");
         auto* where = Gtk::make_managed<Gtk::Entry>();
@@ -602,7 +602,7 @@ void MainWindow::show_add_tools(const std::string& section) {
         how->property_selected().signal_changed().connect([how, where_label, where, environment, example] {
             const bool http = how->get_selected() == 1;
             where_label->set_text(http ? "Address" : "Program and arguments");
-            where->set_placeholder_text(http ? "http://127.0.0.1:8088/mcp" : example);
+            where->set_placeholder_text(http ? "https://HOST/mcp or http://127.0.0.1:PORT/mcp" : example);
             environment->set_visible(!http);
             gtk_accessible_update_property(GTK_ACCESSIBLE(where->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, http ? "Address" : "Program and arguments", -1);
         });

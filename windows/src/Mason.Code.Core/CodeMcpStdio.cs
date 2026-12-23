@@ -33,8 +33,9 @@ internal sealed class CodeMcpStdio : IDisposable
         catch (System.ComponentModel.Win32Exception error) { throw new IOException(name + " could not be started.", error); }
         try { tree = new(child); }
         catch { try { child.Kill(true); } catch (InvalidOperationException) { } child.Dispose(); throw; }
-        drain = child.StandardError.BaseStream.CopyToAsync(Stream.Null, lifetime.Token);
-        reading = Read();
+        // Each on a thread of its own: a server is quiet most of the time, and a read that waits holds its thread.
+        drain = CodeOwnedHelper.OnItsOwnThread(() => child.StandardError.BaseStream.CopyTo(Stream.Null));
+        reading = CodeOwnedHelper.OnItsOwnThread(Read);
         // npx and uvx may have to download a server before it gives its first answer.
         ready = Greet(TimeSpan.FromSeconds(Math.Max(120, server.Timeout.TotalSeconds)));
         ready.ContinueWith(failed => failed.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -115,18 +116,18 @@ internal sealed class CodeMcpStdio : IDisposable
         catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
     }
 
-    async Task Read()
+    void Read()
     {
-        var buffer = new char[8192]; var lines = new CodeMcpLines(); int count;
+        var buffer = new byte[CodeMcpLines.Piece]; var lines = new CodeMcpLines(); int count;
         try
         {
-            while ((count = await child.StandardOutput.ReadAsync(buffer, lifetime.Token)) > 0)
+            while ((count = child.StandardOutput.BaseStream.Read(buffer)) > 0)
             {
                 silent = false;
-                foreach (var (text, cut) in lines.Add(buffer, count)) Take(text, cut);
+                foreach (var (text, cut) in lines.Add(buffer.AsSpan(0, count))) Take(text, cut);
             }
         }
-        catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
         ended = true;
         lock (waiting) foreach (var answer in waiting.Values) answer.TrySetException(new EndOfStreamException());
     }

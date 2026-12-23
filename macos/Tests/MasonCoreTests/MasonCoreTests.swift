@@ -1455,7 +1455,8 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(echoed.contains("echo: hi"))
         let note = try await Mcp.request(server, .read(uri: "note://hello"))
         XCTAssertTrue(note.contains("hello from the test server"))
-        do { _ = try await Mcp.request(server, .call(tool: "fail", arguments: [:])); XCTFail("a tool failure must be an error") } catch { XCTAssertTrue("\(error)".contains("it broke")) }
+        let failed = try await Mcp.call(server, tool: "fail", arguments: [:])
+        XCTAssertTrue(failed.failed && failed.text.contains("it broke"), "a tool's own error is its result")
         server.tools = ["fail"]
         let visible = try await Mcp.request(server, .tools(all: false))
         XCTAssertFalse(visible.contains("\"echo\""), "the agent only sees allowed tools")

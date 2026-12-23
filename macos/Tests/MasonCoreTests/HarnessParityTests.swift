@@ -601,7 +601,7 @@ final class HarnessParityTests: XCTestCase {
         _ = try await Mcp.request(server, .call(tool: "echo", arguments: ["text": "a"]), home: home)
         let second = try await McpPool.shared.link(server)
         XCTAssertTrue(first === second, "one process for the session")
-        let process = (first as! McpStdio).process
+        let process = first.process
         kill(process.processIdentifier, SIGKILL)
         for _ in 0..<100 where process.isRunning { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertFalse(process.isRunning)
@@ -632,14 +632,13 @@ final class HarnessParityTests: XCTestCase {
         let python = try XCTUnwrap(Self.python, "python3 is needed")
         try write(".mcp.json", #"{"mcpServers": {"web": {"url": "https://mcp.example.com/mcp", "headers": {"X-Key": "k"}}, "local": {"command": "\#(python)", "args": ["s.py"]}, "bad": {"command": "no-such-program-xyz"}}}"#)
         let listed = Mcp.projectServers(folder)
-        XCTAssertEqual(listed.map(\.name), ["bad", "local", "web"])
-        XCTAssertEqual(listed[2].headers, ["X-Key": "k"])
-        XCTAssertEqual(listed[1].arguments, ["s.py"])
-        let done = try Mcp.importServers(Mcp.importable(folder, home: home), home: home)
-        XCTAssertEqual(done.added, ["local", "web"])
-        XCTAssertEqual(done.skipped, ["bad"])
+        XCTAssertEqual(listed.map(\.name), ["local", "web"])
+        XCTAssertEqual(listed[1].headers, ["X-Key": "k"])
+        XCTAssertEqual(listed[0].arguments, ["s.py"])
+        let said = try Mcp.importProject(folder, home: home)
+        XCTAssertTrue(said.contains("Registered local, web from .mcp.json.") && said.contains("Not registered: bad (no-such-program-xyz was not found on this computer)"), said)
         XCTAssertTrue(try Mcp.all(home: home).allSatisfy { $0.tools.isEmpty }, "imported with no tools allowed yet")
-        XCTAssertEqual(Mcp.importable(folder, home: home).map(\.name), ["bad"])
+        XCTAssertEqual(Mcp.importable(folder, home: home).map(\.name), [])
     }
 
     func testOAuthSignInWithPkceStoresATokenForThatServer() async throws {

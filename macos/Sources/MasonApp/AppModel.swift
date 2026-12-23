@@ -1044,9 +1044,16 @@ final class AppModel: ObservableObject {
     func showMcpServers() {
         guard let store else { return }
         let servers = Mcp.enabled(home: store.folder.deletingLastPathComponent())
-        notice = servers.isEmpty
-            ? "No MCP servers are registered. In a terminal, run mason and type /mcp add NAME http://127.0.0.1:PORT/mcp (or the full path of a program)."
-            : servers.map { "\($0.name): " + ($0.tools.isEmpty ? "no tools allowed yet" : $0.tools.joined(separator: ", ")) }.joined(separator: "\n") + "\n\nEvery call asks first. Manage servers with /mcp in the mason command."
+        guard !servers.isEmpty else {
+            notice = "No MCP servers are registered. In a terminal, run mason and type /mcp add NAME http://127.0.0.1:PORT/mcp (or a program and its arguments)."
+            return
+        }
+        let lines = servers.map { server -> String in
+            let tools = server.tools.isEmpty ? "no tools allowed yet" : server.tools.joined(separator: ", ")
+            let names = McpEnvironment.names(server).map { "\n  environment: \($0)" } ?? ""
+            return "\(server.name): \(tools)\(names)"
+        }
+        notice = lines.joined(separator: "\n") + "\n\nEvery call asks first. Manage servers with /mcp in the mason command."
     }
 
     func undo(redo: Bool = false) {

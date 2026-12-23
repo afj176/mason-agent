@@ -19,7 +19,9 @@ public enum McpOAuth {
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("mcp-tokens.json") }
-    static func key(_ server: McpServer) -> String { server.name + " " + server.endpoint }
+    static func key(_ server: McpServer) -> String { server.name + " " + address(server) }
+    /// Where the server is, with the variables its address names filled in.
+    static func address(_ server: McpServer) -> String { (try? McpEnvironment.resolve(server.endpoint, server: server.name)) ?? server.endpoint }
 
     static func load(_ home: URL) -> [String: Saved] {
         (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String: Saved].self, from: $0) } ?? [:]
@@ -45,9 +47,10 @@ public enum McpOAuth {
     /// is only ever given for the address it was issued for.
     public static func token(for server: McpServer, home: URL = DataHome.url) async -> String? {
         var all = load(home)
-        guard var saved = all[key(server)], saved.endpoint == server.endpoint else { return nil }
+        let address = address(server)
+        guard var saved = all[key(server)], saved.endpoint == address else { return nil }
         if let expires = saved.expiresAt, expires < Date().addingTimeInterval(30), let refresh = saved.refreshToken {
-            let form = ["grant_type": "refresh_token", "refresh_token": refresh, "client_id": saved.clientId, "resource": server.endpoint]
+            let form = ["grant_type": "refresh_token", "refresh_token": refresh, "client_id": saved.clientId, "resource": address]
             if let answer = await post(saved.tokenEndpoint, form: form), let access = answer["access_token"] as? String {
                 saved.accessToken = access
                 if let newer = answer["refresh_token"] as? String { saved.refreshToken = newer }
@@ -90,7 +93,8 @@ public enum McpOAuth {
     /// Signs in to `server`: `open` shows the sign-in page (the browser), and the call returns once the user has
     /// signed in, or throws after five minutes.
     public static func login(_ server: McpServer, home: URL = DataHome.url, wait: TimeInterval = 300, open: @escaping (URL) -> Void) async throws {
-        guard server.executable == nil, let endpoint = URLComponents(string: server.endpoint), let scheme = endpoint.scheme, let host = endpoint.host else {
+        let address = address(server)
+        guard server.executable == nil, let endpoint = URLComponents(string: address), let scheme = endpoint.scheme, let host = endpoint.host else {
             throw MasonError("Only an MCP server reached over HTTP(S) signs in.")
         }
         let origin = scheme + "://" + host + (endpoint.port.map { ":\($0)" } ?? "")
@@ -101,8 +105,8 @@ public enum McpOAuth {
         if resource == nil { resource = await get(origin + "/.well-known/oauth-protected-resource") }
         if let first = (resource?["authorization_servers"] as? [String])?.first { authority = first }
         let base = authority.hasSuffix("/") ? String(authority.dropLast()) : authority
-        var found = await get(base + "/.well-known/oauth-authorization-server")
-        if found == nil { found = await get(base + "/.well-known/openid-configuration") }
+        var found: [String: Any]?
+        for place in metadataPlaces(base) where found == nil { found = await get(place) }
         guard let metadata = found, let authorize = metadata["authorization_endpoint"] as? String, let tokenEndpoint = metadata["token_endpoint"] as? String else {
             throw MasonError("\(server.name) does not say where to sign in (no OAuth metadata at \(base)).")
         }
@@ -126,22 +130,32 @@ public enum McpOAuth {
             URLQueryItem(name: "response_type", value: "code"), URLQueryItem(name: "client_id", value: clientId),
             URLQueryItem(name: "redirect_uri", value: redirect), URLQueryItem(name: "code_challenge", value: challenge(verifier)),
             URLQueryItem(name: "code_challenge_method", value: "S256"), URLQueryItem(name: "state", value: String(state)),
-            URLQueryItem(name: "resource", value: server.endpoint),
+            URLQueryItem(name: "resource", value: address),
         ]
         guard let page = asked?.url else { throw MasonError("The sign-in address of \(server.name) is not valid.") }
         open(page)
         let query = try await listener.wait(seconds: wait)
         guard query["state"] == String(state) else { throw MasonError("The sign-in answer did not match the request, so it was not used.") }
         guard let code = query["code"] else { throw MasonError("The sign-in was not completed" + (query["error"].map { ": \($0)." } ?? ".")) }
-        let form = ["grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "client_id": clientId, "code_verifier": verifier, "resource": server.endpoint]
+        let form = ["grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "client_id": clientId, "code_verifier": verifier, "resource": address]
         guard let answer = await post(tokenEndpoint, form: form), let access = answer["access_token"] as? String else {
             throw MasonError("\(server.name) did not give Mason a token.")
         }
         var all = load(home)
         all[key(server)] = Saved(accessToken: access, refreshToken: answer["refresh_token"] as? String,
                                  expiresAt: (answer["expires_in"] as? NSNumber).map { Date().addingTimeInterval($0.doubleValue) },
-                                 clientId: clientId, tokenEndpoint: tokenEndpoint, endpoint: server.endpoint)
+                                 clientId: clientId, tokenEndpoint: tokenEndpoint, endpoint: address)
         store(all, home: home)
+    }
+
+    /// Where an authorization server may say what it offers. One with a path has it behind the well-known name (RFC 8414), or
+    /// before it (OpenID Connect Discovery); MCP asks for all three, in this order.
+    static func metadataPlaces(_ issuer: String) -> [String] {
+        guard let parts = URLComponents(string: issuer), let scheme = parts.scheme, let host = parts.host, !parts.path.isEmpty else {
+            return ["oauth-authorization-server", "openid-configuration"].map { issuer + "/.well-known/" + $0 }
+        }
+        let origin = scheme + "://" + host + (parts.port.map { ":\($0)" } ?? "")
+        return [origin + "/.well-known/oauth-authorization-server" + parts.path, origin + "/.well-known/openid-configuration" + parts.path, issuer + "/.well-known/openid-configuration"]
     }
 
     static func get(_ address: String) async -> [String: Any]? {

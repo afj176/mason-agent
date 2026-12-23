@@ -614,19 +614,21 @@ struct AddConnectorSection: View {
     @State private var name = ""
     @State private var local = true
     @State private var address = ""
+    @State private var environment = ""
     @State private var offered: [McpTool] = []
     @State private var chosen: Set<String> = []
     @State private var asking = false
     @State private var added: String?
 
-    var server: McpServer {
-        let words = address.split(separator: " ").map(String.init)
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if local { return McpServer(name: trimmed, tools: offered.map(\.name).filter { chosen.contains($0) }, executable: words.first ?? "", arguments: Array(words.dropFirst())) }
-        return McpServer(name: trimmed, endpoint: address.trimmingCharacters(in: .whitespaces), tools: offered.map(\.name).filter { chosen.contains($0) })
+    /// The server as the form describes it now.
+    func described() throws -> McpServer {
+        let words = McpEnvironment.words(address), trimmed = name.trimmingCharacters(in: .whitespaces), tools = offered.map(\.name).filter { chosen.contains($0) }
+        guard local else { return McpServer(name: trimmed, endpoint: address.trimmingCharacters(in: .whitespaces), tools: tools) }
+        guard let program = words.first else { throw MasonError("Give the program, then its arguments.") }
+        return McpServer(name: trimmed, tools: tools, executable: try McpEnvironment.require(program), arguments: Array(words.dropFirst()), env: try McpEnvironment.parse(environment))
     }
     var addressLabel: String { local ? "Program and arguments" : "Address" }
-    var addressPrompt: String { local ? "/full/path/to/program --flag" : "http://127.0.0.1:PORT/mcp" }
+    var addressPrompt: String { local ? "npx -y docs-mcp, or /full/path/to/program --flag" : "https://HOST/mcp or http://127.0.0.1:PORT/mcp" }
     var ready: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && !address.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
@@ -638,10 +640,18 @@ struct AddConnectorSection: View {
                 TextField("Name", text: $name)
                 Picker("How it runs", selection: $local) {
                     Text("Local program").tag(true)
-                    Text("HTTP on this computer").tag(false)
+                    Text("HTTP or HTTPS").tag(false)
                 }
                 .pickerStyle(.segmented)
                 TextField(addressLabel, text: $address, prompt: Text(addressPrompt))
+                if local {
+                    // docs/design/review-fixes.md §20: what the program finds in its environment.
+                    LabeledContent("Environment (one per line, NAME=value)") {
+                        TextEditor(text: $environment).font(.system(.callout, design: .monospaced)).frame(minHeight: 44, maxHeight: 88)
+                            .accessibilityLabel("Environment (one per line, NAME=value)")
+                    }
+                    Text("Values are kept in Mason's data folder on this computer. ${NAME} is read from your environment when the server starts.").font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Button(asking ? "Asking…" : "Find its tools") { find() }.disabled(!ready || asking)
                     if asking { ProgressView().controlSize(.small) }
@@ -675,11 +685,12 @@ struct AddConnectorSection: View {
         .formStyle(.grouped)
         .onChange(of: address) { _, _ in offered = []; chosen = [] }
         .onChange(of: local) { _, _ in offered = []; chosen = [] }
+        .onChange(of: environment) { _, _ in offered = []; chosen = [] }
     }
 
     func find() {
-        let candidate = server
-        do { try Mcp.validate(candidate) } catch { model.notice = model.describe(error); return }
+        let candidate: McpServer
+        do { candidate = try described(); try Mcp.validate(candidate) } catch { model.notice = model.describe(error); return }
         asking = true
         Task {
             do {
@@ -692,15 +703,15 @@ struct AddConnectorSection: View {
     }
 
     func add() {
-        let made = server
         do {
+            let made = try described()
             try Mcp.validate(made)
             var all = try Mcp.all(home: model.dataHome)
             guard !all.contains(where: { $0.name.lowercased() == made.name.lowercased() }) else { throw MasonError("A connector named \(made.name) is already added.") }
             all.append(made)
             try Mcp.save(all, home: model.dataHome)
             added = made.name
-            name = ""; address = ""; offered = []; chosen = []
+            name = ""; address = ""; environment = ""; offered = []; chosen = []
             model.toolsRevision += 1
         } catch { model.notice = model.describe(error) }
     }

@@ -4916,9 +4916,14 @@ static void test_access_and_tools() {
     server.name = "wiki";
     server.endpoint = "http://127.0.0.1:8088/mcp";
     server.tools = {"search", "read"};
-    mcp::save({server}, box.home);
+    McpServer away;
+    away.name = "docs";
+    away.endpoint = "https://Docs.example.com/mcp";
+    away.tools = {"search"};
+    mcp::save({server, away}, box.home);
     rows = access_tools::tool_rows(session, box.home);
     CHECK(access_tools::find_row(rows, "wiki") && access_tools::find_row(rows, "wiki")->detail == "HTTP on this computer · 2 tools");
+    CHECK(access_tools::find_row(rows, "docs") && access_tools::find_row(rows, "docs")->detail == "HTTPS on docs.example.com · 1 tool");
     access_tools::tools_command("off wiki", session, box.home);
     CHECK(!mcp::all(box.home)[0].enabled);
     // /tools as text, and /tools add.

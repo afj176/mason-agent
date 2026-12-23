@@ -93,9 +93,9 @@ public static class CodeToolRows
         return servers.Select(s => new CodeToolRow(CodeToolRowKind.Connector, s.Name, s.Name, ConnectorDetail(s), s.Enabled)).ToList();
     }
 
-    /// <summary>"Local program · 3 tools" or "HTTP on this computer"; the count is left out until tools have been chosen.</summary>
+    /// <summary>"Local program · 3 tools", "HTTP on this computer" or "HTTPS on docs.example.com"; the count is left out until tools have been chosen.</summary>
     public static string ConnectorDetail(McpRegistration server) =>
-        (server.Executable != null ? "Local program" : "HTTP on this computer") + (server.Tools.Length > 0 ? " · " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") : "");
+        (server.Executable != null ? "Local program" : CodeMcp.RemoteHost(server) is { Length: > 0 } host ? "HTTPS on " + host : "HTTP on this computer") + (server.Tools.Length > 0 ? " · " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") : "");
 
     /// <summary>How many rows are effectively on: the chip's count.</summary>
     public static int CountOn(IEnumerable<CodeToolGroup> groups) => groups.Sum(g => g.Rows.Count(r => r.EffectivelyOn));

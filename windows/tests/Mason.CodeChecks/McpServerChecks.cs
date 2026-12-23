@@ -34,6 +34,7 @@ internal static class McpServerChecks
             case 'fail':return ok(text('There is no page named '+a.page,true));
             case 'refuse':return say({jsonrpc:'2.0',id:m.id,error:{code:-32602,message:'page must be a number'}});
             case 'big':return ok(text('x'.repeat(a.size)));
+            case 'exact':return ok(text('x'.repeat(a.bytes-1-JSON.stringify({jsonrpc:'2.0',id:m.id,result:text('')}).length)));
             case 'noisy':
               process.stdout.write('This line is for people.\n');
               say({jsonrpc:'2.0',method:'notifications/message',params:{level:'info',data:'y'.repeat(a.size||0)}});
@@ -49,7 +50,7 @@ internal static class McpServerChecks
           }
         });
         """;
-    static readonly string[] Tools = ["about", "fail", "refuse", "big", "noisy", "slow", "hang", "die", "last", "child"];
+    static readonly string[] Tools = ["about", "fail", "refuse", "big", "exact", "noisy", "slow", "hang", "die", "last", "child"];
 
     static JsonElement Json(object value) => JsonSerializer.SerializeToElement(value);
     static async Task<string> Said(Func<Task> work) { try { await work(); return ""; } catch (Exception e) when (e is not OutOfMemoryException) { return e.Message; } }
@@ -117,7 +118,7 @@ internal static class McpServerChecks
     {
         var log = Path.Combine(area, "starts.log");
         int Starts() => File.Exists(log) ? File.ReadAllLines(log).Length : 0;
-        McpRegistration Server(string name, params (string, string)[] more) => new(name, "", Tools, node, [script], TimeoutSeconds: 20, Env: more.Append(("STAND_IN_LOG", log)).ToDictionary(v => v.Item1, v => v.Item2));
+        McpRegistration Server(string name, params (string, string)[] more) => new(name, "", Tools, node, [script], TimeoutSeconds: 120, Env: more.Append(("STAND_IN_LOG", log)).ToDictionary(v => v.Item1, v => v.Item2));
 
         foreach (var version in new[] { "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" })
             check((await CodeMcpRegistry.Discover(Server("known", ("STAND_IN_VERSION", version)), default)).Length == 2, "mcp versions: Mason goes on with a server that answers " + version);
@@ -137,21 +138,24 @@ internal static class McpServerChecks
         check((await About(server)).GetProperty("pid").GetInt32() == pid && Starts() == first + 1, "mcp results: after both errors and 1.6 MB of answers the same program goes on");
         var large = await Said(() => Call(server, "big", new { size = 1_100_000 }));
         check(large == "The reply from talk is larger than 1 MiB." && (await About(server)).GetProperty("pid").GetInt32() == pid, "mcp results: one answer over 1 MiB is refused and the program goes on: " + large);
+        var full = await Said(async () => { foreach (int bytes in new[] { 1024, 4096, 8192, 12288 }) await Call(server, "exact", new { bytes }); });
+        check(full == "", "mcp messages: an answer that just fills what is read at once is not waited on: " + full);
         check(Text(await Call(server, "noisy", new { size = 10 })) == "heard" && Text(await Call(server, "noisy", new { size = 1_200_000 })) == "heard",
             "mcp messages: lines for people, notifications of any size, the server's own requests and other answers don't stand in for the answer");
         var answers = (await About(server)).GetProperty("answers").EnumerateArray().ToArray();
         check(answers.Count(a => a.TryGetProperty("result", out _)) == 2 && answers.Count(a => a.TryGetProperty("error", out var e) && e.GetProperty("code").GetInt32() == -32601) == 2, "mcp messages: a ping is answered, and what Mason doesn't offer is refused");
 
+        // Only a call that is to run out of time has the short limit: on a busy computer any answer can take long.
         var hurried = server with { TimeoutSeconds = 1 };
-        pid = (await About(hurried)).GetProperty("pid").GetInt32();
+        pid = (await About(server)).GetProperty("pid").GetInt32();
         var late = await Said(() => Call(hurried, "slow", new { ms = 1400 }));
         await Task.Delay(700);
-        check(late == "talk did not answer tools/call within 1 seconds." && (await About(hurried)).GetProperty("pid").GetInt32() == pid, "mcp time limit: a request that takes too long ends, the program goes on, and its late answer is not taken for another: " + late);
+        check(late == "talk did not answer tools/call within 1 seconds." && (await About(server)).GetProperty("pid").GetInt32() == pid, "mcp time limit: a request that takes too long ends, the program goes on, and its late answer is not taken for another: " + late);
         using (var stop = new CancellationTokenSource(300))
             check(await Said(() => CodeMcpRegistry.Call(server, "slow", Json(new { ms = 1000 }), stop.Token)) is { Length: > 0 } && stop.IsCancellationRequested, "mcp time limit: Stop ends the wait");
         await Task.Delay(300);
         late = await Said(() => Call(hurried, "hang"));
-        int now = (await About(hurried)).GetProperty("pid").GetInt32();
+        int now = (await About(server)).GetProperty("pid").GetInt32();
         check(late.Contains("within 1 seconds") && now != pid && !Runs(pid), "mcp time limit: a program that says nothing any more is started again on the next call");
 
         first = Starts();
@@ -161,9 +165,16 @@ internal static class McpServerChecks
         await Call(server, "last"); await Task.Delay(400);
         check((await About(server)).GetProperty("calls").GetInt32() == 1 && Starts() == first + 2, "mcp end: a program that ended between two calls is started again, once");
 
+        // A read that waits keeps its thread, so none of these reads may be on the threads all of Mason works with.
+        ThreadPool.GetAvailableThreads(out int free, out _);
+        for (int i = 0; i < 6; i++) await About(Server("quiet" + i));
+        await Task.Delay(200);
+        ThreadPool.GetAvailableThreads(out int left, out _);
+        check(free - left < 6, $"mcp programs: six that are quiet leave the rest of Mason its threads ({free - left})");
+
         var slow = Server("slow", ("STAND_IN_WAIT", "1500")) with { TimeoutSeconds = 1 }; first = Starts();
         var starting = await Said(() => About(slow)); await Task.Delay(900);
-        check(starting == "slow is still starting. Try again in a moment." && (await About(slow)).GetProperty("calls").GetInt32() == 1 && Starts() == first + 1, "mcp start: a program that takes long to start, as npx does the first time, goes on starting: " + starting);
+        check(starting == "slow is still starting. Try again in a moment." && (await About(slow with { TimeoutSeconds = 120 })).GetProperty("calls").GetInt32() == 1 && Starts() == first + 1, "mcp start: a program that takes long to start, as npx does the first time, goes on starting: " + starting);
         var none = await Said(() => About(Server("none") with { Arguments = [Path.Combine(area, "no-such-script.cjs")] }));
         check(none == "none stopped before answering initialize.", "mcp start: a program that ends at once is named: " + none);
         CodeMcpRegistry.StopAll();
@@ -174,7 +185,7 @@ internal static class McpServerChecks
         using var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); int port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
         var url = $"http://127.0.0.1:{port}/mcp/"; using var mock = new HttpListener(); mock.Prefixes.Add(url); mock.Start();
         var seen = new ConcurrentQueue<(string Verb, string Method, string? Version, string? Session, string? Last, string? Key, JsonElement Body)>();
-        string version = "2025-06-18"; string? refusal = null; int asked = 0;
+        string version = "2025-06-18"; string? refusal = null; int asked = 0; HttpListenerResponse? open = null;
         async Task Answer(HttpListenerContext exchange)
         {
             var (request, response) = (exchange.Request, exchange.Response);
@@ -204,6 +215,14 @@ internal static class McpServerChecks
                 if (tool == "refuse") { await Send("application/json", JsonSerializer.Serialize(new { jsonrpc = "2.0", id = (int?)null, error = new { code = -32602, message = "page must be a number" } }), 400); return; }
                 if (tool == "big") { await Send("text/event-stream", "data: " + JsonSerializer.Serialize(new { jsonrpc = "2.0", method = "notifications/message", @params = new { data = new string('y', 1_200_000) } }) + "\n\ndata: " + Result(id, new { content = new[] { new { type = "text", text = "small" } } }) + "\n\n"); return; }
                 if (tool == "die") { response.ContentType = "text/event-stream"; response.SendChunked = true; await response.OutputStream.FlushAsync(); response.Abort(); return; }
+                if (tool == "exact")
+                {
+                    // The last 1024 bytes, as many as a StreamReader reads at once, come by themselves, and the stream stays open.
+                    var answer = Encoding.UTF8.GetBytes("data: " + Result(id, new { content = new[] { new { type = "text", text = new string('x', 3000) } } }) + "\n\n");
+                    response.ContentType = "text/event-stream"; response.SendChunked = true; open = response;
+                    await response.OutputStream.WriteAsync(answer.AsMemory(0, answer.Length - 1024)); await response.OutputStream.FlushAsync(); await Task.Delay(300);
+                    await response.OutputStream.WriteAsync(answer.AsMemory(answer.Length - 1024)); await response.OutputStream.FlushAsync(); return;
+                }
                 await Send("text/event-stream", "id: e1\nretry: 100\ndata:\n\n"); return;
             }
             await Send("application/json", Result(id, new { tools = new[] { new { name = "about" } } }));
@@ -224,6 +243,8 @@ internal static class McpServerChecks
             check(failed.Failed && Text(failed) == "no such page", "mcp http: an error the tool reports is its result");
             check(await Said(() => Call(server, "refuse")) == "web answered with an error: page must be a number", "mcp http: an error for one call says what the server said");
             check(Text(await Call(server, "big")) == "small", "mcp http: only the answer has a size limit, not what comes before it");
+            var full = await Said(() => Call(server, "exact")); open?.Abort();
+            check(full == "", "mcp http: an answer that just fills what is read at once is not waited on: " + full);
             var broken = await Said(() => Call(server, "die"));
             check(broken is "web stopped before answering tools/call." or "web could not be reached.", "mcp http: a broken connection is said in plain words: " + broken);
             version = "2099-01-01";

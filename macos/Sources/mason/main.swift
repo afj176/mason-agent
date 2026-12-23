@@ -1373,6 +1373,7 @@ final class CLI: ModelSelection {
             ("/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"),
             ("/mcp", "List your MCP servers and the tools Mason may call"),
             ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
+            ("/mcp add NAME --env X=VALUE PROGRAM", "Give the program an environment variable; ${X} is read when it starts"),
             ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
@@ -1414,7 +1415,7 @@ final class CLI: ModelSelection {
 
     /// MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.
     func mcp(_ rest: String) async throws {
-        let words = rest.split(separator: " ").map(String.init)
+        let words = McpEnvironment.words(rest)
         var servers = try Mcp.all(home: home)
         func index(_ name: String?) throws -> Int {
             guard let name, let found = servers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No MCP server named \(name ?? "").  /mcp lists them.") }
@@ -1434,37 +1435,19 @@ final class CLI: ModelSelection {
         switch words.first?.lowercased() {
         case nil, "list":
             if servers.isEmpty {
-                Term.line(Term.paint(Term.dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments]."))
+                Term.line(Term.paint(Term.dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME [--env NAME=VALUE] PROGRAM [ARGS]."))
                 return
             }
             Term.line()
             for server in servers {
                 Term.line("  \(Term.paint(server.enabled ? Term.accent : Term.dim, server.name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(Term.clip(server.transport, max(20, Term.width - 44)))" + Term.paint(Term.dim, (server.enabled ? "" : "  off") + (McpOAuth.signedIn(server, home: home) ? "  signed in" : "") + (server.timeoutSeconds.map { "  \(Int($0)) s limit" } ?? "")))
                 Term.line(Term.paint(Term.dim, "    " + (server.tools.isEmpty ? "no tools allowed yet" : "may call: " + server.tools.joined(separator: ", "))))
+                if let names = McpEnvironment.names(server) { Term.line(Term.paint(Term.dim, "    environment: " + names)) }
             }
             Term.line(Term.paint(Term.dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers; /mcp login NAME signs in to one that asks."))
         case "add":
-            guard words.count >= 3 else { throw MasonError("Use /mcp add NAME https://HOST/mcp [--header NAME:VALUE] [--timeout SECONDS], or /mcp add NAME /full/path/to/program [arguments].") }
-            guard !servers.contains(where: { $0.name.lowercased() == words[1].lowercased() }) else { throw MasonError("An MCP server named \(words[1]) is already registered.") }
-            var server = words[2].hasPrefix("/") ? McpServer(name: words[1], executable: words[2], arguments: Array(words.dropFirst(3))) : McpServer(name: words[1], endpoint: words[2])
-            if server.executable == nil {
-                // Headers (an API key, say) and the time one request may take, for an HTTP server.
-                var rest = Array(words.dropFirst(3))
-                while let option = rest.first {
-                    rest.removeFirst()
-                    guard let value = rest.first else { throw MasonError("\(option) needs a value.") }
-                    rest.removeFirst()
-                    switch option {
-                    case "--header":
-                        guard let colon = value.firstIndex(of: ":") else { throw MasonError("Write a header as NAME:VALUE.") }
-                        server.headers = (server.headers ?? [:]).merging([String(value[..<colon]): String(value[value.index(after: colon)...])]) { $1 }
-                    case "--timeout":
-                        guard let seconds = Double(value), (1...600).contains(seconds) else { throw MasonError("--timeout takes 1 to 600 seconds.") }
-                        server.timeoutSeconds = seconds
-                    default: throw MasonError("Unknown option \(option). Use --header or --timeout.")
-                    }
-                }
-            }
+            let server = try McpEnvironment.typed(Array(words.dropFirst()))
+            guard !servers.contains(where: { $0.name.lowercased() == server.name.lowercased() }) else { throw MasonError("An MCP server named \(server.name) is already registered.") }
             try Mcp.validate(server)
             servers.append(server); try Mcp.save(servers, home: home)
             Term.line("  Registered " + Term.paint(Term.bold, server.name) + Term.paint(Term.dim, "  ·  \(server.transport)  ·  no tools allowed yet"))
@@ -1495,11 +1478,7 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.dim, "  Removed \(removed.name)."))
         case "import":
             // The servers this project's .mcp.json lists, registered with no tools allowed yet.
-            let found = Mcp.importable(workspace.root, home: home)
-            guard !found.isEmpty else { Term.line(Term.paint(Term.dim, "  This project has no .mcp.json servers to import.")); return }
-            let done = try Mcp.importServers(found, home: home)
-            if !done.added.isEmpty { Term.line("  Imported " + done.added.joined(separator: ", ") + Term.paint(Term.dim, "  ·  no tools allowed yet; /mcp tools NAME shows what each offers.")) }
-            if !done.skipped.isEmpty { Term.line(Term.paint(Term.yellow, "  Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", "))) }
+            for line in try Mcp.importProject(workspace.root, home: home).components(separatedBy: "\n") { Term.line("  " + line) }
         case "login":
             let server = servers[try index(words.dropFirst().first)]
             Term.line(Term.paint(Term.dim, "  Signing in to \(server.name) in your browser…"))

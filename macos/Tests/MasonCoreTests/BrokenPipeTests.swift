@@ -31,8 +31,8 @@ final class BrokenPipeTests: XCTestCase {
     func testAServerThatEndedIsAnOrdinaryFailure() async throws {
         let link = try McpStdio(McpServer(name: "notes", executable: "/bin/sh", arguments: ["-c", "exec 0<&-; exit 0"], timeoutSeconds: 10))
         while link.process.isRunning { try await Task.sleep(nanoseconds: 10_000_000) }
-        do { _ = try await link.send("tools/list", [:], id: 1); XCTFail("nothing answers") }
-        catch { XCTAssertTrue(((error as? MasonError)?.description ?? "").hasPrefix("notes could not be reached: "), "\(error)") }
+        do { _ = try await link.send("tools/list", [:], id: 1, limit: 10); XCTFail("nothing answers") }
+        catch { XCTAssertEqual((error as? McpEnded)?.words, "notes stopped before answering tools/list.", "\(error)") }
     }
 
     func testCommandsStillEndWhenWhatReadsThemHasGone() async throws {

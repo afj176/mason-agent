@@ -118,16 +118,25 @@ internal sealed partial class CodeMcpErrorException(string server, JsonElement e
         : Version().Matches(About(error)).Select(m => m.Value).Distinct().ToArray();
 }
 
-/// <summary>Cuts what a server writes into lines. A line longer than one message may be is handed over cut at the limit, and
-/// the rest of it is passed over.</summary>
+/// <summary>Cuts what a server writes into lines. It is given the bytes as they come: a StreamReader that got a full buffer
+/// waits for more before it hands any of it over, also when the answer is already complete. A line longer than one message
+/// may be is handed over cut at the limit, and the rest of it is passed over.</summary>
 internal sealed class CodeMcpLines
 {
+    /// <summary>The most bytes to read, and to add, at once.</summary>
+    internal const int Piece = 8192;
     readonly StringBuilder line = new();
-    bool cut;
-    internal List<(string Text, bool Cut)> Add(char[] text, int count)
+    readonly Decoder decoder = Encoding.UTF8.GetDecoder();
+    readonly char[] text = new char[Encoding.UTF8.GetMaxCharCount(Piece)];
+    bool begun, cut;
+    internal List<(string Text, bool Cut)> Add(ReadOnlySpan<byte> bytes)
     {
         var whole = new List<(string, bool)>();
-        for (int from = 0; from < count;)
+        int count = decoder.GetChars(bytes, text, flush: false);
+        // A mark of the encoding at the very beginning is no text.
+        int first = !begun && count > 0 && text[0] == '\uFEFF' ? 1 : 0;
+        begun |= count > 0;
+        for (int from = first; from < count;)
         {
             int end = Array.IndexOf(text, '\n', from, count - from);
             int length = (end < 0 ? count : end) - from, room = CodeMcpMessages.Limit - line.Length;

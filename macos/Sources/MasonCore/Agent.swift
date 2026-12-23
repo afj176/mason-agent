@@ -2055,7 +2055,8 @@ public final class Agent {
                     }
                     Mcp.rememberStart(server, home: home)
                     emit(.status("Calling \(server.name) / \(tool)"))
-                    return finish(.completed, try await Mcp.request(server, .call(tool: tool, arguments: parsed), home: home))
+                    let result = try await Mcp.call(server, tool: tool, arguments: parsed, home: home)
+                    return finish(result.failed ? .failed : .completed, result.text)
                 }
                 let uri = text("uri")
                 if call.name == "mcp_read", uri == nil { throw MasonError("mcp_read needs a uri.") }
@@ -2081,7 +2082,8 @@ public final class Agent {
                     return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                 }
                 emit(.status("Calling \(native.server.name) / \(native.tool.name)"))
-                return finish(.completed, try await Mcp.request(native.server, .call(tool: native.tool.name, arguments: given), home: home))
+                let result = try await Mcp.call(native.server, tool: native.tool.name, arguments: given, home: home)
+                return finish(result.failed ? .failed : .completed, result.text)
             default:
                 if let (state, result) = try await performExtra(call, arguments: arguments, in: workspace, session: &session) { return finish(state, result) }
                 if let (state, result) = try await performComputer(call, arguments: arguments, session: &session) {
