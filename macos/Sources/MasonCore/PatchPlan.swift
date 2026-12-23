@@ -9,6 +9,12 @@ struct PatchPlan {
         let path: String
         let before: String?
         var after: String?
+
+        /// What the question calls it: "Edit src/a.txt".
+        var title: String {
+            if after == nil { return "Delete " + path }
+            return (before == nil ? "Create " : "Edit ") + path
+        }
     }
     private(set) var files: [Planned] = []
 

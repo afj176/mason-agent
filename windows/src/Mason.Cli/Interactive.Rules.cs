@@ -19,7 +19,7 @@ internal sealed partial class Interactive
         var detail = (edit ? CodeVisible.Text(request.Detail).ReplaceLineEndings("\n").Split('\n').Select(l => Term.Clip(l, width)) : CodeVisible.Wrap(request.Detail, width)).ToArray();
         int shown = command ? detail.Length : Math.Min(40, detail.Length);
         foreach (var line in detail.Take(shown)) Term.Line(bar + Term.Paint(!edit ? Term.Dim : line.StartsWith('+') ? Term.Green : line.StartsWith('-') ? Term.Red : Term.Dim, line));
-        if (detail.Length > shown) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - shown} more lines"));
+        if (detail.Length - shown is > 0 and var more) Term.Line(bar + Term.Paint(Term.Dim, $"… {more} more line{(more == 1 ? "" : "s")}"));
     }
 
     /// <summary>"Always allow…": what was offered, or what the user types instead. True when the rule is saved.</summary>

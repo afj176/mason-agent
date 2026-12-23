@@ -671,7 +671,7 @@ extension Agent {
                 loose = loose || located.loose
             }
             if session.permission == .reviewEdits {
-                let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
+                let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
                 if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }

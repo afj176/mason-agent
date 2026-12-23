@@ -2033,7 +2033,7 @@ public final class Agent {
                     after = content
                 }
                 if session.permission == .reviewEdits {
-                    let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
+                    let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
                     if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
                         return finish(.denied, "The user declined this edit. Do not retry it; ask what they want instead.")
                     }
@@ -2232,13 +2232,9 @@ public final class Agent {
     func applyPatch(_ patch: String, workspace: Workspace, session: inout Session) async throws -> (Activity.State, String) {
         let planned = try PatchPlan(patch, workspace: workspace, seen: &seen).files
         if session.permission == .reviewEdits {
-            var rows: [String] = []
-            for file in planned {
-                rows.append((file.after == nil ? "Delete " : file.before == nil ? "Create " : "Edit ") + file.path)
-                if let after = file.after { rows += Diff.lines(before: file.before, after: after).filter { $0.kind != .same }.prefix(40).map { "\($0.kind.rawValue) \($0.text)" } }
-            }
-            let title = planned.count == 1 ? (planned[0].after == nil ? "Delete " : planned[0].before == nil ? "Create " : "Edit ") + planned[0].path : "Patch \(planned.count) files"
-            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.prefix(120).joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch)), session: &session)) {
+            let rows = EditRows.of(planned.map { ($0.title, $0.before, $0.after) })
+            let title = planned.count == 1 ? planned[0].title : "Patch \(planned.count) files"
+            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
         }
