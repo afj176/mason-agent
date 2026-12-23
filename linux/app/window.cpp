@@ -1398,7 +1398,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     }, false);
     Glib::wrap(GTK_WINDOW(window_), true)->add_controller(shortcuts);
     controller_.save_failed.connect([this](const std::string& id, const std::string& reason) {
-        AdwToast* toast = adw_toast_new(reason.c_str());
+        AdwToast* toast = adw_toast_new(escape(reason).c_str());
         adw_toast_set_timeout(toast, 0);
         adw_toast_set_button_label(toast, "Retry save");
         auto* retry = new std::function<void()>([this, id] { controller_.retry_save(id); });
@@ -1417,7 +1417,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             dialog->show(*Glib::wrap(GTK_WINDOW(window_), true));
             return;
         }
-        AdwToast* toast = adw_toast_new(message.c_str());
+        // A toast reads its text as markup, and a question's command often holds & or <.
+        AdwToast* toast = adw_toast_new(escape(message).c_str());
         adw_toast_set_timeout(toast, 6);
         adw_toast_overlay_add_toast(toasts_, toast);
     });

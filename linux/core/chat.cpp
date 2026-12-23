@@ -5,6 +5,7 @@
 #include "mcp.hpp"
 #include "numbers.hpp"
 #include "shell.hpp"
+#include "tool_failure.hpp"
 #include "tools.hpp"
 #include "written_calls.hpp"
 
@@ -461,7 +462,7 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
     } catch (const std::exception& error) {
         step.state = "failed";
         if (!step.subject.empty() && call.name.rfind("web_", 0) == 0) step.subject += " · error";
-        return std::string("Error: ") + error.what();
+        return "Error: " + tool_failure::words(error);
     }
 }
 

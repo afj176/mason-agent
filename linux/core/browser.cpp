@@ -53,14 +53,15 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
   var q = new URLSearchParams(location.search), out = { steps: [], errors: [], title: '', text: '' }, f = document.getElementById('f');
   function done() { document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON'; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  // The page in the frame. One that left the project for another site can't be read.
+  function doc() { var d = f.contentDocument; if (!d) throw new Error('the page left this project for another site, which the check does not read'); return d; }
   // Requests the page has in flight (fetch and XMLHttpRequest); a check after a click or fill waits for them.
-  function track() { var w = f.contentWindow; if (!w || w.__masonPending !== undefined) return; w.__masonPending = 0; var of = w.fetch; if (of) w.fetch = function () { w.__masonPending++; return of.apply(this, arguments).finally(function () { w.__masonPending--; }); }; var X = w.XMLHttpRequest; if (X) { var os = X.prototype.send; X.prototype.send = function () { w.__masonPending++; this.addEventListener('loadend', function () { w.__masonPending--; }); return os.apply(this, arguments); }; } } async function settle() { var t = Date.now(); await sleep(50); while (((f.contentWindow || {}).__masonPending || 0) > 0 && Date.now() - t < 15000) await sleep(50); }
+  function track() { var w = f.contentWindow; if (!w || w.__masonPending !== undefined) return; w.__masonPending = 0; var of = w.fetch; if (of) w.fetch = function () { w.__masonPending++; return of.apply(this, arguments).finally(function () { w.__masonPending--; }); }; var X = w.XMLHttpRequest; if (X) { var os = X.prototype.send; X.prototype.send = function () { w.__masonPending++; this.addEventListener('loadend', function () { w.__masonPending--; }); return os.apply(this, arguments); }; } } async function settle() { var t = Date.now(); await sleep(50); doc(); while (((f.contentWindow || {}).__masonPending || 0) > 0 && Date.now() - t < 15000) await sleep(50); }
   try {
     var steps = JSON.parse(decodeURIComponent(escape(atob(q.get('steps') || 'W10='))));
     if (steps.length && steps[0].action === 'viewport') { f.style.width = Number(steps[0].width) + 'px'; steps.shift(); }
     await new Promise(function (r) { f.onload = r; f.src = q.get('page'); }); track();
     await sleep(300);
-    function doc() { return f.contentDocument; }
     function find(s) {
       if (s.selector) return doc().querySelector(s.selector);
       var want = String(s.text || '').trim().toLowerCase();
@@ -844,7 +845,7 @@ json offered_steps(const json& steps) {
 
 bool wants_screenshot(const json& steps) {
     if (!steps.is_array()) return false;
-    return std::any_of(steps.begin(), steps.end(), [](const json& step) { return step.is_object() && step.value("action", "") == "screenshot"; });
+    return std::any_of(steps.begin(), steps.end(), [](const json& step) { return step.is_object() && step.contains("action") && step["action"] == "screenshot"; });
 }
 
 std::string report(const Result& result, const std::string& page) {

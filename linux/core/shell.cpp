@@ -201,6 +201,9 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     CommandResult result;
     OutputKeeper kept;
     const auto started = std::chrono::steady_clock::now();
+    // The time a question about a host waits for the user is not the command's (docs/design/review-fixes.md §7).
+    const auto waited = [network] { return network ? static_cast<double>(network->waited().count()) / 1000 : 0; };
+    const double waited_before = waited();
     bool killed = false, stopped_by_user = false, exited = false;
     int status = 0;
     char buffer[4096];
@@ -218,7 +221,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
         if (!exited && waitpid(child, &status, WNOHANG) == child) exited = true;
         if (is_cancelled(cancel) && !killed) { stopped_by_user = true; kill_group(); }
-        if (!killed && seconds_since(started) > timeout_seconds) { result.timed_out = true; kill_group(); }
+        if (!killed && seconds_since(started) - (waited() - waited_before) > timeout_seconds) { result.timed_out = true; kill_group(); }
         if (exited) {
             // The shell is gone. Anything it left running in its session still holds the pipe; end it so the output can close.
             kill_group();

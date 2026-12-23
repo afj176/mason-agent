@@ -862,7 +862,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     activity.State = error is UnauthorizedAccessException ? "Denied" : error is CodeRepeatException ? "Skipped" : "Failed";
                     activity.Result = invalidPath || error is CodeWorkspaceDirectoryException
                         ? error.Message + " The selected workspace root is '.'. Correct the argument using a workspace-relative path. For a new root-level file, use its filename directly."
-                        : CodeToolFailure.Words(error);
+                        : CodeArgumentWords.Of(error, action.Tool, action.Arguments) ?? CodeToolFailure.Words(error);
                     result = new(activity.Result);
                 }
                 bool successfulRead = activity.State == "Completed" && action.Tool is ("read_file" or "open_file" or "list_files" or "search_text" or "search_files" or "search_next" or "read_lines");

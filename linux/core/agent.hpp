@@ -19,6 +19,7 @@
 #include "tools.hpp"
 #include "hooks.hpp"
 #include "model.hpp"
+#include "run_answers.hpp"
 #include "shell.hpp"
 
 namespace mason {
@@ -39,6 +40,9 @@ struct ApprovalRequest {
     std::string icon = "";
     /// For kReadImages: the model the request carries on with, once the user switched and it is ready.
     std::shared_ptr<std::optional<ModelEndpoint>> switched = nullptr;
+    /// What it is about to the letter, where the subject does not say it all: an edit's file and text, a command and its
+    /// folder, a call and its arguments. An answer holds for exactly this (docs/design/review-fixes.md §8).
+    std::string exact = "";
     /// The ask's tool when the model in use can't read a picture a step needs. `detail` names what it would look at.
     static constexpr const char* kReadImages = "read_images";
 };
@@ -423,8 +427,14 @@ private:
     std::atomic<bool> timed_out_{false};
     /// Milliseconds this request spent waiting for the user (approvals), which the time limit does not count.
     std::atomic<long long> waited_ms_{0};
-    /// Answers to approvals this run, by tool and subject (agent-loop.md §12).
-    std::map<std::string, bool> run_answers_;
+    /// Answers to approvals this run (agent-loop.md §12).
+    RunAnswers run_answers_;
+    /// A message from the user makes every question a new one.
+    void forget_answers();
+    /// Asks the user. The wait never counts toward the time limit.
+    bool ask(const ApprovalRequest& request);
+    /// Asks about a host. A "no" holds for the web tools, for commands and for helpers alike.
+    bool ask_about_host(const ApprovalRequest& request);
     /// When the wait for the user in progress began (steady clock, milliseconds), or 0 when nobody is being waited for.
     std::atomic<long long> waiting_since_ms_{0};
     /// Adds the steering messages that arrived since the last model call to the conversation.

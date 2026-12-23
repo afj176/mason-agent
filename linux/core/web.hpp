@@ -117,6 +117,8 @@ public:
     /// Searches with the provider chosen in Settings, never another (search-providers.md §2). The provider's host
     /// (or the configured SearXNG address) is not put to the per-host ask. Throws SearchFailed with the §4 words.
     Result search(const std::string& query, const CancelToken& cancel = nullptr);
+    /// Asks again about the hosts the user said no to.
+    void forget_declined() { std::erase_if(decided_, [](const auto& item) { return !item.second; }); }
 
 private:
     WebResponse get(const std::string& url, std::string& final_url, std::string& host, const CancelToken& cancel);

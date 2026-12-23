@@ -130,6 +130,19 @@ static class ToolFailureChecks
         var outside = await Work(Fresh(), Call("read_file", new { path = "../one" }), Call("read_file", new { path = "../two" }));
         check(outside.State == "Blocked", "two paths outside the project in a row still stop the run");
 
+        // ── arguments of the wrong kind ──────────────────────────────────────────────────────
+        foreach (var (tool, given, words) in new (string, object, string)[]
+        {
+            ("read_file", new { path = -1 }, "path must be text."), ("write_file", new { path = "n.txt", content = new[] { 1 } }, "content must be text."),
+            ("run_command", new { command = "echo hi", timeout_seconds = "30" }, "timeout_seconds must be a whole number."), ("run_command", new { command = new { line = "echo" } }, "command must be text."),
+            ("edit_file", new { path = "a.txt", edits = new object[] { new { old_text = "alpha", new_text = "beta" }, new { old_text = 1, new_text = "x" } } }, "edits[1].old_text must be text.")
+        })
+        {
+            var session = Fresh(); File.WriteAllText(Path.Combine(session.Workspace, "a.txt"), "alpha\n");
+            await Work(session, Call(tool, given)); var call = session.Activities.Last(a => a.Tool == tool);
+            check(call is { State: "Failed" } && call.Result.Contains(words) && session.State == "Completed", $"{tool} {Json(given)} says which argument is wrong: {call.Result}");
+        }
+
         // ── whatever else a tool throws ──────────────────────────────────────────────────────
         foreach (var (error, words) in new (Exception, string)[]
         {

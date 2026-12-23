@@ -221,8 +221,14 @@ public static class CodePageCheck
                         await Settle(page);
                         if (step.Action is "click" or "fill" or "press") done = new(step.Action, true, page.Url == was ? "" : "the page is now " + Where(page));
                         else
-                            try { done = await Do(step); }
-                            catch (Exception again) when (Failure(again)) { done = new(step.Action, false, CodeToolFailure.Words(again)); }
+                            for (int attempt = 0; ; attempt++)
+                                try { done = await Do(step); break; }
+                                catch (Exception again) when (Failure(again))
+                                {
+                                    // The page it went to can still be on its way.
+                                    if (attempt == 1 || !CodeToolFailure.Moved(again)) { done = new(step.Action, false, CodeToolFailure.Words(again)); break; }
+                                    await Settle(page);
+                                }
                     }
                 }
                 results.Add(done);

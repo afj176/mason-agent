@@ -85,6 +85,7 @@
 #include "design_look.hpp"
 #include "catalogue.hpp"
 #include "written_calls.hpp"
+#include "tool_failure.hpp"
 
 using namespace mason;
 
@@ -10477,6 +10478,8 @@ static void test_small_model_harness() {
 #include "sandbox_worktree_tests.inc"
 #include "sandbox_question_tests.inc"
 #include "model_reply_tests.inc"
+#include "tool_failure_tests.inc"
+#include "after_no_tests.inc"
 #include "number_text_tests.inc"
 #include "undrawn_block_tests.inc"
 #include "removed_server_tests.inc"
@@ -10534,6 +10537,8 @@ int main(int argc, char** argv) {
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
         {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},
+        {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
+        {"after a no", test_after_no}, {"after a no: hosts", test_after_no_hosts},
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},

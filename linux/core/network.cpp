@@ -381,6 +381,21 @@ void NetworkRelay::allow(const std::string& key) {
     decided_[to_lower(key)] = true;
 }
 
+void NetworkRelay::forget_declined() {
+    std::lock_guard<std::mutex> guard(lock_);
+    std::erase_if(decided_, [](const auto& item) { return !item.second; });
+}
+
+namespace {
+long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+}  // namespace
+
+std::chrono::milliseconds NetworkRelay::waited() const {
+    // In this order: a wait that ends in between is counted twice for a moment, never left out.
+    const long long since = asking_since_ms_.load();
+    return std::chrono::milliseconds(waited_ms_.load() + (since > 0 ? now_ms() - since : 0));
+}
+
 void NetworkRelay::serve() {
     while (true) {
         const int client = accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
@@ -402,7 +417,10 @@ bool NetworkRelay::allowed(const std::string& host) {
         const auto earlier = decided_.find(host);
         if (earlier != decided_.end()) return earlier->second;
     }
+    asking_since_ms_ = now_ms();
     const bool answer = approve_ && approve_(host);
+    waited_ms_ += now_ms() - asking_since_ms_;
+    asking_since_ms_ = 0;
     std::lock_guard<std::mutex> guard(lock_);
     decided_[host] = answer;
     return answer;

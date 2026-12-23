@@ -474,7 +474,7 @@ void MainWindow::add_note() {
 }
 
 void MainWindow::notes_toast(const std::string& text, std::function<void()> undo) {
-    AdwToast* toast = adw_toast_new(text.c_str());
+    AdwToast* toast = adw_toast_new(escape(text).c_str());
     adw_toast_set_timeout(toast, 6);
     if (undo) {
         adw_toast_set_button_label(toast, "Undo");

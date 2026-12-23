@@ -25,6 +25,12 @@ std::string read_or_empty(const fs::path& file) {
     }
 }
 
+/// A word of a hook file or a hook's answer. Anything but text says nothing.
+std::string word(const json& from, const char* name) {
+    const auto found = from.find(name);
+    return found != from.end() && found->is_string() ? found->get<std::string>() : "";
+}
+
 struct Ran {
     int exit_code = -1;
     std::string out, err;
@@ -118,7 +124,7 @@ std::vector<Command> parse(const std::string& text, const std::string& source, b
         if (!hooks.contains(event) || !hooks[event].is_array()) continue;
         for (const json& group : hooks[event]) {
             if (!group.is_object()) continue;
-            const std::string matcher = group.value("matcher", "");
+            const std::string matcher = word(group, "matcher");
             // {"matcher", "hooks": [{"type": "command", "command", "timeout"}]}, or a command written directly in the group.
             json list = group.contains("hooks") && group["hooks"].is_array() ? group["hooks"] : json::array({group});
             for (const json& hook : list) {
@@ -195,8 +201,8 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
         }
         const json reply = json::parse(trim(ran.out), nullptr, false);
         if (reply.is_object()) {
-            std::string decision = reply.value("decision", "");
-            std::string reason = reply.value("reason", "");
+            std::string decision = word(reply, "decision");
+            std::string reason = word(reply, "reason");
             if (reply.contains("hookSpecificOutput") && reply["hookSpecificOutput"].is_object()) {
                 const json& specific = reply["hookSpecificOutput"];
                 if (specific.contains("permissionDecision") && specific["permissionDecision"].is_string()) decision = specific["permissionDecision"].get<std::string>();
@@ -206,7 +212,7 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
             if (reply.contains("additionalContext") && reply["additionalContext"].is_string()) outcome.context += (outcome.context.empty() ? "" : "\n") + reply["additionalContext"].get<std::string>();
             if (reply.contains("continue") && reply["continue"].is_boolean() && !reply["continue"].get<bool>()) {
                 decision = "deny";
-                if (reason.empty()) reason = reply.value("stopReason", "");
+                if (reason.empty()) reason = word(reply, "stopReason");
             }
             if (decision == "deny" || decision == "block") {
                 outcome.deny = true;

@@ -1495,7 +1495,7 @@ void MainWindow::design_export(const std::string& format) {
         }
         Glib::signal_idle().connect_once([this, said, saved, folder, alive] {
             if (alive.expired()) return;
-            AdwToast* toast = adw_toast_new(said.empty() ? ("Saved " + saved + " to Downloads").c_str() : said.c_str());
+            AdwToast* toast = adw_toast_new(escape(said.empty() ? "Saved " + saved + " to Downloads" : said).c_str());
             adw_toast_set_timeout(toast, 6);
             if (said.empty()) {
                 adw_toast_set_button_label(toast, "Show in folder");

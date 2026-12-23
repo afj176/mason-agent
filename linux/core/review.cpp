@@ -54,7 +54,7 @@ ReviewFindings findings(const Session& session, const Workspace& workspace, Chat
     if (!items.is_array()) throw Error("The model did not answer with a list of findings.");
     for (const json& item : items) {
         if (found.comments.size() >= kLimit) break;
-        const std::string path = item.is_object() ? item.value("path", "") : "";
+        const std::string path = item.is_object() && item.contains("path") && item["path"].is_string() ? item["path"].get<std::string>() : "";
         const std::string evidence = item.is_object() && item.contains("evidence") && item["evidence"].is_string() ? trim(item["evidence"].get<std::string>()) : "";
         const std::string problem = item.is_object() && item.contains("problem") && item["problem"].is_string() ? trim(item["problem"].get<std::string>()) : "";
         int line = 0;

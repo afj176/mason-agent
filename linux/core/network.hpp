@@ -7,6 +7,8 @@
 #include "workspace.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <set>
 
 #include <cstdint>
@@ -97,6 +99,10 @@ public:
     std::vector<std::string> receipts();
     /// Allows a destination key from now on, without asking (the user chose "Allow <host> for this project").
     void allow(const std::string& key);
+    /// Asks again about the hosts the user said no to.
+    void forget_declined();
+    /// How long questions about hosts have waited for the user so far, one that is open now included.
+    std::chrono::milliseconds waited() const;
 
 private:
     void serve();
@@ -113,6 +119,7 @@ private:
     std::thread thread_;
     std::mutex lock_, asking_;
     std::map<std::string, bool> decided_;
+    std::atomic<long long> waited_ms_{0}, asking_since_ms_{0};
     std::vector<std::string> log_;
     bool stopped_ = false;
 };
