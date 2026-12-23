@@ -28,6 +28,7 @@
 #include "planning.hpp"
 #include "schedules.hpp"
 #include "script.hpp"
+#include "session_lock.hpp"
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
@@ -562,7 +563,8 @@ public:
         store_.save(session_);
     }
 
-    void loop(bool resumed) {
+    /// `note` is what to say about the session it starts with: newer ones that are open elsewhere.
+    void loop(bool resumed, const std::string& note) {
         if (!endpoint) find_running_model();
         std::vector<std::string> lines = {
             paint(std::string(term::bold) + term::accent, "Mason Agent") + paint(term::dim, "  ·  " + workspace_.root()),
@@ -581,6 +583,7 @@ public:
                 term::line("  " + picture[row] + (at >= 0 && at < static_cast<int>(lines.size()) ? "   " + lines[at] : ""));
             }
         }
+        if (!note.empty()) term::line("  " + paint(term::dim, note));
         // A newer release, from the last check; the cache is refreshed in the background, at most once a day. The
         // download of a release that is installed by now is cleared first.
         {
@@ -602,10 +605,17 @@ public:
         announce_background();
         while (true) {
             announce_background();
+            // The session this terminal went on from is free for another mason, and so is one that Mason Agent goes on
+            // with too while nothing is done here.
+            const bool shared = handed_off_ == session_.id;
+            store_.leave(shared ? std::set<std::string>{} : std::set<std::string>{session_.id});
+            if (!shared) store_.take(session_.id);
             const std::optional<std::string> input = read_request();
             if (!input) { term::line(); return; }
             if (input->empty()) continue;
             try {
+                ours_ = take_back();
+                if (!ours_ && !session_lock::leaves_alone(*input)) throw Error(session_lock::kElsewhere);
                 if (*input == "\x1b\x1b" || *input == "^[^[") { rewind_command(""); continue; }
                 if ((*input)[0] == '/') { if (!command(*input)) return; }
                 else send(answer_ask(*input));
@@ -615,6 +625,20 @@ public:
                 term::line(paint(term::red, std::string("✗ ") + error.what()));
             }
         }
+    }
+
+    /// After /design open the session goes on in Mason Agent too. Before anything is done with it here, what was done
+    /// there is read and said. False while Mason Agent works in it.
+    bool take_back() {
+        if (handed_off_ != session_.id) return true;
+        // The app leaves it within a second of the last thing done there.
+        for (int tries = 0; tries < 15 && !store_.take(session_.id); tries++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!store_.take(session_.id)) return false;
+        if (const std::optional<Session> latest = store_.open(session_.id)) {
+            for (size_t i = session_.turns.size(); i < latest->turns.size(); i++) term::line(paint(term::dim, "  In Mason Agent: ") + term::clip(replace_all(latest->turns[i].request, "\n", " "), std::max(20, term::width() - 20)));
+            session_ = *latest;
+        }
+        return true;
     }
 
     void shutdown() {
@@ -945,7 +969,7 @@ private:
             term::write("  Continue this run here? [y/N] ");
             const std::string answer = to_lower(trim(read_line().value_or("")));
             if (answer != "y" && answer != "yes") return;
-            const std::optional<Session> found = store_.reload(state.session);
+            const std::optional<Session> found = store_.open(state.session);
             if (!found) throw Error("This run's session could not be read.");
             session_ = *found;
             term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + words[1] + " brings its changes here" : ""));
@@ -987,14 +1011,6 @@ private:
         // A model this session loaded that ended by itself is forgotten; another loaded one takes over.
         if (loaded_.drop_ended() && endpoint && !lists_model(*endpoint)) use_loaded();
         if (!ensure_model(endpoint, endpoint_name, pinned)) return;
-        // After /design open the session went on in Mason Agent too: read it again, and say what was done there.
-        if (handed_off_) {
-            SessionStore::flush();
-            if (const std::optional<Session> latest = store_.reload(session_.id)) {
-                for (size_t i = session_.turns.size(); i < latest->turns.size(); i++) term::line(paint(term::dim, "  In Mason Agent: ") + term::clip(replace_all(latest->turns[i].request, "\n", " "), std::max(20, term::width() - 20)));
-                session_ = *latest;
-            }
-        }
         // Files named as @path join the session's references, so the model gets their contents (at most six).
         if (input.find('@') != std::string::npos) {
             try {
@@ -1515,7 +1531,7 @@ private:
         if (name == "/exit" || name == "/quit") return false;
         if (name == "/help" || name == "/?") { help(); return true; }
         if (name == "/new") {
-            if (!session_.turns.empty()) {
+            if (!session_.turns.empty() || !ours_) {
                 const Session previous = session_;
                 session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
                 session_.ask_only = previous.ask_only;
@@ -1556,7 +1572,7 @@ private:
             }
             const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= mine.size()) {
-                const std::optional<Session> whole = store_.load(mine[static_cast<size_t>(number) - 1].id);
+                const std::optional<Session> whole = store_.open(mine[static_cast<size_t>(number) - 1].id);
                 if (!whole) throw Error("That session could not be read.");
                 session_ = *whole;
                 term::line("  Resumed " + paint(term::bold, session_.title) + paint(term::dim, "  ·  " + mode_name()));
@@ -1566,7 +1582,7 @@ private:
             for (size_t i = 0; i < mine.size(); i++) {
                 const bool current = mine[i].id == session_.id;
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (current ? paint(term::bold, term::clip(mine[i].title, 60)) : term::clip(mine[i].title, 60)) +
-                           paint(term::dim, "  ·  " + mine[i].state + (current ? "  ← current" : "")));
+                           paint(term::dim, "  ·  " + mine[i].state + (current ? "  ← current" : !starts_with(mine[i].title, "Background: ") && store_.elsewhere(mine[i].id) ? "  ·  open in another mason" : "")));
             }
             if (std::any_of(mine.begin(), mine.end(), [&](const Session& item) { return item.workspace != workspace_.root(); })) {
                 term::line(paint(term::dim, "  A Background: session works in its run's worktree; continuing it changes the worktree, and /bg apply brings the changes here."));
@@ -1653,7 +1669,7 @@ private:
         if (name == "/changes") {
             // Review changes when done, the commit switch, and keeping or undoing what it changed (docs/design/access.md).
             const std::string said = keep::command(rest, session_, store_.home());
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
         }
@@ -1756,7 +1772,7 @@ private:
         }
         if (name == "/network") {
             for (const std::string& line : split(network_settings::session_command(rest, session_, store_.home()), '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/sandbox") {
@@ -1795,7 +1811,7 @@ private:
                 else send(" ");
             } else {
                 for (const std::string& line : split(review::command(rest, workspace_, session_), '\n')) term::line("  " + line);
-                store_.save(session_);
+                if (ours_) store_.save(session_);
             }
             return true;
         }
@@ -1805,7 +1821,7 @@ private:
                 ? busy<std::string>("Checking the milestone", [&](const std::function<void(const std::string&)>&, const CancelToken& cancel) { return milestones::command(rest, workspace_, session_, store_.home(), cancel); })
                 : milestones::command(rest, workspace_, session_, store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/review") {
@@ -1857,7 +1873,7 @@ private:
         }
         if (name == "/computer") {
             for (const std::string& line : split(computer::command(rest, store_.home()), '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/skills") { skills_command(rest); return true; }
@@ -1890,7 +1906,7 @@ private:
                 access_tools::confirm_full_access(store_.home());
             }
             const std::vector<std::string> lines = split(access_tools::command(rest, session_, store_.home()), '\n');
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             for (size_t i = 0; i < lines.size(); i++) {
                 // The listing: its title in bold and the hint dim.
                 if (rest.empty() && i == 0) term::line("  " + paint(term::bold, lines[i]));
@@ -1932,7 +1948,10 @@ private:
     /// Set while /design variants runs: what the worker does in place of a request.
     std::function<void(Agent&, const CancelToken&)> host_work_;
     /// Set once the session was handed to Mason Agent: the next request reads it again, with what was done there.
-    bool handed_off_ = false;
+    /// The session /design open handed to Mason Agent.
+    std::string handed_off_;
+    /// False while Mason Agent works in that session: a command that runs then leaves it as it is, and saves nothing.
+    bool ours_ = true;
     /// The project's design state (no watcher): the checks Mason made of each frame.
     std::unique_ptr<design::DesignState> design_state_;
     /// "See it live: /design open home.html" is printed once, after the first frame.
@@ -2164,7 +2183,7 @@ private:
         }
         if (verb == "open") {
             const std::string line = design::hand_off(store_, session_, words.size() > 1 ? words[1] : "");
-            handed_off_ = true;
+            handed_off_ = session_.id;
             term::line("  " + line);
             return;
         }
@@ -4691,13 +4710,11 @@ int main(int argc, char** argv) {
         std::future<Discovered> discovery;
         if (endpoint_url.empty()) discovery = std::async(std::launch::async, discover_running_model);
         SessionStore store;
-        std::optional<Session> session;
-        // The session index lists them; only the one used is read whole.
-        for (const Session& item : store.listing()) {
-            if (item.workspace != workspace.root() && item.project != workspace.root()) continue;
-            if ((item.turn_count() == 0) != resume) { session = store.load(item.id); break; }
-        }
-        if (resume && !session) throw Error("No saved session to resume in this folder.");
+        // One that no other program has open: the session used last with --resume, or one still waiting for its first
+        // request.
+        std::vector<std::string> skipped;
+        std::optional<Session> session = store.open_newest(workspace.root(), resume, skipped);
+        if (resume && !session) throw Error(skipped.empty() ? "No saved session to resume in this folder." : session_lock::kElsewhere);
         if (!session) {
             session = store.create(workspace.root());
             // A new session starts at Ask before changes, with "Review changes when done" from Settings.
@@ -4732,8 +4749,9 @@ int main(int argc, char** argv) {
             }
             cli.remember(ModelEndpoint{validated_endpoint(endpoint_url), model_id, ""}, model_id);
         }
-        cli.loop(resume);
+        cli.loop(resume, resume ? session_lock::skipped(skipped) : "");
         cli.shutdown();
+        store.leave();
         return 0;
     } catch (const std::exception& error) {
         term::raw(false);

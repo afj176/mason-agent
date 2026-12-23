@@ -348,6 +348,16 @@ void prune_server_logs(const fs::path& folder, size_t keep) {
     }
 }
 
+namespace {
+/// Closes every descriptor but the standard ones. For a forked child, so it allocates nothing.
+void close_inherited() {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) return;
+#endif
+    for (int fd = 3; fd < 4096; fd++) close(fd);
+}
+}  // namespace
+
 int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, LogCap limits) {
     if (arguments.empty()) throw Error("Nothing to start.");
     std::vector<char*> argv = to_argv(arguments);
@@ -363,6 +373,9 @@ int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, 
         // Mason starts models from short-lived worker threads.)
         setsid();
         reset_signals();
+        // It never becomes another program, so it drops what Mason has open here itself: a session's lock, say, would
+        // outlive Mason with it.
+        close_inherited();
         // Appending: every write lands at the current end, so the watcher can cut the log back while it runs. The
         // shared lock is held by this watcher and the program for as long as either runs, so pruning leaves it alone.
         const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);

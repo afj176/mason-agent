@@ -76,6 +76,10 @@ final class CLI: ModelSelection {
     /// `See it live: /design open NAME` is printed once, after the first frame (design-live.md §0).
     var seeItLiveShown = false
     let lastInterrupt = Box<Date>(.distantPast)
+    /// The session /design open handed to Mason Agent.
+    var handedOff: UUID?
+    /// False while Mason Agent works in that session: a command that runs then leaves it as it is, and saves nothing.
+    var ours = true
     /// The files the last "/files TEXT" listed, for "/files show N".
     var fileMatches: [String] = []
     /// What /discover read and listed (DiscoverCLI.swift).
@@ -149,18 +153,17 @@ final class CLI: ModelSelection {
             let workspace = try Workspace(path: values["workspace"] ?? FileManager.default.currentDirectoryPath)
             // The index is read first; only the session in use is read from its file (harness-speed.md §9).
             let store = try SessionStore(lazily: true)
-            let mine = store.summaries(in: workspace.root.path)
+            // One that no other program has open: the session used last with --resume, or one still waiting for its first
+            // request.
+            let resume = flags.contains("resume")
+            var skipped: [String] = []
             var session: Session
-            if flags.contains("resume") {
-                guard let latest = mine.first(where: { $0.turns > 0 }).flatMap({ store.session($0.id) }) else { throw MasonError("No saved session to resume in this folder.") }
-                session = latest
-            } else {
-                if let empty = mine.first(where: { $0.turns == 0 && $0.background == nil }).flatMap({ store.session($0.id) }) { session = empty }
-                else {
-                    session = try store.create(workspace: workspace.root.path)
-                    ChangesDefaults.load().apply(to: &session)
-                    try store.save(session)
-                }
+            if let free = store.openNewest(in: workspace.root.path, used: resume, skipped: &skipped) { session = free }
+            else if resume { throw MasonError(skipped.isEmpty ? "No saved session to resume in this folder." : SessionLock.elsewhereWords) }
+            else {
+                session = try store.create(workspace: workspace.root.path)
+                ChangesDefaults.load().apply(to: &session)
+                try store.save(session)
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let given = values["max-steps"] { cli.maxSteps = try Agent.maxSteps(given) }
@@ -172,7 +175,8 @@ final class CLI: ModelSelection {
                 // Remembered, so the next plain "mason" and the app use the same server while it is running.
                 cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model, pinned: true)
             }
-            await cli.loop(resumed: flags.contains("resume"))
+            await cli.loop(resumed: resume, note: resume ? SessionLock.skippedWords(skipped) : nil)
+            store.leave()
             await cli.stopGetting()
             cli.loaded.stopAll()
             await Mcp.stopAll()
@@ -211,10 +215,12 @@ final class CLI: ModelSelection {
         return true
     }
 
-    func loop(resumed: Bool) async {
+    /// `note` is what to say about the session it starts with: newer ones that are open elsewhere.
+    func loop(resumed: Bool, note: String? = nil) async {
         watchInterrupts()
         if endpoint == nil { await resolveModel(startup: true) }
         banner(resumed: resumed)
+        if let note { Term.line(Term.paint(Term.dim, "  " + note)) }
         // A newer release the last check found; the cache is refreshed in the background, at most once a day.
         if let release = UpdateCheck.available(UpdateCheck.load(home: home)) { Term.line(Term.paint(Term.dim, "  " + UpdateCheck.cliLine(release))) }
         // A newer llama.cpp for the build Mason manages, from the last daily check.
@@ -234,9 +240,16 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.dim, "  " + card.headline + " · " + card.line + " · /design review"))
         }
         while true {
+            // The session this terminal went on from is free for another mason, and so is one that Mason Agent goes on
+            // with too while nothing is done here.
+            let shared = handedOff == session.id
+            store.leave(except: shared ? [] : [session.id])
+            if !shared { _ = store.take(session.id) }
             guard let input = readRequest() else { Term.line(); return }
             if input.isEmpty { continue }
             do {
+                ours = takeBack()
+                guard ours || SessionLock.leavesAlone(input) else { throw MasonError(SessionLock.elsewhereWords) }
                 // Esc Esc on an empty prompt (then Enter) opens /rewind (docs/design/steps-and-rewind.md §5).
                 if input.count >= 2, input.allSatisfy({ $0 == "\u{1B}" }) { _ = try await command("/rewind") }
                 else if input.hasPrefix("/") { if try await command(input) == false { return } }
@@ -244,6 +257,22 @@ final class CLI: ModelSelection {
             } catch is CancellationError { Term.line(Term.paint(Term.yellow, "  Cancelled.")) }
             catch { Term.line(Term.paint(Term.red, "✗ " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
         }
+    }
+
+    /// After /design open the session goes on in Mason Agent too. Before anything is done with it here, what was done
+    /// there is read and said (design-tools.md §4.7). False while Mason Agent works in it.
+    func takeBack() -> Bool {
+        guard handedOff == session.id else { return true }
+        // The app leaves it within a second of the last thing done there.
+        for _ in 0..<15 where !store.take(session.id) { usleep(100_000) }
+        guard store.has(session.id) || store.take(session.id) else { return false }
+        if let latest = try? store.open(session.id) {
+            for turn in latest.turns.dropFirst(session.turns.count) {
+                Term.line(Term.paint(Term.dim, "  In Mason Agent: ") + Term.clip(turn.request.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 20)))
+            }
+            session = latest
+        }
+        return true
     }
 
     /// The session lines; in a wide colour terminal the app icon sits at the left with the lines beside its middle.
@@ -440,9 +469,6 @@ final class CLI: ModelSelection {
     // MARK: running a request
 
     func send(_ input: String, variants: (frame: String, count: Int)? = nil) async {
-        // What was done in Mason Agent on this session since (comments, knob keeps, Build it) is part of it: the
-        // terminal goes on from the session as saved (design-tools.md §4.7).
-        if let latest = store.reload(session.id), latest.updated > session.updated { session = latest }
         guard await resolveModel() else { return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
@@ -910,7 +936,7 @@ final class CLI: ModelSelection {
         case "/help", "/?": help()
         case "/theme": CLI.theme(rest)
         case "/new":
-            if !session.turns.isEmpty {
+            if !session.turns.isEmpty || !ours {
                 let previous = session
                 session = try store.create(workspace: workspace.root.path, permission: previous.permission)
                 session.askOnly = previous.askOnly; try store.save(session)
@@ -943,13 +969,13 @@ final class CLI: ModelSelection {
                 if let id = mine[number - 1].background, let run = runs.first(where: { $0.task.id == id }), run.status.active {
                     throw MasonError("That background run is still working. /bg open shows what it has done; continue it when it is done.")
                 }
-                guard let opened = store.session(mine[number - 1].id) else { throw MasonError("That session's file could not be read.") }
+                guard let opened = try store.open(mine[number - 1].id) else { throw MasonError("That session's file could not be read.") }
                 session = opened
                 Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
                 Term.line()
                 for (index, item) in mine.enumerated() {
-                    Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(item.id == session.id ? Term.paint(Term.bold, Term.clip(item.title, 60)) : Term.clip(item.title, 60))" + Term.paint(Term.dim, "  ·  \(item.state)" + (item.id == session.id ? "  ← current" : "")))
+                    Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(item.id == session.id ? Term.paint(Term.bold, Term.clip(item.title, 60)) : Term.clip(item.title, 60))" + Term.paint(Term.dim, "  ·  \(item.state)" + (item.id == session.id ? "  ← current" : item.background == nil && store.elsewhere(item.id) ? "  ·  open in another mason" : "")))
                 }
                 Term.line(Term.paint(Term.dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."))
             }
@@ -1126,7 +1152,7 @@ final class CLI: ModelSelection {
         case "/access":
             if case .level(.full) = Access.parse(rest), !confirmsFullAccess() { break }
             let said = Access.command(rest, session: &session, home: home)
-            try store.save(session)
+            if ours { try store.save(session) }
             for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             if case .level(.auto) = Access.parse(rest), !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
         case "/tools":
@@ -1166,7 +1192,7 @@ final class CLI: ModelSelection {
             try await searchCommand(rest)
         case "/network":
             for line in try NetworkSettings.sessionCommand(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-            try store.save(session)
+            if ours { try store.save(session) }
         case "/sandbox":
             for line in try SandboxSettings.command(rest, workspace: session.listedProject, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/roles", "/role": Term.line("  " + ModelsWords.oneModel)
@@ -1187,7 +1213,7 @@ final class CLI: ModelSelection {
                 if (session.comments ?? []).isEmpty { Term.line(Term.paint(Term.dim, "  No comments are waiting.")) } else { await send(" ") }
             } else {
                 for line in try Review.command(rest, workspace: workspace, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-                try store.save(session)
+                if ours { try store.save(session) }
             }
         case "/milestone", "/milestones":
             // A check can run a workflow, so it shows progress and can be stopped.
@@ -1206,7 +1232,7 @@ final class CLI: ModelSelection {
             }
             session = changed
             for line in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-            try store.save(session)
+            if ours { try store.save(session) }
         case "/review":
             guard await resolveModel() else { break }
             guard let endpoint, let model = try? OpenAIClient(endpoint) else { throw MasonError("No model is running. /models lists the ones on this computer.") }

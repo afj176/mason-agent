@@ -7,7 +7,8 @@ import MasonCore
 extension AppModel {
     /// Opens a new session holding the conversation before this request, with the request back in the request box.
     func forkSession(before turn: Turn, restoreFiles: Bool) {
-        guard !running, var current = session, let store, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        // Putting files back changes this session too; without it only its copy is new.
+        guard !running, var current = restoreFiles ? editable() : session, let store, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
         do {
             let made = try SessionTransfer.fork(&current, store: store, turn: index, restoreFiles: restoreFiles)
             replace(current)

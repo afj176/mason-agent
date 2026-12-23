@@ -71,6 +71,9 @@ public sealed class LocalTasks
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     public LocalTaskSpec Spec(Guid id) => Read<LocalTaskSpec>(Path.Combine(Folder(id),"request.json"));
+    /// <summary>The user deleted the run's session, so it isn't listed again. The run keeps its place in /bg, and its files.</summary>
+    public void SessionDeleted(Guid id) { if (Directory.Exists(Folder(id))) File.WriteAllText(Path.Combine(Folder(id),"session-deleted"), ""); }
+    public bool IsSessionDeleted(Guid id) => File.Exists(Path.Combine(Folder(id),"session-deleted"));
     public void ForgetKeys(LocalTaskSpec spec)
     {
         if(spec.Models is not {} options)return;

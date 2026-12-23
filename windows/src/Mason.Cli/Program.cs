@@ -108,7 +108,7 @@ try{
     var host=Path.GetFullPath(Interactive.DataHome());
     CodeTrust.FirstStart(host);
     if(trust&&CodeTrust.Trust(host,scope.Root) is {} note)Console.Error.WriteLine(note);
-    using var store=new CodeStore(profile,host,lazy:true);
+    using var store=CodeTerminalStores.Journal(profile,host,values.ContainsKey("resume"));
     var session=values.TryGetValue("resume",out var id)?store.Find(Guid.Parse(id))??throw new InvalidOperationException("No saved session has that id."):store.New(scope.Root);
     if(!scope.Root.Equals(session.Workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Resumed workspace mismatch.");
     session.Mode=auto||edits?"build":"ask";session.Permission=auto?CodePermission.Auto:edits?CodePermission.WorkspaceEdits:CodePermission.ReadOnly;

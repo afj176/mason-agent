@@ -329,6 +329,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             for (const Session& item : store.sessions_in(workspace.root())) {
                 if (item.id == values["resume"]) session = item;
             }
+            if (session) session = store.open(session->id);
             if (!session) throw Error("No session " + values["resume"] + " for this project in that journal.");
             session->permission = level;
         } else {

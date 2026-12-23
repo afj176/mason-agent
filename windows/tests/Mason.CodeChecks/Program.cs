@@ -45,6 +45,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     return;
 }
 if(args.Length==2 && args[0]=="--sanitized-export-checks"){int count=0;SanitizedExportChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" sanitized export checks passed.");return;}
+if(args.Length==2 && args[0]=="--open-sessions-checks"){int count=0;OpenSessionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" open-session checks passed.");return;}
 if(args.Length==2 && args[0]=="--request-places-checks"){int count=0;await RequestPlacesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" request-place checks passed.");return;}
 if(args.Length==2 && args[0]=="--engine-build-checks"){int count=0;await EngineBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" engine build checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent run checks passed.");return;}
@@ -544,6 +545,7 @@ try
     await AgentsChecks.Run(root, Check);
     SanitizedExportChecks.Run(root, Check);
     await RequestPlacesChecks.Run(root, Check);
+    OpenSessionsChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);
     await CodingCompactionChecks.Run(root, workspace, Check);
     await CodingPanelChecks.Run(root, workspace, Check);

@@ -27,6 +27,7 @@
 #include "live.hpp"
 #include "../cli/terminal.hpp"
 #include "keep.hpp"
+#include "session_lock.hpp"
 #include "visuals.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
@@ -112,7 +113,12 @@ struct Sandbox {
         fs::create_directories(project);
         write("calc.py", "def add(a, b):\n    return a - b\n");
     }
-    ~Sandbox() { SessionStore::flush(); std::error_code ignored; fs::remove_all(base, ignored); }
+    ~Sandbox() {
+        SessionStore::flush();
+        for (const fs::path& file : session_lock::held_in(home / "sessions")) session_lock::release(file);
+        std::error_code ignored;
+        fs::remove_all(base, ignored);
+    }
     void write(const std::string& name, const std::string& content) const {
         fs::create_directories((project / name).parent_path());
         std::ofstream(project / name, std::ios::binary) << content;
@@ -10487,6 +10493,8 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
+        {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},
+        {"one program per session: commands that leave it alone", test_commands_that_leave_a_session_alone},
         {"rewind and fork: the request's place", test_turn_places}, {"rewind and fork: a shortened conversation", test_turn_places_shortened}, {"rewind and fork: sessions without places", test_turn_places_of_old_sessions},
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},

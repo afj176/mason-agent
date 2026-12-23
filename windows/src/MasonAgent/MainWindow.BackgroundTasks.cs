@@ -196,7 +196,7 @@ public sealed partial class MainWindow
             void OpenRun()
             {
                 var mine = status.Session is { } mirror ? codeStore?.Find(mirror) : null;
-                if (mine == null) { message.Text = "The run's session is still being added to the list. Try again in a moment."; return; }
+                if (mine == null) { message.Text = tasks.IsSessionDeleted(id) ? CodeBackground.SessionDeleted : "The run's session is still being added to the list. Try again in a moment."; return; }
                 // A foreground run cannot be left mid-way, so the background run opens read-only in a tab beside it.
                 if (ForegroundBusy)
                 {

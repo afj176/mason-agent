@@ -79,7 +79,8 @@ internal sealed partial class Interactive
 
     void DeleteSession(string rest)
     {
-        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
+        SyncBackground();
+        var mine = store.Numbered(projectScope.Root, session.Id);
         if (!int.TryParse(rest.Trim(), out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use /sessions delete NUMBER from the /sessions list.");
         var doomed = mine[number - 1];
         if (!Confirm("Delete \"" + Term.Clip(doomed.Title, 50) + "\" and its history? This cannot be undone.")) { Term.Line(Term.Paint(Term.Dim, "  Kept.")); return; }

@@ -12,7 +12,8 @@ extension AppModel {
         switch name {
         case "/network":
             // In a session the choice is the session's; without one it is the computer's.
-            guard var current = session else { return (try NetworkSettings.command(rest, home: home), nil) }
+            guard session != nil else { return (try NetworkSettings.command(rest, home: home), nil) }
+            guard let id = selection, opens(id), var current = session else { throw MasonError(SessionLock.readingWords) }
             let said = try NetworkSettings.sessionCommand(rest, session: &current, home: home)
             save(current)
             return (said, nil)

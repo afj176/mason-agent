@@ -192,6 +192,15 @@ internal static class AgentsChecks
             var continued = CodeBackground.Sync(cli, tasks, project).SingleOrDefault();
             check(continued is { BackgroundSettled: true } && continued.Workspace == place.Workspace && CodeStore.Home(continued) == new CodeWorkspace(project).Root,
                 "/resume lists a finished background run under its project, ready to continue in its worktree");
+            var own = cli.New(project); own.Turns.Add(new() { Text = "Tidy the page" }); cli.Save(own);
+            check(cli.Numbered(project, own.Id).Select(r => r.Id).ToHashSet().SetEquals([own.Id, continued!.Id]) && cli.Numbered(project, own.Id).Select(r => r.Updated).SequenceEqual(cli.Numbered(project, own.Id).Select(r => r.Updated).OrderDescending()) && cli.Numbered(plain, own.Id).Count == 0,
+                "the numbers in /sessions count this project's background runs, newest first, and no other project's");
+            check(cli.Delete(continued.Id) && CodeBackground.Sync(cli, tasks, project).Count == 0 && cli.Numbered(project, own.Id).Select(r => r.Id).SequenceEqual([own.Id]) && tasks.Everything().Contains(id),
+                "a background session that is deleted stays deleted, and its run stays in /bg");
+        }
+        using (var later = new CodeStore(Path.Combine(area, "cli"), home))
+        {
+            check(CodeBackground.Sync(later, tasks, project).Count == 0 && later.Summaries.Count == 1, "also in the next mason");
         }
         check(new CodeTab { Kind = "run", Target = Guid.NewGuid().ToString(), DisplayTitle = "Background: Add a footer" }.Title == "Background: Add a footer" && new CodeTab { Kind = "tasks" }.Title == "Background",
             "a background run opens read-only in a tab named after it, beside a run in progress");

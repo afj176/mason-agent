@@ -505,7 +505,7 @@ extension AppModel {
 
     /// Adds a comment on an element of a frame: a numbered pin there and a chip on the message box (§4.2).
     func addDesignComment(_ pick: DesignModel.Pick, note: String) {
-        guard var current = session, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard var current = editable(), !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         do {
             let comment = try DesignComments.make(frame: pick.frame, selector: pick.selector, text: pick.text, description: pick.description, x: pick.x, y: pick.y, note: note)
             current.comments = (current.comments ?? []) + [comment]
@@ -516,7 +516,7 @@ extension AppModel {
 
     /// × on the chip: the design comments and their pins go.
     func clearDesignComments() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         DesignComments.clear(&current)
         save(current)
     }
@@ -530,7 +530,7 @@ extension AppModel {
 
     /// Edit text: written back when the text is found once, else sent as a comment; the thread gets a note.
     func designTextChanged(frame: String, selector: String, description: String, old: String, new: String, x: Double, y: Double) {
-        guard !designBusy(), var current = session,let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(),let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             // Recorded as a change of the session, so Changes, Undo and Rewind cover it.
             _ = try DesignRecord.textEdit(&current, workspace: workspace, frame: frame, old: old, new: new, selector: selector, description: description, x: x, y: y)
@@ -541,7 +541,7 @@ extension AppModel {
 
     /// Keep on knobs: each changed value is written into the frame or tokens.css, recorded as a change of the session.
     func keepDesignKnobs() {
-        guard !designBusy(), var current = session,let frame = design.focused, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(),let frame = design.focused, let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             _ = try DesignRecord.keepKnobs(&current, workspace: workspace, values: design.changedKnobs, frame: frame, state: design.state)
             design.knobValues = [:]
@@ -552,7 +552,7 @@ extension AppModel {
 
     /// Keep on Look: every value goes into tokens.css as one change of the user's, and the model is told (design-canvas.md §6).
     func keepDesignLook() {
-        guard !designBusy(), var current = session, let look = design.look, let file = design.state.system?.tokensFile,
+        guard !designBusy(), var current = editable(), let look = design.look, let file = design.state.system?.tokensFile,
               let workspace = try? Workspace(path: current.workspace) else { return }
         let values = look.changes(design.tuning.state)
         guard !values.isEmpty else { return }
@@ -569,7 +569,7 @@ extension AppModel {
 
     /// Use 72 px on a finding: the other pages' titles take the token, as the user's change (design-canvas.md §7).
     func useDesignMatch(_ use: DesignMatch.Use) {
-        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(), let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             try DesignRecord.useTitle(&current, workspace: workspace, use: use)
             save(current)
@@ -594,7 +594,7 @@ extension AppModel {
 
     /// Open in Design on a reply's ```html block: written as a new frame, recorded, and focused.
     func openInlineHTML(_ block: DesignInline.Block) {
-        guard !designBusy(), var current = session,let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(),let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             let path = try DesignInline.saveFrame(&current, workspace: workspace, block: block)
             save(current)
@@ -607,6 +607,7 @@ extension AppModel {
     /// Variants (§4.4): helpers the host starts on the same model, one per variant, then side by side.
     func runVariants(of frame: String, count: Int, direction: String) {
         design.variantsAsking = false
+        guard editable() != nil else { return }
         designRun = (frame, count, direction)
         draft = DesignWords.variantsHeader(DesignState.name(of: frame)) + (direction.isEmpty ? "" : " · " + direction)
         design.variantsOf = frame
@@ -615,7 +616,7 @@ extension AppModel {
 
     /// Keep this one: the chosen variant takes the frame's name; the original and the others move to design/old/.
     func keepVariant(_ chosen: String) {
-        guard !designBusy(), var current = session,let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(),let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             // A file change of the session: Changes and Undo cover it (design-tools.md §4.7).
             _ = try DesignRecord.keepVariant(&current, workspace: workspace, chosen: chosen, state: design.state)
@@ -730,7 +731,7 @@ extension AppModel {
 
     /// Fix the differences: one request that lists them, with both pictures.
     func fixDesignDifferences() {
-        guard let comparison = design.comparison, var current = session else { return }
+        guard let comparison = design.comparison, var current = editable() else { return }
         let pictures = [comparison.framePicture, comparison.builtPicture].compactMap { $0 }.map { URL(fileURLWithPath: current.workspace).appendingPathComponent($0).path }
         if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; save(current) }
         design.comparing = false
@@ -745,7 +746,7 @@ extension AppModel {
 
     /// A property changed in the Properties column: one adjustment per element and property, live on the frame.
     func adjustDesign(_ selection: DesignSelection, property: String, value: String, token: String? = nil) {
-        guard var current = session, let frame = design.focus else { return }
+        guard var current = editable(), let frame = design.focus else { return }
         var state = current.designState
         DesignAdjust.set(&state.adjustments, selection.adjustment(frame: frame, property: property, new: value, token: token))
         current.designState = state
@@ -758,7 +759,7 @@ extension AppModel {
     }
 
     func undoDesignAdjustment() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         guard let undone = DesignAdjust.undo(&state.adjustments) else { return }
         current.designState = state
@@ -767,7 +768,7 @@ extension AppModel {
     }
 
     func clearDesignAdjustments() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         for change in current.designState.adjustments { design.focusedView?.run(DesignFrameScript.unstyle(change.selector, change.property)) }
         var state = current.designState
         state.adjustments = []
@@ -784,7 +785,7 @@ extension AppModel {
 
     /// Apply myself: written into the frames as the user's change; what cannot be placed stays pending.
     func applyDesignAdjustments() {
-        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(), let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             _ = try DesignAdjust.applyMyself(&current, workspace: workspace)
             save(current)
@@ -807,7 +808,7 @@ extension AppModel {
             self.design.showingBefore = false
             self.design.showAdjustments(list)
             DesignSnapshot.take(view, name: name.deletingPathExtension + "-after") { [weak self] after in
-                guard let self, var current = self.session else { return }
+                guard let self, var current = self.editable() else { return }
                 let pictures = [before, after].compactMap { $0 }
                 if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; self.save(current) }
                 self.draft = DesignAdjust.request(list) + (self.draft.isEmpty ? "" : "\n\n" + self.draft)
@@ -819,7 +820,7 @@ extension AppModel {
 
     /// Sent: the adjustments leave the bar; the frame keeps showing them until Mason writes it.
     private func clearPendingAdjustments() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         state.adjustments = []
         current.designState = state
@@ -828,7 +829,7 @@ extension AppModel {
 
     /// Link to…: the element points at another frame, written as the user's change.
     func linkDesign(_ selection: DesignSelection, to target: String) {
-        guard !designBusy(), var current = session, let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(), let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             try DesignSource.link(&current, workspace: workspace, frame: frame, tag: selection.tag, id: selection.elementId.isEmpty ? nil : selection.elementId,
                                   text: selection.text, label: selection.label, to: target)
@@ -857,7 +858,7 @@ extension AppModel {
 
     /// Marks belong to the session they were drawn in, and go with that session's next message.
     private func keepMark(_ mark: DesignMark, in id: UUID) {
-        guard var current = sessions.first(where: { $0.id == id }) else { return }
+        guard claim(id), var current = sessions.first(where: { $0.id == id }) else { return }
         var state = current.designState
         state.marks.append(mark)
         current.designState = state
@@ -866,7 +867,7 @@ extension AppModel {
     }
 
     func eraseDesignMark(frame: String, at point: CGPoint) {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         DesignMarks.erase(&state.marks, frame: frame, at: (Double(point.x), Double(point.y)))
         current.designState = state
@@ -876,7 +877,7 @@ extension AppModel {
 
     /// Clear, or × on the chip: this session's marks go.
     func clearDesignMarks() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         state.marks = []
         current.designState = state
@@ -921,7 +922,7 @@ extension AppModel {
     }
 
     func keepProposalItem(_ id: String, _ keep: Bool) {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         state.proposal[id] = keep
         current.designState = state
@@ -929,7 +930,7 @@ extension AppModel {
     }
 
     func keepAllProposal() {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         var state = current.designState
         state.proposal = [:]
         current.designState = state
@@ -938,7 +939,7 @@ extension AppModel {
 
     /// Done: only kept items are written to design/DESIGN.md and design/tokens.css.
     func finishProposal() {
-        guard !designBusy(), var current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(), let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             _ = try DesignProposal.finish(&current, workspace: workspace)
             save(current)
@@ -951,7 +952,7 @@ extension AppModel {
     // MARK: History (§5)
 
     func restoreDesignVersion(_ file: String) {
-        guard !designBusy(), var current = session, let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !designBusy(), var current = editable(), let frame = design.focus, let workspace = try? Workspace(path: current.workspace) else { return }
         do {
             try DesignVersions.restore(&current, workspace: workspace, frame: frame, file: file)
             save(current)
@@ -1002,6 +1003,8 @@ extension AppModel {
         do {
             let session = try DesignHandOff.adopt(URL(fileURLWithPath: file), store: store)
             replace(session)
+            // The terminal goes on with it too.
+            openSessions?.share(session.id)
             pane = .code
             selection = session.id
             design.use(session.workspace)

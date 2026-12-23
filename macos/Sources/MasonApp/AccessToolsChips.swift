@@ -9,7 +9,7 @@ extension AppModel {
 
     /// Sets the session's Internet choice, stored where /network stores it.
     func setInternet(_ mode: String) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         Access.setInternet(mode, session: &current, home: dataHome)
         save(current)
     }

@@ -3,6 +3,7 @@
 #include <mutex>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "util.hpp"
 
@@ -346,6 +347,21 @@ public:
     static std::unique_ptr<SessionStore> in_memory(fs::path home);
     /// Reads one session from disk again (another process may have written it), or adds it when it is new here.
     std::optional<Session> reload(const std::string& id);
+
+    /// Makes a session this program's to change (docs/design/review-fixes.md §14): false while another program has it
+    /// open. It stays so until `leave`, and at the latest until the program ends. Saving a session takes it too.
+    bool take(const std::string& id);
+    /// Whether this program has it, and whether another one does.
+    bool has(const std::string& id) const;
+    bool elsewhere(const std::string& id) const;
+    /// Leaves every session but these to other programs, once what was saved is on disk. Returns the ones it left.
+    std::vector<std::string> leave(const std::set<std::string>& keep = {});
+    /// Takes a session and reads it from disk again, as the program that had it before may have changed it. Throws
+    /// while another program has it open; nothing when it can't be read.
+    std::optional<Session> open(const std::string& id);
+    /// The newest session of a folder that no other program has open, opened: with `used` the last one with requests,
+    /// otherwise one that waits for its first. `skipped` gets the titles of the newer ones that are open elsewhere.
+    std::optional<Session> open_newest(const std::string& workspace, bool used, std::vector<std::string>& skipped);
     const fs::path& home() const { return home_; }
     const fs::path& folder() const { return folder_; }
     /// Newest first, every one whole (each partial one is read now).
@@ -366,6 +382,9 @@ private:
     mutable std::map<std::string, std::weak_ptr<const Session>> recent_;
     /// The whole session for `stub`, from the latest save or from disk. Called with lock_ held.
     std::optional<Session> whole(const Session& stub) const;
+    std::optional<Session> read_again(const std::string& id, bool interrupted);
+    fs::path lock_file(const std::string& id) const { return folder_ / (id + ".lock"); }
+    bool running_elsewhere(const Session& session) const;
     /// The app saves from the engine thread and the main thread; saving, creating and removing take this lock.
     mutable std::mutex lock_;
 };

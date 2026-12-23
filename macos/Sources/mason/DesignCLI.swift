@@ -103,8 +103,10 @@ extension CLI {
     /// Agent with `--open-session FILE --design FRAME` (§9.4). A running app hears it through a distributed notification.
     func openInApp(frame: DesignFrame) throws {
         try store.save(session)
-        store.flush()
         let file = try DesignHandOff.export(session, home: home)
+        // The app opens the session when it works in it, and this terminal takes it back for its next request
+        // (docs/design/review-fixes.md §14).
+        store.leave()
         #if os(macOS)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -113,6 +115,7 @@ extension CLI {
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw MasonError("Mason Agent could not be opened. It comes with mason; open it once from Applications.") }
+        handedOff = session.id
         DistributedNotificationCenter.default().postNotificationName(Notification.Name(DesignHandOff.notification), object: file.path,
                                                                      userInfo: ["design": frame.path], deliverImmediately: true)
         #else

@@ -487,12 +487,12 @@ public final class SessionStore: @unchecked Sendable {
             let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
             if lazily, let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), var entry = indexed[id],
                let saved = entry.saved, let modified, abs(saved - modified) < 0.001 {
-                if Self.interrupts(entry.state) { entry.state = "Interrupted" }
+                if Self.interrupts(entry.state), !elsewhere(id) { entry.state = "Interrupted" }
                 order.append(entry)
                 continue
             }
             guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { continue }
-            let adjusted = Self.adjusted(session)
+            let adjusted = asShown(session)
             loaded[adjusted.id] = adjusted
             var entry = SessionSummary(session, saved: modified)
             entry.state = adjusted.state
@@ -520,6 +520,9 @@ public final class SessionStore: @unchecked Sendable {
         return session
     }
 
+    /// The session as this program shows it: a run going on in another program is not an interrupted one.
+    private func asShown(_ session: Session) -> Session { Self.interrupts(session.state) && elsewhere(session.id) ? session : Self.adjusted(session) }
+
     /// Reads every session not read yet (a lazily opened store, asked for all of them).
     private func loadAll() {
         lock.lock()
@@ -536,7 +539,7 @@ public final class SessionStore: @unchecked Sendable {
         if let known = loaded[id] { lock.unlock(); return known }
         lock.unlock()
         guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
-        let adjusted = Self.adjusted(session)
+        let adjusted = asShown(session)
         lock.lock(); defer { lock.unlock() }
         if let known = loaded[id] { return known }
         loaded[id] = adjusted
@@ -603,6 +606,7 @@ public final class SessionStore: @unchecked Sendable {
 
     /// Saves now: the file is written before this returns, after any queued save of the same session.
     public func save(_ session: Session) throws {
+        guard take(session.id) else { throw MasonError(SessionLock.elsewhereWords) }
         var copy = session
         copy.updated = Date()
         let data = try encoder.encode(copy)
@@ -616,6 +620,10 @@ public final class SessionStore: @unchecked Sendable {
     /// Saves soon: the session is current in memory at once and written by the store's writer, in order; when several
     /// saves of a session wait, only the newest is written. `flush()` waits for the writes.
     public func saveSoon(_ session: Session) {
+        guard take(session.id) else {
+            writer.async { [weak self] in self?.writeFailures[session.id] = MasonError(SessionLock.elsewhereWords) }
+            return
+        }
         var copy = session
         copy.updated = Date()
         let generation = remember(copy)
@@ -636,10 +644,12 @@ public final class SessionStore: @unchecked Sendable {
     /// Reads one session again from its file, as another process (a background run) may have saved it since.
     /// Unlike opening the store, a session that is running is left as it is.
     @discardableResult
-    public func reload(_ id: UUID) -> Session? {
+    public func reload(_ id: UUID) -> Session? { readAgain(id) { $0 } }
+
+    private func readAgain(_ id: UUID, _ change: (Session) -> Session) -> Session? {
         flush()
         let file = folder.appendingPathComponent(id.uuidString + ".json")
-        guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        guard let data = try? Data(contentsOf: file), let session = (try? decoder.decode(Session.self, from: data)).map(change) else { return nil }
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         loaded[id] = session
@@ -650,7 +660,54 @@ public final class SessionStore: @unchecked Sendable {
         return session
     }
 
+    // MARK: one program at a time (docs/design/review-fixes.md §14)
+
+    private func lockFile(_ id: UUID) -> URL { folder.appendingPathComponent(id.uuidString + ".lock") }
+
+    /// Makes a session this program's to change: false while another program has it open. It stays so until `leave`, and
+    /// at the latest until the program ends. Saving a session takes it too.
+    public func take(_ id: UUID) -> Bool { SessionLock.take(lockFile(id)) }
+    /// Whether this program has the session.
+    public func has(_ id: UUID) -> Bool { SessionLock.has(lockFile(id)) }
+    /// Whether another program has it.
+    public func elsewhere(_ id: UUID) -> Bool { SessionLock.elsewhere(lockFile(id)) }
+
+    /// Leaves every session but these to other programs, once what was saved is on disk. Returns the ones it left.
+    @discardableResult
+    public func leave(except keep: Set<UUID> = []) -> [UUID] {
+        let leaving = SessionLock.held(in: folder).compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }.filter { !keep.contains($0) }
+        guard !leaving.isEmpty else { return [] }
+        flush()
+        // A session that could not be written is newer here than its file, so nobody else may open it.
+        let unwritten = writer.sync { Set(writeFailures.keys) }
+        let left = leaving.filter { !unwritten.contains($0) }
+        for id in left { SessionLock.release(lockFile(id)) }
+        return left
+    }
+
+    /// Takes a session and reads it from disk again, as the program that had it before may have changed it. Throws while
+    /// another program has it open; nil when it can't be read.
+    public func open(_ id: UUID) throws -> Session? {
+        guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
+        // No other program has it, so a run it says is going on ended with its program.
+        return readAgain(id, Self.adjusted)
+    }
+
+    /// The newest session of a folder that no other program has open, opened: with `used` the last one with requests,
+    /// otherwise one that waits for its first. `skipped` gets the titles of the newer ones that are open elsewhere.
+    public func openNewest(in workspace: String, used: Bool, skipped: inout [String]) -> Session? {
+        // A background run's session can be gone on with, but is never the start of something new.
+        for item in summaries(in: workspace) where (item.turns > 0) == used && (used || item.background == nil) {
+            guard take(item.id) else { skipped.append(item.title); continue }
+            // The program that had it may have used it since the list was read.
+            if let found = readAgain(item.id, Self.adjusted), found.turns.isEmpty != used { return found }
+            SessionLock.release(lockFile(item.id))
+        }
+        return nil
+    }
+
     public func delete(_ id: UUID) throws {
+        guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
         lock.lock()
         loaded[id] = nil
         order.removeAll { $0.id == id }
@@ -658,6 +715,7 @@ public final class SessionStore: @unchecked Sendable {
         lock.unlock()
         flush()
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
+        SessionLock.release(lockFile(id))
         scheduleIndex()
     }
 }

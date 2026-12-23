@@ -300,7 +300,8 @@ public enum ScriptOperations {
                 let store = try SessionStore(home: profile)
                 var session: Session
                 if let id = values["resume"] {
-                    guard let found = store.sessions(in: workspace.root.path).first(where: { $0.id.uuidString.lowercased() == id.lowercased() }) else { throw MasonError("No session \(id) for this project in that journal.") }
+                    guard let known = store.summaries(in: workspace.root.path).first(where: { $0.id.uuidString.lowercased() == id.lowercased() }),
+                          let found = try store.open(known.id) else { throw MasonError("No session \(id) for this project in that journal.") }
                     session = found
                     session.permission = level ?? .readOnly
                 } else {

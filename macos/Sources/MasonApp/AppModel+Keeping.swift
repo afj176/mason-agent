@@ -7,7 +7,7 @@ import MasonCore
 extension AppModel {
     /// Runs one keeping operation on the session in view, saves it, and says what happened when there is a conflict.
     private func keeping(_ work: (inout Session, SessionStore) throws -> Keeping.Outcome) {
-        guard var current = session, let store, !running else { return }
+        guard var current = editable(), let store, !running else { return }
         do {
             let outcome = try work(&current, store)
             replace(current)
@@ -28,7 +28,7 @@ extension AppModel {
     /// Rewind to here (docs/design/steps-and-rewind.md §4): files, conversation or both go back to before `turn`, and
     /// the request goes back in the box. Refused while a run goes.
     func rewind(to turn: Turn, choice: RewindChoice) {
-        guard var current = session, let store, !running, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        guard var current = editable(), let store, !running, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
         do {
             let result = try Rewind.apply(&current, turn: index, choice: choice, store: store)
             replace(current)
@@ -43,7 +43,7 @@ extension AppModel {
 
     /// The result card's Undo run: everything one request changed goes back.
     func undoRun(_ turn: UUID) {
-        guard var current = session, let store, !running else { return }
+        guard var current = editable(), let store, !running else { return }
         do {
             guard let result = try Agent.undoRun(&current, turn: turn, store: store) else { notice = "Nothing to undo in this run."; return }
             replace(current)
@@ -58,14 +58,14 @@ extension AppModel {
 
     /// Review or keep when a run is done, for the session in view.
     func setChangesMode(_ mode: ChangesMode) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         ChangesMode.apply(mode, to: &current)
         save(current)
         reviewRevision += 1
     }
 
     func setCommitAfterRun(_ on: Bool) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         current.commitAfterRun = on ? true : nil
         save(current)
     }

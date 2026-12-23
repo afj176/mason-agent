@@ -33,6 +33,7 @@
 #include "live.hpp"
 #include "file_mentions.hpp"
 #include "design.hpp"
+#include "open_sessions.hpp"
 
 namespace mason::app {
 
@@ -237,6 +238,9 @@ public:
     /// The session read whole (a listed summary is loaded first), or null when it cannot be read. Every path that
     /// copies a session to change, save or export it goes through this.
     Session* whole(const std::string& id) const;
+    /// What to say while the session in view is open in another mason, or its background run is going: it shows here
+    /// for reading (docs/design/review-fixes.md §14). Empty when it is open here.
+    std::string elsewhere;
     void keep_file(const std::string& path);
     void keep_all();
     void undo_file(const std::string& path);
@@ -656,6 +660,17 @@ private:
 
     std::unique_ptr<DiscoverState> discover_;
     std::unique_ptr<SessionStore> store_;
+    std::unique_ptr<OpenSessions> open_;
+    std::string looked_at_;
+    /// Opens the session in view and leaves the others; `say` emits `changed` when that changes what the window shows.
+    void look_at_session(bool say);
+    /// Opens a session to change it. False, with a notice, while another mason has it open.
+    bool claim(const std::string& id);
+    /// Whether a background run is working in the session.
+    bool works_in_background(const std::string& id) const;
+    /// The session in view, to be changed: every path that saves it starts here. Null, with a notice, while another
+    /// mason has it open.
+    const Session* editable();
     std::unique_ptr<ChatStore> chat_store_;
     std::vector<ChatConversation> chats_;
     std::thread chat_thread_, schedule_thread_, mcp_thread_, plan_thread_;

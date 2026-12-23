@@ -590,7 +590,7 @@ extension AppModel {
                     notice = try ToolRows.command(rest, session: self.session ?? session, workspace: workspace, home: home)
                     toolsRevision += 1
                 case "/access":
-                    guard var current = self.session, current.id == session.id else { return }
+                    guard self.session?.id == session.id, var current = editable() else { return }
                     notice = Access.command(rest, session: &current, home: home)
                     save(current)
                 case "/update":

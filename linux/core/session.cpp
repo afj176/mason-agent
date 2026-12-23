@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "chat.hpp"
+#include "session_lock.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -684,7 +685,7 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
                 entry->contains("light")) {
                 Session stub = from_entry(*entry);
                 if (stub.id == id) {
-                    mark_interrupted(stub);
+                    if (!running_elsewhere(stub)) mark_interrupted(stub);
                     sessions_.push_back(std::move(stub));
                     continue;
                 }
@@ -693,7 +694,7 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
             // Its index entry is brought up to date in the background, from the file as it is.
             writer().add({home_, session->id, session, false, size, modified});
             Session shown = *session;
-            mark_interrupted(shown);
+            if (!running_elsewhere(shown)) mark_interrupted(shown);
             sessions_.push_back(std::move(shown));
         } catch (const std::exception&) {
             // A file that is not a session is left alone; it is neither loaded nor deleted.
@@ -720,7 +721,7 @@ std::optional<Session> SessionStore::whole(const Session& stub) const {
     flush();
     try {
         Session found = session_from_json(json::parse(read_file(folder_ / (stub.id + ".json"))));
-        mark_interrupted(found);
+        if (!running_elsewhere(found)) mark_interrupted(found);
         return found;
     } catch (const std::exception&) {
         return std::nullopt;
@@ -743,7 +744,9 @@ const std::vector<Session>& SessionStore::sessions() const {
     return sessions_;
 }
 
-std::optional<Session> SessionStore::reload(const std::string& id) {
+std::optional<Session> SessionStore::reload(const std::string& id) { return read_again(id, false); }
+
+std::optional<Session> SessionStore::read_again(const std::string& id, bool interrupted) {
     if (!persist_ || id.empty() || id.find('/') != std::string::npos || id.find("..") != std::string::npos) return std::nullopt;
     flush();
     std::optional<Session> found;
@@ -752,12 +755,64 @@ std::optional<Session> SessionStore::reload(const std::string& id) {
     } catch (const std::exception&) {
         return std::nullopt;
     }
+    if (interrupted) mark_interrupted(*found);
     std::lock_guard<std::mutex> guard(lock_);
     recent_.erase(id);
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (existing != sessions_.end()) *existing = *found;
     else sessions_.insert(sessions_.begin(), *found);
     return found;
+}
+
+bool SessionStore::take(const std::string& id) { return !persist_ || session_lock::take(lock_file(id)); }
+
+bool SessionStore::has(const std::string& id) const { return !persist_ || session_lock::held(lock_file(id)); }
+
+bool SessionStore::elsewhere(const std::string& id) const { return persist_ && session_lock::elsewhere(lock_file(id)); }
+
+std::vector<std::string> SessionStore::leave(const std::set<std::string>& keep) {
+    std::vector<std::string> leaving;
+    if (!persist_) return leaving;
+    for (const fs::path& file : session_lock::held_in(folder_)) {
+        if (!keep.count(file.stem().string())) leaving.push_back(file.stem().string());
+    }
+    if (leaving.empty()) return leaving;
+    flush();
+    // A session that could not be written is newer here than its file, so nobody else may open it.
+    leaving.erase(std::remove_if(leaving.begin(), leaving.end(), [&](const std::string& id) { return writer().unwritten(home_, id) != nullptr; }), leaving.end());
+    for (const std::string& id : leaving) session_lock::release(lock_file(id));
+    return leaving;
+}
+
+bool SessionStore::running_elsewhere(const Session& session) const { return (session.state == "Running" || session.state == "Awaiting review") && elsewhere(session.id); }
+
+std::optional<Session> SessionStore::open(const std::string& id) {
+    if (!take(id)) throw Error(session_lock::kElsewhere);
+    // No other program has it, so a run it says is going on ended with its program.
+    return read_again(id, true);
+}
+
+std::optional<Session> SessionStore::open_newest(const std::string& workspace, bool used, std::vector<std::string>& skipped) {
+    std::vector<std::pair<std::string, std::string>> known;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        for (const Session& item : sessions_) {
+            // A background run's session can be gone on with, but is never the start of something new.
+            const bool here = item.workspace == workspace && (used || !starts_with(item.title, "Background: "));
+            if ((here || (used && item.project == workspace)) && (item.turn_count() > 0) == used) known.emplace_back(item.id, item.title);
+        }
+    }
+    for (const auto& [id, title] : known) {
+        if (!take(id)) {
+            skipped.push_back(title);
+            continue;
+        }
+        // The program that had it may have used it since the list was read.
+        std::optional<Session> found = read_again(id, true);
+        if (found && !found->turns.empty() == used) return found;
+        session_lock::release(lock_file(id));
+    }
+    return std::nullopt;
 }
 
 bool untouched(const Session& session) {
@@ -788,6 +843,7 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 }
 
 void SessionStore::save(Session& session) {
+    if (!take(session.id)) throw Error(session_lock::kElsewhere);
     std::lock_guard<std::mutex> guard(lock_);
     // A summary from the index is never written as the session: its conversation, activities and turns are read
     // first and kept, with the summary's own changes on top.
@@ -834,6 +890,7 @@ void SessionStore::save(Session& session) {
 }
 
 void SessionStore::remove(const std::string& id) {
+    if (!take(id)) throw Error(session_lock::kElsewhere);
     std::lock_guard<std::mutex> guard(lock_);
     std::error_code failure;
     fs::remove(folder_ / (id + ".json"), failure);
@@ -842,6 +899,7 @@ void SessionStore::remove(const std::string& id) {
     kept_.erase(id);
     recent_.erase(id);
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; }), sessions_.end());
+    if (persist_) session_lock::release(lock_file(id));
 }
 
 }  // namespace mason

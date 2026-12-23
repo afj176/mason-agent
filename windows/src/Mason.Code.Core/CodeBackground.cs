@@ -155,6 +155,9 @@ public static partial class CodeBackground
     /// Returns the sessions that were added or changed.</summary>
     public static IReadOnlyList<CodeSession> Sync(CodeStore store, LocalTasks tasks, string? project = null) => Apply(store, ReadUpdates(store, tasks, project));
 
+    /// <summary>Said when a run is opened whose session is gone.</summary>
+    public const string SessionDeleted = "You deleted this run's session.";
+
     /// <summary>One background run's newest journal, read by <see cref="ReadUpdates"/> and copied by <see cref="Apply"/>.</summary>
     public sealed record Update(Guid Task, Guid Session, LocalTaskSpec Spec, LocalTaskStatus Status, CodeSession Journal, (DateTime, long)? Stamp, bool HomeExists);
 
@@ -176,7 +179,7 @@ public static partial class CodeBackground
                 if (status.Session is not { } sessionId) continue;
                 // A settled mirror is an ordinary session: its index row says so without reading it.
                 var row = store.IndexRow(sessionId);
-                if (row is { BackgroundSettled: true }) continue;
+                if (row is { BackgroundSettled: true } || tasks.IsSessionDeleted(id)) continue;
                 // harness-speed §9: a running worker whose journal file has not changed since the last copy is skipped
                 // without reading it (the file's write time and length, not its contents).
                 var stamp = Stamp(tasks, sessionId, id);

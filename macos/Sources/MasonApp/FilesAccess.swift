@@ -33,7 +33,7 @@ extension AppModel {
 
     /// Takes one file off the session's references.
     func removeReference(_ path: String) {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         current.references?.removeAll { $0 == path }
         if current.references?.isEmpty == true { current.references = nil }
         save(current)

@@ -494,7 +494,7 @@ extension AppModel {
     /// Renames a session; an empty title is ignored.
     func rename(_ session: Session, to title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var current = sessions.first(where: { $0.id == session.id }) else { return }
+        guard !trimmed.isEmpty, claim(session.id), var current = sessions.first(where: { $0.id == session.id }) else { return }
         current.title = String(trimmed.prefix(120))
         save(current)
     }

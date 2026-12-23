@@ -25,7 +25,7 @@ struct DownloadState: Equatable {
 final class AppModel: ObservableObject {
     @Published var sessions: [Session] = []
     /// Another session shows nothing of the last one's in Preview, so no reply block reads "Showing in Preview".
-    @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil } } }
+    @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil; lookAtSession() } } }
     @Published var draft = ""
     /// The ask whose answers panel the user closed with ✕ (see askKey), so the message box shows instead.
     @Published var closedAsk: String?
@@ -221,6 +221,11 @@ final class AppModel: ObservableObject {
     @Published var toolsRevision = 0
 
     var store: SessionStore?
+    /// The sessions this window has open, so another mason can have the rest (docs/design/review-fixes.md §14).
+    var openSessions: OpenSessions?
+    /// What to say while the session in view is open in another mason, or its background run is going: it shows here for
+    /// reading. Nil when it is open here.
+    @Published var elsewhere: String?
     /// design/ of the shown session's project: the Design tab, the cards and the chip read it (design-tools.md).
     let design = DesignModel()
     /// Variants to run instead of a request, while Send starts them: the frame, how many and the direction.
@@ -242,6 +247,7 @@ final class AppModel: ObservableObject {
             // (harness-speed.md §9). Sessions changed meanwhile win over what the background read returns.
             let opened = try SessionStore(lazily: true)
             store = opened
+            openSessions = OpenSessions(opened)
             if let newest = opened.summaries.first, let shown = opened.session(newest.id) {
                 sessions = [shown]
                 selection = shown.id
@@ -268,7 +274,10 @@ final class AppModel: ObservableObject {
         // The models Mason loaded stop with the app, loaded alongside or not, and so do the sandboxed language servers
         // kept between requests, as the command line stops them.
         terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.loaded.stopAll() }
+            MainActor.assumeIsolated {
+                self?.loaded.stopAll()
+                self?.store?.leave()
+            }
             let stopped = DispatchSemaphore(value: 0)
             Task.detached { await KeptLanguageServers.stop(); stopped.signal() }
             _ = stopped.wait(timeout: .now() + 2)
@@ -284,8 +293,14 @@ final class AppModel: ObservableObject {
             UNUserNotificationCenter.current().delegate = notificationRouter
         }
         modelWatchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in await self?.watchModelServers() } }
+        lookAtSession()
         refreshBackground()
-        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.lookAtSession()
+                self?.refreshBackground()
+            }
+        }
         // `mason`'s /design open: --open-session FILE --design FRAME at launch, or a notification while running.
         listenForHandOff()
     }
@@ -362,8 +377,9 @@ final class AppModel: ObservableObject {
             let known = sessions.first { $0.id == id }
             let unsettled = known.map { ["Running", "Awaiting review", "Interrupted", "Ready"].contains($0.state) } ?? true
             guard run.status.active || unsettled else { continue }
-            // Read the file only when the worker wrote it since the last look.
-            guard let date = written[id], known == nil || backgroundSeen[id] != date else { continue }
+            // Read the file only when the worker wrote it since the last look. The session in view is followed by
+            // `lookAtSession`.
+            guard let date = written[id], known == nil || backgroundSeen[id] != date, known == nil || id != selection else { continue }
             backgroundSeen[id] = date
             if let fresh = store.reload(id) { replace(fresh) }
         }
@@ -630,6 +646,42 @@ final class AppModel: ObservableObject {
         do { try store?.save(session) } catch { notice = "The session could not be saved: \(describe(error))" }
     }
 
+    // MARK: one program per session (docs/design/review-fixes.md §14)
+
+    /// Opens the session in view and leaves the others: when another one is shown, and every second. One that is open in
+    /// another mason, such as a background run's, is followed as it goes and opened here once it is free.
+    func lookAtSession() {
+        guard let openSessions else { return }
+        let view = openSessions.show(selection, running: running ? runningSession : nil)
+        if let changed = view.changed { replace(changed) }
+        let working = view.elsewhere && session.flatMap(backgroundRun(of:))?.status.active == true
+        let words = !view.elsewhere ? nil : working ? AppModel.stillWorking : SessionLock.readingWords
+        if elsewhere != words { elsewhere = words }
+    }
+    static let stillWorking = "This background run is still working. Watch it here, or stop it in Settings, Project, Background."
+
+    /// Opens a session to change it, with what another mason did in it meanwhile. False while that one has it open.
+    func opens(_ id: UUID) -> Bool {
+        var changed: Session?
+        guard let openSessions, openSessions.claim(id, changed: &changed) else { return false }
+        if let changed { replace(changed) }
+        return true
+    }
+
+    /// The same, said in a notice when it can't be.
+    func claim(_ id: UUID) -> Bool {
+        if opens(id) { return true }
+        notice = SessionLock.readingWords
+        return false
+    }
+
+    /// The session in view, to be changed: every path that saves it starts here. Nil, with a notice, while another mason
+    /// has it open.
+    func editable() -> Session? {
+        guard let id = selection, claim(id) else { return nil }
+        return session
+    }
+
     func openFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
@@ -644,8 +696,10 @@ final class AppModel: ObservableObject {
         guard let path = folder ?? session?.listedProject else { openFolder(); return }
         do {
             let workspace = try Workspace(path: path)
-            // Reuse an untouched session rather than collecting empty ones.
-            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; pane = .code; return }
+            // Reuse an untouched session rather than collecting empty ones; one that another mason has open, or used
+            // meanwhile, is left to it.
+            let empty = sessions.filter { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }.map(\.id)
+            if let free = empty.first(where: { id in opens(id) && sessions.first { $0.id == id }?.turns.isEmpty == true }) { selection = free; pane = .code; return }
             // A new session starts at Ask before changes (docs/design/access.md).
             var created = try store.create(workspace: workspace.root.path, permission: .reviewEdits)
             // Review changes when done and Also commit after each run: the defaults from Settings.
@@ -658,7 +712,7 @@ final class AppModel: ObservableObject {
 
     func delete(_ session: Session) {
         guard !(running && session.id == selection) else { notice = "Stop the run before deleting this session."; return }
-        try? store?.delete(session.id)
+        do { try store?.delete(session.id) } catch { notice = "This session is open in another Mason. Close it there before you delete it."; return }
         sessions.removeAll { $0.id == session.id }
         if selection == session.id { selection = sessions.first?.id }
     }
@@ -666,8 +720,9 @@ final class AppModel: ObservableObject {
     /// The access chip's level: Plan, Ask before changes, Edit files, Auto or Full access (docs/design/access.md). The
     /// first time Full access is picked on this Mac, the warning asks first; Cancel keeps the level as it was.
     func setLevel(_ level: AccessLevel) {
-        guard var current = session, !running, AccessLevel.of(current) != level else { return }
+        guard let shown = session, !running, AccessLevel.of(shown) != level else { return }
         if level == .full, !AccessLevel.fullAccessConfirmed(home: dataHome) { fullAccessAsk = true; return }
+        guard var current = editable() else { return }
         AccessLevel.apply(level, to: &current)
         save(current)
     }
@@ -713,6 +768,8 @@ final class AppModel: ObservableObject {
             design.startShown = false
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Opened first, so what another mason did in the session is part of it.
+        let ours = selection.map(opens) ?? true
         // Comments pinned to lines are a request of their own, with or without typed text.
         guard let current = session, let store, !text.isEmpty || !(current.comments ?? []).isEmpty || !current.designState.marks.isEmpty else { return }
         // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
@@ -758,9 +815,10 @@ final class AppModel: ObservableObject {
         }
         // A background run's session belongs to its worker while the run works.
         if let run = backgroundRun(of: current), run.status.active {
-            notice = "This background run is still working. Watch it here, or stop it in Settings, Project, Background."
+            notice = AppModel.stillWorking
             return
         }
+        guard ours else { notice = SessionLock.readingWords; return }
         // While a model loads, the message waits and is sent when the model is ready.
         if composerGate.blocksSend { return }
         if modelChip.isLoading { hold(text, chat: false); return }
@@ -855,7 +913,7 @@ final class AppModel: ObservableObject {
 
     /// Runs the follow-ups a stopped or failed request left waiting.
     func runQueued() {
-        guard !running, session?.pendingInput?.isEmpty == false else { return }
+        guard !running, session?.pendingInput?.isEmpty == false, editable() != nil else { return }
         draft = "/queue"
         send()
     }
@@ -949,7 +1007,7 @@ final class AppModel: ObservableObject {
 
     /// Goes on with a request paused at its step or time limit, with a fresh budget (harness-speed.md §8).
     func continueRequest() {
-        guard !running, let current = session, Agent.continuable(current) else { return }
+        guard !running, let current = editable(), Agent.continuable(current) else { return }
         draft = "/continue"
         send()
     }
@@ -972,7 +1030,7 @@ final class AppModel: ObservableObject {
 
     /// Replaces the conversation so far with a summary from the model. The original messages stay in the session.
     func compact() {
-        guard let current = session, let store, !running else { return }
+        guard let store, !running, let current = editable() else { return }
         guard current.messages.count > 2 else { notice = "There is nothing to compact yet."; return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else { notice = "Compaction needs a running model. Open Models to start one."; return }
         running = true; runningSession = current.id; liveActivities = []
@@ -995,7 +1053,7 @@ final class AppModel: ObservableObject {
 
     /// Whether the selected session summarizes a long conversation by itself when the context fills up.
     func setAutomaticCompaction(_ on: Bool) {
-        guard var current = session, store != nil, !running else { return }
+        guard store != nil, !running, var current = editable() else { return }
         current.automaticCompaction = on
         save(current)
         notice = on ? "Automatic compaction on: a long conversation is summarized when the context fills up."
@@ -1004,7 +1062,7 @@ final class AppModel: ObservableObject {
 
     /// "/agent" lists the project's custom agents, "/agent NAME" uses one, "/agent none" goes back to the default.
     func chooseAgent(_ name: String) {
-        guard var current = session, let store, !running else { return }
+        guard let store, !running, var current = name.isEmpty ? session : editable() else { return }
         let agents = Customization.agents(home: store.folder.deletingLastPathComponent(), workspace: current.workspace)
         if name.isEmpty {
             notice = agents.isEmpty ? "No custom agents. Add a Markdown file to .mason/agents (or .claude/agents) in this project."
@@ -1035,7 +1093,7 @@ final class AppModel: ObservableObject {
     }
 
     func undo(redo: Bool = false) {
-        guard var current = session, let store, !running else { return }
+        guard let store, !running, var current = editable() else { return }
         do {
             guard let result = try Agent.undoLatest(&current, store: store, redo: redo) else { notice = redo ? "Nothing to redo." : "Nothing to undo in this session."; return }
             replace(current)

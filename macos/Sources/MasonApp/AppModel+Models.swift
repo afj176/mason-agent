@@ -136,7 +136,7 @@ extension AppModel {
     /// The Thinking button: kept with the session, or with the chat. It never reloads the model.
     func setThinking(_ level: ThinkingLevel, chat: Bool) {
         if chat { setChatThinking(level); return }
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         current.reasoning = level.saved
         save(current)
     }

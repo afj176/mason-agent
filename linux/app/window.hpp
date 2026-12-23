@@ -266,6 +266,10 @@ private:
     Gtk::Label gate_text_;
     Gtk::Button gate_load_, gate_models_{"Open Models"};
     models_view::SendGate gate_;
+    /// Why the session in view can only be read, when another mason has it open, with New session beside it.
+    Gtk::Box away_row_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label away_text_;
+    Gtk::Button away_new_{"New session"};
     /// The session header (48 px): title, "<project> · <branch>", Changes +N, Preview and ⋯.
     Gtk::Box session_header_{Gtk::Orientation::HORIZONTAL, 10};
     Gtk::Label header_title_, header_where_, header_added_;

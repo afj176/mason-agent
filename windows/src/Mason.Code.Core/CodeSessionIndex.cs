@@ -90,6 +90,11 @@ public sealed partial class CodeStore
         return Summaries.Where(r => SameProject(r.ListedUnder, project.Workspace)).ToArray();
     }
 
+    /// <summary>The rows mason lists for a folder, and finds by their number: its sessions with a request and the one in use,
+    /// newest first, and the runs it started in the background, wherever they work.</summary>
+    public IReadOnlyList<CodeSessionSummary> Numbered(string folder, Guid current) =>
+        Summaries.Where(r => SameProject(r.ListedUnder, folder) && (r.Talked || r.Id == current)).Take(20).ToArray();
+
     /// <summary>The summaries, newest first, or null when there is no index or it no longer matches the sessions on
     /// disk (a session added or removed by an older Mason); the caller then lists sessions the slow way.</summary>
     public static IReadOnlyList<CodeSessionSummary>? ReadIndex(string root)

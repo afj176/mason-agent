@@ -79,35 +79,20 @@ internal sealed partial class Interactive
         if (CodePaths.Contains(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
         CodeTrust.FirstStart(host);
         if (!Enter(host, scope.Root, trust)) return 0;
-        using var store = Open(host, scope.Root);
         // harness-speed §9: the session index lists them; only the session that is opened is read.
-        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
-        CodeSession session; bool resumed = false;
-        if (values.TryGetValue("resume", out var wanted))
-        {
-            var row = wanted.Length == 0 ? mine.FirstOrDefault(s => s.Talked) : mine.FirstOrDefault(s => s.Id.ToString("N").StartsWith(wanted.Replace("-", ""), StringComparison.OrdinalIgnoreCase));
-            session = (row == null ? null : store.Find(row.Id)) ?? throw new ArgumentException("No saved session to resume in this folder.");
-            resumed = true;
-        }
-        else session = Fresh(store, scope.Root);
+        var resumed = values.TryGetValue("resume", out var wanted) ? CodeTerminalStores.Resume(host, scope.Root, wanted) : null;
+        using var store = resumed?.Store ?? Open(host, scope.Root);
+        var session = resumed?.Session ?? Fresh(store, scope.Root);
 
         var app = new Interactive(host, scope, store, session);
         if (flags.Count == 1) app.SetPermission(flags.Single() switch { "full-access" => CodePermission.FullAccess, "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
         if (values.TryGetValue("endpoint", out var endpoint)) app.PinEndpoint(endpoint, values["model"]);
-        try { return await app.Loop(resumed); }
+        try { return await app.Loop(resumed != null, resumed?.Note); }
         finally { await app.CloseDownloads(); app.StopAllModels(); CodeLanguageHelper.StopAll(); }
     }
 
     /// <summary>One store per project. A second terminal in the same project gets its own store because a store has a single writer.</summary>
-    static CodeStore Open(string host, string workspace)
-    {
-        string name = CodeProtocol.Hash(Encoding.UTF8.GetBytes(workspace.ToLowerInvariant()))[..16];
-        for (int slot = 1; ; slot++)
-        {
-            try { return new CodeStore(Path.Combine(host, "cli", slot == 1 ? name : name + "." + slot), host, lazy: true); }
-            catch (IOException) when (slot < 8) { }
-        }
-    }
+    static CodeStore Open(string host, string workspace) => CodeTerminalStores.Open(host, workspace);
     /// <summary>Reuses an untouched session instead of leaving an empty one behind on every launch.</summary>
     /// <summary>The project's newest empty session, else a new one. Only sessions with no messages are read to check.</summary>
     static CodeSession Fresh(CodeStore store, string workspace)
@@ -118,11 +103,13 @@ internal sealed partial class Interactive
         return session;
     }
 
-    async Task<int> Loop(bool resumed)
+    /// <param name="note">What to say about the session it starts with: newer ones that are open elsewhere.</param>
+    async Task<int> Loop(bool resumed, string? note = null)
     {
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; if (run is { } active) { try { active.Cancel(); } catch (ObjectDisposedException) { } } else Interlocked.Increment(ref interrupts); };
         if (profile == null) await SelectModel(null, quiet: true);
         Banner(resumed);
+        if (note != null) Term.Line("  " + Term.Paint(Term.Dim, note));
         if (profile == null && !needsModelChoice) await FirstRun();
         while (true)
         {
@@ -993,7 +980,7 @@ internal sealed partial class Interactive
         // Background runs of this project are listed too, and can be continued once they have ended.
         SyncBackground();
         // Listed from the session index; only the one picked is read in full (harness-speed §9).
-        var mine = store.Summaries.Where(s => s.ListedUnder.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
+        var mine = store.Numbered(projectScope.Root, session.Id);
         if (rest.Length == 0)
         {
             Term.Line();

@@ -676,7 +676,8 @@ struct ThreadComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
+            if let words = model.elsewhere { ElsewhereLine(words: words) }
+            else if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
             if asking, let ask = session.ask {
                 AskPanel(session: session, ask: ask).id(model.askKey(session))
             } else {
@@ -740,7 +741,7 @@ struct ThreadComposer: View {
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
             if !session.designState.marks.isEmpty { DesignMarksChip(marks: session.designState.marks) }
-            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
+            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.elsewhere != nil || model.composerGate.blocksSend) }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
@@ -812,7 +813,7 @@ struct ThreadComposer: View {
                 Text(LiveStrip.contextCount(session) == "none yet" ? "" : LiveStrip.contextCount(session))
                     .font(.system(size: 11)).foregroundStyle(Brand.muted).monospacedDigit()
                     .help("Context used of the model's window")
-                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
+                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.elsewhere != nil || model.composerGate.blocksSend) }
             }
             .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
         }
@@ -857,6 +858,25 @@ struct GateLine: View {
                     .disabled(model.modelBusy != nil)
             }
             Button(ComposerGate.openModels) { model.pane = .models }
+                .buttonStyle(ShellButtonStyle())
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
+    }
+}
+
+/// Why the session in view can only be read, with New session: another mason has it open, or its background run is
+/// still going (docs/design/review-fixes.md §14). Send is disabled meanwhile.
+struct ElsewhereLine: View {
+    @EnvironmentObject var model: AppModel
+    let words: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(words).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("New session") { model.newSession() }
                 .buttonStyle(ShellButtonStyle())
         }
         .padding(.horizontal, 12).padding(.vertical, 10)

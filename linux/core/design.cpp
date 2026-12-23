@@ -1566,7 +1566,9 @@ std::string hand_off(SessionStore& store, Session& session, const std::string& f
     const std::string program = app_program();
     if (program.empty()) throw Error("Mason Agent was not found beside mason or on PATH. Install it with mason, or set MASON_AGENT to its program.");
     store.save(session);
-    SessionStore::flush();
+    // The app opens the session when it works in it, and this terminal takes it back for its next request
+    // (docs/design/review-fixes.md §14).
+    store.leave();
     const fs::path folder = store.home() / "hand-off";
     std::error_code failure;
     fs::create_directories(folder, failure);

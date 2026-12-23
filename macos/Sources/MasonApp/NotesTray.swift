@@ -101,7 +101,7 @@ extension AppModel {
     // MARK: a note the model suggested
 
     func rememberSuggestion() {
-        guard var current = session, let suggestion = current.suggestedNote, let workspace = notesWorkspace else { return }
+        guard var current = editable(), let suggestion = current.suggestedNote, let workspace = notesWorkspace else { return }
         do {
             try ProjectNotes.add(suggestion.text, workspace: workspace, home: notesHome)
             current.suggestedNote = nil
@@ -111,7 +111,7 @@ extension AppModel {
     }
 
     func dismissSuggestion() {
-        guard var current = session, let suggestion = current.suggestedNote else { return }
+        guard var current = editable(), let suggestion = current.suggestedNote else { return }
         do { try ProjectNotes.dismiss(suggestion.text, workspace: notesWorkspace?.root.path ?? current.workspace, home: notesHome) } catch { notice = describe(error) }
         current.suggestedNote = nil
         save(current)
@@ -119,7 +119,7 @@ extension AppModel {
 
     /// Edit: the suggestion goes into the tray's field, for the user to change and add.
     func editSuggestion() {
-        guard var current = session, let suggestion = current.suggestedNote else { return }
+        guard var current = editable(), let suggestion = current.suggestedNote else { return }
         current.suggestedNote = nil
         save(current)
         openNotes(text: suggestion.text)

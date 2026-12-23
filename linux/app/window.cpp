@@ -519,6 +519,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             }
             return;
         }
+        if (!controller_.elsewhere.empty()) return;
         draft_.get_buffer()->set_text("");
         if (notes_open()) open_notes(false);
         // design-live.md §6 and §7: the start panel's choices and the drawing on a frame go with the message.
@@ -758,6 +759,21 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gate_row_.append(gate_load_);
     gate_row_.append(gate_models_);
     gate_row_.set_visible(false);
+    // The session is open in another mason: it can be read here, and Send stays off until it is free.
+    away_text_.add_css_class("held-note");
+    away_text_.set_xalign(0);
+    away_text_.set_hexpand(true);
+    away_text_.set_wrap(true);
+    away_new_.add_css_class("header-button");
+    away_new_.set_valign(Gtk::Align::CENTER);
+    away_new_.signal_clicked().connect([this] {
+        const Session* current = controller_.session();
+        if (current) Glib::signal_idle().connect_once([this, project = current->listed_under()] { controller_.new_session(project); });
+    });
+    away_row_.add_css_class("held-row");
+    away_row_.append(away_text_);
+    away_row_.append(away_new_);
+    away_row_.set_visible(false);
     composer_card->append(*pill_row);
     composer_card->append(*draft_overlay);
     composer_card->append(*row);
@@ -767,6 +783,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_placeholder_ = placeholder;
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
+    composer_stack->append(away_row_);
     composer_stack->append(gate_row_);
     build_asks();
     composer_stack->append(design_ask_);
@@ -1540,7 +1557,10 @@ void MainWindow::refresh_model_chip() {
     held_row_.set_visible(loading);
     held_text_.set_text(Controller::kHeldNote);
     // With no model to answer: what to do, above the request box (docs/design/small-model-harness.md §7).
-    const bool blocked = !loading && gate_.blocks();
+    const bool away = !controller_.elsewhere.empty();
+    away_row_.set_visible(away);
+    away_text_.set_text(controller_.elsewhere);
+    const bool blocked = !away && !loading && gate_.blocks();
     gate_row_.set_visible(blocked);
     if (blocked) {
         gate_text_.set_text(gate_.text());
@@ -2814,8 +2834,9 @@ void MainWindow::refresh_composer() {
     }
     send_.set_visible(!controller_.running);
     // No model to answer: the draft is kept and Send waits (docs/design/small-model-harness.md §7).
-    send_.set_sensitive((has_text || has_comments) && !gate_.blocks());
-    send_.set_tooltip_text(gate_.blocks() ? gate_.text() : "Send (Enter)");
+    const bool away = !controller_.elsewhere.empty();
+    send_.set_sensitive((has_text || has_comments) && !gate_.blocks() && !away);
+    send_.set_tooltip_text(away ? controller_.elsewhere : gate_.blocks() ? gate_.text() : "Send (Enter)");
     // A background run does not wait for the one here, so it can start while one runs.
     background_.set_sensitive(has_text && controller_.endpoint.has_value());
     queue_.set_visible(controller_.running);
@@ -2825,7 +2846,7 @@ void MainWindow::refresh_composer() {
     waiting_.set_visible(controller_.running && controller_.waiting_follow_ups > 0);
     waiting_.set_text(std::to_string(controller_.waiting_follow_ups) + " waiting");
     const size_t queued = session ? session->pending_input.size() : 0;
-    run_queued_.set_visible(!controller_.running && queued > 0);
+    run_queued_.set_visible(!controller_.running && queued > 0 && !away);
     run_queued_.set_label("Run " + std::to_string(queued) + " Queued");
 }
 

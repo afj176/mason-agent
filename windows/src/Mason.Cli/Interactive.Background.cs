@@ -20,7 +20,7 @@ internal sealed partial class Interactive
         SyncBackground();
         var status = tasks.Status(id);
         var mine = status.Session is { } mirror ? store.Find(mirror) : null;
-        if (mine == null) { Lines("Its session could not be read yet. /resume lists it once it can."); return false; }
+        if (mine == null) { Lines(tasks.IsSessionDeleted(id) ? CodeBackground.SessionDeleted : "Its session could not be read yet. /resume lists it once it can."); return false; }
         Switch(mine);
         Lines("Continuing " + mine.Title + (mine.Workspace != projectScope.Root ? " in " + mine.Workspace : "") + ". Your next message goes to it; /bg apply brings its files back.");
         return true;

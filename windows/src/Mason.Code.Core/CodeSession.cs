@@ -636,6 +636,8 @@ public sealed partial class CodeStore : IDisposable
         File.Delete(path + ".tmp"); File.Delete(path);
         lock (loading) { deleted.Add(id); sessions.Remove(session); }
         Unindex(id);
+        try { if (session.BackgroundTask is { } task) new LocalTasks(SettingsRoot).SessionDeleted(task); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return true;
     }
     public void Dispose() { try { Flush(); RefreshIndex(); } finally { owner.Dispose(); } }
