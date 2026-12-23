@@ -105,8 +105,8 @@ final class CLI: ModelSelection {
         mason discover [TEXT]
           Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search
           in plain words, such as: mason discover reads images under 20 GB
-        mason discover OWNER/NAME · get OWNER/NAME [BUILD] · compare OWNER/NAME OWNER/NAME
-          Prints one model, downloads it, or puts up to three side by side.
+        mason discover OWNER/NAME · get OWNER/NAME [BUILD]
+          Prints one model, or downloads it.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.
         """
@@ -1379,10 +1379,8 @@ final class CLI: ModelSelection {
             ("/model [NUMBER|NAME]", "List the loaded and connected models, or use one"),
             ("/models", "The model in use, other loaded models and the files on this computer"),
             ("/models folders", "List folders or use add PATH, remove PATH, downloads PATH, common on|off"),
-            ("/models library [--images] [--page N]", "Every file here: whether it reads images, the context that fits, its coding test and size"),
+            ("/models library [--images] [--page N]", "Every file here: whether it reads images, the context that fits, its speed here and size"),
             ("/models picks [smallest] [--page N]", "Models ranked for this Mac"),
-            ("/models tests [--page N]", "Compare local coding test results"),
-            ("/models test [NUMBER|NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares and its track record here; list companion files too"),
@@ -1393,7 +1391,7 @@ final class CLI: ModelSelection {
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
             ("/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"),
-            ("/discover N, get N [BUILD], compare N N", "Details of a result, download it, or put up to three side by side"),
+            ("/discover N, get N [BUILD]", "Details of a result, or download it"),
             ("/models search TEXT", "Search Hugging Face for repositories"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
             ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
@@ -1725,7 +1723,7 @@ final class CLI: ModelSelection {
         let verb = parts.first?.lowercased() ?? ""
         var argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         var page = 1, images = false
-        if ["library", "picks", "tests"].contains(verb) {
+        if ["library", "picks"].contains(verb) {
             let words = argument.split(separator: " ")
             if let flag = words.firstIndex(of: "--page") {
                 guard flag + 2 == words.count, let number = Int(words[flag + 1]), number > 0 else {
@@ -1739,9 +1737,7 @@ final class CLI: ModelSelection {
                 images = rest.contains("--images")
                 guard rest.allSatisfy({ $0 == "--images" }) else { throw MasonError("Use /models library [--images] [--page NUMBER].") }
             }
-            if (verb == "tests" && !argument.isEmpty) || (verb == "picks" && !["", "smallest"].contains(argument)) {
-                throw MasonError("Use /models tests or /models picks [smallest] followed by --page NUMBER.")
-            }
+            if verb == "picks", !["", "smallest"].contains(argument) { throw MasonError("Use /models picks [smallest] [--page NUMBER].") }
         }
         switch verb {
         case "":
@@ -1761,8 +1757,6 @@ final class CLI: ModelSelection {
             for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
         case "library": try await modelsLibrary(images: images, page: page)
         case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
-        case "tests": try printTestTable(ModelLibrary.look(), page: page)
-        case "test": try await modelsTest(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
             if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
@@ -1794,7 +1788,7 @@ final class CLI: ModelSelection {
         case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, tests, test, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
         }
     }
 
@@ -2371,7 +2365,7 @@ final class CLI: ModelSelection {
                 if build.helpsAnother { return Term.paint(Term.dim, "helps another model") }
                 guard let read, !read.profile.isUnknown else {
                     let estimate = PickSizing.fit(weights: build.bytes + extra, graphics: budget, memory: Int64(ProcessInfo.processInfo.physicalMemory), maxContext: cap)
-                    return Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate, aboutTokensPerSecond: nil))
+                    return Term.paint(estimate.green ? Term.green : Term.yellow, PickSizing.fileCell(estimate))
                 }
                 let fit = ContextFit.of(read.profile(for: build), memory: reading)
                 return Term.paint(fit.tone == .fits ? Term.green : Term.yellow, fit.text)

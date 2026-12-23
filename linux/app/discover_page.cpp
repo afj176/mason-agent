@@ -71,10 +71,6 @@ button.dp-dot.dp-on > box { min-width: 18px; background: @accent_bg_color; }
 .dp-fit-dot.mp-over { background: @mason_fit_over; }
 .dp-line { min-height: 1px; background: @mason_seam; }
 .dp-quiet { background: @card_bg_color; border-radius: 12px; opacity: 0.55; }
-.dp-table { padding: 0; }
-.dp-table > * > * > box > box { border-bottom: 1px solid alpha(@mason_seam, 0.8); }
-.dp-table > * > * > box > box:last-child { border-bottom: none; }
-.dp-best { font-weight: 700; color: @mason_fit_good; }
 button.dp-icon { min-width: 24px; min-height: 24px; padding: 0; background: none; box-shadow: none; color: @mason_muted; }
 button.dp-icon image, button.dp-row image { -gtk-icon-size: 12px; }
 button.dp-back { background: none; box-shadow: none; padding: 3px 8px 3px 6px; margin-left: -6px; min-height: 0; color: @accent_color; font-size: 13px; font-weight: 600; }
@@ -496,7 +492,6 @@ void DiscoverPage::refresh() {
         case Step::Home: fill_day(*next); break;
         case Step::Search: fill_search(*next); break;
         case Step::Model: fill_model(*next, spot.id); break;
-        case Step::Compare: fill_compare(*next, spot.ids); break;
         case Step::Made: fill_made(*next, spot); break;
     }
     std::string print;
@@ -526,7 +521,7 @@ void DiscoverPage::refresh() {
         following_ = false;
         state_.scroll = where;
     }, 40);
-    if (spot.step == Step::Model || spot.step == Step::Compare || spot.step == Step::Made) {
+    if (spot.step == Step::Model || spot.step == Step::Made) {
         if (Gtk::Widget* back = named_widget(*body_, "back")) back->grab_focus();
         if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(gobj())); root && GTK_IS_WINDOW(root)) gtk_window_set_focus_visible(GTK_WINDOW(root), FALSE);
     }
@@ -852,7 +847,6 @@ Gtk::Widget* DiscoverPage::spotlight(const std::vector<Hit>& shown, const std::v
     auto* buttons = Gtk::make_managed<WrapRow>(10, 8);
     if (Gtk::Button* get = get_or_use(model, hit.fit, true)) buttons->append(*get);
     buttons->append(*act("See details", [this, model] { open(model); }));
-    buttons->append(*act("Compare", [this, model] { state_.compare_with(model); }));
     words->append(*buttons);
 
     auto* dots = row(3);
@@ -958,7 +952,7 @@ Gtk::Widget* DiscoverPage::coding_card(const std::vector<Hit>& hits, const disco
         list->append(*one);
     }
     card->append(*list);
-    auto* note = prose("Scores come from each maker, for the full-size model. Smaller builds can score lower. Run Mason’s coding test to see your own.", 0, {"mp-note"});
+    auto* note = prose("Scores come from each maker, for the full-size model. Smaller builds can score lower.", 0, {"mp-note"});
     note->set_vexpand(true);
     note->set_valign(Gtk::Align::END);
     card->append(*note);
@@ -1195,8 +1189,6 @@ Gtk::Widget* DiscoverPage::preview(const Hit& hit, const std::string& name, cons
     }
     auto* buttons = Gtk::make_managed<WrapRow>(10, 8);
     buttons->append(*act("See details", [this, model] { open(model); }));
-    const discover::Model* used = state_.in_use();
-    buttons->append(*act(used && used->id != model.id ? "Compare with " + discover::title(used->id) : "Compare", [this, model] { state_.compare_with(model); }));
     card->append(*buttons);
     return card;
 }

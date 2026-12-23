@@ -186,7 +186,18 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(reply.text, "Hello")
         XCTAssertEqual(reply.toolCalls, [ToolCall(id: "c1", name: "read_file", arguments: #"{"path":"calc.py"}"#)])
         XCTAssertEqual(reply.promptTokens, 42)
+        XCTAssertNil(reply.tokensPerSecond, "a server that gives no timing")
         XCTAssertThrowsError(try assembler.feed(line: #"data: {"error":{"message":"context too long"}}"#))
+        // llama.cpp times the reply itself, on its last event: that is the speed Mason keeps, on every platform.
+        var timed = StreamAssembler()
+        _ = try timed.feed(line: #"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}],"timings":{"predicted_per_second":131.26}}"#)
+        XCTAssertEqual(timed.finish().tokensPerSecond, 131.26)
+        var whole = StreamAssembler()
+        _ = try whole.feed(line: #"data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":9},"timings":{"predicted_per_second":50}}"#)
+        XCTAssertEqual(whole.finish().tokensPerSecond, 50)
+        var none = StreamAssembler()
+        _ = try none.feed(line: #"data: {"choices":[],"timings":{"predicted_per_second":0}}"#)
+        XCTAssertNil(none.finish().tokensPerSecond, "zero is no speed")
     }
 
     func testEndpointsMustBeOnThisComputer() {
@@ -2013,7 +2024,8 @@ func XCTAssertThrowsErrorAsync<T>(_ expression: @autoclosure () async throws -> 
     do { _ = try await expression(); XCTFail("expected an error. " + message, file: file, line: line) } catch {}
 }
 
-final class ModelTestScenarioTests: XCTestCase {
+/// A project's own acceptance file is not a tool of an ordinary run, and what a review keeps.
+final class AcceptanceFileAndReviewTests: XCTestCase {
     var folder: URL!
     override func setUpWithError() throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("mason-accept-" + UUID().uuidString)
@@ -2045,22 +2057,6 @@ final class ModelTestScenarioTests: XCTestCase {
         """
     }
 
-    func testTheModelTestsScenariosAreCheckedBeforeTheyRun() throws {
-        let workspace = try Workspace(path: folder.path)
-        let parsed = try ModelTestScenarios.parse(workspace, contract())
-        XCTAssertEqual(parsed.map(\.id), ["products", "discount", "order"])
-        XCTAssertEqual(parsed[2].steps.count, 7)
-        func refused(_ source: String, _ why: String) { XCTAssertThrowsError(try ModelTestScenarios.parse(workspace, source), why) }
-        refused(##"{"Version": 2, "Scenarios": []}"##, "only version 1")
-        refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "click", "Target": "#x"}]}]}"##, "a scenario must end with an assertion")
-        refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "same", "Target": "#x"}]}]}"##, "nothing was captured to compare")
-        refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "../x.html", "Steps": [{"Op": "text", "Target": "#x", "Value": "y"}]}]}"##, "the page must be in the project")
-        refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "hover", "Target": "#x"}, {"Op": "text", "Target": "#x", "Value": "y"}]}]}"##, "an unknown step")
-        refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "money", "Target": "#x", "Value": "ten"}]}]}"##, "an amount must be a number")
-        let twice = ##"{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "text", "Target": "#x", "Value": "y"}]}"##
-        refused("{\"Version\": 1, \"Scenarios\": [\(twice), \(twice)]}", "ids must be unique")
-    }
-
     func testANormalRunIsNotOfferedTheScenarios() throws {
         let workspace = try Workspace(path: folder.path)
         try contract().write(to: folder.appendingPathComponent("mason.acceptance.json"), atomically: true, encoding: .utf8)
@@ -2069,19 +2065,6 @@ final class ModelTestScenarioTests: XCTestCase {
         XCTAssertFalse(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "verify_acceptance" })
         XCTAssertFalse(ToolCatalogue.entry("verify_acceptance") != nil)
         XCTAssertFalse(Agent.systemPrompt(session).contains("mason.acceptance.json"))
-    }
-
-    func testTheModelTestsScenariosRunInARealBrowserAtBothWidths() async throws {
-        guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
-        let workspace = try Workspace(path: folder.path)
-        let passed = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, contract()))
-        XCTAssertEqual(passed.map(\.passed), [true, true, true], "\(passed.map(\.detail))")
-        XCTAssertTrue(passed[1].detail.contains("money #total = Total: $27.00"), "\(passed[1].detail)")
-        XCTAssertTrue(passed[2].detail.contains("new_id #order = ORD-2"), "\(passed[2].detail)")
-
-        let failed = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, contract(discount: "30.00")))
-        XCTAssertEqual(failed.map(\.passed), [true, false, true])
-        XCTAssertEqual(failed[1].detail, ["at 390px, step 2, money #total: expected '30.00', observed 'Total: $27.00' (1 visible)"])
     }
 
     func testAReviewKeepsOnlyFindingsThatQuoteTheLineTheyName() async throws {

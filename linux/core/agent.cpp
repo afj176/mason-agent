@@ -1927,7 +1927,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             }
             if (reply.prompt_tokens > 0) session.prompt_tokens = reply.prompt_tokens;
             session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
-            if (reply.tokens_per_second > 0) session.tokens_per_second = reply.tokens_per_second;
+            if (reply.tokens_per_second > 0) session.tokens_per_second = session.turns.back().tokens_per_second = reply.tokens_per_second;
             report_progress(session);
             if (!unreadable.empty()) {
                 if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + unreadable + "), three times in a row.");

@@ -168,7 +168,7 @@ struct CardHead: View {
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(card.stateLine).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
+                Text(card.stateLine(testingSpeed: page.measuring)).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
                 name
                 Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                 abilities.padding(.top, 2)
@@ -236,7 +236,6 @@ struct CardName: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .disabled(page.testing != nil)
         .help("Choose another model")
         .accessibilityLabel("Model: \(name). Choose another model")
         .popover(isPresented: $page.picking, arrowEdge: .bottom) { ModelsPicker(page: page).environmentObject(model) }
@@ -588,7 +587,7 @@ struct ChoiceRow: View {
 
 // MARK: the buttons
 
-/// The buttons beside the size in view, the main one first. While the model loads or is tested, what is happening and Cancel.
+/// The buttons beside the size in view, the main one first. While the model loads, what is happening and Cancel.
 struct CardButtons: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
@@ -597,16 +596,12 @@ struct CardButtons: View {
 
     static let style = ShellButtonStyle(height: 30, size: 13, padding: 14)
 
-    var testing: RunningTest? { page.testing?.path == item.path ? page.testing : nil }
     var ordered: [CardButton] { card.buttons.filter(\.primary) + card.buttons.filter { !$0.primary } }
     var loading: String { model.loadPercent.map { "Loading… \($0)%" } ?? "Loading…" }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
-            if let testing {
-                Text(testing.step).font(.system(size: 12)).foregroundStyle(Brand.accent).lineLimit(2).multilineTextAlignment(.trailing)
-                Button("Cancel") { model.cancelCodingTest() }.buttonStyle(CardButtons.style)
-            } else if card.loading {
+            if card.loading {
                 Text(loading).font(.system(size: Size.ui)).foregroundStyle(Brand.accent)
                 Button("Cancel") { model.cancelModelWork() }.buttonStyle(CardButtons.style)
             } else {
@@ -623,7 +618,7 @@ struct CardButtons: View {
     }
 
     func blocked(_ action: CardAction) -> Bool {
-        if model.modelBusy != nil || page.testing != nil { return true }
+        if model.modelBusy != nil { return true }
         switch action {
         case .testSpeed: return page.measuring || model.runWorking
         case .load, .loadAlongside, .switchTo: return !model.pickState(item).isSelectable
@@ -632,21 +627,13 @@ struct CardButtons: View {
     }
 }
 
-/// The last line of the card: what Mason remembers, or the speed just measured.
+/// The last line of the card: what Mason remembers. The speed measured here is beside the state, at the top.
 struct CardFoot: View {
     @ObservedObject var page: ModelsPage
     let card: ModelCard
 
-    var note: String {
-        guard case .inUse = card.state, let speed = page.speed else { return card.remembers }
-        var words: [String] = []
-        if let rate = speed.tokensPerSecond { words.append(ModelsWords.speed(rate)) }
-        if let first = speed.firstToken { words.append("first word in \(ModelsWords.seconds(first)) s") }
-        return words.isEmpty ? "Answered in \(ModelsWords.seconds(speed.answered)) s" : words.joined(separator: " · ")
-    }
-
     var body: some View {
-        Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+        Text(card.remembers).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

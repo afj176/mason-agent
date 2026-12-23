@@ -961,6 +961,8 @@ public final class Agent {
         let turnsBefore = session.turns.count - (resuming ? 1 : 0)
         // The most context any step of this request used, for the model's track record.
         var peakPrompt = 0
+        // How fast the model wrote its last reply of this request, for the same record; nil when no reply said.
+        var replySpeed: Double?
         func end(_ code: String, _ session: inout Session) {
             session.ending = RunEnding(code: code, kept: session.turns.count > turnsBefore ? Agent.keptFiles(session.turns[session.turns.count - 1]) : 0)
             if session.turns.count > turnsBefore { session.turns[session.turns.count - 1].finished = Date() }
@@ -1233,8 +1235,11 @@ public final class Agent {
                 if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
                 // The thinking stays with the reply, for the conversation to show above it.
                 session.turns[session.turns.count - 1].reasoning = Reasoning.adding(reply.reasoning, to: session.turns[session.turns.count - 1].reasoning)
-                // How fast the model wrote, when the server reports what it wrote.
-                if let written = reply.completionTokens, written > 0 {
+                // How fast the model wrote: the server's own timing when it gives one, and only that goes on the model's
+                // record. Without it the run still shows what it wrote over the time the whole request took.
+                if let rate = reply.tokensPerSecond {
+                    session.tokensPerSecond = rate; replySpeed = rate
+                } else if let written = reply.completionTokens, written > 0 {
                     let seconds = Date().timeIntervalSince(askedAt)
                     if seconds > 0.05 { session.tokensPerSecond = Double(written) / seconds }
                 }
@@ -1611,7 +1616,7 @@ public final class Agent {
         persist(session)
         // The model's track record learns from every run.
         if session.turns.count > turnsBefore, helperScope == nil {
-            ModelRecords.recordRun(session, turn: session.turns.count - 1, key: ModelRecords.key(for: model, home: home), name: model.name, peakPromptTokens: peakPrompt, home: home)
+            ModelRecords.recordRun(session, turn: session.turns.count - 1, key: ModelRecords.key(for: model, home: home), name: model.name, peakPromptTokens: peakPrompt, tokensPerSecond: replySpeed, home: home)
         }
     }
 

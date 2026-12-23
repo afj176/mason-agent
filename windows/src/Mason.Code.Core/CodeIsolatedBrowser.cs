@@ -79,7 +79,7 @@ internal static class CodeIsolatedBrowser
     }
 
     /// <summary>One visit of a page in a fresh offline context at the given width.</summary>
-    internal static async Task<string> Visit(IBrowser browser, CodeWorkspace scope, string path, int width, Func<IPage,CancellationToken,Task<string>> act, CancellationToken ct, CodePreviewServer? live=null, List<string>? scriptErrors=null, List<string>? console=null, bool modelTest=false)
+    internal static async Task<string> Visit(IBrowser browser, CodeWorkspace scope, string path, int width, Func<IPage,CancellationToken,Task<string>> act, CancellationToken ct, CodePreviewServer? live=null, List<string>? scriptErrors=null, List<string>? console=null)
     {
         var url=live!=null && path=="/"?Origin+"/":Url(scope,path);
         var allScript=new ConcurrentQueue<string>();
@@ -120,7 +120,7 @@ internal static class CodeIsolatedBrowser
                 staticFiles[uri.GetLeftPart(UriPartial.Path)]=scope.Relative(file);
                 await route.FulfillAsync(new() { Status = 200, BodyBytes = bytes, ContentType = type,
                     Headers = new Dictionary<string,string> { // Permit the fixture's submit listener to run. form-action 'none' still blocks navigation.
-                        ["Content-Security-Policy"] = modelTest ? Policy.Replace("sandbox allow-scripts", "sandbox allow-forms allow-scripts") : Policy, ["X-Content-Type-Options"]="nosniff", ["Referrer-Policy"]="no-referrer" } });
+                        ["Content-Security-Policy"] = Policy, ["X-Content-Type-Options"]="nosniff", ["Referrer-Policy"]="no-referrer" } });
             }
             catch (Exception e)
             {

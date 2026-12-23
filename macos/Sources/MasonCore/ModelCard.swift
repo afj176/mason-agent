@@ -290,6 +290,13 @@ public struct ModelCard: Equatable {
         }
     }
 
+    /// The state with, for the model in use, the speed measured here: "Ready · 131 tok/s", or "Ready · testing speed"
+    /// while Test speed runs.
+    public func stateLine(testingSpeed: Bool) -> String {
+        guard repository == nil, case .inUse = state else { return stateLine }
+        return stateLine + ModelSpeed.mark(testing: testingSpeed, record: record)
+    }
+
     /// A size that nothing makes fit can still be loaded, but not with the button that invites it. A model that isn't
     /// downloaded has nothing to load.
     public var buttons: [CardButton] {
@@ -623,14 +630,5 @@ public enum AbilityMarks {
         if ModelAbilities.readsImages(server: nil, file: declared) { return "Yes" }
         if declared.unreadable == true { return "Couldn't read" }
         return declared.vision == false || declared.architecture != nil ? "No" : "Doesn't say"
-    }
-}
-
-/// The Coding test column.
-public enum CodingTestWords {
-    public static func cell(_ model: LocalModel, record: ModelRecord?) -> String {
-        guard model.startable else { return "Not for code" }
-        guard let test = record?.jobs.test else { return "Not tested" }
-        return test.needsRetest ? "Test again" : ModelTest.tests(test)
     }
 }

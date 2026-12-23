@@ -131,7 +131,7 @@ private:
     Gtk::Widget* result_row(const Hit& hit, const std::string& name, bool chosen, bool preview);
     Gtk::Widget* preview(const Hit& hit, const std::string& name, const std::vector<Hit>& matches);
 
-    // ---- one model, what was made from it, and models side by side ----
+    // ---- one model and what was made from it ----
     void fill_model(Gtk::Box& page, const std::string& id);
     Gtk::Widget* abilities(const discover::Model& model) const;
     /// What fits: the card's own words, bar and rules, then the builds to pick from.
@@ -143,7 +143,6 @@ private:
     Gtk::Widget* made_card(const discover::Model& model);
     Gtk::Widget* alike_card(const std::vector<std::pair<Hit, std::string>>& alike);
     void fill_made(Gtk::Box& page, const DiscoverState::Spot& spot);
-    void fill_compare(Gtk::Box& page, const std::vector<std::string>& ids);
     void open_on_hub(const std::string& id);
 };
 

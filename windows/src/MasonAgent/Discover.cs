@@ -475,7 +475,7 @@ public static partial class Discover
         return [.. facts];
     }
 
-    // ---- a model, compare and the title bar (sections 8 to 10) -----------------------------------------------------
+    // ---- a model and the title bar (sections 8 to 10) -----------------------------------------------------
 
     /// <summary>Up to three others that fit and aren't of another class (over four times the size), each with one thing that differs.</summary>
     public static (DiscoverHit Hit, string Differs)[] Alike(DiscoverHit one, IEnumerable<DiscoverHit> day, DiscoverDay list)
@@ -495,31 +495,6 @@ public static partial class Discover
             if (found.Count == 3) break;
         }
         return [.. found];
-    }
-    public sealed record CompareRow(string Name, string[] Cells, int Best = -1);
-    public static CompareRow[] Compare(IReadOnlyList<DiscoverHit> models, DiscoverDay? day, Func<DiscoverModel, string> tested)
-    {
-        static int Top(double?[] values) => values.Count(v => v != null) < 2 ? -1 : values.Max() is var most && values.Count(v => v == most) == 1 ? Array.IndexOf(values, most) : -1;
-        CompareRow Numbers(string name, double?[] values, Func<double, string> say, string none) => new(name, values.Select(v => v is { } n ? say(n) : none).ToArray(), Top(values));
-        string Yes(bool? v) => v switch { true => "Yes", false => "No", _ => "Not stated" };
-        var rows = new List<CompareRow>
-        {
-            Numbers("Context here", models.Select(h => h.Fit.Wholly ? (double?)h.Fit.Room : null).ToArray(), n => ContextSizes.Label((int)n), "Doesn’t fit wholly"),
-            new("Where it runs", models.Select(h => h.Fit.Place switch { DiscoverPlace.Graphics => "All on graphics", DiscoverPlace.Split => "Part in system memory", DiscoverPlace.TooBig => h.Fit.Line.Text, _ => h.Fit.Line.Text }).ToArray())
-        };
-        string coding = day?.CodingKey ?? "";
-        var keys = models.SelectMany(h => Shown(h.Model, coding, 20).Select(s => s.Key)).GroupBy(k => k).OrderByDescending(g => g.Key == coding).ThenByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).Select(g => g.Key).Take(3);
-        foreach (var key in keys)
-        {
-            var values = models.Select(h => Score(h.Model, key)).ToArray();
-            rows.Add(Numbers(ScoreName(values.First(v => v != null)!, day), values.Select(v => v?.Value).ToArray(), ScoreText, "Not reported"));
-        }
-        rows.Add(new("Reads images", models.Select(h => Yes(h.Model.Images)).ToArray()));
-        rows.Add(new("Longest context", models.Select(h => h.Model.Context is > 0 and var c ? ContextSizes.Label((int)Math.Min(int.MaxValue, c)) : "Not stated").ToArray()));
-        rows.Add(new("Licence", models.Select(h => Licence(h.Model.License)).ToArray()));
-        rows.Add(Numbers("Downloads", models.Select(h => (double?)h.Model.Downloads).ToArray(), n => Count((long)n), "Not stated"));
-        rows.Add(new("Your coding test", models.Select(h => tested(h.Model) is { Length: > 0 } said ? said : "Not tried").ToArray()));
-        return [.. rows];
     }
     /// <summary>The title bar's "New and fits" model: newer, not here, fits wholly at a coding size and scores higher on
     /// code than the one in use. Null when nothing does, or when the one in use has no score to compare.</summary>

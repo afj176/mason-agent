@@ -289,30 +289,6 @@ public static class ModelsPage
     public static int? ProvenContext(ModelRecord? record) => record?.Contexts.Where(c => c.Value.Runs > c.Value.RanOutOfRoom).Select(c => int.TryParse(c.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var t) ? (int?)Math.Max(t, c.Value.PeakPromptTokens) : null).Max();
 
     public static string PicksFootnote => $"Mason favors declared tool calls, room for {K(ContextSizes.CodingFloor())} context and models that worked well here. Below {K(ContextSizes.CodingFloor())}, try short questions or small edits. Models without declared tools use Mason’s action format and may miss steps.";
-    public const string TestCaption = "The same small task each time: fix a small chores page until Mason's 4 browser scenarios pass. Runs on this PC; nothing leaves it.";
-
-    // ---- the coding test row ---------------------------------------------------------------------------------------
-
-    /// <summary>Finished, Tool calls, Tests and Speed for a test record: ("yes · 3m 10s", "21 right · 1 fixed", "4 of 4 pass", "131 tok/s").</summary>
-    public static (string Finished, string Tools, string Tests, string Speed, bool Good) TestRow(TestRecord test)
-    {
-        if (test.NeedsRetest) return ("Retest needed", "", "", "", false);
-        var time = TimeSpan.FromSeconds(Math.Max(0, test.Seconds));
-        string took = time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes}m {time.Seconds}s" : $"{time.Seconds}s";
-        var tools = new List<string> { test.ToolsRight + " right" };
-        if (test.ToolsWrong > 0) tools.Add(test.ToolsWrong + " wrong");
-        if (test.ToolsFixed > 0) tools.Add(test.ToolsFixed + " fixed");
-        return (test.Finished ? "yes · " + took : "no · " + took, string.Join(" · ", tools), $"{test.Passing} of {test.Of} pass",
-            test.TokensPerSecond is > 0 ? test.TokensPerSecond.Value.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : "", test.Finished);
-    }
-    /// <summary>"Test · ~2 min": from a measured speed when there is one (about 6,000 generated tokens), else from the file
-    /// size. Always said with "~".</summary>
-    public static string TestButton(long bytes, double? tokensPerSecond)
-    {
-        double minutes = tokensPerSecond is > 0 ? 6000 / tokensPerSecond.Value / 60 + 1 : Math.Max(2, bytes / GiB / 3 + 1);
-        return "Test · ~" + Math.Max(1, (int)Math.Round(minutes)).ToString(CultureInfo.InvariantCulture) + " min";
-    }
-
     // ---- the library ----------------------------------------------------------------------------------------------
 
     static string Plural(int n, string one) => n.ToString(CultureInfo.InvariantCulture) + " " + one + (n == 1 ? "" : "s");

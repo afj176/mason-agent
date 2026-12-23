@@ -178,9 +178,6 @@ struct Can {
 std::vector<Can> can_do(const DeclaredAbilities& declared);
 /// The Files page's Reads images column: "Yes", "No" or "Doesn't say".
 std::string reads_images(const DeclaredAbilities& declared);
-/// Its Coding test column: "Not tested", "Test again", "4 of 4 pass", or "Not for code" for a model that says nothing
-/// about what it does, and for one Mason can't run.
-std::string coding_test(const LocalModel& model, const DeclaredAbilities& declared, const std::optional<models_view::TestRecord>& test);
 
 /// The model Mason offers when the one in use can't read images: one on this computer that declares it and fits at
 /// a size that is enough for coding, a loaded one first, then the one with the most room.

@@ -164,6 +164,9 @@ struct Turn {
     std::string started = "", finished = "";
     /// Thinking, text before tool calls and Mason's own steps (compacting), in the order they happened.
     std::vector<TurnNote> notes = {};
+    /// The generation speed of this request's last reply, when its server reported one; it goes on the model's record
+    /// when the request ends and is not kept with the session.
+    double tokens_per_second = 0;
 };
 
 /// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's

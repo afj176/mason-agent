@@ -7,7 +7,6 @@ import Foundation
 public enum DiscoverSpot: Hashable {
     case home, search
     case model(String)
-    case compare([String])
     /// What was made from a model: Hugging Face's word for the kind.
     case made(String, kind: String)
 }
@@ -19,8 +18,6 @@ public struct DiscoverTrail: Equatable {
     public init() {}
     public mutating func go(_ spot: DiscoverSpot) { guard spot != at else { return }; behind.append(at); at = spot }
     public mutating func back() { at = behind.popLast() ?? .home }
-    /// Changes what is shown here without adding a step to go back through.
-    public mutating func change(to spot: DiscoverSpot) { at = spot }
     /// The page or the search, from anywhere.
     public mutating func home(searching: Bool) { behind = searching ? [.home] : []; at = searching ? .search : .home }
     public var onPage: Bool { at == .home || at == .search }
@@ -73,12 +70,16 @@ public struct DiscoverSearch: Equatable {
     }
 }
 
-/// What is kept between starts: the title bar's rows that were put away and the files to test once they are here.
+/// What is kept between starts: the title bar's rows that were put away. A file written while Mason still had its
+/// coding test may hold a "toTest" list too; it is not read, and it is gone the next time this is saved.
 public struct DiscoverKept: Codable, Equatable {
     public static let file = "discover-state.json"
     public private(set) var putAway: [String] = []
-    public private(set) var toTest: [String] = []
     public init() {}
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        putAway = c.value(.putAway, [])
+    }
 
     public static func load(home: URL = DataHome.url) -> DiscoverKept {
         (try? Data(contentsOf: home.appendingPathComponent(file))).flatMap { try? JSONDecoder().decode(DiscoverKept.self, from: $0) } ?? DiscoverKept()
@@ -89,20 +90,6 @@ public struct DiscoverKept: Codable, Equatable {
     }
 
     public mutating func putAway(_ id: String) { putAway = Array((putAway.filter { $0 != id } + [id]).suffix(200)) }
-
-    /// A build is known by its file's name and size, which stay the same once it is on this Mac.
-    static func key(_ path: String, _ bytes: Int64) -> String { (path as NSString).lastPathComponent + "|" + String(bytes) }
-    public func waits(_ build: HubBuild) -> Bool { toTest.contains(DiscoverKept.key(build.file, build.bytes)) }
-    public mutating func test(_ build: HubBuild, _ on: Bool) {
-        let key = DiscoverKept.key(build.file, build.bytes)
-        toTest = Array((toTest.filter { $0 != key } + (on ? [key] : [])).suffix(20))
-    }
-    /// The first file that waited for its test and is here now; it waits no longer.
-    public mutating func next(_ files: [LocalModel]) -> LocalModel? {
-        guard !toTest.isEmpty, let file = files.first(where: { $0.startable && $0.incomplete == nil && toTest.contains(DiscoverKept.key($0.path, $0.bytes)) }) else { return nil }
-        toTest.removeAll { $0 == DiscoverKept.key(file.path, file.bytes) }
-        return file
-    }
 }
 
 /// The part that says how a model fits: the card's own words once the file's header was read, else what its size says.
@@ -158,11 +145,6 @@ extension DiscoverFit {
 extension Discover {
     /// How much of a score's bar is filled: of 100, or full above it.
     public static func meter(_ value: Double) -> Double { max(0, value) / max(100, value) }
-    /// The models to compare one with at first: the one in use, or the next that fits.
-    public static func against(_ m: DiscoverModel, inUse: DiscoverModel?, _ day: [DiscoverHit]) -> [String] {
-        let other = inUse.flatMap { $0.id == m.id ? nil : $0.id } ?? trending(day.filter { $0.fit.wholly && $0.id != m.id }, most: 1).first?.id
-        return [m.id] + (other.map { [$0] } ?? [])
-    }
     /// The model's name in a sentence about a repository: "Qwen4 35B A3B UD".
     public static func plainName(_ id: String) -> String { repo(id).replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ") }
     /// Its page on Hugging Face; nil for what isn't a repository's name.
@@ -208,16 +190,15 @@ public enum DiscoverWords {
     public static let spotlight = "Trending now, and it fits"
     public static let trending = "Trending this week", trendingNote = "One card per model. Copies and builds are grouped inside."
     public static let coding = "Best at coding that fits here"
-    public static let codingNote = "Scores come from each maker, for the full-size model. Smaller builds can score lower. Run Mason’s coding test to see your own."
+    public static let codingNote = "Scores come from each maker, for the full-size model. Smaller builds can score lower."
     public static let small = "Small and quick", makers = "By maker"
     public static let readAs = "Mason read that as", close = "Close to what you asked", why = "Why it’s first", whyClose = "Why it’s only close"
     public static let onlyClose = "Nothing matches all of that. These come close."
     public static let noMatch = "Nothing on Hugging Face matches that. Try fewer words, or remove a filter."
     public static let grouped = "copies grouped under each one", looking = "Looking on Hugging Face…"
     public static let fromDay = "These are from today’s list."
-    public static let compareFoot = "Scores come from the makers. Context is worked out for this computer."
     public static let pick = "Pick a build", ladderNote = "Smaller downloads on the left, sharper answers on the right"
-    public static let testWhenReady = "Test when it’s ready", willTest = "Will test it", dontTest = "Don’t test it"
+    public static let onYourComputer = "On your computer"
     public static let silent = "Hugging Face didn’t answer.", slow = "Hugging Face took too long to answer.", busy = "Hugging Face asked Mason to wait a few minutes."
     public static let newAndFits = "New and fits: ", newWhy = "Scores higher on code than the one in use"
     public static let readingDay = "Reading what’s new on Hugging Face…", noDay = "Discover reads what is new from Hugging Face. Your own models still work."
@@ -228,7 +209,6 @@ public enum DiscoverWords {
     public static let noWords = "Its page has no description.", fullCard = "Read the full card on Hugging Face"
     public static let missing = "Mason couldn’t find that model", noList = "Hugging Face didn’t give a list."
     public static let noRunnable = "That repository has no file Mason can run.", unread = "Its files couldn’t be read."
-    public static let nothingToAdd = "No other models to add. Search for one first."
 
     /// "From 21 Dec. Hugging Face didn’t answer.", over the last list that was read.
     public static func from(_ at: Date, why: String) -> String { "From \(Discover.day(at)). " + why }
@@ -250,16 +230,5 @@ public enum DiscoverWords {
     /// "Apple M4 Max, 64 GB shared memory"; empty when the graphics have no name.
     public static func graphics(_ name: String, _ memory: CardMemory) -> String {
         name.isEmpty ? "" : name + (memory.physical > 0 ? ", \(Int((Double(memory.physical) / ModelMemory.gib).rounded())) GB " + (memory.processor ? "system" : "shared") + " memory" : "")
-    }
-    /// What the coding test said here: "Finished in 3m 10s, 4 of 4 pass."
-    public static func tested(_ test: ModelTestRecord?) -> String {
-        guard let test else { return "Not tried yet." }
-        if test.needsRetest { return "Retest needed." }
-        return (test.finished ? "Finished in " : "Stopped after ") + ModelsWords.duration(test.seconds) + ", " + ModelTest.tests(test) + "."
-    }
-    /// For a model that isn't here: when its test runs, and what that stops.
-    public static func untested(waits: Bool, inUse: String?) -> String {
-        guard waits else { return "Not tried yet. The coding test runs after the download." }
-        return "Mason tests it once it’s downloaded. " + (inUse.map { "It loads this model and stops \($0)." } ?? "It loads this model first.")
     }
 }

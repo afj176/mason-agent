@@ -9,7 +9,6 @@ struct ModelsFiles: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     @State private var trashing: LocalModel?
-    @State private var testing: LocalModel?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -24,7 +23,7 @@ struct ModelsFiles: View {
             ModelsNotices(shown: nil)
             HStack(alignment: .top, spacing: 28) {
                 FoldersColumn(page: page).frame(width: 280)
-                FilesColumn(page: page, trash: { trashing = $0 }, test: { testing = $0 })
+                FilesColumn(page: page, trash: { trashing = $0 })
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
@@ -41,13 +40,6 @@ struct ModelsFiles: View {
             Button("Cancel", role: .cancel) {}
         } message: { item in
             Text("\(ModelsWords.gb(item.bytes)) in \(item.path). You can put it back from the Trash.")
-        }
-        .alert("Run the coding test on \(testing?.displayName ?? "")?", isPresented: Binding(get: { testing != nil }, set: { if !$0 { testing = nil } }), presenting: testing) { item in
-            Button("Run test") { model.runCodingTest(item) }
-            Button("Cancel", role: .cancel) {}
-        } message: { item in
-            Text("Mason has it fix and extend a small sample project on this Mac. It can take several minutes."
-                 + (model.loaded.file(item.path) == nil && model.server != nil ? " \(model.modelName) stops meanwhile and comes back afterwards." : ""))
         }
     }
 
@@ -162,7 +154,6 @@ struct FilesColumn: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
     let trash: (LocalModel) -> Void
-    let test: (LocalModel) -> Void
 
     var folder: LibraryFolder? { page.folders.first { $0.id == page.folder } }
     var rows: [ModelRow] {
@@ -181,7 +172,7 @@ struct FilesColumn: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             if rows.isEmpty { empty }
-                            ForEach(rows) { row in FileRowView(page: page, row: row, widths: widths, trash: trash, test: test) }
+                            ForEach(rows) { row in FileRowView(page: page, row: row, widths: widths, trash: trash) }
                             if page.filterText.isEmpty, let line = LibraryFolder.visionFiles(model.localModels, in: folder) {
                                 Text(line).font(.system(size: 12)).foregroundStyle(Brand.muted)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
@@ -217,11 +208,11 @@ struct FilesColumn: View {
     }
 }
 
-/// The widths of the table's columns: Model 36%, Reads images 17%, Context that fits 17%, Coding test 14%, Size 16%.
+/// The widths of the table's columns: Model 36%, Reads images 17%, Context that fits 17%, Speed 14%, Size 16%.
 struct FileColumns {
-    let name, images, fit, test, size: CGFloat
+    let name, images, fit, speed, size: CGFloat
     init(_ width: CGFloat) {
-        name = width * 0.36; images = width * 0.17; fit = width * 0.17; test = width * 0.14; size = width * 0.16
+        name = width * 0.36; images = width * 0.17; fit = width * 0.17; speed = width * 0.14; size = width * 0.16
     }
 }
 
@@ -237,7 +228,7 @@ struct FileHeader: View {
             cell("Model", widths.name)
             cell("Reads images", widths.images)
             cell("Context that fits", widths.fit)
-            cell("Coding test", widths.test)
+            cell("Speed", widths.speed)
             cell("Size", widths.size)
         }
         .frame(height: 30)
@@ -251,16 +242,12 @@ struct FileRowView: View {
     let row: ModelRow
     let widths: FileColumns
     let trash: (LocalModel) -> Void
-    let test: (LocalModel) -> Void
-
-    var testing: Bool { page.testing?.path == row.path }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 1) {
                 ModelRowName(row: row)
                 if let why = row.why { Text(why).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(2).help(why) }
-                else if testing, let step = page.testing?.step { Text(step).font(.system(size: 12)).foregroundStyle(Brand.accent).lineLimit(1) }
             }
             .padding(.trailing, 10)
             .frame(width: widths.name, alignment: .leading)
@@ -269,7 +256,7 @@ struct FileRowView: View {
                 if row.runnable { FitLabel(fit: row.fit) } else { Text("—").font(.system(size: 12)).foregroundStyle(Brand.muted) }
             }
             .frame(width: widths.fit, alignment: .leading)
-            cell(testing ? "Running" : row.test, widths.test)
+            cell(row.speed, widths.speed)
             HStack(spacing: 4) {
                 Text(row.size).font(.system(size: 12)).foregroundStyle(Brand.muted)
                 Spacer(minLength: 0)
@@ -297,8 +284,6 @@ struct FileRowView: View {
 
     @ViewBuilder var choices: some View {
         if let item = model.file(row) {
-            if testing { Button("Cancel Coding Test") { model.cancelCodingTest() } }
-            else if row.runnable { Button("Run Coding Test") { test(item) }.disabled(page.testing != nil || model.runWorking || model.modelBusy != nil) }
             Button("Details") { page.details = row.path }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.path)]) }
             Divider()
@@ -397,6 +382,7 @@ struct ModelDetails: View {
                     if row?.runnable == true {
                         fits
                         abilities
+                        speed
                     }
                     files
                 }
@@ -432,6 +418,16 @@ struct ModelDetails: View {
             CapsLabel(text: "WHAT IT CAN DO")
             ForEach(lines, id: \.self) { line in
                 Text(line).font(.system(size: 12)).foregroundStyle(line.hasPrefix("✓") ? Brand.ink : Brand.muted)
+            }
+        }
+    }
+
+    /// The speed kept on the model's record, once a reply here was timed.
+    @ViewBuilder var speed: some View {
+        if let measured = record?.speed, measured.tokensPerSecond > 0 {
+            VStack(alignment: .leading, spacing: 6) {
+                CapsLabel(text: "SPEED HERE")
+                Text(ModelsWords.speed(measured.tokensPerSecond)).font(.system(size: 12)).foregroundStyle(Brand.ink)
             }
         }
     }

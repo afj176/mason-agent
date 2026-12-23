@@ -83,7 +83,7 @@ made room. A model that doesn't fit is never hidden.
 - **The coding score** of the day is the benchmark that the most models in the day's list report, among benchmarks whose
   own page is tagged as code or software engineering. Ties go to the name first in the alphabet. Its display name comes
   from its page.
-- Your own coding test result is shown apart, under **On your computer**.
+- What the model did on this computer is shown apart, under **On your computer** (section 9).
 
 ## 6. The page
 
@@ -93,8 +93,8 @@ Top to bottom, in a column up to 1116 wide:
 2. **Quick filters**: Fits this computer, Reads images, 1M context, Under 10 GB, New this month, Coding score.
 3. **The spotlight**: up to five models that fit wholly at a size enough for coding, most trending first, one at a time
    with dots. It never moves by itself. "Trending now, and it fits", the name, the maker, the size and age, the maker's
-   words, up to three facts with ticks (where it runs, its coding score, what it can do), then **Get, 14.6 GB**, **See
-   details**, **Compare**. The bear is on the right.
+   words, up to three facts with ticks (where it runs, its coding score, what it can do), then **Get, 14.6 GB** and
+   **See details**. The bear is on the right.
 4. **Trending this week**: four cards, and **See all**. Cards show the maker's words, the fit and "41.2M downloads, 1,941 builds".
 5. **Best at coding that fits here**: up to five, by the coding score, with bars, and the note about makers' scores.
    Beside it **Small and quick**: up to four trending models whose best build is under 10 GB and fits wholly.
@@ -138,17 +138,16 @@ Words become filters. Each shows as a chip that can be removed: "Mason read that
 
 ## 8. A model
 
-**‹ Discover** goes back to where you were. The name, maker, size, release month and licence; what it can do; **Compare**
-and **Get**. Then:
+**‹ Discover** goes back to where you were. The name, maker, size, release month and licence; what it can do; and
+**Get**. Then:
 
 - **What is here comes first**: when a file of the model is on this computer, its own build is the one shown, with its size and
-  fit, in lists, Compare and on this page; the best fit keeps its mark in **Pick a build**. Picking a build that isn't here offers
-  its download and its test. A search that asks for a size or a precision the file doesn't have shows the build that does.
+  fit, in lists and on this page; the best fit keeps its mark in **Pick a build**. Picking a build that isn't here offers
+  its download. A search that asks for a size or a precision the file doesn't have shows the build that does.
 - **The fit**: the same words, bar and rules as the card in models-page.md, and **Pick a build**. "From Unsloth. Worked
   out from the file on Hugging Face."
-- **How it scores**: the coding score first, then others, up to four. **On your computer** has your coding test, or
-  **Test when it's ready**, which runs Mason's coding test once the download ends and no request is running. It
-  says first that this loads the model and stops the one in use.
+- **How it scores**: the coding score first, then others, up to four. **On your computer** follows when the model's
+  file is here (section 9).
 - **Made from it**: builds, fine-tunes, add-ons and speed helpers with Hugging Face's counts. Each opens the list, one row
   per repository, most downloaded first. A build opens the model with that build chosen, a fine-tune its own page, an
   add-on or speed helper its page on Hugging Face.
@@ -159,12 +158,22 @@ and **Get**. Then:
 **Get** is the download that exists today, with the same queue and words. A model already here has **Use this model**,
 which opens it on the card.
 
-## 9. Compare
+## 9. On your computer
 
-Two to four models side by side: context here, where it runs, the coding score and up to two more that at least one
-reports, reads images, longest context, licence, downloads and your coding test. The best number in a row is green when
-at least two have one. **Add a model** lists the day's models. A missing value says "Not reported" or "Not tried".
-Compare starts with the model and the one in use, or the next that fits.
+Mason says how good a model is here the way other local apps do, with nothing to run first:
+
+- **Will it fit**: worked out before the download, from the file on Hugging Face (section 4).
+- **What it can do**: what the model and its server declare.
+- **How fast it is**: the speed its server reported for the last reply of a coding run, or for **Test speed** on the
+  card. It is kept with the model's record and reads "131 tok/s" on the card, in Files and in `/models library`, or
+  "Not measured".
+- **How it did**: Mason's record of your own runs.
+
+On a model's page, under **How it scores**, one line says it for a model whose file is here: "11 of 14 runs finished,
+131 tok/s." or "Not used yet." A model that isn't here has no such line.
+
+Mason has no coding test of its own and no side-by-side page. Both were removed in December 2026: no other local
+harness has either, and the test took over the model in use for up to 20 minutes.
 
 ## 10. The title bar's row
 
@@ -176,18 +185,17 @@ model in use has on the same benchmark. Opening it, or closing it with its ×, p
 
 | Command | Result |
 | --- | --- |
-| `mason discover` | Full-screen browser: ↑↓ move, enter details, g get, c compare, / search, esc back |
+| `mason discover` | Full-screen browser: ↑↓ move, enter details, g get, / search, esc back |
 | `mason discover TEXT` | Prints results, for pipes too |
 | `/discover` | The day's lists, numbered |
 | `/discover TEXT` | Search in plain words |
 | `/discover N` | Details of a result |
 | `/discover get N` | Download its best build. `/discover get N q5_k_m` picks a build |
-| `/discover compare N N` | Side by side, up to three |
 | `mason discover OWNER/NAME` | Details of one model. A Hugging Face link works too |
 | `mason discover get OWNER/NAME [BUILD]` | Downloads it and waits until it is here |
 
-In the browser, `c` picks a model and a second `c` opens the comparison; a third model joins it. `s` changes the order
-of a search, `o` opens the model's page on Hugging Face, page down reads on, and a number opens one of "If you like this".
+In the browser, `s` changes the order of a search, `o` opens the model's page on Hugging Face, page down reads on, and
+a number opens one of "If you like this".
 A model's page there lists all its builds, and `g` gets the one under the cursor. The last line follows the download.
 Text from Hugging Face is shown without control characters.
 

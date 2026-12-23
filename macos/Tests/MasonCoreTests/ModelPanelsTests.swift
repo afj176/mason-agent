@@ -50,7 +50,7 @@ final class ModelPanelsTests: XCTestCase {
     // MARK: the Files panel
 
     func row(_ name: String, _ tokens: Int, _ size: Int64, why: String? = nil) -> ModelRow {
-        ModelRow(path: "/m/" + name, name: name, quant: "", bytes: size, fit: ContextFit(text: "", tone: .fits, tokens: tokens), readsImages: false, images: "", test: "", why: why)
+        ModelRow(path: "/m/" + name, name: name, quant: "", bytes: size, fit: ContextFit(text: "", tone: .fits, tokens: tokens), readsImages: false, images: "", speed: "", why: why)
     }
 
     func testTheTwoModelsBesideTheCard() {

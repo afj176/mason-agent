@@ -638,7 +638,10 @@ void ModelsPage::refresh_card() {
     }
 
     const bool waiting = c.waiting_path() == model->path;
-    show_state(open ? publisher : waiting ? "Loads when the running request ends" : card.state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
+    // The model in use says how fast it is beside its state: "Ready · 131 tok/s", or "Ready · testing speed".
+    std::string state_line = card.state_line;
+    if (card.state == model_card::State::InUse) state_line += records::speed_mark(c.speed_testing, record ? &*record : nullptr);
+    show_state(open ? publisher : waiting ? "Loads when the running request ends" : state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
     name_label_.set_text(name);
     accessible(name_button_, name + ". Choose another model");
     const std::string quant = model_card::quant(*model, profile == c.profiles.end() ? nullptr : &profile->second);
@@ -711,7 +714,6 @@ void ModelsPage::refresh_card() {
     accessible(size_block_, card.label + ": " + card.headline);
 
     // The bar: other apps, the model, its context, then any other loaded model.
-    const bool in_use_here = card.state == model_card::State::InUse;
     std::vector<SegmentBar::Part> parts;
     std::string shares;
     for (const model_card::Segment& segment : card.segments) {
@@ -868,24 +870,13 @@ void ModelsPage::refresh_card() {
     problem_.set_text(failed);
     problem_.set_visible(!failed.empty() && !loading);
 
-    std::string remembers = card.remembers;
-    if (in_use_here && c.speed_testing) remembers = "Testing the speed…";
-    else if (in_use_here && c.last_speed) {
-        char text[96];
-        std::snprintf(text, sizeof text, "%.0f tokens a second, first word after %.1f s.", c.last_speed->tokens_per_second, c.last_speed->first_token);
-        remembers += " " + std::string(text);
-    }
-    if (c.testing_path == model->path || (!c.testing_status.empty() && loading)) remembers = "Coding test: " + c.testing_status;
+    const std::string& remembers = card.remembers;
     if (loading) {
-        remembers_.set_text(c.testing_status.empty() ? "Loading…" + (c.load_percent >= 0 ? " " + std::to_string(c.load_percent) + "%" : std::string()) : remembers);
+        remembers_.set_text("Loading…" + (c.load_percent >= 0 ? " " + std::to_string(c.load_percent) + "%" : std::string()));
         set_buttons("loading", {{"Cancel", false, [this] { controller_.cancel_load(); }}});
         return;
     }
     remembers_.set_text(remembers);
-    if (c.testing_path == model->path) {
-        set_buttons("testing", {{"Stop the test", false, [this] { controller_.cancel_test(); }}});
-        return;
-    }
     if (waiting) {
         set_buttons("waiting", {{"Cancel", false, [this] { controller_.cancel_load(); }}});
         return;

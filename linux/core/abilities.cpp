@@ -818,7 +818,7 @@ json to_json(const ModelRecord& record) {
             {"caught", caught},
             {"contexts", contexts},
             {"updated", record.updated}};
-    if (record.test.is_object()) result["jobs"]["test"] = record.test;
+    if (record.speed && record.speed->tokens_per_second > 0) result["speed"] = {{"tokensPerSecond", record.speed->tokens_per_second}, {"at", record.speed->at}};
     if (!record.skills.empty()) {
         json skills = json::object();
         for (const auto& [name, tally] : record.skills) skills[name] = {{"runs", tally.ok + tally.failed}, {"completed", tally.ok}};
@@ -839,7 +839,12 @@ ModelRecord from_json(const json& value) {
         if (use.is_object()) record.computer_use = {use.value("steps", 0), use.value("worked", 0)};
         const json helper = jobs.value("helper", json::object());
         if (helper.is_object()) record.helper = {helper.value("runs", 0), helper.value("done", 0)};
-        if (jobs.contains("test") && jobs["test"].is_object()) record.test = jobs["test"];
+        // A "test" entry is from when Mason had a coding test: it is not read and not written back.
+    }
+    if (const auto speed = value.find("speed"); speed != value.end() && speed->is_object()) {
+        const auto rate = speed->find("tokensPerSecond");
+        const auto at = speed->find("at");
+        if (rate != speed->end() && rate->is_number() && rate->get<double>() > 0) record.speed = ModelRecord::Speed{rate->get<double>(), at != speed->end() && at->is_string() ? at->get<std::string>() : ""};
     }
     const json tools = value.value("tools", json::object());
     if (tools.is_object()) {
@@ -915,7 +920,7 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
     into.computer_use.worked += delta.computer_use.worked;
     into.helper.runs += delta.helper.runs;
     into.helper.done += delta.helper.done;
-    if (delta.test.is_object()) into.test = delta.test;
+    if (delta.speed) into.speed = delta.speed;
     for (const auto& [family, tally] : delta.tools) {
         into.tools[family].ok += tally.ok;
         into.tools[family].failed += tally.failed;
@@ -1006,6 +1011,7 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
         const bool full = session.detail.find("context is full") != std::string::npos;
         context.ran_out_of_room = turn.compactions > 3 || full ? 1 : 0;
     }
+    delta.speed = measured(turn.tokens_per_second);
     return delta;
 }
 
@@ -1034,6 +1040,47 @@ void record_start(const fs::path& home, const std::string& key, const std::strin
     }
     at.memory_gib = memory_gib;
     update(home, key, [&](ModelRecord& record) { merge(record, delta); });
+}
+
+std::optional<ModelRecord::Speed> measured(double tokens_per_second) {
+    if (!(tokens_per_second > 0) || !(tokens_per_second < 100000)) return std::nullopt;
+    const double rounded = std::round(tokens_per_second * 10) / 10;
+    if (rounded <= 0) return std::nullopt;
+    return ModelRecord::Speed{rounded, now_iso()};
+}
+
+void record_speed(const fs::path& home, const std::string& key, const std::string& name, double tokens_per_second) {
+    const std::optional<ModelRecord::Speed> speed = measured(tokens_per_second);
+    if (!speed || key.empty()) return;
+    try {
+        update(home, key, [&](ModelRecord& record) {
+            if (!name.empty()) record.name = name;
+            record.speed = speed;
+        });
+    } catch (const std::exception&) {
+        // A record that cannot be written is no reason for Test speed to fail.
+    }
+}
+
+std::string speed_text(double tokens_per_second) {
+    if (tokens_per_second >= 9.95) return std::to_string(std::lround(tokens_per_second)) + " tok/s";
+    char text[32];
+    std::snprintf(text, sizeof text, "%.1f tok/s", tokens_per_second);
+    return text;
+}
+
+std::string speed_cell(const ModelRecord* record) { return record && record->speed && record->speed->tokens_per_second > 0 ? speed_text(record->speed->tokens_per_second) : kNotMeasured; }
+
+std::string speed_mark(bool testing, const ModelRecord* record) {
+    if (testing) return " · testing speed";
+    return record && record->speed && record->speed->tokens_per_second > 0 ? " · " + speed_text(record->speed->tokens_per_second) : "";
+}
+
+std::string here(const ModelRecord* record) {
+    std::vector<std::string> parts;
+    if (record && record->coding.runs > 0) parts.push_back(std::to_string(record->coding.completed) + " of " + std::to_string(record->coding.runs) + (record->coding.runs == 1 ? " run finished" : " runs finished"));
+    if (record && record->speed && record->speed->tokens_per_second > 0) parts.push_back(speed_text(record->speed->tokens_per_second));
+    return parts.empty() ? "Not used yet." : join(parts, ", ") + ".";
 }
 
 std::string track_heading(const ModelRecord* record) {

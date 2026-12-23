@@ -236,16 +236,10 @@ std::string about(const Model& model, const Day* day, std::time_t now);
 /// "41.2M downloads, 1,941 builds".
 std::string numbers(const Model& model);
 
-// ---- a model, compare and the title bar (sections 8 to 10) ----------------------------------------------------------
+// ---- a model and the title bar (sections 8 and 9) --------------------------------------------------------------------
 
 /// Up to three others that fit and aren't of another class (over four times the size), each with one thing that differs, and never the same thing twice.
 std::vector<std::pair<Hit, std::string>> alike(const Hit& one, const std::vector<Hit>& day, const Day& list);
-struct CompareRow {
-    std::string name;
-    std::vector<std::string> cells;
-    int best = -1;
-};
-std::vector<CompareRow> compare(const std::vector<Hit>& models, const Day* day, const std::function<std::string(const Model&)>& tested);
 /// The title bar's "New and fits" model: newer, not here, fits wholly at a coding size and scores higher on code than the
 /// one in use. Nothing when none does, or when the one in use has no score to compare.
 std::optional<Hit> new_and_fits(const std::vector<Hit>& day, const std::string& coding_key, const Model* in_use, const std::set<std::string>& put_away, std::time_t now);

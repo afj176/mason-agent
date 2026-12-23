@@ -5,12 +5,12 @@ using Mason.Code;
 
 /// <summary>
 /// mason discover, full screen: the day's lists or a search on the left, the model under the cursor on the right.
-/// Enter opens a model with all its builds, c puts models side by side, g downloads. One loop draws and reads keys;
+/// Enter opens a model with all its builds, g downloads. One loop draws and reads keys;
 /// what is read from Hugging Face arrives in fields the loop looks at.
 /// </summary>
 internal sealed partial class Interactive
 {
-    enum DiscoverSight { Home, Search, Model, Compare }
+    enum DiscoverSight { Home, Search, Model }
     /// <summary>One line of the left side. A line without a model is a heading or a gap; <c>All</c> opens the whole day.</summary>
     sealed record ScreenRow(string Text, DiscoverHit? Hit = null, string Size = "", string Word = "", bool All = false) { public bool Stops => Hit != null || All; }
     static readonly (DiscoverOrder Order, string Name)[] DiscoverOrders = [(DiscoverOrder.BestMatch, "best match"), (DiscoverOrder.Trending, "trending"), (DiscoverOrder.Newest, "newest"), (DiscoverOrder.MostDownloaded, "most downloaded"), (DiscoverOrder.Smallest, "smallest")];
@@ -19,7 +19,7 @@ internal sealed partial class Interactive
     {
         using var closing = new CancellationTokenSource(); var clock = Stopwatch.StartNew();
         var sight = DiscoverSight.Home; var back = new Stack<(DiscoverSight Sight, string Id, string Chosen)>(); string openId = "", chosen = "", typed = "", note = ""; bool typing = false, quit = false, leaving = false; int build = -1, right = 0, order = 0;
-        var marks = new List<string>(); Guid? job = null; string jobName = "";
+        Guid? job = null; string jobName = "";
         DiscoverAsk ask = new(); DiscoverModel[]? found = null; CancellationTokenSource? asking = null; string problem = ""; var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var opening = new HashSet<string>(StringComparer.OrdinalIgnoreCase); bool reading = false;
         ScreenRow[] rows = []; DiscoverModel[] alike = []; HubVariant[] builds = []; string last = "";
         var inbox = new System.Collections.Concurrent.ConcurrentQueue<Action>();
@@ -63,7 +63,7 @@ internal sealed partial class Interactive
                 Later(() => { opening.Remove(id); if (m == null) { missing.Add(id); return; } discoverOpened[id] = m; discoverOpened[m.Id] = m; Learn([m], 1, closing.Token); });
             });
         }
-        void Go(DiscoverSight to, string id = "") { back.Push((sight, openId, chosen)); sight = to; openId = id; build = -1; right = 0; if (to == DiscoverSight.Model) ReadModel(id); if (to == DiscoverSight.Compare) foreach (var m in marks) ReadModel(m); }
+        void Go(DiscoverSight to, string id = "") { back.Push((sight, openId, chosen)); sight = to; openId = id; build = -1; right = 0; if (to == DiscoverSight.Model) ReadModel(id); }
         void Back()
         {
             right = 0; build = -1; if (back.TryPop(out var was)) { (sight, openId, chosen) = was; if (sight == DiscoverSight.Home) { typed = ""; ask = new(); found = null; asking?.Cancel(); asking = null; problem = ""; } return; }
@@ -79,12 +79,6 @@ internal sealed partial class Interactive
         void Get(DiscoverModel m, HubVariant? v)
         {
             var (text, good, id) = GetBuild(m, v, true); note = text; if (id != null) { job = id; jobName = Discover.Title(m.Id); note = ""; }
-        }
-        void Mark(DiscoverModel m)
-        {
-            if (sight == DiscoverSight.Compare) return; if (marks.Remove(m.Id)) { note = Discover.Title(m.Id) + " is out of the comparison."; return; }
-            marks.Add(m.Id); if (marks.Count > 3) marks.RemoveAt(0);
-            if (marks.Count > 1) Go(DiscoverSight.Compare); else note = Discover.Title(m.Id) + " is picked. Press c on another to compare them.";
         }
 
         // ---- what is on the left ----
@@ -117,7 +111,7 @@ internal sealed partial class Interactive
             int bar = chosen.IndexOf('|'); int was = int.Parse(chosen[..bar], CultureInfo.InvariantCulture); if (was < rows.Length && rows[was].Stops && Key(was) == chosen) return was;
             int same = Array.FindIndex(rows, r => r.Hit?.Model.Id == chosen[(bar + 1)..]); return same < 0 ? at : same;
         }
-        DiscoverModel? Current() => sight switch { DiscoverSight.Model => ModelOf(openId), DiscoverSight.Compare => null, _ => At() is var at && at >= 0 ? rows[at].Hit?.Model : null };
+        DiscoverModel? Current() => sight switch { DiscoverSight.Model => ModelOf(openId), _ => At() is var at && at >= 0 ? rows[at].Hit?.Model : null };
 
         // ---- drawing ----
         List<string> About(DiscoverModel m, DiscoverHit? hit, int width)
@@ -168,7 +162,7 @@ internal sealed partial class Interactive
             {
                 var r = rows[i]; if (i == at) focus = i;
                 if (!r.Stops) { lines.Add(r.Text.Length == 0 ? "" : r.Word == "said" ? "  " + r.Text : "  " + Heading(r.Text)); continue; }
-                string mark = i == at ? "› " : r.Hit != null && marks.Contains(r.Hit.Model.Id) ? "+ " : "  ", line = r.All ? mark + Dim(r.Text) : mark + Fill(Cut(r.Text, name), name) + " " + Dim(Right(r.Size, 8)) + "  " + r.Word;
+                string mark = i == at ? "› " : "  ", line = r.All ? mark + Dim(r.Text) : mark + Fill(Cut(r.Text, name), name) + " " + Dim(Right(r.Size, 8)) + "  " + r.Word;
                 lines.Add(i == at ? Term.Paint(Term.Selected, Fill(Bare(line), width)) : line);
             }
             int start = Math.Clamp(focus - height * 2 / 3, 0, Math.Max(0, lines.Count - height)); if (at == Array.FindIndex(rows, r => r.Stops)) start = 0; return lines.Skip(start).ToList();
@@ -182,11 +176,7 @@ internal sealed partial class Interactive
             page.Add("  " + Term.Paint(typing ? Term.Accent : Term.Dim, "│") + " " + Fill(box, inner - 4) + " " + Term.Paint(typing ? Term.Accent : Term.Dim, "│")); page.Add("  " + Term.Paint(typing ? Term.Accent : Term.Dim, "╰" + new string('─', inner - 2) + "╯"));
             if (sight == DiscoverSight.Search) page.Add(Edge("  " + (asking != null ? Term.Spinner + " Looking on Hugging Face" + Dim("   " + AskLine(ask)) : problem.Length > 0 ? Term.Paint(Term.Yellow, problem + " These are from today’s list. Press r to try again.") : Dim((ask.Empty ? "Every model of today’s list" : AskLine(ask)) + ", " + DiscoverOrders[order].Name + " first" + (found == null && !ask.Empty ? ". Enter looks on Hugging Face" : "")))));
             page.Add(""); int body = height - page.Count - 3;
-            if (sight == DiscoverSight.Compare)
-            {
-                var models = marks.Select(ModelOf).OfType<DiscoverModel>().ToArray(); var table = models.Length < 2 ? [Term.Spinner + " Reading on Hugging Face"] : CompareLines(models, inner); for (int i = 0; i < body; i++) page.Add(Edge(i < table.Count ? table[i] : ""));
-            }
-            else if (sight == DiscoverSight.Home && discoverDay == null)
+            if (sight == DiscoverSight.Home && discoverDay == null)
                 for (int i = 0; i < body; i++) page.Add(Edge(i == 1 ? reading ? "Reading what’s new on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again." : ""));
             else
             {
@@ -198,9 +188,8 @@ internal sealed partial class Interactive
             var download = job is { } id ? downloadQueue?.Snapshot().FirstOrDefault(j => j.Id == id) : null;
             page.Add(Edge(note.Length > 0 ? note : download != null ? Fill("Getting " + Cut(jobName, 24), 34) + JobBar(download, Math.Clamp(inner - 90, 10, 34)) : ""));
             string[] keys = typing ? [Hint("enter", "search"), Hint("esc", "stop typing"), Dim("reads images under 20 GB, new coding models, a name or a link")]
-                : sight == DiscoverSight.Compare ? [Hint("x", "start over"), Hint("/", "search"), Hint("esc", "back")]
-                : sight == DiscoverSight.Model ? [Hint("↑↓", "build"), Hint("g", "get"), Hint("c", "compare"), Hint("o", "open its page"), .. alike.Length > 0 ? [Hint("1–" + alike.Length, "like this")] : Array.Empty<string>(), Hint("esc", "back")]
-                : [Hint("↑↓", "move"), Hint("enter", "details"), Hint("g", "get"), Hint("c", "compare"), Hint("/", "search"), .. sight == DiscoverSight.Search ? [Hint("s", "sort")] : Array.Empty<string>(), Hint("esc", sight == DiscoverSight.Home ? "leave" : "back")];
+                : sight == DiscoverSight.Model ? [Hint("↑↓", "build"), Hint("g", "get"), Hint("o", "open its page"), .. alike.Length > 0 ? [Hint("1–" + alike.Length, "like this")] : Array.Empty<string>(), Hint("esc", "back")]
+                : [Hint("↑↓", "move"), Hint("enter", "details"), Hint("g", "get"), Hint("/", "search"), .. sight == DiscoverSight.Search ? [Hint("s", "sort")] : Array.Empty<string>(), Hint("esc", sight == DiscoverSight.Home ? "leave" : "back")];
             page.Add(Edge(string.Join("   ", keys))); string frame = string.Join('\n', page); if (frame == last) return; last = frame; Term.Screen(page);
         }
 
@@ -228,12 +217,11 @@ internal sealed partial class Interactive
                 case ConsoleKey.PageDown: right += page; return;
                 case ConsoleKey.PageUp: right = Math.Max(0, right - page); return;
                 case ConsoleKey.UpArrow or ConsoleKey.DownArrow or ConsoleKey.Home or ConsoleKey.End:
-                    if (sight == DiscoverSight.Compare) return;
                     if (sight == DiscoverSight.Model) { if (builds.Length > 0) build = key.Key switch { ConsoleKey.UpArrow => Math.Max(0, build - 1), ConsoleKey.DownArrow => Math.Min(builds.Length - 1, build + 1), ConsoleKey.Home => 0, _ => builds.Length - 1 }; return; }
                     var stops = Enumerable.Range(0, rows.Length).Where(i => rows[i].Stops).ToArray(); if (stops.Length == 0) return; int now = Math.Max(0, Array.IndexOf(stops, At()));
                     chosen = Key(stops[key.Key switch { ConsoleKey.UpArrow => Math.Max(0, now - 1), ConsoleKey.DownArrow => Math.Min(stops.Length - 1, now + 1), ConsoleKey.Home => 0, _ => stops.Length - 1 }]); right = 0; return;
                 case ConsoleKey.Enter or ConsoleKey.RightArrow:
-                    if (sight is DiscoverSight.Model or DiscoverSight.Compare) return;
+                    if (sight == DiscoverSight.Model) return;
                     if (At() is var at && at >= 0 && rows[at].All) { back.Clear(); back.Push((DiscoverSight.Home, "", chosen)); sight = DiscoverSight.Search; ask = new(); found = null; order = 1; chosen = ""; return; }
                     if (model != null) { chosen = Key(at); Go(DiscoverSight.Model, model.Id); } return;
             }
@@ -242,8 +230,6 @@ internal sealed partial class Interactive
                 case '/': typing = true; break;
                 case 'q': quit = true; break;
                 case 'g' when model != null: Get(model, sight == DiscoverSight.Model && builds.Length > 0 ? builds[build] : FitHere(model, null, sight == DiscoverSight.Search ? ask : null) is { Here.Length: 0 } f ? f.Variant : null); break;
-                case 'c' when model != null: Mark(model); break;
-                case 'x' when sight == DiscoverSight.Compare: marks.Clear(); Back(); break;
                 case 's' when sight == DiscoverSight.Search: order = (order + 1) % DiscoverOrders.Length; chosen = ""; break;
                 case 'r': if (sight == DiscoverSight.Search && !ask.Empty) AskHub(); else if (sight == DiscoverSight.Model) ReadModel(openId); else ReadDay(); break;
                 case 'o' when model != null: try { Process.Start(new ProcessStartInfo("https://huggingface.co/" + HubFormat.Repo(model.Id)) { UseShellExecute = true }); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException) { note = "https://huggingface.co/" + model.Id; } break;

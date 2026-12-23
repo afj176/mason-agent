@@ -125,10 +125,6 @@ static class AuditChecks
         var restored = store.Find(id)!;
         check(restored.Detail == "latest" && restored.Messages.Single().Content == content && restored.Activities.Single().Result == content,
             "A newer revision supersedes the failed save and large escaped Unicode strings survive restart");
-        bool scorerFailed = false;
-        try { await ModelTestScorer.Passing(workspace, [], default, _ => throw new IOException("test browser offline")); }
-        catch (InvalidOperationException ex) when (ex.InnerException?.Message == "test browser offline") { scorerFailed = true; }
-        check(scorerFailed, "A browser launch failure cannot produce a zero model score");
 
         var map = new CodeRepositoryMap(new CodeWorkspace(workspace));
         var listing = new CodeFiles(["src/config.json", "src/anotherconfig.json"], false);

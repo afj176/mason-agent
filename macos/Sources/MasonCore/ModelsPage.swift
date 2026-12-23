@@ -13,9 +13,6 @@ public enum ModelsWords {
     public static let noModel = "No model is loaded"
     /// What /roles answers, for anyone who types it by habit.
     public static let oneModel = "Mason uses one model. Pick it with /model."
-    public static let notTested = "not tested"
-    public static let testTitle = "How your models do on Mason's coding test"
-    public static let testNote = "The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it."
     public static let tooLargeForThisPC = "Above estimated capacity"
     public static let chooseMyOwn = "Choose my own…"
     public static let addServer = "Add a server…"
@@ -39,15 +36,12 @@ public enum ModelsWords {
     /// "16k", "128k", "1M" for a context size.
     public static func k(_ tokens: Int) -> String { ContextSizes.label(tokens).replacingOccurrences(of: "K", with: "k") }
 
-    /// "0.4" seconds, "3m 10s".
+    /// "0.4" seconds, "12" from ten on.
     public static func seconds(_ value: Double) -> String { value < 10 ? String(format: "%.1f", value) : String(Int(value.rounded())) }
-    public static func duration(_ seconds: Int) -> String {
-        seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
-    }
 
-    /// "131 tok/s".
+    /// "131 tok/s", or "8.4 tok/s" under ten.
     public static func speed(_ tokensPerSecond: Double) -> String {
-        tokensPerSecond >= 10 ? "\(Int(tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
+        tokensPerSecond >= 9.95 ? "\(Int(tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
     }
 
     static func number(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
@@ -245,13 +239,12 @@ public enum PickSizing {
         }
     }
 
-    /// The fit cell on Discover's files table: "● Likely fits · 32k context · about 40 tok/s".
-    public static func fileCell(_ fit: DownloadFit, aboutTokensPerSecond: Double?) -> String {
-        let speed = aboutTokensPerSecond.map { " · about \(Int($0.rounded())) tok/s" } ?? ""
+    /// The fit cell of a file that is not here yet: "● Likely fits · 32k context".
+    public static func fileCell(_ fit: DownloadFit) -> String {
         switch fit {
-        case .fits(let room): return "● Likely fits · \(ModelsWords.k(room)) context" + speed
-        case .justFits(let near): return "◐ Just fits · keep context near \(ModelsWords.k(near))" + speed
-        case .spills: return "◐ Above suggested budget" + speed
+        case .fits(let room): return "● Likely fits · \(ModelsWords.k(room)) context"
+        case .justFits(let near): return "◐ Just fits · keep context near \(ModelsWords.k(near))"
+        case .spills: return "◐ Above suggested budget"
         case .tooLarge: return "● " + ModelsWords.tooLargeForThisPC
         }
     }
@@ -656,29 +649,39 @@ public enum Connections {
 
 // MARK: a measured reply
 
-/// Test speed: one short reply, timed. The first token and the rate come from the server's own stream.
+/// Test speed: one short reply. The rate is the one the server itself timed; nil when it did not say.
 public struct SpeedReading: Equatable {
     public var answered: Double
-    public var firstToken: Double?
     public var tokensPerSecond: Double?
+    public init(answered: Double, tokensPerSecond: Double? = nil) {
+        self.answered = answered; self.tokensPerSecond = tokensPerSecond
+    }
 }
 
 public enum ModelSpeed {
-    public static let prompt = "Write three sentences about rivers."
+    /// The same request on every platform, so a speed means the same thing wherever it was measured.
+    public static let prompt = "Write three short sentences about building a web page."
+    public static let maxTokens = 160
+
+    /// Said when the reply came but its server gave no speed, as on Windows and Linux.
+    public static let unsaid = "It answered, but didn’t say how fast."
+    /// Said when the reply never came.
+    public static let failed = "The speed test didn’t finish."
+
+    /// What follows the state of the model in use on its card: " · testing speed" while Test speed runs, else the
+    /// speed kept on its record (" · 131 tok/s"), so it is still there after a restart. Empty when never measured.
+    public static func mark(testing: Bool, record: ModelRecord?) -> String {
+        if testing { return " · testing speed" }
+        guard let speed = record?.speed?.tokensPerSecond, speed > 0 else { return "" }
+        return " · " + ModelsWords.speed(speed)
+    }
 
     public static func measure(_ model: ChatModel) async throws -> SpeedReading {
-        if let client = model as? OpenAIClient { client.extraBody["max_tokens"] = 96 }
+        if let client = model as? OpenAIClient { client.extraBody["max_tokens"] = maxTokens }
         let started = Date()
-        var first: Date?
-        let reply = try await ModelPurpose.$current.withValue("measure") { try await model.complete(messages: [ChatMessage(role: "user", content: prompt)], tools: []) { _ in if first == nil { first = Date() } } }
-        let ended = Date()
-        let firstToken = first.map { $0.timeIntervalSince(started) }
-        var rate: Double?
-        if let written = reply.completionTokens, written > 0 {
-            let writing = ended.timeIntervalSince(first ?? started)
-            if writing > 0.05 { rate = Double(written) / writing }
-        }
-        return SpeedReading(answered: ended.timeIntervalSince(started), firstToken: firstToken, tokensPerSecond: rate)
+        let reply = try await ModelPurpose.$current.withValue("measure") { try await model.complete(messages: [ChatMessage(role: "user", content: prompt)], tools: []) { _ in } }
+        // Only the server's own timing counts, as on Windows and Linux: it leaves out the wait before the first word.
+        return SpeedReading(answered: Date().timeIntervalSince(started), tokensPerSecond: reply.tokensPerSecond)
     }
 }
 

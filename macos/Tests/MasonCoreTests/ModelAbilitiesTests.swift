@@ -195,6 +195,26 @@ final class ModelAbilitiesTests: XCTestCase {
 
     // MARK: B3 the track record
 
+    func testARunCarriesTheSpeedOfItsLastReplyIntoTheRecord() async throws {
+        var (store, session) = try session(.workspaceEdits)
+        // The server timed the reply itself: that figure is the one kept, as on Windows and Linux.
+        let model = ScriptedModel([ModelReply(text: "Done.", completionTokens: 40, tokensPerSecond: 131.26)])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Say done")
+        XCTAssertEqual(session.tokensPerSecond, 131.26)
+        let first = try XCTUnwrap(ModelRecords.record("scripted", home: home)?.speed)
+        XCTAssertEqual(first.tokensPerSecond, 131.3, "the server's own figure, to one decimal")
+        XCTAssertFalse(first.at.isEmpty)
+        // A run whose server gave no timing keeps that speed: the conversation shows what was written over the whole
+        // request's time, which is not a writing speed. The run is counted all the same.
+        var (_, next) = try self.session(.workspaceEdits)
+        let untimed = ScriptedModel([ModelReply(text: "Nothing to do.", completionTokens: 40)]); untimed.delay = 100_000_000
+        await Agent(store: store, model: untimed, approve: { _ in true }, emit: { _ in }).run(&next, request: "Again")
+        XCTAssertNotNil(next.tokensPerSecond)
+        let record = try XCTUnwrap(ModelRecords.record("scripted", home: home))
+        XCTAssertEqual(record.speed, first)
+        XCTAssertEqual(record.jobs.coding.runs, 2)
+    }
+
     func testARunIsRecordedAndMergedWithWhatAnotherWriterSaved() async throws {
         var (store, session) = try session(.workspaceEdits)
         let model = ScriptedModel([

@@ -359,7 +359,6 @@ public sealed partial class MainWindow
     async Task<ServedModel?> LoadModel(LocalModel m, LaunchPreset? chosen = null, bool alongside = false)
     {
         if (modelLoad != null) { status.Text = "Another model is loading. Wait for it or cancel it first."; return null; }
-        if (testRunning != null && !string.Equals(testRunning, m.Path, StringComparison.OrdinalIgnoreCase)) { await Notice("Coding test", "Cancel the coding test before loading another model."); return null; }
         modelNote = null;
         if (CantRun(m) is { } reason)
         {

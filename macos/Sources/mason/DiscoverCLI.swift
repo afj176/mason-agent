@@ -6,8 +6,8 @@ import Darwin
 import Glibc
 #endif
 
-// Discover in the terminal (docs/design/discover.md, section 11): /discover prints the day's lists, a search, one model
-// or a comparison, and `mason discover` opens them full screen. The words and the screen come from MasonCore's
+// Discover in the terminal (docs/design/discover.md, section 11): /discover prints the day's lists, a search or one
+// model, and `mason discover` opens them full screen. The words and the screen come from MasonCore's
 // DiscoverTerminal.swift and DiscoverBrowser.swift, the reading from the same DiscoverReader as the app.
 
 /// What this session read of Discover.
@@ -86,10 +86,10 @@ extension CLI {
 
     /// Reads this Mac: its memory with the model in use out of the way, the files here and what llama.cpp loads.
     func readDiscoverMac() async {
-        let shelf = discover, uses = loaded.servers.map(\.use), used = server, records = home, reader = shelf.reader
+        let shelf = discover, uses = loaded.servers.map(\.use), used = server, reader = shelf.reader
         shelf.lines.memory = CardMemory.now(loaded: uses)
-        let read = await Task.detached { (files: ModelLibrary.look(), loads: DiscoverHere.loads(runtime: LlamaRuntime.find()), graphics: Gpu.read().adapters.first?.name ?? "", records: ModelRecords.load(home: records).models) }.value
-        shelf.lines.graphics = read.graphics; shelf.lines.records = read.records
+        let read = await Task.detached { (files: ModelLibrary.look(), loads: DiscoverHere.loads(runtime: LlamaRuntime.find()), graphics: Gpu.read().adapters.first?.name ?? "") }.value
+        shelf.lines.graphics = read.graphics
         shelf.lines.running = { [weak self] path in self?.loaded.file(path)?.setup }
         shelf.lines.here = DiscoverHere(memory: shelf.lines.memory.reading(stopping: [used?.modelPath].compactMap { $0 }), files: read.files, inUse: used?.modelPath, context: used?.setup.context,
                                         loads: read.loads, known: reader.known)
@@ -145,7 +145,7 @@ extension CLI {
 
     // MARK: /discover
 
-    /// /discover, /discover TEXT, /discover N, /discover get N [BUILD] and /discover compare N N [N].
+    /// /discover, /discover TEXT, /discover N and /discover get N [BUILD].
     func discoverCommand(_ rest: String, waits: Bool = !Term.interactive) async throws { _ = try await runDiscover(DiscoverCommand.parse(rest), waits: waits) }
 
     /// For mason discover and /discover in a chat: a session that is never saved, because Discover only needs what the
@@ -186,16 +186,6 @@ extension CLI {
             if lines.day == nil { lines.day = reader.saved() }
             guard let model = try await discovered(word) else { return false }
             show(lines.printDetails(model, listed: shelf.listed, width: Term.width))
-            return true
-        case .compare(let words):
-            if lines.day == nil { lines.day = reader.saved() }
-            var models: [DiscoverModel] = []
-            for word in words {
-                guard let model = try await discovered(word) else { return false }
-                if !models.contains(where: { $0.id == model.id }) { models.append(model) }
-            }
-            guard models.count > 1 else { throw MasonError(DiscoverCommand.compareSame) }
-            show(lines.printCompare(models, width: Term.width))
             return true
         case .get(let word, let name):
             if lines.day == nil { lines.day = reader.saved() }

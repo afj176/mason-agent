@@ -23,7 +23,6 @@
 #include "policy.hpp"
 #include "access.hpp"
 #include "updates.hpp"
-#include "model_test.hpp"
 #include "step_out.hpp"
 
 #include <gio/gio.h>
@@ -91,8 +90,6 @@ Controller::~Controller() {
     }
     approval_answered_.notify_all();
     if (plan_cancel_) plan_cancel_->store(true);
-    if (test_cancel_) test_cancel_->store(true);
-    if (test_thread_.joinable()) test_thread_.join();
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
     if (plan_thread_.joinable()) plan_thread_.join();
@@ -2057,7 +2054,6 @@ void Controller::use_loaded(const std::string& path) {
     preferences.last_cpu = now->cpu_only;
     preferences.last_cache = now->cache;
     preferences.save();
-    last_speed.reset();
     load_failure.clear();
     after_switch();
 }
@@ -2079,7 +2075,7 @@ void Controller::pick_model(const LocalModel& model) {
 
 bool Controller::answering(const ModelServer& server) const {
     if (running && !image_ask() && run_endpoint_ == server.endpoint) return true;
-    return (chat_running && chat_endpoint_ == server.endpoint) || (!testing_path.empty() && testing_path == server.model.path);
+    return chat_running && chat_endpoint_ == server.endpoint;
 }
 
 MemoryProfile Controller::raw_profile(const LocalModel& model) const {
@@ -2436,10 +2432,6 @@ void Controller::refresh_models(bool start_last_if_needed) {
 
 void Controller::start_model(const LocalModel& model, model_card::Settings settings, bool alongside, bool remember) {
     hub_open.reset();  // another model was picked
-    if (!testing_path.empty()) {
-        notice.emit("Cancel the coding test before switching models.");
-        return;
-    }
     waiting_load_.reset();
     const std::string name = model_card::display_name(model);
     // Another load is on its way: the latest choice wins.
@@ -2507,8 +2499,6 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         starting_stage.clear();
         load_percent = -1;
         held_message.clear();
-        test_after_load_.clear();
-        testing_status.clear();
         if (!endpoint && before) {
             endpoint = before;
             endpoint_name = before_name;
@@ -2561,7 +2551,6 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
             const bool in_use = loaded_.in_use() == started.get();
             Preferences preferences = Preferences::load();
             if (in_use) {
-                last_speed.reset();
                 preferences.last_endpoint = started->endpoint;
                 preferences.last_model_path = model.path;
                 preferences.last_context = started->context;
@@ -2584,11 +2573,6 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
                 notice.emit(started->reader_note);
                 check_runtime();
             }
-            // Asked for before the load: the coding test.
-            if (test_after_load_ == model.path) {
-                test_after_load_.clear();
-                start_test_now(model);
-            }
             after_switch();
             read_memory_now();
             refresh_models();
@@ -2609,10 +2593,6 @@ void Controller::unload(const std::string& path) {
     const ModelServer* server = loaded_.find(path);
     if (!server) return;
     const std::string name = model_card::display_name(server->model);
-    if (!testing_path.empty() && testing_path == path) {
-        notice.emit("Cancel the coding test before unloading " + name + ".");
-        return;
-    }
     if (answering(*server) || (running && run_endpoint_ == server->endpoint)) {
         notice.emit(name + " is answering a request. Stop it or let it finish before you unload.");
         return;
@@ -2622,7 +2602,6 @@ void Controller::unload(const std::string& path) {
     forget_memory_reading();
     if (in_use) {
         show_in_use();
-        last_speed.reset();
         if (endpoint) notice.emit(endpoint_name + " is in use now.");
     }
     read_memory_now();
@@ -2749,7 +2728,7 @@ void Controller::find_suggestions() {
     run_task(hub_task_, "Finding models for this computer", [this, usable, gpu, shared = memory.shared](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::vector<models_view::Found> found;
         try {
-            for (const models_view::Pick& pick : models_view::choose_picks(models_view::load_candidates(progress, cancel), models_view::read_machine(), {}, {}, {}, "", {})) {
+            for (const models_view::Pick& pick : models_view::choose_picks(models_view::load_candidates(progress, cancel), models_view::read_machine(), {}, {}, {}, "")) {
                 if (const auto item = models_view::found_on_hub(pick.repository, usable, gpu, shared)) found.push_back(*item);
                 if (found.size() == 5) break;
             }
@@ -2958,96 +2937,30 @@ void Controller::test_speed() {
     speed_testing = true;
     const ModelEndpoint target = *endpoint;
     const auto alive = alive_;
-    speed_thread_ = std::thread([this, target, alive] {
-        SpeedReading reading;
-        std::string failure;
+    speed_thread_ = std::thread([this, target, alive, folder = home(), name = endpoint_name] {
+        double speed = 0;
+        bool failed = false;
         try {
             OpenAIClient client(target);
-            client.add_extra_body({{"max_tokens", 128}});
-            const auto began = std::chrono::steady_clock::now();
-            std::optional<double> first;
+            client.add_extra_body({{"max_tokens", records::kSpeedTokens}});
             ChatMessage ask;
             ask.role = "user";
-            ask.content = "Write three short sentences about building software.";
-            const ModelReply reply = client.complete({ask}, {}, [&](const std::string& text) {
-                if (!first && !text.empty()) first = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-            }, nullptr);
-            reading.first_token = first.value_or(0);
-            reading.tokens_per_second = reply.tokens_per_second;
-        } catch (const std::exception& error) {
-            failure = error.what();
+            ask.content = records::kSpeedPrompt;
+            // The server's own timing of the reply, as on Windows and macOS.
+            speed = client.complete({ask}, {}, [](const std::string&) {}, nullptr).tokens_per_second;
+            // Kept with the model's record, so the card, Files and the terminal all show the same number.
+            records::record_speed(folder, abilities::key_for(target), name, speed);
+        } catch (const std::exception&) {
+            failed = true;
         }
         if (!*alive) return;
-        post([this, reading, failure, target] {
+        post([this, speed, failed] {
             speed_testing = false;
-            if (!failure.empty()) notice.emit("Test speed: " + failure);
-            else if (endpoint && *endpoint == target) last_speed = reading;
+            if (failed) notice.emit(records::kSpeedFailed);
+            else if (speed <= 0) notice.emit(records::kSpeedUnsaid);
         });
     });
     changed.emit();
-}
-
-void Controller::run_test(const LocalModel& model) {
-    if (!testing_path.empty() || load_task_.busy()) return;
-    if (running) {
-        notice.emit("The coding test can start when the running request ends.");
-        return;
-    }
-    // A loaded model is tested as it is; another is loaded first, then tested.
-    if (loaded_.find(model.path)) {
-        use_loaded(model.path);
-        start_test_now(model);
-        return;
-    }
-    test_after_load_ = model.path;
-    testing_status = "Loading " + model_card::display_name(model);
-    start_model(model);
-    if (starting_path != model.path) {
-        test_after_load_.clear();
-        testing_status.clear();
-    }
-    changed.emit();
-}
-
-void Controller::start_test_now(const LocalModel& model) {
-    const ModelServer* now = loaded_.in_use();
-    if (!now || now->model.path != model.path || !testing_path.empty()) return;
-    if (test_thread_.joinable()) test_thread_.join();
-    testing_path = model.path;
-    testing_status = "Starting the test";
-    test_cancel_ = make_cancel();
-    const CancelToken cancel = test_cancel_;
-    const ModelEndpoint target = now->endpoint;
-    const auto alive = alive_;
-    const fs::path home_folder = data_home();
-    test_thread_ = std::thread([this, model, target, cancel, alive, home_folder] {
-        std::string failure;
-        std::optional<models_view::TestRecord> result;
-        try {
-            OpenAIClient client(target);
-            result = model_test::run(client, abilities::key_of_file(model.path), model.name, home_folder, [this, alive](const std::string& status) {
-                if (*alive) post([this, status] { testing_status = status; });
-            }, cancel);
-        } catch (const Cancelled&) {
-        } catch (const std::exception& error) {
-            failure = error.what();
-        }
-        if (!*alive) return;
-        post([this, failure, result, name = model.name] {
-            testing_path.clear();
-            testing_status.clear();
-            if (!failure.empty()) notice.emit(failure);
-            else if (result) notice.emit(name + " · " + models_view::test_finished(*result) + " · " + models_view::test_tests(*result) +
-                (result->failed_scenarios.empty() ? "" : " · Failed: " + join(result->failed_scenarios, ", ")));
-            start_waiting();
-        });
-    });
-    changed.emit();
-}
-
-void Controller::cancel_test() {
-    if (test_cancel_) test_cancel_->store(true);
-    if (!test_after_load_.empty()) cancel_load();
 }
 
 // ---- a model that can't read images --------------------------------------------------------------------------------

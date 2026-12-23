@@ -76,9 +76,7 @@ public enum DiscoverCommand: Equatable {
     /// A number of the last list, or OWNER/NAME.
     case details(String)
     case get(String, build: String)
-    case compare([String])
 
-    public static let compareUse = "Use /discover compare NUMBER NUMBER, with up to three.", compareSame = "Name two different models to compare."
     public static let nothingListed = "List some first with /discover, or search with /discover TEXT."
 
     public static func parse(_ rest: String) throws -> DiscoverCommand {
@@ -87,10 +85,6 @@ public enum DiscoverCommand: Equatable {
         if first.lowercased() == "get", (2...3).contains(words.count), Int(words[1]) != nil || words[1].contains("/") {
             let ask = Discover.parse(words[1])
             return .get(ask.repository.isEmpty ? words[1] : ask.repository, build: words.count > 2 ? words[2] : "")
-        }
-        if first.lowercased() == "compare" {
-            guard (3...4).contains(words.count) else { throw MasonError(compareUse) }
-            return .compare(Array(words.dropFirst()))
         }
         if words.count == 1, Int(first) != nil { return .details(first) }
         let ask = Discover.parse(rest)
@@ -105,7 +99,6 @@ public final class DiscoverLines {
     public var here = DiscoverHere(memory: MemoryReading(freeBytes: 0, totalBytes: 0, label: MemoryReading.shared)) { didSet { forget() } }
     public var memory = CardMemory(ceiling: 0, physical: 0, others: 0, loaded: [])
     public var graphics = ""
-    public var records: [String: ModelRecord] = [:]
     /// The settings a loaded file runs with.
     public var running: (String) -> CardSetup? = { _ in nil }
     /// The day's list couldn't be read, and why.
@@ -336,7 +329,7 @@ public final class DiscoverLines {
                 + ink.faint("  " + DiscoverText.cut(DiscoverText.plain(hit.miss), max(10, width - 16 - DiscoverText.columns(title)))))
         }
         let listed = all.map(\.model)
-        return (lines + hints(listed, all.count > 2 ? "/discover compare 1 3" : all.count == 2 ? "/discover compare 1 2" : "/discover"), listed)
+        return (lines + hints(listed, "/discover"), listed)
     }
 
     /// `listed` is the last list, so the hint can name the model's number.
@@ -365,19 +358,6 @@ public final class DiscoverLines {
         }
         return lines
     }
-
-    func compare(_ models: [DiscoverModel], _ width: Int) -> [String] {
-        let hits = models.map { hit($0) }, titles = self.titles(models.map(\.id)), each = min(34, (width - 18) / max(1, hits.count)), side = String(repeating: " ", count: 18)
-        var lines = [side + hits.map { DiscoverText.fill(ink.paint(ink.bold, DiscoverText.cut(titles[$0.id] ?? $0.id, each - 2)), each) }.joined(),
-                     side + hits.map { DiscoverText.fill(ink.faint(DiscoverText.cut(maker($0.model.maker) + ($0.fit.build == nil ? "" : ", " + size($0.fit)), each - 2)), each) }.joined(), ""]
-        for row in Discover.compare(hits, day, tested: { self.here.tested($0, records: self.records) }) {
-            lines.append(DiscoverText.fill(ink.faint(DiscoverText.cut(DiscoverText.plain(row.name), 16)), 18) + row.cells.enumerated().map { index, cell in
-                DiscoverText.fill(ink.paint(index == row.best ? ink.green + ink.bold : "", DiscoverText.cut(DiscoverText.plain(cell), each - 2)), each)
-            }.joined())
-        }
-        return lines
-    }
-    public func printCompare(_ models: [DiscoverModel], width: Int) -> [String] { [""] + compare(models, width - 4).map { "  " + $0 } }
 }
 
 /// How far a download is.

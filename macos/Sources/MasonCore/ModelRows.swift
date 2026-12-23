@@ -11,9 +11,9 @@ public struct ModelRow: Equatable, Identifiable {
     public var bytes: Int64
     public var fit: ContextFit
     public var readsImages: Bool
-    /// The Reads images and Coding test columns.
+    /// The Reads images and Speed columns. The speed is the one measured here: "131 tok/s" or "Not measured".
     public var images: String
-    public var test: String
+    public var speed: String
     /// Why Mason can't run the file; nil for one it can.
     public var why: String?
     public var id: String { path }
@@ -32,7 +32,7 @@ public struct ModelRow: Equatable, Identifiable {
                             fit: why == nil ? ContextFit.of(profiles[model.path] ?? ModelMemory.read(model), memory: reading) : .none,
                             readsImages: why == nil && ModelAbilities.readsImages(server: nil, file: said),
                             images: AbilityMarks.images(model, declared: said),
-                            test: CodingTestWords.cell(model, record: records[ModelRecords.key(file: model.path)]), why: why)
+                            speed: why == nil ? ModelRecords.speedCell(records[ModelRecords.key(file: model.path)]) : ContextFit.none.text, why: why)
         }
         return rows.filter(\.runnable) + rows.filter { !$0.runnable }
     }

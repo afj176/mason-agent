@@ -717,7 +717,7 @@ public enum Discover {
         return can.isEmpty ? facts : facts + [can]
     }
 
-    // MARK: a model, compare and the title bar (sections 8 to 10)
+    // MARK: a model and the title bar (sections 8 to 10)
 
     public struct Similar: Equatable, Identifiable {
         public var hit: DiscoverHit
@@ -746,42 +746,6 @@ public enum Discover {
         return found
     }
 
-    public struct CompareRow: Equatable, Identifiable {
-        public var name: String
-        public var cells: [String]
-        /// The best number of the row; nil when fewer than two have one, or two share it.
-        public var best: Int?
-        public var id: String { name }
-    }
-    public static func compare(_ models: [DiscoverHit], _ day: DiscoverDay?, tested: (DiscoverModel) -> String) -> [CompareRow] {
-        func numbers(_ name: String, _ values: [Double?], none: String, _ say: (Double) -> String) -> CompareRow {
-            let known = values.compactMap { $0 }, top = known.max()
-            let best = known.count > 1 && known.filter({ $0 == top }).count == 1 ? values.firstIndex(of: top) : nil
-            return CompareRow(name: name, cells: values.map { $0.map(say) ?? none }, best: best)
-        }
-        func yes(_ value: Bool?) -> String { value.map { $0 ? "Yes" : "No" } ?? "Not stated" }
-        var rows = [numbers("Context here", models.map { $0.fit.wholly ? $0.fit.room.map(Double.init) : nil }, none: "Doesn’t fit wholly") { ContextSizes.label(Int($0)) },
-                    CompareRow(name: "Where it runs", cells: models.map { $0.fit.wholly ? ($0.fit.processor ? "On the processor" : "All on graphics") : $0.fit.elsewhere.text })]
-        let coding = day?.codingKey ?? ""
-        let all = models.flatMap { shown($0.model, coding: coding, most: 20).map(\.key) }
-        let keys = distinct(all) { $0 }.sorted { a, b in
-            if (a == coding) != (b == coding) { return a == coding }
-            let one = all.filter { $0 == a }.count, other = all.filter { $0 == b }.count
-            return one != other ? one > other : a < b
-        }.prefix(3)
-        for key in keys {
-            let values = models.map { score($0.model, key) }
-            guard let first = values.compactMap({ $0 }).first else { continue }
-            rows.append(numbers(scoreName(first, day), values.map { $0?.value }, none: "Not reported", scoreText))
-        }
-        rows.append(CompareRow(name: "Reads images", cells: models.map { yes($0.model.images) }))
-        rows.append(CompareRow(name: "Longest context", cells: models.map { $0.model.context.map(ContextSizes.label) ?? "Not stated" }))
-        rows.append(CompareRow(name: "Licence", cells: models.map { licence($0.model.license) }))
-        rows.append(numbers("Downloads", models.map { Double($0.model.downloads) }, none: "Not stated") { count(Int64($0)) })
-        rows.append(CompareRow(name: "Your coding test", cells: models.map { let said = tested($0.model); return said.isEmpty ? "Not tried" : said }))
-        return rows
-    }
-
     /// The title bar's "New and fits" model: newer, not here, fits wholly at a coding size and scores higher on code than
     /// the one in use. nil when nothing does, or when the one in use has no score to compare.
     public static func newAndFits(_ day: [DiscoverHit], codingKey: String, inUse: DiscoverModel?, putAway: Set<String>, now: Date) -> DiscoverHit? {
@@ -790,11 +754,6 @@ public enum Discover {
             h.fit.enough && h.fit.here.isEmpty && isNew(h.model, now: now) && !putAway.contains(h.id) && (score(h.model, codingKey)?.value ?? -1) > own.value
         }) { [score($0.model, codingKey)?.value ?? 0] }.first
     }
-}
-
-extension DiscoverFit {
-    /// Where it sits, whatever is on this Mac already.
-    var elsewhere: DiscoverFit { var fit = self; fit.here = ""; return fit }
 }
 
 /// This Mac as Discover judges models: the files here, the model in use and the memory there will be once that one has
@@ -845,12 +804,5 @@ public struct DiscoverHere {
     public func inUse(_ models: [DiscoverModel]) -> DiscoverModel? {
         guard let path = inUse, let file = files.first(where: { $0.path == path }) else { return nil }
         return models.first { Discover.isFile($0, file) }
-    }
-    /// How the model did on Mason's coding test on this Mac: "4 of 4 pass"; empty when it wasn't run.
-    public func tested(_ m: DiscoverModel, records: [String: ModelRecord]) -> String {
-        for file in files where file.startable && Discover.isFile(m, file) {
-            if let test = records[ModelRecords.key(file: file.path)]?.jobs.test, !test.needsRetest { return ModelTest.tests(test) }
-        }
-        return ""
     }
 }

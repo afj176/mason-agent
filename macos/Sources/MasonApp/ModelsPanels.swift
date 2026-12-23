@@ -259,7 +259,6 @@ struct ModelFilesPanel: View {
                     VStack(spacing: 4) {
                         ForEach(others) { row in PanelModel(row: row) { choose(row.path) } }
                     }
-                    .disabled(page.testing != nil)
                 }
             }
         } foot: {

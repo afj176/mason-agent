@@ -37,22 +37,16 @@ endif
 
 core_sources = files(
   'core/util.cpp', 'core/workspace.cpp', 'core/session.cpp', 'core/model.cpp',
-  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/computer.cpp', 'core/computer_linux.cpp', 'core/review.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/changes_card.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/search_settings.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/gguf_file.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/asks.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp', 'core/models_view.cpp', 'core/model_card.cpp', 'core/model_panels.cpp', 'core/engine_devices.cpp', 'core/model_needs.cpp', 'core/model_sizes.cpp', 'core/model_test.cpp', 'core/keep.cpp', 'core/live.cpp', 'core/downloads.cpp', 'core/hub_header.cpp', 'core/discover.cpp', 'core/discover_reader.cpp', 'core/visuals.cpp', 'core/step_out.cpp', 'core/file_mentions.cpp', 'core/edits.cpp', 'core/sandbox.cpp', 'core/ignore.cpp', 'core/instructions.cpp', 'core/patch.cpp', 'core/hooks.cpp', 'core/documents.cpp', 'core/mcp_oauth.cpp', 'core/json_schema.cpp', 'core/git_state.cpp', 'core/design.cpp', 'core/design_board.cpp', 'core/design_look.cpp', 'core/design_look.cpp', 'core/design_live.cpp',
+  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/computer.cpp', 'core/computer_linux.cpp', 'core/review.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/changes_card.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/search_settings.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/gguf_file.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/asks.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp', 'core/models_view.cpp', 'core/model_card.cpp', 'core/model_panels.cpp', 'core/engine_devices.cpp', 'core/model_needs.cpp', 'core/model_sizes.cpp', 'core/keep.cpp', 'core/live.cpp', 'core/downloads.cpp', 'core/hub_header.cpp', 'core/discover.cpp', 'core/discover_reader.cpp', 'core/visuals.cpp', 'core/step_out.cpp', 'core/file_mentions.cpp', 'core/edits.cpp', 'core/sandbox.cpp', 'core/ignore.cpp', 'core/instructions.cpp', 'core/patch.cpp', 'core/hooks.cpp', 'core/documents.cpp', 'core/mcp_oauth.cpp', 'core/json_schema.cpp', 'core/git_state.cpp', 'core/design.cpp', 'core/design_board.cpp', 'core/design_look.cpp', 'core/design_look.cpp', 'core/design_live.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
-shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() / '..' / 'shared') + '"'
-core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define, shared_source_define])
+core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define])
 core_dep = declare_dependency(link_with: core, include_directories: include_directories('core'), dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib])
 
 executable('mason', files('cli/main.cpp', 'cli/discover.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
 
 # The Python program that serves Transformers weights, and the list of architectures it accepts.
 install_data('../windows/scripts/Serve-Transformers.py', '../windows/scripts/ModelAdapters.json', install_dir: get_option('datadir') / 'mason-agent' / 'transformers')
-
-# Mason's model coding test: the same fixture on every platform (shared/model-test), found beside the program.
-# mason.acceptance.json holds the scenarios that score it.
-install_data('../shared/model-test/app.js', '../shared/model-test/index.html', '../shared/model-test/mason.acceptance.json', '../shared/model-test/request.txt', '../shared/model-test/style.css',
-  install_dir: get_option('datadir') / 'mason-agent' / 'model-test')
 
 # Jedi and the TypeScript compiler for inspect_symbol. packaging/prepare-language-tools.sh fetches the pinned
 # versions into linux/language-tools; without that folder the tool is simply not offered.
@@ -65,6 +59,7 @@ if fs.is_dir('language-tools/typescript')
 endif
 
 # The tests read the cases every platform shares (shared/tests) from the source tree.
+shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() / '..' / 'shared') + '"'
 tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep, cpp_args: shared_source_define)
 # A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
 # tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.

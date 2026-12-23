@@ -563,8 +563,8 @@ public static class ModelsCard
     public static bool? ReadsImages(ModelDeclaration? declared, bool reader) =>
         reader || declared?.ReadsImages == true ? true : declared == null || !declared.ImagesDeclared && declared.ToolCalls == null && declared.Thinks == null ? null : false;
     public static bool Thinks(ModelDeclaration? declared) => declared?.Thinks == true || declared?.Reasoning.Length > 0;
-    /// <summary>Whether Mason's coding test makes sense: not for a model whose card names another purpose, one that says
-    /// nothing about tools, thinking or images ("Doesn't say it writes code"), or one that only reads images.</summary>
+    /// <summary>Whether a model is one to code with: not one whose card names another purpose, one that says nothing
+    /// about tools, thinking or images ("Doesn't say it writes code"), or one that only reads images.</summary>
     public static bool ForCode(LocalModel model, ModelDeclaration? declared, string? specialty) =>
         model.Launchable && specialty == null && (declared?.Unreadable == true || declared?.ToolCalls == true || Thinks(declared) || declared?.ReadsImages == true && declared.ToolCalls == null);
 
@@ -581,8 +581,6 @@ public static class ModelsCard
     public const string NoImages = "Can’t read images";
     /// <summary>The Files page's cell: Yes, No or Doesn't say.</summary>
     public static string ImagesCell(bool? reads) => reads switch { true => "Yes", false => "No", _ => "Doesn’t say" };
-    /// <summary>The Files page's Coding test cell.</summary>
-    public static string TestCell(bool forCode, TestRecord? test) => !forCode ? "Not for code" : test == null ? "Not tested" : test.NeedsRetest ? "Test again" : $"{test.Passing} of {test.Of} passed";
 
     /// <summary>The model to offer when the one in use can't read images: one that says it can, loaded ones first, then the one
     /// with the most room, then the largest file. Null when none can.</summary>

@@ -1,4 +1,4 @@
-// One model on Discover, what was made from it, and models side by side (docs/design/discover.md, sections 8 and 9).
+// One model on Discover and what was made from it (docs/design/discover.md, section 8).
 #include <regex>
 
 #include "discover_page.hpp"
@@ -21,12 +21,6 @@ models_view::Fact short_fit(const discover::Fit& fit) {
     if (fit.place == discover::Place::Split) return {"Slower", Tone::Tight};
     if (fit.place == discover::Place::TooBig) return {"Too big", Tone::Over};
     return fit.line();
-}
-
-/// "4 of 4 pass, done in 3m 10s, tools: 21 right": your own coding test in a sentence.
-std::string test_words(const models_view::TestRecord& test) {
-    if (test.needs_retest()) return "The test has changed since the last run.";
-    return models_view::test_tests(test) + (test.finished ? ", done in " : ", stopped after ") + models_view::duration_text(test.seconds) + ", tools: " + replace_all(models_view::test_tools(test), " · ", ", ") + ".";
 }
 
 }  // namespace
@@ -181,7 +175,6 @@ std::string back_words(DiscoverState& state) {
         case Step::Model:
             if (const discover::Model* model = state.model_of(before->id)) return discover::title(model->id);
             break;
-        case Step::Compare: return "Compare";
         case Step::Made: return made_title(before->kind);
         default: break;
     }
@@ -240,7 +233,6 @@ void DiscoverPage::fill_model(Gtk::Box& page, const std::string& id) {
     title->append(*text(about(model, true, true), {"mp-muted", "dp-13"}));
     if (Gtk::Widget* can = abilities(model)) title->append(*can);
     auto* buttons = row(16);
-    buttons->append(*act("Compare", [this, model] { state_.compare_with(model); }));
     if (Gtk::Button* get = get_or_use(model, fit, true)) {
         get->set_size_request(150, 42);
         buttons->append(*get);
@@ -311,38 +303,16 @@ Gtk::Widget* DiscoverPage::score_card(const discover::Model& model, const discov
         card->append(*line);
     }
     card->append(*prose(discover::reported_by(scores, state_.maker_name(model.maker())), 0, {"mp-note"}));
-    card->append(*divider());
 
-    // Your own result.
-    std::string said;
-    Gtk::Button* test = nullptr;
+    // What it has done here, once its file is on this computer.
     if (const LocalModel* file = state_.file_here(model, fit)) {
-        const bool running = controller_.testing_path == file->path;
-        const auto record = models_view::load_test(abilities::key_of_file(file->path), controller_.home());
-        said = running ? controller_.testing_status : record ? test_words(*record) : "Not tried yet.";
-        // It says first what running it loads and stops.
-        const std::string name = model_card::display_name(*file);
-        const ModelServer* now = controller_.server();
-        if (!running && !controller_.loaded().find(file->path)) said += now ? " It loads this model and stops " + model_card::display_name(now->model) + "." : " It loads this model first.";
-        test = chip(running ? "Testing…" : record ? "Run it again" : "Run the test", "Run the coding test", [this, model = LocalModel(*file)] { controller_.run_test(model); }, true);
-        test->set_sensitive(controller_.testing_path.empty() && controller_.starting_path.empty() && !controller_.running);
-    } else if (fit.build) {
-        const bool later = state_.tests_later(*fit.build);
-        const ModelServer* now = controller_.server();
-        said = !later ? "Not tried yet. The coding test runs after the download." :
-               "Mason tests it once it’s downloaded. " + (now ? "It loads this model and stops " + model_card::display_name(now->model) + "." : std::string("It loads this model first."));
-        test = chip(later ? "Will test it" : "Test when it’s ready", later ? "Don’t test it" : "Test when it’s ready", [this, build = *fit.build, later] { state_.test_later(build, !later); }, true, later ? "window-close-symbolic" : "");
-    } else {
-        said = "Not tried yet.";
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(file->path), controller_.home());
+        auto* own = column(2);
+        own->append(*heading("On your computer", "mp-strong"));
+        own->append(*prose(records::here(record ? &*record : nullptr), 0, {"mp-muted", "dp-13"}));
+        card->append(*divider());
+        card->append(*own);
     }
-    auto* own = column(2);
-    own->set_hexpand(true);
-    own->append(*heading("On your computer", "mp-strong"));
-    own->append(*prose(said, 0, {"mp-muted", "dp-13"}));
-    auto* line = row(14);
-    line->append(*own);
-    if (test) line->append(*test);
-    card->append(*line);
     return card;
 }
 
@@ -463,149 +433,6 @@ void DiscoverPage::fill_made(Gtk::Box& page, const DiscoverState::Spot& spot) {
     list->get_first_child()->set_margin_top(8);
     list->get_last_child()->set_margin_bottom(8);
     page.append(*list);
-}
-
-// ---- compare -------------------------------------------------------------------------------------------------------
-
-void DiscoverPage::fill_compare(Gtk::Box& page, const std::vector<std::string>& ids) {
-    page.append(*back_link(state_));
-    std::vector<Hit> hits;
-    bool reading = false;
-    for (const std::string& id : ids) {
-        const discover::Model* model = state_.model_of(id);
-        reading = reading || (!model && !state_.missing(id));
-        if (model && std::none_of(hits.begin(), hits.end(), [&](const Hit& hit) { return hit.model.id == model->id; })) hits.push_back({*model, state_.picked_fit(*model)});
-    }
-    auto* head = row(12);
-    auto* title = heading("Compare", "dp-24");
-    title->set_hexpand(true);
-    head->append(*title);
-    if (hits.size() < 4) {
-        auto* face = row(9);
-        auto* plus = Gtk::make_managed<Gtk::Image>();
-        plus->set_from_icon_name("list-add-symbolic");
-        face->append(*plus);
-        face->append(*label("Add a model", {"mp-strong"}));
-        auto* list = column(2);
-        list->set_size_request(400, -1);
-        Gtk::MenuButton* add = menu(*face, "Add a model", *list, "dp-chip");
-        std::vector<Hit> all = state_.known_hits();
-        std::erase_if(all, [&](const Hit& hit) { return std::any_of(hits.begin(), hits.end(), [&](const Hit& other) { return other.model.id == hit.model.id; }); });
-        std::vector<std::string> names;
-        for (const Hit& hit : all) names.push_back(hit.model.id);
-        const auto titles = discover::titles(names);
-        for (const Hit& hit : all) {
-            auto* line = row(11);
-            line->append(*maker_logo(state_, hit.model.maker(), 26));
-            auto* name = text(titles.at(hit.model.id), {"mp-strong"});
-            name->set_hexpand(true);
-            line->append(*name);
-            line->append(*fit_line(hit.fit));
-            Gtk::Button* one = tile(*line, titles.at(hit.model.id) + ". " + hit.fit.line().text, [this, ids, id = hit.model.id] {
-                std::vector<std::string> next = ids;
-                next.push_back(id);
-                state_.compare_these(std::move(next));
-            }, "mp-menu-row");
-            one->signal_clicked().connect([add] { add->popdown(); });
-            list->append(*one);
-        }
-        if (all.empty()) list->append(*prose("No other models to add. Search for one first.", 0, {"mp-muted", "dp-13"}));
-        head->append(*add);
-    }
-    page.append(*head);
-    if (hits.size() < ids.size()) page.append(*label(reading ? "Reading on Hugging Face…" : "Mason couldn’t read one of these.", {"mp-muted", "dp-13"}));
-    if (hits.empty()) return;
-
-    std::vector<std::string> names;
-    for (const Hit& hit : hits) names.push_back(hit.model.id);
-    const auto titles = discover::titles(names);
-    const int first = room_ == 2 ? 190 : 110, most = room_ == 2 ? 150 : 128;
-    // Every row has the same width, so its columns line up.
-    const auto table_row = [&](Gtk::Widget& name, const std::vector<Gtk::Widget*>& cells, int pad) {
-        auto* line = row(14);
-        name.set_size_request(first, -1);
-        name.set_margin_start(18);
-        line->append(name);
-        auto* rest = even(static_cast<int>(cells.size()), 14, cells);
-        for (Gtk::Widget* cell : cells) cell->set_size_request(most, -1);
-        rest->set_hexpand(true);
-        rest->set_vexpand(false);  // The buttons line up in their row; the row doesn't take the window's spare height.
-        rest->set_margin_end(18);
-        rest->set_margin_top(pad);
-        rest->set_margin_bottom(pad);
-        line->append(*rest);
-        return line;
-    };
-    auto* table = column(0);
-    // Three side by side in a narrow window have no room for the makers' pictures.
-    const bool pictures = hits.size() < 3 || room_ == 2;
-    std::vector<Gtk::Widget*> heads;
-    for (size_t i = 0; i < hits.size(); i++) {
-        const Hit& hit = hits[i];
-        auto* about = column(13);
-        auto* top = row(12);
-        if (pictures) top->append(*maker_logo(state_, hit.model.maker(), 40));
-        Gtk::Label* name = heading(titles.at(hit.model.id), room_ == 2 ? "dp-16" : "dp-14b");
-        name->set_wrap(true);
-        name->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
-        name->set_lines(2);
-        name->set_width_chars(1);
-        name->set_hexpand(true);
-        top->append(*name);
-        if (hits.size() > 2) {
-            auto* cross = Gtk::make_managed<Gtk::Image>();
-            cross->set_from_icon_name("window-close-symbolic");
-            Gtk::Button* remove = tile(*cross, "Remove " + titles.at(hit.model.id), [this, hits, i] {
-                std::vector<std::string> left;
-                for (size_t k = 0; k < hits.size(); k++) {
-                    if (k != i) left.push_back(hits[k].model.id);
-                }
-                state_.compare_these(std::move(left));
-            }, "dp-icon");
-            remove->set_valign(Gtk::Align::CENTER);
-            top->append(*remove);
-        }
-        about->append(*top);
-        if (Gtk::Button* get = get_or_use(hit.model, hit.fit, i == 0)) {
-            get->set_halign(Gtk::Align::START);
-            get->set_valign(Gtk::Align::END);
-            get->set_vexpand(true);
-            about->append(*get);
-        }
-        heads.push_back(about);
-    }
-    table->append(*table_row(*label(""), heads, 18));
-    const auto rows = discover::compare(hits, state_.known_day(), [this](const discover::Model& model) -> std::string {
-        const LocalModel* file = state_.file_here(model, state_.fit(model));
-        const auto test = file ? models_view::load_test(abilities::key_of_file(file->path), controller_.home()) : std::nullopt;
-        return !test ? "" : test->needs_retest() ? "Test again" : models_view::test_tests(*test);
-    });
-    for (const discover::CompareRow& line : rows) {
-        std::vector<Gtk::Widget*> cells;
-        for (size_t i = 0; i < line.cells.size(); i++) {
-            const bool best = static_cast<int>(i) == line.best;
-            auto* cell = prose(line.cells[i], 0, {"dp-13"});
-            cell->set_valign(Gtk::Align::CENTER);
-            if (best) {
-                cell->add_css_class("dp-best");
-                accessible(*cell, line.cells[i] + ", the best of these");
-            }
-            cells.push_back(cell);
-        }
-        auto* name = prose(line.name, 2, {"mp-muted", "dp-13"});
-        name->set_valign(Gtk::Align::CENTER);
-        table->append(*table_row(*name, cells, 13));
-    }
-    auto* card = panel(0);
-    card->add_css_class("dp-table");
-    card->set_overflow(Gtk::Overflow::HIDDEN);
-    auto* across = Gtk::make_managed<Gtk::ScrolledWindow>();
-    across->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::NEVER);
-    across->set_propagate_natural_height(true);
-    across->set_child(*table);
-    card->append(*across);
-    page.append(*card);
-    page.append(*prose("Scores come from the makers. Context is worked out for this computer.", 0, {"mp-note"}));
 }
 
 }  // namespace mason::app

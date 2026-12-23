@@ -151,9 +151,13 @@ struct ModelRecord {
     /// Runs that had each built-in skill added to their context, and how many of them completed
     /// (docs/design/harness-like-codex-claude.md §2), so we can see later whether small models need them.
     std::map<std::string, ToolTally> skills;  ///< ok: completed, failed: did not
-    /// Mason's coding test (docs/design/models-page.md), kept as jobs.test: {"runs", "finished", "seconds", "toolsRight",
-    /// "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}. Null when the model was never tested.
-    json test = nullptr;
+    /// How fast the model answers on this computer: the generation speed its server last reported, from a run or from
+    /// Test speed. Kept as speed: {"tokensPerSecond", "at"}, the same on every platform; nothing until it was measured.
+    struct Speed {
+        double tokens_per_second = 0;
+        std::string at;
+    };
+    std::optional<Speed> speed;
     std::string updated;
     int caught_total() const;
 };
@@ -175,8 +179,8 @@ void update(const fs::path& home, const std::string& key, const std::function<vo
 
 /// Which family a tool belongs to: read, search, edit, command, page, desktop, web or other.
 std::string tool_family(const std::string& tool);
-/// What one request added to the coding model's record: its outcome, the tools it used, what Mason caught and the
-/// context it ran in (`window`, 0 when not known).
+/// What one request added to the coding model's record: its outcome, the tools it used, what Mason caught, the
+/// context it ran in (`window`, 0 when not known) and the speed of its last reply when the server reported it.
 ModelRecord from_turn(const Session& session, size_t turn, int window, const std::string& name);
 /// Records the latest request of the session for the model with this key.
 void record_run(const fs::path& home, const std::string& key, const std::string& name, const Session& session, int window);
@@ -185,6 +189,27 @@ void record_run(const fs::path& home, const std::string& key, const std::string&
 void record_helper(const fs::path& home, const std::string& key, const std::string& name, const Session& helper, bool done);
 /// Records a server start at a context size: whether it started, why not, and the memory it took when known.
 void record_start(const fs::path& home, const std::string& key, const std::string& name, int context, bool started, const std::string& error, std::optional<double> memory_gib);
+/// A speed worth keeping: a real number above zero, to one decimal. Nothing for a reply that did not say how fast.
+std::optional<ModelRecord::Speed> measured(double tokens_per_second);
+/// Records the speed Test speed measured. A reply that did not say keeps the last one. Never throws.
+void record_speed(const fs::path& home, const std::string& key, const std::string& name, double tokens_per_second);
+
+constexpr const char* kNotMeasured = "Not measured";
+/// "131 tok/s", or "8.4 tok/s" under ten.
+std::string speed_text(double tokens_per_second);
+/// The Speed cell of a list of models: what was measured here, or that nothing was yet.
+std::string speed_cell(const ModelRecord* record);
+/// What follows the state of the model in use on its card: " · testing speed" while Test speed runs, else the speed
+/// kept on its record (" · 131 tok/s"). Empty when it was never measured.
+std::string speed_mark(bool testing, const ModelRecord* record);
+/// Test speed's request, the same on every platform, so a speed means the same thing wherever it was measured.
+constexpr const char* kSpeedPrompt = "Write three short sentences about building a web page.";
+constexpr int kSpeedTokens = 160;
+constexpr const char* kSpeedUnsaid = "It answered, but didn't say how fast.";
+constexpr const char* kSpeedFailed = "The speed test didn't finish.";
+/// Discover's "On your computer" line for a model whose file is here: "11 of 14 runs finished, 131 tok/s." or
+/// "Not used yet."
+std::string here(const ModelRecord* record);
 
 /// A row of the track record: a label, what it says, and the share for a bar when there is one.
 struct TrackRow {

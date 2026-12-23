@@ -472,11 +472,6 @@ std::vector<Can> can_do(const DeclaredAbilities& declared) {
 
 std::string reads_images(const DeclaredAbilities& declared) { return declared.reads_images() ? "Yes" : declared.vision.has_value() || says(declared) ? "No" : declared.unreadable ? "Couldn't read" : "Doesn't say"; }
 
-std::string coding_test(const LocalModel& model, const DeclaredAbilities& declared, const std::optional<models_view::TestRecord>& test) {
-    if (test) return test->needs_retest() ? "Test again" : models_view::test_tests(*test);
-    return model.startable() && (says(declared) || declared.unreadable) ? "Not tested" : "Not for code";
-}
-
 std::optional<ImageModel> image_model(const std::vector<LocalModel>& models, const std::map<std::string, MemoryProfile>& profiles, const Room& room, const fs::path& home) {
     std::optional<ImageModel> best;
     for (const LocalModel& model : models) {

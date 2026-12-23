@@ -11,15 +11,10 @@ constexpr const char* kNoAnswer = "Hugging Face didn’t answer.";
 
 /// What went wrong, in words for the page.
 std::string said(const std::exception& error) { return dynamic_cast<const HubBusy*>(&error) ? error.what() : kNoAnswer; }
-std::string test_key(const std::string& file, int64_t bytes) { return fs::path(file).filename().string() + "|" + std::to_string(bytes); }
 
 }  // namespace
 
-DiscoverState::DiscoverState(Controller& controller, Post post) : controller_(controller), post_(std::move(post)), reader_(data_home()) {
-    controller_.changed.connect([this] {
-        if (!stopped_) run_waiting_test();
-    });
-}
+DiscoverState::DiscoverState(Controller& controller, Post post) : controller_(controller), post_(std::move(post)), reader_(data_home()) {}
 
 DiscoverState::~DiscoverState() {
     stop();
@@ -214,16 +209,6 @@ std::vector<discover::Hit> DiscoverState::day_hits() {
     return hits;
 }
 
-std::vector<discover::Hit> DiscoverState::known_hits() {
-    std::vector<discover::Hit> hits = day_hits();
-    if (found_) {
-        for (const discover::Model& model : *found_) {
-            if (std::none_of(hits.begin(), hits.end(), [&](const discover::Hit& hit) { return hit.model.id == model.id; })) hits.push_back({model, fit(model)});
-        }
-    }
-    return hits;
-}
-
 const discover::Model* DiscoverState::model_of(const std::string& id) const {
     const std::string key = to_lower(id);
     if (const auto found = opened_.find(key); found != opened_.end()) return &found->second;
@@ -295,26 +280,8 @@ void DiscoverState::enter(const Spot& spot, double where) {
     scroll = where;
     turn++;
     if (spot.step == Step::Model) open_model(spot.id);
-    if (spot.step == Step::Compare) {
-        for (const std::string& id : spot.ids) open_model(id);
-    }
     if (spot.step == Step::Made) read_made(spot);
     changed.emit();
-}
-
-void DiscoverState::compare_these(std::vector<std::string> ids) { enter({Step::Compare, "", "", std::move(ids)}, scroll); }
-
-void DiscoverState::compare_with(const discover::Model& model) {
-    std::vector<std::string> ids{model.id};
-    if (const discover::Model* used = in_use(); used && used->id != model.id) {
-        ids.push_back(used->id);
-    } else {
-        std::vector<discover::Hit> fits = day_hits();
-        std::erase_if(fits, [&](const discover::Hit& hit) { return !hit.fit.wholly() || hit.model.id == model.id; });
-        const auto next = std::max_element(fits.begin(), fits.end(), [](const auto& a, const auto& b) { return a.model.trending < b.model.trending; });
-        if (next != fits.end()) ids.push_back(next->model.id);
-    }
-    go({Step::Compare, "", "", ids});
 }
 
 void DiscoverState::open_model(const std::string& id) {
@@ -510,7 +477,6 @@ DiscoverState::Kept& DiscoverState::kept() {
             const json saved = json::parse(read_file(data_home() / kKeptFile));
             kept_->order = saved.value("putAway", std::vector<std::string>{});
             kept_->put_away = {kept_->order.begin(), kept_->order.end()};
-            kept_->to_test = saved.value("toTest", std::vector<std::string>{});
         } catch (const std::exception&) {
             // A file that can't be read is as good as none.
         }
@@ -521,11 +487,10 @@ DiscoverState::Kept& DiscoverState::kept() {
 void DiscoverState::keep() {
     Kept& own = kept();
     if (own.order.size() > 200) own.order.erase(own.order.begin(), own.order.end() - 200);
-    if (own.to_test.size() > 20) own.to_test.erase(own.to_test.begin(), own.to_test.end() - 20);
     own.put_away = {own.order.begin(), own.order.end()};
     try {
         fs::create_directories(data_home());
-        write_file_atomic(data_home() / kKeptFile, json{{"putAway", own.order}, {"toTest", own.to_test}}.dump());
+        write_file_atomic(data_home() / kKeptFile, json{{"putAway", own.order}}.dump());
     } catch (const std::exception&) {
         // It still holds until Mason closes.
     }
@@ -541,34 +506,6 @@ std::optional<discover::Hit> DiscoverState::new_and_fits() {
 void DiscoverState::put_away(const std::string& id) {
     kept().order.push_back(id);
     keep();
-}
-
-bool DiscoverState::tests_later(const HubBuild& build) {
-    const std::vector<std::string>& list = kept().to_test;
-    return std::find(list.begin(), list.end(), test_key(build.file, build.bytes)) != list.end();
-}
-
-void DiscoverState::test_later(const HubBuild& build, bool on) {
-    std::vector<std::string>& list = kept().to_test;
-    std::erase(list, test_key(build.file, build.bytes));
-    if (on) list.push_back(test_key(build.file, build.bytes));
-    keep();
-}
-
-void DiscoverState::run_waiting_test() {
-    if (kept().to_test.empty() || controller_.running || controller_.chat_running || !controller_.testing_path.empty() || !controller_.starting_path.empty() || controller_.scanning_models()) return;
-    for (const LocalModel& file : controller_.local_models) {
-        const std::string key = test_key(file.path, file.bytes);
-        std::vector<std::string>& list = kept().to_test;
-        if (std::find(list.begin(), list.end(), key) == list.end()) continue;
-        std::erase(list, key);
-        keep();
-        if (file.startable() && controller_.pick_state(file.path).kind == Controller::PickState::Kind::Selectable) {
-            controller_.run_test(LocalModel(file));
-            return;
-        }
-        return;
-    }
 }
 
 }  // namespace mason::app

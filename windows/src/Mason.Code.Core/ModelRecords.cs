@@ -12,8 +12,6 @@ public sealed class ModelJobRecords
     public CodingJobRecord Coding { get; set; } = new();
     public ComputerUseJobRecord ComputerUse { get; set; } = new();
     public HelperJobRecord Helper { get; set; } = new();
-    /// <summary>Mason's coding test (shared/model-test): the latest result and how many runs, or null when never tested.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TestRecord? Test { get; set; }
 }
 public sealed class ToolRecord { public int Ok { get; set; } public int Failed { get; set; } }
 /// <summary>harness-like-codex-claude.md §2: how many runs had a built-in skill added, and how many of those completed.</summary>
@@ -32,23 +30,11 @@ public sealed class ContextRecord
     public int Cleared { get; set; }
     public int RanOutOfRoom { get; set; }
 }
-/// <summary>Mason's coding test (shared/model-test): how many times it ran and the latest result. The same JSON shape on
-/// every platform: {"runs","finished","seconds","toolsRight","toolsWrong","toolsFixed","passing","of","tokensPerSecond","at"}.</summary>
-public sealed class TestRecord
+/// <summary>How fast the model answers on this computer: the generation speed its server last reported, from a run or
+/// from Test speed. The same JSON shape on every platform: {"tokensPerSecond","at"}.</summary>
+public sealed class SpeedRecord
 {
-    public const int CurrentRevision = 2;
-    public int Revision { get; set; }
-    public string[] FailedScenarios { get; set; } = [];
-    [JsonIgnore] public bool NeedsRetest => Revision != CurrentRevision || Of != 4;
-    public int Runs { get; set; }
-    public bool Finished { get; set; }
-    public double Seconds { get; set; }
-    public int ToolsRight { get; set; }
-    public int ToolsWrong { get; set; }
-    public int ToolsFixed { get; set; }
-    public int Passing { get; set; }
-    public int Of { get; set; } = 4;
-    public double? TokensPerSecond { get; set; }
+    public double TokensPerSecond { get; set; }
     public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
 }
 public sealed class ModelRecord
@@ -60,8 +46,10 @@ public sealed class ModelRecord
     /// <summary>Built-in skills added to this model's runs, by name (harness-like-codex-claude.md §2).</summary>
     public Dictionary<string, SkillRecord> Skills { get; set; } = [];
     public Dictionary<string, ContextRecord> Contexts { get; set; } = [];
+    /// <summary>The speed measured here, or null when the model has not answered here yet.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public SpeedRecord? Speed { get; set; }
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
-    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
+    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.ComputerUse.Steps == 0 && Speed == null;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
 public sealed class ModelRecordFile
@@ -87,6 +75,8 @@ public sealed record ModelRunDelta
     public bool RanOutOfRoom { get; init; }
     /// <summary>The built-in skills Mason added to the run's requests.</summary>
     public string[] BuiltInSkills { get; init; } = [];
+    /// <summary>The generation speed of the run's last reply, when the server reported it.</summary>
+    public double? TokensPerSecond { get; init; }
 }
 
 /// <summary>Mason's own record of how each model did here: runs, tools, problems caught and each context size it ran
@@ -251,7 +241,8 @@ public static class ModelRecords
             ContextTokens = session.ContextTokens is > 0 ? session.ContextTokens : null,
             PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions, Cleared = cleared,
             RanOutOfRoom = RanOutOfRoom(compactions, failure ?? session.Detail),
-            BuiltInSkills = session.Turns.Where(t => t.Role == "user" && t.FirstActivity >= firstActivity).SelectMany(t => t.BuiltInSkills ?? []).Distinct(StringComparer.Ordinal).ToArray()
+            BuiltInSkills = session.Turns.Where(t => t.Role == "user" && t.FirstActivity >= firstActivity).SelectMany(t => t.BuiltInSkills ?? []).Distinct(StringComparer.Ordinal).ToArray(),
+            TokensPerSecond = ran ? CodeRunStrip.RunSpeed(session, firstActivity) : null
         };
     }
     /// <summary>Adds a run to the record of the model that did it.</summary>
@@ -289,7 +280,10 @@ public static class ModelRecords
             context.Compactions += run.Compactions; context.Cleared += run.Cleared; if (run.RanOutOfRoom) context.RanOutOfRoom++;
         }
         record.Jobs.ComputerUse.Steps += run.ComputerSteps; record.Jobs.ComputerUse.Worked += run.ComputerWorked;
+        if (Measured(run.TokensPerSecond) is { } speed) record.Speed = speed;
     }
+    /// <summary>A speed worth keeping: a real number above zero, to one decimal.</summary>
+    static SpeedRecord? Measured(double? tokensPerSecond) => tokensPerSecond is > 0 and < 100_000 and var speed ? new() { TokensPerSecond = Math.Round(speed, 1) } : null;
 
     /// <summary>Called by every host (app, CLI, CLI exec and tasks) at the end of each run. Never throws: a record that
     /// cannot be written is not a reason to fail the run.</summary>
@@ -320,18 +314,13 @@ public static class ModelRecords
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
     }
 
-    /// <summary>Records one coding-test result: the run count goes up by one and the other fields become this run's.</summary>
-    public static ModelRecord RecordTest(string dataRoot, string key, string name, TestRecord result) =>
-        Change(dataRoot, key, name, record =>
-        {
-            int runs = (record.Jobs.Test?.Runs ?? 0) + 1;
-            record.Jobs.Test = new()
-            {
-                Revision = result.Revision, FailedScenarios = result.FailedScenarios.ToArray(),
-                Runs = runs, Finished = result.Finished, Seconds = Math.Round(result.Seconds, 1), ToolsRight = result.ToolsRight, ToolsWrong = result.ToolsWrong,
-                ToolsFixed = result.ToolsFixed, Passing = result.Passing, Of = result.Of, TokensPerSecond = result.TokensPerSecond is { } t ? Math.Round(t, 1) : null, At = result.At
-            };
-        });
+    /// <summary>Called when Test speed measured the model. Never throws.</summary>
+    public static void RecordSpeed(string dataRoot, string key, string name, double? tokensPerSecond)
+    {
+        if (Measured(tokensPerSecond) is not { } speed) return;
+        try { Change(dataRoot, key, name, record => record.Speed = speed); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+    }
 
     // ---- words shown for a record ---------------------------------------------------------------------------------
 
@@ -352,6 +341,27 @@ public static class ModelRecords
             Ratio("Computer use steps", record.Jobs.ComputerUse.Worked, record.Jobs.ComputerUse.Steps),
             runs == 0 ? ("Mason caught per run", null, "none yet") : ("Mason caught per run", Math.Min(1, caught / (double)runs / 5), $"{caught / (double)runs:0.#}")
         ];
+    }
+    /// <summary>"131 tok/s", or "8.4 tok/s" under ten.</summary>
+    public static string Speed(double tokensPerSecond) => tokensPerSecond.ToString(tokensPerSecond >= 9.95 ? "0" : "0.0", System.Globalization.CultureInfo.InvariantCulture) + " tok/s";
+    /// <summary>The Speed cell of a list of models: what was measured here, or that nothing was yet.</summary>
+    public static string SpeedCell(ModelRecord? record) => record?.Speed is { TokensPerSecond: > 0 } speed ? Speed(speed.TokensPerSecond) : NotMeasured;
+    public const string NotMeasured = "Not measured";
+    /// <summary>What follows the state of the model in use on its card: " · testing speed" while Test speed runs, else the
+    /// speed kept on its record (" · 131 tok/s"). Empty when it was never measured.</summary>
+    public static string SpeedMark(bool testing, ModelRecord? record) => testing ? " · testing speed" : record?.Speed is { TokensPerSecond: > 0 } speed ? " · " + Speed(speed.TokensPerSecond) : "";
+    /// <summary>Test speed's request, the same on every platform, so a speed means the same thing wherever it was measured.</summary>
+    public const string SpeedPrompt = "Write three short sentences about building a web page.";
+    public const int SpeedTokens = 160;
+    public const string SpeedUnsaid = "It answered, but didn’t say how fast.", SpeedFailed = "The speed test didn’t finish.";
+    /// <summary>Discover's "On your computer" line for a model whose file is here: "11 of 14 runs finished, 131 tok/s." or
+    /// "Not used yet."</summary>
+    public static string Here(ModelRecord? record)
+    {
+        var parts = new List<string>();
+        if (record is { Jobs.Coding.Runs: > 0 and var runs }) parts.Add($"{record.Jobs.Coding.Completed} of {runs} {(runs == 1 ? "run" : "runs")} finished");
+        if (record?.Speed is { TokensPerSecond: > 0 } speed) parts.Add(Speed(speed.TokensPerSecond));
+        return parts.Count == 0 ? "Not used yet." : string.Join(", ", parts) + ".";
     }
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
@@ -433,11 +443,23 @@ public static class CodeRunStrip
             _ => kind.Replace('_', ' ')
         };
     }
-    /// <summary>The generation speed of the last reply, read from what the server reported; null when it did not.</summary>
-    public static double? TokensPerSecond(CodeSession session)
+    /// <summary>The speed of the last reply, as the conversation shows it; null when there is none.</summary>
+    public static double? TokensPerSecond(CodeSession session) =>
+        Speed(session.Turns.LastOrDefault(t => t.PerformanceSummary.Length > 0)?.PerformanceSummary, "");
+    /// <summary>The speed a run puts on its model's record: what the server itself timed for the last reply of the request
+    /// that began at <paramref name="firstActivity"/>. Null when the server gave none: an average over the whole request
+    /// is not a writing speed, and an earlier request may have been another model's.</summary>
+    public static double? RunSpeed(CodeSession session, int firstActivity)
     {
-        var summary = session.Turns.LastOrDefault(t => t.PerformanceSummary.Length > 0)?.PerformanceSummary ?? "";
-        var match = System.Text.RegularExpressions.Regex.Match(summary, @"(\d+(?:\.\d+)?) tok/s");
-        return match.Success && double.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : null;
+        int asked = session.Turns.FindLastIndex(t => t.Role == "user" && t.FirstActivity >= firstActivity);
+        return asked < 0 ? null : Speed(session.Turns.Skip(asked + 1).LastOrDefault(t => t.PerformanceSummary.Contains(Timed, StringComparison.Ordinal))?.PerformanceSummary, Timed);
+    }
+    /// <summary>What a reply's figures say when the server timed the writing itself.</summary>
+    const string Timed = " generation";
+    /// <summary>The number in front of "tok/s" (and <paramref name="after"/>), whichever decimal mark the figures were written with.</summary>
+    static double? Speed(string? figures, string after)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(figures ?? "", @"(\d+(?:[.,]\d+)?) tok/s" + System.Text.RegularExpressions.Regex.Escape(after));
+        return match.Success && double.TryParse(match.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : null;
     }
 }

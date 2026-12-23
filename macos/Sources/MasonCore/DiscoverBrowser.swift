@@ -1,8 +1,8 @@
 import Foundation
 
 // mason discover, full screen (docs/design/discover.md, section 11): the day's lists or a search on the left, the model
-// under the cursor on the right. Return opens a model with all its builds, c puts models side by side, g downloads. This
-// keeps where the person is, takes keys and makes the lines of the screen; the CLI draws them and does the reading.
+// under the cursor on the right. Return opens a model with all its builds, g downloads. This keeps where the person is,
+// takes keys and makes the lines of the screen; the CLI draws them and does the reading.
 
 /// A key of the terminal.
 public enum DiscoverKey: Equatable {
@@ -61,7 +61,7 @@ public enum DiscoverKey: Equatable {
 }
 
 public final class DiscoverBrowser {
-    enum Sight { case home, search, model, compare }
+    enum Sight { case home, search, model }
     /// What the browser asks the CLI to do. What comes of it is told with `dayRead`, `found` and `modelRead`.
     public struct Work {
         public var readDay: () -> Void = {}
@@ -88,7 +88,6 @@ public final class DiscoverBrowser {
     private(set) var sight = Sight.home
     private(set) var search = DiscoverSearch()
     private(set) var typing = false
-    private(set) var marks: [String] = []
     private var back: [(sight: Sight, id: String, chosen: String)] = []
     private var openId = "", chosen = "", leaving = false
     private var reading = false, searching = false
@@ -148,7 +147,6 @@ public final class DiscoverBrowser {
         back.append((sight, openId, chosen))
         sight = to; openId = id; build = -1; scrolled = 0; builds = []; alike = []
         if to == .model { readModel(id) }
-        if to == .compare { marks.forEach(readModel) }
     }
     private func goBack() {
         scrolled = 0; build = -1
@@ -179,13 +177,6 @@ public final class DiscoverBrowser {
         typing = false; search = DiscoverSearch()
         if sight == .search { sight = .home; back = [] }
         go(.model, id)
-    }
-    private func mark(_ m: DiscoverModel) {
-        guard sight != .compare else { return }
-        let name = lines.title(m.id)
-        if let at = marks.firstIndex(of: m.id) { marks.remove(at: at); note = name + " is out of the comparison."; return }
-        marks = Array((marks + [m.id]).suffix(3))
-        if marks.count > 1 { go(.compare) } else { note = name + " is picked. Press c on another to compare them." }
     }
 
     // MARK: keys
@@ -227,7 +218,6 @@ public final class DiscoverBrowser {
     private func move(_ key: DiscoverKey) {
         func next(_ now: Int, _ count: Int) -> Int { key == .up ? max(0, now - 1) : key == .down ? min(count - 1, now + 1) : key == .home ? 0 : count - 1 }
         switch sight {
-        case .compare: break
         case .model: if !builds.isEmpty { build = next(max(0, build), builds.count) }
         case .home, .search:
             let stops = rows.indices.filter { rows[$0].stops }
@@ -251,13 +241,11 @@ public final class DiscoverBrowser {
             let build = sight == .model ? builds.indices.contains(self.build) ? builds[self.build] : nil : lines.fit(current, ask: search.ask).build
             // One that is here in another build says so instead of getting a second.
             note = work.get(current, sight != .model && !lines.fit(current).here.isEmpty ? nil : build)
-        case "c": if let current { mark(current) }
-        case "x": if sight == .compare { marks = []; goBack() }
         case "s":
             guard sight == .search, let now = DiscoverOrder.allCases.firstIndex(of: search.order) else { return }
             search.order = DiscoverOrder.allCases[(now + 1) % DiscoverOrder.allCases.count]; chosen = ""
         case "r":
-            if sight == .search, !search.ask.isEmpty { askHub() } else if sight == .model { readModel(openId) } else if sight == .compare { marks.forEach(readModel) } else { readDay() }
+            if sight == .search, !search.ask.isEmpty { askHub() } else if sight == .model { readModel(openId) } else { readDay() }
         case "o": if let current, let url = Discover.page(current.id) { work.open(url) }
         default: if sight == .model, let number = Int(letter), alike.indices.contains(number - 1) { go(.model, alike[number - 1].id) }
         }
@@ -305,7 +293,6 @@ public final class DiscoverBrowser {
     private var current: DiscoverModel? {
         switch sight {
         case .model: return model(openId)
-        case .compare: return nil
         case .home, .search: return at < 0 ? nil : rows[at].hit?.model
         }
     }
@@ -355,11 +342,6 @@ public final class DiscoverBrowser {
     }
     private func body(_ inner: Int, _ height: Int) -> [String] {
         func padded(_ lines: [String]) -> [String] { (0..<height).map { "  " + DiscoverText.fill($0 < lines.count ? lines[$0] : "", inner) } }
-        if sight == .compare {
-            let models = marks.compactMap(model)
-            if models.count == marks.count { return padded(lines.compare(models, inner)) }
-            return padded([marks.contains { missing.contains($0.lowercased()) } ? "Mason couldn’t read one of these. Press r to try again." : spinner + " Reading on Hugging Face"])
-        }
         if sight == .home, lines.day == nil { return padded(["", reading ? "Reading what’s new on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again."]) }
         let wide = min(62, max(38, inner * 48 / 100)), side = inner - wide - 5
         let left = sight == .model ? modelLeft(wide, height) : listLeft(wide, height)
@@ -375,10 +357,9 @@ public final class DiscoverBrowser {
         func hint(_ key: String, _ what: String) -> String { ink.paint(ink.accent + ink.bold, key) + ink.faint(" " + what) }
         if typing { return [hint("enter", "search"), hint("esc", "stop typing"), ink.faint("reads images under 20 GB, new coding models, a name or a link")] }
         switch sight {
-        case .compare: return [hint("x", "start over"), hint("/", "search"), hint("esc", "back")]
-        case .model: return [hint("↑↓", "build"), hint("g", "get"), hint("c", "compare"), hint("o", "open its page")] + (alike.isEmpty ? [] : [hint(alike.count == 1 ? "1" : "1–\(alike.count)", "like this")]) + [hint("esc", "back")]
+        case .model: return [hint("↑↓", "build"), hint("g", "get"), hint("o", "open its page")] + (alike.isEmpty ? [] : [hint(alike.count == 1 ? "1" : "1–\(alike.count)", "like this")]) + [hint("esc", "back")]
         case .home, .search:
-            return [hint("↑↓", "move"), hint("enter", "details"), hint("g", "get"), hint("c", "compare"), hint("/", "search")] + (sight == .search ? [hint("s", "sort")] : []) + [hint("esc", sight == .home ? "leave" : "back")]
+            return [hint("↑↓", "move"), hint("enter", "details"), hint("g", "get"), hint("/", "search")] + (sight == .search ? [hint("s", "sort")] : []) + [hint("esc", sight == .home ? "leave" : "back")]
         }
     }
 
@@ -386,7 +367,7 @@ public final class DiscoverBrowser {
         let at = self.at, name = max(16, width - 25)
         let list = rows.enumerated().map { index, row -> String in
             guard row.stops else { return row.text.isEmpty ? "" : "  " + (row.sentence ? row.text : ink.heading(row.text)) }
-            let mark = index == at ? "› " : row.hit.map { marks.contains($0.id) } == true ? "+ " : "  "
+            let mark = index == at ? "› " : "  "
             let line = row.all ? mark + ink.faint(row.text) : mark + DiscoverText.fill(DiscoverText.cut(row.text, name), name) + " " + ink.faint(DiscoverText.right(row.size, 8)) + "  " + row.word
             return index == at ? ink.paint(ink.selected, DiscoverText.fill(DiscoverText.bare(line), width)) : line
         }

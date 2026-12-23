@@ -1,8 +1,8 @@
 import XCTest
 @testable import MasonCore
 
-/// The Models page (docs/design/models-page.md): picks sizing, fit sentences, library jobs, best fit, and the coding
-/// test's record and scoring.
+/// The Models page (docs/design/models-page.md): picks sizing, fit sentences, library jobs, best fit, and the speed
+/// kept on a model's record.
 final class ModelsPageTests: XCTestCase {
     var home: URL!
     let gb: Int64 = 1_073_741_824
@@ -52,8 +52,8 @@ final class ModelsPageTests: XCTestCase {
         let builds = [build("m-IQ1_S.gguf", 9), build("m-Q3_K_XL.gguf", 15.3), build("m-Q4_K_XL.gguf", 21.6), build("m-Q6_K.gguf", 28.9), build("mmproj-F16.gguf", 0.8)]
         XCTAssertEqual(PickSizing.bestFit(builds, graphics: 24 * gb)?.file, "m-Q3_K_XL.gguf")
         XCTAssertNil(PickSizing.bestFit(builds, graphics: 4 * gb))
-        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536), aboutTokensPerSecond: nil), "● Likely fits · 64k context")
-        XCTAssertEqual(PickSizing.fileCell(.spills, aboutTokensPerSecond: 40.2), "◐ Above suggested budget · about 40 tok/s")
+        XCTAssertEqual(PickSizing.fileCell(.fits(room: 65536)), "● Likely fits · 64k context")
+        XCTAssertEqual(PickSizing.fileCell(.spills), "◐ Above suggested budget")
     }
 
     // MARK: picks
@@ -260,98 +260,105 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertEqual(Connections.load(home: home), ["http://127.0.0.1:8099"])
     }
 
-    // MARK: the coding test
+    // MARK: the speed here
 
-    func testTheTestRecordIsWrittenAndReadInTheSharedShape() throws {
-        var test = ModelTestRecord()
-        test.runs = 2; test.finished = true; test.seconds = 190; test.toolsRight = 21; test.toolsFixed = 1; test.passing = 4; test.tokensPerSecond = 131.4; test.at = "2026-12-06T10:00:00Z"
-        ModelTest.record(test, key: "Qwen4.gguf", name: "Qwen4", home: home)
-        XCTAssertEqual(ModelRecords.record("qwen4.gguf", home: home)?.jobs.test, test)
+    func testTheSpeedIsKeptOnTheRecordToOneDecimal() throws {
+        ModelRecords.recordSpeed(key: "Qwen4.gguf", name: "Qwen4", tokensPerSecond: 131.26, home: home)
+        // A reply that didn't say how fast keeps the last speed.
+        ModelRecords.recordSpeed(key: "Qwen4.gguf", name: "Qwen4", tokensPerSecond: 0, home: home)
+        ModelRecords.recordSpeed(key: "Qwen4.gguf", name: "Qwen4", tokensPerSecond: nil, home: home)
+        ModelRecords.recordSpeed(key: "Qwen4.gguf", name: "Qwen4", tokensPerSecond: 0.04, home: home)
+        let read = try XCTUnwrap(ModelRecords.record("qwen4.gguf", home: home))
+        XCTAssertEqual(read.speed?.tokensPerSecond, 131.3)
+        XCTAssertFalse(read.isEmpty, "a measured speed is something to show")
+        // The shared shape: models[key].speed = {"tokensPerSecond", "at"}.
         let data = try Data(contentsOf: home.appendingPathComponent("model-records.json"))
-        let object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let saved = ((((object["models"] as! [String: Any])["qwen4.gguf"] as! [String: Any])["jobs"] as! [String: Any])["test"] as! [String: Any])
-        XCTAssertEqual(Set(saved.keys), ["revision", "failedScenarios", "runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"])
-        XCTAssertEqual(saved["of"] as? Int, 4)
-        // Another platform's file, with fields missing, still reads; a record without a test has none.
-        let partial = #"{"version":1,"models":{"m.gguf":{"name":"m","jobs":{"coding":{"runs":1},"test":{"runs":1,"passing":3}}},"n.gguf":{"name":"n"}}}"#
-        try partial.write(to: home.appendingPathComponent("model-records.json"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(ModelRecords.record("m.gguf", home: home)?.jobs.test?.passing, 3)
-        XCTAssertEqual(ModelRecords.record("m.gguf", home: home)?.jobs.test?.of, 4)
-        XCTAssertNil(ModelRecords.record("n.gguf", home: home)?.jobs.test)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let models = try XCTUnwrap(object["models"] as? [String: Any])
+        let saved = try XCTUnwrap(models["qwen4.gguf"] as? [String: Any])
+        let speed = try XCTUnwrap(saved["speed"] as? [String: Any])
+        XCTAssertEqual(Set(speed.keys), ["tokensPerSecond", "at"])
+        XCTAssertEqual(speed["tokensPerSecond"] as? Double, 131.3)
+        XCTAssertNotNil(ISO8601DateFormatter().date(from: speed["at"] as? String ?? ""), "the time is ISO 8601")
+        // A model that was never measured has no "speed" at all, not a null one.
+        ModelRecords.recordStart(key: "other.gguf", name: "Other", context: 16384, home: home)
+        ModelRecords.recordSpeed(key: "none.gguf", name: "None", tokensPerSecond: 0, home: home)
+        let text = try String(contentsOf: home.appendingPathComponent("model-records.json"), encoding: .utf8)
+        let again = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let all = try XCTUnwrap(again["models"] as? [String: Any])
+        XCTAssertNil((all["other.gguf"] as? [String: Any])?["speed"])
+        XCTAssertNil(all["none.gguf"], "nothing is written for a speed that wasn't measured")
+        XCTAssertEqual(text.components(separatedBy: "\"speed\"").count, 2, "one model has a speed")
+        XCTAssertNil(ModelRecords.record("other.gguf", home: home)?.speed)
     }
 
-    func testScoringARecordedRun() {
-        func call(_ tool: String, _ state: Activity.State) -> Activity { Activity(tool: tool, subject: "", state: state, result: "") }
-        var session = Session(workspace: "/tmp/chores")
-        session.activities = [
-            call("read_file", .completed), call("edit_file", .failed), call("edit_file", .completed),
-            call("run_command", .failed), call("check_page", .completed),
-        ]
-        XCTAssertEqual(ModelTest.toolCounts(session.activities).fixed, 0)
-        session.caught = [Caught(kind: "recovered_call", detail: ""), Caught(kind: "loop", detail: "")]
-        session.tokensPerSecond = 131.26
-        var previous = ModelTestRecord(); previous.runs = 2
-        session.turns = [Turn(request: "Fix chores")]
-        session.state = "Stopped"
-        XCTAssertFalse(ModelTest.score(session, passing: 4, seconds: 1, previous: nil).finished)
-        session.state = "Completed"
-        XCTAssertFalse(ModelTest.score(session, passing: 4, seconds: 1200, previous: nil).finished)
-        let test = ModelTest.score(session, passing: 4, seconds: 190, previous: previous, at: Date(timeIntervalSince1970: 0))
-        XCTAssertEqual(test.runs, 3)
-        XCTAssertTrue(test.finished)
-        XCTAssertEqual(test.toolsRight, 3)
-        XCTAssertEqual(test.toolsFixed, 1)
-        XCTAssertEqual(test.toolsWrong, 2)
-        XCTAssertEqual(test.tokensPerSecond, 131.3, accuracy: 0.001)
-        XCTAssertEqual(test.at, "1970-01-01T00:00:00Z")
-        XCTAssertEqual(ModelTest.finished(test), "yes · 3m 10s")
-        XCTAssertEqual(ModelTest.tools(test), "3 right · 2 wrong · 1 fixed")
-        XCTAssertEqual(ModelTest.tests(test), "4 of 4 pass")
-        XCTAssertEqual(ModelTest.speed(test), "131 tok/s")
-        let stuck = ModelTest.score(session, passing: 1, seconds: 40, previous: nil)
-        XCTAssertFalse(stuck.finished)
-        XCTAssertEqual(stuck.runs, 1)
-        XCTAssertEqual(ModelTest.finished(stuck), "no · 40s")
+    func testARecordFromBeforeTheCodingTestWasRemovedStillReads() throws {
+        let old = #"{"version":1,"models":{"m.gguf":{"name":"m","jobs":{"coding":{"runs":3,"completed":2},"test":{"revision":2,"runs":1,"finished":true,"passing":3,"of":4,"tokensPerSecond":40.5,"failedScenarios":["add"]}},"speed":{"tokensPerSecond":8.44,"at":"2026-12-20T10:00:00.0000000Z"}},"n.gguf":{"name":"n","jobs":{"test":{"runs":1}},"speed":null}}}"#
+        try old.write(to: home.appendingPathComponent("model-records.json"), atomically: true, encoding: .utf8)
+        let read = try XCTUnwrap(ModelRecords.record("m.gguf", home: home))
+        XCTAssertEqual(read.jobs.coding.runs, 3); XCTAssertEqual(read.jobs.coding.completed, 2)
+        XCTAssertEqual(read.speed, ModelRecord.Speed(tokensPerSecond: 8.44, at: "2026-12-20T10:00:00.0000000Z"))
+        XCTAssertEqual(ModelRecords.speedCell(read), "8.4 tok/s")
+        XCTAssertEqual(ModelRecords.here(read), "2 of 3 runs finished, 8.4 tok/s.")
+        let never = try XCTUnwrap(ModelRecords.record("n.gguf", home: home))
+        XCTAssertNil(never.speed); XCTAssertTrue(never.isEmpty, "a test result alone is nothing Mason shows any more")
+        // The next write leaves the old test out and keeps the rest.
+        ModelRecords.recordSpeed(key: "m.gguf", name: "m", tokensPerSecond: 12, home: home)
+        let text = try String(contentsOf: home.appendingPathComponent("model-records.json"), encoding: .utf8)
+        XCTAssertFalse(text.contains("\"test\"")); XCTAssertFalse(text.contains("failedScenarios"))
+        XCTAssertEqual(ModelRecords.record("m.gguf", home: home)?.jobs.coding.runs, 3)
+        XCTAssertEqual(ModelRecords.record("m.gguf", home: home)?.speed?.tokensPerSecond, 12)
     }
 
-    func testTheTestButtonEstimatesOnlyFromRunsHere() {
-        XCTAssertEqual(ModelTest.testButton(bytes: 3 * gb, measured: []), "Test")
-        XCTAssertEqual(ModelTest.testButton(bytes: 3 * gb, measured: [(bytes: 6 * gb, seconds: 240)]), "Test · ~2 min")
+    func testTheSpeedWords() {
+        XCTAssertEqual(ModelsWords.speed(131.26), "131 tok/s")
+        XCTAssertEqual(ModelsWords.speed(8.44), "8.4 tok/s")
+        XCTAssertEqual(ModelsWords.speed(9.94), "9.9 tok/s")
+        XCTAssertEqual(ModelsWords.speed(9.96), "10 tok/s", "a whole number from 9.95 up")
+        XCTAssertEqual(ModelRecords.notMeasured, "Not measured")
+        XCTAssertEqual(ModelRecords.speedCell(nil), "Not measured")
+        XCTAssertEqual(ModelRecords.speedCell(ModelRecord(name: "m")), "Not measured")
+        var record = ModelRecord(name: "m")
+        record.speed = ModelRecord.Speed(tokensPerSecond: 131.3, at: "2026-12-22T10:00:00Z")
+        XCTAssertEqual(ModelRecords.speedCell(record), "131 tok/s")
+        // Discover's "On your computer" line, for a model whose file is here.
+        XCTAssertEqual(ModelRecords.here(nil), "Not used yet.")
+        XCTAssertEqual(ModelRecords.here(ModelRecord(name: "m")), "Not used yet.")
+        XCTAssertEqual(ModelRecords.here(record), "131 tok/s.")
+        record.jobs.coding.runs = 14; record.jobs.coding.completed = 11
+        XCTAssertEqual(ModelRecords.here(record), "11 of 14 runs finished, 131 tok/s.")
+        record.speed = nil; record.jobs.coding.runs = 1; record.jobs.coding.completed = 1
+        XCTAssertEqual(ModelRecords.here(record), "1 of 1 run finished.")
+        // The card of the model in use, beside its state: "Ready · 131 tok/s", "Ready · testing speed", or nothing.
+        XCTAssertEqual(ModelSpeed.mark(testing: false, record: record), "")
+        XCTAssertEqual(ModelSpeed.mark(testing: false, record: nil), "")
+        record.speed = ModelRecord.Speed(tokensPerSecond: 131.3)
+        XCTAssertEqual(ModelSpeed.mark(testing: false, record: record), " · 131 tok/s")
+        XCTAssertEqual(ModelSpeed.mark(testing: true, record: record), " · testing speed")
+        XCTAssertEqual(ModelSpeed.unsaid, "It answered, but didn’t say how fast."); XCTAssertEqual(ModelSpeed.failed, "The speed test didn’t finish.")
+        XCTAssertEqual(ModelSpeed.prompt, "Write three short sentences about building a web page."); XCTAssertEqual(ModelSpeed.maxTokens, 160)
     }
 
-    func testBrowserScoresOnlyWorkingRepairs() async throws {
-        guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let repair = try String(contentsOf: root.appendingPathComponent("shared/model-test-controls/repair.js"), encoding: .utf8)
-        let folder = try ModelTest.prepare(in: home)
-        let workspace = try Workspace(path: folder.path)
-        let scenarios = try ModelTestScenarios.parse(workspace, ModelTestFixture.scenarios)
-        let script = folder.appendingPathComponent("app.js")
-        let source = try String(contentsOf: script, encoding: .utf8)
-        let working = source + "\n" + repair
-        let cases: [(String, [String])] = [
-            (source, ["count", "clear", "add", "empty"]),
-            (working, []),
-            (working.replacingOccurrences(of: "if (chores[i].done)", with: "if (i > 0)"), ["clear", "empty"])
-        ]
-        for (code, failures) in cases {
-            try code.write(to: script, atomically: true, encoding: .utf8)
-            let results = try await ModelTestScenarios.run(workspace, scenarios)
-            XCTAssertEqual(results.filter { !$0.passed }.map { $0.scenario.id }, failures, "\(results.map(\.detail))")
-        }
-    }
-
-    func testTheFixtureMatchesTheSharedFolder() throws {
-        let shared = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("shared/model-test")
-        guard FileManager.default.fileExists(atPath: shared.path) else { throw XCTSkip("shared/model-test is not beside this checkout") }
-        for file in ModelTest.files {
-            XCTAssertEqual(file.text, try String(contentsOf: shared.appendingPathComponent(file.name), encoding: .utf8), file.name)
-        }
-        let folder = try ModelTest.prepare(in: home)
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), ["index.html", "app.js", "style.css"], "the scenarios stay out of the project the model works in")
-        let scenarios = try ModelTestScenarios.parse(try Workspace(path: folder.path), ModelTestFixture.scenarios)
-        XCTAssertEqual(scenarios.map(\.id), ["count", "clear", "add", "empty"])
-        XCTAssertTrue(ModelTest.request.hasPrefix("In this chores page"))
+    func testARunCarriesItsSpeedIntoTheRecord() {
+        var run = Session(workspace: home.path)
+        run.turns = [Turn(request: "Fix it")]
+        run.ending = RunEnding(code: "done")
+        ModelRecords.recordRun(run, turn: 0, key: "M.gguf", name: "m", peakPromptTokens: 0, tokensPerSecond: 131.24, home: home)
+        XCTAssertEqual(ModelRecords.record("m.gguf", home: home)?.speed?.tokensPerSecond, 131.2)
+        // A run whose replies didn't say how fast keeps the speed, and is still counted.
+        run.ending = RunEnding(code: "stopped")
+        ModelRecords.recordRun(run, turn: 0, key: "M.gguf", name: "m", peakPromptTokens: 0, tokensPerSecond: nil, home: home)
+        ModelRecords.recordRun(run, turn: 0, key: "M.gguf", name: "m", peakPromptTokens: 0, home: home)
+        let read = ModelRecords.record("m.gguf", home: home)
+        XCTAssertEqual(read?.speed?.tokensPerSecond, 131.2)
+        XCTAssertEqual(read?.jobs.coding.runs, 3)
+        XCTAssertEqual(ModelRecords.here(read), "1 of 3 runs finished, 131 tok/s.")
+        // The Files table and the command line show it in the Speed column; a file Mason can't run shows none.
+        let rows = ModelRow.list([LocalModel(name: "M", path: "/models/M.gguf", bytes: gb, source: "x"), LocalModel(name: "New", path: "/models/New.gguf", bytes: gb, source: "x"),
+                                  LocalModel(name: "nomic-embed-text", path: "/models/n.gguf", bytes: gb, source: "x")],
+                                 declared: [:], profiles: [:], memory: CardMemory(ceiling: 20 * gb, physical: 32 * gb, others: 0, loaded: []), inUse: nil, home: home)
+        XCTAssertEqual(rows.first { $0.name == "M" }?.speed, "131 tok/s")
+        XCTAssertEqual(rows.first { $0.name == "New" }?.speed, "Not measured")
+        XCTAssertEqual(rows.first { $0.why != nil }?.speed, "—")
     }
 }
