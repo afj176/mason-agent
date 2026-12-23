@@ -125,8 +125,9 @@ struct OwnGit {
     /// that Git lists although an ignore rule covers it was added on purpose, so it is added again.
     func stage(_ paths: [String], index: String? = nil, use: GitUse) async throws {
         let there = paths.filter { OwnGit.isFile(root.appendingPathComponent($0)) }, gone = Set(paths).subtracting(there).sorted()
-        if !there.isEmpty { try await ask(["add", "--force"] + OwnGit.fromInput, input: OwnGit.list(there), index: index, use: use) }
+        // First what is gone: a folder may be in the file's place by now.
         if !gone.isEmpty { try await ask(["rm", "--cached", "--quiet", "--ignore-unmatch"] + OwnGit.fromInput, input: OwnGit.list(gone), index: index, use: use) }
+        if !there.isEmpty { try await ask(["add", "--force"] + OwnGit.fromInput, input: OwnGit.list(there), index: index, use: use) }
     }
 
     /// Whether a file, or a link, is there: a folder in a file's place is not the file.

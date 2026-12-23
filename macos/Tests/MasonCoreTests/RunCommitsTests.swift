@@ -130,6 +130,17 @@ final class RunCommitsTests: XCTestCase {
         XCTAssertEqual(try inHead(project), ["a.txt", "made.txt"]); XCTAssertEqual(try project.git("status", "--porcelain"), "M  b.txt\nA  fresh.txt")
     }
 
+    /// Git tells whole seconds apart: a file of the same size, changed in the second it was staged and committed in the next.
+    func testAFileChangedInTheSecondItWasStagedIsCommitted() async throws {
+        let project = try committing(project())
+        func wait(past second: Double) { while Date().timeIntervalSince1970 < second { usleep(5_000) } }
+        wait(past: Date().timeIntervalSince1970.rounded(.up))
+        try project.write("a.txt", "one\n"); try project.commit("start")
+        await project.run("Change it", [shell("echo two > a.txt")], last: { wait(past: Date().timeIntervalSince1970.rounded(.up) + 0.05) })
+        XCTAssertEqual(try project.commits(), [ready, "start"]); XCTAssertEqual(try project.git("status", "--porcelain"), "")
+        XCTAssertEqual(try project.git("show", "HEAD:a.txt"), "two")
+    }
+
     func testTheCommitGoesToTheCurrentBranchAndIntoANewRepository() async throws {
         let branch = try committing(tracked())
         try branch.git("branch", "other")
@@ -164,5 +175,38 @@ final class RunCommitsTests: XCTestCase {
         let project = try committing(tracked()), long = String(repeating: "long-name-", count: 14)
         await project.run("Make them", [shell("mkdir \(long); for n in $(seq 1 120); do echo $n > \(long)/$n.txt; done")])
         XCTAssertEqual(project.session.detail, "Committed 120 files."); XCTAssertEqual(try project.git("status", "--porcelain"), "")
+    }
+
+    /// Whichever tool changed them, also the ones that a patch deleted or moved.
+    func testEveryFileOfTheRunIsInTheCommit() async throws {
+        let project = try committing(tracked())
+        try project.write("old/move.txt", "moved\n"); try project.write("old/drop.txt", "drop\n"); try project.write("shell.txt", "sh\n"); try project.commit("more")
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n-one\n+two\n*** Delete File: gone.txt\n*** Update File: old/move.txt\n*** Move to: new/moved.txt\n-moved\n+MOVED\n*** Add File: added.txt\n+made\n*** End Patch"
+        await project.run("Change everything", [call("apply_patch", ["input": patch]), shell("git mv shell.txt renamed.txt; rm old/drop.txt")])
+        let all = ["a.txt", "added.txt", "gone.txt", "new/moved.txt", "old/drop.txt", "old/move.txt", "renamed.txt", "shell.txt"]
+        XCTAssertEqual(project.listed, all); XCTAssertEqual(try project.git("show", "--no-renames", "--name-only", "--format=", "HEAD").components(separatedBy: "\n"), all)
+        XCTAssertEqual(project.session.detail, "Committed 8 files."); XCTAssertEqual(try project.git("status", "--porcelain"), "")
+    }
+
+    func testAFileThatBecomesAFolderAndAFolderThatBecomesAFile() async throws {
+        let project = try committing(tracked())
+        try project.write("folder/in it.txt", "in\n"); try project.commit("more")
+        await project.run("Trade them", [shell("rm a.txt; mkdir a.txt; echo one > 'a.txt/in it.txt'; rm -r folder; echo file > folder")])
+        XCTAssertEqual(project.session.detail, "Committed 4 files."); XCTAssertEqual(try project.git("status", "--porcelain"), "")
+        XCTAssertEqual(try project.git("ls-tree", "-r", "--name-only", "HEAD").components(separatedBy: "\n"), ["a.txt/in it.txt", "b.txt", "folder", "gone.txt"])
+    }
+
+    /// The commit is made by the time the user's index follows it.
+    func testAnotherGitProgramThatHoldsTheIndex() async throws {
+        for goesAway in [true, false] {
+            let project = try committing(tracked()), lock = project.at(".git/index.lock")
+            await project.run("Change a", [shell("echo two > a.txt; echo made > made.txt")], last: {
+                try? project.write(".git/index.lock", "")
+                if goesAway { DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { try? FileManager.default.removeItem(at: lock) } }
+            })
+            XCTAssertEqual(try project.commits(), [ready, "start"]); XCTAssertEqual(try inHead(project), ["a.txt", "made.txt"])
+            if goesAway { XCTAssertEqual(project.session.detail, "Committed 2 files."); XCTAssertEqual(try project.git("status", "--porcelain"), "", "Mason waits a moment for the other program") }
+            else { XCTAssertEqual(project.session.detail, "Committed 2 files. Another Git program was busy, so Git lists them as changed until you run git reset.") }
+        }
     }
 }

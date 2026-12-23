@@ -102,6 +102,9 @@ ending. The step shows `Denied by project rule · git push`.
 - `mason`: `/rules allow COMMAND`, `/rules deny COMMAND`, `/rules allow edits PATH`, `/rules deny edits PATH`. `/rules`
   lists them and `/rules revoke NUMBER` removes one.
 
+When the file with a project's rules can't be read, no rule allows anything, Mason names the file where it lists the rules
+and when a run starts, and never writes over it.
+
 ## 2. Undo never touches what the run did not change
 
 - A snapshot also notes what is on disk but left out: files and folders the ignore rules hide (the folder's name is
@@ -117,6 +120,10 @@ ending. The step shows `Denied by project rule · git push`.
 - Redo brings back the request that was undone last, so going back several requests and forward again ends where it
   began. A rewind undoes several at once, and the earliest of them comes back first. In a session that an older version
   undid, which has no order, it is the earliest of the requests undone in a row.
+- Rewind, and a fork that also returns the files, go back request by request, newest first, each with Undo's own rule:
+  what you did between two requests stays, and is named.
+- In the list of changed files a file's change begins at the version you last edited yourself. `Undo file` goes back to
+  that version, never past it.
 
 ## 3. When the run makes its own commits
 
@@ -126,7 +133,7 @@ ending. The step shows `Denied by project rule · git push`.
   stays.
 - **Also commit after each run** builds on the commit that is current when it runs and holds the files as the run left
   them. Changes the model already committed are not committed again. When nothing is left, there is no commit and no
-  error.
+  error. It holds every file the run changed, made, moved or deleted, whichever tool did it, under the names Git knows.
 - A file whose version can't be read any more (the commit is gone) is left alone and named.
 
 ## 4. Trust this folder
@@ -218,7 +225,7 @@ arriving, can close Mason or blank a conversation. Numbers that are not finite, 
 ## 12. Sanitized export
 
 - The value of a key that names a secret is hidden in every way it can be written: quoted or not, with `:` or `=`, in
-  JSON, in JSON inside JSON, as a header, in a connection address. The key and the rest stay.
+  JSON, in JSON inside JSON, as a header, in a connection address, on the line after its name. The key and the rest stay.
 - Whole file contents from changes are left out; the paths and line counts stay.
 
 ## 13. A file you save while its card is open
@@ -290,7 +297,8 @@ open. When loading fails or is cancelled, the text goes back to that session's b
   `␍`; line breaks and tabs stay), and so are
   the marks that turn text around (U+202A–202E, U+2066–2069). Colours come only from Mason. The apps show the same in
   the question for a command.
-- The question for a command shows all of it. If something can't be shown, it says how much is missing.
+- The question for a command shows all of it. If something can't be shown, it says how much is missing. The question for
+  an edit does the same: `… 240 more changed lines`.
 
 ## 23. Questions about the computer
 
@@ -299,9 +307,11 @@ open. When loading fails or is cancelled, the text goes back to that session's b
 
 ## 24. Applying a background run
 
-A file is written only when every change in it applies. When one does not, the file stays as it was and is named.
+A file is written only when every change in it applies. When one does not, the file stays as it was and is named, with
+the true reason: that it changed in the project only when it did. A file the project still has as the run found it, or
+doesn't have, is taken over byte for byte, whatever its encoding. Your own Git settings for diffs change nothing.
 `apply_patch`: a hunk with no context adds at the end of the file, line endings stay as they are, and two sections for
-one file are applied in order.
+one file are applied in order. When a later file of a patch can't be written, the model hears which ones were.
 
 ## 25. One platform at a time
 

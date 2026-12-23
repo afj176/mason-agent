@@ -49,16 +49,35 @@ struct RunCommit {
         defer { for file in [index.path, index.path + ".lock"] { try? FileManager.default.removeItem(atPath: file) } }
         if try await git.head() != nil {
             // The user's own index knows which files are unchanged, so Git need not read them all again.
-            try? FileManager.default.copyItem(at: git.folder.appendingPathComponent("index"), to: index)
+            RunCommit.copy(git.folder.appendingPathComponent("index"), to: index)
             try await git.ask(["read-tree", "--reset", "HEAD"], index: index.path)
         }
         try await git.stage(paths, index: index.path, use: .add)
         let staged = try await git.names(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"], index: index.path)
         guard !staged.isEmpty else { return nil }
         try await git.ask(["commit", "--quiet", "-m", Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: staged)], index: index.path, use: .commit)
-        // The user's index follows the new commit for these files only.
-        try await git.ask(["reset", "--quiet"] + OwnGit.fromInput, input: OwnGit.list(staged))
-        return "Committed \(staged.count) \(staged.count == 1 ? "file" : "files")."
+        let said = "Committed \(staged.count) \(staged.count == 1 ? "file" : "files")."
+        return await follow(staged, git) ? said : said + " Another Git program was busy, so Git lists them as changed until you run git reset."
+    }
+
+    /// The user's index follows the new commit for these files only. Another Git program may hold it for a moment; the commit
+    /// is made by then all the same.
+    private func follow(_ staged: [String], _ git: OwnGit) async -> Bool {
+        for wait in [0, 0.2, 0.5, 1] {
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            if (try? await git.ask(["reset", "--quiet"] + OwnGit.fromInput, input: OwnGit.list(staged))) != nil { return true }
+        }
+        return false
+    }
+
+    /// Copies an index with its time. Git compares whole seconds and trusts what an index says of a file only when the index
+    /// is newer than the file: with a new time, a file of the same size that changed in the second it was staged would
+    /// count as unchanged. Without the time there is no copy, and Git reads every file it needs.
+    private static func copy(_ index: URL, to copy: URL) {
+        let files = FileManager.default
+        guard let time = (try? files.attributesOfItem(atPath: index.path))?[.modificationDate] as? Date, (try? files.copyItem(at: index, to: copy)) != nil else { return }
+        do { try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: time.timeIntervalSince1970.rounded(.down))], ofItemAtPath: copy.path) }
+        catch { try? files.removeItem(at: copy) }
     }
 
     /// The files in the commits that were added on top of the one the run began with.
