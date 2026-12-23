@@ -53,7 +53,9 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             if (output < 256) throw new InvalidOperationException("The digest retry cannot fit its measured context. No checkpoint was committed.");
             var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
             var text = new StringBuilder();
-            var result = await client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server);
+            var result = await Reply(() => client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server));
+            // Nothing, or only thinking: the caller asks once more (docs/design/review-fixes.md §7).
+            if (result == null || CodeThinkSplitter.Words(text.ToString()).Length == 0) return new("", attempt, rejectedHash);
             InferenceCompleted?.Invoke(result);
             var feedback = ChatCompletionFeedback.From(result, plan);
             if (feedback.State == "Complete") return new(text.ToString(), attempt, rejectedHash);
@@ -148,6 +150,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 : completion.Detail, buffer.ToString());
             return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary };
         }
+        catch (InvalidDataException nothing) when (nothing.Message == CodeProtocol.NothingSaid) { return CodeAction.Empty; }
         catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         { throw new CodeResponseException("Invalid action JSON: " + error.Message, buffer.ToString()); }
     }

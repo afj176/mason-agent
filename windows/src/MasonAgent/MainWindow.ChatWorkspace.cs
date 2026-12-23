@@ -182,7 +182,7 @@ public sealed partial class MainWindow
             Sampling("Presence penalty",-2,2,.1,g=>g.PresencePenalty,(g,v)=>g.PresencePenalty=v),
             Sampling("Frequency penalty",-2,2,.1,g=>g.FrequencyPenalty,(g,v)=>g.FrequencyPenalty=v),
             Sampling("Seed · -1 for random",-1,int.MaxValue,1,g=>g.Seed,(g,v)=>g.Seed=v.HasValue?(int)v:null));
-        var timeoutChoice = new NumberBox { Header = "Request timeout · minutes", Minimum = 1, Maximum = 120, SmallChange = 1 };
+        var timeoutChoice = new NumberBox { Header = "Stop waiting after silence · minutes", Minimum = 1, Maximum = 120, SmallChange = 1 };
         var stops = new TextBox { Header = "Stop sequences · one per line, up to eight", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 70, MaxLength = 2056 };
         var jsonOutput = new ToggleSwitch { Header = "Output format", OffContent = "Text / Markdown", OnContent = "JSON object" };
         var parseReasoning = new ToggleSwitch { Header = "Separate reasoning from the answer", OffContent = "Raw model output", OnContent = "Reasoning in its own section" };

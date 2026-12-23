@@ -15,6 +15,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     public const string ContinueRequest = "Continue from where you paused.";
     /// <summary>agent-loop.md §17: said under a closing answer the model ran out of room for.</summary>
     public const string ClosingCutShort = "(The model ran out of room before finishing this summary, so it is cut short. The work is kept.)";
+    /// <summary>docs/design/review-fixes.md §7: what the model reads after an empty reply, how many times it is asked again,
+    /// and what the pause after that says.</summary>
+    public const string EmptyReply = "Your reply was empty. Continue the request with a tool call, or answer in plain text.", EmptyReplies = "The model sent an empty reply three times.";
+    public const int EmptyRetries = 2;
     /// <summary>harness-speed §8: resumes a request that paused (step limit, time limit, stop) with a fresh step budget.
     /// The UI's Continue button and the CLI's /continue call this. The files the model has seen and
     /// the history carry on; a user turn "continue" is recorded like any message.</summary>
@@ -26,7 +30,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Whether <see cref="Continue"/> applies: the latest request paused at its step or time limit, or was stopped.</summary>
     public static bool CanContinue(CodeSession session) =>
         session.State is not ("Running" or "Awaiting review") && session.Turns.Any(t => t.Role == "user") &&
-        session.Ending?.Code is CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Stopped or CodeRunEnding.ModelDropped;
+        session.Ending?.Code is CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Stopped or CodeRunEnding.ModelDropped or CodeRunEnding.EmptyReply;
     /// <summary>Mason's assists: response repair, check hand-back and loop stops.
     /// Off only to measure what they add; the app and CLI always run with them on.</summary>
     public bool Assists { get; init; } = true;
@@ -357,7 +361,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             throw;
         }
         Changed();
-        int repairs = 0, repeatedActions = 0, pathErrors = 0;
+        int repairs = 0, emptyReplies = 0, repeatedActions = 0, pathErrors = 0;
         void Caught(string kind, Guid? activity, string detail) => Catch(session, kind, activity, detail);
         CodeAction? lastAction = null;
         // Results of the identical calls in a row ending with the latest one, and whether each was a patient wait.
@@ -599,7 +603,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     session.LiveMessage = ""; session.State = "Stopped"; endCode = CodeRunEnding.ModelDropped;
                     session.Detail = error.Message; Save(); return;
                 }
-                catch (HttpRequestException) { endCode = CodeRunEnding.ModelUnavailable; throw; }
+                catch (Exception error) when (error is HttpRequestException or TimeoutException) { endCode = CodeRunEnding.ModelUnavailable; throw; }
                 catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested)
                 {
                     // The HTTP client gave up waiting; nothing here asked it to stop.
@@ -622,6 +626,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 repairs = 0;
                 cancellation.ThrowIfCancellationRequested();
                 session.LiveMessage = "";
+                if (action.IsEmpty)
+                {
+                    if (++emptyReplies > EmptyRetries) { session.State = "Stopped"; endCode = CodeRunEnding.EmptyReply; session.Detail = EmptyReplies; Save(); return; }
+                    Caught(CodeCaught.Format, null, "The model sent an empty reply; Mason asked it again.");
+                    session.Messages.Add(new("user", EmptyReply)); session.Detail = $"The model's reply was empty · asking again · {emptyReplies}/{EmptyRetries}"; Save(); continue;
+                }
+                emptyReplies = 0;
                 // agent-loop.md §11: the model's message is what the user gets; Mason's statuses go next to it.
                 turn.Text = action.Message;
                 // agent-loop.md §17: the closing answer ran out of room; the work and the words so far are kept.
@@ -942,7 +953,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         catch (OperationCanceledException) { session.LiveMessage = ""; session.State = "Stopped";
             endCode = callerCancellation.IsCancellationRequested ? CodeRunEnding.Stopped : CodeRunEnding.TimeLimit;
             session.Detail = callerCancellation.IsCancellationRequested?"Stopped · completed edits are retained. Pending operations will not be replayed.":$"Mason paused this request at its {TimeLimitWords()} time limit. Completed edits and receipts are kept."; Save(); }
-        catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error.Message; Save(); }
+        catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error.Message; if (error is HttpRequestException) endCode ??= CodeRunEnding.ModelUnavailable; Save(); }
         finally
         {
             CancelChecks();

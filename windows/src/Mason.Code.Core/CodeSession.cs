@@ -146,7 +146,9 @@ public sealed record CodeRunEnding(string Code, int Kept)
         StepLimit = "step_limit", TimeLimit = "time_limit", Blocked = "blocked", Stopped = "stopped", ModelUnavailable = "model_unavailable", Failed = "failed";
     /// <summary>harness-parity §2: the model server kept dropping the step after every retry; Continue asks for it again.</summary>
     public const string ModelDropped = "model_dropped";
-    public static readonly string[] Codes = [Done, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, Blocked, Stopped, ModelUnavailable, Failed];
+    /// <summary>docs/design/review-fixes.md §7: the model sent nothing three times in a row; Continue asks again.</summary>
+    public const string EmptyReply = "empty_reply";
+    public static readonly string[] Codes = [Done, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, EmptyReply, Blocked, Stopped, ModelUnavailable, Failed];
     /// <summary>The look for a code, or null for one this version does not know (then surfaces fall back to the state).</summary>
     public static CodeEndingLook? Look(string? code) => code switch
     {
@@ -157,6 +159,7 @@ public sealed record CodeRunEnding(string Code, int Kept)
         StepLimit => new("⏸", CodeEndingTone.Warning, "Paused at the step limit", "Mason limit"),
         TimeLimit => new("⏸", CodeEndingTone.Warning, "Paused at the time limit", "Mason limit"),
         ModelDropped => new("⏸", CodeEndingTone.Warning, "Paused: the model server dropped", "model server"),
+        EmptyReply => new("⏸", CodeEndingTone.Warning, "Paused: the model sent no answer", "model"),
         Blocked => new("⊘", CodeEndingTone.Warning, "Blocked by checks", "project"),
         Stopped => new("■", CodeEndingTone.Neutral, "Stopped by you", "you"),
         ModelUnavailable => new("✗", CodeEndingTone.Danger, "Model unavailable", "model server"),
@@ -176,11 +179,12 @@ public sealed record CodeRunEnding(string Code, int Kept)
         ModelStuck => "This came from the model, not Mason. Try rephrasing, or choose a larger model" + (terminal ? " with /model." : "."),
         StepLimit or TimeLimit => "Send another message to continue from here.",
         ModelDropped => terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.",
+        EmptyReply => terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model.",
         ModelUnavailable => terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.",
         _ => ""
     };
     /// <summary>Endings that get a card at the end of the conversation in the app.</summary>
-    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelDropped or ModelUnavailable or Blocked;
+    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelDropped or EmptyReply or ModelUnavailable or Blocked;
     public string? KeptText => Kept > 0 && Code != Done ? Kept + (Kept == 1 ? " file kept" : " files kept") : null;
 }
 /// <summary>Thrown before the fifth identical call in a row when nobody chose Keep going (harness-like-codex-claude.md §5);
@@ -325,6 +329,8 @@ public sealed class CodeSession : IJsonOnDeserialized
     [JsonIgnore] public CodeSession? HelperParent { get; set; }
     [JsonIgnore] public CodeHelperRun? HelperRun { get; set; }
     [JsonIgnore] public string LiveMessage { get; set; } = "";
+    /// <summary>After a summary the model did not give: the prompt size from which it is asked for one again.</summary>
+    [JsonIgnore] public int SummaryAgainAt { get; set; }
     /// <summary>The run in progress, as live rows (live-runs.md). Not saved: a finished turn renders from messages and activities.</summary>
     [JsonIgnore] public CodeLiveTurn? Live { get; set; }
     /// <summary>harness-speed §3: each file's text as the model last saw it in the current request (read, write or edit
@@ -755,6 +761,7 @@ public static class CodeProtocol
     public const string Instructions = JsonHeader + Rules;
     /// <summary>The most calls one fallback reply may hold (harness-like-codex-claude.md §4).</summary>
     public const int MaxCallsPerReply = 8;
+    public const string NothingSaid = "The agent returned neither an answer nor a tool.";
     /// <summary>Reads a fallback reply: version 2 with tools (1–8 calls, run in order; [] or null is the final answer), or
     /// version 1 with one tool, which is still read.</summary>
     public static CodeAction Parse(string text)
@@ -769,7 +776,7 @@ public static class CodeProtocol
         var tool = root.GetProperty("tool");
         if (tool.ValueKind == JsonValueKind.Null)
         {
-            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException("The agent returned neither an answer nor a tool.");
+            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         return Call(tool, message);
@@ -795,7 +802,7 @@ public static class CodeProtocol
         var tools = root.GetProperty("tools");
         if (tools.ValueKind == JsonValueKind.Null || tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() == 0)
         {
-            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException("The agent returned neither an answer nor a tool.");
+            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         if (tools.ValueKind != JsonValueKind.Array) throw new InvalidDataException("tools must be a list of {\"name\",\"arguments\"} calls.");

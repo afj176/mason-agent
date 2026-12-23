@@ -198,7 +198,7 @@ public static class ModelRecords
     {
         CodeRunEnding.Done => "completed",
         // A loop or stuck model was stopped by Mason with its work kept: stopped, not a failure of the run.
-        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
+        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.EmptyReply or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
         _ => "failed"
     };
 

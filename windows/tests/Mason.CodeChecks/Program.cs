@@ -52,6 +52,7 @@ if(args.Length==2 && args[0]=="--design-live-checks"){int count=0,failed=0;await
 if(args.Length==2 && args[0]=="--run-fixes-checks"){int count=0;await RunFixesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run fixes checks passed.");return;}
 if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOffReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" cut-off reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-reply-checks"){int count=0;await ModelReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--full-access-checks"){int count=0;await FullAccessChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" full access checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
@@ -151,6 +152,7 @@ try
     await ParityExtensionsChecks.Run(root, Check);
     await CutOffReplyChecks.Run(root, Check);
     await TextCallChecks.Run(root, Check);
+    await ModelReplyChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
@@ -459,7 +461,7 @@ try
 
         // Every ending maps to one look, unknown codes fall back, and each way out of a request records its ending.
         Check(CodeRunEnding.Codes.All(c=>CodeRunEnding.Look(c) is {Headline.Length:>0})&&CodeRunEnding.Look("from_the_future")==null&&CodeRunEnding.Look(null)==null&&
-            CodeRunEnding.Codes.Distinct().Count()==11&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
+            CodeRunEnding.Codes.Distinct().Count()==12&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
             "the ending table covers every code, keeps red for breakage only, and has no look for an unknown code");
         Check(new CodeRunEnding(CodeRunEnding.ModelLoop,2).KeptText=="2 files kept"&&new CodeRunEnding(CodeRunEnding.Done,2).KeptText==null&&new CodeRunEnding(CodeRunEnding.Stopped,0).KeptText==null&&
             CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable).Contains("/models")&&!CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable,terminal:false).Contains('/'),

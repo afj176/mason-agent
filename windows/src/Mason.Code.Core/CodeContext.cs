@@ -54,6 +54,8 @@ public static class CodeContext
     public static bool FitsWire(IReadOnlyList<CodeMessage> messages) => messages.Count <= 180 && messages.Sum(m => (long)m.Content.Length) <= 160_000;
     static int Reserve(int context) => Math.Clamp(context / 4, 512, 8192);
     static bool Fits(CodeContextUsage usage) => usage.Context > 0 && usage.Prompt >= 0 && usage.Prompt <= usage.Context && usage.Available >= Reserve(usage.Context);
+    /// <summary>Whether an unshortened prompt can still be sent when no summary came: half the reserve is left for the reply.</summary>
+    static bool HasRoom(CodeContextUsage usage) => usage.Context > 0 && usage.Prompt <= usage.Context && usage.Available >= Reserve(usage.Context) / 2;
     static string Budget(CodeContextUsage usage) =>
         $"Measured {usage.Prompt:N0} prompt tokens, {usage.Context:N0} loaded context tokens, {usage.Available:N0} available output tokens, and a {Reserve(usage.Context):N0}-token action reserve.";
 
@@ -297,6 +299,7 @@ public static class CodeContext
         else if (before != null) session.ContextTokens = before.Context;
         bool needs = force || before == null || !Fits(before) || (long)before.Prompt * 100 >= (long)before.Context * TriggerPercent;
         if (!needs) return messages;
+        if (!force && before != null && HasRoom(before) && before.Prompt < session.SummaryAgainAt) return messages;
         if (!force && !session.AutomaticCompaction)
         {
             if (before == null || before.Available < 128) throw new InvalidOperationException("Coding context is full and automatic compaction is off. Originals are retained; compact manually or load a larger context.");
@@ -380,10 +383,21 @@ public static class CodeContext
                     try
                     {
                         next = await context.Summarize(request, ct);
+                        // docs/design/review-fixes.md §7: an empty summary is asked for once more.
+                        if (string.IsNullOrWhiteSpace(next.Text)) next = await context.Summarize(request, ct) with { Attempts = 2 };
+                        if (string.IsNullOrWhiteSpace(next.Text)) throw new IOException("The model's summary was empty.");
                         if (string.IsNullOrWhiteSpace(next.Text) || next.Text.Length > SummaryLimit || next.Attempts is < 1 or > 2) throw new InvalidDataException("The coding digest was empty or exceeded its bound.");
                     }
-                    catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
+                    catch (Exception error) when (error is InvalidDataException or InvalidOperationException or ArgumentException or IOException or HttpRequestException or TimeoutException or JsonException)
                     {
+                        // docs/design/review-fixes.md §7: no summary came. While the prompt still fits, the run goes on with the whole
+                        // conversation, and asks again once it has grown.
+                        if (!force && before != null && HasRoom(before) && error is IOException or HttpRequestException or TimeoutException)
+                        {
+                            session.SummaryAgainAt = before.Prompt + before.Context / 20;
+                            activity.State = "Skipped"; activity.Result = error.Message + " Nothing was shortened; the run goes on with the whole conversation."; save();
+                            return messages;
+                        }
                         // agent-loop.md §17: the summary failed after its shorter retry. Mason keeps the summary so far and its own
                         // ledger (requests, changed files, recent commands), keeps the newest steps that fit, and the run goes on.
                         fallback = error.Message; attempts += 2; summary = FallbackSummary(summary);
@@ -409,6 +423,7 @@ public static class CodeContext
                 if (after != null && Fits(after) && after.Prompt <= targetPrompt && (before == null || after.Prompt < before.Prompt))
                 {
                     ct.ThrowIfCancellationRequested(); candidate.AfterTokens = after.Prompt; candidate.ContextTokens = after.Context; candidate.Validate();
+                    session.SummaryAgainAt = 0;
                     session.Checkpoints.Add(candidate); session.PromptTokens = after.Prompt; session.ContextTokens = after.Context;
                     activity.State = "Completed"; activity.Result = (fallback == null ? "" : "The model's summary could not be finished (" + fallback.TrimEnd('.') + "), so Mason kept its own record and the newest steps that fit. ") + JsonSerializer.Serialize(new { checkpoint = candidate.Id, candidate.ThroughMessages, candidate.SourceHash, candidate.BeforeTokens, candidate.AfterTokens, candidate.ContextTokens, candidate.Batches, candidate.DigestAttempts, candidate.RejectedDigestHashes, originals_retained = true });
                     try { save(); }
