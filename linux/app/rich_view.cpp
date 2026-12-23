@@ -161,8 +161,7 @@ Gtk::Label* table_words(const std::string& text, const char* css, bool number, b
         label->set_xalign(1);
         label->add_css_class("tabular");
     } else {
-        label->set_wrap(true);
-        label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        wrap_text(*label);
         label->set_width_chars(static_cast<int>(std::min<size_t>(utf8_length(visuals::plain_inline(text)), 10)));
         label->set_max_width_chars(48);
     }

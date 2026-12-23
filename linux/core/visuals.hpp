@@ -130,6 +130,13 @@ bool meant_as_table(const std::string& block);
 /// The line under a block that isn't drawn: kUndrawn, or kNotDrawn for a diagram of a kind Mason doesn't draw.
 const char* undrawn_note(const std::string& language, const std::string& source);
 
+// ---- long lines ----
+
+/// Whether a text has a stretch of more than a thousand characters with nowhere to break a line: no space, and no
+/// character of a script that is written without them. Wrapped at words, each of its lines would be looked for in all
+/// that is left of the stretch, for minutes; such a text wraps at any character (docs/design/review-fixes.md §25).
+bool unbroken(const std::string& text);
+
 // ---- code ----
 
 /// What a code block's header says: the file and lines it names (` ```js path=src/checkout.js:18-22 `, or a path on the

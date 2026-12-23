@@ -134,8 +134,7 @@ Gtk::Widget* command_box(const std::string& command) {
     auto* script = Gtk::make_managed<Gtk::Label>(visible::text(visible::part(command, 20000)));
     script->set_xalign(0);
     script->set_yalign(0);
-    script->set_wrap(true);
-    script->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+    wrap_text(*script);
     script->set_selectable(true);
     script->set_hexpand(true);
     script->add_css_class("monospace");

@@ -221,55 +221,7 @@ public enum WebSearch {
 /// HTML turned into text a model can read: no scripts, styles, navigation or footers; headings as # lines, list items
 /// as "- ", links as [text](absolute address); entities decoded and whitespace collapsed.
 public enum HTMLText {
-    static let dropped = ["script", "style", "noscript", "svg", "head", "nav", "footer", "template", "iframe"]
-    static let blocks: Set<String> = ["p", "div", "br", "tr", "table", "section", "article", "main", "header", "aside", "ul", "ol", "dl", "dt", "dd", "blockquote", "pre", "hr", "form", "figure", "figcaption", "body", "html"]
-
-    public static func convert(_ html: String, base: URL?) -> (title: String, text: String) {
-        var source = html.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression)
-        var title = ""
-        if let range = source.range(of: "<title\\b[^>]*>([\\s\\S]*?)</title\\s*>", options: [.regularExpression, .caseInsensitive]) {
-            title = inline(String(source[range]).replacingOccurrences(of: "</?title\\b[^>]*>", with: "", options: [.regularExpression, .caseInsensitive]))
-        }
-        for tag in dropped {
-            source = source.replacingOccurrences(of: "<\(tag)\\b[^>]*>[\\s\\S]*?</\(tag)\\s*>", with: " ", options: [.regularExpression, .caseInsensitive])
-            source = source.replacingOccurrences(of: "<\(tag)\\b[^>]*/>", with: " ", options: [.regularExpression, .caseInsensitive])
-        }
-        var out = ""
-        var link: (href: String?, text: String)?
-        func emit(_ piece: String) { if link != nil { link!.text += piece } else { out += piece } }
-        var index = source.startIndex
-        while index < source.endIndex {
-            guard let open = source[index...].firstIndex(of: "<") else { emit(text(String(source[index...]))); break }
-            if open > index { emit(text(String(source[index..<open]))) }
-            guard let close = source[open...].firstIndex(of: ">") else { emit(text(String(source[open...]))); break }
-            let tag = String(source[source.index(after: open)..<close])
-            index = source.index(after: close)
-            let closing = tag.hasPrefix("/")
-            let name = String((closing ? tag.dropFirst() : Substring(tag)).prefix { $0.isLetter || $0.isNumber }).lowercased()
-            if name.count == 2, name.hasPrefix("h"), let level = Int(name.dropFirst()), (1...6).contains(level) {
-                if closing { emit("\n\n") } else { emit("\n\n" + String(repeating: "#", count: level) + " ") }
-            } else if name == "li" {
-                if !closing { emit("\n- ") }
-            } else if name == "a" {
-                if closing {
-                    if let made = link {
-                        link = nil
-                        let words = made.text.trimmingCharacters(in: .whitespaces)
-                        if let href = made.href, !words.isEmpty { out += "[\(words)](\(href))" } else { out += made.text }
-                    }
-                } else {
-                    if let made = link { out += made.text }
-                    link = (absolute(attribute("href", in: tag), base: base), "")
-                }
-            } else if blocks.contains(name) {
-                emit("\n")
-            } else if name == "td" || name == "th" {
-                emit(" ")
-            }
-        }
-        if let made = link { out += made.text }
-        return (title, tidy(out))
-    }
+    public static func convert(_ html: String, base: URL?) -> (title: String, text: String) { PageText.read(html, base: base) }
 
     /// A link's address made absolute, or nil for one that leads nowhere a reader can follow.
     static func absolute(_ href: String?, base: URL?) -> String? {
@@ -295,19 +247,12 @@ public enum HTMLText {
 
     /// A fragment with its tags removed, as one line.
     static func inline(_ html: String) -> String {
-        text(html.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)).trimmingCharacters(in: .whitespaces)
-    }
-
-    /// Lines trimmed, spaces collapsed, and no more than one blank line in a row.
-    static func tidy(_ text: String) -> String {
-        var lines: [String] = []
-        for raw in text.components(separatedBy: "\n") {
-            let line = raw.replacingOccurrences(of: " {2,}", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-            if line.isEmpty, lines.last?.isEmpty ?? true { continue }
-            lines.append(line)
+        var words = "", rest = html[...]
+        while let open = rest.firstIndex(of: "<"), let close = rest[open...].firstIndex(of: ">") {
+            words += rest[..<open]
+            rest = rest[rest.index(after: close)...]
         }
-        while lines.last?.isEmpty == true { lines.removeLast() }
-        return lines.joined(separator: "\n")
+        return text(words + rest).trimmingCharacters(in: .whitespaces)
     }
 
     static let entities: [String: String] = [
@@ -324,14 +269,16 @@ public enum HTMLText {
         while index < text.endIndex {
             let character = text[index]
             guard character == "&", let semicolon = text[index...].prefix(12).firstIndex(of: ";") else { out.append(character); index = text.index(after: index); continue }
-            let name = String(text[text.index(after: index)..<semicolon])
-            var replacement: String?
-            if name.hasPrefix("#x") || name.hasPrefix("#X"), let value = UInt32(name.dropFirst(2), radix: 16), let scalar = Unicode.Scalar(value) { replacement = String(Character(scalar)) }
-            else if name.hasPrefix("#"), let value = UInt32(name.dropFirst()), let scalar = Unicode.Scalar(value) { replacement = String(Character(scalar)) }
-            else { replacement = entities[name] ?? entities[name.lowercased()] }
-            if let replacement { out += replacement; index = text.index(after: semicolon) } else { out.append(character); index = text.index(after: index) }
+            if let replacement = reference(String(text[text.index(after: index)..<semicolon])) { out += replacement; index = text.index(after: semicolon) }
+            else { out.append(character); index = text.index(after: index) }
         }
         return out
+    }
+    /// What stands for the words between "&" and ";", or nil when they name nothing.
+    static func reference(_ name: String) -> String? {
+        if name.hasPrefix("#x") || name.hasPrefix("#X"), let value = UInt32(name.dropFirst(2), radix: 16), let scalar = Unicode.Scalar(value) { return String(Character(scalar)) }
+        if name.hasPrefix("#"), let value = UInt32(name.dropFirst()), let scalar = Unicode.Scalar(value) { return String(Character(scalar)) }
+        return entities[name] ?? entities[name.lowercased()]
     }
 }
 

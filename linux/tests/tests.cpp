@@ -10531,6 +10531,7 @@ int main(int argc, char** argv) {
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},
+        {"long text: where lines wrap", test_where_long_lines_wrap},
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
         {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},

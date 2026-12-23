@@ -45,6 +45,9 @@ std::string inline_markup(const std::string& text);
 void follow_file_links(Gtk::Label& label);
 /// A small label styled as secondary text.
 Gtk::Label* dim_label(const std::string& text);
+/// Wraps a label at its words, or at any character while its text is one that can't be broken at words
+/// (visuals::unbroken). For text that Mason didn't write: a reply, a request, a command, what a tool gave back.
+void wrap_text(Gtk::Label& label);
 /// Text that wraps and, unless told otherwise, can be selected with the pointer.
 Gtk::Label* text_label(const std::string& text, bool selectable = true);
 /// A tool's name as a person reads it: "read file".

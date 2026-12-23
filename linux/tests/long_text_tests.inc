@@ -201,6 +201,22 @@ void test_long_lines() {
     CHECK(scenes::command(ran).exit_code == 1);
 }
 
+void test_where_long_lines_wrap() {
+    using mason::visuals::unbroken;
+    const auto times = [](const std::string& piece, int count) {
+        std::string text;
+        for (int i = 0; i < count; i++) text += piece;
+        return text;
+    };
+    // At words: ordinary text of any length, an address, and scripts that are written without spaces.
+    CHECK(!unbroken("") && !unbroken("One word.") && !unbroken(times("one two three ", 20'000)) && !unbroken(times(std::string(900, 'a') + "\n", 50)));
+    CHECK(!unbroken("See https://example.com/" + std::string(900, 'q') + " for more.") && !unbroken(times("漢字", 5'000)) && !unbroken(times("한국어", 5'000)));
+    // At any character: rows of dashes, bars and dots, and one long word anywhere in the text. Characters are counted, not bytes.
+    CHECK(unbroken(std::string(1'001, '-')) && !unbroken(std::string(1'000, '-')) && unbroken(times("─", 1'001)) && !unbroken(times("─", 1'000)));
+    CHECK(unbroken("Before.\n\n" + std::string(60'000, 'a') + "\n\nAfter.") && unbroken(times("é", 1'001)) && !unbroken(times("é", 1'000)));
+    CHECK(seconds_for([&] { CHECK(unbroken(times("one two three ", 700'000) + std::string(2'000, '='))); }) < 5);
+}
+
 void test_rows_of_dashes() {
     // What a changed part is called, from its lines: a comment's rule or title, a query's comment, a style and an
     // ordinary line. The same names on the Mac.

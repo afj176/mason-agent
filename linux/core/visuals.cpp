@@ -30,6 +30,8 @@ constexpr double kTallest = 8000, kWidest = 16000;
 constexpr size_t kMostBoxes = 1000, kMostArrows = 4000, kLongestDiagram = 200'000;
 /// A word in a drawing (a label, a title, a message) is cut here; most places cut it shorter.
 constexpr size_t kLongestWords = 200;
+/// A stretch without a space up to this long wraps at words: an address, a path or a key.
+constexpr size_t kLongestStretch = 1000;
 
 bool can_draw(double value) { return std::isfinite(value) && std::fabs(value) <= kLargestNumber; }
 
@@ -1016,6 +1018,20 @@ bool meant_as_table(const std::string& block) {
 }
 
 const char* undrawn_note(const std::string& language, const std::string& source) { return language == "mermaid" && parse_mermaid(source).problem == kNotDrawn ? kNotDrawn : kUndrawn; }
+
+// ---- long lines ----
+
+bool unbroken(const std::string& text) {
+    size_t stretch = 0;
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        // A space or a new line; or the first byte of a character from U+3000 on: Chinese, Japanese and Korean, where a
+        // line can break after most characters.
+        if (byte <= ' ' || byte >= 0xE3) stretch = 0;
+        else if ((byte & 0xC0) != 0x80 && ++stretch > kLongestStretch) return true;
+    }
+    return false;
+}
 
 // ---- code ----
 

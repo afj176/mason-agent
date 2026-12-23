@@ -256,11 +256,12 @@ public enum FileMentions {
             }
             if !c.isWhitespace, c != "(", previousIsBoundary(i) {
                 var end = i
-                while end < chars.count, !chars[end].isWhitespace { end += 1 }
-                let word = chars[i..<end]
+                // A word with one of these in it names no file, so the rest of it isn't read.
+                while end < chars.count, !chars[end].isWhitespace, !"`[](<>*".contains(chars[end]) { end += 1 }
+                let word = chars[i..<end], whole = end == chars.count || chars[end].isWhitespace
                 var core = word
                 while let last = core.last, ".,;:!?'\")".contains(last) { core = core.dropLast() }
-                if !core.isEmpty, !core.contains(where: { "`[]()<>*".contains($0) }) {
+                if whole, !core.isEmpty, !core.contains(")") {
                     let trailing = String(word[(word.startIndex + core.count)...])
                     let named = String(core)
                     if named.contains("/") || named.contains("."), let found = target(named, known: known) {

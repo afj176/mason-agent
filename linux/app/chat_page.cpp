@@ -16,8 +16,7 @@ namespace {
 Gtk::Label* wrapped(const std::string& text) {
     auto* label = Gtk::make_managed<Gtk::Label>(text);
     label->set_xalign(0);
-    label->set_wrap(true);
-    label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+    wrap_text(*label);
     label->set_selectable(true);
     label->set_can_focus(false);
     return label;

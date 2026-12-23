@@ -575,8 +575,8 @@ public enum DesignExport {
             guard let target = Rx.first(#"["']([^"']+)["']"#, in: rule)?[1], let file = local(target, from: folder, workspace: workspace), let inner = try? workspace.read(file) else { return rule }
             return inlineCSS(inner, from: (file as NSString).deletingLastPathComponent, workspace: workspace)
         }
-        text = replace(#"url\(\s*+["']?([^"')]++)["']?\s*\)"#, in: text) { found in
-            guard let target = Rx.first(#"url\(\s*+["']?([^"')]++)["']?\s*\)"#, in: found)?[1], !target.hasPrefix("data:"),
+        text = replace(#"url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\)"#, in: text) { found in
+            guard let target = Rx.first(#"url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\)"#, in: found)?[1], !target.hasPrefix("data:"),
                   let file = local(target, from: folder, workspace: workspace), let data = try? workspace.data(file) else { return found }
             return "url(\"" + Documents.dataURL(data, path: file) + "\")"
         }
@@ -616,7 +616,8 @@ public enum DesignExport {
 
     /// References a standalone page still makes to other files: what the export check looks for.
     public static func references(_ html: String) -> [String] {
-        Rx.matches(#"(?:\b(?:src|href|poster)\s*=\s*["']([^"'#][^"']*)["']|url\(\s*+["']?([^"')]++)["']?\s*\))"#, in: html, options: [.caseInsensitive])
+        // The length has an end, or each of many url( without a bracket behind would be looked for through the whole page.
+        Rx.matches(#"(?:\b(?:src|href|poster)\s*=\s*["']([^"'#][^"']*)["']|url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\))"#, in: html, options: [.caseInsensitive])
             .map { $0[1].isEmpty ? $0[2] : $0[1] }.filter { !$0.hasPrefix("data:") && !$0.hasPrefix("#") && !$0.hasPrefix("about:") && !$0.hasPrefix("javascript:") }
     }
 

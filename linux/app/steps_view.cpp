@@ -159,8 +159,7 @@ Gtk::Widget* terminal_box(const Activity& call, bool full) {
     if (!trim(shown).empty()) {
         auto* output = words(shown, "step-terminal-output");
         output->set_selectable(true);
-        output->set_wrap(true);
-        output->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        wrap_text(*output);
         box->append(*output);
     }
     std::string ending;
@@ -387,8 +386,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                     if (full_steps_ && !trim(call.result).empty()) {
                         auto* result = words(utf8_prefix(trim(call.result), 4000), "step-output");
                         result->set_selectable(true);
-                        result->set_wrap(true);
-                        result->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+                        wrap_text(*result);
                         files->append(*result);
                     }
                 }
@@ -436,8 +434,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                     if (!result.empty()) {
                         auto* text = words(full_steps_ ? utf8_prefix(result, 12000) : utf8_prefix(result, 600), "step-output");
                         text->set_selectable(true);
-                        text->set_wrap(true);
-                        text->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+                        wrap_text(*text);
                         body->append(*text);
                     }
                 }

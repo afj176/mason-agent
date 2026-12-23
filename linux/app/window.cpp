@@ -150,11 +150,18 @@ Gtk::Label* dim_label(const std::string& text) {
     return label;
 }
 
+void wrap_text(Gtk::Label& label) {
+    const auto fit = [&label] { label.set_wrap_mode(visuals::unbroken(label.get_text()) ? Pango::WrapMode::CHAR : Pango::WrapMode::WORD_CHAR); };
+    label.set_wrap(true);
+    fit();
+    // A reply's label gets more words while they arrive.
+    label.property_label().signal_changed().connect(fit);
+}
+
 Gtk::Label* text_label(const std::string& text, bool selectable) {
     auto* label = Gtk::make_managed<Gtk::Label>(text);
     label->set_xalign(0);
-    label->set_wrap(true);
-    label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+    wrap_text(*label);
     label->set_selectable(selectable);
     // Text can be selected with the pointer, but moving the keyboard through the window does not select whole messages.
     label->set_can_focus(false);
@@ -2329,8 +2336,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         thought->set_label_widget(*header);
         auto* words = Gtk::make_managed<Gtk::Label>(trim(note.text));
         words->set_xalign(0);
-        words->set_wrap(true);
-        words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        wrap_text(*words);
         words->set_selectable(true);
         words->add_css_class("dim-label");
         thought->set_child(*words);

@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cctype>
+#include <optional>
 #include <set>
+#include <utility>
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -106,8 +108,20 @@ std::string plain(const std::string& html) {
 }
 
 void newline(std::string& out) {
-    while (!out.empty() && out.back() == ' ') out.pop_back();
     if (!out.empty() && out.back() != '\n') out += '\n';
+}
+
+void space(std::string& out) {
+    if (!out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';
+}
+
+/// Where a script or a style whose tag ended at `at` is over, or nothing when it never is. What it holds is code, not
+/// tags: only its own closing tag counts.
+size_t code_end(const std::string& html, size_t at, const std::string& name) {
+    for (size_t next = html.find("</", at); next != std::string::npos; next = html.find("</", next + 2)) {
+        if (starts_ci(html, next + 2, name)) return tag_end(html, next);
+    }
+    return std::string::npos;
 }
 
 }  // namespace
@@ -121,8 +135,9 @@ std::string decode_entities(const std::string& text) {
     std::string out;
     for (size_t i = 0; i < text.size(); i++) {
         if (text[i] != '&') { out += text[i]; continue; }
-        const size_t end = text.find(';', i);
-        if (end == std::string::npos || end - i > 12) { out += '&'; continue; }
+        size_t end = i + 1;
+        while (end < text.size() && end - i < 12 && text[end] != ';') end++;
+        if (end >= text.size() || text[end] != ';') { out += '&'; continue; }
         const std::string name = text.substr(i + 1, end - i - 1);
         if (name.size() > 1 && name[0] == '#') {
             const bool hex = name[1] == 'x' || name[1] == 'X';
@@ -257,7 +272,7 @@ bool readable_type(const std::string& content_type) {
 }
 
 std::string html_to_text(const std::string& html, const std::string& base, std::string* title) {
-    static const std::set<std::string> skipped = {"script", "style", "noscript", "svg", "head", "nav", "footer", "template", "iframe"};
+    static const std::set<std::string> dropped = {"script", "style", "noscript", "svg", "head", "nav", "footer", "template", "iframe"};
     static const std::set<std::string> blocks = {"p", "div", "ul", "ol", "table", "tr", "section", "article", "header", "main", "aside", "blockquote", "pre", "hr", "dl", "dt", "dd",
                                                  "form", "figure", "figcaption", "br", "address", "details", "summary", "caption", "tbody", "thead", "body", "html"};
     if (title) {
@@ -269,9 +284,25 @@ std::string html_to_text(const std::string& html, const std::string& base, std::
             if (close != std::string::npos) *title = collapse(decode_entities(html.substr(start, close - start)));
         }
     }
+    // The page is read once from start to end, whatever it leaves open (docs/design/review-fixes.md §25).
     std::string out;
-    struct Link { size_t start; std::string href; };
-    std::vector<Link> links;
+    struct Link { size_t start; std::string href; size_t inside; };  // inside how many hidden elements it began
+    std::optional<Link> link;
+    // A dropped element is taken out again, with all it held, when its end comes. One that never ends hides nothing.
+    struct Hidden { std::string name; size_t start; std::optional<Link> link; };
+    std::vector<Hidden> hidden;
+    std::map<std::string, int> open;
+    std::set<std::string> endless;  // comments, scripts and styles that never end: no later one does either
+    // The words since a link began become its text. A link ends where the next one begins.
+    const auto end_link = [&] {
+        if (!link) return;
+        const Link ended = *std::exchange(link, std::nullopt);
+        const std::string text = collapse(out.substr(ended.start)), href = trim(ended.href);
+        if (text.empty() || href.empty() || href[0] == '#' || starts_with(to_lower(href), "javascript:") || starts_with(to_lower(href), "mailto:")) return;
+        out.resize(ended.start);
+        for (; hidden.size() > ended.inside; hidden.pop_back()) open[hidden.back().name]--;
+        out += "[" + text + "](" + absolute(href, base) + ")";
+    };
     size_t i = 0;
     while (i < html.size()) {
         if (html[i] != '<') {
@@ -285,10 +316,9 @@ std::string html_to_text(const std::string& html, const std::string& base, std::
             i = next == std::string::npos ? html.size() : next;
             continue;
         }
-        if (html.compare(i, 4, "<!--") == 0) {
-            const size_t end = html.find("-->", i + 4);
-            i = end == std::string::npos ? html.size() : end + 3;
-            continue;
+        if (html.compare(i, 4, "<!--") == 0 && !endless.count("<!--")) {
+            if (const size_t end = html.find("-->", i + 4); end != std::string::npos) { i = end + 3; continue; }
+            endless.insert("<!--");
         }
         if (i + 1 < html.size() && (html[i + 1] == '!' || html[i + 1] == '?')) { i = tag_end(html, i); continue; }
         size_t at = i + 1;
@@ -300,26 +330,27 @@ std::string html_to_text(const std::string& html, const std::string& base, std::
         const size_t end = tag_end(html, i);
         const std::string tag = html.substr(i, end - i);
         i = end;
-        if (!closing && skipped.count(name)) {
-            if (tag.size() >= 2 && tag[tag.size() - 2] == '/') continue;  // <svg ... />
-            // Skip to the matching close, counting the same element nested inside.
-            int depth = 1;
-            size_t scan = i;
-            while (depth > 0 && scan < html.size()) {
-                const size_t next = html.find('<', scan);
-                if (next == std::string::npos) { scan = html.size(); break; }
-                const bool closes = next + 1 < html.size() && html[next + 1] == '/';
-                const size_t from = next + (closes ? 2 : 1);
-                if (starts_ci(html, from, name) && (from + name.size() >= html.size() || !std::isalnum(static_cast<unsigned char>(html[from + name.size()])))) {
-                    // Scripts and styles hold text, not elements: only their closing tag ends them.
-                    if (closes) depth--;
-                    else if (name != "script" && name != "style") depth++;
-                }
-                scan = tag_end(html, next);
+        if (dropped.count(name)) {
+            if (closing) {
+                if (open[name] == 0) continue;
+                while (hidden.back().name != name) { open[hidden.back().name]--; hidden.pop_back(); }
+                out.resize(hidden.back().start);
+                link = hidden.back().link;
+                open[name]--;
+                hidden.pop_back();
+            } else if (tag.size() >= 2 && tag[tag.size() - 2] == '/') {
+                continue;  // <svg ... />
+            } else if (name == "script" || name == "style") {
+                const size_t over = endless.count(name) ? std::string::npos : code_end(html, i, name);
+                if (over == std::string::npos) endless.insert(name);
+                else i = over;
+            } else {
+                hidden.push_back({name, out.size(), link});
+                open[name]++;
+                continue;
             }
-            i = scan;
             if (name == "nav" || name == "footer") newline(out);
-            else if (!out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';
+            else space(out);
             continue;
         }
         if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
@@ -333,21 +364,13 @@ std::string html_to_text(const std::string& html, const std::string& base, std::
             continue;
         }
         if (name == "td" || name == "th") {
-            if (!closing && !out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';
+            if (!closing) space(out);
             continue;
         }
         if (name == "a") {
-            if (!closing) {
-                links.push_back({out.size(), attribute(tag, "href")});
-            } else if (!links.empty()) {
-                const Link link = links.back();
-                links.pop_back();
-                const std::string text = collapse(out.substr(std::min(link.start, out.size())));
-                const std::string href = trim(link.href);
-                if (text.empty() || href.empty() || href[0] == '#' || starts_with(to_lower(href), "javascript:") || starts_with(to_lower(href), "mailto:")) continue;
-                out.resize(std::min(link.start, out.size()));
-                out +="[" + text + "](" + absolute(href, base) + ")";
-            }
+            if (!closing && link) { end_link(); space(out); }
+            end_link();
+            if (!closing) link = Link{out.size(), attribute(tag, "href"), hidden.size()};
             continue;
         }
         if (blocks.count(name)) newline(out);
