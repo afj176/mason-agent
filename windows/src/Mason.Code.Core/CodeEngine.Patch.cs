@@ -72,7 +72,7 @@ public sealed partial class CodeEngine
                     shown++;
                 }
             }
-            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path });
+            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path, Exact = CodeContext.Hash(input.Trim()) });
         }
         ct.ThrowIfCancellationRequested();
         var turn = session.Turns.Last(t => t.Role == "user");

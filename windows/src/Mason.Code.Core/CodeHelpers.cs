@@ -195,7 +195,7 @@ public sealed partial class CodeEngine
         session.Detail = "Helper · " + helper.Headline; store.Save(session); Changed();
         // The helper asks through the parent's approval path and never gets more than the parent's permission.
         var engine = new CodeEngine(store, model, (request, token) => approve(request with { Description = "Helper · " + request.Description }, token), changed, diagnostic)
-            { ModelName = ModelName, Assists = Assists };
+            { ModelName = ModelName, Assists = Assists, Answers = Answers };
         try { await engine.Run(child, prompt, ct); }
         finally
         {

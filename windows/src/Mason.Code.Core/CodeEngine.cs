@@ -45,9 +45,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// beforeVerify hook. Facts, not orders.</summary>
     public static string HandBack(IEnumerable<string> findings) =>
         "Mason checked your work and found this:\n\n" + string.Join("\n\n", findings) + "\n\nFix what is real, then answer again.";
-    /// <summary>Answers given during one run for a tool and its subject (a command, a host): a refusal always, and an approval
-    /// too when nobody is watching, so a tool that retries the same thing is not asked about again (agent-loop.md §12).</summary>
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> runAnswers = new(StringComparer.Ordinal);
+    /// <summary>Answers given during one run: a refusal always, and an approval too when nobody is watching, so a tool that
+    /// retries the same thing is not asked about again (agent-loop.md §12). A helper is given its run's own.</summary>
+    internal CodeRunAnswers Answers { get; init; } = new();
     /// <summary>Time this request spent waiting for the user, and when the current wait began (agent-loop.md §8).</summary>
     long waitedTicks, waitingSince;
     /// <summary>Asks the user. The wait does not count toward the time limit.</summary>
@@ -91,10 +91,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// approval too when nobody is watching.</summary>
     async Task<bool> AskOncePerRun(CodeApproval request, CancellationToken token)
     {
-        string? key = request.Choices.Count == 0 && request.RuleSubject.Length > 0 ? request.Tool + "\n" + request.RuleSubject : null;
-        if (key != null && runAnswers.TryGetValue(key, out bool known)) return known;
+        if (Answers.Given(request) is { } known) return known;
         bool answer = await AskUser(request, token);
-        if (key != null && (!answer || Unattended)) runAnswers[key] = answer;
+        if (!answer || Unattended) Answers.Keep(request, answer);
         return answer;
     }
     /// <summary>Seconds of work since <paramref name="started"/>, leaving out time spent waiting for the user.</summary>
@@ -179,6 +178,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             if (request != null) { (request.Steering ??= []).Add(message.Text); (request.SteeringAt ??= []).Add(session.Turns.Count); }
             session.Live?.SteerGiven(message.Text);
         }
+        Answers.Clear(); // the user may have changed their mind
         return true;
     }
     public async Task Run(CodeSession session,string input,CancellationToken cancellation,bool includeReview = false)
@@ -287,7 +287,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var scope = new CodeWorkspace(session.Workspace);
         // agent-loop.md §9: what the model read carries across the session's requests; a file changed since is forgotten.
         RestoreSeen(session, scope);
-        runAnswers.Clear(); waitedTicks = 0;
+        if (session.HelperParent == null) Answers.Clear();
+        waitedTicks = 0;
         var listing = await Task.Run(() => scope.Files(".", 120), cancellation);
         var instructions = scope.Instructions();
         // Notes are read fresh, so a note added in the app or in mason reaches the next model call.
@@ -382,7 +383,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         string? previousReadResult = null;
         Guid? previousFileRead = null;
         bool revisitRead = false;
-        var declined = new List<CodeAction>();
         var failedAttempts = new List<(CodeAction Action, string Result)>();
         bool delivered = false, commandSucceeded = false;
         var changedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -764,7 +764,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     if (action.Unfinished) throw new CodeCutCallException();
                     if (badAsk != null) throw new ArgumentException(badAsk);
-                    if (declined.Any(previous => SameOperation(previous, action)))
+                    if (Answers.Declined(action))
                     {
                         activity.Authorization = "Previously declined";
                         throw new UnauthorizedAccessException("This exact operation was already declined during this run. Ask the user for a new instruction instead of repeating it.");
@@ -835,7 +835,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 catch (Exception error)
                 {
                     if (!CodeToolFailure.Known(error)) try { diagnostic?.Invoke(error); } catch { /* Diagnostics cannot suppress the failure receipt. */ }
-                    if (activity.Authorization == "Declined") declined.Add(action);
+                    if (activity.Authorization == "Declined") Answers.Decline(action);
                     invalidPath = error is CodeWorkspacePathException;
                     if (error is CodeSnippetMismatchException or CodeStaleEditException)
                         Caught(CodeCaught.StaleEdit, activity.Id, error is CodeStaleEditException ? "The file changed on disk since the model saw it; Mason sent the current text back." : "The text to replace did not match the file; Mason sent the closest lines back.");
@@ -923,7 +923,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     failedAttempts.Add((action, activity.Result));
                     bool SameFailure((CodeAction Action, string Result) prior) =>
-                        SameOperation(prior.Action, action) || (prior.Action.Tool == action.Tool && prior.Result == activity.Result &&
+                        SameOperation(prior.Action, action) || (activity.Authorization != "Declined" && prior.Action.Tool == action.Tool && prior.Result == activity.Result &&
                             prior.Action.Arguments.TryGetProperty("path", out var oldPath) && action.Arguments.TryGetProperty("path", out var path) &&
                             JsonElement.DeepEquals(oldPath, path));
                     if (failedAttempts.Count(SameFailure) >= 3)
@@ -1168,7 +1168,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var launch=new TerminalLaunch(S(a,"executable"),a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected text arguments.")).ToArray(),S(a,"directory"));
                     // Like run_command, a terminal's program runs with the user's account, so it is asked about unless a rule allows it.
                     var terminalLine=CodeCommand.CommandLine(launch.Executable,launch.Arguments);
-                    await Review(new(tool,terminalLine,"in "+launch.Directory+"\n\nStarts a terminal with your Windows account until it is stopped."){Subject=terminalLine});
+                    await Review(new(tool,terminalLine,"in "+launch.Directory+"\n\nStarts a terminal with your Windows account until it is stopped."){Subject=terminalLine,Exact=launch.Directory});
                     var started=tasks.Start(Path.Combine(AppContext.BaseDirectory,"mason.exe"),scope.Root,"Terminal · "+launch.Executable,"","terminal",CodePermission.Auto,terminal:launch);
                     session.Terminals.Add(started);return new(JsonSerializer.Serialize(new{id=started}));
                 }
@@ -1196,7 +1196,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!services.Enabled.Contains(tool) || !CodeBundles.Sources(store.SettingsRoot).TryGetValue(S(a,"source"),out var source))throw new ArgumentException("Choose an enabled documentation source.");
                 return new(JsonSerializer.Serialize(await CodeBundles.ReadDocs(source,S(a,"path"),S(a,"query"),async uri=>{
                     if(!CodeNetworkSettings.WebOffered(session))throw new UnauthorizedAccessException("This session is offline. Local documentation remains available.");
-                    await Review(new(tool,"Retrieve registered documentation?",uri.AbsoluteUri));
+                    await Review(new(tool,"Retrieve registered documentation?",uri.AbsoluteUri){Exact=uri.AbsoluteUri});
                 },ct)));
             case "read_skill":
                 CodeProtocol.Exact(a,"name");
@@ -1206,14 +1206,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Load the web tools first with enable_tools group web.");
                 if(!CodeNetworkSettings.WebOffered(session))throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask.");
                 var web=new CodeWeb(async (host,token)=>{
-                    if(services.WebDenied.Contains(host))return false;
                     if(services.WebAllowed.Contains(host))return true;
                     if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host)){services.WebAllowed.Add(host);return true;}
                     if(CodeAccess.IsFull(session)){services.WebAllowed.Add(host);return true;}
-                    session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();
-                    bool allowed=await AskOncePerRun(new("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request; Always adds it to this project's allowed hosts."){Subject=host},token);
+                    var question=new CodeApproval("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request; Always adds it to this project's allowed hosts."){Subject=host};
+                    if(Answers.Given(question)==null){session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();}
+                    bool allowed=await AskOncePerRun(question,token);
                     token.ThrowIfCancellationRequested();session.State="Running";
-                    (allowed?services.WebAllowed:services.WebDenied).Add(host);
+                    if(allowed)services.WebAllowed.Add(host);
                     return allowed;
                 });
                 try
@@ -1267,7 +1267,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var argv=a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected argument string.")).ToArray();
                     // Like run_command, a job runs with the user's account, so it is asked about unless a rule allows it.
                     var jobLine=CodeCommand.CommandLine(S(a,"executable"),argv);
-                    await Review(new(tool,jobLine,"in "+S(a,"directory")+"\n\nRuns in the background with your Windows account for up to 30 minutes."){Subject=jobLine});
+                    await Review(new(tool,jobLine,"in "+S(a,"directory")+"\n\nRuns in the background with your Windows account for up to 30 minutes."){Subject=jobLine,Exact=S(a,"directory")});
                     return new(JsonSerializer.Serialize(new{id=services.Start(S(a,"executable"),argv,S(a,"directory")),state="Starting"}));
                 }
                 if(tool is "poll_job" or "stop_job"){
@@ -1289,13 +1289,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     services.McpHosts.Add(remoteHost);
                 }
                 if(tool is "mcp_tools" or "mcp_resources" or "mcp_read"){
-                    if(server.Executable!=null || tool=="mcp_read")await Review(new(tool,"Use "+server.Name+" for "+tool+"?",transport+(tool=="mcp_read"?"\n"+S(a,"uri"):"")){Subject=server.Name});
+                    if(server.Executable!=null || tool=="mcp_read")await Review(new(tool,"Use "+server.Name+" for "+tool+"?",transport+(tool=="mcp_read"?"\n"+S(a,"uri"):"")){Subject=server.Name,Exact=tool=="mcp_read"?S(a,"uri"):null});
                     CodeMcpNative.RememberStart(server,store.SettingsRoot);
                     return new(await CodeMcp.Request(server,null,default,ct,resources:tool=="mcp_resources",uri:tool=="mcp_read"?S(a,"uri"):null,home:store.SettingsRoot));
                 }
                 var externalTool=S(a,"tool");using(var args=JsonDocument.Parse(S(a,"arguments_json"))){
                     if(args.RootElement.ValueKind!=JsonValueKind.Object || !server.Tools.Contains(externalTool))throw new ArgumentException("Choose a registered tool and JSON object arguments.");
-                    await Review(new(tool,"Call "+server.Name+" / "+externalTool+"?",transport+"\n"+args.RootElement.GetRawText()){Subject=server.Name+"/"+externalTool});
+                    await Review(new(tool,"Call "+server.Name+" / "+externalTool+"?",transport+"\n"+args.RootElement.GetRawText()){Subject=server.Name+"/"+externalTool,Exact=args.RootElement.GetRawText()});
                     CodeMcpNative.RememberStart(server,store.SettingsRoot);
                     return await CodeMcp.Call(server,externalTool,args.RootElement,ct,store.SettingsRoot);
                 }
@@ -1451,7 +1451,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var commandDetail = (shellCommand != null ? CodeShells.Name(CodeShells.Effective(session)) + " · " : "") + where +
                     "\n\nRuns with your Windows account. Interactive input is unavailable. Stops after " + Deadline(commandTimeout) + ".";
                 activity.Authorization = "Review required";
-                await Review(new(tool, commandSubject, commandDetail) { Subject = commandSubject });
+                await Review(new(tool, commandSubject, commandDetail) { Subject = commandSubject, Exact = commandFolder });
                 ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); Changed();
                 var command = await CodeCommand.Run(executable, arguments, directory, ct, commandTimeout);
                 // Clipped output is still output: only the exit code says whether the command worked. A nonzero exit is a
@@ -1477,7 +1477,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     await Review(new("mcp_host", "Let Mason talk to " + mcpHost, "The MCP server " + mcpServer.Name + " is on another computer: " + mcpServer.Endpoint) { Subject = mcpHost });
                     services.McpHosts.Add(mcpHost);
                 }
-                await Review(new("mcp_call", "Call " + mcpServer.Name + " / " + mcpTool.Name + "?", mcpServer.Transport + "\n" + a.GetRawText()) { Subject = mcpServer.Name + "/" + mcpTool.Name });
+                await Review(new("mcp_call", "Call " + mcpServer.Name + " / " + mcpTool.Name + "?", mcpServer.Transport + "\n" + a.GetRawText()) { Subject = mcpServer.Name + "/" + mcpTool.Name, Exact = a.GetRawText() });
                 return await CodeMcp.Call(mcpServer, mcpTool.Name, a, ct, store.SettingsRoot);
             }
             default: throw new ArgumentException("Unsupported coding tool: " + tool);
@@ -1604,7 +1604,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 string diff = prior == null ? S(a, "content") : whole ? string.Join("\n", CodeProtocol.Diff(prior.Content, next!).Where(r => r.Kind != ' ').Take(120).Select(r => r.Kind + " " + r.Text))
                     : string.Join("\n\n", edits.Select(e => "Replace" + (e.ReplaceAll ? " every match of" : "") + ":\n" + e.OldText + "\nWith:\n" + e.NewText));
-                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path });
+                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path, Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
             }
             ct.ThrowIfCancellationRequested();
             var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
@@ -1681,15 +1681,20 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             // access.md: Full access answers every ask, and "Allow all commands this session" answers commands; deny rules came first.
             if(CodeAccess.IsFull(session)){activity.Authorization=CodeFullAccess.Note;return;}
             if(CodeSessionAllows.IsCommand(request)&&CodeSessionAllows.Commands(session.Id)){activity.Authorization=CodeSessionAllows.Note;return;}
-            if(services.Hooks is {} hooks){if(hooks.AllowsCurrent){activity.Authorization="Allowed by a PreToolUse hook";return;}await hooks.Notify(request.Description,ct);}
-            session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
+            if(services.Hooks is {AllowsCurrent:true}){activity.Authorization="Allowed by a PreToolUse hook";return;}
+            bool asks = Answers.Given(request) == null;
+            if (asks)
+            {
+                if(services.Hooks is {} hooks)await hooks.Notify(request.Description,ct);
+                session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
+            }
             bool allowed = await AskOncePerRun(request, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
             if (!allowed && Unattended)
             {
                 activity.Authorization = "Approval unavailable";
                 throw new UnauthorizedAccessException("This unattended run cannot obtain approval. The operation did not run. Do not repeat it. Report the limitation if it prevents completion.");
             }
-            activity.Authorization = !allowed ? "Declined" : CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
+            activity.Authorization = !allowed ? asks ? "Declined" : "Previously declined" : CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
             if (!allowed) throw new UnauthorizedAccessException("The user declined this operation. Do not repeat it without new user instructions.");
         }
     }

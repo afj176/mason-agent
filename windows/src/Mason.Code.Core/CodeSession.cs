@@ -669,6 +669,9 @@ public sealed record CodeApproval(string Tool, string Description, string Detail
     /// <summary>What an approval rule matches: the command line, relative path or MCP server/tool. Defaults to the description.</summary>
     public string? Subject {get;init;}
     public string RuleSubject => Subject ?? Description;
+    /// <summary>What exactly was asked, where the subject names only the file or the tool: an edit's text, a call's arguments,
+    /// a command's folder. A "no" holds for this and nothing else in the run (review-fixes.md §8).</summary>
+    [JsonIgnore] public string? Exact {get;init;}
     /// <summary>A short headline for a question with choices.</summary>
     public string? Title {get;init;}
     /// <summary>Buttons in order, the last one keeping things as they are. Empty for an ordinary Allow/Decline approval. The host sets

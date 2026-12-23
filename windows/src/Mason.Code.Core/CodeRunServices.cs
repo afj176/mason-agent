@@ -85,9 +85,8 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     /// <summary>The skills the agent may read: not hidden, not switched off.</summary>
     public string[] Skills=>SkillList.Where(s=>!s.Hidden&&s.Enabled).Select(s=>s.Name).ToArray();
     public string Skill(string name)=>CodeSkills.Read(SkillList,name);
-    /// <summary>Hosts answered in this request: allowed ones are not asked again, denied ones stay denied.</summary>
+    /// <summary>Hosts allowed in this request, which are not asked about again. A "no" is in <see cref="CodeRunAnswers"/>.</summary>
     public HashSet<string> WebAllowed {get;}=new(StringComparer.Ordinal);
-    public HashSet<string> WebDenied {get;}=new(StringComparer.Ordinal);
     public void Enable(string group,CodeSession session)
     {
         bool auto=session.Mode=="build" && session.Permission >= CodePermission.Auto;
