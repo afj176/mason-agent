@@ -175,6 +175,9 @@ public enum Diagram: Equatable, Sendable {
     case sequence(SequenceDiagram)
     case unsupported(kind: String)
 
+    /// Under the source of a kind Mason doesn't draw: nothing is wrong with the block.
+    public static let notDrawnYet = "This kind of diagram isn't drawn yet"
+
     /// The most boxes, participants and messages a diagram is drawn with, as on Windows: past them it is a picture
     /// too large to hold in memory, let alone to read.
     static let mostBoxes = 60, mostParticipants = 12, mostMessages = 80
@@ -233,10 +236,16 @@ public struct Flowchart: Equatable, Sendable {
     public var nodes: [Node]
     public var edges: [Edge]
 
-    // `A`, `A[Label]`, `A(Label)`, `A{Label}`, `A((Label))`, `A([Label])`, `A>Label]`, `A[[Label]]`.
-    static let nodePattern = try! NSRegularExpression(pattern: #"^([A-Za-z0-9_][\w.-]*)\s*(\(\(.*?\)\)|\(\[.*?\]\)|\[\[.*?\]\]|\[.*?\]|\(.*?\)|\{.*?\}|>.*?\])?"#)
-    // `-->`, `---`, `-.->`, `==>`, `--x`, `--o`, with an optional `|label|` after, or `-- label -->` in between.
-    static let edgePattern = try! NSRegularExpression(pattern: #"^\s*(?:(--|==|-\.)\s+([^-=>|][^>]*?)\s+)?(-->|---|-\.->|-\.-|==>|===|--x|--o|<-->)\s*(?:\|([^|]*)\|)?\s*"#)
+    // `A`, `A[Label]`, `A(Label)`, `A{Label}`, `A((Label))`, `A([Label])`, `A>Label]`, `A[[Label]]`. A hyphen is part of a
+    // name only in front of a letter or a number, so `A-->B` is two boxes and an arrow.
+    static let nodePattern = try! NSRegularExpression(pattern: #"^([\p{L}\p{N}_][\w.]*(?:-(?=\w)[\w.]*)*)\s*(\(\(.*?\)\)|\(\[.*?\]\)|\[\[.*?\]\]|\[.*?\]|\(.*?\)|\{.*?\}|>.*?\])?"#)
+    // `-->`, `---`, `-.->`, `==>`, `--x`, `--o`, with an optional `|label|` after, or `-- label -->`, `-. label .->` in between.
+    static let edgePattern = try! NSRegularExpression(pattern: #"^\s*(?:(--|==|-\.)\s+([^-=>|][^>]*?)\s+)?(-->|---|-\.->|\.->|-\.-|==>|===|--x|--o|<-->)\s*(?:\|([^|]*)\|)?\s*"#)
+
+    /// What follows a match: nothing when an accent stands right after the box or arrow, since it is one letter with its end.
+    private static func after(_ match: NSTextCheckingResult, in text: String) -> Substring {
+        Range(match.range, in: text).map { text[$0.upperBound...] } ?? ""
+    }
 
     public static func parse(_ lines: [String], direction: Direction) -> Flowchart {
         var chart = Flowchart(direction: direction, nodes: [], edges: [])
@@ -273,7 +282,7 @@ public struct Flowchart: Equatable, Sendable {
                         let shape = Range(match.range(at: 2), in: text).map { String(text[$0]) }
                         node(id, shape)
                         group.append(id)
-                        rest = Substring(text[Range(match.range, in: text)!.upperBound...]).drop { $0 == " " }
+                        rest = after(match, in: text).drop { $0 == " " }
                         if rest.hasPrefix("&") { rest = rest.dropFirst().drop { $0 == " " } } else { break }
                     } while !rest.isEmpty
                     if let edge = pending { for from in previous { for to in group { chart.edges.append(Edge(from: from, to: to, label: edge.label, dashed: edge.dashed, arrow: edge.arrow)) } } }
@@ -287,7 +296,7 @@ public struct Flowchart: Equatable, Sendable {
                     let piped = Range(match.range(at: 4), in: text).map { String(text[$0]) }
                     let label = (piped ?? inner ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
                     pending = (label, op.contains("."), op.hasSuffix(">") || op.hasSuffix("x") || op.hasSuffix("o"))
-                    rest = Substring(text[Range(match.range, in: text)!.upperBound...])
+                    rest = after(match, in: text)
                 }
             }
         }
@@ -658,8 +667,8 @@ extension MarkdownBlock {
     /// The fence's first word, lowercased: "chart", "mermaid", "swift".
     public var fenceLanguage: String { language.split(separator: " ").first.map { $0.lowercased() } ?? "" }
 
-    /// How a finished block is shown: drawn, as its source with `RichBlocks.notDrawn` under it when it was meant to be
-    /// drawn and cannot be, or as the code or text it is.
+    /// How a finished block is shown: drawn, as its source with `undrawn` under it when it was meant to be drawn and
+    /// cannot be, or as the code or text it is.
     public enum Shown: Equatable { case chart(ChartSpec), diagram(Diagram), table(TableData), notDrawn, code, text }
 
     public var shown: Shown {
@@ -681,6 +690,12 @@ extension MarkdownBlock {
             return lines.contains { $0.contains("-") && $0.allSatisfy { "|-: ".contains($0) } } ? .notDrawn : .text
         case .prose: return .text
         }
+    }
+
+    /// The line under the source of a block that is not drawn.
+    public var undrawn: String {
+        if fenceLanguage == "mermaid", case .unsupported(let kind) = Diagram.parse(text), !kind.isEmpty { return Diagram.notDrawnYet }
+        return RichBlocks.notDrawn
     }
 }
 

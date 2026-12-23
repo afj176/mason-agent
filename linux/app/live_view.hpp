@@ -12,17 +12,18 @@
 
 namespace mason::app {
 
-/// Draws a closed table block, or returns nullptr to show it as text.
+/// Draws a closed table block, or returns nullptr when it is text.
 using TableRenderer = std::function<Gtk::Widget*(const std::string& table)>;
 
 /// A closed table as a card with Copy, Chart it and Open (docs/design/rich-replies.md §2), the same in a session's
-/// thread and in Chat; nullptr when the text is not a table after all.
+/// thread and in Chat. One whose rows can't be read is its source; nullptr when the text was never a table.
 Gtk::Widget* table_grid(const std::string& text);
 /// A list block as rows: a marker (•, ◦, ▪ or the item's number) and its wrapped text, nested items indented.
 Gtk::Widget* list_widget(const std::string& text);
 
 /// One block of an answer: prose (with its pictures), a heading, a list, a fenced code block (a chart or diagram is
-/// drawn) or a table. `line_before` is the last line of prose above it, which may name a code block's file.
+/// drawn) or a table. `line_before` is the last line of prose above it, which may name a code block's file. A block that
+/// can't be made is its source, and never stops the rest of its reply (docs/design/review-fixes.md §10).
 Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = table_grid, const std::string& line_before = "");
 
 /// Markdown that grows: closed blocks are made once and never touched again; only the open tail is updated.

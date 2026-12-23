@@ -461,62 +461,65 @@ inline std::string code_colour(mason::visuals::Token kind) {
 /// A reply for the terminal (docs/design/rich-replies.md §8): tables as aligned columns (box rules only when
 /// `colour`), code under a header with the file and lines, coloured when `colour`, and each chart or diagram saved as
 /// an SVG under `<root>/.mason/out` and named in one line. Pictures are one line too. The rest is Markdown as before.
-/// With `columns`, a table wraps its text columns to fit that many characters.
+/// With `columns`, a table wraps its text columns to fit that many characters. A chart, diagram or table that can't be
+/// drawn is its source, with a line under it that says so (docs/design/review-fixes.md §10).
 inline std::vector<std::string> rich(const std::string& text, const std::string& root, bool colour, int columns = 0) {
     namespace visuals = mason::visuals;
     const auto tint = [colour](const std::string& style, const std::string& words) { return colour && !words.empty() ? style + words + reset : words; };
     std::vector<std::string> lines;
     std::string line_before;
     const std::filesystem::path base = root.empty() ? std::filesystem::current_path() : std::filesystem::path(root);
+    const auto code_box = [&](const std::string& label, const std::string& code, const std::string& language) {
+        lines.push_back(tint(dim, "┌─ " + label));
+        for (const std::vector<visuals::Piece>& row : visuals::highlight(code, language)) {
+            std::string shown;
+            for (const visuals::Piece& piece : row) shown += colour ? tint(code_colour(piece.kind), piece.text) : piece.text;
+            lines.push_back(tint(dim, "│ ") + shown);
+        }
+        lines.push_back(tint(dim, "└─"));
+    };
+    const auto undrawn = [&](const std::string& label, const std::string& source, const std::string& language) {
+        code_box(label, source, language);
+        lines.push_back(tint(dim, visuals::undrawn_note(language, source)));
+        lines.push_back("");
+    };
     for (const mason::live::Block& block : mason::live::blocks(text, true)) {
         if (block.kind == "code") {
             const std::string language = visuals::fence_language(block.text);
             const std::string body = visuals::fence_body(block.text);
-            if (language == "chart") {
+            if (language == "chart" || language == "mermaid") {
+                const std::string kind = language == "chart" ? "Chart" : "Diagram";
+                const std::optional<visuals::Chart> chart = language == "chart" ? visuals::drawable_chart(body) : std::nullopt;
+                const std::optional<visuals::Drawing> drawing = chart ? visuals::draw_chart(*chart, 640, 320) : language == "mermaid" ? visuals::drawable_diagram(body) : std::nullopt;
+                if (!drawing) {
+                    undrawn(kind, body, language == "chart" ? "json" : language);
+                    continue;
+                }
+                const std::string title = chart && !chart->title.empty() ? chart->title : kind;
                 std::string problem;
-                const std::optional<visuals::Chart> chart = visuals::parse_chart(body, problem);
-                if (!chart) {
-                    lines.push_back(tint(red, "▸ Couldn't draw this chart: " + problem));
-                } else {
-                    const std::string title = chart->title.empty() ? "Chart" : chart->title;
-                    const std::string where = visuals::save_svg(visuals::draw_chart(*chart, 640, 320), title, base, base / ".mason" / "out", problem);
-                    lines.push_back(where.empty() ? tint(red, "▸ Couldn't save the chart: " + problem) : tint(accent, "▸") + " " + visuals::saved_line("Chart", title, where).substr(std::string("▸ ").size()));
-                }
-                lines.push_back("");
-                continue;
-            }
-            if (language == "mermaid") {
-                const visuals::Diagram diagram = visuals::parse_mermaid(body);
-                if (diagram.kind.empty()) {
-                    lines.push_back(tint(dim, "▸ " + std::string(visuals::kNotDrawn)));
-                } else {
-                    std::string problem;
-                    const std::string where = visuals::save_svg(visuals::draw_diagram(diagram), "Diagram", base, base / ".mason" / "out", problem);
-                    lines.push_back(where.empty() ? tint(red, "▸ Couldn't save the diagram: " + problem) : tint(accent, "▸") + " " + visuals::saved_line("Diagram", "Diagram", where).substr(std::string("▸ ").size()));
-                }
+                const std::string where = visuals::save_svg(*drawing, title, base, base / ".mason" / "out", problem);
+                lines.push_back(where.empty() ? tint(red, "▸ Couldn't save the " + mason::to_lower(kind) + ": " + problem) : tint(accent, "▸") + " " + visuals::saved_line(kind, title, where).substr(std::string("▸ ").size()));
                 lines.push_back("");
                 continue;
             }
             const std::string fence = mason::split(mason::replace_all(block.text, "\r\n", "\n"), '\n').front();
             const visuals::CodeInfo info = visuals::code_info(fence, line_before);
-            lines.push_back(tint(dim, "┌─ " + info.label()));
-            for (const std::vector<visuals::Piece>& row : visuals::highlight(body, info.language)) {
-                std::string shown;
-                for (const visuals::Piece& piece : row) shown += colour ? tint(code_colour(piece.kind), piece.text) : piece.text;
-                lines.push_back(tint(dim, "│ ") + shown);
-            }
-            lines.push_back(tint(dim, "└─"));
+            code_box(info.label(), body, info.language);
             line_before.clear();
             continue;
         }
         if (block.kind == "table") {
-            const std::vector<mason::TableData> found = mason::tables::find(block.text);
-            if (found.empty()) {
+            const std::optional<mason::TableData> table = visuals::readable_table(block.text);
+            if (!table && visuals::meant_as_table(block.text)) {
+                undrawn("Table", mason::trim(block.text), "markdown");
+                continue;
+            }
+            if (!table) {
                 for (const std::string& line : mason::split(block.text, '\n')) lines.push_back(line);
                 continue;
             }
             // Cells show their words without Markdown markers (bold on a terminal) and wrap to fit the width.
-            for (const std::string& row : visuals::table_lines(found.front(), colour, columns, colour)) lines.push_back(row);
+            for (const std::string& row : visuals::table_lines(*table, colour, columns, colour)) lines.push_back(row);
             lines.push_back("");
             continue;
         }

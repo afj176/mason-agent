@@ -365,7 +365,7 @@ extension Term {
                     else { lines += markdown(line) }
                 }
             }
-            if shown == .notDrawn { lines.append(paint(dim, RichBlocks.notDrawn)) }
+            if shown == .notDrawn { lines.append(paint(dim, block.undrawn)) }
             lines.append("")
         }
         if lines.last == "" { lines.removeLast() }

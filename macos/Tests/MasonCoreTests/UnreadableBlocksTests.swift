@@ -75,6 +75,13 @@ final class UnreadableBlocksTests: XCTestCase {
             if block.language != "text" { XCTAssertEqual(shown, .notDrawn, String(block.source.prefix(60))) }
         }
         XCTAssertEqual(RichBlocks.notDrawn, "This block could not be drawn.")
+        // A kind Mason doesn't draw says so; the others are blocks that can't be read.
+        for (source, line) in [("pie title Pets\n\"Dogs\" : 386", "This kind of diagram isn't drawn yet"), ("gantt\ntitle A", "This kind of diagram isn't drawn yet"),
+                               ("", RichBlocks.notDrawn), ("flowchart LR", RichBlocks.notDrawn)] {
+            let block = MarkdownBlock(kind: .code, text: source, language: "mermaid", closed: true)
+            XCTAssertEqual(block.shown, .notDrawn, source)
+            XCTAssertEqual(block.undrawn, line, source)
+        }
     }
 
     func testNumbersThatCannotBeDrawnShowTheSource() {
@@ -123,13 +130,25 @@ final class UnreadableBlocksTests: XCTestCase {
             if next(5) == 0 { json = String(json.prefix(next(json.count + 1))) }
             use(json, "chart")
         }
-        let pieces = ["A", "B", "Cé", "N1", "[", "]", "(", ")", "((", "))", "{", "}", "[[", "]]", "-->", "---", "-.->", "==>", "--x", "|", "|a|", "&", ";", " ", "\n", "\"", "--", "<br>", ":", "->>", "-->>", "+", "subgraph", "end", "%%", "participant ", " as "]
+        let pieces = ["A", "B", "Cé", "N1", "[", "]", "(", ")", "((", "))", "{", "}", "[[", "]]", "-->", "---", "-.->", "==>", "--x", "|", "|a|", "&", ";", " ", "\n", "\"", "--", "<br>", ":", "->>", "-->>", "+", "subgraph", "end", "%%", "participant ", " as ", "\u{301}", "\u{FE0F}"]
         for round in 0..<1500 {
             let source = (round % 3 == 0 ? "sequenceDiagram\n" : round % 3 == 1 ? "flowchart LR\n" : "graph TD\n") + (0..<next(40)).map { _ in pieces[next(pieces.count)] }.joined()
             use(source, "mermaid")
         }
         let cells = ["|", "|", "|", "---", ":-", " ", "1", "-5", "$9", "99999999999999999999999999", "**a**", "\n", "\n", "`", "[x](", ")", "1,000%", "."]
         for _ in 0..<1500 { use((0..<next(40)).map { _ in cells[next(cells.count)] }.joined(), "text") }
+    }
+
+    /// An accent, or another mark that joins the letter before it, right after a box or an arrow: what stands before it is drawn.
+    func testAMarkRightAfterABoxOrAnArrowEndsTheLine() {
+        for mark in ["\u{301}", "\u{FE0F}", "\u{200D}", "\u{20E3}"] {
+            for line in ["A[x]\(mark) --> B", "A -->\(mark)B", "A -->|yes|\(mark) B", "A[x] &\(mark)B", "A[x]\(mark)"] {
+                use("flowchart TD\n" + line, "mermaid")
+                guard case .flowchart(let chart) = Diagram.parse("flowchart TD\n" + line + "\nC --> D") else { XCTFail(line); continue }
+                XCTAssertEqual(chart.nodes.map(\.id), ["A", "C", "D"], line)
+                XCTAssertEqual(chart.edges.map(\.to), ["D"], line)
+            }
+        }
     }
 
     func testNumbersFromAModelAServerOrAFileAreNeverTooLarge() async throws {

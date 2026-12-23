@@ -1,8 +1,10 @@
 #include "scenes.hpp"
 #include "computer.hpp"
+#include "numbers.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -81,10 +83,7 @@ std::optional<int> last_count(const std::string& output, const rx::regex& patter
     for (auto it = rx::sregex_iterator(output.begin(), output.end(), pattern); it != rx::sregex_iterator(); ++it) {
         for (size_t group = 1; group < it->size(); group++) {
             if (!(*it)[group].matched) continue;
-            try {
-                best = std::stoi((*it)[group].str());
-            } catch (const std::exception&) {
-            }
+            if (const auto count = whole_number((*it)[group].str())) best = count;
             break;
         }
     }
@@ -236,10 +235,7 @@ CommandSummary command(const Activity& activity) {
     static const rx::regex exit_line(R"(^exit (-?\d+)\n?)");
     rx::smatch match;
     if (rx::regex_search(output, match, exit_line)) {
-        try {
-            summary.exit_code = std::stoi(match[1].str());
-        } catch (const std::exception&) {
-        }
+        summary.exit_code = whole_number(match[1].str());
         output = match.suffix().str();
     }
     summary.output = output;
@@ -259,15 +255,18 @@ CommandSummary command(const Activity& activity) {
         std::optional<int> total;
         int bad = 0;
         for (const std::string& line : lines) {
-            if (rx::regex_search(line, match, ran)) total = std::stoi(match[1].str());
+            if (rx::regex_search(line, match, ran)) total = whole_number(match[1].str());
             else if (rx::regex_search(line, match, broken)) {
                 bad = 0;
                 const std::string inside = match[1].str();
-                for (auto it = rx::sregex_iterator(inside.begin(), inside.end(), part); it != rx::sregex_iterator(); ++it) bad += std::stoi((*it)[2].str());
+                for (auto it = rx::sregex_iterator(inside.begin(), inside.end(), part); it != rx::sregex_iterator(); ++it) {
+                    const int count = whole_number((*it)[2].str()).value_or(0);
+                    bad += std::min(count, std::numeric_limits<int>::max() - bad);
+                }
             }
         }
         if (total) {
-            summary.passed = *total - bad;
+            summary.passed = std::max(0, *total - bad);
             if (!summary.failed && bad > 0) summary.failed = bad;
         }
     }

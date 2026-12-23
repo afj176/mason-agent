@@ -78,6 +78,25 @@ final class RichBlocksTests: XCTestCase {
         XCTAssertEqual(down.widest, 2)
     }
 
+    /// The ways models write arrows: also without spaces, and between names with a hyphen or in any script.
+    func testArrowsWithAndWithoutSpaces() {
+        // A line, its boxes and its arrows.
+        let forms = [
+            "A-->B; A,B; A>B", "A-->B-->C; A,B,C; A>B,B>C", "A---B; A,B; A>B", "A-.->B; A,B; A>B", "A==>B; A,B; A>B",
+            "A-->|yes|B; A,B; A>B:yes", "A[x]-->B(y); A,B; A>B", "A & B-->C; A,B,C; A>C,B>C",
+            "a-b-->c-1; a-b,c-1; a-b>c-1", "a-b --> c.d; a-b,c.d; a-b>c.d", "始め-->終わり; 始め,終わり; 始め>終わり",
+            "A -- yes --> B; A,B; A>B:yes", "A -. no .-> B; A,B; A>B:no", "A == so ==> B; A,B; A>B:so",
+        ]
+        for form in forms {
+            let parts = form.components(separatedBy: "; "), line = parts[0]
+            guard case .flowchart(let chart) = Diagram.parse("flowchart TD\n" + line) else { XCTFail(line); continue }
+            XCTAssertEqual(chart.nodes.map(\.id).joined(separator: ","), parts[1], line)
+            let arrows = chart.edges.map { $0.label.isEmpty ? "\($0.from)>\($0.to)" : "\($0.from)>\($0.to):\($0.label)" }
+            XCTAssertEqual(arrows.joined(separator: ","), parts[2], line)
+            XCTAssertEqual(chart.edges.first?.dashed, line.contains(".-"), line)
+        }
+    }
+
     func testASequenceDiagramAndUnsupportedKinds() {
         let source = """
             sequenceDiagram

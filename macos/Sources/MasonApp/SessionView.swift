@@ -145,7 +145,7 @@ struct MarkdownBlockView: View, Equatable {
                 switch block.shown {
                 case .chart(let spec): ChartCard(spec: spec, source: block.text)
                 case .diagram(let diagram): DiagramCard(diagram: diagram, source: block.text)
-                case .notDrawn: CodeCard(block: block, note: RichBlocks.notDrawn)
+                case .notDrawn: CodeCard(block: block, note: block.undrawn)
                 default: CodeCard(block: block, lineBefore: lineBefore)
                 }
             }

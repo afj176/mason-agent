@@ -547,8 +547,8 @@ button.table-sort { min-height: 0; padding: 0; font-size: 12px; font-weight: 600
 .block-footer { min-height: 30px; padding: 0 12px; border-top: 1px solid alpha(@view_fg_color, 0.05); }
 .block-footer-text { font-size: 12px; color: @mason_muted; }
 .block-footer button { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }
-.block-problem { font-size: 12px; color: @error_color; padding: 8px 12px 0 12px; }
 .block-note { font-size: 12px; color: @mason_muted; padding: 8px 12px 0 12px; }
+.code-body + .block-note { padding: 0 12px 10px 12px; }
 .block-drawing { padding: 10px 12px; }
 .block-picture { padding: 10px 12px; }
 .code-body { padding: 10px 12px; }

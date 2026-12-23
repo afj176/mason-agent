@@ -607,11 +607,17 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
 namespace tables {
 
 namespace {
+/// A row's cells. A bar that belongs to a cell is written "\|", as table_markdown writes it.
 std::optional<std::vector<std::string>> cells(const std::string& line) {
     const std::string trimmed = trim(line);
     if (trimmed.size() < 2 || trimmed.front() != '|' || trimmed.back() != '|') return std::nullopt;
-    std::vector<std::string> found;
-    for (const std::string& cell : split(trimmed.substr(1, trimmed.size() - 2), '|')) found.push_back(trim(cell));
+    std::vector<std::string> found(1);
+    for (size_t at = 1; at + 1 < trimmed.size(); at++) {
+        if (trimmed[at] == '\\' && trimmed[at + 1] == '|') found.back() += trimmed[++at];
+        else if (trimmed[at] == '|') found.emplace_back();
+        else found.back() += trimmed[at];
+    }
+    for (std::string& cell : found) cell = trim(cell);
     return found;
 }
 }  // namespace
@@ -673,10 +679,11 @@ std::vector<TableData> scan(const std::string& text, std::vector<bool>* taken) {
         TableData table;
         table.headers = *headers;
         size_t next = index + 2;
-        while (next < lines.size() && table.rows.size() < 2000) {
-            const auto row = cells(lines[next]);
-            if (!row || row->size() != headers->size()) break;
-            table.rows.push_back(*row);
+        while (next < lines.size() && table.rows.size() < kMostRows) {
+            auto row = cells(lines[next]);
+            if (!row || row->size() > headers->size()) break;
+            row->resize(headers->size());  // the cells a short row leaves out are empty
+            table.rows.push_back(std::move(*row));
             next++;
         }
         if (!table.rows.empty()) {

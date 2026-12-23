@@ -71,6 +71,15 @@ void mark_showing(Gtk::Box& header) {
     });
 }
 
+/// Runs when the main loop is next free, unless the widget has gone by then. What waits goes with the widget, and the
+/// work may take the widget away itself, so a copy of it runs.
+void soon(Gtk::Widget& widget, const std::function<void()>& work) {
+    Glib::signal_idle().connect_once(sigc::track_obj([work] {
+        const std::function<void()> own = work;
+        own();
+    }, widget));
+}
+
 void open_item(const PreviewItem& item) {
     if (rich_host().open) Glib::signal_idle().connect_once([item] { rich_host().open(item); });
 }
@@ -116,6 +125,25 @@ Gtk::Widget* code_body(const std::string& code, const std::string& language) {
     scroll->set_child(*label);
     scroll->add_css_class("code-body");
     return scroll;
+}
+
+/// What stands in the place of a block that can't be drawn: its source, and the line that says so.
+void add_source(Gtk::Box& box, const std::string& source, const std::string& language) {
+    box.append(*code_body(source, language));
+    auto* note = words(visuals::undrawn_note(language, source), "block-note");
+    note->set_wrap(true);
+    box.append(*note);
+}
+
+/// Fills a card with a block that can't be drawn; also when that shows only while it is painted.
+void fill_undrawn(Gtk::Box& card, const std::string& label, const std::string& source, const std::string& language) {
+    clear(card);
+    auto* header = block_header(label);
+    auto* copy = header_word("Copy", "Copy the source");
+    copy->signal_clicked().connect([copy, source] { copy_text(*copy, source); });
+    header->append(*copy);
+    card.append(*header);
+    add_source(card, source, language);
 }
 
 /// One cell's words with their inline Markdown drawn (bold, italic, code, links). A text cell wraps, at most about
@@ -214,12 +242,7 @@ Glib::RefPtr<Gdk::Texture> texture_of(const visuals::Drawing& drawing) {
         bytes.append(reinterpret_cast<const char*>(data), length);
         return CAIRO_STATUS_SUCCESS;
     });
-    auto data = Glib::Bytes::create(bytes.data(), bytes.size());
-    try {
-        return Gdk::Texture::create_from_bytes(data);
-    } catch (const Glib::Error&) {
-        return {};
-    }
+    return Gdk::Texture::create_from_bytes(Glib::Bytes::create(bytes.data(), bytes.size()));
 }
 
 }  // namespace
@@ -334,31 +357,35 @@ void paint(const Cairo::RefPtr<Cairo::Context>& cr, const visuals::Drawing& draw
     }
 }
 
-Gtk::Widget* drawing_view(const visuals::Drawing& drawing, std::function<visuals::Drawing(double, double)> layout, int height) {
+Gtk::Widget* drawing_view(const visuals::Drawing& drawing, std::function<void()> failed, std::function<visuals::Drawing(double, double)> layout, int height) {
     auto* area = Gtk::make_managed<Gtk::DrawingArea>();
     auto shown = std::make_shared<visuals::Drawing>(drawing);
     const int natural_height = height > 0 ? height : static_cast<int>(std::ceil(drawing.height));
     area->set_content_height(natural_height);
     area->set_hexpand(true);
     gtk_accessible_update_property(GTK_ACCESSIBLE(area->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, drawing.description.c_str(), -1);
-    area->set_draw_func([shown, layout, height](const Cairo::RefPtr<Cairo::Context>& cr, int width, int area_height) {
-        if (layout) {
-            *shown = layout(width, area_height);
+    area->set_draw_func([area, shown, layout, failed](const Cairo::RefPtr<Cairo::Context>& cr, int width, int area_height) {
+        // GTK's own code calls this: an error that left here would end the app.
+        try {
+            if (layout) {
+                *shown = layout(width, area_height);
+                paint(cr, *shown);
+                return;
+            }
+            // A diagram keeps its own size; a wide one is scaled down to the width, and a narrow one is centred.
+            const double scale = shown->width > width ? std::max(0.4, width / std::max(1.0, shown->width)) : 1.0;
+            cr->translate(std::max(0.0, (width - shown->width * scale) / 2), 0);
+            cr->scale(scale, scale);
             paint(cr, *shown);
-            return;
+        } catch (const std::exception&) {
+            soon(*area, failed);
         }
-        // A diagram keeps its own size; a wide one is scaled down to the width, and a narrow one is centred.
-        const double scale = shown->width > width ? std::max(0.4, width / std::max(1.0, shown->width)) : 1.0;
-        cr->translate(std::max(0.0, (width - shown->width * scale) / 2), 0);
-        cr->scale(scale, scale);
-        paint(cr, *shown);
-        (void)height;
     });
     if (!layout) {
         area->signal_resize().connect([area, shown, natural_height](int width, int) {
             const double scale = shown->width > width ? std::max(0.4, width / std::max(1.0, shown->width)) : 1.0;
             const int wanted = static_cast<int>(std::ceil(natural_height * scale));
-            if (wanted != area->get_content_height()) Glib::signal_idle().connect_once([area, wanted] { area->set_content_height(wanted); });
+            if (wanted != area->get_content_height()) soon(*area, [area, wanted] { area->set_content_height(wanted); });
         });
     }
     return area;
@@ -367,7 +394,11 @@ Gtk::Widget* drawing_view(const visuals::Drawing& drawing, std::function<visuals
 void copy_text(Gtk::Widget& from, const std::string& text) { from.get_clipboard()->set_text(text); }
 
 void copy_image(Gtk::Widget& from, const visuals::Drawing& drawing) {
-    if (const Glib::RefPtr<Gdk::Texture> texture = texture_of(drawing)) from.get_clipboard()->set_texture(texture);
+    try {
+        if (const Glib::RefPtr<Gdk::Texture> texture = texture_of(drawing)) from.get_clipboard()->set_texture(texture);
+    } catch (const std::exception&) {
+        // No memory for a picture this large: the clipboard keeps what it had.
+    }
 }
 
 void save_drawing(Gtk::Widget& from, const visuals::Drawing& drawing, const std::string& title) {
@@ -492,16 +523,8 @@ Gtk::Widget* table_block(const TableData& table) {
 }
 
 Gtk::Widget* chart_block(const std::string& source) {
-    std::string problem;
-    const std::optional<visuals::Chart> parsed = visuals::parse_chart(source, problem);
-    if (!parsed) {
-        auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
-        auto* note = words("Couldn't draw this chart: " + problem + ".", "block-problem");
-        note->set_wrap(true);
-        box->append(*note);
-        box->append(*code_block("```json\n" + source + "\n```", ""));
-        return box;
-    }
+    const std::optional<visuals::Chart> parsed = visuals::drawable_chart(source);
+    if (!parsed) return undrawn_block("Chart", source, "json");
     const visuals::Chart chart = *parsed;
     const std::string title = chart.title.empty() ? "Chart" : chart.title;
     const PreviewItem item{"chart", title, source};
@@ -520,7 +543,8 @@ Gtk::Widget* chart_block(const std::string& source) {
     header->append(*open);
     card->append(*header);
     if (!is_showing(item)) {
-        auto* view = drawing_view(visuals::draw_chart(chart, 720, 170), [chart](double width, double height) { return visuals::draw_chart(chart, width, height); }, 170);
+        auto* view = drawing_view(visuals::draw_chart(chart, 720, 170), [card, source] { fill_undrawn(*card, "Chart", source, "json"); },
+                                  [chart](double width, double height) { return visuals::draw_chart(chart, width, height); }, 170);
         view->add_css_class("block-drawing");
         card->append(*view);
     }
@@ -529,7 +553,9 @@ Gtk::Widget* chart_block(const std::string& source) {
 }
 
 Gtk::Widget* diagram_block(const std::string& source) {
-    const visuals::Diagram diagram = visuals::parse_mermaid(source);
+    const std::optional<visuals::Drawing> drawn = visuals::drawable_diagram(source);
+    if (!drawn) return undrawn_block("Diagram", source, "mermaid");
+    const visuals::Drawing drawing = *drawn;
     const PreviewItem item{"diagram", "Diagram", source};
     auto* card = block_card(item);
     auto* header = block_header("Diagram");
@@ -543,17 +569,6 @@ Gtk::Widget* diagram_block(const std::string& source) {
     stack->set_vhomogeneous(false);
     stack->set_hhomogeneous(false);
     auto* code = code_body(source, "mermaid");
-    if (diagram.kind.empty() || !diagram.problem.empty()) {
-        show_source->set_active(true);
-        show_source->set_sensitive(false);
-        card->append(*header);
-        auto* note = words(diagram.kind.empty() ? visuals::kNotDrawn : diagram.problem, "block-problem");
-        note->add_css_class("block-note");
-        card->append(*note);
-        card->append(*code);
-        return card;
-    }
-    const visuals::Drawing drawing = visuals::draw_diagram(diagram);
     auto* copy = header_word("Copy image", "Copy a picture of the diagram");
     copy->signal_clicked().connect([copy, drawing] { copy_image(*copy, drawing); });
     auto* open = header_word("Open", "Show the diagram in Preview");
@@ -562,13 +577,19 @@ Gtk::Widget* diagram_block(const std::string& source) {
     header->append(*open);
     card->append(*header);
     if (is_showing(item)) return card;
-    auto* view = drawing_view(drawing);
+    auto* view = drawing_view(drawing, [card, source] { fill_undrawn(*card, "Diagram", source, "mermaid"); });
     view->add_css_class("block-drawing");
     stack->add(*view, "drawing");
     stack->add(*code, "source");
     stack->set_visible_child("drawing");
     show_source->signal_toggled().connect([stack, show_source] { stack->set_visible_child(show_source->get_active() ? "source" : "drawing"); });
     card->append(*stack);
+    return card;
+}
+
+Gtk::Widget* undrawn_block(const std::string& label, const std::string& source, const std::string& language) {
+    auto* card = block_card({});
+    fill_undrawn(*card, label, source, language);
     return card;
 }
 
@@ -606,6 +627,12 @@ bool svg_fence(const std::string& block) {
 }
 
 Gtk::Widget* svg_block(const std::string& source) {
+    Gtk::Widget* sheet = svg_sheet();
+    if (paint_svg(*sheet, source)) return sheet;
+    return undrawn_block("Picture", source, "svg");
+}
+
+Gtk::Widget* svg_sheet() {
     // A white sheet with the frame's border and shadow, so a picture drawn for paper reads in dark mode too.
     auto* sheet = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     sheet->add_css_class("svg-sheet");
@@ -615,17 +642,17 @@ Gtk::Widget* svg_block(const std::string& source) {
     picture->set_halign(Gtk::Align::START);
     picture->set_alternative_text("A picture from the reply");
     sheet->append(*picture);
-    paint_svg(*sheet, source);
     return sheet;
 }
 
-void paint_svg(Gtk::Widget& block, const std::string& source) {
-    auto* picture = dynamic_cast<Gtk::Picture*>(block.get_first_child());
-    if (!picture) return;
+bool paint_svg(Gtk::Widget& sheet, const std::string& source) {
+    auto* picture = dynamic_cast<Gtk::Picture*>(sheet.get_first_child());
+    if (!picture) return false;
     const std::string safe = design::safe_svg(source);
-    if (safe.empty()) return;
+    if (safe.empty()) return false;
     GdkPixbufLoader* loader = gdk_pixbuf_loader_new_with_mime_type("image/svg+xml", nullptr);
-    if (!loader) return;
+    if (!loader) return false;
+    bool painted = false;
     // Fitted inside 560×420, never larger than its own size.
     g_signal_connect(loader, "size-prepared", G_CALLBACK(+[](GdkPixbufLoader* self, int width, int height, gpointer) {
         if (width <= 0 || height <= 0) return;
@@ -642,9 +669,11 @@ void paint_svg(Gtk::Widget& block, const std::string& source) {
             gtk_picture_set_paintable(picture->gobj(), GDK_PAINTABLE(texture));
             picture->set_size_request(gdk_pixbuf_get_width(pixbuf), gdk_pixbuf_get_height(pixbuf));
             g_object_unref(texture);
+            painted = true;
         }
     }
     g_object_unref(loader);
+    return painted;
 }
 
 Gtk::Widget* html_block(const std::string& block, const std::string& line_before) {
@@ -685,6 +714,7 @@ Gtk::Widget* picture_block(const visuals::Picture& picture) {
     if (is_showing(item)) return card;
     auto* shown = Gtk::make_managed<Gtk::Picture>();
     shown->set_filename(file);
+    if (!shown->get_paintable()) return undrawn_block(title, "![" + picture.alt + "](" + picture.source + ")", "markdown");
     shown->set_can_shrink(true);
     shown->set_content_fit(Gtk::ContentFit::CONTAIN);
     shown->set_alternative_text(picture.alt);
@@ -784,11 +814,15 @@ Gtk::Widget* preview_viewer(const PreviewItem& item, const std::string& workspac
         tools->append(*button);
         return button;
     };
+    // The item's source in its place, with the line that says so, when it can't be drawn.
+    const auto undrawn = [body, source = item.source](const std::string& language) {
+        clear(*body);
+        add_source(*body, source, language);
+    };
     if (item.kind == "chart") {
-        std::string problem;
-        const std::optional<visuals::Chart> parsed = visuals::parse_chart(item.source, problem);
+        const std::optional<visuals::Chart> parsed = visuals::drawable_chart(item.source);
         if (!parsed) {
-            body->append(*words("Couldn't draw this chart: " + problem + ".", "block-problem"));
+            undrawn("json");
         } else {
             auto chart = std::make_shared<visuals::Chart>(*parsed);
             auto* kinds = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
@@ -822,7 +856,7 @@ Gtk::Widget* preview_viewer(const PreviewItem& item, const std::string& workspac
                 else if (*mode == "line") copy.kind = original == "area" ? "area" : "line";
                 return copy;
             };
-            *rebuild = [body, mode, chart, shown_chart, buttons, choices] {
+            *rebuild = [body, mode, chart, shown_chart, buttons, choices, undrawn] {
                 for (size_t i = 0; i < buttons->size() && i < choices.size(); i++) (*buttons)[i]->set_active(choices[i].first == *mode);
                 clear(*body);
                 auto* title = words(chart->title.empty() ? "Chart" : chart->title, "preview-title");
@@ -845,18 +879,18 @@ Gtk::Widget* preview_viewer(const PreviewItem& item, const std::string& workspac
                     return;
                 }
                 const visuals::Chart drawn = shown_chart();
-                body->append(*drawing_view(visuals::draw_chart(drawn, 820, 300), [drawn](double width, double height) { return visuals::draw_chart(drawn, width, height); }, 300));
+                body->append(*drawing_view(visuals::draw_chart(drawn, 820, 300), [undrawn] { undrawn("json"); }, [drawn](double width, double height) { return visuals::draw_chart(drawn, width, height); }, 300));
             };
             copy->signal_clicked().connect([copy, shown_chart] { copy_image(*copy, visuals::draw_chart(shown_chart(), 820, 300)); });
             save->signal_clicked().connect([save, shown_chart, chart] { save_drawing(*save, visuals::draw_chart(shown_chart(), 820, 300), chart->title.empty() ? "chart" : chart->title); });
             (*rebuild)();
         }
     } else if (item.kind == "table") {
-        const std::vector<TableData> found = tables::find(item.source);
-        if (found.empty()) {
-            body->append(*words("This table couldn't be read.", "block-problem"));
+        const std::optional<TableData> found = visuals::readable_table(item.source);
+        if (!found) {
+            undrawn("markdown");
         } else {
-            auto table = std::make_shared<TableData>(found.front());
+            auto table = std::make_shared<TableData>(*found);
             auto order = std::make_shared<std::pair<long, bool>>(-1, false);
             gap();
             auto* copy = tool("Copy", "Copy as Markdown (Shift: as CSV)");
@@ -886,32 +920,28 @@ Gtk::Widget* preview_viewer(const PreviewItem& item, const std::string& workspac
             copy->signal_destroy().connect([rebuild] {});
         }
     } else if (item.kind == "diagram") {
-        const visuals::Diagram diagram = visuals::parse_mermaid(item.source);
-        auto* source = Gtk::make_managed<Gtk::ToggleButton>("Show source");
-        source->add_css_class("header-button");
-        source->add_css_class("file-button");
-        source->set_valign(Gtk::Align::CENTER);
-        tools->append(*source);
-        gap();
-        const visuals::Drawing drawing = visuals::draw_diagram(diagram);
-        auto* copy = tool("Copy image", "Copy a picture of the diagram");
-        copy->signal_clicked().connect([copy, drawing] { copy_image(*copy, drawing); });
-        auto* save = tool("Save…", "Save the diagram as PNG or SVG");
-        save->signal_clicked().connect([save, drawing] { save_drawing(*save, drawing, "diagram"); });
-        auto* stack = Gtk::make_managed<Gtk::Stack>();
-        stack->set_vhomogeneous(false);
-        stack->add(*drawing_view(drawing), "drawing");
-        stack->add(*code_body(item.source, "mermaid"), "source");
-        if (diagram.kind.empty()) {
-            stack->set_visible_child("source");
-            source->set_active(true);
-            source->set_sensitive(false);
-            copy->set_sensitive(false);
-            save->set_sensitive(false);
-            body->append(*words(visuals::kNotDrawn, "block-problem"));
+        const std::optional<visuals::Drawing> drawn = visuals::drawable_diagram(item.source);
+        if (!drawn) {
+            undrawn("mermaid");
+        } else {
+            const visuals::Drawing drawing = *drawn;
+            auto* source = Gtk::make_managed<Gtk::ToggleButton>("Show source");
+            source->add_css_class("header-button");
+            source->add_css_class("file-button");
+            source->set_valign(Gtk::Align::CENTER);
+            tools->append(*source);
+            gap();
+            auto* copy = tool("Copy image", "Copy a picture of the diagram");
+            copy->signal_clicked().connect([copy, drawing] { copy_image(*copy, drawing); });
+            auto* save = tool("Save…", "Save the diagram as PNG or SVG");
+            save->signal_clicked().connect([save, drawing] { save_drawing(*save, drawing, "diagram"); });
+            auto* stack = Gtk::make_managed<Gtk::Stack>();
+            stack->set_vhomogeneous(false);
+            stack->add(*drawing_view(drawing, [undrawn] { undrawn("mermaid"); }), "drawing");
+            stack->add(*code_body(item.source, "mermaid"), "source");
+            source->signal_toggled().connect([stack, source] { stack->set_visible_child(source->get_active() ? "source" : "drawing"); });
+            body->append(*stack);
         }
-        source->signal_toggled().connect([stack, source] { stack->set_visible_child(source->get_active() ? "source" : "drawing"); });
-        body->append(*stack);
     } else if (item.kind == "picture") {
         gap();
         auto* picture = Gtk::make_managed<Gtk::Picture>();

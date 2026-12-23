@@ -85,8 +85,8 @@ ListLine list_line(const std::string& line) {
 }  // namespace
 
 Gtk::Widget* table_grid(const std::string& text) {
-    const std::vector<TableData> found = tables::find(text);
-    return found.empty() ? nullptr : table_block(found.front());
+    if (const std::optional<TableData> table = visuals::readable_table(text)) return table_block(*table);
+    return visuals::meant_as_table(text) ? undrawn_block("Table", trim(text), "markdown") : nullptr;
 }
 
 Gtk::Widget* list_widget(const std::string& text) {
@@ -128,7 +128,8 @@ Gtk::Widget* list_widget(const std::string& text) {
     return box;
 }
 
-Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table, const std::string& line_before) {
+namespace {
+Gtk::Widget* drawn_block(const live::Block& block, const TableRenderer& table, const std::string& line_before) {
     if (block.kind == "code") {
         if (!block.closed) {
             Gtk::Widget* root = nullptr;
@@ -169,6 +170,17 @@ Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table, 
     }
     for (const visuals::Picture& picture : pictures) box->append(*picture_block(picture));
     return box;
+}
+}  // namespace
+
+Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table, const std::string& line_before) {
+    try {
+        return drawn_block(block, table, line_before);
+    } catch (const std::exception&) {
+        const std::string language = block.kind == "code" ? visuals::fence_language(block.text) : "";
+        if (block.kind == "code") return undrawn_block(language.empty() ? "Code" : language, fence_body(block.text), language);
+        return undrawn_block(block.kind == "table" ? "Table" : "Text", trim(block.text), "markdown");
+    }
 }
 
 namespace {
@@ -252,7 +264,7 @@ void StreamingText::set_tail(const live::Block* block) {
     tail_text_ = block->text;
     if (kind == "svg") {
         if (!tail_) {
-            tail_ = svg_block("");
+            tail_ = svg_sheet();
             tail_label_ = nullptr;
             box_->append(*tail_);
         }

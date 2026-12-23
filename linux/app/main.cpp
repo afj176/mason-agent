@@ -2,6 +2,7 @@
 #include <adwaita.h>
 #include <clocale>
 #include <gtkmm.h>
+#include <iostream>
 
 #include "controller.hpp"
 #include "design.hpp"
@@ -22,6 +23,15 @@ int main(int argc, char** argv) {
     // It reads its command line (`--open-session FILE --design FRAME`, docs/design/design-tools.md §9.4); a second
     // `mason-agent …` hands its arguments to the one already running.
     auto application = Gtk::Application::create("site.masonagent.MasonAgent", Gio::Application::Flags::HANDLES_COMMAND_LINE);
+    // The last net under every button, timer and drawing. gtkmm ends the program for an error nobody caught there; with
+    // this it is written down, and Mason goes on.
+    Glib::add_exception_handler([] {
+        try {
+            throw;
+        } catch (const std::exception& error) {
+            std::cerr << "Mason went on after an error: " << error.what() << std::endl;
+        }
+    });
     std::unique_ptr<mason::app::Controller> controller;
     std::unique_ptr<mason::app::MainWindow> window;
 

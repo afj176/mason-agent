@@ -18,7 +18,11 @@
 
 namespace mason::app {
 
-std::string escape(const std::string& text) { return Glib::Markup::escape_text(text); }
+std::string escape(const std::string& text) {
+    // GTK reads a text up to its first zero byte: what follows one, the closing tags with it, would be lost.
+    if (text.find('\0') != std::string::npos) return escape(replace_all(text, std::string(1, '\0'), ""));
+    return Glib::Markup::escape_text(text);
+}
 
 /// Binary thousands, as every context size is shown: 5,445 -> "5.3k", 32,768 -> "32k", 131,072 -> "128k".
 std::string compact_tokens(int n) {
@@ -2115,6 +2119,19 @@ void MainWindow::start_a_design() {
     draft_.grab_focus();
 }
 
+/// A turn that can't be laid out: what was asked and what came back, as they were written. The rest of the conversation
+/// is shown as usual (docs/design/review-fixes.md §10).
+static Gtk::Widget* plain_turn(const Turn& turn) {
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
+    box->add_css_class("turn");
+    auto* request = text_label(turn.request);
+    request->add_css_class("request-bubble");
+    request->set_halign(Gtk::Align::END);
+    box->append(*request);
+    if (!trim(turn.answer).empty()) box->append(*undrawn_block("Text", turn.answer, "markdown"));
+    return box;
+}
+
 Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activity>& activities, LiveView* live_view, bool* has_card) {
     const bool live = live_view != nullptr;
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
@@ -2555,7 +2572,12 @@ void MainWindow::refresh_transcript() {
             view.live->on_search_settings([this] { open_settings(); });
             view.live->on_frame_rows([this](const std::string& path) { return design_thumbnail(path); }, [this](const std::string& path) { open_design(path); });
         }
-        view.widget = turn_widget(turn, activities, view.live.get(), &view.has_card);
+        try {
+            view.widget = turn_widget(turn, activities, view.live.get(), &view.has_card);
+        } catch (const std::exception&) {
+            view.live.reset();
+            view.widget = plain_turn(turn);
+        }
         if (view.live) view.live->update(controller_.live);
         if (kept < turn_views_.size() && turn_views_[kept].id == turn.id) {
             turns_.insert_child_after(*view.widget, *turn_views_[kept].widget);

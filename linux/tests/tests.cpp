@@ -7648,7 +7648,7 @@ static void test_rich_replies() {
     const std::vector<Visual> shown = mason::visuals::visuals("Here:\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Sales\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```\n\n| a | b |\n|---|---|\n| x | 1 |\n\nOpen `reports/revenue.html`.\n");
     CHECK(shown.size() == 3 && shown[0].kind == "chart" && shown[0].title == "Sales" && shown[1].kind == "table" && shown[2].kind == "page" && shown[2].source == "reports/revenue.html");
 
-    // The command line: one line per chart or diagram, saved as SVG under .mason/out; bad blocks say why.
+    // The command line: one line per chart or diagram, saved as SVG under .mason/out; one that can't be drawn is its source.
     Sandbox box;
     CHECK(slug("Revenue by month") == "revenue-by-month");
     CHECK(saved_line("Chart", "Revenue by month", ".mason/out/revenue-by-month.svg") == "▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month.svg");
@@ -7664,11 +7664,11 @@ static void test_rich_replies() {
     // A chart with the same title but other numbers is saved beside the first, not over it.
     CHECK(has("▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month-2.svg"));
     CHECK(has("▸ Diagram “Diagram” saved to .mason/out/diagram.svg") && fs::exists(box.project / ".mason" / "out" / "diagram.svg"));
-    CHECK(has("▸ Couldn't draw this chart: it isn't valid JSON"));
+    CHECK(has("┌─ Chart") && has("│ {oops") && has("This block could not be drawn."));
     CHECK(has("Month  Revenue") && has("Jan      4,200"));
     CHECK(has("┌─ src/app.py") && has("│ x = 1") && has("└─"));
     const std::vector<std::string> notes = term::saved_notes(reply, box.project.string());
-    CHECK(notes.size() == 3 && notes[0].rfind("▸ Chart", 0) == 0 && notes[1].rfind("▸ Diagram", 0) == 0);
+    CHECK(notes.size() == 2 && notes[0].rfind("▸ Chart", 0) == 0 && notes[1].rfind("▸ Diagram", 0) == 0);
     // In colour the table has box rules.
     const std::vector<std::string> styled = term::rich("| a | b |\n|---|---|\n| x | 1 |\n", box.project.string(), true);
     CHECK(!styled.empty() && styled[0].rfind("┌", 0) == 0);
@@ -10472,6 +10472,7 @@ static void test_small_model_harness() {
 #include "sandbox_worktree_tests.inc"
 #include "sandbox_question_tests.inc"
 #include "number_text_tests.inc"
+#include "undrawn_block_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10502,6 +10503,7 @@ int main(int argc, char** argv) {
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
         {"numbers in text", test_numbers_in_text},
+        {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

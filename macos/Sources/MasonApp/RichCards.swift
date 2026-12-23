@@ -612,7 +612,8 @@ struct PreviewItemView: View {
 
     /// Its source, as in the reply.
     func notDrawn(_ language: String) -> some View {
-        ScrollView { CodeCard(block: MarkdownBlock(kind: .code, text: item.source, language: language, closed: true), note: RichBlocks.notDrawn).padding(16) }
+        let block = MarkdownBlock(kind: .code, text: item.source, language: language, closed: true)
+        return ScrollView { CodeCard(block: block, note: block.undrawn).padding(16) }
     }
 
     func url(_ source: String) -> URL? {
