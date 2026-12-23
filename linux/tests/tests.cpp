@@ -2847,18 +2847,6 @@ static void test_computer_use_agent() {
     CHECK(std::find(plan.seen_tools[0].begin(), plan.seen_tools[0].end(), "app_act") == plan.seen_tools[0].end());
     CHECK(session.activities.back().result.find("2. left_click: failed — At Plan Mason can look but not act.") != std::string::npos);
 
-    // Another session holding the computer is asked about: Wait or Stop it and continue (§4.5).
-    session.permission = Permission::WorkspaceEdits;
-    session.ask_only = false;
-    write_file_atomic(box.home / "computer-use.lock", json{{"pid", 1}, {"session", "other"}}.dump());
-    ScriptedModel busy;
-    busy.replies = {actions({{{"action", "screenshot"}}}), say("Busy.")};
-    asked.clear();
-    run(busy, "Look", {-1}, &asked);
-    CHECK(asked == (Names{std::string(computer::kBusy)}) && session.activities.back().result == computer::kBusy);
-    std::error_code ignored;
-    fs::remove(box.home / "computer-use.lock", ignored);
-
     // A session saved with an attached window (before computer use) loads without it.
     json saved = json::parse(read_file(box.home / "sessions" / (session.id + ".json")), nullptr, false);
     if (saved.is_object()) {
@@ -10506,11 +10494,15 @@ static void test_small_model_harness() {
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
+    // And as another mason, by the test of Esc.
+    if (const auto ended = maybe_on_screen(argc, argv)) return *ended;
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
         {"computer use: typing and what is in front", test_typing_stops_when_another_app_comes_to_the_front}, {"computer use: keys and what is in front", test_keys_stop_when_another_app_comes_to_the_front}, {"computer use: clicks and what is in front", test_clicks_stop_when_another_app_comes_to_the_front},
         {"computer use: password boxes", test_password_boxes_take_no_keys}, {"computer use: a closed question", test_a_closed_question_leaves_the_other_session_alone},
+        {"computer use: taken over and used again", test_the_computer_is_taken_over_and_used_again}, {"computer use: an app's control", test_an_apps_control_takes_the_computer},
+        {"computer use: two sessions of one Mason", test_two_sessions_of_one_mason}, {"computer use: Esc and two programs", test_escape_goes_with_the_computer},
         {"saved files: a damaged session", test_damaged_session},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
         {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},

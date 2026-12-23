@@ -39,6 +39,7 @@
     <Compile Include="../../src/MasonAgent/ModelInUse.cs" Link="ModelInUse.cs" />
     <Compile Include="../../src/MasonAgent/CodeContinue.cs" Link="CodeContinue.cs" />
     <Compile Include="../../src/MasonAgent/CodeApprovalChoices.cs" Link="CodeApprovalChoices.cs" />
+    <Compile Include="../../src/MasonAgent/TaskbarStatus.cs" Link="TaskbarStatus.cs" />
     <EmbeddedResource Include="../../scripts/ModelAdapters.json" LogicalName="Mason.ModelAdapters.json" />
   </ItemGroup>
 </Project>

@@ -56,6 +56,7 @@ if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunCh
 if(args.Length==2 && args[0]=="--agent-loop-checks"){int count=0;await AgentLoopChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent loop checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-model-checks"){int count=0;await HarnessParityModelChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness parity model checks ran.");return;}
+if(args.Length==2 && args[0]=="--computer-focus-checks"){int count=0;await ComputerUseChecks.Focus(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" computer focus checks passed.");return;}
 if(args.Length==2 && args[0]=="--computer-use-checks"){int count=0;await ComputerUseChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" computer use checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-checks"){int count=0;await DesignChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" design checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-live-checks"){int count=0,failed=0;await DesignLiveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else{failed++;Environment.ExitCode=1;}});Console.WriteLine(count+" design live checks passed"+(failed>0?", "+failed+" failed.":"."));return;}
@@ -364,6 +365,7 @@ try
     TypedTextChecks.Run(root, Check);
     await DesignLiveChecks.Run(root,Check);
     await ComputerUseChecks.Run(root,Check);
+    await ComputerUseChecks.Focus(root,Check);
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
     await OwnGitChecks.Run(root,Check);

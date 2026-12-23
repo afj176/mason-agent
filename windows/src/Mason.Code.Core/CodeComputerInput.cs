@@ -113,6 +113,24 @@ public static class CodeComputerInput
         return [.. segments];
     }
 
+    /// <summary>The text in the pieces it is typed in: up to 32 characters, a Tab or Enter always the last of its piece, since
+    /// what is in front, or which field, can change after one (docs/design/review-fixes.md §23).</summary>
+    public static IEnumerable<string> Pieces(string text)
+    {
+        int begin = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            bool full = i - begin >= 31 && !char.IsHighSurrogate(text[i]);
+            if (!full && text[i] is not ('\t' or '\n')) continue;
+            yield return text[begin..(i + 1)];
+            begin = i + 1;
+        }
+        if (begin < text.Length) yield return text[begin..];
+    }
+
+    /// <summary>Enter, Tab and Esc are how one leaves a password box; any other key would type into it.</summary>
+    public static bool LeavesPasswordBox(ushort[] keys) => keys.Length > 0 && keys[^1] is VkReturn or VkTab or VkEscape;
+
     /// <summary>A chord: every key down in order, then up in reverse, <paramref name="repeat"/> times.</summary>
     public static Segment[] Chord(ushort[] keys, int repeat)
     {

@@ -170,7 +170,14 @@ final class MacDesktop: ComputerDesktop {
         return nil
     }
 
-    func frontApp() -> ComputerApp? { NSWorkspace.shared.frontmostApplication.map { describe($0) } }
+    /// The app that gets the keys. Accessibility answers for this very moment; the workspace hears of a change only while
+    /// the main run loop is running, which it may not be in a terminal.
+    func frontApp() -> ComputerApp? {
+        var pid: pid_t = 0
+        if let focused = element(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute), AXUIElementGetPid(focused, &pid) == .success,
+           let app = NSRunningApplication(processIdentifier: pid) { return describe(app) }
+        return NSWorkspace.shared.frontmostApplication.map { describe($0) }
+    }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
         var value: AnyObject?
@@ -247,10 +254,8 @@ final class MacDesktop: ComputerDesktop {
                 try press(chord, down: false)
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
-        case let .hold(chord, seconds):
-            try press(chord, down: true)
-            try? await Task.sleep(nanoseconds: UInt64(max(0, min(10, seconds)) * 1_000_000_000))
-            try press(chord, down: false)
+        case let .press(chord): try press(chord, down: true)
+        case let .release(chord): try press(chord, down: false)
         case let .type(text):
             try await type(text)
         }
@@ -435,6 +440,11 @@ final class EscapeTap {
     func start() -> Bool {
         let thread = Thread { [self] in
             let callback: CGEventTapCallBack = { _, type, event, info in
+                // The system switches a tap off when it was slow once; Esc must go on working while the strip shows it.
+                if type == .tapDisabledByTimeout, let info {
+                    Unmanaged<EscapeTap>.fromOpaque(info).takeUnretainedValue().listen()
+                    return Unmanaged.passUnretained(event)
+                }
                 if type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53,
                    event.getIntegerValueField(.eventSourceUserData) != MacDesktop.mark, let info {
                     Unmanaged<EscapeTap>.fromOpaque(info).takeUnretainedValue().pressed()
@@ -450,7 +460,7 @@ final class EscapeTap {
             self.loop = CFRunLoopGetCurrent()
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
+            self.listen()
             self.ready.signal()
             CFRunLoopRun()
         }
@@ -459,6 +469,8 @@ final class EscapeTap {
         _ = ready.wait(timeout: .now() + 2)
         return port != nil
     }
+
+    private func listen() { if let port { CGEvent.tapEnable(tap: port, enable: true) } }
 
     func stop() {
         if let port { CGEvent.tapEnable(tap: port, enable: false); CFMachPortInvalidate(port) }

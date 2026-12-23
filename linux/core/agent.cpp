@@ -505,12 +505,14 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
                     request.heading = title;
                     if (computer_run_) request.icon = computer_run_->asking_icon;
                     const bool answered = allowed(request, *computer_session_);
-                    // Esc, Stop or a bare no from an approver that knows nothing of choices is the last choice.
-                    if (*request.chosen < 0) return answered ? 0 : static_cast<int>(choices.size()) - 1;
+                    // Esc, Stop or a bare no from an approver that knows nothing of choices is the last choice. A bare
+                    // yes is the first, but never stops another session: only that answer itself does.
+                    if (*request.chosen < 0) return answered && title != computer::kBusy ? 0 : static_cast<int>(choices.size()) - 1;
                     return *request.chosen;
                 },
                 [this](const std::string& app) { emit_({AgentEvent::Kind::Computer, app, {}}); });
             computer_run_->on_escape = [stop] { if (stop) stop->store(true); };
+            computer_run_->on_status = [this](const std::string& text) { emit_({AgentEvent::Kind::Status, text, {}}); };
         }
         computer_run_->shots_folder = !computer_shots_.empty() ? computer_shots_ : store_.home() / "computer-shots" / session.id;
         computer::Run& run = *computer_run_;
@@ -539,7 +541,7 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
             step = "Read the controls of " + app;
             state = "completed";
         } else {
-            said = run.act(arguments, plan, step);
+            said = run.act(arguments, plan, step, cancel);
             app = run.using_app();
             state = "completed";
         }

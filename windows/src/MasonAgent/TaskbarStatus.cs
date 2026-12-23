@@ -5,25 +5,38 @@ namespace Mason;
 /// <summary>
 /// Shows run progress on Mason's taskbar button and flashes it when something needs the user while the window is in
 /// the background: an approval (paused, amber), a failure (error, red) or a finished run.
+/// The taskbar is a nicety: with Explorer closed or starting again, a run goes on without it (docs/design/review-fixes.md §25).
 /// </summary>
 public static class TaskbarStatus
 {
     public enum Kind { None, Working, NeedsYou, Failed }
-    static ITaskbarList3? taskbar;
+    /// <summary>What Mason asks of Explorer's taskbar; the checks put their own in its place.</summary>
+    internal interface ITaskbar { void State(IntPtr window, int flags); void Full(IntPtr window); }
+    internal static Func<ITaskbar?> Connect = Explorer.Find;
+    static ITaskbar? taskbar;
     static Kind last = Kind.None;
 
     public static void Show(IntPtr window, Kind kind)
     {
         if (window == IntPtr.Zero || kind == last) return;
         var previous = last; last = kind;
+        Draw(window, kind);
+        if (kind is Kind.NeedsYou or Kind.Failed || kind == Kind.None && previous == Kind.Working) Flash(window);
+    }
+
+    /// <summary>Explorer has made its taskbar, or Mason's button on it, anew: the button gets its state again.</summary>
+    public static void Redraw(IntPtr window) { taskbar = null; if (window != IntPtr.Zero && last != Kind.None) Draw(window, last); }
+
+    static void Draw(IntPtr window, Kind kind)
+    {
         try
         {
-            taskbar ??= Create();
-            taskbar?.SetProgressState(window, kind switch { Kind.Working => 0x1, Kind.NeedsYou => 0x8, Kind.Failed => 0x4, _ => 0x0 });
-            if (kind is Kind.NeedsYou or Kind.Failed) { taskbar?.SetProgressValue(window, 100, 100); Flash(window); }
-            else if (kind == Kind.None && previous == Kind.Working) Flash(window);
+            taskbar ??= Connect();
+            taskbar?.State(window, kind switch { Kind.Working => 0x1, Kind.NeedsYou => 0x8, Kind.Failed => 0x4, _ => 0x0 });
+            if (kind is Kind.NeedsYou or Kind.Failed) taskbar?.Full(window);
         }
-        catch (COMException) { taskbar = null; }
+        // Without a taskbar the kind of failure depends on what is missing, so no list of them would be complete.
+        catch (Exception) { taskbar = null; }
     }
 
     /// <summary>Flashes the taskbar button until Mason is brought forward; does nothing when it already is.</summary>
@@ -34,13 +47,18 @@ public static class TaskbarStatus
         FlashWindowEx(ref info);
     }
 
-    static ITaskbarList3? Create()
+    sealed class Explorer(ITaskbarList3 list) : ITaskbar
     {
-        var type = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
-        if (type == null) return null;
-        var list = (ITaskbarList3)Activator.CreateInstance(type)!;
-        list.HrInit();
-        return list;
+        public static ITaskbar? Find()
+        {
+            var type = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
+            if (type == null) return null;
+            var list = (ITaskbarList3)Activator.CreateInstance(type)!;
+            list.HrInit();
+            return new Explorer(list);
+        }
+        public void State(IntPtr window, int flags) => list.SetProgressState(window, flags);
+        public void Full(IntPtr window) => list.SetProgressValue(window, 100, 100);
     }
 
     [StructLayout(LayoutKind.Sequential)] struct FlashInfo { public uint Size; public IntPtr Window; public uint Flags; public uint Count; public uint Timeout; }

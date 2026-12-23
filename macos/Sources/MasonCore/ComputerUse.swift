@@ -198,6 +198,10 @@ public enum ComputerWords {
     public static let masonItself = "Mason can't use its own window."
     public static func changed(_ x: Int, _ y: Int) -> String { "The screen changed under (\(x), \(y)). Take a new screenshot." }
     public static func outside(_ x: Int, _ y: Int) -> String { "(\(x), \(y)) is outside the screenshot." }
+    /// "Outlook is in front now, not Paint. Take a new screenshot."
+    public static func inFrontInstead(_ app: String, _ now: String?) -> String { (now.map { "\($0) is in front now, not \(app)." } ?? "\(app) is no longer in front.") + " Take a new screenshot." }
+    /// " Mason stopped after 32 of 300 characters.", or nothing when it had not begun.
+    public static func stoppedAfter(_ done: Int, _ all: Int, _ what: String) -> String { done == 0 ? "" : " Mason stopped after \(done) of \(all) \(what)." }
     public static let stopped = "Stopped: the user pressed Esc."
     public static let busy = "Another session is using the computer."
 
@@ -357,6 +361,17 @@ public enum ComputerActions {
     public static let limit = 16
     public static let typeLimit = 4000
 
+    /// The text in the pieces it is typed in: a few characters each, a Tab or Enter always the last of its piece, since
+    /// what is in front, or which field, can change after one (docs/design/review-fixes.md §23).
+    static func pieces(_ text: String) -> [String] {
+        var pieces: [String] = [], piece = ""
+        for character in text {
+            piece.append(character)
+            if piece.count == 16 || character == "\t" || character == "\n" { pieces.append(piece); piece = "" }
+        }
+        return piece.isEmpty ? pieces : pieces + [piece]
+    }
+
     /// Reads the `actions` of a computer call, strictly: unknown actions or fields, missing fields and values out of
     /// range are refused before anything is done. At Plan only looking is allowed.
     public static func parse(_ arguments: [String: Any], plan: Bool) throws -> [ComputerAction] {
@@ -511,6 +526,9 @@ public struct KeyChord: Equatable {
         if last.count == 1 { return KeyChord(modifiers: modifiers, key: last.lowercased()) }
         throw MasonError("\(last) is not a key name. Use names such as Return, Tab, Escape, BackSpace, Delete, Up, F5, or one character.")
     }
+
+    /// Enter, Tab and Esc are how one leaves a password box; any other key would type into it.
+    var leavesPasswordBox: Bool { ["Return", "KP_Enter", "Tab", "Escape"].contains(key) }
 
     /// "Ctrl+S", "Cmd+Shift+T", "Return".
     public var shown: String {
@@ -830,7 +848,9 @@ public enum ComputerInput: Equatable {
     /// dx and dy in wheel notches; up and left are positive.
     case scroll(x: Double, y: Double, dx: Int, dy: Int)
     case key(KeyChord, repeatCount: Int)
-    case hold(KeyChord, seconds: Double)
+    /// A held key: down until its release.
+    case press(KeyChord)
+    case release(KeyChord)
     case type(String)
 }
 

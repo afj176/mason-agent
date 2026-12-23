@@ -126,18 +126,19 @@ public sealed partial class CodeEngine
     async Task TakeComputer(CodeSession session, CodeComputer.State state, CancellationToken ct)
     {
         var root = store.SettingsRoot;
-        if (state.Locked && !CodeComputerLock.Holds(root, session.Id)) { state.Locked = false; throw new InvalidOperationException(CodeComputerText.Busy); }
+        // Another session may have taken it over since the last call, and may be done with it again.
+        if (state.Locked) state.Locked = CodeComputerLock.Holds(root, session.Id);
         if (!state.Locked)
         {
             if (!CodeComputerLock.TryTake(root, session.Id))
             {
                 if (Unattended) throw new InvalidOperationException(CodeComputerText.Busy);
                 var ask = new CodeApproval(CodeComputer.Tool, CodeComputerText.BusyTitle, "Wait until it finishes, or stop it and continue here.")
-                    { Title = CodeComputerText.BusyTitle, Choices = [CodeComputerText.Wait, CodeComputerText.TakeOver], Subject = "computer lock" };
+                    { Title = CodeComputerText.BusyTitle, Choices = [CodeComputerText.TakeOver, CodeComputerText.Wait], Subject = "computer lock" };
                 session.State = "Awaiting review"; session.Detail = "Review required · computer"; store.Save(session); Changed();
                 bool answer = await AskUser(ask, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
-                int pick = ask.Chosen >= 0 ? ask.Chosen : answer ? 0 : 1;
-                if (pick == 1) CodeComputerLock.TryTake(root, session.Id, force: true);
+                // Only the button that says so stops the other session; Esc and closing the question are the last answer, Wait.
+                if (answer && ask.Chosen == 0) CodeComputerLock.TryTake(root, session.Id, force: true);
                 else
                 {
                     session.Detail = "Waiting for the computer"; Changed();
@@ -274,18 +275,13 @@ public sealed partial class CodeEngine
                             var focused = host.FocusedApp() ?? throw new StepFailure("No app has the focus. Click in an allowed app first.");
                             app = focused.Name;
                             Check(session, settings, focused, act);
-                            if (act.Action == "type" && await host.FocusedElement(running.Token) is { Password: true }) throw new StepFailure(CodeComputerText.Password);
+                            bool types = keys == null || !CodeComputerInput.LeavesPasswordBox(keys);
+                            if (types && await host.FocusedElement(running.Token) is { Password: true }) throw new StepFailure(CodeComputerText.Password);
                             Using(session, state, focused.Name);
-                            bool sent;
-                            if (act.Action == "type") sent = host.Send(CodeComputerInput.Type(text), running.Token);
-                            else if (act.Action == "key") sent = host.Send(CodeComputerInput.Chord(keys!, act.Repeat ?? 1), running.Token);
-                            else
-                            {
-                                sent = host.Send([new(CodeComputerInput.Hold(keys!, false))], running.Token);
-                                try { await Task.Delay(TimeSpan.FromSeconds(act.Duration ?? 1), running.Token); }
-                                finally { host.Send([new(CodeComputerInput.Hold(keys!, true))], CancellationToken.None); }
-                            }
-                            if (!sent) throw new StepFailure(CodeComputerText.Elevated(focused.Name));
+                            var input = new ComputerInput(host, store.SettingsRoot, session.Id, state, focused, running.Token);
+                            if (keys == null) await input.Type(text);
+                            else if (act.Action == "key") input.Press(keys, act.Repeat ?? 1);
+                            else await input.Hold(keys, TimeSpan.FromSeconds(act.Duration ?? 1));
                             break;
                         }
                         default:
@@ -305,11 +301,15 @@ public sealed partial class CodeEngine
                             var target = host.AppAt(sx, sy) ?? throw new StepFailure("Nothing is at (" + first[0] + ", " + first[1] + ").");
                             app = target.Name;
                             Check(session, settings, target, act);
+                            CodeComputerTarget? landing = null;
                             if (point != null && act.StartCoordinate != null)
                             {
                                 var (ex, ey) = frame.ToScreen(point[0], point[1]);
-                                if (host.AppAt(ex, ey) is { } end && end.Id != target.Id) Check(session, settings, end, act);
+                                landing = host.AppAt(ex, ey);
+                                if (landing != null && landing.Id != target.Id) Check(session, settings, landing, act);
                             }
+                            // What a click lands on is read first, which can take seconds; then the screen is compared.
+                            if (CodeComputer.Clicks.Contains(act.Action) && await host.ElementAt(sx, sy, running.Token) is { Name.Length: > 0 } element) control = element.Name;
                             // §4.4: the screen must still look as the model saw it around the point.
                             if (CodeComputer.Clicks.Contains(act.Action) || act.Action is "left_click_drag" or "scroll" or "left_mouse_down")
                             {
@@ -318,10 +318,9 @@ public sealed partial class CodeEngine
                                 if (CodeComputerImage.PatchDifference(frame.Pixels, now, frame.Width, frame.Height, first[0], first[1]) > CodeComputerImage.ChangedAbove)
                                     throw new StepFailure(CodeComputerText.Changed(first[0], first[1]));
                             }
-                            if (CodeComputer.Clicks.Contains(act.Action) && await host.ElementAt(sx, sy, running.Token) is { Name.Length: > 0 } element) control = element.Name;
                             Using(session, state, target.Name);
                             var screen = host.Screen();
-                            IReadOnlyList<CodeComputerInput.Segment> input = act.Action switch
+                            IReadOnlyList<CodeComputerInput.Segment> segments = act.Action switch
                             {
                                 "left_click" => CodeComputerInput.Click(sx, sy, "left", 1, modifiers, screen),
                                 "right_click" => CodeComputerInput.Click(sx, sy, "right", 1, modifiers, screen),
@@ -333,7 +332,9 @@ public sealed partial class CodeEngine
                                 "left_click_drag" => Drag(frame, first, point!, screen),
                                 _ => CodeComputerInput.Button(act.Coordinate != null ? sx : null, act.Coordinate != null ? sy : null, act.Action == "left_mouse_down", screen),
                             };
-                            if (!host.Send(input, running.Token)) throw new StepFailure(CodeComputerText.Elevated(target.Name));
+                            var pointer = new ComputerInput(host, store.SettingsRoot, session.Id, state, target, running.Token);
+                            if (act.Action == "left_click_drag") pointer.Drag((sx, sy), frame.ToScreen(point![0], point[1]), landing, segments);
+                            else pointer.Point(sx, sy, segments);
                             if (act.Action is "left_click_drag" or "left_mouse_down" or "left_mouse_up") at = null;
                             break;
                         }

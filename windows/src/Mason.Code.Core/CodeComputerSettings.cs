@@ -191,6 +191,10 @@ public static class CodeComputerText
     public const string Itself = "Mason can't use its own window.";
     public static string Changed(int x, int y) => $"The screen changed under ({x}, {y}). Take a new screenshot.";
     public static string Outside(int x, int y) => $"({x}, {y}) is outside the screenshot.";
+    /// <summary>"Outlook is in front now, not Paint. Take a new screenshot."</summary>
+    public static string InFrontInstead(string app, string? now) => (now == null ? app + " is no longer in front." : now + " is in front now, not " + app + ".") + " Take a new screenshot.";
+    /// <summary>" Mason stopped after 32 of 300 characters.", or nothing when it had not begun.</summary>
+    public static string StoppedAfter(int done, int all, string what) => done == 0 ? "" : $" Mason stopped after {done} of {all} {what}.";
     public const string Stopped = "Stopped: the user pressed Esc.";
     public const string Busy = "Another session is using the computer.";
     public const string NotRun = "not run (an earlier action failed)";

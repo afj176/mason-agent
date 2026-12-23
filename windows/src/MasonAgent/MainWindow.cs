@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
     readonly InfoBar feedback = new() { IsOpen = false, IsClosable = true };
     readonly Dictionary<string, FrameworkElement> pages = [];
     bool dialogOpen;
+    readonly WindowMessages windowMessages;
     AppPreferences preferences = new();
 
     /// <summary>Body text on the Windows type ramp. Requested sizes snap to Caption 12, Body 14, Body Strong, Body Large 18,
@@ -50,6 +51,7 @@ public sealed partial class MainWindow : Window
         // Every animation checks the Windows animation setting and this app preference (MainWindow.Chrome.cs, Fluent.cs).
         Fluent.ReducedMotion = () => preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement();
+        windowMessages = new WindowMessages(WinRT.Interop.WindowNative.GetWindowHandle(this));
         WatchComputerUse(); extraCaptures.Add(("settings-computer-use", OpenComputerSettings));
 
         // docs/design/thread-first.md §1: a 40 px title bar, then the sidebar beside the page in the centre.

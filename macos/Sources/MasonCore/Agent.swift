@@ -905,6 +905,7 @@ public final class Agent {
             withInbox { waitedForUser = 0; waitingSince = nil }
             let turn = Task { [self] () -> Session in var working = start; await self.runTurn(&working, request: text); return working }
             withInbox { activeTurn = turn }
+            if computerRun.escape.pressed { turn.cancel() }
             // A time limit, when the user set one. Time waiting for the user does not count; when the rest runs out,
             // the request stops as the user's stop would, and says why.
             let timer = Task { [self] in
@@ -921,7 +922,7 @@ public final class Agent {
             }
             session = await withTaskCancellationHandler { await turn.value } onCancel: { turn.cancel() }
             timer.cancel()
-            let stopping = Task.isCancelled, state = session.state, waiting = Agent.nextFollowUp(session)
+            let stopping = Task.isCancelled || computerRun.escape.pressed, state = session.state, waiting = Agent.nextFollowUp(session)
             let (arrived, next, continuing): ([FollowUp], FollowUp?, Bool) = withInbox {
                 activeTurn = nil
                 let arrived = inbox; inbox = []
@@ -952,6 +953,9 @@ public final class Agent {
             emit(.status(next?.steer == true ? "Steering" : "Starting the queued message"))
         }
     }
+
+    /// Ends the turn that runs now, from any thread: Esc while Mason uses an app.
+    func stopTurn() { withInbox { activeTurn }?.cancel() }
 
     /// Everything about follow-ups is read and changed under one lock.
     private func withInbox<T>(_ body: () -> T) -> T {
