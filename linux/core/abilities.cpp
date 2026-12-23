@@ -334,8 +334,7 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
     } catch (const std::exception&) {
         return declared;
     }
-    std::vector<std::string> headers;
-    if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+    const std::vector<std::string> headers = key_headers(base, endpoint.key);
     try {
         const HttpResponse props = http_get(base + "props", headers, 3);
         const json object = props.status == 200 ? json::parse(props.body, nullptr, false) : json();

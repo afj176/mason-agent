@@ -97,9 +97,7 @@ Defaults defaults(const ModelEndpoint& endpoint, const std::string& path, const 
     Defaults found;
     std::string file = path;
     try {
-        std::vector<std::string> headers;
-        if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
-        const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", headers, 3, cancel);
+        const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", key_headers(endpoint.url, endpoint.key), 3, cancel);
         const json props = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
         found.server = parse_props(props);
         // The path another computer names means nothing here.

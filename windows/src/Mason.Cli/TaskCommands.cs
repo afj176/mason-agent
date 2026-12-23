@@ -4,11 +4,13 @@ using Mason.Code;
 internal static class TaskCommands
 {
     /// <summary>Whether the model server answers at all (B7): a short GET of its model list.</summary>
-    static async Task<bool> Answers(string endpoint,CancellationToken ct)
+    static async Task<bool> Answers(string endpoint,string key,CancellationToken ct)
     {
         try{
             using var http=new HttpClient(new SocketsHttpHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(3)};
-            using var reply=await http.GetAsync(new Uri(LocalAiClient.ValidateEndpoint(endpoint),"v1/models"),ct);
+            using var question=new HttpRequestMessage(HttpMethod.Get,new Uri(LocalAiClient.ValidateEndpoint(endpoint),"v1/models"));
+            if(RemoteModelServers.KeyFor(question.RequestUri!,key) is {Length:>0} sent)question.Headers.Authorization=new("Bearer",sent);
+            using var reply=await http.SendAsync(question,ct);
             return (int)reply.StatusCode<500;
         }catch(Exception e) when(e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested){return false;}
     }
@@ -65,22 +67,19 @@ internal static class TaskCommands
             using var store=new CodeStore(tasks.Journal(task),home);
             // B3: the run is a session titled "Background: …", listed under its project and compared with where it started.
             var session=worker.Begin(store,spec);
-            CodeLocalModel Connect(TaskModelConnection binding)
+            string KeyOf(TaskModelConnection binding)
             {
-                string key="";
-                if(binding.ProtectedKey.Length!=0)
-                {
-                    if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
-                    byte[] bytes=System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(binding.ProtectedKey),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
-                    try{key=System.Text.Encoding.UTF8.GetString(bytes);}finally{System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);}
-                }
-                return new(new AiEndpointProfile{Endpoint=LocalAiClient.ValidateEndpoint(binding.Endpoint).AbsoluteUri,Model=binding.Model,ManagedCapability=AiCapability.Chat},key,options?.Reasoning??"default",_=>{});
+                if(binding.ProtectedKey.Length==0)return "";
+                if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+                byte[] bytes=System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(binding.ProtectedKey),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
+                try{return System.Text.Encoding.UTF8.GetString(bytes);}finally{System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);}
             }
-            var model=Connect(main);
+            string key=KeyOf(main);
+            var model=new CodeLocalModel(new AiEndpointProfile{Endpoint=LocalAiClient.ValidateEndpoint(main.Endpoint).AbsoluteUri,Model=main.Model,ManagedCapability=AiCapability.Chat},key,options?.Reasoning??"default",_=>{});
             // B7: a model that is not answering may be starting or in use: wait for it, never start or stop one.
-            if(!await Answers(main.Endpoint,stop.Token)){
+            if(!await Answers(main.Endpoint,key,stop.Token)){
                 worker.WaitingFor(spec.Model);
-                while(!await Answers(main.Endpoint,stop.Token))await Task.Delay(3000,stop.Token);
+                while(!await Answers(main.Endpoint,key,stop.Token))await Task.Delay(3000,stop.Token);
                 worker.WaitingFor(null);
             }
             var working=new SessionModel(model,home,background:true,waitingForGpu:worker.GpuWaiting);

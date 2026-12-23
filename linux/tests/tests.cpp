@@ -10536,6 +10536,7 @@ int main(int argc, char** argv) {
         {"downloads that break", test_downloads_that_break},
         {"saved prompts", test_saved_prompts},
         {"replaced llama.cpp builds", test_replaced_builds},
+        {"model server keys", test_server_keys},
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},

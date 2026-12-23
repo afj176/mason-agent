@@ -179,6 +179,9 @@ void remove_remote_server(const fs::path& home, const std::string& url);
 bool may_connect(const std::string& url);
 /// Whether a URL is a server on another computer.
 bool is_remote_url(const std::string& url);
+/// The header with a model server's key, which goes with every request to it; nothing when it has none. A server on another
+/// computer gets only the key added with it. No request follows a redirect, so a key reaches no other server.
+std::vector<std::string> key_headers(const std::string& url, const std::string& key);
 /// /remote [add URL [KEY] | remove URL]: what to print.
 std::string remote_command(const std::string& arguments, const fs::path& home);
 

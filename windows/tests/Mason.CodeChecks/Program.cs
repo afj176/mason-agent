@@ -39,6 +39,9 @@ if(args.Length==2 && args[0]=="--mcp-server-checks"){int count=0;await McpServer
 if(args.Length==2 && args[0]=="--trust-checks"){int count=0;await TrustChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" trust checks passed.");return;}
 if(args.Length==2 && args[0]=="--model-timeout-checks"){int count=0;await ModelTimeoutChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model time limit checks passed.");return;}
 if(args.Length==2 && args[0]=="--download-break-checks"){int count=0;await DownloadBreakChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" download break checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-prompts-checks"){int count=0;await SavedPromptChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" saved prompt checks passed.");return;}
+if(args.Length==2 && args[0]=="--llama-builds-checks"){int count=0;await LlamaBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" llama.cpp build checks passed.");return;}
+if(args.Length==2 && args[0]=="--server-key-checks"){int count=0;await ServerKeyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" server key checks passed.");return;}
 if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -201,6 +204,9 @@ try
     await TrustChecks.Run(root, Check);
     await ModelTimeoutChecks.Run(Path.Combine(root, "model-timeouts"), Check);
     await DownloadBreakChecks.Run(root, Check);
+    await SavedPromptChecks.Run(root, Check);
+    await LlamaBuildChecks.Run(root, Check);
+    await ServerKeyChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");

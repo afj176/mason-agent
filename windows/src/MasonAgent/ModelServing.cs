@@ -308,7 +308,7 @@ public sealed class ModelServing : IDisposable
     }
     static async Task Declare(string endpoint, string alias, string recordKey)
     {
-        try { using var http = new HttpClient(); if (await Mason.Code.ModelDeclaration.Fetch(http, endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
+        try { using var http = LocalAiClient.ToServer(); if (await Mason.Code.ModelDeclaration.Fetch(http, endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
         catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException) { }
     }
     /// <summary>The last 16 KiB of a log, read while the server may still be writing it.</summary>

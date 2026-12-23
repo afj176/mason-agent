@@ -113,38 +113,6 @@ public enum ModelReadiness {
     /// How long chat and agent requests keep retrying a server that answers 503 while it loads.
     public static let loadingRetry: TimeInterval = 120
 
-    /// One HTTP exchange that can be cancelled: the status and body, or nil when nothing answered in time.
-    static func exchange(_ request: URLRequest) async -> (status: Int, body: Data)? {
-        let box = TaskBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<(status: Int, body: Data)?, Never>) in
-                let task = URLSession.shared.dataTask(with: request) { data, response, _ in
-                    guard let http = response as? HTTPURLResponse else { continuation.resume(returning: nil); return }
-                    continuation.resume(returning: (http.statusCode, data ?? Data()))
-                }
-                box.set(task)
-                if Task.isCancelled { task.cancel() }
-                task.resume()
-            }
-        } onCancel: { box.cancel() }
-    }
-
-    final class TaskBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: URLSessionTask?
-        private var cancelled = false
-        func set(_ task: URLSessionTask) { lock.lock(); self.task = task; let now = cancelled; lock.unlock(); if now { task.cancel() } }
-        func cancel() { lock.lock(); cancelled = true; let running = task; lock.unlock(); running?.cancel() }
-    }
-
-    static func request(_ endpoint: ModelEndpoint, _ path: String, timeout: TimeInterval) -> URLRequest? {
-        guard let base = try? ModelEndpoint.validated(endpoint.url) else { return nil }
-        var request = URLRequest(url: base.appendingPathComponent(path))
-        request.timeoutInterval = timeout
-        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
-        return request
-    }
-
     public enum Health: Equatable { case ok, loading, absent, noAnswer }
 
     /// How often a starting server is asked whether it is ready (harness-speed.md §9).
@@ -152,7 +120,7 @@ public enum ModelReadiness {
 
     /// GET /health: 200 is ok, 503 is still loading, 404 is an older build or another server (go on).
     public static func health(_ endpoint: ModelEndpoint, timeout: TimeInterval = 2) async -> Health {
-        guard let request = request(endpoint, "health", timeout: timeout), let answer = await exchange(request) else { return .noAnswer }
+        guard let request = ModelWeb.request(endpoint, "health", timeout: timeout), let answer = await ModelWeb.answer(request) else { return .noAnswer }
         switch answer.status {
         case 200: return .ok
         case 503: return .loading
@@ -164,13 +132,10 @@ public enum ModelReadiness {
 
     /// One short chat completion: `Reply with OK.` with max_tokens 8.
     public static func warmUp(_ endpoint: ModelEndpoint, timeout: TimeInterval = 60) async -> WarmUp {
-        guard var request = request(endpoint, "v1/chat/completions", timeout: timeout) else { return .failed("The model's address is not on this computer.") }
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["model": endpoint.model, "stream": false, "max_tokens": 8, "messages": [["role": "user", "content": warmUpPrompt]]]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard var request = ModelWeb.request(endpoint, "v1/chat/completions", body: body, timeout: timeout) else { return .failed("The model's address is not on this computer.") }
         request.setValue("test", forHTTPHeaderField: ModelPurpose.header)
-        guard let answer = await exchange(request) else { return .noAnswer }
+        guard let answer = await ModelWeb.answer(request) else { return .noAnswer }
         switch answer.status {
         case 200: return .answered
         case 503: return .loading

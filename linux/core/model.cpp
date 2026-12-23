@@ -837,6 +837,18 @@ bool is_remote_url(const std::string& url) {
     return !host.empty() && !loopback_host(host);
 }
 
+std::vector<std::string> key_headers(const std::string& url, const std::string& key) {
+    std::string own = key;
+    // An API key goes only to the host it was entered for: a remote server gets the key added with it (§15).
+    if (is_remote_url(url)) {
+        own.clear();
+        for (const RemoteServer& item : remote_servers(data_home())) {
+            if (to_lower(root_of(item.url)) == to_lower(root_of(url))) own = item.key;
+        }
+    }
+    return own.empty() ? std::vector<std::string>{} : std::vector<std::string>{"Authorization: Bearer " + own};
+}
+
 void add_remote_server(const fs::path& home, const std::string& url, const std::string& key) {
     const std::string host = server_host(url);
     if (host.empty()) throw Error("Use the server's address, such as http://192.168.1.20:8080.");
@@ -1142,14 +1154,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         }
     }
     std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: " + request_purpose()};
-    // An API key goes only to the host it was entered for: a remote server gets the key added with it (§15).
-    if (is_remote_url(base_)) {
-        for (const RemoteServer& item : remote_servers(data_home())) {
-            if (to_lower(root_of(item.url)) == to_lower(base_) && !item.key.empty()) headers.push_back("Authorization: Bearer " + item.key);
-        }
-    } else if (!endpoint_.key.empty()) {
-        headers.push_back("Authorization: Bearer " + endpoint_.key);
-    }
+    for (const std::string& header : key_headers(base_, endpoint_.key)) headers.push_back(header);
     StreamAssembler assembler;
     std::string error_body;
     const std::string payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -1208,14 +1213,16 @@ std::string OpenAIClient::chat_template_text() {
     // tokenizer.chat_template (the file /props names, else the one Mason last started).
     std::string model_path;
     try {
-        const HttpResponse response = http_get(base_ + "props", {}, 3);
+        const HttpResponse response = http_get(base_ + "props", key_headers(base_, endpoint_.key), 3);
         const json object = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
         if (object.is_object() && object.contains("chat_template") && object["chat_template"].is_string() && !object["chat_template"].get<std::string>().empty()) return object["chat_template"].get<std::string>();
         if (object.is_object() && object.contains("model_path") && object["model_path"].is_string()) model_path = object["model_path"].get<std::string>();
     } catch (const std::exception&) {
     }
     try {
-        const HttpResponse shown = http_send("POST", base_ + "api/show", {"Content-Type: application/json"}, json{{"model", endpoint_.model}}.dump(), 3, 4 * 1024 * 1024);
+        std::vector<std::string> headers = key_headers(base_, endpoint_.key);
+        headers.push_back("Content-Type: application/json");
+        const HttpResponse shown = http_send("POST", base_ + "api/show", headers, json{{"model", endpoint_.model}}.dump(), 3, 4 * 1024 * 1024);
         const json object = shown.status == 200 ? json::parse(shown.body, nullptr, false) : json();
         if (object.is_object() && object.contains("template") && object["template"].is_string() && !object["template"].get<std::string>().empty()) return object["template"].get<std::string>();
     } catch (const std::exception&) {
@@ -1242,7 +1249,7 @@ int OpenAIClient::context_window() {
     if (window_) return *window_;
     window_ = 0;
     try {
-        const HttpResponse response = http_get(base_ + "props", {}, 3);
+        const HttpResponse response = http_get(base_ + "props", key_headers(base_, endpoint_.key), 3);
         if (response.status != 200) return 0;
         const json object = json::parse(response.body, nullptr, false);
         if (!object.is_object()) return 0;
@@ -1291,16 +1298,7 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
     try {
         // Nothing listening on a local port: no HTTP request, so a closed port costs a refused connect, not a timeout.
         if (!local_port_open(url)) return std::nullopt;
-        std::vector<std::string> headers;
-        // A remote server gets only the key added with it (§15).
-        if (is_remote_url(url)) {
-            for (const RemoteServer& item : remote_servers(data_home())) {
-                if (to_lower(root_of(item.url)) == to_lower(validated_endpoint(url)) && !item.key.empty()) headers.push_back("Authorization: Bearer " + item.key);
-            }
-        } else if (!key.empty()) {
-            headers.push_back("Authorization: Bearer " + key);
-        }
-        const HttpResponse response = http_get(validated_endpoint(url) + "v1/models", headers, timeout_seconds);
+        const HttpResponse response = http_get(validated_endpoint(url) + "v1/models", key_headers(url, key), timeout_seconds);
         if (response.status != 200) return std::nullopt;
         const json object = json::parse(response.body, nullptr, false);
         std::vector<std::string> ids;

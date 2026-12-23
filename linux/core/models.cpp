@@ -1057,7 +1057,7 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
         still_there();
         if (left() <= 0) throw Error(endpoint.model + " did not finish loading in time." + (last.empty() ? "" : " " + last));
         try {
-            const HttpResponse response = http_get(endpoint.url + "health", {}, std::min(5.0, std::max(0.5, left())), cancel);
+            const HttpResponse response = http_get(endpoint.url + "health", key_headers(endpoint.url, endpoint.key), std::min(5.0, std::max(0.5, left())), cancel);
             if (response.status == 200 || response.status == 404) break;
             if (response.status != 503) last = "The server answered HTTP " + std::to_string(response.status) + ".";
         } catch (const Cancelled&) {
@@ -1072,8 +1072,8 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
     // 2. Warm-up: one short real reply. A 503 means still loading, and a timeout is tried again, until the deadline.
     if (warming) warming();
     const json body = {{"model", endpoint.model}, {"messages", json::array({{{"role", "user"}, {"content", "Reply with OK."}}})}, {"max_tokens", 8}, {"stream", false}};
-    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: measure"};
-    if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+    std::vector<std::string> headers = key_headers(endpoint.url, endpoint.key);
+    headers.insert(headers.end(), {"Content-Type: application/json", "X-Mason-Purpose: measure"});
     while (true) {
         check_cancel(cancel);
         still_there();

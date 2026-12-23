@@ -115,7 +115,7 @@ public sealed partial class MainWindow
                 using var client=new LocalAiClient(); var result=await client.Check(p,capability,aiSessionKeys.GetValueOrDefault(p.Id,""),cancellation.Token);
                 var updated=p with { Checks=p.Checks.Where(x=>x.Capability!=capability).Append(result).ToList() };
                 var next=saved.Select(x=>x.Id==p.Id ? updated : x).ToList(); Store.Write("ai-connections.json",next); saved=next; Refresh(updated); ShowChecks(); NotifyProfiles();
-                if(result.State=="Passed"&&capability==AiCapability.Chat)_=ModelAbilities.RememberDeclaration(updated);
+                if(result.State=="Passed"&&capability==AiCapability.Chat)_=ModelAbilities.RememberDeclaration(updated,aiSessionKeys.GetValueOrDefault(p.Id,""));
                 return result;
             } catch(OperationCanceledException) { report.Text="Check cancelled. Previous results are kept. The server may still be finishing the request."; return null; }
             catch(Exception e) { report.Text="The check couldn't complete: "+e.Message; return null; }

@@ -27,6 +27,7 @@
     <Compile Include="../../src/MasonAgent/ModelServing.cs" Link="ModelServing.cs" />
     <Compile Include="../../src/MasonAgent/DiskSpace.cs" Link="DiskSpace.cs" />
     <Compile Include="../../src/MasonAgent/ModelAdapters.cs" Link="ModelAdapters.cs" />
+    <Compile Include="../../src/MasonAgent/ModelAbilities.cs" Link="ModelAbilities.cs" />
     <Compile Include="../../src/MasonAgent/LlamaRuntime.cs" Link="LlamaRuntime.cs" />
     <Compile Include="../../src/MasonAgent/LlamaBuilds.cs" Link="LlamaBuilds.cs" />
     <Compile Include="../../src/MasonAgent/ModelMemory.cs" Link="ModelMemory.cs" />

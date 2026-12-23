@@ -402,41 +402,21 @@ public final class OpenAIClient: ChatModel {
     public func toolCallMarkers() async -> [CallMarkers] {
         let key = base.absoluteString + " " + endpoint.model
         if let known = OpenAIClient.windows.withLock({ OpenAIClient.knownMarkers[key] }) { return known }
-        var template = await fetchJSON(base.appendingPathComponent("props"))?["chat_template"] as? String
+        var template = await ask("props")?["chat_template"] as? String
         if template == nil {
-            template = await fetchJSON(base.appendingPathComponent("api/show"), body: ["model": endpoint.model, "name": endpoint.model])?["template"] as? String
+            template = await ask("api/show", body: ["model": endpoint.model, "name": endpoint.model])?["template"] as? String
         }
         let markers = template.map(ToolCallRecovery.markers(fromTemplate:)) ?? []
         OpenAIClient.windows.withLock { OpenAIClient.knownMarkers[key] = markers }
         return markers
     }
 
-    private func fetchJSON(_ url: URL, body: [String: Any]? = nil) async -> [String: Any]? {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
-        if let body {
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        }
-        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        return fetched.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    private func ask(_ path: String, body: [String: Any]? = nil) async -> [String: Any]? {
+        await ModelWeb.answer(endpoint, path, body: body).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     private func askContextWindow() async -> Int? {
-        var request = URLRequest(url: base.appendingPathComponent("props"))
-        request.timeoutInterval = 3
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        guard let fetched, let object = try? JSONSerialization.jsonObject(with: fetched) as? [String: Any] else { return nil }
+        guard let object = await ask("props") else { return nil }
         let settings = object["default_generation_settings"] as? [String: Any]
         let size = (settings?["n_ctx"] as? Int) ?? (object["n_ctx"] as? Int)
         return size.flatMap { $0 > 0 ? $0 : nil }
@@ -548,16 +528,8 @@ public final class OpenAIClient: ChatModel {
 
     /// Model IDs the server lists, or nil when nothing answers there.
     public static func models(at url: String, key: String = "", timeout: TimeInterval = 2) async -> [String]? {
-        guard let base = try? ModelEndpoint.validated(url) else { return nil }
-        var request = URLRequest(url: base.appendingPathComponent("v1/models"))
-        request.timeoutInterval = timeout
-        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        guard let data = fetched, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let data = await ModelWeb.answer(ModelEndpoint(url: url, model: "", key: key), "v1/models", timeout: timeout),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return (object["data"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
     }
 }
@@ -581,6 +553,9 @@ final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         return remove ? streams.removeValue(forKey: task.taskIdentifier) : streams[task.taskIdentifier]
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(ModelWeb.redirected(request, from: task.originalRequest))
+    }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let stream = stream(dataTask) else { completionHandler(.cancel); return }
         stream.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
@@ -675,6 +650,8 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             pending.resume(throwing: failed)
             return
         }
+        // An answer that points to another computer isn't followed; it is the answer.
+        if status == 0 { status = (task.response as? HTTPURLResponse)?.statusCode ?? 0 }
         guard status == 200 else {
             let answer = String(decoding: errorBody, as: UTF8.self), said = ServerWords.of(answer)
             var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (said.isEmpty ? "" : " " + said))

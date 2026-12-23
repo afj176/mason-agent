@@ -62,7 +62,7 @@ public enum Generation {
     /// engine names the file, which is only looked at when the engine is on this Mac.
     public static func defaults(for endpoint: ModelEndpoint?, path: String?) async -> Defaults {
         guard let endpoint, let base = try? ModelEndpoint.validated(endpoint.url) else { return Defaults() }
-        let answer = await ModelAbilities.fetch(base.appendingPathComponent("props"), key: endpoint.key)
+        let answer = await ModelWeb.answer(endpoint, "props")
         let props = answer.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let here = ["127.0.0.1", "localhost", "::1", "[::1]"].contains(base.host?.lowercased() ?? "")
         var file = path

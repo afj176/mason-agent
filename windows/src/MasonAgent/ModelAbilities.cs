@@ -99,13 +99,13 @@ public static class ModelAbilities
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException) { }
     }
 
-    /// <summary>Asks a saved connection's server what it declares and caches it.</summary>
-    public static async Task RememberDeclaration(AiEndpointProfile profile)
+    /// <summary>Asks a saved connection's server what it declares and caches it. <paramref name="key"/> is the one that server wants.</summary>
+    public static async Task RememberDeclaration(AiEndpointProfile profile, string key)
     {
         try
         {
-            using var http = new HttpClient();
-            if (await ModelDeclaration.Fetch(http, profile.Endpoint, profile.Model, CancellationToken.None) is { } declared) ModelDeclarations.Save(Store.Root, KeyFor(profile), declared);
+            using var http = LocalAiClient.ToServer();
+            if (await ModelDeclaration.Fetch(http, profile.Endpoint, profile.Model, CancellationToken.None, key) is { } declared) ModelDeclarations.Save(Store.Root, KeyFor(profile), declared);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or UriFormatException) { }
     }

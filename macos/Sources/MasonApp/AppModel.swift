@@ -1232,7 +1232,7 @@ final class AppModel: ObservableObject {
         var found = await LocalServers.detect()
         // The endpoint used last may be on a port the scan does not cover (a server the user started themselves).
         if let last = Preferences.load().lastEndpoint, !found.contains(where: { $0.endpoint == last }), !ModelServer.isStopping(last),
-           let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) {
+           let listed = await OpenAIClient.models(at: last.url, key: last.key), listed.contains(last.model) {
             found.insert((name: "Local server", endpoint: last), at: 0)
         }
         // A loaded model that went away by itself leaves the list; another loaded one takes over.

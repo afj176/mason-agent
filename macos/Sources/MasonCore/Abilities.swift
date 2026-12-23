@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
 // What a model can take, from what it or its server declares, and how it has done here, from Mason's own record of
 // real runs. No list of model names decides either. The same words, keys and file shapes as Windows and Linux.
@@ -161,31 +158,15 @@ public enum ModelAbilities {
         return declared
     }
 
-    static func fetch(_ url: URL, method: String = "GET", body: Data? = nil, key: String = "") async -> Data? {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
-        request.httpMethod = method
-        if let body { request.httpBody = body; request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        return await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-    }
-
     /// What a running server declares about the model at `endpoint`: llama.cpp first, then Ollama and LM Studio.
     /// nil when the server declares nothing.
     public static func fromServer(_ endpoint: ModelEndpoint) async -> DeclaredAbilities? {
-        guard let base = try? ModelEndpoint.validated(endpoint.url) else { return nil }
-        if let props = await fetch(base.appendingPathComponent("props"), key: endpoint.key),
+        if let props = await ModelWeb.answer(endpoint, "props"),
            let object = try? JSONSerialization.jsonObject(with: props) as? [String: Any], object["chat_template_caps"] != nil || object["modalities"] != nil {
-            let models = await fetch(base.appendingPathComponent("v1/models"), key: endpoint.key)
-            return parseLlamaCpp(props: props, models: models)
+            return parseLlamaCpp(props: props, models: await ModelWeb.answer(endpoint, "v1/models"))
         }
-        let ask = try? JSONSerialization.data(withJSONObject: ["model": endpoint.model])
-        if let shown = await fetch(base.appendingPathComponent("api/show"), method: "POST", body: ask, key: endpoint.key), let declared = parseOllama(shown) { return declared }
-        if let listed = await fetch(base.appendingPathComponent("api/v0/models"), key: endpoint.key), let declared = parseLMStudio(listed, model: endpoint.model) { return declared }
+        if let shown = await ModelWeb.answer(endpoint, "api/show", body: ["model": endpoint.model]), let declared = parseOllama(shown) { return declared }
+        if let listed = await ModelWeb.answer(endpoint, "api/v0/models"), let declared = parseLMStudio(listed, model: endpoint.model) { return declared }
         return nil
     }
 
