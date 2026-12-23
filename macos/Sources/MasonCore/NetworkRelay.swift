@@ -287,6 +287,9 @@ public final class NetworkRelay: @unchecked Sendable {
         return answer
     }
 
+    /// The hosts the user said no to are asked about again (docs/design/review-fixes.md §8).
+    func forgetRefusals() { lock.lock(); decided = decided.filter(\.value); lock.unlock() }
+
     /// Seconds its questions have waited for an answer so far, the open one too. A command's own time limit leaves them
     /// out (docs/design/review-fixes.md §7).
     var waited: TimeInterval { lock.lock(); defer { lock.unlock() }; return waitedBefore + (askedAt.map { Date().timeIntervalSince($0) } ?? 0) }

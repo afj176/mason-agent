@@ -11,6 +11,9 @@ public struct ApprovalRequest {
     public var choices: [String] = []
     /// For a command: the shell and the folder, under the command (small-model-harness.md §4): "zsh · in src".
     public var place: String = ""
+    /// What makes this the same question again within a run when the tool and the subject do not say it all: an edit's text,
+    /// a command's folder, a call's arguments (SameQuestion, docs/design/review-fixes.md §8). Never shown.
+    public var exact: String = ""
 
     /// "zsh · in src", or "zsh · in the project" for the project folder.
     public static func place(shell: String, directory: String?) -> String {
@@ -563,7 +566,7 @@ public final class Agent {
     public var unattended = false
     /// What was answered for a command or host during this run (agent-loop.md §12): a refusal always, an approval
     /// when nobody is watching, so a tool that retries is not asked about again.
-    let runAnswers = RunAnswers()
+    var runAnswers = RunAnswers()
     /// Whether the model already suggested a note in this request; it may suggest one per request.
     var noteSuggested = false
     /// The project's policy, read when a request starts.
@@ -675,7 +678,8 @@ public final class Agent {
         private var answers: [String: Bool] = [:]
         /// The key for a plain yes/no approval that names its subject; nil for a question with named answers.
         static func key(_ request: ApprovalRequest) -> String? {
-            request.choices.isEmpty && !request.subject.isEmpty ? request.tool + "\n" + request.subject : nil
+            guard request.choices.isEmpty, !request.subject.isEmpty else { return nil }
+            return request.tool + "\n" + (request.exact.isEmpty ? request.subject : request.exact)
         }
         subscript(key: String) -> Bool? {
             get { lock.lock(); defer { lock.unlock() }; return answers[key] }
@@ -1173,7 +1177,8 @@ public final class Agent {
             var lookAsked: [String: Int] = [:], compared = false
             pendingAsk = nil
             noteSuggested = false
-            runAnswers.clear()
+            // A helper works with what its run was told (docs/design/review-fixes.md §8).
+            if helperScope == nil { forgetRefusals() }
             // An answer the model gave before Mason handed something back; it stays as a note of that turn.
             var answered: String?
             var heldAnswer: String?
@@ -1263,6 +1268,7 @@ public final class Agent {
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
                         emit(.steered(message.text))
                     }
+                    forgetRefusals(); failures = []
                     persist(session)
                 }
                 // The same tools, byte for byte, on every step (agent-loop.md §15).
@@ -1809,7 +1815,8 @@ public final class Agent {
             let failure = Failure(key: key, tool: call.name, path: arguments["path"] as? String, result: result)
             failures.append(failure)
             let same = failures.filter { prior in
-                prior.key == failure.key || (prior.tool == failure.tool && prior.result == failure.result && prior.path != nil && prior.path == failure.path)
+                // Saying no to several edits of one file is the user's choice, not a model that is stuck (docs/design/review-fixes.md §8).
+                prior.key == failure.key || (state == .failed && prior.tool == failure.tool && prior.result == failure.result && prior.path != nil && prior.path == failure.path)
             }
             if same.count >= 3 { return sameFailureDetail }
         }
@@ -2027,7 +2034,7 @@ public final class Agent {
                 }
                 if session.permission == .reviewEdits {
                     let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
                         return finish(.denied, "The user declined this edit. Do not retry it; ask what they want instead.")
                     }
                 }
@@ -2060,14 +2067,15 @@ public final class Agent {
                 let folder = workspace.root.path + (text("directory").map { $0.isEmpty || $0 == "." ? "" : "/" + $0 } ?? "")
                 // The title is the command as the model wrote it; the shell and the folder go on the line under it.
                 let place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: text("directory"))
+                let same = SameQuestion.command(command, in: text("directory"), workspace: workspace)
                 if outside {
                     let detail = StepOut.detail(text("reason") ?? "", directory: folder, limit: limit)
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place, exact: same), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 } else if !sandboxed {
                     let detail = "Runs with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place, exact: same), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 }
@@ -2129,7 +2137,7 @@ public final class Agent {
                     guard let tool = text("tool"), server.tools.contains(tool) else { throw MasonError("Choose one of the tools allowed for \(server.name): " + server.tools.joined(separator: ", ")) }
                     guard let parsed = try? JSONSerialization.jsonObject(with: Data((text("arguments_json") ?? "{}").utf8)) as? [String: Any] else { throw MasonError("arguments_json must be a JSON object.") }
                     let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
-                    if !(await allowed(ApprovalRequest(tool: call.name, title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: server.name + "/" + tool), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: call.name, title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: server.name + "/" + tool, exact: SameQuestion.call(server.name + "/" + tool, parsed)), session: &session)) {
                         return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                     }
                     Mcp.rememberStart(server, home: home)
@@ -2157,7 +2165,7 @@ public final class Agent {
                 // The arguments as the model sent them: project path corrections are for Mason's own tools.
                 let given = parsed ?? [:]
                 let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: given, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
-                if !(await allowed(ApprovalRequest(tool: "mcp_call", title: "Call \(native.server.name) / \(native.tool.name)", detail: native.server.transport + "\n" + shown, subject: native.server.name + "/" + native.tool.name), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: "mcp_call", title: "Call \(native.server.name) / \(native.tool.name)", detail: native.server.transport + "\n" + shown, subject: native.server.name + "/" + native.tool.name, exact: SameQuestion.call(native.server.name + "/" + native.tool.name, given)), session: &session)) {
                     return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                 }
                 emit(.status("Calling \(native.server.name) / \(native.tool.name)"))
@@ -2196,12 +2204,13 @@ public final class Agent {
         // all commands this session" answers the asks that run a command (board B). Deny rules refused above.
         if let note = Agent.answeredWithoutAsking(request, session: session) { allowedNote = note; return true }
         if saved.allows(tool: request.tool, subject: request.subject) { return true }
+        // What was answered in this run is not asked again, and nobody is told they are needed.
+        let key = RunAnswers.key(request)
+        if let key, let known = runAnswers[key] { return known }
         if !hooks.isEmpty {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
                                 project: URL(fileURLWithPath: session.workspace), sessionId: session.id.uuidString)
         }
-        let key = RunAnswers.key(request)
-        if let key, let known = runAnswers[key] { return known }
         session.state = "Awaiting review"
         persist(session)
         let answer = await waitingForUser { await approve(request) }
@@ -2229,7 +2238,7 @@ public final class Agent {
                 if let after = file.after { rows += Diff.lines(before: file.before, after: after).filter { $0.kind != .same }.prefix(40).map { "\($0.kind.rawValue) \($0.text)" } }
             }
             let title = planned.count == 1 ? (planned[0].after == nil ? "Delete " : planned[0].before == nil ? "Create " : "Edit ") + planned[0].path : "Patch \(planned.count) files"
-            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.prefix(120).joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", ")), session: &session)) {
+            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.prefix(120).joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
         }

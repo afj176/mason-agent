@@ -219,6 +219,8 @@ extension Agent {
             }
         })
         child.helperScope = files
+        // What the user declined in this run is declined for the helper too, and the other way round.
+        child.runAnswers = runAnswers
         // The main run's step limit, or none: a helper has no cap unless the user set one.
         child.stepLimit = stepLimit
         // No time limit of its own, as with Claude Code's subagents: the main run's limit if the user set one, otherwise none.

@@ -91,6 +91,8 @@ public final class WebReader {
         decided[host] = answer
         return answer
     }
+    /// The hosts the user said no to are asked about again (docs/design/review-fixes.md §8).
+    func forgetRefusals() { decided = decided.filter(\.value) }
 
     /// GETs a URL, following up to five redirects. Each hop is vetted again, and a new host asks again.
     public func get(_ text: String) async throws -> (url: URL, response: WebResponse) {
@@ -304,16 +306,21 @@ extension Agent {
     /// The reader for this request, asking the user about each new host unless the project always allows it.
     func webReader(_ session: Session) -> WebReader {
         if let web { return web }
-        let ask = approve, home = home, workspace = session.workspace
+        let ask = approve, home = home, workspace = session.workspace, remembered = runAnswers
         // Full access opens any site without asking (board A).
         let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { [weak self] host in
             if full { return !ApprovalRules(home: home, workspace: workspace).denies(tool: "network", subject: host) }
             if NetworkSettings.alwaysAllowed(home: home, workspace: workspace).contains(host) { return true }
+            // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
+            let key = "network\n" + host
+            if remembered[key] == false { return false }
             let request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                           detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
                                           subject: host)
-            return await self?.waitingForUser { await ask(request) } ?? false
+            let answer = await self?.waitingForUser { await ask(request) } ?? false
+            if !answer { remembered[key] = false }
+            return answer
         }, transport: webTransport, resolve: webResolve, home: home)
         web = made
         return made

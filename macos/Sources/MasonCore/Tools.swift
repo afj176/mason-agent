@@ -672,7 +672,7 @@ extension Agent {
             }
             if session.permission == .reviewEdits {
                 let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }
             }
@@ -709,15 +709,16 @@ extension Agent {
                 command = given; title = given; subject = given
                 place = (call.name == "start_terminal" ? "Terminal" : "Background job") + " · " + place
             }
+            let same = SameQuestion.command(subject, in: call.name == "run_command" ? text("directory") : nil, workspace: workspace)
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
                 let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place, exact: same), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
                 let detail = "Runs with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place, exact: same), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
