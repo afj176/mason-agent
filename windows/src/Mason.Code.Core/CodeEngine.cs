@@ -1079,7 +1079,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>The workspace file a call works on, for telling which calls of a response depend on each other.</summary>
     static string? FileOf(CodeAction action) =>
         action.Arguments.ValueKind == JsonValueKind.Object && action.Arguments.TryGetProperty("path", out var path) && path.ValueKind == JsonValueKind.String && path.GetString() is { Length: > 0 } given
-            ? given.Replace('\\', '/').TrimStart('.', '/').ToLowerInvariant() : null;
+            ? CodeScenes.Inside(given).ToLowerInvariant() : null;
 
     /// <summary>Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.</summary>
     internal static readonly HashSet<string> ReadOnlyTools = ["read_file", "open_file", "list_files", "search_text", "search_next", "read_lines"];

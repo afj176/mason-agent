@@ -51,7 +51,14 @@ public static partial class CodeScenes
 
     /// <summary>The workspace path a call worked on, normalised to forward slashes, or null.</summary>
     public static string? PathOf(CodeActivity activity) => Argument(activity, "path") is { Length: > 0 } path ? Normalize(path) : null;
-    public static string Normalize(string path) => path.Replace('\\', '/').TrimStart('.', '/') is { Length: > 0 } trimmed ? trimmed : path.Replace('\\', '/');
+    public static string Normalize(string path) => Inside(path) is { Length: > 0 } trimmed ? trimmed : path.Replace('\\', '/');
+    /// <summary>A path with /, without the ./, ../ and / it starts with. The first dot of a name such as .gitignore stays.</summary>
+    internal static string Inside(string path)
+    {
+        path = path.Replace('\\', '/');
+        while (path.StartsWith('/') || path.StartsWith("./", StringComparison.Ordinal) || path.StartsWith("../", StringComparison.Ordinal)) path = path[(path.IndexOf('/') + 1)..];
+        return path is "." or ".." ? "" : path;
+    }
 
     /// <summary>A string argument of the call, or null when the arguments do not have it.</summary>
     public static string? Argument(CodeActivity activity, string name)

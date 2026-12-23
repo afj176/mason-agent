@@ -26,6 +26,8 @@ static class EditApplyChecks
         await WholeFiles(store, root, check);
         check(CodeTurnRewind.Norm(".gitignore") == ".gitignore" && CodeTurnRewind.Norm("./.github/x.yml") == ".github/x.yml" && CodeTurnRewind.Norm(".\\src\\a.cs") == "src/a.cs" && CodeTurnRewind.Norm("..data/a") == "..data/a",
             "the rewind and changes lists keep the first dot of a name such as .gitignore");
+        check(CodeScenes.Normalize(".gitignore") == ".gitignore" && CodeScenes.Normalize("./.env.example") == ".env.example" && CodeScenes.Normalize("..\\..\\a.cs") == "a.cs" && CodeScenes.Normalize(".") == "." && CodeScenes.Normalize("..data/a") == "..data/a" && CodeDesign.Normalize("./design/home.html") == "design/home.html",
+            "the steps of a run and the links to files keep it too");
     }
 
     static async Task SavedWhileOpen(CodeStore store, string root, Action<bool, string> check)

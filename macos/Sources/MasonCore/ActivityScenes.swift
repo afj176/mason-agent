@@ -116,8 +116,10 @@ public enum ActivityScenes {
 
     public static func normalize(_ path: String) -> String {
         let slashed = path.replacingOccurrences(of: "\\", with: "/")
-        let trimmed = String(slashed.drop { $0 == "." || $0 == "/" })
-        return trimmed.isEmpty ? slashed : trimmed
+        var trimmed = Substring(slashed)
+        // The first dot of a name such as .gitignore belongs to it.
+        while let start = ["/", "./", "../"].first(where: trimmed.hasPrefix) { trimmed = trimmed.dropFirst(start.count) }
+        return trimmed.isEmpty ? slashed : String(trimmed)
     }
 
     /// A call that did not do what it was asked: it failed or was declined.

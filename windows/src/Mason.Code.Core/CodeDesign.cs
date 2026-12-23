@@ -207,7 +207,7 @@ public static partial class CodeDesign
         session.State is "Running" or "Awaiting review" && session.Turns.LastOrDefault(t => t.Role == "user") is { SubmittedDesign: { Length: > 0 } sent } ? sent : [];
 
     // ── frames ──────────────────────────────────────────────────────────────────────────────────────
-    public static string Normalize(string path) => path.Replace('\\', '/').TrimStart('.', '/').Trim();
+    public static string Normalize(string path) => CodeScenes.Inside(path).Trim();
 
     /// <summary>design/, else designs/ (doop's exports), else null.</summary>
     public static string? FolderOf(string workspace)
