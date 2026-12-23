@@ -237,6 +237,8 @@ final class AppModel: ObservableObject {
     var store: SessionStore?
     /// The sessions this window has open, so another mason can have the rest (docs/design/review-fixes.md §14).
     var openSessions: OpenSessions?
+    /// The session files that can't be read, in words for the end of the sidebar's list. Nil when all can.
+    @Published var unreadableSessions: String?
     /// What to say while the session in view is open in another mason, or its background run is going: it shows here for
     /// reading. Nil when it is open here.
     @Published var elsewhere: String?
@@ -260,9 +262,12 @@ final class AppModel: ObservableObject {
             let opened = try SessionStore(lazily: true)
             store = opened
             openSessions = OpenSessions(opened)
-            if let newest = opened.summaries.first, let shown = opened.session(newest.id) {
+            // One that can't be read leaves the list, so the next one is tried.
+            while let newest = opened.summaries.first {
+                guard let shown = opened.session(newest.id) else { continue }
                 sessions = [shown]
                 selection = shown.id
+                break
             }
             Task { @MainActor [weak self] in
                 let all: [Session] = await Task.detached(priority: .userInitiated) { () -> [Session] in opened.sessions }.value
@@ -270,6 +275,7 @@ final class AppModel: ObservableObject {
                 let current = Dictionary(self.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 let read = Set(all.map(\.id))
                 self.sessions = self.sessions.filter { !read.contains($0.id) } + all.map { current[$0.id] ?? $0 }
+                self.unreadableSessions = opened.unreadableWords
                 if self.selection == nil { self.selection = self.sessions.first?.id }
             }
         } catch {

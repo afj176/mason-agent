@@ -349,6 +349,11 @@ public:
     std::string take_write_error(const std::string& id);
     /// Newest first, as the index has them: a session not opened yet is `partial` (its summary only).
     const std::vector<Session>& listing() const { return sessions_; }
+    /// The names of the files that can't be read as a session. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    std::vector<std::string> unreadable() const;
+    /// What a list of sessions says about them: "1 session could not be read: NAME.json". Empty when there are none.
+    std::string unreadable_words() const;
     /// The whole session, read from disk when only its summary was loaded.
     std::optional<Session> load(const std::string& id);
     /// A store that keeps its sessions in memory only, for a helper's private conversation. It reads nothing from disk.
@@ -395,6 +400,9 @@ private:
     /// The latest saved copy of each session: kept for a store in memory, shared with the writer otherwise.
     std::map<std::string, std::shared_ptr<const Session>> kept_;
     mutable std::map<std::string, std::weak_ptr<const Session>> recent_;
+    mutable std::set<std::string> unreadable_;
+    /// A session that can't be read is listed no more, and its file is named when it is there. Called with lock_ held.
+    void leave_out(const std::string& id) const;
     /// The whole session for `stub`, from the latest save or from disk. Called with lock_ held.
     std::optional<Session> whole(const Session& stub) const;
     std::optional<Session> read_again(const std::string& id, bool interrupted);

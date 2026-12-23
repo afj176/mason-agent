@@ -231,6 +231,16 @@ public sealed partial class MainWindow
                 sidebarGroups.Children.Add(more);
             }
         }
+        // A file that can't be read is left out of the lists above and named under them (review-fixes.md §25).
+        foreach (var line in store.Unreadable)
+        {
+            var file = store.UnreadableFiles.First(f => line.Contains(System.IO.Path.GetFileName(f)));
+            var note = SidebarRow(line, null, () => { try { ShowInFolder(file); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { } }, name: line + ". Shows the file in its folder.");
+            var words = (TextBlock)note.Content; words.Style = Token("MasonCaptionTertiary"); words.TextWrapping = TextWrapping.Wrap; words.TextTrimming = TextTrimming.None;
+            note.Height = double.NaN; note.Padding = new Thickness(note.Padding.Left, 6, note.Padding.Right, 6);
+            ToolTipService.SetToolTip(note, file);
+            sidebarGroups.Children.Add(note);
+        }
     }
 
     /// <summary>A 30 px session row: the title, and a dot when its run left changes nobody has kept or undone yet.</summary>
@@ -257,7 +267,7 @@ public sealed partial class MainWindow
             dot.Width = dot.Height = 6; Grid.SetColumn(dot, 1); line.Children.Add(dot); meaning = "changes to review";
         }
         var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow") };
-        row.Click += (_, _) => { if (store.Find(session.Id) is { } full) openCodeSession?.Invoke(full); };
+        row.Click += (_, _) => { if (store.Find(session.Id) is { } full) openCodeSession?.Invoke(full); else RefreshSidebar(); };
         AutomationProperties.SetName(row, session.Title + (meaning != null ? ", " + meaning : "") + (selected ? ", current" : ""));
         ToolTipService.SetToolTip(row, session.Title);
         var menu = Fluent.Acrylic(new MenuFlyout());

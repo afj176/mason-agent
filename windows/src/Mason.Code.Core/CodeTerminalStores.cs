@@ -42,12 +42,12 @@ public static class CodeTerminalStores
     public static Resumed Resume(string host, string workspace, string wanted)
     {
         wanted = wanted.Replace("-", "");
-        var rows = new List<(string Root, CodeSessionSummary Row)>();
+        var rows = new List<(string Root, CodeSessionSummary Row)>(); var unreadable = new SortedDictionary<string, IReadOnlyList<string>>();
         for (int slot = 1; slot <= Slots; slot++)
         {
             var root = Root(host, workspace, slot);
             if (Directory.Exists(root))
-                rows.AddRange(Rows(root, host).Where(r => r.Workspace.Equals(workspace, StringComparison.OrdinalIgnoreCase) &&
+                rows.AddRange(Rows(root, host, unreadable).Where(r => r.Workspace.Equals(workspace, StringComparison.OrdinalIgnoreCase) &&
                     (wanted.Length == 0 ? r.Talked : r.Id.ToString("N").StartsWith(wanted, StringComparison.OrdinalIgnoreCase))).Select(r => (root, r)));
         }
         var skipped = new List<string>();
@@ -57,17 +57,18 @@ public static class CodeTerminalStores
             try { store = new CodeStore(root, host, lazy: true); }
             catch (IOException error) when (InUse(error)) { skipped.Add(row.Title); continue; }
             if (store.Find(row.Id) is { } session) return new(store, session, wanted.Length == 0 ? Skipped(skipped) : null);
+            unreadable[root] = store.Unreadable;
             store.Dispose();
         }
-        throw new ArgumentException(skipped.Count > 0 ? Elsewhere : "No saved session to resume in this folder.");
+        throw new ArgumentException(skipped.Count > 0 ? Elsewhere : string.Join("\n", unreadable.Values.SelectMany(lines => lines).Prepend("No saved session to resume in this folder.")));
     }
     /// <summary>The sessions of a store, which may be open elsewhere: from its index, or from the store itself when the
     /// index can't be used.</summary>
-    static IReadOnlyList<CodeSessionSummary> Rows(string root, string host)
+    static IReadOnlyList<CodeSessionSummary> Rows(string root, string host, IDictionary<string, IReadOnlyList<string>> unreadable)
     {
         if (CodeStore.ReadIndex(root) is { } rows) return rows;
-        try { using var store = new CodeStore(root, host, lazy: true); return store.Summaries; }
-        catch (IOException error) when (InUse(error)) { return []; }
+        try { using var store = new CodeStore(root, host, lazy: true); unreadable[root] = store.Unreadable; return store.Summaries; }
+        catch (IOException error) when (InUse(error)) { return CodeStore.ReadIndex(root, whole: false) ?? []; }
     }
 
     /// <summary>The store of a journal folder named with --profile. <paramref name="resume"/>: to go on with one of its

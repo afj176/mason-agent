@@ -725,7 +725,7 @@ public sealed partial class MainWindow
             dialogOpen=true;
             try{
                 if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Fork this session",Content=Stack(Muted("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.",14),picker,restore),PrimaryButtonText="Fork",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                if(!TrySaveCurrent())return;
+                TrySaveCurrent();
                 var (fork,_)=CodeSessionTransfer.Fork(store,session,requests[picker.SelectedIndex].Id,restore.IsOn);
                 Select(fork,store.ProjectFor(fork));state.Text=fork.Detail;
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
@@ -1962,7 +1962,7 @@ public sealed partial class MainWindow
                 };
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
                 bool current = project?.Id == target.Id;
-                if (current && !TrySaveCurrent()) return;
+                if (current) TrySaveCurrent();
                 store.RemoveProject(target.Id);
                 if (current) Select(store.SelectedSession, store.SelectedProject, selectionSaved: true);
                 else RenderProjects();
@@ -1973,7 +1973,7 @@ public sealed partial class MainWindow
         void SelectProject(CodeProject owner)=>Select(store.LastSession(owner.Id),owner);
         async void NewProjectSession(CodeProject owner)
         {
-            try{if(codeOperation==null&&await TrustFolder(owner.Workspace)&&codeOperation==null&&TrySaveCurrent())Select(NewSession(owner.Workspace),owner);}
+            try{if(codeOperation==null&&await TrustFolder(owner.Workspace)&&codeOperation==null)Select(NewSession(owner.Workspace),owner);}
             catch(Exception error){state.Text="Could not start a session · "+error.Message;}
         }
         async Task OpenWorkspace()
@@ -1990,7 +1990,7 @@ public sealed partial class MainWindow
         {
             try
             {
-                if(!await TrustFolder(path)||codeOperation!=null||!TrySaveCurrent())return;
+                if(!await TrustFolder(path)||codeOperation!=null)return;
                 var owner=store.AddProject(path);
                 Select(store.LastSession(owner.Id)??NewSession(owner.Workspace),owner);
             }
@@ -2308,7 +2308,9 @@ public sealed partial class MainWindow
         async void Select(CodeSession? selected,CodeProject? selectedProject=null,bool selectionSaved=false)
         {
             if (codeOperation != null) return;
-            draftSave.Stop();if(!selectionSaved && !TrySaveCurrent())return;
+            // Nothing depends on saving the session that is left: it stays as it is while Mason runs, with its warning, and
+            // its next save tries again (docs/design/review-fixes.md §25).
+            draftSave.Stop();if(!selectionSaved)TrySaveCurrent();
             var owner=selected==null?selectedProject??store.SelectedProject:store.ProjectFor(selected);
             try{if(!selectionSaved && owner!=null)store.ActivateProject(owner.Id,selected?.Id);}catch(Exception error){state.Text="Project switch failed · "+error.Message;return;}
             foreach (var entry in viewerEntries.Values) entry.Dispose(); viewerEntries.Clear();

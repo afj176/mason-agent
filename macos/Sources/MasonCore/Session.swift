@@ -462,6 +462,15 @@ public final class SessionStore: @unchecked Sendable {
     }
     /// Every session's summary, in the order of `sessions`.
     public var summaries: [SessionSummary] { lock.lock(); defer { lock.unlock() }; return order }
+    /// The names of the files that can't be read as a session. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    public var unreadable: [String] { lock.lock(); defer { lock.unlock() }; return damaged.sorted() }
+    /// What a list of sessions says about them: "1 session could not be read: NAME.json". Nil when there are none.
+    public var unreadableWords: String? {
+        let names = unreadable
+        return names.isEmpty ? nil : (names.count == 1 ? "1 session" : "\(names.count) sessions") + " could not be read: " + names.joined(separator: ", ")
+    }
+    private var damaged: Set<String> = []
     private var order: [SessionSummary] = []
     private var loaded: [UUID: Session] = [:]
     private var allLoaded = false
@@ -493,7 +502,10 @@ public final class SessionStore: @unchecked Sendable {
                 order.append(entry)
                 continue
             }
-            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { continue }
+            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else {
+                damaged.insert(file.lastPathComponent)
+                continue
+            }
             let adjusted = asShown(session)
             loaded[adjusted.id] = adjusted
             var entry = SessionSummary(session, saved: modified)
@@ -540,12 +552,23 @@ public final class SessionStore: @unchecked Sendable {
         lock.lock()
         if let known = loaded[id] { lock.unlock(); return known }
         lock.unlock()
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else {
+            leaveOut(id)
+            return nil
+        }
         let adjusted = asShown(session)
         lock.lock(); defer { lock.unlock() }
         if let known = loaded[id] { return known }
         loaded[id] = adjusted
         return adjusted
+    }
+
+    /// A session that can't be read is listed no more, and its file is named when it is there.
+    private func leaveOut(_ id: UUID) {
+        let there = FileManager.default.fileExists(atPath: folder.appendingPathComponent(id.uuidString + ".json").path)
+        lock.lock(); defer { lock.unlock() }
+        if there { damaged.insert(id.uuidString + ".json") }
+        if loaded[id] == nil { order.removeAll { $0.id == id } }
     }
 
     public func sessions(in workspace: String) -> [Session] { sessions.filter { $0.workspace == workspace } }
@@ -580,6 +603,7 @@ public final class SessionStore: @unchecked Sendable {
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         if let index = order.firstIndex(where: { $0.id == id }) { order[index].saved = modified }
+        damaged.remove(id.uuidString + ".json")
         lock.unlock()
         scheduleIndex()
     }
@@ -651,10 +675,14 @@ public final class SessionStore: @unchecked Sendable {
     private func readAgain(_ id: UUID, _ change: (Session) -> Session) -> Session? {
         flush()
         let file = folder.appendingPathComponent(id.uuidString + ".json")
-        guard let data = try? Data(contentsOf: file), let session = (try? decoder.decode(Session.self, from: data)).map(change) else { return nil }
+        guard let data = try? Data(contentsOf: file), let session = (try? decoder.decode(Session.self, from: data)).map(change) else {
+            leaveOut(id)
+            return nil
+        }
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         loaded[id] = session
+        damaged.remove(id.uuidString + ".json")
         let entry = SessionSummary(session, saved: modified)
         if let index = order.firstIndex(where: { $0.id == id }) { order[index] = entry } else { order.insert(entry, at: 0) }
         lock.unlock()
@@ -690,9 +718,12 @@ public final class SessionStore: @unchecked Sendable {
     /// Takes a session and reads it from disk again, as the program that had it before may have changed it. Throws while
     /// another program has it open; nil when it can't be read.
     public func open(_ id: UUID) throws -> Session? {
+        let had = has(id)
         guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
         // No other program has it, so a run it says is going on ended with its program.
-        return readAgain(id, Self.adjusted)
+        let found = readAgain(id, Self.adjusted)
+        if found == nil, !had { SessionLock.release(lockFile(id)) }
+        return found
     }
 
     /// The newest session of a folder that no other program has open, opened: with `used` the last one with requests,

@@ -1966,6 +1966,8 @@ void MainWindow::refresh_sidebar() {
     for (const std::string& project : controller_.projects()) fingerprint += project + "|";
     for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + (has_review_cached(item) ? "r" : "-") + (item.ask ? "q" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
     for (const ChatConversation& chat : controller_.chats()) fingerprint += chat.id + chat.title + "|";
+    const std::string unreadable = controller_.unreadable_sessions();
+    fingerprint += unreadable;
     if (fingerprint == sidebar_shown_) return;
     sidebar_shown_ = fingerprint;
     const bool was = updating_;
@@ -2083,6 +2085,21 @@ void MainWindow::refresh_sidebar() {
             row->signal_destroy().connect([popover] { popover->unparent(); });
             if (center_ == "code" && item.id == controller_.selection) sidebar_.select_row(*row);
         }
+    }
+    // A file that can't be read is left out of the lists above and named under them (docs/design/review-fixes.md §25).
+    if (!unreadable.empty()) {
+        auto* words = dim_label(unreadable);
+        words->add_css_class("caption");
+        words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        words->set_margin_top(6);
+        words->set_margin_bottom(6);
+        auto* row = Gtk::make_managed<Gtk::ListBoxRow>();
+        row->set_child(*words);
+        row->set_selectable(false);
+        row->set_activatable(false);
+        row->set_name("/unreadable");
+        row->set_tooltip_text(controller_.sessions_folder());
+        sidebar_.append(*row);
     }
     // Chats: talking to the model without a project.
     group_header("CHATS", "New chat", "/chats", [this] {

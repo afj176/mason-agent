@@ -78,6 +78,9 @@ public:
 
     // ---- sessions ----
     const std::vector<Session>& sessions() const { return sessions_; }
+    /// The session files that can't be read, in words for the end of the list; empty when all can.
+    std::string unreadable_sessions() const;
+    std::string sessions_folder() const { return store_ ? store_->folder().string() : ""; }
     const Session* session() const;
     std::vector<std::string> projects() const;
     std::string selection;
@@ -199,6 +202,8 @@ public:
     void schedule_command(const std::string& arguments);
     /// Runs every schedule that is due (or the one named), one after another, each as its own unattended session.
     void run_due_schedules(const std::string& only = "");
+    /// Reads a listed session whole. One that can't be read leaves the list, which names its file instead.
+    bool readable(const std::string& id);
     /// A system notification for something that happened while the window was in the background.
     sigc::signal<void(const std::string& title, const std::string& body)> notification;
 

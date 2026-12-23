@@ -350,6 +350,11 @@ public sealed class CodeSession : IJsonOnDeserialized
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
         Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
     }
+    /// <summary>A copy that shares everything with this session but its messages and summaries.</summary>
+    internal CodeSession WithMessages(List<CodeMessage> messages, List<CodeCheckpoint> checkpoints)
+    {
+        var copy = (CodeSession)MemberwiseClone(); copy.Messages = messages; copy.Checkpoints = checkpoints; return copy;
+    }
 }
 
 /// <summary>Atomic snapshots with a single-writer lock. Pending operations are never replayed on restart.</summary>
@@ -382,16 +387,17 @@ public sealed partial class CodeStore : IDisposable
         owner = new FileStream(System.IO.Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            if (lazy && UsableIndex() is { } rows)
+            if (lazy && UsableIndex(out var unknown) is { } rows)
             {
                 lock (indexLock) foreach (var row in rows) index[row.Id] = row;
+                foreach (var path in unknown) if (TryLoad(path) is { } found) { sessions.Add(found); Index(found); }
                 // A run that was going when Mason closed is marked interrupted now, as a full load would.
                 foreach (var row in rows.Where(r => r.State is "Running" or "Awaiting review")) _ = Find(row.Id);
                 LoadProjects();
             }
             else
             {
-                foreach (var path in Directory.EnumerateFiles(directory, "*.json")) sessions.Add(LoadFile(path));
+                foreach (var path in Directory.EnumerateFiles(directory, "*.json")) if (TryLoad(path) is { } found) sessions.Add(found);
                 allLoaded = true;
                 IndexAll();
                 LoadProjects();
@@ -399,18 +405,21 @@ public sealed partial class CodeStore : IDisposable
         }
         catch { owner.Dispose(); throw; }
     }
-    /// <summary>The index rows when they can stand in for the sessions: every row knows its home folder and the index file
-    /// is no older than any session file (Mason writes it last when it closes).</summary>
-    IReadOnlyList<CodeSessionSummary>? UsableIndex()
+    /// <summary>The index rows when they can stand in for the sessions: every row knows its home folder and has its file, and
+    /// the index file is no older than any of them (Mason writes it last when it closes). <paramref name="unknown"/>: files
+    /// the index doesn't have, such as one that can't be read.</summary>
+    IReadOnlyList<CodeSessionSummary>? UsableIndex(out List<string> unknown)
     {
-        if (ReadIndex(Root) is not { } rows || rows.Any(r => r.Home == null)) return null;
+        unknown = [];
+        if (ReadIndex(Root, whole: false) is not { } rows || rows.Any(r => r.Home == null || !Path.IsPathFullyQualified(r.Home))) return null;
         try
         {
             var written = File.GetLastWriteTimeUtc(Path.Combine(Root, IndexFile));
             var ids = rows.Select(r => r.Id.ToString("N")).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.json"))
-                if (!ids.Contains(Path.GetFileNameWithoutExtension(file.Name)) || file.LastWriteTimeUtc > written) return null;
-            return rows;
+                if (!ids.Remove(Path.GetFileNameWithoutExtension(file.Name))) unknown.Add(file.FullName);
+                else if (file.LastWriteTimeUtc > written) return null;
+            return ids.Count == 0 ? rows : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -443,16 +452,19 @@ public sealed partial class CodeStore : IDisposable
     }
     CodeSession LoadFile(string path)
     {
-        if (new FileInfo(path).Length > 24 * 1024 * 1024) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
+        if (new FileInfo(path).Length > CodeJournal.Limit) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
         var session = Read(File.ReadAllText(path)) ?? throw new InvalidDataException("Empty code session: " + path);
         if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
         foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
+        _ = ProjectFolder(Home(session)); // it is listed under a folder
         CodePanels.Migrate(session);
         if (session.State is "Running" or "Awaiting review")
         {
             session.State = "Interrupted"; session.Detail = "The previous run was interrupted. Inspect changes and activity before continuing; no command or edit has been replayed.";
             foreach (var activity in session.Activities.Where(a => a.State is "Pending" or "Running")) activity.State = "Outcome unknown";
-            Save(session);
+            try { Save(session); }
+            // It was read all right; what could not be written now is written at its next save.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { session.SaveWarning = "Session save failed · " + e.Message; }
         }
         return session;
     }
@@ -464,11 +476,12 @@ public sealed partial class CodeStore : IDisposable
             if (allLoaded) return;
             var known = sessions.Select(s => s.Id).ToHashSet();
             foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
-                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && !known.Contains(id) && !deleted.Contains(id)) sessions.Add(LoadFile(path));
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && !known.Contains(id) && !deleted.Contains(id) && TryLoad(path) is { } found) sessions.Add(found);
             allLoaded = true;
         }
     }
-    /// <summary>The session with this id, read from disk the first time it is asked for; null when there is none.</summary>
+    /// <summary>The session with this id, read from disk the first time it is asked for; null when there is none or its
+    /// file can't be read (<see cref="Unreadable"/>).</summary>
     public CodeSession? Find(Guid id)
     {
         lock (loading)
@@ -477,7 +490,8 @@ public sealed partial class CodeStore : IDisposable
             if (allLoaded || deleted.Contains(id)) return null;
             var path = Path.Combine(directory, id.ToString("N") + ".json");
             if (!File.Exists(path)) return null;
-            var session = LoadFile(path); sessions.Add(session); return session;
+            if (TryLoad(path) is not { } session) return null;
+            sessions.Add(session); return session;
         }
     }
     /// <summary>A session loaded already, without reading anything.</summary>
@@ -502,7 +516,7 @@ public sealed partial class CodeStore : IDisposable
         // A helper's session is never a journal of its own: its steps are copied into the parent's helper record.
         if (session.HelperParent is { } parent && session.HelperRun is { } helper) { helper.Follow(session); Save(parent); return; }
         if (deleted.Contains(session.Id)) throw new InvalidOperationException("This session was deleted and cannot be saved again.");
-        var data = new CodeJournal(session, Json);
+        var data = CodeJournal.Of(session, Json);
         var path = System.IO.Path.Combine(directory, session.Id.ToString("N") + ".json");
         Index(session);
         lock (writes)

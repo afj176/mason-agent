@@ -96,8 +96,9 @@ public sealed partial class CodeStore
         Summaries.Where(r => SameProject(r.ListedUnder, folder) && (r.Talked || r.Id == current)).Take(20).ToArray();
 
     /// <summary>The summaries, newest first, or null when there is no index or it no longer matches the sessions on
-    /// disk (a session added or removed by an older Mason); the caller then lists sessions the slow way.</summary>
-    public static IReadOnlyList<CodeSessionSummary>? ReadIndex(string root)
+    /// disk (a session added or removed by an older Mason, or one that can't be read); the caller then opens the store.
+    /// Without <paramref name="whole"/>, the summaries there are.</summary>
+    public static IReadOnlyList<CodeSessionSummary>? ReadIndex(string root, bool whole = true)
     {
         var full = Path.GetFullPath(root);
         var file = Path.Combine(full, IndexFile);
@@ -106,6 +107,7 @@ public sealed partial class CodeStore
             if (!File.Exists(file)) return null;
             var rows = JsonSerializer.Deserialize(File.ReadAllBytes(file), CodeSessionIndexJson.Default.ListCodeSessionSummary);
             if (rows == null) return null;
+            if (!whole) return rows.OrderByDescending(r => r.Updated).ToArray();
             var folder = Path.Combine(full, "code-sessions");
             int onDisk = Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.json").Count() : 0;
             return onDisk == rows.Count ? rows.OrderByDescending(r => r.Updated).ToArray() : null;

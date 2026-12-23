@@ -49,7 +49,8 @@ public static class CodeSessionTransfer
     /// <summary>The session as a file. With <paramref name="sanitize"/> it is <see cref="CodeSanitizedCopy"/>.</summary>
     public static string Export(CodeSession session, bool sanitize)
     {
-        var copy = sanitize ? CodeSanitizedCopy.Of(session) : Clone(session);
+        // A file larger than a session may be could not be imported again.
+        var copy = sanitize ? CodeSanitizedCopy.Of(session) : Clone(CodeStore.Fitting(session));
         copy.Terminals = []; copy.Delivery = null; copy.Experiment = null;
         return JsonSerializer.Serialize(new Exported(FormatVersion, "Mason Agent", DateTimeOffset.UtcNow, sanitize, copy), new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     }
@@ -57,7 +58,7 @@ public static class CodeSessionTransfer
     /// <summary>Adds an exported session to <paramref name="workspace"/> under a new ID. Snapshots are not carried over.</summary>
     public static CodeSession Import(CodeStore store, string json, string workspace)
     {
-        if (json.Length > 24 * 1024 * 1024) throw new InvalidDataException("The session file exceeds 24 MiB.");
+        if (json.Length > CodeJournal.Limit) throw new InvalidDataException("The session file exceeds 24 MiB.");
         var exported = JsonSerializer.Deserialize<Exported>(json) ?? throw new InvalidDataException("Not a Mason session export.");
         if (exported.Format != FormatVersion || exported.Session == null) throw new InvalidDataException("Unsupported session export format.");
         var target = store.New(workspace);

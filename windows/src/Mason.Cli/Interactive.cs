@@ -991,10 +991,11 @@ internal sealed partial class Interactive
                     Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : "")));
             }
             Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER."));
+            foreach (var line in store.Unreadable) Term.Line(Term.Paint(Term.Yellow, "  " + line));
             return;
         }
         if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use a number from the /resume list.");
-        Switch(store.Find(mine[number - 1].Id) ?? throw new InvalidOperationException("That session is gone."));
+        Switch(store.Find(mine[number - 1].Id) ?? throw new InvalidOperationException(store.Unreadable.FirstOrDefault() ?? "That session is gone."));
         Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName() + (session.Workspace != projectScope.Root ? "  ·  works in " + session.Workspace : "")));
         if (BackgroundLive(session)) Term.Line(Term.Paint(Term.Dim, "  It is still running in the background; send messages once it is done. /bg open watches it."));
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)

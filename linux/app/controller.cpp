@@ -48,6 +48,9 @@ Controller::Controller() {
         store_ = std::make_unique<SessionStore>();
         // The list from the session index: each session is read whole when it is opened (session()).
         sessions_ = store_->listing();
+        // The newest one that can be read is shown first.
+        for (size_t left = sessions_.size(); left > 0 && !sessions_.empty() && !readable(sessions_.front().id); left--) {
+        }
         if (!sessions_.empty()) selection = sessions_.front().id;
         open_ = std::make_unique<OpenSessions>(*store_);
         look_at_session(false);
@@ -884,9 +887,23 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
 
 void Controller::select(const std::string& id) {
     if (selection == id) return;
+    if (!readable(id)) {
+        notice.emit(store_->unreadable_words().empty() ? "That session is gone." : store_->unreadable_words());
+        changed.emit();
+        return;
+    }
     selection = id;
     changed.emit();
 }
+
+bool Controller::readable(const std::string& id) {
+    const auto listed = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (listed == sessions_.end() || !listed->partial || whole(id)) return true;
+    relist();
+    return false;
+}
+
+std::string Controller::unreadable_sessions() const { return store_ ? store_->unreadable_words() : ""; }
 
 void Controller::new_session(const std::string& folder) {
     if (!store_) return;

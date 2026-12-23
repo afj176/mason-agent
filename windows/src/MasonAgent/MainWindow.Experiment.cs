@@ -9,7 +9,7 @@ public sealed partial class MainWindow
     FrameworkElement ExperimentReview(CodeSession session,CodeWorkspace scope,CodeViewerEntry entry)
     {
         var origin=session.Experiment??throw new InvalidOperationException("Open an experiment session.");
-        var parent=codeStore!.Sessions.Single(s=>s.Id==origin.Session && s.Workspace.Equals(origin.Parent,StringComparison.OrdinalIgnoreCase));
+        var parent=codeStore!.Sessions.FirstOrDefault(s=>s.Id==origin.Session && s.Workspace.Equals(origin.Parent,StringComparison.OrdinalIgnoreCase))??throw new InvalidOperationException("The session this experiment was made from can't be found.");
         var files=new ComboBox{Header="Changed file",HorizontalAlignment=HorizontalAlignment.Stretch};
         var list=new ComboBox{Header="Hunk",HorizontalAlignment=HorizontalAlignment.Stretch};
         var preview=new TextBox{IsReadOnly=true,AcceptsReturn=true,MaxHeight=360,TextWrapping=TextWrapping.NoWrap};

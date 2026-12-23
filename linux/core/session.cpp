@@ -699,6 +699,7 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
             sessions_.push_back(std::move(shown));
         } catch (const std::exception&) {
             // A file that is not a session is left alone; it is neither loaded nor deleted.
+            unreadable_.insert(it->path().filename().string());
         }
     }
     std::sort(sessions_.begin(), sessions_.end(), [](const Session& a, const Session& b) { return a.updated > b.updated; });
@@ -729,19 +730,42 @@ std::optional<Session> SessionStore::whole(const Session& stub) const {
     }
 }
 
+std::vector<std::string> SessionStore::unreadable() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    return {unreadable_.begin(), unreadable_.end()};
+}
+
+std::string SessionStore::unreadable_words() const {
+    const std::vector<std::string> names = unreadable();
+    if (names.empty()) return "";
+    return names.size() == 1 ? "1 session could not be read: " + names[0] : std::to_string(names.size()) + " sessions could not be read: " + join(names, ", ");
+}
+
+void SessionStore::leave_out(const std::string& id) const {
+    if (!persist_) return;
+    std::error_code failure;
+    if (fs::exists(folder_ / (id + ".json"), failure)) unreadable_.insert(id + ".json");
+    std::erase_if(sessions_, [&](const Session& item) { return item.id == id && item.partial; });
+}
+
 std::optional<Session> SessionStore::load(const std::string& id) {
     std::lock_guard<std::mutex> guard(lock_);
     const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (found == sessions_.end()) return std::nullopt;
-    return whole(*found);
+    std::optional<Session> full = whole(*found);
+    if (!full) leave_out(id);
+    return full;
 }
 
 const std::vector<Session>& SessionStore::sessions() const {
     std::lock_guard<std::mutex> guard(lock_);
+    std::vector<std::string> damaged;
     for (Session& session : sessions_) {
         if (!session.partial) continue;
         if (std::optional<Session> full = whole(session)) session = std::move(*full);
+        else damaged.push_back(session.id);
     }
+    for (const std::string& id : damaged) leave_out(id);
     return sessions_;
 }
 
@@ -754,10 +778,13 @@ std::optional<Session> SessionStore::read_again(const std::string& id, bool inte
     try {
         found = session_from_json(json::parse(read_file(folder_ / (id + ".json"))));
     } catch (const std::exception&) {
+        std::lock_guard<std::mutex> guard(lock_);
+        leave_out(id);
         return std::nullopt;
     }
     if (interrupted) mark_interrupted(*found);
     std::lock_guard<std::mutex> guard(lock_);
+    unreadable_.erase(id + ".json");
     recent_.erase(id);
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (existing != sessions_.end()) *existing = *found;
@@ -788,9 +815,12 @@ std::vector<std::string> SessionStore::leave(const std::set<std::string>& keep) 
 bool SessionStore::running_elsewhere(const Session& session) const { return (session.state == "Running" || session.state == "Awaiting review") && elsewhere(session.id); }
 
 std::optional<Session> SessionStore::open(const std::string& id) {
+    const bool had = has(id);
     if (!take(id)) throw Error(session_lock::kElsewhere);
     // No other program has it, so a run it says is going on ended with its program.
-    return read_again(id, true);
+    std::optional<Session> found = read_again(id, true);
+    if (!found && !had) session_lock::release(lock_file(id));
+    return found;
 }
 
 std::optional<Session> SessionStore::open_newest(const std::string& workspace, bool used, std::vector<std::string>& skipped) {
@@ -827,11 +857,14 @@ bool listed_in_sidebar(const Session& session, const std::string& open_id) { ret
 std::vector<Session> SessionStore::sessions_in(const std::string& workspace) const {
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;
+    std::vector<std::string> damaged;
     for (const Session& session : sessions_) {
         if (session.workspace != workspace && session.project != workspace) continue;
         // Only this project's sessions are read whole.
         if (std::optional<Session> full = whole(session)) mine.push_back(std::move(*full));
+        else damaged.push_back(session.id);
     }
+    for (const std::string& id : damaged) leave_out(id);
     return mine;
 }
 
@@ -923,6 +956,7 @@ void SessionStore::write(Session& session) {
     stub.partial_untouched = untouched(*latest);
     if (persist_) {
         recent_[session.id] = latest;
+        unreadable_.erase(session.id + ".json");
         writer().add({home_, session.id, latest, true});
     } else {
         kept_[session.id] = latest;

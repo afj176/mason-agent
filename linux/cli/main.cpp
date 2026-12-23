@@ -1574,7 +1574,7 @@ private:
             const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= mine.size()) {
                 const std::optional<Session> whole = store_.open(mine[static_cast<size_t>(number) - 1].id);
-                if (!whole) throw Error("That session could not be read.");
+                if (!whole) throw Error(store_.unreadable_words().empty() ? "That session is gone." : store_.unreadable_words());
                 session_ = *whole;
                 term::line("  Resumed " + paint(term::bold, session_.title) + paint(term::dim, "  ·  " + mode_name()));
                 return true;
@@ -1589,6 +1589,7 @@ private:
                 term::line(paint(term::dim, "  A Background: session works in its run's worktree; continuing it changes the worktree, and /bg apply brings the changes here."));
             }
             term::line(paint(term::dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."));
+            if (const std::string words = store_.unreadable_words(); !words.empty()) term::line(paint(term::yellow, "  " + words));
             return true;
         }
         if (name == "/ask") {
@@ -4725,7 +4726,10 @@ int main(int argc, char** argv) {
         // request.
         std::vector<std::string> skipped;
         std::optional<Session> session = store.open_newest(workspace.root(), resume, skipped);
-        if (resume && !session) throw Error(skipped.empty() ? "No saved session to resume in this folder." : session_lock::kElsewhere);
+        if (resume && !session) {
+            const std::string words = store.unreadable_words();
+            throw Error(skipped.empty() ? "No saved session to resume in this folder." + (words.empty() ? "" : "\n" + words) : session_lock::kElsewhere);
+        }
         if (!session) {
             session = store.create(workspace.root());
             // A new session starts at Ask before changes, with "Review changes when done" from Settings.

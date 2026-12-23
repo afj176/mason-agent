@@ -159,7 +159,7 @@ final class CLI: ModelSelection {
             var skipped: [String] = []
             var session: Session
             if let free = store.openNewest(in: workspace.root.path, used: resume, skipped: &skipped) { session = free }
-            else if resume { throw MasonError(skipped.isEmpty ? "No saved session to resume in this folder." : SessionLock.elsewhereWords) }
+            else if resume { throw MasonError(skipped.isEmpty ? "No saved session to resume in this folder." + (store.unreadableWords.map { "\n" + $0 } ?? "") : SessionLock.elsewhereWords) }
             else {
                 session = try store.create(workspace: workspace.root.path)
                 ChangesDefaults.load().apply(to: &session)
@@ -969,7 +969,7 @@ final class CLI: ModelSelection {
                 if let id = mine[number - 1].background, let run = runs.first(where: { $0.task.id == id }), run.status.active {
                     throw MasonError("That background run is still working. /bg open shows what it has done; continue it when it is done.")
                 }
-                guard let opened = try store.open(mine[number - 1].id) else { throw MasonError("That session's file could not be read.") }
+                guard let opened = try store.open(mine[number - 1].id) else { throw MasonError(store.unreadableWords ?? "That session is gone.") }
                 session = opened
                 Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
@@ -978,6 +978,7 @@ final class CLI: ModelSelection {
                     Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(item.id == session.id ? Term.paint(Term.bold, Term.clip(item.title, 60)) : Term.clip(item.title, 60))" + Term.paint(Term.dim, "  ·  \(item.state)" + (item.id == session.id ? "  ← current" : item.background == nil && store.elsewhere(item.id) ? "  ·  open in another mason" : "")))
                 }
                 Term.line(Term.paint(Term.dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."))
+                if let words = store.unreadableWords { Term.line(Term.paint(Term.yellow, "  " + words)) }
             }
         case "/continue":
             // A request paused at its step or time limit goes on with a fresh budget (harness-speed.md §8).

@@ -10487,6 +10487,8 @@ static void test_small_model_harness() {
 #include "cut_off_reply_tests.inc"
 #include "saved_rules_tests.inc"
 #include "download_break_tests.inc"
+#include "damaged_file_tests.inc"
+#include "computer_focus_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10494,6 +10496,9 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
+        {"computer use: typing and what is in front", test_typing_stops_when_another_app_comes_to_the_front}, {"computer use: keys and what is in front", test_keys_stop_when_another_app_comes_to_the_front}, {"computer use: clicks and what is in front", test_clicks_stop_when_another_app_comes_to_the_front},
+        {"computer use: password boxes", test_password_boxes_take_no_keys}, {"computer use: a closed question", test_a_closed_question_leaves_the_other_session_alone},
+        {"saved files: a damaged session", test_damaged_session},
         {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},
         {"one program per session: commands that leave it alone", test_commands_that_leave_a_session_alone},
         {"rewind and fork: the request's place", test_turn_places}, {"rewind and fork: a shortened conversation", test_turn_places_shortened}, {"rewind and fork: sessions without places", test_turn_places_of_old_sessions},

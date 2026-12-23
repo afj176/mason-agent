@@ -27,6 +27,8 @@ public sealed class CodeCheckpoint
     /// <summary>harness-parity §9: the files the summarized part touched and the plan at compaction, attached again after it.</summary>
     public List<string> FilesTouched { get; set; } = [];
     public string Plan { get; set; } = "";
+    /// <summary>The same summary over messages that hash differently now.</summary>
+    internal CodeCheckpoint Over(string sourceHash) { var copy = (CodeCheckpoint)MemberwiseClone(); copy.SourceHash = sourceHash; return copy; }
     public void Validate()
     {
         if (Id == Guid.Empty || ThroughMessages < 1 || SourceHash.Length != 64 || !SourceHash.All(Uri.IsHexDigit) ||
@@ -93,7 +95,7 @@ public static class CodeContext
         public string Hash = "";
     }
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CodeSession, Prefix> Prefixes = new();
-    static bool Matches(CodeSession session, CodeCheckpoint checkpoint)
+    internal static bool Matches(CodeSession session, CodeCheckpoint checkpoint)
     {
         int count = checkpoint.ThroughMessages;
         if (count > session.Messages.Count) return false;
@@ -126,7 +128,9 @@ public static class CodeContext
         foreach (var (message, index) in session.Messages.Take(through).Select((m, i) => (m, i)))
         {
             if (message.Role != "user" || !CodeProtocol.IsRequest(message.Content)) continue;
-            using var doc = JsonDocument.Parse(message.Content);
+            // A note about its pictures can follow the request's JSON.
+            var json = new Utf8JsonReader(System.Text.Encoding.UTF8.GetBytes(message.Content));
+            using var doc = JsonDocument.ParseValue(ref json);
             requests.Add(new { message_index = index, request = doc.RootElement.GetProperty("request").GetString() });
         }
         return requests.ToArray();

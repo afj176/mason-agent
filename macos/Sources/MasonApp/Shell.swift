@@ -279,6 +279,14 @@ struct ShellSidebar: View {
                         SidebarGroupLabel(title: name, help: project) { model.newSession(in: project) }
                         ForEach(model.sessions(in: project)) { session in SessionRow(session: session, project: project) }
                     }
+                    // A file that can't be read is left out of the lists above and named under them (docs/design/review-fixes.md §25).
+                    if let words = model.unreadableSessions {
+                        Text(words)
+                            .font(.system(size: 12)).foregroundStyle(Brand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .help(model.store?.folder.path ?? "")
+                    }
                     if !model.chats.isEmpty {
                         SidebarGroupLabel(title: "Chats", help: "Ask sessions with no project") { model.newChat() }
                         ForEach(model.chats) { chat in
