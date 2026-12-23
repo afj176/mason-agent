@@ -40,6 +40,13 @@ HttpResponse http_get(const std::string& url, const std::vector<std::string>& he
 /// the reply's header names in lower case. A reply larger than `max_bytes` is an error.
 HttpResponse http_send(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                        double timeout_seconds, size_t max_bytes, std::map<std::string, std::string>* reply_headers = nullptr, const CancelToken& cancel = nullptr);
+/// How a request whose reply is read as it comes has ended: with the whole reply, because `on_data` had enough, because
+/// its time was over, because nothing answered, or because the connection broke in the middle of the reply.
+enum class StreamEnd { Whole, Enough, TimedOut, Unreached, Broken };
+/// One request whose reply goes to `on_data` as it arrives, for as long as that returns true. Redirects are not followed.
+/// `status` and `reply_headers` (names in lower case) are filled in before the first piece.
+StreamEnd http_stream(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body, double timeout_seconds,
+                      const std::function<bool(const char* data, size_t count)>& on_data, long& status, std::map<std::string, std::string>& reply_headers, const CancelToken& cancel = nullptr);
 /// POSTs a body and hands each line of the reply to `on_line` as it arrives. Returns the status; a non-200 body goes to `error_body`.
 long http_post_lines(const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                      const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body,

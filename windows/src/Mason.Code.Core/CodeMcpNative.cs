@@ -6,8 +6,8 @@ namespace Mason.Code;
 
 /// <summary>docs/design/harness-parity.md §11 on Windows: each allowed MCP tool is a native function,
 /// mcp__&lt;server&gt;__&lt;tool&gt;, with the server's own input schema; a stdio server is started for its schemas only once
-/// the user let Mason start it; a project's .mcp.json is offered for import. Names and words follow linux/core/mcp.cpp.</summary>
-public static class CodeMcpNative
+/// the user let Mason start it; a project's .mcp.json is offered for import (CodeMcpImport.cs). Names and words follow linux/core/mcp.cpp.</summary>
+public static partial class CodeMcpNative
 {
     /// <summary>The most native MCP functions, and their total definition size, one request offers, so the built-in tools
     /// and the model server's limits (64 tools, 32,000 characters) still fit. The rest stay reachable with mcp_call.</summary>
@@ -31,7 +31,7 @@ public static class CodeMcpNative
 
     static async Task<McpToolInfo[]> ToolsOf(McpRegistration server, string home, CancellationToken ct)
     {
-        var key = server.Name + "\x1f" + server.Endpoint + server.Executable + "\x1f" + string.Join("\x1f", server.Arguments ?? []);
+        var key = server.Name + "\x1f" + server.Endpoint + server.Executable + "\x1f" + string.Join("\x1f", server.Arguments ?? []) + CodeMcpEnvironment.Key(server);
         lock (known) if (known.TryGetValue(key, out var cached) && (cached.Tools.Length > 0 || DateTimeOffset.UtcNow - cached.At < TimeSpan.FromMinutes(1))) return cached.Tools;
         McpToolInfo[] tools;
         try { tools = await Lister(server, home, ct); }
@@ -95,12 +95,12 @@ public static class CodeMcpNative
         return current != null && current.Tools.Contains(found.Tool.Name, StringComparer.Ordinal) && StartApproved(current, home) ? (current, found.Tool) : null;
     }
 
-    // Whether the user already let Mason start this stdio server, as it is registered now (name, program and arguments).
+    // Whether the user already let Mason start this stdio server, as it is registered now (name, program, arguments and variables).
     static string StartedFile(string home) => Path.Combine(home, "mcp-started.json");
     static string StartKey(McpRegistration server)
     {
         ulong hash = 1469598103934665603UL;
-        foreach (var b in Encoding.UTF8.GetBytes(server.Executable + string.Concat((server.Arguments ?? []).Select(a => "\x1f" + a)))) { hash ^= b; hash *= 1099511628211UL; }
+        foreach (var b in Encoding.UTF8.GetBytes(server.Executable + string.Concat((server.Arguments ?? []).Select(a => "\x1f" + a)) + CodeMcpEnvironment.Key(server))) { hash ^= b; hash *= 1099511628211UL; }
         return hash.ToString("x16");
     }
     /// <summary>HTTP servers need no such approval; a changed command needs it again.</summary>
@@ -121,71 +121,5 @@ public static class CodeMcpNative
         Directory.CreateDirectory(home);
         var temporary = StartedFile(home) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         File.WriteAllText(temporary, saved.ToJsonString(new JsonSerializerOptions { WriteIndented = true })); File.Move(temporary, StartedFile(home), true);
-    }
-
-    /// <summary>The servers a project's .mcp.json lists (Claude Code's format: {"mcpServers": {name: {command, args} or
-    /// {url, headers}}}), for the user to import. Nothing when there is none.</summary>
-    public static List<McpRegistration> ProjectServers(string project)
-    {
-        var servers = new List<McpRegistration>();
-        var file = Path.Combine(project, ".mcp.json");
-        try
-        {
-            if (!File.Exists(file) || new FileInfo(file).Length > 262144) return servers;
-            if (JsonNode.Parse(File.ReadAllText(file), documentOptions: new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) is not JsonObject root || root["mcpServers"] is not JsonObject listed) return servers;
-            foreach (var (name, node) in listed)
-            {
-                if (node is not JsonObject entry) continue;
-                string? Text(string key) => entry[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
-                Dictionary<string, string>? headers = entry["headers"] is JsonObject h ? h.Where(p => p.Value is JsonValue v && v.TryGetValue<string>(out _)).ToDictionary(p => p.Key, p => p.Value!.GetValue<string>()) : null;
-                if (Text("url") is { } url) servers.Add(new(name, url, [], Headers: headers is { Count: > 0 } ? headers : null));
-                else if (Text("command") is { } command)
-                {
-                    // A bare program name is found on PATH (with its .exe), so the registration holds its full path.
-                    if (!Path.IsPathFullyQualified(command) && command.IndexOfAny(['/', '\\']) < 0)
-                        foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                        {
-                            try
-                            {
-                                var candidate = Path.Combine(folder.Trim('"'), command.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? command : command + ".exe");
-                                if (Path.IsPathFullyQualified(candidate) && File.Exists(candidate)) { command = candidate; break; }
-                            }
-                            catch (ArgumentException) { }
-                        }
-                    var arguments = entry["args"] is JsonArray a ? a.OfType<JsonValue>().Select(v => v.TryGetValue<string>(out var s) ? s : null).OfType<string>().ToArray() : [];
-                    servers.Add(new(name, "", [], command, arguments));
-                }
-            }
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { }
-        return servers;
-    }
-
-    /// <summary>The project's .mcp.json servers that are not registered yet, by name; empty when there are none.</summary>
-    public static List<string> Importable(string project, string home)
-    {
-        List<McpRegistration> registered;
-        try { registered = CodeMcpRegistry.ReadAll(home); } catch (Exception e) when (e is IOException or JsonException) { registered = []; }
-        return ProjectServers(project).Where(s => !registered.Any(r => r.Name.Equals(s.Name, StringComparison.OrdinalIgnoreCase))).Select(s => s.Name).ToList();
-    }
-
-    /// <summary>Registers the project's .mcp.json servers that are not registered yet, with no tools allowed until the user
-    /// chooses. Returns what was done, for the user.</summary>
-    public static string ImportProject(string project, string home)
-    {
-        var registered = CodeMcpRegistry.ReadAll(home);
-        var added = new List<string>(); var skipped = new List<string>();
-        foreach (var server in ProjectServers(project))
-        {
-            if (registered.Any(r => r.Name.Equals(server.Name, StringComparison.OrdinalIgnoreCase))) continue;
-            try { CodeMcp.Validate(server); }
-            catch (InvalidDataException error) { skipped.Add(server.Name + " (" + error.Message + ")"); continue; }
-            registered.Add(server); added.Add(server.Name);
-        }
-        if (added.Count == 0 && skipped.Count == 0) return "Every server in .mcp.json is registered already.";
-        if (added.Count > 0) CodeMcpRegistry.Save(home, registered);
-        var said = added.Count == 0 ? "" : "Registered " + string.Join(", ", added) + " from .mcp.json. No tools are allowed yet: choose them with /mcp allow NAME TOOL… in mason.";
-        if (skipped.Count > 0) said += (said.Length == 0 ? "" : "\n") + "Not registered: " + string.Join("; ", skipped);
-        return said;
     }
 }

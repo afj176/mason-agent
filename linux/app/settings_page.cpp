@@ -4,6 +4,7 @@
 
 #include "background.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "catalogue.hpp"
 #include "generation.hpp"
 #include "language.hpp"
@@ -596,7 +597,7 @@ void SettingsPage::refresh() {
     print += background_shown_;
     for (const Definition& item : agents) print += item.name + "|";
     for (const Definition& item : commands) print += item.name + "|";
-    for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + "|";
+    for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + mcp::variable_names(server) + "|";
     for (const auto& [name, offered] : c.mcp_offered) print += name + std::to_string(offered.size()) + "|";
     for (const Schedule& schedule : all_schedules) print += schedule.id + (schedule.enabled ? "1" : "0") + schedule.last_outcome + std::to_string(schedule.last_run) + "|";
     const computer::Settings computer_use = c.computer_settings();
@@ -779,7 +780,8 @@ void SettingsPage::refresh() {
     if (!problem.empty()) row(mcp_group, "The MCP configuration could not be read", problem);
     for (const McpServer& server : servers) {
         const std::string name = server.name;
-        AdwActionRow* line = row(mcp_group, server.name, server.transport() + "\n" + (server.tools.empty() ? "No tools allowed yet" : "May call: " + join(server.tools, ", ")));
+        AdwActionRow* line = row(mcp_group, server.name, server.transport() + "\n" + (server.tools.empty() ? "No tools allowed yet" : "May call: " + join(server.tools, ", ")) + (server.env.empty() ? "" : "\nEnvironment: " + mcp::variable_names(server)));
+        if (!server.env.empty()) adw_action_row_set_subtitle_lines(line, 4);
         button(line, c.mcp_busy == name ? "Asking…" : "Discover Tools", [&c, name] { c.discover_mcp(name); }, c.mcp_busy.empty());
         button(line, "Remove", [report, home, name] {
             report([&] {
@@ -815,20 +817,13 @@ void SettingsPage::refresh() {
             });
         }
     }
-    entry_row(mcp_group, "Add a server", "NAME  http://127.0.0.1:PORT/mcp   or   NAME  /full/path/to/program  arguments", "Add", [report, home, &c](const std::string& text) {
+    entry_row(mcp_group, "Add a server", "NAME  http://127.0.0.1:PORT/mcp   or   NAME  [--env NAME=VALUE]  PROGRAM  arguments", "Add", [report, home, &c](const std::string& text) {
         std::string added;
         report([&] {
-            const std::vector<std::string> words = split(text, ' ', false);
-            if (words.size() < 2) throw Error("Give a name, then the server's http address on this computer or the full path of a program.");
+            const std::vector<std::string> words = mcp::command_words(text);
+            if (words.size() < 2) throw Error("Give a name, then the server's http address on this computer or a program.");
             std::vector<McpServer> all = mcp::all(home);
-            McpServer server;
-            server.name = words[0];
-            if (words[1].front() == '/') {
-                server.executable = words[1];
-                server.arguments.assign(words.begin() + 2, words.end());
-            } else {
-                server.endpoint = words[1];
-            }
+            const McpServer server = mcp::typed(words);
             mcp::validate(server);
             all.push_back(server);
             mcp::save(all, home);

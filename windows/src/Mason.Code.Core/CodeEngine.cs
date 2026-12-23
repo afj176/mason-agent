@@ -1293,7 +1293,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(args.RootElement.ValueKind!=JsonValueKind.Object || !server.Tools.Contains(externalTool))throw new ArgumentException("Choose a registered tool and JSON object arguments.");
                     await Review(new(tool,"Call "+server.Name+" / "+externalTool+"?",transport+"\n"+args.RootElement.GetRawText()){Subject=server.Name+"/"+externalTool});
                     CodeMcpNative.RememberStart(server,store.SettingsRoot);
-                    return new(await CodeMcp.Request(server,externalTool,args.RootElement,ct,home:store.SettingsRoot));
+                    return await CodeMcp.Call(server,externalTool,args.RootElement,ct,store.SettingsRoot);
                 }
             case "navigate_code":
                 CodeProtocol.Exact(a,"path","symbol","mode");
@@ -1473,7 +1473,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     services.McpHosts.Add(mcpHost);
                 }
                 await Review(new("mcp_call", "Call " + mcpServer.Name + " / " + mcpTool.Name + "?", mcpServer.Transport + "\n" + a.GetRawText()) { Subject = mcpServer.Name + "/" + mcpTool.Name });
-                return new(await CodeMcp.Request(mcpServer, mcpTool.Name, a, ct, home: store.SettingsRoot));
+                return await CodeMcp.Call(mcpServer, mcpTool.Name, a, ct, store.SettingsRoot);
             }
             default: throw new ArgumentException("Unsupported coding tool: " + tool);
         }

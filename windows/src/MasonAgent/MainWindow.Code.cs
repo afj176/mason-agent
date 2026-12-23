@@ -2161,7 +2161,7 @@ public sealed partial class MainWindow
                                 // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
                                 var importable = CodeMcpNative.Importable(owner.Workspace, Store.Root);
                                 var hint = importable.Count == 0 ? "" : "This project's .mcp.json lists " + string.Join(", ", importable) + ". Type /mcp import to register them.";
-                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools))))) + (hint.Length == 0 ? "" : "\n" + hint));
+                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools)) + (s.Env is { Count: > 0 } ? "\n  environment: " + string.Join(", ", s.Env.Keys) : "")))) + (hint.Length == 0 ? "" : "\n" + hint));
                                 break;
                             }
                             case "on" or "off":

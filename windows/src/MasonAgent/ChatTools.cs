@@ -193,8 +193,9 @@ public static class ChatTools
                     if (call.RootElement.ValueKind != JsonValueKind.Object) throw new ArgumentException("arguments_json must be a JSON object.");
                     if (!await session.Mcp(server, tool, call.RootElement.GetRawText(), ct)) { step.Outcome = "denied"; step.Failed = true; return "The user did not allow this call. Do not repeat it."; }
                     var result = await CodeMcpRegistry.Call(server, tool, call.RootElement, ct);
-                    step.Outcome = "allowed · " + CodeWeb.Size(result.Length);
-                    return "(" + Untrusted + ")\n" + result;
+                    step.Failed = result.Failed;
+                    step.Outcome = result.Failed ? "the tool reported an error" : "allowed · " + CodeWeb.Size(result.Content.Length);
+                    return "(" + Untrusted + ")\n" + result.Content;
                 }
                 default: throw new ArgumentException("There is no chat tool named " + name + ".");
             }

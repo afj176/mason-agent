@@ -1057,6 +1057,9 @@ static void test_compaction() {
     CHECK(continued && model.seen[1].back().content.find("fifth question") != std::string::npos);
 }
 
+/// By its full path, because a server starts in its program's folder.
+static std::string mcp_test_server() { return (fs::path(MASON_SHARED_SOURCE).parent_path() / "linux" / "tests" / "mcp-test-server.py").lexically_normal().string(); }
+
 static void test_mcp() {
     Sandbox box;
     fs::create_directories(box.home);
@@ -1084,8 +1087,7 @@ static void test_mcp() {
     CHECK(read_file(box.home / "mcp-servers.json").find("\"Name\"") != std::string::npos);  // written with the keys Windows uses
 
     const std::string python = "/usr/bin/python3";
-    // Absolute, because the server starts in its program's folder, where a path relative to the build would not resolve.
-    const std::string script = fs::absolute(fs::path(__FILE__).parent_path() / "mcp-test-server.py").lexically_normal().string();
+    const std::string script = mcp_test_server();
     if (access(python.c_str(), X_OK) != 0 || !fs::exists(script)) {
         std::cout << "  note: python3 or the MCP test server is missing; the connection checks were skipped.\n";
         return;
@@ -1102,7 +1104,7 @@ static void test_mcp() {
     CHECK(offered.size() == 2 && offered[0].name == "echo" && offered[1].name == "fail");
     CHECK(mcp::request(program, mcp::Operation::Call, "echo", {{"text", "hi"}}).find("echo: hi") != std::string::npos);
     CHECK(mcp::request(program, mcp::Operation::Read, "note://hello").find("hello from the test server") != std::string::npos);
-    CHECK_THROWS(mcp::request(program, mcp::Operation::Call, "fail"));
+    CHECK(mcp::call(program, "fail", json::object()).failed);
     program.tools = {"fail"};
     CHECK(mcp::request(program, mcp::Operation::Tools).find("\"echo\"") == std::string::npos);  // the agent only sees allowed tools
     CHECK_THROWS(mcp::request(program, mcp::Operation::Call, "echo", {{"text", "hi"}}));
@@ -10458,6 +10460,9 @@ static void test_small_model_harness() {
 #include <cmath>
 #include "design_live_tests.inc"
 #include "discover_tests.inc"
+#include "sanitized_export_tests.inc"
+#include "turn_places_tests.inc"
+#include "mcp_server_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10480,6 +10485,7 @@ int main(int argc, char** argv) {
         {"run fixes: starting a design", test_run_fixes_start_design},
         {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
+        {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},
         {"design live: guided start", test_design_live_start}, {"design live: draw", test_design_live_draw}, {"design live: links and Play", test_design_live_play},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.

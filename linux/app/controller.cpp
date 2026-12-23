@@ -17,6 +17,7 @@
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "delivery.hpp"
 #include "experiments.hpp"
 #include "network.hpp"
@@ -1953,7 +1954,10 @@ void Controller::show_mcp_servers() {
         return;
     }
     std::string text;
-    for (const McpServer& server : servers) text += server.name + ": " + (server.tools.empty() ? std::string("no tools allowed yet") : join(server.tools, ", ")) + "\n";
+    for (const McpServer& server : servers) {
+        text += server.name + ": " + (server.tools.empty() ? std::string("no tools allowed yet") : join(server.tools, ", ")) + "\n";
+        if (!server.env.empty()) text += "  environment: " + mcp::variable_names(server) + "\n";
+    }
     notice.emit(text + "\nEvery call asks first. Manage servers with /mcp in the mason command." + import_hint);
 }
 

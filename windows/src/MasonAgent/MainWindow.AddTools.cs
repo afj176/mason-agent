@@ -124,12 +124,16 @@ public sealed partial class MainWindow
         intro.TextWrapping = TextWrapping.Wrap;
         var name = new TextBox { Header = "Name", PlaceholderText = "docs", MaxLength = 64 };
         var kind = new Segmented("How it runs", new (string Label, string? Glyph)[] { ("Local program", "\uE756"), ("HTTP or HTTPS", "\uE774") }, 0);
-        var program = new TextBox { Header = "Program and arguments", PlaceholderText = "\"C:\\Tools\\docs-mcp.exe\" --stdio", MinWidth = 320 };
+        var program = new TextBox { Header = "Program and arguments", PlaceholderText = "npx -y docs-mcp, or \"C:\\Tools\\docs-mcp.exe\" --stdio", MinWidth = 320 };
+        // docs/design/review-fixes.md §20: what the program finds in its environment, next to where an address has its headers.
+        var variables = new TextBox { Header = "Environment (one per line, NAME=value)", PlaceholderText = "API_KEY=${API_KEY}", AcceptsReturn = true, MinHeight = 48 };
+        var variablesNote = Muted("Values are kept in Mason's data folder on this computer. ${NAME} is read from your environment when the server starts.", 12);
+        variablesNote.TextWrapping = TextWrapping.Wrap;
         var browse = Button("Browse…", async (_, _) =>
         {
             try
             {
-                var picker = new FileOpenPicker(AppWindow.Id); picker.FileTypeFilter.Add(".exe");
+                var picker = new FileOpenPicker(AppWindow.Id); foreach (var ending in new[] { ".exe", ".cmd", ".bat" }) picker.FileTypeFilter.Add(ending);
                 var file = await picker.PickSingleFileAsync();
                 if (file != null) program.Text = "\"" + file.Path + "\"" + (SplitCommandLine(program.Text) is { Length: > 1 } words ? " " + string.Join(' ', words.Skip(1).Select(Quote)) : "");
             }
@@ -144,15 +148,15 @@ public sealed partial class MainWindow
         toolNote.TextWrapping = TextWrapping.Wrap;
         var chosen = new HashSet<string>(StringComparer.Ordinal);
         var programRow = Row(program, browse);
-        void Arrange() { programRow.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
+        void Arrange() { programRow.Visibility = variables.Visibility = variablesNote.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
         kind.Changed += _ => Arrange(); Arrange();
         McpRegistration Draft()
         {
             if (kind.Selected == 0)
             {
                 var words = SplitCommandLine(program.Text);
-                if (words.Length == 0) throw new ArgumentException("Give the program's full path, then its arguments.");
-                return new(name.Text.Trim(), "", chosen.ToArray(), words[0], words[1..]);
+                if (words.Length == 0) throw new ArgumentException("Give the program, then its arguments.");
+                return new(name.Text.Trim(), "", chosen.ToArray(), CodeMcpPrograms.Require(words[0]), words[1..], Env: CodeMcpEnvironment.Parse(variables.Text));
             }
             return new(name.Text.Trim(), address.Text.Trim(), chosen.ToArray(), Headers: CodeMcpRegistry.ParseHeaders(headers.Text));
         }
@@ -192,29 +196,17 @@ public sealed partial class MainWindow
                 if (all.Any(s => s.Name.Equals(server.Name, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("A connector named " + server.Name + " is already added.");
                 all.Add(server); CodeMcpRegistry.Save(Store.Root, all);
                 say("Added " + server.Name + (server.Tools.Length == 0 ? ". It has no tools Mason may call yet." : " with " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") + "."), InfoBarSeverity.Success);
-                name.Text = program.Text = address.Text = headers.Text = ""; tools.Children.Clear(); chosen.Clear();
+                name.Text = program.Text = variables.Text = address.Text = headers.Text = ""; tools.Children.Clear(); chosen.Clear();
                 toolNote.Text = "Find its tools lists what the server offers. Choose the ones Mason may call.";
             }
             catch (Exception e) { fail(e); }
         }, true);
-        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, address, headers, find, toolNote, tools, add);
+        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, variables, variablesNote, address, headers, find, toolNote, tools, add);
     }
 
     static string Quote(string word) => word.Contains(' ') || word.Length == 0 ? "\"" + word + "\"" : word;
 
-    /// <summary>Splits "C:\Program Files\x.exe" --flag "two words" into words, keeping quoted spaces.</summary>
-    internal static string[] SplitCommandLine(string text)
-    {
-        var words = new List<string>(); var current = new System.Text.StringBuilder(); bool quoted = false, any = false;
-        foreach (var c in text.Trim())
-        {
-            if (c == '"') { quoted = !quoted; any = true; continue; }
-            if (char.IsWhiteSpace(c) && !quoted) { if (current.Length > 0 || any) words.Add(current.ToString()); current.Clear(); any = false; continue; }
-            current.Append(c);
-        }
-        if (current.Length > 0 || any) words.Add(current.ToString());
-        return words.ToArray();
-    }
+    static string[] SplitCommandLine(string text) => CodeMcpPrograms.Words(text);
 
     /// <summary>Installed extensions with Choose extension…, Enable or disable and Uninstall. Shared by Settings and Add tools.</summary>
     FrameworkElement ExtensionsSection(Action<string, InfoBarSeverity> say, Action<Exception> fail, CancellationToken cancellation)

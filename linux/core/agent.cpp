@@ -3638,7 +3638,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                     return finish("denied", "The user declined this MCP call. Do not retry it; ask what they want instead.");
                 }
                 emit_({AgentEvent::Kind::Status, "Calling " + server.name + " / " + tool.name, {}});
-                return finish("completed", mcp::request(server, mcp::Operation::Call, tool.name, arguments, cancel));
+                const mcp::Result result = mcp::call(server, tool.name, arguments, cancel);
+                return finish(result.failed ? "failed" : "completed", result.text);
             }
             throw Error(call.name + " is not an MCP tool Mason may call now.");
         }
@@ -3668,7 +3669,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 mcp::remember_start(*server, store_.home());
                 emit_({AgentEvent::Kind::Status, "Calling " + server->name + " / " + tool, {}});
-                return finish("completed", mcp::request(*server, mcp::Operation::Call, tool, parsed_arguments, cancel));
+                const mcp::Result result = mcp::call(*server, tool, parsed_arguments, cancel);
+                return finish(result.failed ? "failed" : "completed", result.text);
             }
             const std::optional<std::string> uri = text("uri");
             if (call.name == "mcp_read" && !uri) throw Error("mcp_read needs a uri.");

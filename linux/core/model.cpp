@@ -175,6 +175,59 @@ HttpResponse http_send(const std::string& method, const std::string& url, const 
 }
 
 namespace {
+struct PieceSink {
+    const std::function<bool(const char*, size_t)>* on_data;
+    long* status;
+    CURL* curl;
+    bool enough = false;
+    std::exception_ptr failure;
+};
+size_t piece_writer(char* data, size_t size, size_t count, void* user) {
+    auto* sink = static_cast<PieceSink*>(user);
+    curl_easy_getinfo(sink->curl, CURLINFO_RESPONSE_CODE, sink->status);
+    try {
+        sink->enough = !(*sink->on_data)(data, size * count);
+    } catch (...) {
+        sink->failure = std::current_exception();
+    }
+    return sink->enough || sink->failure ? 0 : size * count;
+}
+}  // namespace
+
+StreamEnd http_stream(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body, double timeout_seconds,
+                      const std::function<bool(const char*, size_t)>& on_data, long& status, std::map<std::string, std::string>& reply_headers, const CancelToken& cancel) {
+    ensure_curl();
+    Handle handle;
+    if (!handle.curl) throw Error("The network library could not start.");
+    PieceSink sink{&on_data, &status, handle.curl, false, nullptr};
+    status = 0;
+    handle.set_headers(headers);
+    curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(handle.curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+    if (method == "POST") {
+        curl_easy_setopt(handle.curl, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(handle.curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+    }
+    curl_easy_setopt(handle.curl, CURLOPT_TIMEOUT_MS, std::max(1L, static_cast<long>(timeout_seconds * 1000)));
+    curl_easy_setopt(handle.curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle.curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(handle.curl, CURLOPT_PROXY, "");
+    curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, piece_writer);
+    curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(handle.curl, CURLOPT_HEADERFUNCTION, collect_header);
+    curl_easy_setopt(handle.curl, CURLOPT_HEADERDATA, &reply_headers);
+    watch_cancel(handle.curl, &cancel);
+    const CURLcode code = curl_easy_perform(handle.curl);
+    if (sink.failure) std::rethrow_exception(sink.failure);
+    if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
+    curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &status);
+    if (sink.enough) return StreamEnd::Enough;
+    if (code == CURLE_OK) return StreamEnd::Whole;
+    if (code == CURLE_OPERATION_TIMEDOUT) return StreamEnd::TimedOut;
+    return status == 0 ? StreamEnd::Unreached : StreamEnd::Broken;
+}
+
+namespace {
 struct LineSink {
     const std::function<void(const std::string&)>* on_line;
     std::string buffer, error_body;

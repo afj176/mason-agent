@@ -21,6 +21,9 @@ struct McpServer {
     /// may take, set per server.
     std::map<std::string, std::string> headers;
     double timeout_seconds = 20;
+    /// What a server program finds in its environment (docs/design/review-fixes.md §20). ${NAME} and ${NAME:-default} are
+    /// kept as written and read from Mason's own environment when the server starts. Kept in the file, as headers are.
+    std::map<std::string, std::string> env;
     /// Mason's data folder the registration was read from: where an OAuth sign-in for it is kept. Not saved.
     std::string token_home;
 
@@ -41,7 +44,8 @@ struct McpTool {
 
 namespace mcp {
 
-constexpr const char* kProtocolVersion = "2025-06-18";
+/// The version of MCP Mason offers. It goes on with older ones a server answers with (mcp_messages.cpp).
+constexpr const char* kProtocolVersion = "2025-11-25";
 
 /// Every registration, including servers that are switched off. Throws Error when the file cannot be read.
 std::vector<McpServer> all(const fs::path& home);
@@ -56,6 +60,12 @@ enum class Operation { Tools, AllTools, Call, Resources, AllResources, Read };
 /// Connects, does one thing and disconnects. `name` is the tool or the resource URI; `arguments` is the tool's
 /// JSON object. Returns the result as JSON text.
 std::string request(const McpServer& server, Operation operation, const std::string& name = "", const json& arguments = json::object(), const CancelToken& cancel = nullptr);
+/// What a tool gave back, as JSON text. An error the tool reports is its result too, marked as failed.
+struct Result {
+    std::string text;
+    bool failed = false;
+};
+Result call(const McpServer& server, const std::string& tool, const json& arguments, const CancelToken& cancel = nullptr);
 /// Every tool the server offers, whatever the allowlist says, so the user can choose.
 std::vector<McpTool> discover(const McpServer& server, const CancelToken& cancel = nullptr);
 
@@ -66,15 +76,15 @@ std::string native_name(const std::string& server, const std::string& tool);
 std::vector<std::pair<McpServer, McpTool>> native_tools(const std::vector<McpServer>& servers, const CancelToken& cancel = nullptr);
 /// The host of an HTTPS server, or empty for one on this computer or started as a program.
 std::string remote_host(const McpServer& server);
-/// The servers a project's .mcp.json lists (Claude Code's format: {"mcpServers": {name: {command, args} or {url, headers}}}),
-/// for the user to import. Nothing when there is none.
+/// The servers a project's .mcp.json lists (Claude Code's format: {"mcpServers": {name: {command, args, env} or {url, headers}}})
+/// that Mason can take over. Nothing when there is none.
 std::vector<McpServer> project_servers(const std::string& project);
-/// The project's .mcp.json servers that are not registered yet, by name; empty when there are none.
+/// The project's .mcp.json servers that can be registered and are not yet, by name; empty when there are none.
 std::vector<std::string> importable(const std::string& project, const fs::path& home);
 /// Registers the project's .mcp.json servers that are not registered yet, with no tools allowed until the user chooses.
-/// Returns what was done, for the user.
+/// Returns what was done, for the user: also the names of the values that came along, never the values.
 std::string import_project(const std::string& project, const fs::path& home);
-/// Whether the user already let Mason start this stdio server, as it is registered now (name, program and arguments).
+/// Whether the user already let Mason start this stdio server, as it is registered now (name, program, arguments and variables).
 /// HTTP servers need no such approval. A changed command needs it again.
 bool start_approved(const McpServer& server, const fs::path& home);
 /// Remembers that the user let Mason start this stdio server.

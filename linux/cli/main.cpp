@@ -33,6 +33,7 @@
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "models.hpp"
 #include "model_card.hpp"
 #include "model_panels.hpp"
@@ -2280,6 +2281,7 @@ private:
             {"/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"},
             {"/mcp", "List your MCP servers and the tools Mason may call"},
             {"/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"},
+            {"/mcp add NAME --env X=VALUE PROGRAM", "Give the program an environment variable; ${X} is read when it starts"},
             {"/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"},
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
             {"/mcp import", "Register the servers in this project's .mcp.json"},
@@ -2403,7 +2405,7 @@ private:
 
     /// MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.
     void mcp_command(const std::string& rest) {
-        const std::vector<std::string> words = split(rest, ' ', false);
+        const std::vector<std::string> words = mcp::command_words(rest);
         std::vector<McpServer> servers = mcp::all(store_.home());
         auto index = [&](size_t word) -> size_t {
             const std::string wanted = word < words.size() ? to_lower(words[word]) : "";
@@ -2428,7 +2430,7 @@ private:
         };
         const std::string verb = words.empty() ? "list" : to_lower(words[0]);
         if (verb == "import") {
-            term::line("  " + mcp::import_project(workspace_.root(), store_.home()));
+            for (const std::string& line : split(mcp::import_project(workspace_.root(), store_.home()), '\n')) term::line("  " + line);
             return;
         }
         if (verb == "list") {
@@ -2436,27 +2438,20 @@ private:
                 term::line(paint(term::dim, "  This project's .mcp.json lists " + join(offered, ", ") + ". /mcp import registers them."));
             }
             if (servers.empty()) {
-                term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments]."));
+                term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME [--env NAME=VALUE] PROGRAM [ARGS]."));
                 return;
             }
             term::line();
             for (const McpServer& server : servers) {
                 term::line("  " + paint(server.enabled ? term::accent : term::dim, term::pad(server.name, 16)) + " " + term::clip(server.transport(), std::max(20, term::width() - 44)) + (server.enabled ? "" : paint(term::dim, "  off")));
                 term::line(paint(term::dim, "    " + (server.tools.empty() ? std::string("no tools allowed yet") : "may call: " + join(server.tools, ", "))));
+                if (!server.env.empty()) term::line(paint(term::dim, "    environment: " + mcp::variable_names(server)));
             }
             term::line(paint(term::dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."));
         } else if (verb == "add") {
-            if (words.size() < 3) throw Error("Use /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments].");
+            const McpServer server = mcp::typed({words.begin() + 1, words.end()});
             for (const McpServer& existing : servers) {
-                if (to_lower(existing.name) == to_lower(words[1])) throw Error("An MCP server named " + words[1] + " is already registered.");
-            }
-            McpServer server;
-            server.name = words[1];
-            if (words[2].front() == '/') {
-                server.executable = words[2];
-                server.arguments.assign(words.begin() + 3, words.end());
-            } else {
-                server.endpoint = words[2];
+                if (to_lower(existing.name) == to_lower(server.name)) throw Error("An MCP server named " + server.name + " is already registered.");
             }
             mcp::validate(server);
             servers.push_back(server);
