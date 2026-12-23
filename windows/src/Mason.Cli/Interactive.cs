@@ -39,10 +39,11 @@ internal sealed partial class Interactive
 
     public const string Usage = """
         mason [--workspace PATH] [--resume [SESSION]] [--endpoint LOOPBACK --model ID]
-              [--plan | --review | --edits | --auto | --full-access]
+              [--plan | --review | --edits | --auto | --full-access] [--trust]
           Opens the coding agent in the current folder (or --workspace). Without --endpoint and --model it
           uses the connections saved by Mason Agent. New sessions ask before each edit and command (--review).
           --full-access never asks before edits, commands or sites (saved deny rules still apply).
+          The first time in a folder mason asks whether you trust it; --trust answers that beforehand.
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
           Chat with a model, with web, skills and MCP tools. Shares its conversations with Mason Agent's Chat;
           --resume continues the latest one.
@@ -59,12 +60,13 @@ internal sealed partial class Interactive
     {
         if (args is ["--run-due"]) return RunDue();
         Term.Start();
-        var values = new Dictionary<string, string>(StringComparer.Ordinal); var flags = new HashSet<string>(StringComparer.Ordinal);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal); var flags = new HashSet<string>(StringComparer.Ordinal); bool trust = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Unexpected argument: " + args[i]);
             var name = args[i][2..];
             if (name is "auto" or "edits" or "review" or "read-only" or "plan" or "full-access") { flags.Add(name == "plan" ? "read-only" : name); continue; }
+            if (name == "trust") { trust = true; continue; }
             if (name == "resume" && (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))) { values["resume"] = ""; continue; }
             if (name is not ("workspace" or "endpoint" or "model" or "resume") || i + 1 >= args.Length || !values.TryAdd(name, args[++i]))
                 throw new ArgumentException("Unknown or repeated option --" + name + ". Run mason --help.");
@@ -75,6 +77,8 @@ internal sealed partial class Interactive
         var scope = new CodeWorkspace(values.GetValueOrDefault("workspace") ?? Environment.CurrentDirectory);
         string host = Path.GetFullPath(DataHome());
         if (CodePaths.Contains(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
+        CodeTrust.FirstStart(host);
+        if (!Enter(host, scope.Root, trust)) return 0;
         using var store = Open(host, scope.Root);
         // harness-speed §9: the session index lists them; only the session that is opened is read.
         var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -365,6 +369,7 @@ internal sealed partial class Interactive
         // design-tools.md §4.7: what was done to this session in Mason Agent (comments, knob keeps, Build it) is here too.
         TakeFromApp();
         if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
+        if (!Enter(host, session.Workspace)) return;
         // asks.md §5: a bare number answers the open question or access request with that answer.
         if (CodeAsks.Pick(session.Ask, input) is { } picked)
         {
@@ -544,6 +549,7 @@ internal sealed partial class Interactive
     }
     static void Show(CodeSession owner, CodeActivity activity)
     {
+        if (activity.Tool == CodeTrust.LeftOutTool) { SayLeftOut(); return; }
         if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);

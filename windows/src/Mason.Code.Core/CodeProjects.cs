@@ -94,6 +94,7 @@ public sealed partial class CodeStore
         var project = RequireProject(id);
         if (SessionsFor(id).Any(s => s.State is "Running" or "Awaiting review"))
             throw new InvalidOperationException("Finish or stop the project's active run before removing it.");
+        CodeTrust.Forget(SettingsRoot, project.Workspace);
 
         // Only move the catalog entry. Journals, workspace files and offline folders are never opened.
         var projects = projectState.Projects;

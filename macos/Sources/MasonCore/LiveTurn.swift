@@ -202,6 +202,10 @@ public struct LiveTurn: Equatable {
             append(.marker, mark.line, now: now)
             items[items.count - 1].ended = now
             items[items.count - 1].activity = mark.id
+        case .leftOut:
+            closeStreams(now)
+            append(.marker, Trust.leftOut, now: now)
+            items[items.count - 1].ended = now
         case .followUp, .caught, .progress, .designChecks, .steered:
             break
         }

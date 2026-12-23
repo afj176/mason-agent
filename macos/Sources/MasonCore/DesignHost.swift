@@ -46,6 +46,7 @@ extension Agent {
                     host.computer = parent.computer
                     host.webTransport = parent.webTransport; host.webResolve = parent.webResolve
                     host.hooksNeedSandbox = parent.hooksNeedSandbox
+                    host.userHome = parent.userHome; host.trustHome = parent.trustHome
                     host.visionPinned = parent.visionPinned
                     var copy = base
                     do {

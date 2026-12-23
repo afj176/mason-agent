@@ -31,6 +31,11 @@ public sealed class CodeWorkspace
     static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase) { SandboxFolder, LegacySandboxFolder, ".git" };
     readonly StringComparison comparison = StringComparison.OrdinalIgnoreCase;
     public string Root { get; }
+    /// <summary>The user trusts this folder (<see cref="CodeTrust"/>), so its instructions may bring in other files with
+    /// @path. Left unset, they are named but not read.</summary>
+    public bool Trusted { get; set; }
+    /// <summary>An @path was left out of <see cref="Instructions(string)"/> because the folder isn't trusted.</summary>
+    public bool ImportsLeftOut { get; private set; }
     public CodeWorkspace(string root)
     {
         Root = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(root));
@@ -207,9 +212,12 @@ public sealed class CodeWorkspace
     // docs/design/harness-parity.md §4: layered AGENTS.md / CLAUDE.md (CodeInstructions); too long is clipped, never an error.
     string Instructions(string relative, bool includeRoot)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var head = includeRoot ? CodeInstructions.Context(Root, seen) : "";
-        var tail = CodeInstructions.ForPath(Root, Relative(Resolve(relative)), seen);
+        var imports = new CodeImports(Root, Trusted);
+        // Read either way, so a deeper folder's file never repeats what the system prompt has already.
+        var head = CodeInstructions.Context(Root, imports);
+        var tail = CodeInstructions.ForPath(Root, Relative(Resolve(relative)), imports);
+        ImportsLeftOut |= imports.LeftOut;
+        if (!includeRoot) return tail;
         return head.Length == 0 ? tail : tail.Length == 0 ? head : head + "\n\n" + tail;
     }
     internal static byte[] Bytes(string content, bool bom)

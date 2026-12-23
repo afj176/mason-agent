@@ -175,6 +175,7 @@ internal sealed partial class Interactive
     public static int RunDue()
     {
         var home = Path.GetFullPath(DataHome());
+        CodeTrust.FirstStart(home);
         var started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now);
         if (started.Count == 0) Console.WriteLine("No schedule is due.");
         foreach (var (name, outcome) in started) Console.WriteLine(name + ": " + outcome);
@@ -342,6 +343,7 @@ internal sealed partial class Interactive
             if (mine.Any(s => s.Title.Equals(slug, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An experiment named " + slug + " already exists.");
             var destination = scope.Root.TrimEnd('\\') + "-" + slug;
             var origin = await Busy("Copying the project into a worktree", token => CodeExperiment.Fork(session, destination, "mason/" + slug, token));
+            CodeTrust.TrustCopy(host, session.Workspace, destination);
             CodeExperiment.Continue(store, session, destination, origin, slug);
             Lines("Created " + destination + " on branch mason/" + slug + ".\nWork in it with mason --workspace \"" + destination + "\"; /experiment diff " + slug + " shows what it changed.");
             return;

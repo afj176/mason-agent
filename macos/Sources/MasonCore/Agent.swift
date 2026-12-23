@@ -60,6 +60,8 @@ public enum AgentEvent {
     /// The conversation was compacted to make room: one muted line in the thread (small-model-harness.md §6). Sent
     /// again with the same id once the model's own count of the new prompt is known.
     case compacted(Compacted)
+    /// The folder isn't trusted and nobody could be asked: parts of the project were left out (Trust.leftOut).
+    case leftOut
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -420,6 +422,15 @@ public final class Agent {
     }
     /// The user's home, where ~/.mason/AGENTS.md, ~/.mason/hooks.json and ~/.claude live. Tests give their own.
     public var userHome = URL(fileURLWithPath: NSHomeDirectory())
+    /// The data folder with the user's trusted folders; nil is the one the session is kept in.
+    public var trustHome: URL?
+    /// Whether this request's folder is trusted (docs/design/review-fixes.md §4). Without that, the parts of the project
+    /// that act by themselves are left out.
+    var trusted = false
+    /// The files this request's instructions brought in.
+    var imports = Imports(project: "/", trusted: false)
+    /// Set once the user was told that something was left out.
+    var saidLeftOut = false
     /// This request's hooks (harness-parity §12): the user's, and the project's once allowed.
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.
@@ -573,20 +584,26 @@ public final class Agent {
         if let turn = session.turns.last { emit(.progress(turn)) }
     }
 
-    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto or Full access.
+    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, in Auto and at Full access.
+    /// Below those the ones before a check are asked about, once the request changed something to check.
     /// A skipped hook is distinct from a successful one, even if neither has a failure to hand back.
-    func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> (failure: String?, ranAll: Bool) {
-        guard policy?.hooks == true, session.permission.allowsAuto, !session.askOnly, !hooksNeedSandbox || session.permission == .fullAccess || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else {
+    func runHooks(_ event: String, in workspace: Workspace, session: inout Session) async -> (failure: String?, ranAll: Bool) {
+        let asks = event == "beforeVerify" && helperScope == nil && session.turns.last?.changes.isEmpty == false
+        guard policy?.hooks == true, session.permission != .readOnly, !session.askOnly, session.permission.allowsAuto || asks,
+              !hooksNeedSandbox || session.permission != .auto || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else {
             return (nil, false)
         }
+        let marked = found.workflows.filter { $0.value.events.contains(event) }.sorted { $0.key < $1.key }
+        guard trusted || marked.isEmpty else { sayLeftOut(&session); return (nil, false) }
         var failures: [String] = [], ran = false, skipped = false
         // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
         defer { if ran { forgetRewrittenSeen(workspace) } }
-        for (name, workflow) in found.workflows.sorted(by: { $0.key < $1.key }) where workflow.events.contains(event) {
+        for (name, workflow) in marked {
             do { try policy?.check("run_workflow", workflow: name) } catch {
                 skipped = true
                 continue
             }
+            guard await mayRun(name, workflow, session: &session) else { skipped = true; continue }
             emit(.status("Running the \(name) hook"))
             ran = true
             // At Full access commands run outside the sandbox, the project's workflows too.
@@ -996,6 +1013,8 @@ public final class Agent {
         if session.title == "New session" { session.title = input.count > 55 ? String(input.prefix(55)) + "…" : input }
         let servers = Mcp.enabled(home: home)
         policy = Policies.load(home: home, workspace: workspace.root.path)
+        trusted = trusts(session)
+        imports = Imports(project: workspace.root.path, trusted: trusted, home: userHome.path)
         // Each allowed MCP tool is also a native function with the server's own schema (harness-parity §11).
         // A stdio server is started for its schemas only when the user already let Mason start it (harness-parity §11).
         let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
@@ -1033,7 +1052,8 @@ public final class Agent {
         }
         // The user's and the project's instructions (harness-parity §4); a subfolder's come with the first tool result there.
         instructionFolders = []
-        if helperScope == nil, let instructions = ProjectInstructions.base(workspace, home: userHome.path) { prompt += "\n\n" + instructions }
+        if helperScope == nil, let instructions = ProjectInstructions.base(workspace, imports: imports) { prompt += "\n\n" + instructions }
+        var leftOut = imports.leftOut
         if session.messages.first?.role == "system" { session.messages[0].content = prompt }
         else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0); TurnPlaces.inserted(&session, at: 0) }
         // Hooks (harness-parity §12): the user's run as they are; the project's are asked about once, and again
@@ -1041,6 +1061,7 @@ public final class Agent {
         hooks = []; stopBlocks = 0
         if helperScope == nil {
             var found = Hooks.load(project: workspace.root, home: userHome)
+            if !trusted, found.contains(where: \.project) { found.removeAll { $0.project }; leftOut = true }
             let listed = found.filter(\.project).map { $0.event + ($0.matcher.isEmpty ? "" : " (\($0.matcher))") + ": " + $0.command }
             if !listed.isEmpty {
                 let fingerprint = Hooks.fingerprint(found), dataHome = store.folder.deletingLastPathComponent()
@@ -1126,6 +1147,7 @@ public final class Agent {
             started.answering = design.isEmpty ? nil : design
             session.turns.append(started)
         }
+        if leftOut { sayLeftOut(&session) }
         session.state = "Running"; session.detail = ""
         persist(session)
         do {
@@ -1155,7 +1177,7 @@ public final class Agent {
             var failures: [Failure] = [], rejectedPaths = 0
             var stuck: String?
             // With hooks on, the project's afterPlan workflows run before any work.
-            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session).failure {
+            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: &session).failure {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
             var window = await model.contextWindow()
@@ -1361,7 +1383,7 @@ public final class Agent {
                             session.verification = "Project verification unavailable or changed"
                         } else if required?.isEmpty == false {
                             let before = Snapshot.capture(workspace)
-                            let result = await runHooks("beforeVerify", in: workspace, session: session)
+                            let result = await runHooks("beforeVerify", in: workspace, session: &session)
                             if let failure = result.failure {
                                 session.verification = "Project verification failed"
                                 caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
@@ -1466,8 +1488,9 @@ public final class Agent {
                     pendingChecks.removeAll()
                     var result = await perform(call, in: workspace, session: &session)
                     for path in Agent.paths(of: call) {
-                        if let more = ProjectInstructions.folders(toward: path, in: workspace, included: &instructionFolders, home: userHome.path) { result += "\n\n" + more }
+                        if let more = ProjectInstructions.folders(toward: path, in: workspace, included: &instructionFolders, imports: imports) { result += "\n\n" + more }
                     }
+                    if imports.leftOut { sayLeftOut(&session) }
                     // PreToolUse context, then the PostToolUse hooks (harness-parity §12).
                     if !hookContext.isEmpty { result += "\n[From the PreToolUse hook:] " + hookContext }
                     if !hooks.isEmpty, !hookDenied {
@@ -1488,7 +1511,7 @@ public final class Agent {
                     }
                     streak.append(Attempt(result: result, waited: ["poll_job", "terminal_status"].contains(call.name) && Date().timeIntervalSince(started) >= 1))
                     // After an edit, the project's afterEdit hooks say at once whether it broke something.
-                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: session).failure {
+                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: &session).failure {
                         result += "\n[" + failure + "]"
                     }
                     // The 3rd and 4th identical calls with the same result: they ran, and the model hears so each time,

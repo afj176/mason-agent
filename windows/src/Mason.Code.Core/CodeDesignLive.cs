@@ -228,7 +228,8 @@ public static partial class CodeDesign
             FixDifferences = "Fix the differences", LooksRight = "Looks right", Opacity = "Opacity",
             CompareEmpty = "Mason could not open the built page. Set it in Preview, then Compare again.",
             CompareNote = "Mason compared the two pictures region by region", OverlayNote = "the built page over the frame",
-            FrameLabel = "Frame", BuiltLabel = "Built page", Comparing = "Comparing…";
+            FrameLabel = "Frame", BuiltLabel = "Built page", Comparing = "Comparing…",
+            CompareAsks = "Mason asks in the conversation before it starts the project’s server.";
         public static string CompareHeader(string frame, string page) => $"Compare · {frame} with {page}";
         public static string Differences(int n) => n == 1 ? "1 difference" : n + " differences";
         public static string CompareHint(int width) => $"Side by side: both at {width} wide · Overlay and Difference use the same two pictures · Esc closes Compare";

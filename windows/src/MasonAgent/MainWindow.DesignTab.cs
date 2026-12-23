@@ -81,6 +81,8 @@ public sealed partial class MainWindow
     sealed record DesignHost(Func<CodeSession?> Current, CodeStore Store, Action<string> Say, Action Changed, Action<string> SendRequest,
         Action<string> AskVariants, Action<CodeSession, string> Note, Func<bool> Busy)
     {
+        /// <summary>Asks in the conversation, as for a command the model runs (Compare's server).</summary>
+        public Func<CodeSession, CodeApproval, CancellationToken, Task<bool>> Ask { get; init; } = (_, _, _) => Task.FromResult(false);
         /// <summary>run-fixes.md §6: Start a design sets the request box to "Design " with the cursor after it.</summary>
         public Action StartDesign { get; init; } = () => { };
         /// <summary>design-canvas.md §7: adds a line to the message box, for the user to send.</summary>
@@ -245,7 +247,7 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(play, Words.Play);
 
         DesignPanel panel = null!;
-        CodeSession? shown = null;
+        CodeSession? shown = null; CancellationTokenSource? compareAsk = null;
         bool flow = false;
         string? source = null;
         string canvasView = "size", mode = "", drawTool = "pen";
@@ -774,6 +776,7 @@ public sealed partial class MainWindow
         }
         void CloseCompare()
         {
+            compareAsk?.Cancel();
             compareView.View.Visibility = Visibility.Collapsed;
             if (Live() is { } live) live.Compare = null;
             Overlays();
@@ -781,13 +784,28 @@ public sealed partial class MainWindow
         async Task OpenCompare(string frame, string? page)
         {
             if (shown == null) return;
-            var s = shown;
+            var s = shown; if (!await TrustFolder(s.Workspace) || shown != s) return;
             compareView.View.Visibility = Visibility.Visible; Overlays();
             if (CodeDesign.Live(s.Id).Compare is { } ready && ready.Frame.Equals(CodeDesign.Normalize(frame), StringComparison.OrdinalIgnoreCase)) { compareView.Show(ready); return; }
-            compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page is { Length: > 0 } ? "/" + page.TrimStart('/') : "/"), Words.Comparing);
+            void Say(string words) { if (shown == s) compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page is { Length: > 0 } ? "/" + page.TrimStart('/') : "/"), words); }
+            // docs/design/review-fixes.md §4: the project's server starts when the user lets it, like any command.
+            async Task<bool> MayStart(CodeApproval request)
+            {
+                bool yes = false;
+                await OnUiAsync(async () =>
+                {
+                    if (shown != s || compareView.View.Visibility != Visibility.Visible) return;
+                    using var closed = compareAsk = new CancellationTokenSource();
+                    Say(Words.CompareAsks);
+                    try { yes = await host.Ask(s, request, closed.Token); } catch (OperationCanceledException) { } finally { compareAsk = null; }
+                    Say(Words.Comparing);
+                });
+                return yes;
+            }
+            Say(Words.Comparing);
             try
             {
-                var result = await Task.Run(() => CodeDesignRender.Compare(s.Workspace, frame, page, CancellationToken.None));
+                var result = await Task.Run(() => CodeDesignRender.Compare(Store.Root, s, frame, page, (request, _) => MayStart(request), CancellationToken.None));
                 CodeDesign.Live(s.Id).Compare = result;
                 if (shown == s && compareView.View.Visibility == Visibility.Visible) compareView.Show(result);
             }
@@ -1159,7 +1177,7 @@ public sealed partial class MainWindow
         {
             bool other = !ReferenceEquals(shown, next) || shown?.Workspace != next?.Workspace, project = shown?.Workspace != next?.Workspace;
             shown = next;
-            if (other) { if (lookOpen) OpenLook(false); if (project) { parts.Clear(); Post(new { project = 1 }); } findings = []; look = null; lookKey = null; flow = false; source = null; canvasView = "size"; Post(new { cardSize = (object?)null }); origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
+            if (other) { compareAsk?.Cancel(); if (lookOpen) OpenLook(false); if (project) { parts.Clear(); Post(new { project = 1 }); } findings = []; look = null; lookKey = null; flow = false; source = null; canvasView = "size"; Post(new { cardSize = (object?)null }); origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
             Reload(null);
             if (other) { framesKey = null; SendFrames(fit: true); }
         }

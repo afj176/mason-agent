@@ -36,7 +36,7 @@ public sealed partial class MainWindow
     FrameworkElement BuildCodeWorkspace()
     {
         // harness-speed §9: open from the session index; a session is read in full when it is opened.
-        try { codeStore = new CodeStore(Store.Root, lazy: true); }
+        try { CodeTrust.FirstStart(Store.Root); codeStore = new CodeStore(Store.Root, lazy: true); }
         catch (Exception error) { return TroubleNotice("Code sessions are unavailable", error.Message, "Close another Mason Agent instance using this profile, or inspect the saved session files. Existing sessions have not been replaced."); }
         var store = codeStore!;
         var references = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
@@ -57,7 +57,7 @@ public sealed partial class MainWindow
         Segmented agentMode = null!;
         // Approval cards line up with the message box under them: the same 720 px column, the same left edge.
         var approvalHost = new ContentControl { MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        TaskCompletionSource<bool>? pendingApproval = null;
+        TaskCompletionSource<bool>? pendingApproval = null; var askTurn = new SemaphoreSlim(1, 1);
         Grid transcriptBody = null!;
         ProgressRing spinner = null!;
         Button stop = null!, newSession = null!;
@@ -834,7 +834,7 @@ public sealed partial class MainWindow
             request=>{if(session==null||codeOperation!=null)return;draft.Text=request;_=Send();},
             frame=>{variantsAskFor=frame;ShowAsk();},
             (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(IOException){}if(owner==session)RenderTranscript();},
-            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign(),AddToMessage=text=>{if(session==null)return;draft.Text=draft.Text.Trim().Length==0?text:draft.Text.TrimEnd()+"\n"+text;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
+            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign(),Ask=AskInTurn,AddToMessage=text=>{if(session==null)return;draft.Text=draft.Text.Trim().Length==0?text:draft.Text.TrimEnd()+"\n"+text;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
         panelBody.Children.Add(designPanel.View);
         // design-live.md §3 and §6: the adjustment bar and Start a design sit above the message box, as the asks do.
         startPanel=BuildStartPanel(()=>{draft.PlaceholderText=compactComposer?"Ask for a change…":"Ask for a change, or @ a file";ShowStarters(transcript,true);},message=>state.Text=message,
@@ -864,12 +864,14 @@ public sealed partial class MainWindow
             }
             catch(Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException){state.Text=e.Message;}
         };
-        designHandoff=(file,frame)=>
+        designHandoff=async(file,frame)=>
         {
-            if(codeOperation!=null){state.Text="Finish or stop the active run, then open the design again.";return;}
             try
             {
-                var imported=CodeDesignHandoff.Import(store,File.ReadAllText(file));
+                var handed=File.ReadAllText(file);
+                if(CodeDesignHandoff.Folder(handed) is {Length:>0} folder&&!await TrustFolder(folder))return;
+                if(codeOperation!=null){state.Text="Finish or stop the active run, then open the design again.";return;}
+                var imported=CodeDesignHandoff.Import(store,handed);
                 if(session!=imported)Select(imported);else designPanel.Show(imported);
                 OpenPanel("design");
                 if(frame is {Length:>0})designPanel.Focus(CodeDesign.Normalize(frame).StartsWith("design",StringComparison.OrdinalIgnoreCase)?frame:CodeDesign.Find(designPanel.State!,frame)?.Path??frame);
@@ -1169,8 +1171,10 @@ public sealed partial class MainWindow
         void CaptureProject()
         {
             if (session != null || Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_PROJECT") is not { Length: > 0 } folder || !Directory.Exists(folder)) return;
+            CodeTrust.Trust(Store.Root, folder);
             var owner = store.AddProject(folder); Select(store.LastSession(owner.Id) ?? NewSession(owner.Workspace), owner);
         }
+        extraCaptures.Add(("trust-folder", () => CaptureTrust(@"C:\Users\Sam\Downloads\storefront-main")));
         void CaptureViewer(string? kind)
         {
             Navigate("Code"); CaptureProject(); notesTray.Close(); if (!heldSend) holdLine.Visibility = Visibility.Collapsed; if (session == null) return;
@@ -1766,7 +1770,12 @@ public sealed partial class MainWindow
         var args = Environment.GetCommandLineArgs(); int workspaceArg = Array.IndexOf(args, "--code-workspace");
         if (workspaceArg >= 0 && workspaceArg + 1 < args.Length)
         {
-            try { project=store.AddProject(args[workspaceArg+1]);session=store.LastSession(project.Id)??NewSession(project.Workspace); }
+            try
+            {
+                var given=new CodeWorkspace(args[workspaceArg+1]).Root;
+                if(CodeTrust.Trusted(Store.Root,given)){project=store.AddProject(given);session=store.LastSession(project.Id)??NewSession(project.Workspace);}
+                else _=OpenFolder(given);
+            }
             catch (Exception error) { state.Text = error.Message; }
         }
         viewerChanged = () => { Arrange(); RenderTranscript(); };
@@ -1915,6 +1924,7 @@ public sealed partial class MainWindow
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
                 var dest=session.Workspace+"-"+slug;
                 var origin=await CodeExperiment.Fork(session,dest,"mason/"+slug,CancellationToken.None);
+                CodeTrust.TrustCopy(Store.Root,session.Workspace,dest);
                 Select(CodeExperiment.Continue(store,session,dest,origin,slug),store.ProjectForWorkspace(dest));
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
@@ -1950,19 +1960,27 @@ public sealed partial class MainWindow
             finally { dialogOpen = false; Enable(); }
         }
         void SelectProject(CodeProject owner)=>Select(store.LastSession(owner.Id),owner);
-        void NewProjectSession(CodeProject owner)
+        async void NewProjectSession(CodeProject owner)
         {
-            if(codeOperation!=null||!TrySaveCurrent())return;
-            try{Select(NewSession(owner.Workspace),owner);}catch(Exception error){state.Text="Could not start a session · "+error.Message;}
+            try{if(codeOperation==null&&await TrustFolder(owner.Workspace)&&codeOperation==null&&TrySaveCurrent())Select(NewSession(owner.Workspace),owner);}
+            catch(Exception error){state.Text="Could not start a session · "+error.Message;}
         }
         async Task OpenWorkspace()
         {
             if (codeOperation != null) return;
             try
             {
-                var folder=await new FolderPicker(AppWindow.Id).PickSingleFolderAsync();
-                if(folder==null||!TrySaveCurrent())return;
-                var owner=store.AddProject(folder.Path);
+                if(await new FolderPicker(AppWindow.Id).PickSingleFolderAsync() is {} folder)await OpenFolder(folder.Path);
+            }
+            catch (Exception error) { state.Text = error.Message; }
+        }
+        // The question comes first: on Cancel the project isn't added and the session on screen stays.
+        async Task OpenFolder(string path)
+        {
+            try
+            {
+                if(!await TrustFolder(path)||codeOperation!=null||!TrySaveCurrent())return;
+                var owner=store.AddProject(path);
                 Select(store.LastSession(owner.Id)??NewSession(owner.Workspace),owner);
             }
             catch (Exception error) { state.Text = error.Message; }
@@ -3051,12 +3069,19 @@ public sealed partial class MainWindow
                 if (LiveTrace.On) LiveTrace.Log("refresh", string.Join(" ", parts));
             });
         }
-        async Task<bool> Approve(CodeApproval request, CancellationToken cancellation)
+        Task<bool> Approve(CodeApproval request, CancellationToken cancellation) => AskInTurn(liveOwner ?? session, request, cancellation);
+        // One question at a time: Compare can ask while a run works.
+        async Task<bool> AskInTurn(CodeSession? owner, CodeApproval request, CancellationToken cancellation)
+        {
+            await askTurn.WaitAsync(cancellation);
+            try { return await AskOnCard(owner, request, cancellation); }
+            finally { askTurn.Release(); }
+        }
+        async Task<bool> AskOnCard(CodeSession? owner, CodeApproval request, CancellationToken cancellation)
         {
             if (View() == CodeWorkspaceView.Review) SelectView(CodeWorkspaceView.Workbench);
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); pendingApproval = completion;
             using var registration = cancellation.Register(() => completion.TrySetCanceled(cancellation));
-            var owner = liveOwner ?? session;
             // Elsewhere: another session, or a background run's thread open in the viewer beside this run.
             bool elsewhere = owner != null && (owner != session || session?.SelectedTab?.StartsWith("run:", StringComparison.Ordinal) == true && session.ViewerVisible);
             // computer-use.md board A: one app per card, Allow for this session · Always allow · Deny.
@@ -3152,7 +3177,10 @@ public sealed partial class MainWindow
                 // access.md board B: once, this session, always, decline.
                 var allowSession = Button(CodeSessionAllows.Button, (_, _) => { CodeSessionAllows.AllowCommands(owner.Id); completion.TrySetResult(true); });
                 AutomationProperties.SetName(allowSession, CodeSessionAllows.Button);
-                approvalBody.Children.Add(Row(allow, allowSession, always, decline));
+                // Beside an open side panel the four don't fit on one line.
+                var answers = new WrapRow { Spacing = 8, LineSpacing = 8 };
+                foreach (var answer in new[] { allow, allowSession, always, decline }) answers.Children.Add(answer);
+                approvalBody.Children.Add(answers);
             }
             else approvalBody.Children.Add(Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
@@ -3216,6 +3244,7 @@ public sealed partial class MainWindow
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = Typed(draft).Trim(); if (input.Length == 0) return;
             var owner = session; var home = CodeStore.Home(owner);
+            if (!await TrustFolder(home) || owner != session) return;
             try
             {
                 var permission = owner.Mode == "ask" ? CodePermission.ReadOnly : owner.Permission;
@@ -3265,6 +3294,8 @@ public sealed partial class MainWindow
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = custom != null ? "" : Typed(draft).Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
+            // A folder that isn't trusted yet is asked about before anything is read; on Cancel the message stays in the box.
+            var asker = session; if (!await TrustFolder(asker.Workspace) || asker != session || codeOperation != null) return;
             // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
             if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }
             if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }

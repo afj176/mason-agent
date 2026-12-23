@@ -1,0 +1,30 @@
+namespace Mason.Code;
+
+public sealed partial class CodeEngine
+{
+    bool leftOutSaid;
+    /// <summary>The run goes on without the parts of an untrusted project that act by themselves, and says so once.</summary>
+    void LeftOut(CodeSession session)
+    {
+        // A helper works for a run that says it.
+        if (leftOutSaid || session.HelperParent != null) return;
+        leftOutSaid = true;
+        session.Activities.Add(new CodeActivity { Tool = CodeTrust.LeftOutTool, State = "Completed", Result = CodeTrust.LeftOut });
+        store.Save(session); Changed();
+    }
+
+    /// <summary>Whether a workflow Mason starts by itself may run, as the note for its row; null when it may not. It is a
+    /// command like any other (docs/design/review-fixes.md §4): saved rules answer first, then the access level or the user.</summary>
+    async Task<string?> StartsWorkflow(CodeWorkspace scope, CodeSession session, string name, ProjectWorkflow workflow, CodeHookRun? hooks, CancellationToken cancellation)
+    {
+        var request = CodeProjectCommand.Question(scope.Root, workflow.Directory, workflow.Executable, workflow.Arguments,
+            "The project's workflow " + name + ", from mason.workflows.json. Mason runs it by itself, with your Windows account.");
+        if (CodeProjectCommand.Answered(store.SettingsRoot, session, ref request, name) is { } known) return known.Allowed ? known.Note : null;
+        if (hooks != null) await hooks.Notify(request.Description, cancellation);
+        var (state, detail) = (session.State, session.Detail);
+        session.State = "Awaiting review"; session.Detail = "Review required · run command"; store.Save(session); Changed();
+        bool allowed = await AskOncePerRun(request, cancellation); cancellation.ThrowIfCancellationRequested();
+        session.State = state; session.Detail = detail; store.Save(session); Changed();
+        return !allowed ? null : CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
+    }
+}

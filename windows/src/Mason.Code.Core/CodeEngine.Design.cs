@@ -44,7 +44,7 @@ public sealed partial class CodeEngine
             try
             {
                 session.Detail = "Comparing " + Path.GetFileName(frame) + " with the built page"; Changed();
-                var result = await CodeDesignRender.Compare(scope.Root, frame, page, ct, startPreview: false);
+                var result = await CodeDesignRender.Compare(scope.Root, frame, page, ct);
                 live.Compare = result; CodeDesign.RaiseLive(scope.Root);
                 if (result.Diffs.Count > 0) return result.Check();
             }

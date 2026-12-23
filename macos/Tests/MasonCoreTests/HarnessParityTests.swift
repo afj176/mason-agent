@@ -315,19 +315,20 @@ final class HarnessParityTests: XCTestCase {
         try write("app/web/AGENTS.md", "Web rules.")
         try write("app/web/page.ts", "x")
         let workspace = try Workspace(path: folder.path)
-        let base = try XCTUnwrap(ProjectInstructions.base(workspace, home: home.path))
+        let imports = Imports(project: folder.path, trusted: true, home: home.path)
+        let base = try XCTUnwrap(ProjectInstructions.base(workspace, imports: imports))
         XCTAssertTrue(base.contains("Use tabs."))
         XCTAssertTrue(base.contains("Run make test."))
         XCTAssertTrue(base.contains("Short names."), "@path imports are read")
         XCTAssertTrue(base.contains("My local note."))
         XCTAssertLessThan(base.range(of: "Use tabs.")!.lowerBound, base.range(of: "Run make test.")!.lowerBound, "user first, then the project")
         var included: Set<String> = []
-        let folders = try XCTUnwrap(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, home: home.path))
+        let folders = try XCTUnwrap(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, imports: imports))
         XCTAssertLessThan(folders.range(of: "App folder rules.")!.lowerBound, folders.range(of: "Web rules.")!.lowerBound)
-        XCTAssertNil(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, home: home.path), "given once")
+        XCTAssertNil(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, imports: imports), "given once")
 
         try write("AGENTS.md", String(repeating: "word ", count: 5000))
-        XCTAssertTrue(try XCTUnwrap(ProjectInstructions.base(workspace, home: home.path)).hasSuffix(ProjectInstructions.clippedNote))
+        XCTAssertTrue(try XCTUnwrap(ProjectInstructions.base(workspace, imports: Imports(project: folder.path, trusted: true, home: home.path))).hasSuffix(ProjectInstructions.clippedNote))
     }
 
     func testTheRunGivesASubfoldersInstructionsWithTheFirstResultThere() async throws {
@@ -686,6 +687,7 @@ final class HarnessParityTests: XCTestCase {
         """#)
         try write(".claude/settings.json", #"{"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "cat > post.json; echo '{\"additionalContext\": \"Checked by the hook.\"}'"}]}]}}"#)
         try write("a.txt", "alpha")
+        Trust.trust(folder.path, home: home)
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .readOnly)
         let model = ScriptedModel([call("read_file", ["path": "a.txt"]), call("run_shell", ["command": "ls"]), ModelReply(text: "Done."), ModelReply(text: "Tests ran.")])

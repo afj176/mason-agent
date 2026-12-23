@@ -834,6 +834,9 @@ public static class CodeDesignHandoff
         return file;
     }
 
+    /// <summary>The folder a handed-off session works in, to ask about before it is imported.</summary>
+    public static string? Folder(string json) => JsonSerializer.Deserialize<CodeSessionTransfer.Exported>(json)?.Session?.Workspace;
+
     /// <summary>The app's side: imports the handed-off session keeping its id. An id the store already has takes the
     /// newer run and comments instead of making a copy.</summary>
     public static CodeSession Import(CodeStore store, string json)

@@ -251,6 +251,12 @@ public static class CodeCommand
         }
         return string.Join(" ",new[]{executable}.Concat(arguments).Select(Quote));
     }
+    /// <summary>A command as the user is asked about it: the program and its arguments, as they were written.</summary>
+    internal static string Shown(string executable,IReadOnlyList<string> arguments)
+    {
+        try{return CommandLine(executable,arguments);}
+        catch(ArgumentException){return string.Join(" ",new[]{executable}.Concat(arguments).Select(Quote));}
+    }
     public static string Quote(string argument)
     {
         if (argument.Length > 0 && !argument.Any(char.IsWhiteSpace) && !argument.Contains('"')) return argument;

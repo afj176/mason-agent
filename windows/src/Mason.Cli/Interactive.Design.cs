@@ -98,9 +98,10 @@ internal sealed partial class Interactive
                 {
                     if (words.Length < 2) throw new ArgumentException("Write it as /design compare NAME [PAGE].");
                     var frame = Frame(words[1]);
+                    if (!Enter(host, session.Workspace)) return;
                     Term.Status("  " + Term.Spinner + " " + CodeDesign.Words.Comparing);
                     DesignCompareResult result;
-                    try { result = await CodeDesignRender.Compare(scope.Root, frame.Path, words.Length > 2 ? words[2] : null, CancellationToken.None); }
+                    try { result = await CodeDesignRender.Compare(host, session, frame.Path, words.Length > 2 ? words[2] : null, (request, token) => Task.FromResult(Approve(request, token)), CancellationToken.None); }
                     catch (InvalidOperationException) { Term.Status(""); Term.Line(Term.Paint(Term.Yellow, "  " + CodeDesign.Words.CompareEmpty)); return; }
                     finally { Term.Status(""); }
                     var (framePic, builtPic) = CodeDesignRender.SaveCompare(scope.Root, result);

@@ -155,11 +155,11 @@ extension Agent {
 
     /// The helper's request: the task, the check, the files it may change with their content (bounded), and the
     /// project's AGENTS.md when there is one. Kept under the 16,000 characters a request may have.
-    static func helperBrief(task: String, files: [String], check: String?, workspace: Workspace) -> String {
+    static func helperBrief(task: String, files: [String], check: String?, workspace: Workspace, imports: Imports) -> String {
         var text = "Task: " + task + "\n"
         if let check, !check.isEmpty { text += "Check: " + check + "\n" }
         text += "You may change only: " + files.joined(separator: ", ") + "\n"
-        if let agents = ProjectInstructions.base(workspace) {
+        if let agents = ProjectInstructions.base(workspace, imports: imports) {
             text += "\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
         }
         text += "\nCurrent content of those files:\n"
@@ -196,7 +196,8 @@ extension Agent {
         let check = (arguments["check"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let check, check.count > 500 { throw MasonError("check is at most 500 characters: how to verify the task.") }
 
-        let brief = Agent.helperBrief(task: task, files: files, check: check, workspace: workspace)
+        let brief = Agent.helperBrief(task: task, files: files, check: check, workspace: workspace,
+                                      imports: Imports(project: workspace.root.path, trusted: trusts(session), home: userHome.path))
         let progress = HelperProgress(HelperTrace(task: task, files: files, check: check?.isEmpty == true ? nil : check, model: model.name,
                                                   contextTokens: (Agent.helperSystemPrompt().count + brief.count) / 4))
         var shown = activity
@@ -224,6 +225,7 @@ extension Agent {
         child.computer = computer
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
+        child.userHome = userHome; child.trustHome = trustHome
         var helper = Session(workspace: session.workspace)
         helper.title = "Helper: " + HelperWords.firstLine(task, limit: 50)
         helper.permission = session.permission

@@ -67,7 +67,7 @@ public enum ScriptOperations {
     public static let usage = """
         mason exec [--workspace PATH] [--endpoint URL --model ID] [--prompt TEXT | --prompt-file PATH] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]… [--profile PATH] [--resume SESSION_ID]
-                   [--max-steps N] [--reasoning auto|off|low|medium|high]
+                   [--max-steps N] [--reasoning auto|off|low|medium|high] [--trust]
         mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE
         mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]
         mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]
@@ -75,7 +75,7 @@ public enum ScriptOperations {
         mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics
         mason git-status --workspace PATH
         mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH
-        mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here]
+        mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here] [--trust]
         mason task-list [--workspace PATH]
         mason task-show --id TASK_ID
         mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID
@@ -87,6 +87,8 @@ public enum ScriptOperations {
           The request is --prompt, --prompt-file PATH, or stdin. --output-schema FILE makes the final answer JSON that follows the schema;
           -o FILE writes the final message to a file; -i FILE sends a picture with the request. Each exec keeps its own journal, or the one in --profile.
           exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.
+          In a folder you don't trust yet, exec leaves out the project's workflows, hooks and imports, and says so on stderr
+          and as leftOut in run.checks. Open the folder in mason once, or add --trust.
           review has the model read one file against what it was meant to do; it exits 2 when it finds something.
           browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.
           serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.
@@ -103,19 +105,22 @@ public enum ScriptOperations {
 
     static func readStandardInput() -> String { String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self) }
 
-    /// `model` replaces the endpoint in tests. `write` receives each line.
-    public static func run(_ arguments: [String], model: ChatModel? = nil, write: @escaping (String) -> Void) async -> Int32 {
+    /// `home` is Mason's data folder. `model` replaces the endpoint in tests. `warn` receives what goes to stderr, and
+    /// `write` each line.
+    public static func run(_ arguments: [String], home: URL = DataHome.url, model: ChatModel? = nil,
+                           warn: @escaping (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }, write: @escaping (String) -> Void) async -> Int32 {
         func event(_ type: String, _ data: [String: Any]) {
             guard let encoded = try? JSONSerialization.data(withJSONObject: ["type": type, "data": data], options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
             write(String(decoding: encoded, as: UTF8.self))
         }
         do {
             guard let operation = arguments.first, names.contains(operation) else { throw MasonError("Unknown operation.") }
-            var values: [String: String] = [:], auto = false, failOnApproval = false, index = 1
+            var values: [String: String] = [:], auto = false, failOnApproval = false, trust = false, index = 1
             var level: Permission?, images: [String] = []
             while index < arguments.count {
                 var name = arguments[index]; index += 1
                 if operation == "exec", name == "--fail-on-approval" { failOnApproval = true; continue }
+                if operation == "exec" || operation == "task-start", name == "--trust" { trust = true; continue }
                 if name == "--auto" { auto = true; level = .auto; continue }
                 if name == "--edits" { level = .workspaceEdits; continue }
                 if name == "--plan" { level = .readOnly; continue }
@@ -134,7 +139,7 @@ public enum ScriptOperations {
                 return value
             }
             if operation.hasPrefix("task-") {
-                let home = values["task-home"].map { URL(fileURLWithPath: $0) } ?? DataHome.url
+                let home = values["task-home"].map { URL(fileURLWithPath: $0) } ?? home
                 switch operation {
                 case "task-run":
                     BackgroundTasks.detach()
@@ -143,6 +148,7 @@ public enum ScriptOperations {
                     let prompt = try values["prompt-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? get("prompt")
                     let endpoint = ModelEndpoint(url: try ModelEndpoint.validated(try get("endpoint")).absoluteString, model: try get("model"))
                     let workspace = try Workspace(path: try get("workspace"))
+                    if trust, let note = Trust.trust(workspace.root.path, home: home) { warn(note) }
                     // In its own worktree unless --here, or when the project is not a Git repository (said in "warning").
                     let isolation: BackgroundTasks.Isolation = values["here"] == nil && BackgroundTasks.isRepository(workspace) ? .worktree : .sameFolder
                     let task = try await BackgroundTasks.start(program: ownProgram, workspace: workspace, prompt: prompt, endpoint: endpoint, permission: auto ? .auto : .reviewEdits, isolation: isolation, home: home)
@@ -226,7 +232,9 @@ public enum ScriptOperations {
                 return page["error"] == nil ? 0 : 2
 
             case "worktree":
-                event("worktree.created", ["path": try await Experiments.createWorktree(workspace, destination: try get("destination"), branch: try get("branch"))])
+                let made = try await Experiments.createWorktree(workspace, destination: try get("destination"), branch: try get("branch"))
+                Trust.trustCopy(of: workspace.root.path, made, home: home)
+                event("worktree.created", ["path": made])
                 return 0
 
             case "git-status":
@@ -269,7 +277,7 @@ public enum ScriptOperations {
                     }
                     return object
                 }
-                let profile = values["profile"].map { URL(fileURLWithPath: $0).standardizedFileURL } ?? DataHome.url.appendingPathComponent("cli-runs").appendingPathComponent(UUID().uuidString)
+                let profile = values["profile"].map { URL(fileURLWithPath: $0).standardizedFileURL } ?? home.appendingPathComponent("cli-runs").appendingPathComponent(UUID().uuidString)
                 // Compared as real paths, so a link (such as /var on macOS) cannot hide a journal inside the project.
                 // The journal may not exist yet: resolve the part of its path that does.
                 var existing = profile, rest: [String] = []
@@ -288,6 +296,7 @@ public enum ScriptOperations {
                         chosen = try OpenAIClient(found)
                     }
                 }
+                if trust, let note = Trust.trust(workspace.root.path, home: home) { warn(note) }
                 let store = try SessionStore(home: profile)
                 var session: Session
                 if let id = values["resume"] {
@@ -301,7 +310,7 @@ public enum ScriptOperations {
                 if !images.isEmpty { session.pendingImages = images }
                 let mode = level == .auto ? "build" : level == .workspaceEdits ? "edits" : "ask"
                 event("run.started", ["id": session.id.uuidString, "workspace": workspace.root.path, "profile": profile.path, "model": values["model"] ?? "", "mode": mode])
-                var approvalsUnavailable = 0
+                var approvalsUnavailable = 0, leftOut = false
                 let agent = Agent(store: store, model: chosen, approve: { request in
                     approvalsUnavailable += 1
                     event("approval.required", ["tool": request.tool, "title": request.title, "subject": request.subject])
@@ -310,7 +319,10 @@ public enum ScriptOperations {
                     if case .activityFinished(let activity) = change {
                         event("tool.result", ["tool": activity.tool, "subject": activity.subject, "state": "\(activity.state)", "result": activity.result])
                     }
+                    if case .leftOut = change { leftOut = true; warn(Trust.leftOut) }
                 })
+                // The run keeps its session in a journal of its own; what the user trusts is in Mason's data folder.
+                agent.trustHome = home
                 // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true
                 // No step limit unless the user set one; --max-steps N sets one for this run.
@@ -335,7 +347,7 @@ public enum ScriptOperations {
                 if let path = values["output-last-message"] {
                     try Data((answer.hasSuffix("\n") ? answer : answer + "\n").utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
                 }
-                event("run.checks", ["approvalsUnavailable": approvalsUnavailable, "verification": session.verification ?? "",
+                event("run.checks", ["approvalsUnavailable": approvalsUnavailable, "verification": session.verification ?? "", "leftOut": leftOut ? Trust.leftOut : NSNull(),
                                      "paths": session.turns.last?.changes.filter { $0.byCommand == true }.map(\.path) ?? []])
                 event("run.finished", ["id": session.id.uuidString, "state": session.state, "detail": session.detail, "answer": answer])
                 return session.state == "Completed" && valid && (!failOnApproval || approvalsUnavailable == 0) ? 0 : 2

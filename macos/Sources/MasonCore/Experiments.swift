@@ -100,6 +100,7 @@ public enum Experiments {
         let path = try await createWorktree(workspace, destination: destination, branch: "mason/" + name, revision: revision)
         let experiment = Experiment(name: name, parent: root, path: path, branch: "mason/" + name, revision: revision, created: Date())
         try save(load(home: home) + [experiment], home: home)
+        Trust.trustCopy(of: root, path, home: home)
         return experiment
     }
 

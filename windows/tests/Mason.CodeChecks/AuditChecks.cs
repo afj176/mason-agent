@@ -168,6 +168,7 @@ static class AuditChecks
         void Workflow(string command) => File.WriteAllText(Path.Combine(workspace, "mason.workflows.json"),
             JsonSerializer.Serialize(new { version = 1, workflows = new { tests = new {
                 executable = cmd, arguments = new[] { "/d", "/c", command }, beforeVerify = true } } }));
+        CodeTrust.Trust(store.SettingsRoot, workspace);
         async Task<CodeSession> RunModel(Model model)
         {
             var run = store.New(workspace);

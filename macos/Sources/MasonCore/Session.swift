@@ -289,6 +289,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// The comments on design frames this request answers: their pins stay on the frames while it runs and clear when
     /// it ends (design-tools.md §4.7).
     public var answering: [ReviewComment]?
+    /// Set when parts of the project were left out because its folder isn't trusted: the thread says Trust.leftOut.
+    public var leftOut: Bool?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

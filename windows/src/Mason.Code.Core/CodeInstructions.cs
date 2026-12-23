@@ -6,8 +6,8 @@ namespace Mason.Code;
 /// <summary>Project instructions (docs/design/harness-parity.md §4), layered as in Codex and Claude Code: the user's file
 /// (~/.mason/AGENTS.md, also ~/.codex/AGENTS.md and ~/.claude/CLAUDE.md), then the repository root, then each folder down
 /// to the file being worked on. AGENTS.md and CLAUDE.md count the same, CLAUDE.local.md is read too, @path imports are
-/// followed one level, and too long is clipped with a note, never an error. The same names and words as Linux
-/// (linux/core/instructions.cpp).</summary>
+/// followed one level (CodeImports says which), and too long is clipped with a note, never an error. The same names and
+/// words as Linux (linux/core/instructions.cpp).</summary>
 public static partial class CodeInstructions
 {
     public const int FileLimit = 16 * 1024, TotalLimit = 48 * 1024;
@@ -65,26 +65,23 @@ public static partial class CodeInstructions
         return Path.GetFullPath(project);
     }
 
-    static string Key(string file) { try { return Path.GetFullPath(file).ToLowerInvariant(); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return file; } }
-
-    static void AddFolder(string folder, ISet<string> seen, StringBuilder output, string label)
+    static void AddFolder(string folder, CodeImports imports, StringBuilder output, string label)
     {
         foreach (var name in Names)
         {
             var file = Path.Combine(folder, name);
-            var key = Key(file);
-            if (seen.Contains(key)) continue;
-            var text = ReadWithImports(file).Trim();
+            if (!imports.Open(file, personal: false)) continue;
+            var text = ReadWithImports(file, imports, personal: false).Trim();
             if (text.Length == 0) continue;
-            seen.Add(key);
             output.Append("\n\n## ").Append(label.Length == 0 ? file : label + "/" + name).Append('\n').Append(text);
         }
     }
 
     [GeneratedRegex(@"(^|\s)@((?:~/|\.{0,2}/)?[A-Za-z0-9_\-./]+[A-Za-z0-9_\-])")] private static partial Regex Import();
 
-    /// <summary>One file's text with its @path imports (one level) put in, clipped to FileLimit.</summary>
-    public static string ReadWithImports(string file)
+    /// <summary>One file's text with its @path imports (one level) put in, clipped to FileLimit. A line whose file is not
+    /// read stays as written, with the reason after it.</summary>
+    static string ReadWithImports(string file, CodeImports imports, bool personal)
     {
         var text = ReadText(file);
         if (text.Length == 0) return "";
@@ -93,52 +90,45 @@ public static partial class CodeInstructions
         foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
         {
             if (line.Trim().StartsWith("```", StringComparison.Ordinal)) fenced = !fenced;
-            output.Append(line).Append('\n');
-            if (fenced) continue;
-            foreach (Match match in Import().Matches(line))
+            output.Append(line);
+            // An @mention without a path is only a name.
+            var targets = fenced ? [] : Import().Matches(line).Select(m => m.Groups[2].Value).Where(t => t.Contains('/') || t.Contains('.')).ToArray();
+            var added = new StringBuilder();
+            foreach (var target in targets)
             {
-                var target = match.Groups[2].Value;
-                if (!target.Contains('/') && !target.Contains('.')) continue; // an @mention, not a path
-                string path;
-                try
-                {
-                    path = target.StartsWith("~/", StringComparison.Ordinal) ? Path.Combine(Home, target[2..])
-                        : target.StartsWith('/') ? target : Path.Combine(Path.GetDirectoryName(file)!, target);
-                }
-                catch (ArgumentException) { continue; }
-                var imported = ReadText(path).Trim();
-                if (imported.Length > 0) output.Append("\n[").Append(target).Append("]\n").Append(Clip(imported, FileLimit, target)).Append('\n');
+                var (path, refused) = imports.Find(target, file, personal);
+                if (refused != null) output.Append(targets.Length > 1 ? " [@" + target + " not read: " : " [not read: ").Append(refused).Append(']');
+                else if (path != null && ReadText(path).Trim() is { Length: > 0 } imported)
+                    added.Append("\n[").Append(target).Append("]\n").Append(Clip(imported, FileLimit, target)).Append('\n');
             }
+            output.Append('\n').Append(added);
         }
         return Clip(output.ToString(), FileLimit, Path.GetFileName(file));
     }
 
     /// <summary>The instructions for a session in project: the user's files, then every folder from the repository root
-    /// down to the project. Each file read is added to seen.</summary>
-    public static string Context(string project, ISet<string>? seen = null)
+    /// down to the project.</summary>
+    internal static string Context(string project, CodeImports imports)
     {
-        seen ??= new HashSet<string>(StringComparer.Ordinal);
         var output = new StringBuilder();
         foreach (var relative in new[] { ".mason/AGENTS.md", ".codex/AGENTS.md", ".claude/CLAUDE.md" })
         {
             var file = Path.Combine(Home, relative.Replace('/', Path.DirectorySeparatorChar));
-            var key = Key(file);
-            if (seen.Contains(key)) continue;
-            var text = ReadWithImports(file).Trim();
+            if (!imports.Open(file, personal: true)) continue;
+            var text = ReadWithImports(file, imports, personal: true).Trim();
             if (text.Length == 0) continue;
-            seen.Add(key);
             output.Append("\n\n## ~/").Append(relative).Append('\n').Append(text);
         }
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project));
         foreach (var folder in Chain(RepositoryRoot(root), root))
-            AddFolder(folder, seen, output, folder.Equals(root, Same) ? "." : Path.GetRelativePath(root, folder).Replace('\\', '/'));
+            AddFolder(folder, imports, output, folder.Equals(root, Same) ? "." : Path.GetRelativePath(root, folder).Replace('\\', '/'));
         if (output.Length == 0) return "";
         return Clip("Project instructions (from AGENTS.md and CLAUDE.md files; deeper folders add to and override earlier ones):" + output, TotalLimit, "The project instructions");
     }
 
-    /// <summary>The instructions in folders between the project and a project-relative path that seen does not hold yet.
+    /// <summary>The instructions in folders between the project and a project-relative path that imports has not read yet.
     /// Empty when there are none.</summary>
-    public static string ForPath(string project, string relative, ISet<string> seen)
+    internal static string ForPath(string project, string relative, CodeImports imports)
     {
         if (string.IsNullOrEmpty(relative) || relative == ".") return "";
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project));
@@ -148,7 +138,7 @@ public static partial class CodeInstructions
         foreach (var each in Chain(root, folder))
         {
             if (each.Equals(root, Same) || !each.StartsWith(root + Path.DirectorySeparatorChar, Same)) continue;
-            AddFolder(each, seen, output, Path.GetRelativePath(root, each).Replace('\\', '/'));
+            AddFolder(each, imports, output, Path.GetRelativePath(root, each).Replace('\\', '/'));
         }
         if (output.Length == 0) return "";
         return Clip("[Instructions for this folder, from its AGENTS.md / CLAUDE.md:" + output + "]", TotalLimit, "These instructions");

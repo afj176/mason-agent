@@ -222,15 +222,18 @@ public sealed class CodeHookRun(IReadOnlyList<CodeHookCommand> commands, string 
     public bool Any => Commands.Count > 0;
     /// <summary>The last PreToolUse allowed its call: approvals for it are not asked.</summary>
     public bool AllowsCurrent { get; private set; }
+    /// <summary>The project has hooks that were left out because the user hasn't trusted its folder (CodeTrust).</summary>
+    public bool LeftOut { get; private init; }
     public int StopBlocks { get; set; }
     public Task<CodeHookOutcome> Run(string eventName, string subject, JsonObject input, CancellationToken ct) => CodeHooks.Run(Commands, eventName, subject, input, project, sessionId, ct);
 
-    /// <summary>The hooks for a request: the user's run as they are; the project's are asked about (unless a saved rule
-    /// answers), and again whenever they change. A helper runs none.</summary>
-    public static async Task<CodeHookRun> Start(string settingsRoot, CodeSession session, string project, Func<CodeApproval, CancellationToken, Task<bool>> approve, Action<bool> awaiting, CancellationToken ct)
+    /// <summary>The hooks for a request: the user's run as they are; the project's only in a folder the user trusts, asked
+    /// about (unless a saved rule answers), and again whenever they change. A helper runs none.</summary>
+    public static async Task<CodeHookRun> Start(string settingsRoot, CodeSession session, string project, bool trusted, Func<CodeApproval, CancellationToken, Task<bool>> approve, Action<bool> awaiting, CancellationToken ct)
     {
         if (session.HelperParent != null) return new([], project, session.Id.ToString());
         var found = CodeHooks.Load(project);
+        bool leftOut = !trusted && found.RemoveAll(c => c.Project) > 0;
         if (CodeHooks.ProjectApproval(found) is { } ask)
         {
             bool allowed;
@@ -244,7 +247,7 @@ public sealed class CodeHookRun(IReadOnlyList<CodeHookCommand> commands, string 
             }
             if (!allowed) found.RemoveAll(c => c.Project);
         }
-        return new(found, project, session.Id.ToString());
+        return new(found, project, session.Id.ToString()) { LeftOut = leftOut };
     }
 
     /// <summary>SessionStart (the first request of a session) and UserPromptSubmit: the request with any context the hooks

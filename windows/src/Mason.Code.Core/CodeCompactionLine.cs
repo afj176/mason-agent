@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace Mason.Code;
 
 /// <summary>small-model-harness.md §6: a compaction is one muted line in the thread, "Context compacted · 26K → 14K",
-/// not a "Mason caught" entry. run-fixes.md §3: clearing old tool results alone is its own line.</summary>
+/// not a "Mason caught" entry. run-fixes.md §3: clearing old tool results alone is its own line. review-fixes.md §4: so is
+/// what was left out of a run in a folder that isn't trusted.</summary>
 public static class CodeCompactionLine
 {
     public const string Label = "Context compacted";
@@ -13,6 +14,7 @@ public static class CodeCompactionLine
     /// <summary>The line for a finished compaction or clearing activity, or null for any other activity.</summary>
     public static string? For(CodeActivity activity)
     {
+        if (activity.Tool == CodeTrust.LeftOutTool) return CodeTrust.LeftOut;
         if (activity.Tool == ClearedTool) return activity.State == "Completed" ? Cleared : null;
         if (activity.Tool != "context_compaction" || activity.State != "Completed") return null;
         try

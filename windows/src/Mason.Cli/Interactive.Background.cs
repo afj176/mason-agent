@@ -107,7 +107,7 @@ internal sealed partial class Interactive
     async Task StartBackground(LocalTasks tasks, string request, bool sameFolder = false)
     {
         if (request.Length is 0 or > 16000) throw new ArgumentException("Describe the request in 1–16,000 characters.");
-        if (!await EnsureModel()) return;
+        if (!Enter(host, projectScope.Root) || !await EnsureModel()) return;
         var models = BackgroundModel(); var main = models.Main;
         var permission = session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission;
         sameFolder |= permission == CodePermission.ReadOnly || CodeBackground.RunsInFolder(host, projectScope.Root);

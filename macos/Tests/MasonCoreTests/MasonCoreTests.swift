@@ -972,6 +972,7 @@ final class MasonCoreTests: XCTestCase {
         let setup = try await Shell.run("git init -q && git config user.name t && git config user.email t@t.invalid && git add . && git commit -qm start", in: workspace, sandboxed: false)
         try XCTSkipIf(setup.exitCode != 0, setup.output)
         _ = try Policies.command("hooks on", workspace: workspace, home: home)
+        Trust.trust(folder.path, home: home)
         for (command, expected) in [("exit 1", "failed"), ("touch side.txt", "stale or incomplete"), ("true", "passed")] {
             try #"{"version":1,"workflows":{"gate":{"executable":"sh","arguments":["-c","\#(command)"],"beforeVerify":true}}}"#
                 .write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
@@ -1008,6 +1009,7 @@ final class MasonCoreTests: XCTestCase {
 
     func testAPolicySwitchesToolsOffAndHooksGateTheWork() async throws {
         let workspace = try Workspace(path: folder.path)
+        Trust.trust(folder.path, home: home)
         try #"{"version": 1, "workflows": {"lint": {"executable": "sh", "arguments": ["-c", "! grep -q TODO calc.py"], "events": ["afterEdit"]}, "gate": {"executable": "sh", "arguments": ["-c", "grep -q 'a + b' calc.py"], "beforeVerify": true}, "deploy": {"executable": "sh", "arguments": ["-c", "touch deployed"]}}}"#
             .write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertEqual(try ProjectWorkflows.load(workspace).workflows["gate"]?.events, ["beforeVerify"])
@@ -1218,6 +1220,7 @@ final class MasonCoreTests: XCTestCase {
         let workspace = try Workspace(path: folder.path)
         // afterPlan runs once, before the model is asked, and its failure is told to the model.
         _ = try Policies.command("hooks on", workspace: workspace, home: home)
+        Trust.trust(folder.path, home: home)
         var (store, session) = try session(.auto)
         let model = ScriptedModel([ModelReply(text: "Nothing to do.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
