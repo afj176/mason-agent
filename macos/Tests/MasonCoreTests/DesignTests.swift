@@ -492,10 +492,10 @@ final class DesignTests: XCTestCase {
         XCTAssertNil(session.turns[0].changes[0].before)
 
         XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1.svg")
-        XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1-2.svg", "never over an earlier picture, named as exports are")
-        // Exports take free names the same way.
+        XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1-2.svg", "never over an earlier picture")
+        // Exports take free names too.
         let out = folder.appendingPathComponent(".mason/out")
-        XCTAssertEqual(DesignExport.free("reply-1.svg", in: out).lastPathComponent, "reply-1-3.svg")
+        XCTAssertEqual(DesignExport.free("reply-1.svg", in: out).lastPathComponent, "reply-1 2.svg")
         XCTAssertEqual(DesignExport.free("pricing.png", in: out).lastPathComponent, "pricing.png")
         XCTAssertFalse(try String(contentsOf: folder.appendingPathComponent(".mason/out/reply-1.svg"), encoding: .utf8).contains("script"))
     }
