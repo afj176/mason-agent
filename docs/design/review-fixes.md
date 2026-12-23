@@ -340,6 +340,6 @@ one file are applied in order.
 **Releases**
 
 - A release is a draft until every file is in it. No job runs without a time limit. A closed pull request that releases
-  nothing never replaces a waiting release. A job that never got a machine is started again by itself, up to four times.
+  nothing never replaces a waiting release. A job that never got a machine is started again by itself, up to five times.
 - Windows builds beside macOS and Linux. On a pull request, packaging runs beside the checks.
 - The licence notices cover everything a package holds, and every package holds them.
