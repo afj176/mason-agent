@@ -114,6 +114,9 @@ ending. The step shows `Denied by project rule · git push`.
   files Git keeps.
 - When a snapshot stopped at its file limit, a path only the later one has counts as created only if the file system
   says the file was made after the earlier snapshot began.
+- Redo brings back the request that was undone last, so going back several requests and forward again ends where it
+  began. A rewind undoes several at once, and the earliest of them comes back first. In a session that an older version
+  undid, which has no order, it is the earliest of the requests undone in a row.
 
 ## 3. When the run makes its own commits
 

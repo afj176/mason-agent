@@ -10,9 +10,26 @@ public sealed record TurnEdit(string Path,string? Before,bool Bom,string AfterHa
 public static class CodeRewind
 {
     /// <summary>The newest request whose whole effect (edit tools, commands, workflows) can be undone.</summary>
-    public static CodeTurn? LatestUndoable(CodeSession session)=>session.Turns.LastOrDefault(t=>t.Role=="user" && t.SnapshotBefore!=null && t.SnapshotAfter!=null && !t.Undone);
-    /// <summary>The most recently undone request, which redo restores.</summary>
-    public static CodeTurn? LatestRedoable(CodeSession session)=>session.Turns.LastOrDefault(t=>t.Role=="user" && t.Undone);
+    public static CodeTurn? LatestUndoable(CodeSession session)=>session.Turns.LastOrDefault(t=>Recorded(t) && !t.Undone);
+    /// <summary>The request redo brings back: the one undone last. A rewind undoes several at once; the earliest of them comes back
+    /// first, so that each finds the files as it left them (docs/design/review-fixes.md §2).</summary>
+    public static CodeTurn? LatestRedoable(CodeSession session)
+    {
+        var requests=session.Turns.Where(Recorded).ToList();
+        if(requests.Where(t=>t.Undone).Max(t=>t.UndoNumber) is { } last)return requests.First(t=>t.Undone && t.UndoNumber==last);
+        // An older version kept no order. It went back from the latest request, so the earliest of those undone in a row was the last.
+        int at=requests.FindLastIndex(t=>t.Undone);
+        while(at>0 && requests[at-1].Undone)at--;
+        return at<0?null:requests[at];
+    }
+    static bool Recorded(CodeTurn turn)=>turn.Role=="user" && turn.SnapshotBefore!=null && turn.SnapshotAfter!=null;
+
+    /// <summary>Marks requests as undone by one Undo or one rewind. One that is undone already keeps its place in the order.</summary>
+    internal static void MarkUndone(CodeSession session,IEnumerable<CodeTurn> turns)
+    {
+        int number=1+(session.Turns.Max(t=>t.UndoNumber)??0);
+        foreach(var turn in turns.Where(t=>!t.Undone)){turn.Undone=true;turn.UndoNumber=number;}
+    }
 
     /// <summary>Files the undo of <paramref name="turn"/> would change, with conflicts marked.</summary>
     public static SnapshotChange[] PreviewUndo(CodeStore store,CodeSession session,CodeTurn turn)=>
@@ -29,7 +46,7 @@ public static class CodeRewind
         var result=undo
             ?CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotAfter!.Value,turn.SnapshotBefore!.Value)
             :CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotBefore!.Value,turn.SnapshotAfter!.Value);
-        turn.Undone=undo;
+        if(undo)MarkUndone(session,[turn]);else{turn.Undone=false;turn.UndoNumber=null;}
         string summary=$"{(undo?"Undid":"Redid")} “{(turn.Text.Length>60?turn.Text[..60]+"…":turn.Text)}”: {result.Restored} restored, {result.Created} recreated, {result.Deleted} removed"+(result.Conflicts.Length>0?$", {result.Conflicts.Length} left as they are because they changed since":"")+
             (result.NotPutBack.Length>0?$", {result.NotPutBack.Length} could not be put back: {result.NotPutBackWords}":"")+".";
         session.Messages.Add(new("user",summary+" Re-read affected files before relying on earlier observations."+(result.Conflicts.Length>0?" Unchanged because of later edits: "+string.Join(", ",result.Conflicts.Take(20)):"")));

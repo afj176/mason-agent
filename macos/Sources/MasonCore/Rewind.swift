@@ -122,7 +122,7 @@ public enum Rewind {
         }
         if choice != .conversation {
             // Newest first, each later run's changes go back, with Undo run's conflict rule.
-            while let latest = session.latestToMove(), latest >= index {
+            while let latest = session.nextToUndo(), latest >= index {
                 guard let undone = try Agent.undoRun(&session, turn: session.turns[latest].id, store: store) else { break }
                 for path in undone.restored where !result.restored.contains(path) { result.restored.append(path) }
                 for file in undone.left where !result.left.contains(where: { $0.path == file.path }) { result.left.append(file) }

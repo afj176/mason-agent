@@ -58,7 +58,7 @@ public struct SanitizedCopy {
 
     private func turn(_ from: Turn) -> Turn {
         var made = Turn(request: clean(from.request), firstActivity: from.firstActivity)
-        made.id = from.id; made.firstMessage = from.firstMessage; made.answer = clean(withoutCall(from.answer)); made.undone = from.undone; made.started = from.started; made.finished = from.finished
+        made.id = from.id; made.firstMessage = from.firstMessage; made.answer = clean(withoutCall(from.answer)); made.undone = from.undone; made.undoNumber = from.undoNumber; made.started = from.started; made.finished = from.finished
         made.caught = from.caught?.map(caught)
         made.notes = from.notes?.map { TurnNote(at: $0.at, text: clean(withoutCall($0.text))) }
         made.steering = from.steering?.map(clean); made.skills = from.skills; made.thought = from.thought

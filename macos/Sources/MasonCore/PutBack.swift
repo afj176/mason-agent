@@ -151,8 +151,18 @@ extension Turn {
 }
 
 extension Session {
-    /// The latest request with files that Undo puts back or has to name; with `redo`, the latest one that was undone.
-    func latestToMove(redo: Bool = false) -> Int? {
-        turns.lastIndex { $0.undone == redo && (!$0.changes.isEmpty || (!redo && !PutBack.changed($0.unread, in: workspace).isEmpty)) }
+    /// The latest request with files that Undo puts back or has to name.
+    func nextToUndo() -> Int? {
+        turns.lastIndex { !$0.undone && (!$0.changes.isEmpty || !PutBack.changed($0.unread, in: workspace).isEmpty) }
+    }
+
+    /// The request that was undone last. An earlier version did not write down the order: then it is the earliest of the
+    /// last ones undone in a row, so that each finds its files as it did the first time.
+    func nextToRedo() -> Int? {
+        let changed = turns.indices.filter { !turns[$0].changes.isEmpty }, undone = changed.filter { turns[$0].undone }
+        if let last = undone.compactMap({ turns[$0].undoNumber }).max() { return undone.first { turns[$0].undoNumber == last } }
+        guard let latest = undone.last, var at = changed.firstIndex(of: latest) else { return nil }
+        while at > 0, turns[changed[at - 1]].undone { at -= 1 }
+        return changed[at]
     }
 }

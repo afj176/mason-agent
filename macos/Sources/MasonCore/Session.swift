@@ -272,6 +272,9 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var answer: String = ""
     public var changes: [FileChange] = []
     public var undone = false
+    /// Counts up with every undo in the session, so that Redo can begin with the last one (docs/design/review-fixes.md §2);
+    /// nil when it is not undone, or was undone by an earlier version.
+    public var undoNumber: Int?
     public var firstActivity = 0
     /// Where this request's messages begin in the conversation (TurnPlaces); nil in sessions saved before it was kept.
     public var firstMessage: Int?

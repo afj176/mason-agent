@@ -139,6 +139,31 @@ static class UndoCommitChecks
         CodeRewind.Redo(store, plain.Session, plain.Request.Id);
         check(Differences(plainAfter, plain.Files()) == "", "without Git, Redo brings the run's files again: " + Differences(plainAfter, plain.Files()));
 
+        // Redo goes back the way Undo came: what was undone last comes first. Requests on one file show it, one of them changing nothing.
+        var several = new Project(store, root, "several-requests", git: false); several.Write("a.txt", "0");
+        CodeAction[] Write(string text) => [Tool("read_file", new { path = "a.txt" }), Tool("write_file", new { path = "a.txt", content = text })];
+        string Go(bool undo, int times) => string.Join(" | ", Enumerable.Range(0, times).Select(_ =>
+        {
+            if ((undo ? CodeRewind.LatestUndoable(several.Session) : CodeRewind.LatestRedoable(several.Session)) is not { } turn) return "nothing";
+            var moved = undo ? CodeRewind.Undo(store, several.Session, turn.Id) : CodeRewind.Redo(store, several.Session, turn.Id);
+            return several.Read("a.txt") + (moved.Conflicts.Length > 0 ? " (left alone)" : "");
+        }));
+        await several.Do("Write 1", null, Write("1")); var firstRequest = several.Request.Id;
+        await several.Do("Write 2", null, Write("1 2")); await several.Do("Say hello", null); await several.Do("Write 3", null, Write("1 2 3"));
+        const string back = "1 2 | 1 2 | 1 | 0 | nothing", forward = "1 | 1 2 | 1 2 | 1 2 3 | nothing";
+        string went = Go(true, 5), came = Go(false, 5);
+        check(went == back && came == forward, "several requests on one file go back and come again in turn: " + went + " · " + came);
+        Go(true, 4); foreach (var turn in several.Session.Turns) turn.UndoNumber = null;
+        came = Go(false, 5); check(came == forward, "so they do in a session that an older version undid: " + came);
+        CodeTurnRewind.Apply(store, several.Session, firstRequest, RewindScope.Files);
+        went = several.Read("a.txt"); came = Go(false, 5); check(went == "0" && came == forward, "and after a rewind of the files: " + went + " · " + came);
+        Go(true, 1); CodeTurnRewind.Apply(store, several.Session, firstRequest, RewindScope.Files);
+        came = Go(false, 5); check(came == forward, "one that was undone before the rewind comes last: " + came);
+        Go(true, 1); await several.Do("Write 4", null, Write("1 2 4"));
+        went = Go(true, 1); came = Go(false, 2); check(went == "1 2" && came == "1 2 4 | 1 2 4 (left alone)", "a request made after an undo comes back before the one undone earlier: " + went + " · " + came);
+        Go(true, 2); var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(store.Root, "code-sessions", several.Session.Id.ToString("N") + ".json")))!["Turns"]!.AsArray().Select(t => (int?)t!["UndoNumber"]).ToArray();
+        check(saved.SequenceEqual(several.Session.Turns.Select(t => t.UndoNumber)) && saved.Count(n => n != null) == 2, "the order is saved with the session: " + string.Join(", ", saved.Select(n => n?.ToString() ?? "-")));
+
         // A file over the size limit is noted too: shrinking it is not a new file.
         var large = new Project(store, root, "over-the-limit", git: false);
         large.Write("a.txt", "a\n"); using (var big = File.Create(large.At("video.bin"))) big.SetLength(CodeSnapshots.MaxFileBytes + 1);

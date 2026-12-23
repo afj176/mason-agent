@@ -41,6 +41,8 @@ public sealed class CodeTurn
     [JsonIgnore] public string CommandSummary => CommandPaths is not { Length: > 0 } paths ? "" :
         "Changed by commands · " + string.Join(", ", paths.Take(5)) + (paths.Length > 5 ? $" and {paths.Length - 5} more" : "");
     public bool Undone {get;set;}
+    /// <summary>Which undo this was, counted up through the session: Redo takes the last one first. Null when an older version undid it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? UndoNumber { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Role { get; set; } = "user";
     public string Text { get; set; } = "";

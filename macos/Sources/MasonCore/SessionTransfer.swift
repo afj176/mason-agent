@@ -38,7 +38,7 @@ public enum SessionTransfer {
         let turn = source.turns[index]
         var restored: [String] = [], skipped: [String] = [], left: [NotPutBack] = []
         if restoreFiles {
-            while let latest = source.latestToMove(), latest >= index {
+            while let latest = source.nextToUndo(), latest >= index {
                 guard let result = try Agent.undoLatest(&source, store: store) else { break }
                 restored += result.restored; skipped += result.skipped; left += result.left
             }
@@ -98,7 +98,7 @@ public enum SessionTransfer {
         target.title = source.title + " · imported"
         target.messages = source.messages
         target.activities = source.activities
-        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.unread = nil; turn.undone = false; return turn }
+        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.unread = nil; turn.undone = false; turn.undoNumber = nil; return turn }
         target.askOnly = source.askOnly
         target.agent = source.agent
         target.archived = source.archived

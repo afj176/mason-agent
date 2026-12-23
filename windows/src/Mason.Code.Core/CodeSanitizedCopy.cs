@@ -55,7 +55,7 @@ public sealed class CodeSanitizedCopy
         Id = from.Id, Role = from.Role, Text = Text(from.Role == "user" ? from.Text : WithoutCall(from.Text)), MessageIndex = from.MessageIndex, FirstActivity = from.FirstActivity,
         FirstCaught = from.FirstCaught, ActivityCount = from.ActivityCount, PerformanceSummary = from.PerformanceSummary, Reasoning = Text(WithoutCall(from.Reasoning)),
         Steering = from.Steering?.Select(Text).ToList(), SteeringAt = from.SteeringAt, ThoughtSeconds = from.ThoughtSeconds, BuiltInSkills = from.BuiltInSkills,
-        CommandPaths = from.CommandPaths?.Select(Text).ToArray(), Undone = from.Undone, Rewound = from.Rewound,
+        CommandPaths = from.CommandPaths?.Select(Text).ToArray(), Undone = from.Undone, UndoNumber = from.UndoNumber, Rewound = from.Rewound,
         Edits = [.. from.Edits.Select(e => new TurnEdit(Text(e.Path), e.Before is { } before ? LeftOut(before) : null, e.Bom, "", e.ExternalChange))]
     };
 

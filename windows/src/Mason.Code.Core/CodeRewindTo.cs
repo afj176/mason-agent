@@ -171,7 +171,7 @@ public static class CodeTurnRewind
         {
             restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Latest(session, index)!.Value, turn.SnapshotBefore!.Value);
             Reconcile(session, restored);
-            foreach (var later in session.Turns.Skip(index).Where(t => t.Role == "user" && t.SnapshotBefore != null)) later.Undone = true;
+            CodeRewind.MarkUndone(session, session.Turns.Skip(index).Where(t => t.Role == "user" && t.SnapshotBefore != null));
         }
         int removed = 0;
         if (conversation)

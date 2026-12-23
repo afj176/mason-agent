@@ -2300,7 +2300,7 @@ public final class Agent {
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it.
     /// A file changed again since is left alone and reported.
     public static func undoLatest(_ session: inout Session, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
-        guard let index = session.latestToMove(redo: redo) else { return nil }
+        guard let index = redo ? session.nextToRedo() : session.nextToUndo() else { return nil }
         return try undoRun(&session, turn: session.turns[index].id, store: store, redo: redo)
     }
 
@@ -2318,6 +2318,7 @@ public final class Agent {
         let named = Set(moved.changed + moved.left.map(\.path)), more = PutBack.changed(unread, in: session.workspace).filter { !named.contains($0.path) }
         let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more)
         session.turns[index].undone = !redo
+        session.turns[index].undoNumber = redo ? nil : (session.turns.compactMap(\.undoNumber).max() ?? 0) + 1
         // Reapplied files are to decide again; undone ones need no decision.
         let paths = Set(session.turns[index].changes.map(\.path))
         session.decisions = session.decisions?.filter { !($0.turn == turn && paths.contains($0.path)) }
