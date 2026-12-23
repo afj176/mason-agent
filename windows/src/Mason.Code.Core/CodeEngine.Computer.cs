@@ -479,8 +479,9 @@ public sealed partial class CodeEngine
             var refused = Answer(app, "refused");
             return new(refused.Json(), Failed: true) { ModelContent = refused.ModelText() + "\nThe user did not allow " + app.Name + ". Don't use it; do the work another way or ask the user." };
         }
-        if (pick == 1) CodeComputerSettings.AlwaysAllow(store.SettingsRoot, app.App);
-        else CodeComputerAllows.Allow(session.Id, app.App);
+        // An "Always" that can't be saved just now counts for this session.
+        if (pick == 1) try { CodeComputerSettings.AlwaysAllow(store.SettingsRoot, app.App); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { pick = 0; }
+        if (pick != 1) CodeComputerAllows.Allow(session.Id, app.App);
         var opened = await Open(app);
         CodeComputer.For(session.Id).Hidden?.Show(x => x.Id == opened.Id || x.Id == app.Id);
         var given = Answer(opened, pick == 1 ? "allowed always" : "allowed for this session");

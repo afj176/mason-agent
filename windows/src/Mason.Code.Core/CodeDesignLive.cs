@@ -294,15 +294,17 @@ public static class DesignVersions
     /// <summary>Newest first.</summary>
     public static IReadOnlyList<DesignVersion> List(string workspace, string frame)
     {
-        var index = Path.Combine(FolderOf(workspace, frame), "index.json");
+        var index = IndexOf(workspace, frame);
         try
         {
             if (!File.Exists(index)) return [];
-            var all = JsonSerializer.Deserialize<List<DesignVersion>>(File.ReadAllText(index)) ?? [];
-            return all.OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
+            return NewestFirst(JsonSerializer.Deserialize<List<DesignVersion>>(File.ReadAllText(index)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return []; }
     }
+
+    static string IndexOf(string workspace, string frame) => Path.Combine(FolderOf(workspace, frame), "index.json");
+    static DesignVersion[] NewestFirst(List<DesignVersion>? all) => (all ?? []).OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
 
     public static string Read(string workspace, string frame, string file)
     {
@@ -320,7 +322,7 @@ public static class DesignVersions
             try
             {
                 var folder = FolderOf(workspace, frame);
-                var list = List(workspace, frame).ToList();
+                var list = NewestFirst(CodeSavedFile.ReadOrPutAside<List<DesignVersion>>(IndexOf(workspace, frame))).ToList();
                 if (list.Count > 0)
                 {
                     try { if (File.ReadAllText(Path.Combine(folder, list[0].File)) == content) return null; }
@@ -356,7 +358,7 @@ public static class DesignVersions
     }
 
     static void Write(string workspace, string frame, IEnumerable<DesignVersion> list) =>
-        File.WriteAllText(Path.Combine(FolderOf(workspace, frame), "index.json"), JsonSerializer.Serialize(list.OrderBy(v => v.At).Select(v => new Dictionary<string, object?>
+        File.WriteAllText(IndexOf(workspace, frame), JsonSerializer.Serialize(list.OrderBy(v => v.At).Select(v => new Dictionary<string, object?>
         {
             ["file"] = v.File, ["at"] = v.At.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
             ["who"] = v.Who, ["request"] = v.Request, ["name"] = v.Name

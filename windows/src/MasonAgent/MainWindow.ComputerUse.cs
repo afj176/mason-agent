@@ -157,8 +157,9 @@ public sealed partial class MainWindow
         }
         void Render()
         {
-            var saved = CodeComputerSettings.Load(root);
             box.Children.Clear();
+            if (CodeComputerSettings.Problem(root) is { } problem) { box.Children.Add(UnreadSettings(problem)); return; }
+            var saved = CodeComputerSettings.Load(root);
             box.Children.Add(SwitchRow(CodeComputerText.Switch, CodeComputerText.SwitchDetail, saved.Enabled, true, on => Save(() => CodeComputerSettings.SetEnabled(root, on))));
             box.Children.Add(Line());
             box.Children.Add(AppList(CodeComputerText.AlwaysAllowedHeading, null, saved.AlwaysAllowed));

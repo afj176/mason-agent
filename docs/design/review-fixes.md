@@ -1,8 +1,8 @@
 # Fixes from the December review
 
 Asked for on 2026-12-23: every problem found in the review of version 2.38.2, in one pull request. Windows, macOS and
-Linux, in the app and in `mason`. The rules that hold on every platform come first (1–24); fixes that belong to one
-platform follow (25). Where a section names words, use exactly those words.
+Linux, in the app and in `mason`. The rules that hold on every platform come first (1–24, and 26 at the end);
+fixes that belong to one platform are in 25. Where a section names words, use exactly those words.
 
 The three platforms run the same cases: `shared/tests/command-rules.json` (section 1), `shared/tests/rich-blocks.json`
 (section 10) and `shared/tests/sanitized-export.json` (section 12).
@@ -330,7 +330,7 @@ one file are applied in order. When a later file of a patch can't be written, th
   closing ends the program. A run starts without a taskbar. Typed text survives a refused name, a retry and a file
   picked for a note. A step of the run does not move the session list or the comment being typed.
 - Models: a folder on the network works for downloads. One slow model leaves the rest of Discover in place.
-- Terminal: `/bg allow 1 2` answers both. A connections file that can't be read is never overwritten.
+- Terminal: `/bg allow 1 2` answers both.
 - Updates: they install for any user name, are offered as a ZIP to a ZIP copy, and are looked for once a day while Mason
   stays open.
 - `crash.txt` keeps the last ten crashes with date and version.
@@ -361,3 +361,19 @@ one file are applied in order. When a later file of a patch can't be written, th
   nothing never replaces a waiting release. A job that never got a machine is started again by itself, up to five times.
 - Windows builds beside macOS and Linux. On a pull request, packaging runs beside the checks.
 - The licence notices cover everything a package holds, and every package holds them.
+
+## 26. A saved file that can't be read
+
+This holds on every platform, for everything Mason keeps in its data folder and in a project's `.mason` folder.
+
+- What you entered is never written over when it can't be read: connections and model servers on other computers, MCP
+  servers, saved rules, the sites and tools Chat may use, the apps computer use may use, web search, generation settings,
+  notes and Settings. The change is refused and the file is named and stays as it is:
+  `The saved connections could not be read, so nothing was changed. Repair or remove this file first: PATH`.
+- Where such a list is shown, it says so instead of looking empty: `The saved connections could not be read: NAME.json.`
+- An "Always" that can't be saved still counts for the message or the session it was given in.
+- What Mason only remembers for itself, such as its records of the models, the versions of a design or how Mason looks, is
+  put aside as `NAME.damaged.json`, and a new file begins.
+- An empty file, or one of only zero bytes as a power cut can leave it, counts as no file. A file that another program has
+  open is tried again for a moment.
+- Once the file is right again, everything goes on without a restart.

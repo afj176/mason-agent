@@ -167,7 +167,7 @@ public static class ModelRecords
         lock (Gate)
             WithFileLock(dataRoot, FileName, () =>
             {
-                var file = Load(dataRoot);
+                var file = CodeSavedFile.ReadOrPutAside<ModelRecordFile>(Path.Combine(dataRoot, FileName), Options) ?? new();
                 if (!file.Models.TryGetValue(key, out var record)) file.Models[key] = record = new() { Name = name };
                 if (name.Length > 0) record.Name = name;
                 change(record); record.Updated = DateTimeOffset.UtcNow; result = record;

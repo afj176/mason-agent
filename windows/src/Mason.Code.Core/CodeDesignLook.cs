@@ -294,8 +294,9 @@ public static class DesignMatch
     }
     public static void LeaveIt(string workspace, string key)
     {
+        var left = CodeSavedFile.ToChange<string[]>(LeftFile(workspace), "The list of what you left as it is") ?? [];
         Directory.CreateDirectory(Path.GetDirectoryName(LeftFile(workspace))!);
-        File.WriteAllText(LeftFile(workspace), System.Text.Json.JsonSerializer.Serialize(Left(workspace).Append(key).Distinct().ToArray()));
+        File.WriteAllText(LeftFile(workspace), System.Text.Json.JsonSerializer.Serialize(left.Append(key).Distinct().ToArray()));
         CodeDesign.Raise(workspace, [CodeDesign.LivePath]);
     }
 }

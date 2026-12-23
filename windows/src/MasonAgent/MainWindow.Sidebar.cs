@@ -363,11 +363,22 @@ public sealed partial class MainWindow
 
     // ── Settings, in the centre ───────────────────────────────────────────────────────────────────────
 
+    /// <summary>Why Mason starts with its own look and not the saved one.</summary>
+    string? appearanceLost;
+    Action? refreshChanges;
+    /// <summary>docs/design/review-fixes.md §26: stands where settings can't be shown, because their file can't be read.</summary>
+    static StackPanel UnreadSettings(string problem)
+    {
+        var said = new TextBlock { Text = problem, Style = Token("MasonBody"), TextWrapping = TextWrapping.Wrap };
+        var folder = Muted(Store.Root, 12); folder.TextWrapping = TextWrapping.Wrap; folder.IsTextSelectionEnabled = true;
+        return new StackPanel { Spacing = 2, Children = { said, folder } };
+    }
     /// <summary>Settings opens in the centre: Appearance and motion, Coding (when Mason changes files), Web search, Computer use, then General.</summary>
     FrameworkElement BuildSettingsPage()
     {
         var appearance = new StackPanel { Spacing = 8, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Left };
         appearance.Children.Add(new TextBlock { Text = "Appearance", Style = Token("MasonBodyStrong") });
+        if (appearanceLost != null) { var lost = Muted(appearanceLost, 12); lost.TextWrapping = TextWrapping.Wrap; appearance.Children.Add(lost); }
         appearance.Children.Add(Muted("Theme", 12));
         appearance.Children.Add(BuildThemeFamilyPicker(appearance));
         appearance.Children.Add(Muted("Mode", 12));
@@ -386,22 +397,27 @@ public sealed partial class MainWindow
         // access.md: new sessions start at Ask before changes; these are the two switches they start with.
         coding.Children.Add(new TextBlock { Text = "When Mason changes files", Style = Token("MasonBodyStrong") });
         coding.Children.Add(Muted("New sessions start with these. Each session can change them from its access chip in the request box.", 12));
-        CodeChangesSettings saved;
-        try { saved = CodeChangesSettings.Read(settingsRoot); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { saved = new(CodeChangesSettings.Review, false); }
-        var review = new ToggleSwitch { Header = "Review changes when done", IsOn = saved.Mode != CodeChangesSettings.Keep };
-        review.Toggled += async (_, _) =>
+        var saved = CodeChangesSettings.Read(settingsRoot);
+        var unread = new StackPanel();
+        var review = new ToggleSwitch { Header = "Review changes when done" };
+        var commit = new ToggleSwitch { Header = "Also commit after each run" };
+        void ShowChanges()
         {
-            try { saved = saved with { Mode = review.IsOn ? CodeChangesSettings.Review : CodeChangesSettings.Keep }; CodeChangesSettings.Write(settingsRoot, saved); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
-        };
-        coding.Children.Add(review);
-        var commit = new ToggleSwitch { Header = "Also commit after each run", IsOn = saved.CommitAfterRun };
-        commit.Toggled += async (_, _) =>
+            var problem = CodeChangesSettings.Problem(settingsRoot); saved = CodeChangesSettings.Read(settingsRoot);
+            unread.Children.Clear(); if (problem != null) unread.Children.Add(UnreadSettings(problem));
+            review.Visibility = commit.Visibility = problem == null ? Visibility.Visible : Visibility.Collapsed;
+            review.IsOn = saved.Mode != CodeChangesSettings.Keep; commit.IsOn = saved.CommitAfterRun;
+        }
+        async void SaveChanges(CodeChangesSettings next)
         {
-            try { saved = saved with { CommitAfterRun = commit.IsOn }; CodeChangesSettings.Write(settingsRoot, saved); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
-        };
-        coding.Children.Add(commit);
+            try { CodeChangesSettings.Write(settingsRoot, next); saved = next; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { ShowChanges(); await Notice("The setting could not be saved", e.Message); }
+        }
+        // Only the user's own change differs from what is saved.
+        review.Toggled += (_, _) => { if (review.IsOn != (saved.Mode != CodeChangesSettings.Keep)) SaveChanges(saved with { Mode = review.IsOn ? CodeChangesSettings.Review : CodeChangesSettings.Keep }); };
+        commit.Toggled += (_, _) => { if (commit.IsOn != saved.CommitAfterRun) SaveChanges(saved with { CommitAfterRun = commit.IsOn }); };
+        refreshChanges = ShowChanges; ShowChanges();
+        coding.Children.Add(unread); coding.Children.Add(review); coding.Children.Add(commit);
         // agent-loop.md §8: a time limit per request (none by default).
         var loop = CodeLoopSettings.Read(settingsRoot);
         void SaveLoop(CodeLoopSettings next) { try { CodeLoopSettings.Write(settingsRoot, next); loop = next; } catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { _ = Notice("The setting could not be saved", e.Message); } }

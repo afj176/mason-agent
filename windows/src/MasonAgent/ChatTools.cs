@@ -103,7 +103,7 @@ public static class ChatTools
     }
     public static void SetMcpRule(string root, string subject, bool allowed)
     {
-        var rules = McpRules(root);
+        var rules = new SortedSet<string>(CodeSavedFile.ToChange<string[]>(RulesFile(root), "The tools always allowed in Chat") ?? [], StringComparer.Ordinal);
         if (allowed) rules.Add(subject); else rules.Remove(subject);
         Directory.CreateDirectory(root);
         var temp = RulesFile(root) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
@@ -115,6 +115,7 @@ public static class ChatTools
     {
         public string Root { get; } = root;
         readonly HashSet<string> allowed = new(StringComparer.Ordinal), denied = new(StringComparer.Ordinal);
+        string? unsaved;
         public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? Send { get; init; }
         public Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? Resolve { get; init; }
 
@@ -124,18 +125,25 @@ public static class ChatTools
             if (allowed.Contains(host) || CodeNetworkSettings.ChatHosts(Root).Contains(host)) { allowed.Add(host); return true; }
             var answer = await approve(new("host", "Allow Mason to read " + host + "?",
                 tool + " reads public pages from " + host + " over HTTPS. Nothing on this computer or your local network is reachable. Always adds it to Chat's allowed hosts.", host), ct);
-            if (answer == ChatApprovalAnswer.Always) CodeNetworkSettings.SetChatHost(Root, host, true);
+            if (answer == ChatApprovalAnswer.Always) Keep(() => CodeNetworkSettings.SetChatHost(Root, host, true));
             (answer == ChatApprovalAnswer.No ? denied : allowed).Add(host);
             return answer != ChatApprovalAnswer.No;
         }
         internal async Task<bool> Mcp(McpRegistration server, string tool, string arguments, CancellationToken ct)
         {
             var subject = server.Name + "/" + tool;
-            if (McpRules(Root).Contains(subject)) return true;
+            if (allowed.Contains(subject) || McpRules(Root).Contains(subject)) return true;
             var answer = await approve(new("mcp", "Call " + subject + "?", (server.Executable ?? server.Endpoint) + "\n" + arguments, subject), ct);
-            if (answer == ChatApprovalAnswer.Always) SetMcpRule(Root, subject, true);
+            if (answer == ChatApprovalAnswer.Always) { allowed.Add(subject); Keep(() => SetMcpRule(Root, subject, true)); }
             return answer != ChatApprovalAnswer.No;
         }
+        /// <summary>An "Always" that can't be saved still counts for this message; the tool's row says why.</summary>
+        void Keep(Action save)
+        {
+            try { save(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { unsaved = "“Always” was not saved: " + e.Message; }
+        }
+        internal string? Unsaved() { var why = unsaved; unsaved = null; return why; }
     }
 
     static string Field(JsonElement arguments, string name) => arguments.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
@@ -207,6 +215,7 @@ public static class ChatTools
             if (step.Outcome.Length == 0) step.Outcome = e.Message;
             return "Error: " + e.Message;
         }
+        finally { if (session.Unsaved() is { } why) step.Outcome += (step.Outcome.Length > 0 ? " · " : "") + why; }
     }
 
     /// <summary>

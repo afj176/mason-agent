@@ -16,6 +16,7 @@ public static class CodeNetworkSettings
 
     static string File_(string root) => Path.Combine(root, "network.json");
     static string ChatFile(string root) => Path.Combine(root, "chat-hosts.json");
+    const string ChatWhat = "The sites always allowed in Chat";
 
     public static CodeNetworkMode Computer(string root)
     {
@@ -64,7 +65,7 @@ public static class CodeNetworkSettings
         CodeApprovalRules.Add(root, workspace, new("network", CodeNetworkPolicy.Host(host, 443), true, DateTimeOffset.UtcNow));
 
     public static void Forget(string root, string workspace, string host) =>
-        CodeApprovalRules.Save(root, workspace, CodeApprovalRules.Load(root, workspace).Where(r => !(r.Tool == "network" && r.Subject.Equals(host, StringComparison.OrdinalIgnoreCase))));
+        CodeApprovalRules.Save(root, workspace, CodeApprovalRules.ToChange(root, workspace).Where(r => !(r.Tool == "network" && r.Subject.Equals(host, StringComparison.OrdinalIgnoreCase))));
 
     /// <summary>Chat's computer-wide always-allowed hosts.</summary>
     public static SortedSet<string> ChatHosts(string root)
@@ -78,9 +79,12 @@ public static class CodeNetworkSettings
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(StringComparer.Ordinal); }
     }
 
+    /// <summary>Why Chat's list is empty although something is saved, or null.</summary>
+    public static string? ChatHostsProblem(string root) => CodeSavedFile.Problem<string[]>(ChatFile(root), ChatWhat);
+
     public static void SetChatHost(string root, string host, bool allowed)
     {
-        var hosts = ChatHosts(root);
+        var hosts = new SortedSet<string>((CodeSavedFile.ToChange<string[]>(ChatFile(root), ChatWhat) ?? []).OfType<string>().Select(h => h.ToLowerInvariant()), StringComparer.Ordinal);
         if (allowed) { if (hosts.Count >= 200) throw new InvalidOperationException("Chat can always allow up to 200 hosts."); hosts.Add(CodeNetworkPolicy.Host(host, 443)); }
         else hosts.Remove(host.ToLowerInvariant());
         Directory.CreateDirectory(root);

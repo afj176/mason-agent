@@ -153,17 +153,14 @@ public sealed record McpToolInfo(string Name,string Description,bool? ReadOnly=n
 public static class CodeMcpRegistry
 {
     static string Path_(string root)=>Path.Combine(root,"mcp-servers.json");
-    public static List<McpRegistration> ReadAll(string root)
-    {
-        var path=Path_(root);
-        if(!File.Exists(path))return [];
-        return JsonSerializer.Deserialize<List<McpRegistration>>(File.ReadAllText(path),new JsonSerializerOptions{PropertyNameCaseInsensitive=true})??[];
-    }
+    static readonly JsonSerializerOptions Reading=new(){PropertyNameCaseInsensitive=true};
+    /// <summary>An <see cref="IOException"/> that names the file when it can't be read: then nothing may be written over it.</summary>
+    public static List<McpRegistration> ReadAll(string root)=>CodeSavedFile.Read<List<McpRegistration>>(Path_(root),"The list of MCP servers",Reading)??[];
     public static void Save(string root,IReadOnlyList<McpRegistration> servers)
     {
         if(servers.Count>16||servers.Select(s=>s.Name).Distinct(StringComparer.Ordinal).Count()!=servers.Count)throw new InvalidDataException("Register up to 16 MCP servers with distinct names.");
         // One that is saved already as it is was checked then. Its program may be gone since, which stops no change to another.
-        HashSet<string> saved;try{saved=[..ReadAll(root).Select(s=>JsonSerializer.Serialize(s))];}catch(Exception e) when(e is IOException or JsonException){saved=[];}
+        HashSet<string> saved=[..(CodeSavedFile.ToChange<List<McpRegistration>>(Path_(root),"The list of MCP servers",Reading)??[]).Select(s=>JsonSerializer.Serialize(s))];
         foreach(var s in servers.Where(s=>s.Enabled&&!saved.Contains(JsonSerializer.Serialize(s))))CodeMcp.Validate(s);
         Directory.CreateDirectory(root);
         var path=Path_(root);var temp=path+"."+Guid.NewGuid().ToString("N")[..8]+".tmp";

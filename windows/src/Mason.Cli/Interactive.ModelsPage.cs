@@ -259,7 +259,7 @@ internal sealed partial class Interactive
             var url = argument[3..].Trim();
             if (url.Length == 0) throw new ArgumentException("Use /models connections add http://127.0.0.1:PORT/");
             var endpoint = LocalAiClient.ValidateEndpoint(url).AbsoluteUri;
-            List<AiEndpointProfile> list; try { list = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { list = []; }
+            var list = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
             if (list.Any(p => p.Endpoint.TrimEnd('/').Equals(endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))) { Term.Line(Term.Paint(Term.Dim, "  Already saved: " + endpoint)); return; }
             Store.Write("ai-connections.json", list.Append(new AiEndpointProfile { Name = new Uri(endpoint).Authority, Endpoint = endpoint }).ToList());
             Term.Line(Term.Paint(Term.Green, "  ✓ Saved ") + endpoint + Term.Paint(Term.Dim, " · choose its model with /model"));
@@ -269,12 +269,14 @@ internal sealed partial class Interactive
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var found = await Busy("Looking for model servers on this PC…", (ct, _) => client.Detect(ct));
         double seconds = clock.Elapsed.TotalSeconds;
-        List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { saved = []; }
+        List<AiEndpointProfile> saved; string? unread = null;
+        try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (IOException e) { saved = []; unread = e.Message; }
         Term.Line();
+        if (unread != null) Term.Line(Term.Paint(Term.Yellow, "  " + unread));
         foreach (var s in found)
             Term.Line("  " + Cell(s.Name, 22) + Cell(new Uri(s.Endpoint).Authority + " · " + (s.Models.Length == 1 ? s.Models[0] : $"{s.Models.Length} models"), 48) + Term.Paint(Term.Green, $"● Answered in {seconds:0.0} s"));
         foreach (var p in saved.Where(p => p.ManagedCapability == null && !found.Any(f => p.Endpoint.StartsWith(f.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))))
             Term.Line("  " + Cell(p.DisplayName, 22) + Cell((Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var u) ? u.Authority : p.Endpoint) + (p.Model.Length > 0 ? " · " + p.Model : ""), 48) + Term.Paint(Term.Dim, "○ Saved"));
-        if (found.Length == 0 && saved.Count == 0) Term.Line(Term.Paint(Term.Dim, "  No other model servers found on this PC."));
+        if (found.Length == 0 && saved.Count == 0 && unread == null) Term.Line(Term.Paint(Term.Dim, "  No other model servers found on this PC."));
     }
 }

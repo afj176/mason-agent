@@ -163,8 +163,7 @@ internal sealed partial class Interactive
     /// <summary>Resolves a schedule's saved connection the way the app does: a managed model must be running.</summary>
     static Func<CodeSchedule, TaskModelConnection> BindSchedule(string home) => due =>
     {
-        var path = Path.Combine(home, "ai-connections.json");
-        var all = File.Exists(path) ? JsonSerializer.Deserialize<List<AiEndpointProfile>>(File.ReadAllText(path)) ?? [] : [];
+        var all = CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(home, "ai-connections.json"), "The saved connections") ?? [];
         var saved = all.SingleOrDefault(p => p.Id == due.Connection) ?? throw new InvalidOperationException("its model connection was removed");
         string secret;
         try { secret = Secret(saved); } catch (System.Security.Cryptography.CryptographicException) { secret = ""; }
@@ -202,7 +201,7 @@ internal sealed partial class Interactive
         }
         Lines(CodeSampling.Command(rest, current, sampling =>
         {
-            var all = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            var all = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
             int index = all.FindIndex(p => p.Id == profile.Id);
             if (index < 0) throw new InvalidOperationException(profile.DisplayName + " is not a saved connection, so its generation settings cannot be kept. Save it in Mason Agent's Models first.");
             all[index] = all[index] with { Sampling = sampling };
@@ -546,7 +545,7 @@ internal sealed partial class Interactive
         switch (verb)
         {
             case "":
-                var shown = CodeComputerSettings.Load(root).Describe();
+                var shown = CodeComputerSettings.Status(root);
                 var session = CodeComputerAllows.For(this.session.Id);
                 if (session.Count > 0) shown += "\nAllowed this session: " + string.Join(", ", session.Select(a => a.Name));
                 Lines(shown + "\n/computer on|off · /computer forget NAME · /computer deny NAME");

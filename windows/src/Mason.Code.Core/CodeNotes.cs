@@ -31,7 +31,8 @@ public static class CodeNotes
     {
         if (!File.Exists(path)) return [];
         if (new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException("The saved notes exceed 1 MiB.");
-        return JsonSerializer.Deserialize<T[]>(File.ReadAllBytes(path), Json) ?? [];
+        try { return JsonSerializer.Deserialize<T[]>(File.ReadAllBytes(path), Json) ?? []; }
+        catch (JsonException error) { throw new IOException("The saved notes could not be read. Repair or remove this file first: " + path, error); }
     }
     static void Write<T>(string path, T[] items)
     {

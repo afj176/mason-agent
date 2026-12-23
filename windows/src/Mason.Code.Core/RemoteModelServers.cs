@@ -14,6 +14,7 @@ public sealed record RemoteModelServer(string Url, string Key);
 public static class RemoteModelServers
 {
     static string File_(string home) => Path.Combine(home, "remote-model-servers.json");
+    const string What = "The list of model servers on other computers";
 
     /// <summary>The server root of an http(s) URL ("http://host:port/"), dropping a trailing /v1.</summary>
     public static string Root(string url)
@@ -59,9 +60,16 @@ public static class RemoteModelServers
         return found;
     }
 
-    static void Write(string home, IEnumerable<RemoteModelServer> servers)
+    /// <summary>The saved list with the entries for this server root. The others stay as they are saved, also a key this
+    /// Windows user can't read.</summary>
+    static (JsonArray List, JsonNode[] Same) ToChange(string home, string root)
     {
-        var list = new JsonArray(servers.Select(s => (JsonNode)new JsonObject { ["url"] = s.Url, ["key"] = CodeProtect.Protect(s.Key) }).ToArray());
+        var list = CodeSavedFile.ToChange<JsonArray>(File_(home), What) ?? [];
+        return (list, list.OfType<JsonObject>().Where(s => s["url"] is JsonValue url && url.TryGetValue<string>(out var text) && Root(text).Equals(root, StringComparison.OrdinalIgnoreCase)).ToArray());
+    }
+
+    static void Write(string home, JsonArray list)
+    {
         Directory.CreateDirectory(home);
         var file = File_(home); var temporary = file + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         File.WriteAllText(temporary, list.ToJsonString(new JsonSerializerOptions { WriteIndented = true })); File.Move(temporary, file, true);
@@ -77,7 +85,9 @@ public static class RemoteModelServers
         if (LoopbackHost(host)) throw new ArgumentException("That server is on this computer; it needs no adding.");
         if (!LanHost(host)) throw new ArgumentException(host + " is not on the local network. Add a server by its private address (192.168.x.x, 10.x.x.x), a .local name, or its one-word host name.");
         var root = Root(url);
-        var servers = List(home).Where(s => !Root(s.Url).Equals(root, StringComparison.OrdinalIgnoreCase)).Append(new(root, key)).ToList();
+        var (servers, same) = ToChange(home, root);
+        foreach (var old in same) servers.Remove(old);
+        servers.Add(new JsonObject { ["url"] = root, ["key"] = CodeProtect.Protect(key) });
         Write(home, servers);
         return root;
     }
@@ -85,9 +95,9 @@ public static class RemoteModelServers
     public static void Remove(string url, string? home = null)
     {
         home ??= CodeDataHome.Path;
-        var servers = List(home); var root = Root(url);
-        int before = servers.Count; servers.RemoveAll(s => Root(s.Url).Equals(root, StringComparison.OrdinalIgnoreCase));
-        if (servers.Count == before) throw new ArgumentException("No remote server " + url + " was added.");
+        var (servers, same) = ToChange(home, Root(url));
+        if (same.Length == 0) throw new ArgumentException("No remote server " + url + " was added.");
+        foreach (var old in same) servers.Remove(old);
         Write(home, servers);
     }
 
@@ -115,6 +125,7 @@ public static class RemoteModelServers
         }
         if (verb == "remove" && words.Length == 2) { Remove(words[1], home); return "Removed " + Root(words[1]) + "."; }
         if (verb.Length > 0) throw new ArgumentException("Use /remote, /remote add URL [API_KEY] or /remote remove URL.");
+        if (CodeSavedFile.Problem<JsonArray>(File_(home ?? CodeDataHome.Path), What) is { } problem) return problem;
         var servers = List(home);
         if (servers.Count == 0) return "No model servers on other computers. Add one with /remote add http://192.168.1.20:8080 [API_KEY].";
         return string.Join("\n", servers.Select(s => s.Url + "  (remote" + (s.Key.Length == 0 ? "" : ", with a key") + ")"));

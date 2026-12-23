@@ -114,9 +114,7 @@ public static partial class CodeMcpNative
     public static void RememberStart(McpRegistration server, string home)
     {
         if (server.Executable == null) return;
-        JsonObject saved;
-        try { saved = File.Exists(StartedFile(home)) && JsonNode.Parse(File.ReadAllText(StartedFile(home))) is JsonObject read ? read : new JsonObject(); }
-        catch (Exception e) when (e is IOException or JsonException) { saved = new JsonObject(); }
+        var saved = CodeSavedFile.ReadOrPutAside<JsonObject>(StartedFile(home)) ?? new JsonObject();
         saved[server.Name] = StartKey(server);
         Directory.CreateDirectory(home);
         var temporary = StartedFile(home) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";

@@ -33,11 +33,16 @@ public sealed record CodeChangesSettings(string Mode, bool CommitAfterRun)
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { return new(Review, false); }
     }
 
+    const string What = "The settings for reviewing changes";
+    /// <summary>Why these are the settings Mason starts with although others are saved, or null.</summary>
+    public static string? Problem(string root) => CodeSavedFile.Problem<System.Text.Json.Nodes.JsonObject>(File_(root), What);
+
     public static void Write(string root, CodeChangesSettings settings)
     {
         if (!Modes.Contains(settings.Mode)) throw new ArgumentException("Use ask, review or keep.");
         Directory.CreateDirectory(root);
         var path = File_(root);
+        CodeSavedFile.ToChange<System.Text.Json.Nodes.JsonObject>(path, What);
         var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(new { mode = settings.Mode, commit = settings.CommitAfterRun }));
         File.Move(temp, path, true);
@@ -75,7 +80,7 @@ public sealed record CodeChangesSettings(string Mode, bool CommitAfterRun)
         {
             var mode = ModeOf(session, settingsRoot);
             return "When Mason changes files: " + Name(mode) + " · " + Detail(mode) + "\nAlso commit after each run: " + (CommitOf(session, settingsRoot) ? "on" : "off") +
-                "\nUse /changes ask|review|keep, or /changes commit on|off.";
+                (Problem(settingsRoot) is { } problem ? "\n" + problem : "") + "\nUse /changes ask|review|keep, or /changes commit on|off.";
         }
         if (words[0] == "commit")
         {

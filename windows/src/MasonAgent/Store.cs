@@ -12,8 +12,13 @@ public sealed record WindowPlacement(int X, int Y, int Width, int Height, bool M
 public static class Store
 {
     public static string Root => Environment.GetEnvironmentVariable("MASON_DATA_HOME") ?? (File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.flag")) ? Path.Combine(AppContext.BaseDirectory, "data") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MasonAgent"));
-    public static T? Read<T>(string file) { var path = Path.Combine(Root, file); return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path)) : default; }
-    public static void Write<T>(string file, T value) { Directory.CreateDirectory(Root); var path = Path.Combine(Root, file); var temp = path + ".tmp"; File.WriteAllText(temp, JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true })); File.Move(temp, path, true); }
+    static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+    static string What(string file) => file == "ai-connections.json" ? "The saved connections" : "The saved settings";
+    /// <summary>A file that can't be read is an <see cref="IOException"/> that names it, and then it is not written over either.</summary>
+    public static T? Read<T>(string file) where T : class => Mason.Code.CodeSavedFile.Read<T>(Path.Combine(Root, file), What(file));
+    /// <summary>The same before a change to it: what another window or the terminal saved meanwhile stays.</summary>
+    public static T? ToChange<T>(string file) where T : class => Mason.Code.CodeSavedFile.ToChange<T>(Path.Combine(Root, file), What(file));
+    public static void Write<T>(string file, T value) where T : class => Mason.Code.CodeSavedFile.Write(Path.Combine(Root, file), value, What(file), Indented);
     public static string Protect(string text) => Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(text), null, DataProtectionScope.CurrentUser));
     public static string Unprotect(string text) => string.IsNullOrEmpty(text) ? "" : Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(text), null, DataProtectionScope.CurrentUser));
 }

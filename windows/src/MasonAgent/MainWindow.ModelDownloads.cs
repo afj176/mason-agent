@@ -29,9 +29,10 @@ public sealed partial class MainWindow
 
     void StartDownloads()
     {
+        try { downloadSettings = Store.Read<DownloadSettings>("model-download-settings.json") ?? downloadSettings; }
+        catch (IOException error) { downloadsProblem = "Downloads aren't available: " + error.Message; return; }
         try
         {
-            downloadSettings = Store.Read<DownloadSettings>("model-download-settings.json") ?? new(Path.Combine(Store.Root, "Models"));
             if (!Path.IsPathFullyQualified(downloadSettings.Folder)) throw new InvalidDataException("the download folder in your settings isn't a full path.");
             hubToken = Store.Unprotect(downloadSettings.ProtectedToken);
             modelHub = new(() => hubToken);
@@ -51,7 +52,7 @@ public sealed partial class MainWindow
         {
             var folder = await new FolderPicker(AppWindow.Id).PickSingleFolderAsync(); if (folder == null) return false;
             HubFormat.NoLinks(folder.Path);
-            var next = downloadSettings with { Folder = Path.GetFullPath(folder.Path) };
+            var next = (Store.ToChange<DownloadSettings>("model-download-settings.json") ?? downloadSettings) with { Folder = Path.GetFullPath(folder.Path) };
             Store.Write("model-download-settings.json", next);
             downloadSettings = next;
             return true;
@@ -81,7 +82,7 @@ public sealed partial class MainWindow
         try
         {
             var secret = result == ContentDialogResult.Secondary ? "" : token.Password.Trim();
-            var next = downloadSettings with { ProtectedToken = secret.Length == 0 ? "" : Store.Protect(secret) }; Store.Write("model-download-settings.json", next); downloadSettings = next; hubToken = secret;
+            var next = (Store.ToChange<DownloadSettings>("model-download-settings.json") ?? downloadSettings) with { ProtectedToken = secret.Length == 0 ? "" : Store.Protect(secret) }; Store.Write("model-download-settings.json", next); downloadSettings = next; hubToken = secret;
         }
         catch (Exception error) { await Notice("Hugging Face access", error.Message); }
         finally { token.Password = ""; }

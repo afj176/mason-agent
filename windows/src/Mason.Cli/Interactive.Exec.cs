@@ -36,11 +36,7 @@ internal sealed partial class Interactive
     /// <summary>The connection interactive mason would pick for a new session: the first saved one that is answering, with its key.</summary>
     public static async Task<(AiEndpointProfile Profile, string Key)?> ExecModel(string host)
     {
-        var path = Path.Combine(host, "ai-connections.json");
-        List<AiEndpointProfile> saved;
-        try { saved = File.Exists(path) ? (JsonSerializer.Deserialize<List<AiEndpointProfile>>(File.ReadAllText(path)) ?? []).Where(p => p.ForChat && p.Model.Length > 0 && p.Endpoint.Length > 0).ToList() : []; }
-        catch (Exception e) when (e is JsonException or IOException) { saved = []; }
-        foreach (var candidate in saved)
+        foreach (var candidate in Saved(host))
         {
             string secret;
             try { secret = Secret(candidate); } catch (System.Security.Cryptography.CryptographicException) { continue; }

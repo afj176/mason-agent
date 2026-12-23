@@ -65,7 +65,7 @@ internal sealed partial class Interactive
                     var folder = Path.GetFullPath(value);
                     if (!Directory.Exists(folder)) throw new ArgumentException("Choose an existing folder.");
                     HubFormat.NoLinks(folder);
-                    Store.Write("model-download-settings.json", Downloads() with { Folder = folder });
+                    Store.Write("model-download-settings.json", (Store.ToChange<DownloadSettings>("model-download-settings.json") ?? Downloads()) with { Folder = folder });
                     break;
                 default: throw new ArgumentException("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].");
             }

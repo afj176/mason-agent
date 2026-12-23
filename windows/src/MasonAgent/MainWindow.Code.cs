@@ -2081,7 +2081,8 @@ public sealed partial class MainWindow
             {
                 var heading = new TextBlock { Text = group.Title, Style = Token("MasonBodyStrong"), Margin = new Thickness(0, toolsHost.Children.Count == 0 ? 0 : 10, 0, 2) };
                 toolsHost.Children.Add(heading);
-                if (group.Rows.Count == 0) { toolsHost.Children.Add(CodeNote("None yet")); continue; }
+                if (group.Problem != null) toolsHost.Children.Add(CodeNote(group.Problem));
+                else if (group.Rows.Count == 0) toolsHost.Children.Add(CodeNote("None yet"));
                 foreach (var row in group.Rows.Where(r => filter.Length == 0 || r.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) || r.Id.Contains(filter, StringComparison.OrdinalIgnoreCase)))
                 {
                     var line = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };

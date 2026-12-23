@@ -343,8 +343,7 @@ public static partial class CodeBackground
     }
     public static void RememberRunsInFolder(string dataHome, string project)
     {
-        string[] known = [];
-        try { if (File.Exists(Choices(dataHome))) known = JsonSerializer.Deserialize<string[]>(File.ReadAllText(Choices(dataHome))) ?? []; } catch (JsonException) { }
+        var known = CodeSavedFile.ReadOrPutAside<string[]>(Choices(dataHome)) ?? [];
         if (known.Contains(project, StringComparer.OrdinalIgnoreCase)) return;
         Directory.CreateDirectory(dataHome);
         var temp = Choices(dataHome) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";

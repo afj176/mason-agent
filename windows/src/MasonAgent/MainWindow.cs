@@ -44,8 +44,12 @@ public sealed partial class MainWindow : Window
     {
         Title = "Mason Agent";
         SystemBackdrop = backdrop; Content = root;
-        try { preferences = Store.Read<AppPreferences>("appearance.json") ?? new(); }
-        catch (Exception error) { status.Text = "Appearance could not be read: " + error.Message; }
+        try
+        {
+            preferences = Mason.Code.CodeSavedFile.ReadOrPutAside<AppPreferences>(Path.Combine(Store.Root, "appearance.json"), out var damaged) ?? new();
+            if (damaged != null) appearanceLost = "The settings you had here could not be read. They are kept as " + damaged + ".";
+        }
+        catch (Exception error) { appearanceLost = "The settings you had here could not be read: " + error.Message; }
         // Enum.TryParse also accepts numbers, so only a defined theme name is honoured; anything else means Auto.
         root.RequestedTheme = Enum.TryParse<ElementTheme>(preferences.Theme, out var theme) && Enum.IsDefined(theme) ? theme : ElementTheme.Default;
         // Every animation checks the Windows animation setting and this app preference (MainWindow.Chrome.cs, Fluent.cs).
@@ -161,7 +165,7 @@ public sealed partial class MainWindow : Window
         string from = currentRoute;
         currentRoute = name; if (changed) pageShown = Environment.TickCount64;
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
-        if(name == "Settings" && changed) refreshWebSearch?.Invoke();
+        if(name == "Settings" && changed) { refreshChanges?.Invoke(); refreshWebSearch?.Invoke(); refreshComputerSection?.Invoke(); }
         if(name == "Models and connections") ModelsChanged?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;

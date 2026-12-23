@@ -1,0 +1,226 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Mason;
+using Mason.Code;
+
+/// <summary>docs/design/review-fixes.md §26: a saved file that can't be read is never written over. What the user entered
+/// stays as it is and is named; what Mason remembers for itself is put aside.</summary>
+static class SavedFileChecks
+{
+    public static async Task Run(string root, Action<bool, string> check)
+    {
+        var area = Directory.CreateDirectory(Path.Combine(root, "saved-" + Guid.NewGuid().ToString("N")[..8])).FullName;
+        Refused(area, check);
+        Shown(area, check);
+        PutAside(area, check);
+        await Always(area, check);
+        Helper(area, check);
+    }
+
+    static Exception? Thrown(Action change) { try { change(); return null; } catch (Exception e) { return e; } }
+    /// <summary>The one file with this name in a folder or below it.</summary>
+    static string Only(string folder, string pattern) => Directory.GetFiles(folder, pattern, SearchOption.AllDirectories).Single();
+
+    static void Refused(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "home")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "project")).FullName;
+        var scope = new CodeWorkspace(project); var paint = new CodeComputerApp("c:\\windows\\paint.exe", "Paint"); var word = new CodeComputerApp("c:\\apps\\word.exe", "Word");
+        McpRegistration Server(string name) => new(name, "http://127.0.0.1:9000/" + name, ["search"]);
+        CodeApprovalRule Rule(string command, bool allow = true) => new("run_command", command, allow, DateTimeOffset.UtcNow);
+        CodeComputerSettings Computer() => CodeComputerSettings.Load(home);
+        // The file, what is saved in it first, the changes that must leave it alone while it can't be read, and whether
+        // the first one works, with everything else still there, when it can be read again.
+        (string File, Action First, Action[] Changes, Func<bool> After)[] stores =
+        [
+            ("mcp-servers.json", () => CodeMcpRegistry.Save(home, [Server("docs")]),
+                [() => { var all = new List<McpRegistration>(); try { all = CodeMcpRegistry.ReadAll(home); } catch (JsonException) { } all.Add(Server("notes")); CodeMcpRegistry.Save(home, all); }, () => CodeMcpRegistry.Save(home, [])],
+                () => CodeMcpRegistry.ReadAll(home).Select(s => s.Name).SequenceEqual(["docs", "notes"])),
+            ("remote-model-servers.json", () => RemoteModelServers.Add("http://192.168.1.9:8080/", "secret", home),
+                [() => RemoteModelServers.Add("http://192.168.1.10:8080/", "", home), () => RemoteModelServers.Remove("http://192.168.1.9:8080/", home)],
+                () => RemoteModelServers.List(home).Select(s => s.Url + " " + s.Key).SequenceEqual(["http://192.168.1.9:8080/ secret", "http://192.168.1.10:8080/ "])),
+            ("chat-hosts.json", () => CodeNetworkSettings.SetChatHost(home, "docs.example.org", true),
+                [() => CodeNetworkSettings.SetChatHost(home, "start.example.com", true), () => CodeNetworkSettings.SetChatHost(home, "docs.example.org", false)],
+                () => CodeNetworkSettings.ChatHosts(home).SequenceEqual(["docs.example.org", "start.example.com"])),
+            ("chat-mcp-rules.json", () => ChatTools.SetMcpRule(home, "docs/search", true),
+                [() => ChatTools.SetMcpRule(home, "notes/read", true), () => ChatTools.SetMcpRule(home, "docs/search", false)],
+                () => ChatTools.McpRules(home).SequenceEqual(["docs/search", "notes/read"])),
+            ("computer-use.json", () => { CodeComputerSettings.SetEnabled(home, true); CodeComputerSettings.Deny(home, word); },
+                [() => CodeComputerSettings.AlwaysAllow(home, paint), () => CodeComputerSettings.SetEnabled(home, false), () => CodeComputerSettings.SetShowHiddenAppsAfter(home, false), () => CodeComputerSettings.Deny(home, paint), () => CodeComputerSettings.Forget(home, "Word")],
+                () => Computer() is { Enabled: true } now && now.IsAlwaysAllowed(paint.Id) && now.IsDenied(word.Id)),
+            ("web-search.json", () => CodeWebSearchSettings.SetSearXNG(home, "http://localhost:8888"),
+                [() => CodeWebSearchSettings.SetProvider(home, CodeWebSearchProvider.DuckDuckGo), () => CodeWebSearchSettings.SetSearXNG(home, "http://localhost:9999")],
+                () => CodeWebSearchSettings.Saved(home) is { SearXNG: "http://localhost:8888", Provider: CodeWebSearchProvider.DuckDuckGo }),
+            ("changes.json", () => CodeChangesSettings.Write(home, new(CodeChangesSettings.Keep, true)),
+                [() => CodeChangesSettings.Write(home, CodeChangesSettings.Read(home) with { Mode = CodeChangesSettings.Review })],
+                () => CodeChangesSettings.Read(home) is { Mode: CodeChangesSettings.Review, CommitAfterRun: true }),
+            ("approval-rules", () => { CodeApprovalRules.Add(home, project, Rule("git push", false)); CodeNetworkSettings.Allow(home, project, "docs.example.org"); },
+                [() => CodeApprovalRules.Add(home, project, Rule("npm test")), () => CodeApprovalRules.Remove(home, project, Rule("git push", false)), () => CodeNetworkSettings.Allow(home, project, "start.example.com"), () => CodeNetworkSettings.Forget(home, project, "docs.example.org")],
+                () => CodeApprovalRules.Load(home, project).Select(r => r.Tool + " " + r.Subject + " " + r.Allow).SequenceEqual(["run_command git push False", "network docs.example.org True", "run_command npm test True"])),
+            ("appearance.json", () => File.WriteAllText(Path.Combine(home, "appearance.json"), "{\"Theme\":\"Light\",\"SidebarWidth\":312}"),
+                [() => ThemeFamilies.SaveMode(home, "dark"), () => ThemeFamilies.Save(home, ThemeFamilies.All[1])],
+                () => ThemeFamilies.SavedMode(home) == "Dark" && File.ReadAllText(Path.Combine(home, "appearance.json")).Contains("312")),
+            ("project-notes", () => CodeNotes.Add(home, scope, "We use pnpm."),
+                [() => CodeNotes.Add(home, scope, "Tests live in tests/.")],
+                () => CodeNotes.Load(home, project, []).Select(n => n.Text).Order().SequenceEqual(["Tests live in tests/.", "We use pnpm."])),
+            ("project-policies", () => CodeProjectPolicy.Edit(home, project, p => p with { DisabledTools = ["web_search"] }),
+                [() => CodeProjectPolicy.Edit(home, project, p => p with { DisabledTools = [.. p.DisabledTools, "web_fetch"] })],
+                () => CodeProjectPolicy.Load(home, project, true)!.DisabledTools.Order().SequenceEqual(["web_fetch", "web_search"])),
+            ("design-match.json", () => DesignMatch.LeaveIt(project, "index.html · header"),
+                [() => DesignMatch.LeaveIt(project, "index.html · footer")],
+                () => File.ReadAllText(Path.Combine(project, ".mason", "design-match.json")) is { } left && left.Contains("header") && left.Contains("footer")),
+        ];
+        var wrong = new List<string>(); int tries = 0;
+        foreach (var store in stores)
+        {
+            store.First();
+            var file = store.File == "design-match.json" ? Path.Combine(project, ".mason", store.File) : store.File.EndsWith(".json") ? Path.Combine(home, store.File) : Only(Path.Combine(home, store.File), "*.json");
+            var good = File.ReadAllBytes(file); var name = Path.GetFileName(file);
+            List<byte[]> damages = [good[..(good.Length / 2)], Encoding.UTF8.GetBytes(good[0] == '[' ? "{\"a\":1}" : "[1]"), [.. good, (byte)'x']];
+            foreach (var damaged in damages)
+            {
+                File.WriteAllBytes(file, damaged);
+                for (int i = 0; i < store.Changes.Length; i++)
+                {
+                    tries++;
+                    var error = Thrown(store.Changes[i]); var others = Directory.GetFiles(Path.GetDirectoryName(file)!, "*.tmp");
+                    if (!File.ReadAllBytes(file).SequenceEqual(damaged)) { wrong.Add($"{store.File} #{i}: written over"); File.WriteAllBytes(file, damaged); }
+                    else if (error is not (IOException or InvalidDataException) || !error.Message.Contains(name)) wrong.Add($"{store.File} #{i}: {error?.GetType().Name ?? "nothing said"} {error?.Message}");
+                    else if (others.Length > 0) wrong.Add($"{store.File} #{i}: left {others[0]}");
+                }
+            }
+            File.WriteAllBytes(file, good);
+            if (Thrown(store.Changes[0]) is { } later) wrong.Add($"{store.File}: still refused when it can be read again: {later.Message}");
+            else if (!store.After()) wrong.Add($"{store.File}: something was lost: {File.ReadAllText(file)}");
+        }
+        check(wrong.Count == 0, $"{stores.Length} saved files, damaged in three ways, {tries} changes: nothing is written over, the file is named, and the change works when it can be read again" + (wrong.Count == 0 ? "" : ": " + string.Join(" | ", wrong)));
+
+        // A server's key that this Windows user can't read stays with its server when another one is added.
+        var servers = Path.Combine(home, "remote-model-servers.json");
+        File.WriteAllText(servers, "[{\"url\":\"http://192.168.1.9:8080/\",\"key\":\"bm90IG1pbmU=\"}]");
+        RemoteModelServers.Add("http://192.168.1.10:8080/", "", home);
+        check(File.ReadAllText(servers).Contains("bm90IG1pbmU="), "a saved key that can't be read is not lost when another server is added");
+        // Nothing in it, as after a power cut: there is nothing to lose.
+        File.WriteAllBytes(Path.Combine(home, "chat-hosts.json"), new byte[64]);
+        check(Thrown(() => CodeNetworkSettings.SetChatHost(home, "docs.example.org", true)) == null && CodeNetworkSettings.ChatHosts(home).Contains("docs.example.org"), "a file without anything in it is begun again");
+    }
+
+    /// <summary>Where such a list is shown, it says that its file can't be read, and doesn't look empty.</summary>
+    static void Shown(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "shown")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "shown-project")).FullName;
+        var session = new CodeSession { Workspace = project };
+        string Tools() => CodeToolRows.Render(CodeToolRows.Groups(home, session));
+        // The file, what is saved in it, how it is shown, a word of it that is seen then, and what the file is called.
+        (string File, string Good, Func<string> Show, string Seen, string What)[] lists =
+        [
+            ("mcp-servers.json", "[{\"Name\":\"docs\",\"Endpoint\":\"http://127.0.0.1:9000/mcp\",\"Tools\":[\"search\"]}]", Tools, "docs ", "The list of MCP servers"),
+            ("remote-model-servers.json", "[{\"url\":\"http://192.168.1.9:8080/\",\"key\":\"\"}]", () => RemoteModelServers.Command("", home), "192.168.1.9", "The list of model servers on other computers"),
+            ("computer-use.json", "{\"enabled\":true,\"denied\":[{\"id\":\"c:\\\\apps\\\\word.exe\",\"name\":\"Word\"}]}", () => CodeComputerSettings.Status(home), "Denied: Word", "The settings for computer use"),
+            ("web-search.json", "{\"provider\":\"searxng\",\"searxng\":\"http://localhost:8888\"}", () => CodeWebSearchSettings.Status(home), "SearXNG · http://localhost:8888", "The web search settings"),
+            ("changes.json", "{\"mode\":\"keep\",\"commit\":true}", () => CodeChangesSettings.Command("", session, home), "Keep automatically", "The settings for reviewing changes"),
+            ("chat-hosts.json", "[\"docs.example.org\"]", () => CodeNetworkSettings.ChatHostsProblem(home) ?? string.Join(", ", CodeNetworkSettings.ChatHosts(home)), "docs.example.org", "The sites always allowed in Chat"),
+        ];
+        foreach (var list in lists)
+        {
+            var file = Path.Combine(home, list.File); var line = list.What + " could not be read: " + list.File + "."; var wrong = new List<string>();
+            void Try(string how, byte[]? content, Func<string, bool> right)
+            {
+                if (content != null) File.WriteAllBytes(file, content); else File.Delete(file);
+                var said = list.Show();
+                if (!right(said)) wrong.Add(how + ": " + said.ReplaceLineEndings(" / "));
+            }
+            var good = Encoding.UTF8.GetBytes(list.Good);
+            Try("no file yet", null, said => !said.Contains("could not be read"));
+            foreach (var damaged in new[] { good[..(good.Length / 2)], Encoding.UTF8.GetBytes(good[0] == '[' ? "{\"a\":1}" : "[1]"), [.. good, (byte)'x'] })
+                Try(Encoding.UTF8.GetString(damaged), damaged, said => said.Contains(line) && !said.Contains(list.Seen));
+            Try("nothing in it", new byte[32], said => !said.Contains("could not be read"));
+            Try("right again", good, said => said.Contains(list.Seen) && !said.Contains("could not be read"));
+            check(wrong.Count == 0, "where it is shown: " + line + (wrong.Count == 0 ? "" : " " + string.Join(" | ", wrong)));
+        }
+
+        // What is switched off for a project: neither group with its switches says that everything is as it should be.
+        CodeProjectPolicy.Edit(home, project, p => p with { DisabledTools = ["web_search"] });
+        var policy = Only(Path.Combine(home, "project-policies"), "*.json"); var saved = File.ReadAllText(policy);
+        File.WriteAllText(policy, saved[..^5]);
+        var groups = CodeToolRows.Groups(home, session); File.WriteAllText(policy, saved);
+        check(groups[0].Problem?.Contains(policy) == true && groups[1].Problem?.Contains(policy) == true && groups[2].Problem == null && CodeToolRows.Groups(home, session).All(g => g.Problem == null), "the switches of a project whose policy can't be read name the file: " + groups[0].Problem);
+    }
+
+    static void PutAside(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "aside")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "aside-project")).FullName;
+        var program = new McpRegistration("docs", "", ["search"], Environment.ProcessPath!, []); int at = 0;
+        (string File, Action Change, Func<bool> Works)[] stores =
+        [
+            ("background-folders.json", () => CodeBackground.RememberRunsInFolder(home, project), () => CodeBackground.RunsInFolder(home, project)),
+            ("mcp-started.json", () => CodeMcpNative.RememberStart(program, home), () => File.ReadAllText(Path.Combine(home, "mcp-started.json")).Contains("docs")),
+            ("model-records.json", () => ModelRecords.RecordSpeed(home, "model", "Model", 40 + at), () => ModelRecords.Find(home, "model")?.Speed?.TokensPerSecond == 40 + at),
+            ("index.json", () => DesignVersions.Save(project, "design/index.html", "<p>" + at + "</p>", "you", "Change it"), () => DesignVersions.List(project, "design/index.html").Count == 1),
+        ];
+        foreach (var store in stores)
+        {
+            store.Change();
+            var file = store.File == "index.json" ? Only(project, store.File) : Path.Combine(home, store.File); var folder = Path.GetDirectoryName(file)!;
+            var stem = Path.GetFileNameWithoutExtension(file); bool kept = true;
+            foreach (var aside in new[] { stem + ".damaged.json", stem + ".damaged-2.json" })
+            {
+                at++; var damaged = "{\"cut off " + at;
+                File.WriteAllText(file, damaged); store.Change();
+                kept &= File.Exists(Path.Combine(folder, aside)) && File.ReadAllText(Path.Combine(folder, aside)) == damaged && store.Works();
+            }
+            check(kept, store.File + ": one that can't be read is put aside under a name of its own, and Mason goes on with a new one");
+        }
+    }
+
+    /// <summary>The user's "Always" in Chat counts for the message when the list can't be changed, and the row says so.</summary>
+    static async Task Always(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "chat")).FullName; var hosts = Path.Combine(home, "chat-hosts.json"); int asked = 0;
+        File.WriteAllText(hosts, "[\"docs.exam");
+        var chat = new ChatTools.Session(home, (_, _) => { asked++; return Task.FromResult(ChatApprovalAnswer.Always); })
+        {
+            Send = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html><body><h1>Hello</h1></body></html>", Encoding.UTF8, "text/html") }),
+            Resolve = (_, _) => Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") })
+        };
+        async Task<(string Answer, ChatToolStep Step)> Fetch(string page)
+        {
+            var step = new ChatToolStep();
+            return (await ChatTools.Execute("web_fetch", JsonSerializer.Serialize(new { url = "https://docs.example.org/" + page }), chat, new ChatToolSwitches(), step, default), step);
+        }
+        var first = await Fetch("one"); var second = await Fetch("two");
+        check(first.Answer.Contains("Hello") && second.Answer.Contains("Hello") && asked == 1 && !first.Step.Failed && !second.Step.Failed, "an \"Always\" that can't be saved still counts for the message: " + asked + " asked, " + first.Answer.Split('\n')[0]);
+        check(File.ReadAllText(hosts) == "[\"docs.exam" && first.Step.Outcome.Contains("was not saved") && first.Step.Outcome.Contains("chat-hosts.json") && !second.Step.Outcome.Contains("not saved"), "the list is left alone, and the first row says why: " + first.Step.Outcome);
+    }
+
+    sealed record Thing(string Name, int Count = 0);
+    static void Helper(string area, Action<bool, string> check)
+    {
+        var folder = Path.Combine(area, "helper"); var file = Path.Combine(folder, "things.json"); const string what = "The saved things";
+        check(CodeSavedFile.Read<List<Thing>>(file, what) == null && CodeSavedFile.ToChange<List<Thing>>(file, what) == null && CodeSavedFile.ReadOrPutAside<List<Thing>>(file, out var none) == null && none == null, "no file and no folder yet: there is nothing saved");
+        CodeSavedFile.Write(file, new List<Thing> { new("one", 1) }, what);
+        check(CodeSavedFile.Read<List<Thing>>(file, what) is [{ Name: "one", Count: 1 }] && Directory.GetFiles(folder).Length == 1, "what is written can be read, and nothing else is left beside it");
+
+        File.WriteAllText(file, "[{\"Name\":\"one\"");
+        check(Thrown(() => CodeSavedFile.Read<List<Thing>>(file, what))?.Message == "The saved things could not be read: things.json.", "reading names the file");
+        check(Thrown(() => CodeSavedFile.ToChange<List<Thing>>(file, what))?.Message == "The saved things could not be read, so nothing was changed. Repair or remove this file first: " + file, "a change says that nothing was changed, and where the file is");
+        // A program that could not read it has only defaults in memory, also after someone has repaired the file.
+        File.WriteAllText(file, "[{\"Name\":\"repaired\"}]");
+        check(Thrown(() => CodeSavedFile.Write(file, new List<Thing>(), what)) is IOException && File.ReadAllText(file).Contains("repaired"), "defaults are not saved over a file that was repaired meanwhile");
+        var again = CodeSavedFile.ToChange<List<Thing>>(file, what)!; again.Add(new("two"));
+        CodeSavedFile.Write(file, again, what);
+        check(CodeSavedFile.Read<List<Thing>>(file, what) is [{ Name: "repaired" }, { Name: "two" }], "once it was read again, it can be changed");
+
+        // Another program has it open: a moment is waited for, longer is refused.
+        using (var brief = new ManualResetEventSlim())
+        {
+            var holding = Task.Run(() => { using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { brief.Set(); Thread.Sleep(90); } });
+            brief.Wait();
+            check(CodeSavedFile.ToChange<List<Thing>>(file, what)?.Count == 2, "a file that another program has open for a moment is waited for");
+            holding.Wait();
+        }
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            check(Thrown(() => CodeSavedFile.ToChange<List<Thing>>(file, what)) is IOException && Thrown(() => CodeSavedFile.ReadOrPutAside<List<Thing>>(file)) is IOException, "one that stays open is refused, and not put aside either");
+        check(CodeSavedFile.Read<List<Thing>>(file, what)?.Count == 2 && Directory.GetFiles(folder).Length == 1, "and it is as it was");
+    }
+}

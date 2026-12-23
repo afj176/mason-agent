@@ -73,6 +73,10 @@ public static class CodeWebSearchSettings
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { return (CodeWebSearchProvider.DuckDuckGo, ""); }
     }
 
+    const string What = "The web search settings";
+    /// <summary>Why DuckDuckGo is used although something else may be saved, or null.</summary>
+    public static string? Problem(string root) => CodeSavedFile.Problem<JsonObject>(ChoiceFile(root), What);
+
     /// <summary>The choice for one search, with the chosen provider's key read back.</summary>
     public static CodeWebSearchChoice Load(string root)
     {
@@ -82,6 +86,7 @@ public static class CodeWebSearchSettings
 
     static void WriteChoice(string root, CodeWebSearchProvider provider, string address)
     {
+        CodeSavedFile.ToChange<JsonObject>(ChoiceFile(root), What);
         Directory.CreateDirectory(root);
         var json = new JsonObject { ["provider"] = Id(provider) };
         if (address.Length > 0) json["searxng"] = address;
@@ -156,6 +161,7 @@ public static class CodeWebSearchSettings
     /// <summary>One line for /search: "Web search: Brave Search · key saved".</summary>
     public static string Status(string root)
     {
+        if (Problem(root) is { } problem) return problem;
         var (provider, address) = Saved(root);
         var detail = provider switch
         {

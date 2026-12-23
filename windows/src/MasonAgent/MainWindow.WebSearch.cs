@@ -68,7 +68,12 @@ public sealed partial class MainWindow
             if (provider == chosen) return;
             chosen = provider;
             try { CodeWebSearchSettings.SetProvider(data, provider); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _ = Notice("The setting could not be saved", e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _ = Notice("The setting could not be saved", e.Message);
+                chosen = CodeWebSearchSettings.Saved(data).Provider; DispatcherQueue.TryEnqueue(Render);
+                return;
+            }
             // After the click has finished: Render rebuilds the rows this radio button is in.
             DispatcherQueue.TryEnqueue(() => _ = RunTest());
         }
@@ -178,6 +183,11 @@ public sealed partial class MainWindow
         void Render()
         {
             rows.Children.Clear();
+            if (CodeWebSearchSettings.Problem(data) is { } problem)
+            {
+                var unread = UnreadSettings(problem); unread.Margin = new Thickness(14, 12, 14, 12); rows.Children.Add(unread);
+                return;
+            }
             foreach (var provider in CodeWebSearchSettings.All)
             {
                 var name = new TextBlock { Text = CodeWebSearchSettings.Name(provider), Style = Token("MasonBodyStrong") };

@@ -129,6 +129,7 @@ public sealed partial class MainWindow
             foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, scope.Root))
                 host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(scope.Root),
                     SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, scope.Root, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));
+            if (CodeNetworkSettings.ChatHostsProblem(Store.Root) is { } unread) host.Children.Add(SettingsCard("\uE8BD", unread, Store.Root));
             foreach (var allowed in CodeNetworkSettings.ChatHosts(Store.Root))
                 host.Children.Add(SettingsCard("\uE8BD", allowed, "Always allowed in Chat",
                     SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.SetChatHost(Store.Root, allowed, false); Render(); say(allowed + " will ask again in Chat."); } catch (Exception e) { fail(e); } }, "\uE74D")));

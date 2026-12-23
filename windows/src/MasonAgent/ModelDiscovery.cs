@@ -42,6 +42,7 @@ public sealed record ModelLibrarySettings(List<ModelLocation> Locations, string 
         }
         catch(FileNotFoundException){return null;}
         catch(DirectoryNotFoundException){return null;}
+        catch(JsonException error){throw new IOException("The model settings could not be read. Repair or remove this file first: "+path,error);}
     }
     // Runtime edits affect only the explicitly selected field. Folder saves must not
     // overwrite a runtime selection made after this view was constructed.

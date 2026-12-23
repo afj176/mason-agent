@@ -261,7 +261,8 @@ public sealed partial class MainWindow
                 next.Children.Add(ModelRow(m, 42, 7, false, used, () => { menu.Hide(); if (!used) _ = PickModel(m); }));
             }
             if (files.Length == 0) next.Children.Add(Padded(Wrapped(modelScan != null ? "Looking for models…" : "No models on this PC yet. Open Models to get one.", 13), 12, 8));
-            var connected = SavedConnections().Where(p => p.ForChat && p.Model.Length > 0).ToArray();
+            var connected = SavedConnections(out var unread).Where(p => p.ForChat && p.Model.Length > 0).ToArray();
+            if (unread != null) next.Children.Add(Padded(Wrapped(unread, 13, Ink.Warn), 12, 8));
             if (connected.Length > 0) next.Children.Add(Padded(Txt("Connected", 12, Ink.Muted, strong: true), 12, 6));
             foreach (var p in connected)
             {

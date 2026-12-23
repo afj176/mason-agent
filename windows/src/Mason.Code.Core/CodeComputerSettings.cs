@@ -29,13 +29,19 @@ public sealed class CodeComputerSettings
         try
         {
             var path = PathIn(settingsRoot);
-            if (!File.Exists(path)) return new();
-            var read = JsonSerializer.Deserialize<CodeComputerSettings>(File.ReadAllText(path), Json) ?? new();
-            read.AlwaysAllowed = (read.AlwaysAllowed ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
-            read.Denied = (read.Denied ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
-            return read;
+            return File.Exists(path) ? Whole(JsonSerializer.Deserialize<CodeComputerSettings>(File.ReadAllText(path), Json)) : new();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(); }
+    }
+    const string What = "The settings for computer use";
+    /// <summary>Why everything looks switched off although something is saved, or null.</summary>
+    public static string? Problem(string settingsRoot) => CodeSavedFile.Problem<CodeComputerSettings>(PathIn(settingsRoot), What, Json);
+    static CodeComputerSettings Whole(CodeComputerSettings? read)
+    {
+        read ??= new();
+        read.AlwaysAllowed = (read.AlwaysAllowed ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
+        read.Denied = (read.Denied ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
+        return read;
     }
 
     public void Save(string settingsRoot)
@@ -49,7 +55,7 @@ public sealed class CodeComputerSettings
 
     static CodeComputerSettings Change(string settingsRoot, Action<CodeComputerSettings> change)
     {
-        var settings = Load(settingsRoot);
+        var settings = Whole(CodeSavedFile.ToChange<CodeComputerSettings>(PathIn(settingsRoot), What, Json));
         change(settings);
         settings.Save(settingsRoot);
         return settings;
@@ -90,6 +96,8 @@ public sealed class CodeComputerSettings
     static bool Matches(CodeComputerApp app, string idOrName) =>
         app.Id.Equals(idOrName.Trim(), StringComparison.OrdinalIgnoreCase) || app.Name.Equals(idOrName.Trim(), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>/computer: what is saved, or that it could not be read.</summary>
+    public static string Status(string settingsRoot) => Problem(settingsRoot) ?? Load(settingsRoot).Describe();
     /// <summary>/computer: "Computer use: on|off", then the two lists (§11.4).</summary>
     public string Describe() =>
         "Computer use: " + (Enabled ? "on" : "off") + "\n" +

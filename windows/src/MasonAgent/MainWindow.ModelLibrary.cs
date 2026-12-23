@@ -419,7 +419,7 @@ public sealed partial class MainWindow
     }
     void SaveConnection(AiEndpointProfile profile)
     {
-        var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+        var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
         Store.Write("ai-connections.json", saved.Where(x => x.Id != profile.Id).Append(profile with { Sampling = profile.Sampling ?? saved.FirstOrDefault(x => x.Id == profile.Id)?.Sampling }).ToList());
         aiSessionKeys[profile.Id] = "";
     }
@@ -432,7 +432,7 @@ public sealed partial class MainWindow
         {
             await modelServing.Idle(s.Profile.Id, CancellationToken.None);
             if (modelServing.Running.Any(x => x.Id == s.Id)) modelServing.Stop(s);
-            var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
             if (saved.Any(x => x.Id == s.Profile.Id && x.Endpoint == s.Profile.Endpoint)) Store.Write("ai-connections.json", saved.Select(x => x.Id == s.Profile.Id ? x with { Checks = [] } : x).ToList());
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { await Notice("Unload", e.Message); }

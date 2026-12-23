@@ -28,10 +28,13 @@ public static class CodeApprovalRules
     {
         var path = Location(host, workspace);
         if (!File.Exists(path)) return [];
-        // Rules for the retired Windows command sandbox (sandbox_write, sandbox_hide, sandbox_env, sandbox_local) are dropped.
-        try { return (JsonSerializer.Deserialize<List<CodeApprovalRule>>(File.ReadAllText(path)) ?? []).Where(r => !(r.Tool ?? "").StartsWith("sandbox_", StringComparison.Ordinal)).ToList(); }
+        try { return Current(JsonSerializer.Deserialize<List<CodeApprovalRule>>(File.ReadAllText(path))); }
         catch (JsonException) { return []; }
     }
+    /// <summary>Rules for the retired Windows command sandbox (sandbox_write, sandbox_hide, sandbox_env, sandbox_local) are dropped.</summary>
+    static List<CodeApprovalRule> Current(List<CodeApprovalRule>? saved) => (saved ?? []).Where(r => !(r.Tool ?? "").StartsWith("sandbox_", StringComparison.Ordinal)).ToList();
+    /// <summary>The rules before a change to them: rules that can't be read are not written over.</summary>
+    internal static List<CodeApprovalRule> ToChange(string host, string workspace) => Current(CodeSavedFile.ToChange<List<CodeApprovalRule>>(Location(host, workspace), "This project's saved rules"));
 
     public static void Save(string host, string workspace, IEnumerable<CodeApprovalRule> rules)
     {
@@ -51,12 +54,12 @@ public static class CodeApprovalRules
     {
         // A rule is kept under the tool's current name, and replaces one saved under an older name for the same tool.
         rule = rule with { Tool = CodeSchema.Canonical(rule.Tool) };
-        Save(host, workspace, Load(host, workspace).Where(r => !(CodeSchema.Canonical(r.Tool) == rule.Tool && r.Subject == rule.Subject)).Append(rule));
+        Save(host, workspace, ToChange(host, workspace).Where(r => !(CodeSchema.Canonical(r.Tool) == rule.Tool && r.Subject == rule.Subject)).Append(rule));
     }
 
     public static void Remove(string host, string workspace, CodeApprovalRule rule)
     {
-        Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
+        Save(host, workspace, ToChange(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
     }
 
     /// <summary>The project whose rules a session follows: a background run works in a copy of the project, and a helper in

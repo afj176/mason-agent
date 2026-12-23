@@ -123,13 +123,7 @@ public static class ThemeFamilies
     {
         Directory.CreateDirectory(dataHome);
         var path = Path.Combine(dataHome, "appearance.json");
-        var values = new Dictionary<string, JsonElement>();
-        if (File.Exists(path))
-        {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
-            if (document.RootElement.ValueKind == JsonValueKind.Object)
-                foreach (var property in document.RootElement.EnumerateObject()) values[property.Name] = property.Value.Clone();
-        }
+        var values = CodeSavedFile.ToChange<Dictionary<string, JsonElement>>(path, "The settings for how Mason looks") ?? [];
         values[key] = JsonSerializer.SerializeToElement(value);
         var temp = path + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(values, new JsonSerializerOptions { WriteIndented = true }));

@@ -110,7 +110,7 @@ internal sealed partial class Interactive
         if (profile == null) await SelectModel(null, quiet: true);
         Banner(resumed);
         if (note != null) Term.Line("  " + Term.Paint(Term.Dim, note));
-        if (profile == null && !needsModelChoice) await FirstRun();
+        if (profile == null && !needsModelChoice) { if (Term.Interactive) SayUnread(); await FirstRun(); }
         while (true)
         {
             BackgroundNews();
@@ -156,10 +156,11 @@ internal sealed partial class Interactive
         _ = Task.Run(() => { CodeUpdates.Tidy(host, CodeUpdates.CurrentVersion()); return CodeUpdates.Check(host); });
         RuntimeNotice();
     }
-    static void NoModelHelp()
+    void NoModelHelp()
     {
         Term.Line();
         Term.Line(Term.Paint(Term.Yellow, "  No local model is answering."));
+        SayUnread();
         Term.Line("  /models lists the models on this computer and starts one · /models setup finds and downloads one that fits.");
         Term.Line("  /discover shows what is new and fits this computer.");
         Term.Line("  Or start a model in Mason Agent or your own OpenAI-compatible server on localhost, then type /model.");
@@ -226,12 +227,16 @@ internal sealed partial class Interactive
     sealed record Candidate(AiEndpointProfile Profile, bool Alive);
     static readonly HttpClient Probe = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(2) };
 
+    static List<AiEndpointProfile> Saved(string host) =>
+        (CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(host, "ai-connections.json"), "The saved connections") ?? []).Where(p => p.ForChat && p.Model.Length > 0 && p.Endpoint.Length > 0).ToList();
+    /// <summary>docs/design/review-fixes.md §26: why there are no saved connections although some may be saved.</summary>
+    string? savedUnread;
+    void SayUnread() { if (savedUnread != null) Term.Line(Term.Paint(Term.Yellow, "  " + savedUnread)); }
     List<AiEndpointProfile> Saved()
     {
-        var path = Path.Combine(host, "ai-connections.json");
-        if (!File.Exists(path)) return [];
-        try { return (JsonSerializer.Deserialize<List<AiEndpointProfile>>(File.ReadAllText(path)) ?? []).Where(p => p.ForChat && p.Model.Length > 0 && p.Endpoint.Length > 0).ToList(); }
-        catch (Exception e) when (e is JsonException or IOException) { return []; }
+        savedUnread = null;
+        try { return Saved(host); }
+        catch (IOException e) { savedUnread = e.Message; return []; }
     }
     static string Secret(AiEndpointProfile saved)
     {
@@ -315,7 +320,7 @@ internal sealed partial class Interactive
         }
         if (pick == null)
         {
-            if (!quiet) { if (wanted is { Length: > 0 }) Term.Line(Term.Paint(Term.Yellow, "  No saved connection matches \"" + wanted + "\".")); else NoModelHelp(); }
+            if (!quiet) { if (wanted is { Length: > 0 }) Term.Line(Term.Paint(Term.Yellow, "  " + (savedUnread ?? "No saved connection matches \"" + wanted + "\"."))); else NoModelHelp(); }
             return false;
         }
         if (!pick.Alive && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + pick.Profile.DisplayName + " is not answering yet; it will be used once its server is running."));
@@ -343,6 +348,7 @@ internal sealed partial class Interactive
             string history = record is { Jobs.Coding.Runs: > 0 } r ? $"completed {r.Jobs.Coding.Completed} of {r.Jobs.Coding.Runs} runs" : "no runs yet";
             Term.Line(Term.Paint(Term.Dim, "        " + (chips.Length > 0 ? string.Join(" · ", chips) : ModelDeclaration.NotDeclared) + " · " + history));
         }
+        SayUnread();
         Term.Line(Term.Paint(Term.Dim, "  Choose with /model NUMBER or /model NAME. /models lists the files on this computer."));
     }
 

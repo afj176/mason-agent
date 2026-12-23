@@ -234,7 +234,7 @@ public sealed partial class MainWindow
         get
         {
             if (discoverKept != null) return discoverKept;
-            try { discoverKept = Store.Read<DiscoverKept>(DiscoverKeptFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            try { discoverKept = CodeSavedFile.ReadOrPutAside<DiscoverKept>(Path.Combine(Store.Root, DiscoverKeptFile)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
             return discoverKept = discoverKept is { PutAway: not null } ? discoverKept : new([]);
         }
         set { discoverKept = value; try { Store.Write(DiscoverKeptFile, value); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }

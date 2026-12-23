@@ -166,7 +166,9 @@ public sealed partial class MainWindow
         void ChangeSchedules(Action change) { try { change(); RenderSchedules(); } catch (Exception e) { Fail(e); } }
         async Task AddSchedule()
         {
-            var connections = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.ManagedCapability is null or AiCapability.Chat).ToList();
+            List<AiEndpointProfile> connections;
+            try { connections = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.ManagedCapability is null or AiCapability.Chat).ToList(); }
+            catch (IOException e) { Fail(e); return; }
             if (connections.Count == 0) { Say("Save a chat model connection in Models first; schedules run with a saved connection.", InfoBarSeverity.Warning); return; }
             var name = new TextBox { Header = "Name", PlaceholderText = "Nightly tests" };
             var prompt = new TextBox { Header = "Request", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 96, PlaceholderText = "Run the test suite and summarise any failures with file and line." };

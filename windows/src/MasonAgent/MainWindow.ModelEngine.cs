@@ -71,7 +71,8 @@ public sealed partial class MainWindow
             use.IsEnabled = s.Models.Length > 0;
             Server(s.Name, new Uri(s.Endpoint).Authority + " · " + (one ? s.Models[0] : $"{s.Models.Length} models"), $"Answered in {seconds:0.0} s", true, use);
         }
-        foreach (var p in SavedConnections().Where(p => serversFound?.Any(f => p.Endpoint.TrimEnd('/').StartsWith(f.Server.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) != true))
+        var connections = SavedConnections(out var unread);
+        foreach (var p in connections.Where(p => serversFound?.Any(f => p.Endpoint.TrimEnd('/').StartsWith(f.Server.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) != true))
         {
             bool used = p.Id == current?.Id;
             var use = Act("Use", () => UseModel(p.Id)); use.IsEnabled = !used && p.ForChat; Accessible(use, "Use " + p.DisplayName);
@@ -79,6 +80,7 @@ public sealed partial class MainWindow
             Server(p.DisplayName, (Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var u) ? u.Authority : p.Endpoint) + (p.Model.Length > 0 ? " · " + p.Model : ""), used ? "In use" : "Saved", used, Across(8, edit, use));
         }
         bool none = rows.Children.Count == 0; if (none) rows.Children.Add(Txt(serversLooking ? "Looking for model servers on this PC…" : "No other model servers found on this PC.", 13, Ink.Muted));
+        if (unread != null) rows.Children.Insert(0, Wrapped(unread, 13, Ink.Warn));
         var more = Across(8, Act("Look again", () => { serversFound = null; _ = DetectServers(); }), Act("Add a server…", () => OpenModels(ModelsView.Connections))); if (!none) more.Margin = new Thickness(0, 12, 0, 0);
         page.Children.Add(Section("Connections", "Model servers Mason can use but doesn’t start or stop", none ? [Columns("* auto", 12, rows, more)] : [rows, more]));
 
@@ -93,10 +95,12 @@ public sealed partial class MainWindow
         var head = Down(2, heading); if (note != null) head.Children.Add(Txt(note, 12, Ink.Muted)); head.Margin = new Thickness(0, 0, 0, 14);
         return Panel(Down(0, [head, .. rows]), new Thickness(24, 20, 24, 20));
     }
-    List<AiEndpointProfile> SavedConnections()
+    /// <param name="unread">Why there are none although some may be saved: docs/design/review-fixes.md §26.</param>
+    List<AiEndpointProfile> SavedConnections(out string? unread)
     {
+        unread = null;
         try { return (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.ManagedCapability == null).ToList(); }
-        catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { return []; }
+        catch (IOException e) { unread = e.Message; return []; }
     }
     static string? NewestLog()
     {
@@ -125,9 +129,14 @@ public sealed partial class MainWindow
     /// <summary>Uses a model of a server found on this PC, saving the connection the first time.</summary>
     void UseServer(LocalAiClient.FoundServer server, string model)
     {
-        var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
-        var connection = saved.FirstOrDefault(p => p.Endpoint.TrimEnd('/') == server.Endpoint.TrimEnd('/') && p.Model == model);
-        if (connection == null) { connection = new AiEndpointProfile { Name = server.Name + " · " + model, Endpoint = server.Endpoint, Model = model }; Store.Write("ai-connections.json", saved.Append(connection).ToList()); refreshAiConnectionList?.Invoke(); }
+        AiEndpointProfile? connection;
+        try
+        {
+            var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            connection = saved.FirstOrDefault(p => p.Endpoint.TrimEnd('/') == server.Endpoint.TrimEnd('/') && p.Model == model);
+            if (connection == null) { connection = new AiEndpointProfile { Name = server.Name + " · " + model, Endpoint = server.Endpoint, Model = model }; Store.Write("ai-connections.json", saved.Append(connection).ToList()); refreshAiConnectionList?.Invoke(); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _ = Notice("AI connection", e.Message); return; }
         UseModel(connection.Id);
     }
 
