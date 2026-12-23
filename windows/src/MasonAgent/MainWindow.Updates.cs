@@ -68,6 +68,8 @@ public sealed partial class MainWindow
         extraCaptures.Add(("update-downloading", () => PreviewUpdate(UpdateStage.Downloading)));
         extraCaptures.Add(("update-ready", () => PreviewUpdate(UpdateStage.Ready)));
         extraCaptures.Add(("update-failed", () => PreviewUpdate(UpdateStage.Failed)));
+        // What an installed or passed-by release left under updates goes now (the same tidy macOS does at start).
+        _ = Task.Run(() => CodeUpdates.Tidy(Store.Root, CodeUpdates.CurrentVersion()));
         ShowUpdateNotice();
         _ = CheckForUpdates();
         return updateCard;

@@ -60,6 +60,8 @@ Controller::Controller() {
     // Scheduled requests are checked shortly after launch and then every minute while the app is open.
     Glib::signal_timeout().connect_seconds_once([this] { run_due_schedules(); }, 8);
     schedule_timer_ = Glib::signal_timeout().connect_seconds([this] { run_due_schedules(); return true; }, 60);
+    // The download of a release that is installed by now has no more use.
+    if (store_) updates::prune(store_->home());
     check_updates();
     check_runtime();
 }

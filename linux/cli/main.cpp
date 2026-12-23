@@ -579,8 +579,10 @@ public:
                 term::line("  " + picture[row] + (at >= 0 && at < static_cast<int>(lines.size()) ? "   " + lines[at] : ""));
             }
         }
-        // A newer release, from the last check; the cache is refreshed in the background, at most once a day.
+        // A newer release, from the last check; the cache is refreshed in the background, at most once a day. The
+        // download of a release that is installed by now is cleared first.
         {
+            updates::prune(store_.home());
             const updates::State cached = updates::load(store_.home());
             if (const std::string version = updates::notice(cached, false); !version.empty()) term::line("  " + paint(term::dim, "Mason " + version + " is available: " + cached.url));
             checks_.start([home = store_.home()](const CancelToken& stop) { updates::check(home, false, std::time(nullptr), nullptr, nullptr, stop); });

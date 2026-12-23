@@ -32,7 +32,9 @@ public sealed record LocalTaskStatus(string State, string Detail, int Pid, long 
 public sealed class LocalTasks
 {
     readonly string root;
-    public LocalTasks(string profile) { root = Path.Combine(Path.GetFullPath(profile), "background-tasks"); }
+    public LocalTasks(string profile) { Profile = Path.GetFullPath(profile); root = Path.Combine(Profile, "background-tasks"); }
+    /// <summary>Mason's data folder, which the runs' worktrees and workspace snapshots are kept under too.</summary>
+    public string Profile { get; }
     string Folder(Guid id) => Path.Combine(root, id.ToString("N"));
     public string Journal(Guid id) => Path.Combine(Folder(id), "run");
     static T Read<T>(string path)

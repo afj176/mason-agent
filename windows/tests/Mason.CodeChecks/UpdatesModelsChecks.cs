@@ -124,6 +124,34 @@ internal static class UpdatesModelsChecks
         check(after.Downloaded == installer && after.DownloadedVersion == "2.14.0" && CodeUpdates.ReadyInstaller(after) == installer && installer.StartsWith(CodeUpdates.UpdatesFolder(data)),
             "Update download: the verified installer is saved under updates and recorded as ready to install");
         check(CodeUpdates.ReadyInstaller(after with { Latest = "2.15.0" }) == null, "Update download: an installer for an older release is not offered");
+
+        // Tidy: what installed and passed-by releases left under updates goes; the latest release's download waits to be installed.
+        var updates = CodeUpdates.UpdatesFolder(data);
+        string Left(string version)
+        {
+            var left = Directory.CreateDirectory(Path.Combine(updates, version)).FullName;
+            File.WriteAllText(Path.Combine(left, CodeUpdates.SetupName(version)), "installer"); File.WriteAllText(Path.Combine(left, "install-and-relaunch.cmd"), "@echo off\r\n");
+            File.WriteAllText(Path.Combine(left, "setup-20261201-000000.log"), "log"); File.WriteAllText(Path.Combine(left, "setup-20261201-000000.log.exit"), "0");
+            return left;
+        }
+        var running = Left("2.11.0");
+        using (File.Open(Path.Combine(running, CodeUpdates.SetupName("2.11.0")), FileMode.Open, FileAccess.Read, FileShare.Read))
+            check(CodeUpdates.Tidy(data, "2.13.0") == 0 && File.Exists(Path.Combine(running, "install-and-relaunch.cmd")) && File.Exists(installer),
+                "Update cleanup: while an installer is still running, its folder and the relauncher beside it are left alone");
+        Left("2.12.0"); Left("2.13.0");
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(updates, "notes")).FullName, "mine.txt"), "mine"); File.WriteAllText(Path.Combine(updates, "loose.txt"), "loose");
+        var outside = Directory.CreateDirectory(Path.Combine(folder, "outside")).FullName; File.WriteAllText(Path.Combine(outside, "keep.txt"), "keep");
+        bool linked = true;
+        try { Directory.CreateSymbolicLink(Path.Combine(updates, "2.9.0"), outside); Directory.CreateSymbolicLink(Path.Combine(updates, "2.12.0", "elsewhere"), outside); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { linked = false; }
+        int went = CodeUpdates.Tidy(data, "2.13.0");
+        check(went == (linked ? 4 : 3) && Directory.GetDirectories(updates).Select(Path.GetFileName).Order().SequenceEqual(["2.14.0", "notes"]) && File.Exists(installer) &&
+              File.Exists(Path.Combine(updates, "notes", "mine.txt")) && File.Exists(Path.Combine(updates, "loose.txt")),
+            "Update cleanup: the downloads, logs and relaunchers of every release but the latest go; the latest one waiting to be installed stays, and so does anything not named like a version");
+        check(File.Exists(Path.Combine(outside, "keep.txt")), "Update cleanup: a link under updates is removed, never followed" + (linked ? "" : " (not run: this account can't make links)"));
+        check(CodeUpdates.Tidy(data, "2.14.0") == 1 && !Directory.Exists(Path.Combine(updates, "2.14.0")) && CodeUpdates.ReadyInstaller(CodeUpdates.Load(data)) == null && CodeUpdates.Tidy(data, "2.14.0") == 0 &&
+              CodeUpdates.Tidy(Path.Combine(folder, "no-such-data"), "2.14.0") == 0,
+            "Update cleanup: once this Mason is the latest release its own installer goes too, and nothing is offered from it");
         var portable = Directory.CreateDirectory(Path.Combine(folder, "portable")).FullName;
         bool installed = !CodeUpdates.Portable(portable);
         File.WriteAllText(Path.Combine(portable, "portable.flag"), "");
