@@ -225,17 +225,22 @@ public sealed record ChatTokenBudget(int Prompt, int Context, int Output, int? D
 
 public sealed partial class LocalAiClient
 {
+    /// <summary>The longest reply that is kept: thinking, answer and tool calls together.</summary>
     public const int ChatTextLimit = 4 * 1024 * 1024;
+    /// <summary>A guard for this computer's memory, far above what any model reads. How much a request may hold is the model's
+    /// context alone, which is measured on its own (docs/design/review-fixes.md §9).</summary>
+    public const int RequestTextLimit = 64 * 1024 * 1024;
     public static void ValidateChatMessages(IReadOnlyList<AiMessage> messages)
     {
-        if (messages.Count is < 1 or > 400 || messages.Any(x => x.Role is not ("system" or "user" or "assistant" or "tool") ||
+        if (messages.Count < 1 || messages.Any(x => x.Role is not ("system" or "user" or "assistant" or "tool") ||
             string.IsNullOrWhiteSpace(x.Content)&&!(x.Role=="assistant"&&x.ToolCalls is { Count:>0 }) ||
             x.ToolCalls is { Count:>32 } || x.ToolCalls!=null&&x.Role!="assistant" ||
-            x.ToolCalls?.Any(t=>string.IsNullOrWhiteSpace(t.Id)||t.Id.Length>128||string.IsNullOrWhiteSpace(t.Name)||t.Name.Length>64||t.Arguments.Length>100_000)==true ||
+            x.ToolCalls?.Any(t=>string.IsNullOrWhiteSpace(t.Id)||t.Id.Length>128||string.IsNullOrWhiteSpace(t.Name)||t.Name.Length>64)==true ||
             x.Role=="tool"&&string.IsNullOrWhiteSpace(x.ToolCallId) || x.Role!="tool"&&x.ToolCallId!=null ||
-            x.ReasoningContent!=null&&x.Role!="assistant") ||
-            messages.Sum(x => (long)x.Content.Length+(x.ReasoningContent?.Length??0)+(x.ToolCalls?.Sum(t=>(long)t.Id.Length+t.Name.Length+t.Arguments.Length)??0)) > ChatTextLimit)
-            throw new ArgumentException("The request exceeds the application's 400-message / 4 Mi-character resource bound or contains an invalid message. Nothing is silently removed. The model's token context is checked separately when available.");
+            x.ReasoningContent!=null&&x.Role!="assistant"))
+            throw new ArgumentException("This conversation holds a message that cannot be sent. Nothing was sent and nothing was removed.");
+        if (messages.Sum(x => (long)x.Content.Length+(x.ReasoningContent?.Length??0)+(x.ToolCalls?.Sum(t=>(long)t.Id.Length+t.Name.Length+t.Arguments.Length)??0)) > RequestTextLimit)
+            throw new ArgumentException("This conversation holds more than 64 million characters, more than Mason sends. Nothing was sent and nothing was removed.");
     }
 
     /// <summary>How long chat and agent requests wait for a server that answers 503 "Loading model".</summary>
@@ -564,7 +569,7 @@ public sealed partial class LocalAiClient
                         calls[index]=(toolId,toolName,toolArguments);
                     }
                     var toolArgumentsLength=calls.Sum(c=>c.Arguments.Length);
-                    if(calls.Any(c=>c.Arguments.Length>100_000)||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
+                    if(calls.Any(c=>c.Arguments.Length>1_000_000)||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
                     onToolArguments?.Invoke(toolArgumentsLength);
                 }
                 if (delta.TryGetProperty("content", out var content) && content.ValueKind != JsonValueKind.Null)

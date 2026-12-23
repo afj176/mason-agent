@@ -20,7 +20,9 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        var sent = request.Content == null ? "{}" : await request.Content.ReadAsStringAsync(ct);
+        // A server works on its own, never on the thread that asked it.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        var sent = request.Content == null ? "{}" : await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var parsed = JsonDocument.Parse(sent.Length == 0 ? "{}" : sent); var body = parsed.RootElement.Clone();
         object answer;
         switch (request.RequestUri!.AbsolutePath)

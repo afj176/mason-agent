@@ -50,8 +50,13 @@ public static class CodeContext
     public static readonly string[] Outline = ["The request", "Decisions", "Files touched", "Commands and their results", "Errors", "What's left"];
     public static int DigestOutput(int context) => Math.Clamp(context / 8, 512, SummaryTokens);
     public static string Hash<T>(T value) => CodeProtocol.Hash(JsonSerializer.SerializeToUtf8Bytes(value));
+    /// <summary>What is sent to a model whose context size is unknown: nothing can be measured, so it stays small. Where the size
+    /// is known, only the size decides (docs/design/review-fixes.md §9).</summary>
+    public const int UnknownContextMessages = 180, UnknownContextCharacters = 160_000;
     /// <summary>agent-loop.md §16: reasoning is not sent back, so it does not count toward what is sent.</summary>
-    public static bool FitsWire(IReadOnlyList<CodeMessage> messages) => messages.Count <= 180 && messages.Sum(m => (long)m.Content.Length) <= 160_000;
+    static bool FitsUnknownContext(IReadOnlyList<CodeMessage> messages) => messages.Count <= UnknownContextMessages && messages.Sum(m => (long)m.Content.Length) <= UnknownContextCharacters;
+    /// <summary>The most summary calls one shortening makes. A longer history gives up its oldest part first.</summary>
+    const int MaxBatches = 64;
     static int Reserve(int context) => Math.Clamp(context / 4, 512, 8192);
     static bool Fits(CodeContextUsage usage) => usage.Context > 0 && usage.Prompt >= 0 && usage.Prompt <= usage.Context && usage.Available >= Reserve(usage.Context);
     /// <summary>Whether an unshortened prompt can still be sent when no summary came: half the reserve is left for the reply.</summary>
@@ -72,10 +77,10 @@ public static class CodeContext
             new("assistant", """{"version":1,"message":"Inspect the workspace.","tool":{"name":"list_files","arguments":{"path":".","limit":20}}}"""),
             new("user", """{"tool_result":"list_files","activity_id":"00000000-0000-0000-0000-000000000000","state":"Completed","result":"{\"Files\":[],\"Truncated\":false}"}""")
         }).ToArray();
-        var usage = FitsWire(continuation) ? await context.Measure(continuation, false, ct) : null;
-        if (usage != null && Fits(usage)) return;
+        var usage = await context.Measure(continuation, false, ct);
+        if (Fits(usage)) return;
         string detail = "Build paused before its first action because even a short tool exchange would leave too little room for the next action. " +
-            (usage == null ? "The projected prompt exceeded the request size limit." : Budget(usage)) +
+            Budget(usage) +
             " Restart the model with a larger loaded context or shorten references.";
         session.Activities.Add(new() { Tool = "context_preflight", State = "Failed", Result = detail });
         throw new InvalidOperationException(detail);
@@ -288,28 +293,29 @@ public static class CodeContext
         var messages = Project(session, system, active);
         if (model is not ICodeContextModel context)
         {
-            if (!FitsWire(messages)) throw new InvalidOperationException("This model adapter cannot compact coding context. Originals are retained; choose an adapter with exact context counting.");
+            if (!FitsUnknownContext(messages)) throw new InvalidOperationException($"This model does not say how large its context is, so Mason keeps to {UnknownContextMessages} messages and {UnknownContextCharacters:N0} characters, and this session holds more. Everything is kept; start a new session, or use a model server that reports its context size.");
             if (force) throw new InvalidOperationException("This model adapter does not support coding compaction.");
             return messages;
         }
-        CodeContextUsage? before = FitsWire(messages) ? await context.Measure(messages, false, ct) : null;
+        // docs/design/review-fixes.md §9: the measured prompt decides, never a count of messages or characters.
+        var before = await context.Measure(messages, false, ct);
         // small-model-harness.md §6: the reading shows the last prompt that fit, never more than the window; a prompt
         // that does not fit is about to be compacted, and the reading moves when that finishes.
-        if (before != null && before.Prompt <= before.Context) { session.PromptTokens = before.Prompt; session.ContextTokens = before.Context; }
-        else if (before != null) session.ContextTokens = before.Context;
-        bool needs = force || before == null || !Fits(before) || (long)before.Prompt * 100 >= (long)before.Context * TriggerPercent;
+        if (before.Prompt <= before.Context) session.PromptTokens = before.Prompt;
+        session.ContextTokens = before.Context;
+        bool needs = force || !Fits(before) || (long)before.Prompt * 100 >= (long)before.Context * TriggerPercent;
         if (!needs) return messages;
-        if (!force && before != null && HasRoom(before) && before.Prompt < session.SummaryAgainAt) return messages;
+        if (!force && HasRoom(before) && before.Prompt < session.SummaryAgainAt) return messages;
         if (!force && !session.AutomaticCompaction)
         {
-            if (before == null || before.Available < 128) throw new InvalidOperationException("Coding context is full and automatic compaction is off. Originals are retained; compact manually or load a larger context.");
+            if (before.Available < 128) throw new InvalidOperationException("Coding context is full and automatic compaction is off. Originals are retained; compact manually or load a larger context.");
             return messages;
         }
         if (session.Messages.Count < 3 && !force)
         {
-            if (before != null && Fits(before)) return messages;
+            if (Fits(before)) return messages;
             string detail = "The current request, references or repository instructions leave insufficient action space. " +
-                (before == null ? "The prompt exceeded the request size limit. " : Budget(before) + " ") +
+                Budget(before) + " " +
                 "Shorten references or load a larger context. Nothing was summarized or removed.";
             session.Activities.Add(new() { Tool = "context_preflight", State = "Failed", Result = detail });
             throw new InvalidOperationException(detail);
@@ -321,8 +327,8 @@ public static class CodeContext
             int prior = session.ClearedResultsBefore;
             session.ClearedResultsBefore = boundary;
             var cleared = Project(session, system, active);
-            var usage = FitsWire(cleared) ? await context.Measure(cleared, false, ct) : null;
-            if (usage != null && Fits(usage) && (long)usage.Prompt * 100 < (long)usage.Context * ClearedStopPercent)
+            var usage = await context.Measure(cleared, false, ct);
+            if (Fits(usage) && (long)usage.Prompt * 100 < (long)usage.Context * ClearedStopPercent)
             {
                 int count = Enumerable.Range(prior, boundary - prior).Count(i => !ReferenceEquals(Cleared(session.Messages, i), session.Messages[i]));
                 session.PromptTokens = usage.Prompt; session.ContextTokens = usage.Context;
@@ -330,7 +336,7 @@ public static class CodeContext
                 {
                     Tool = CodeCompactionLine.ClearedTool, State = "Completed",
                     Arguments = JsonSerializer.Serialize(new { source_messages = session.Messages.Count, cleared_before = boundary }),
-                    Result = JsonSerializer.Serialize(new { BeforeTokens = before?.Prompt, AfterTokens = usage.Prompt, ContextTokens = usage.Context, Cleared = count, originals_retained = true })
+                    Result = JsonSerializer.Serialize(new { BeforeTokens = before.Prompt, AfterTokens = usage.Prompt, ContextTokens = usage.Context, Cleared = count, originals_retained = true })
                 });
                 try { save(); }
                 catch { session.ClearedResultsBefore = prior; session.Activities.RemoveAt(session.Activities.Count - 1); throw; }
@@ -352,10 +358,10 @@ public static class CodeContext
             // Digest quality cannot make an oversized user constraint disappear.
             var minimum = new CodeCheckpoint { ThroughMessages = session.Messages.Count, Summary = "Continuity notes pending.", SourceHash = Hash(session.Messages), SummaryHash = Hash("Continuity notes pending.") };
             var minimalMessages = Project(session, system, minimum);
-            var minimumUsage = FitsWire(minimalMessages) ? await context.Measure(minimalMessages, false, ct) : null;
-            if (minimumUsage == null || !Fits(minimumUsage))
+            var minimumUsage = await context.Measure(minimalMessages, false, ct);
+            if (!Fits(minimumUsage))
                 throw new InvalidOperationException("Retained user requests, tool evidence and repository instructions do not fit this model's action budget. " +
-                    (minimumUsage == null ? "The retained prompt exceeded the request size limit. " : Budget(minimumUsage) + " ") +
+                    Budget(minimumUsage) + " " +
                     "No checkpoint was committed. Originals are retained; use a larger context or a new session.");
             int target = Boundary(session.Messages, Math.Max(consumed + 1, session.Messages.Count - 6));
             while (true)
@@ -364,6 +370,10 @@ public static class CodeContext
                 // harness-parity §9: the whole history, in chunks sized to the context, each folded into the summary so
                 // far. A chunk the measured context still cannot take is halved until it fits.
                 var parts = fallback != null ? [] : Chunks(session.Messages.Skip(consumed).Take(target - consumed).ToList(), minimumUsage.Context);
+                // A session that grew in a large context and goes on in a small one holds more than the calls allowed here can
+                // read. Its newest part is summarized; what the user asked for and what changed is in the ledger either way.
+                int room = Math.Max(1, MaxBatches - batches);
+                if (parts.Count > room) { parts.RemoveRange(0, parts.Count - room); parts[0] = "[earlier messages omitted]\n\n" + parts[0]; }
                 for (int part = 0; part < parts.Count; part++)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -377,7 +387,7 @@ public static class CodeContext
                         if (half < 1) { fallback = "the summary request could not fit"; summary = FallbackSummary(summary); break; }
                         parts.Insert(part + 1, parts[part][half..]); parts[part] = parts[part][..half]; part--; continue;
                     }
-                    if (++batches > 64) throw new InvalidOperationException("Compaction reached its 64-batch bound. No checkpoint was committed; original history is intact.");
+                    if (++batches > MaxBatches) { batches--; fallback = "the history is too long for one summary"; summary = FallbackSummary(summary); break; }
                     progress(parts.Count == 1 ? "Compacting context · originals retained" : $"Compacting context · part {part + 1} of {parts.Count} · originals retained");
                     CodeDigest next;
                     try
@@ -392,7 +402,7 @@ public static class CodeContext
                     {
                         // docs/design/review-fixes.md §7: no summary came. While the prompt still fits, the run goes on with the whole
                         // conversation, and asks again once it has grown.
-                        if (!force && before != null && HasRoom(before) && error is IOException or HttpRequestException or TimeoutException)
+                        if (!force && HasRoom(before) && error is IOException or HttpRequestException or TimeoutException)
                         {
                             session.SummaryAgainAt = before.Prompt + before.Context / 20;
                             activity.State = "Skipped"; activity.Result = error.Message + " Nothing was shortened; the run goes on with the whole conversation."; save();
@@ -412,15 +422,15 @@ public static class CodeContext
                 var candidate = new CodeCheckpoint
                 {
                     ThroughMessages = target, SourceHash = Hash(session.Messages.Take(target).ToArray()), Summary = summary,
-                    SummaryHash = Hash(summary), Model = minimumUsage.Model, BeforeTokens = before?.Prompt,
+                    SummaryHash = Hash(summary), Model = minimumUsage.Model, BeforeTokens = before.Prompt,
                     ContextTokens = minimumUsage.Context, Batches = batches, DigestAttempts = attempts, RejectedDigestHashes = rejected.ToList(),
                     FilesTouched = FilesTouched(session, target), Plan = session.PlanSteps is { Count: > 0 } plan ? CodePlanStep.Text(plan) : ""
                 };
                 var compacted = Project(session, system, candidate);
-                var after = FitsWire(compacted) ? await context.Measure(compacted, false, ct) : null;
+                var after = await context.Measure(compacted, false, ct);
                 // Hysteresis avoids compacting back to just below the trigger after every action.
-                int targetPrompt = after == null ? 0 : Math.Min(after.Context - Reserve(after.Context), Math.Max(after.Context * TargetPercent / 100, minimumUsage.Prompt + DigestOutput(after.Context)));
-                if (after != null && Fits(after) && after.Prompt <= targetPrompt && (before == null || after.Prompt < before.Prompt))
+                int targetPrompt = Math.Min(after.Context - Reserve(after.Context), Math.Max(after.Context * TargetPercent / 100, minimumUsage.Prompt + DigestOutput(after.Context)));
+                if (Fits(after) && after.Prompt <= targetPrompt && after.Prompt < before.Prompt)
                 {
                     ct.ThrowIfCancellationRequested(); candidate.AfterTokens = after.Prompt; candidate.ContextTokens = after.Context; candidate.Validate();
                     session.SummaryAgainAt = 0;
@@ -429,7 +439,7 @@ public static class CodeContext
                     try { save(); }
                     catch
                     {
-                        session.Checkpoints.Remove(candidate); session.PromptTokens = before?.Prompt; session.ContextTokens = before?.Context;
+                        session.Checkpoints.Remove(candidate); session.PromptTokens = before.Prompt; session.ContextTokens = before.Context;
                         throw;
                     }
                     return compacted;
