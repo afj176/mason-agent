@@ -23,6 +23,7 @@
 #include "downloads.hpp"
 #include "hub_header.hpp"
 #include "transfer.hpp"
+#include "sanitized.hpp"
 #include "review.hpp"
 #include "planning.hpp"
 #include "schedules.hpp"
@@ -1836,10 +1837,11 @@ private:
         if (name == "/export") {
             const std::vector<std::string> words = split(rest, ' ', false);
             if (words.empty()) throw Error("Use /export FILE, or /export FILE sanitized.");
-            const bool sanitized = words.size() > 1 && to_lower(words[1]) == "sanitized";
+            const bool sanitize = words.size() > 1 && to_lower(words[1]) == "sanitized";
             const fs::path file = fs::absolute(starts_with(words[0], "~/") ? fs::path(home_dir()) / words[0].substr(2) : fs::path(words[0]));
-            write_file_atomic(file, transfer::export_session(session_, sanitized));
-            term::line(std::string("  Saved ") + (sanitized ? "a sanitized copy of " : "") + "this session to " + file.string());
+            write_file_atomic(file, transfer::export_session(session_, sanitize));
+            term::line(std::string("  Saved ") + (sanitize ? "a sanitized copy of " : "") + "this session to " + file.string());
+            term::line(paint(term::dim, std::string("  ") + (sanitize ? sanitized::kSanitized : sanitized::kWhole)));
             return true;
         }
         if (name == "/import") {

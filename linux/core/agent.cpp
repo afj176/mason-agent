@@ -24,6 +24,7 @@
 #include "visuals.hpp"
 #include "step_out.hpp"
 #include "edits.hpp"
+#include "file_mentions.hpp"
 #include "sandbox.hpp"
 
 #include <algorithm>
@@ -1749,7 +1750,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 listed += "\n--- " + path + " ---\n(" + error.what() + ")\n";
             }
         }
-        prepared += "\n\nFiles the user referenced, as they are now:\n" + listed;
+        prepared += "\n\n" + std::string(file_mentions::kReferencedHeader) + "\n" + listed;
     }
     session.messages.push_back({"user", (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + prepared, {}, ""});
     session.messages.back().images = std::move(session.pending_images);

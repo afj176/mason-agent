@@ -25,7 +25,7 @@ extension AppModel {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = String(session.title.prefix(40)).replacingOccurrences(of: "/", with: "-") + (sanitize ? " (sanitized)" : "") + ".json"
-        panel.message = sanitize ? "The copy leaves out the project's path, likely secrets and the contents of changed files." : "The file holds the whole conversation, including the contents of changed files."
+        panel.message = sanitize ? SanitizedCopy.sanitized : SanitizedCopy.whole
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try SessionTransfer.export(session, sanitize: sanitize).write(to: url, options: .atomic) } catch { notice = "The session could not be saved: \(describe(error))" }
     }

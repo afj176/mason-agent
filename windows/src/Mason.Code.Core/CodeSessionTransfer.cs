@@ -1,10 +1,9 @@
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Mason.Code;
 
 /// <summary>Forking a session from an earlier request, and moving a session between machines as a JSON file.</summary>
-public static partial class CodeSessionTransfer
+public static class CodeSessionTransfer
 {
     public const int FormatVersion = 1;
     public sealed record Exported(int Format, string App, DateTimeOffset At, bool Sanitized, CodeSession Session);
@@ -47,25 +46,11 @@ public static partial class CodeSessionTransfer
         return (fork, files);
     }
 
+    /// <summary>The session as a file. With <paramref name="sanitize"/> it is <see cref="CodeSanitizedCopy"/>.</summary>
     public static string Export(CodeSession session, bool sanitize)
     {
-        var copy = Clone(session);
+        var copy = sanitize ? CodeSanitizedCopy.Of(session) : Clone(session);
         copy.Terminals = []; copy.Delivery = null; copy.Experiment = null;
-        if (sanitize)
-        {
-            var root = session.Workspace;
-            string Clean(string text) => Secrets().Replace(text.Replace(root, "<workspace>", StringComparison.OrdinalIgnoreCase), "<redacted>");
-            copy.Workspace = "<workspace>";
-            copy.Messages = copy.Messages.Select(m => m with { Content = Clean(m.Content), ReasoningContent = m.ReasoningContent is { } r ? Clean(r) : null }).ToList();
-            foreach (var a in copy.Activities) { a.Arguments = Clean(a.Arguments); a.Result = Clean(a.Result); }
-            foreach (var t in copy.Turns)
-            {
-                t.Text = Clean(t.Text);
-                t.CommandPaths = t.CommandPaths?.Select(Clean).ToArray();
-            }
-            copy.Caught = copy.Caught.Select(c => c with { Detail = Clean(c.Detail) }).ToList();
-            copy.Draft = Clean(copy.Draft);
-        }
         return JsonSerializer.Serialize(new Exported(FormatVersion, "Mason Agent", DateTimeOffset.UtcNow, sanitize, copy), new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     }
 
@@ -87,7 +72,4 @@ public static partial class CodeSessionTransfer
     }
 
     static CodeSession Clone(CodeSession session) => JsonSerializer.Deserialize<CodeSession>(JsonSerializer.Serialize(session))!;
-
-    [GeneratedRegex(@"(?i)(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?<=(?:api[_-]?key|token|secret|password)\s*[:=]\s*[""']?)[^\s""']{6,})")]
-    private static partial Regex Secrets();
 }

@@ -42,6 +42,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
+if(args.Length==2 && args[0]=="--sanitized-export-checks"){int count=0;SanitizedExportChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" sanitized export checks passed.");return;}
 if(args.Length==2 && args[0]=="--engine-build-checks"){int count=0;await EngineBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" engine build checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent run checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-loop-checks"){int count=0;await AgentLoopChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent loop checks passed.");return;}
@@ -516,6 +517,7 @@ try
     await SkillsToolsWebChecks.Run(root, Check);
     await CliCommandChecks.Run(root, Check);
     await AgentsChecks.Run(root, Check);
+    SanitizedExportChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);
     await CodingCompactionChecks.Run(root, workspace, Check);
     await CodingPanelChecks.Run(root, workspace, Check);

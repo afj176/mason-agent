@@ -97,7 +97,7 @@ internal sealed partial class Interactive
 
     const string TransferHelp =
         "/fork NUMBER [files]     A new session from before request NUMBER; \"files\" also puts the project back as it was then\n" +
-        "/export FILE [sanitized] Save this session as a file; \"sanitized\" removes the project's path and likely secrets\n" +
+        "/export FILE [sanitized] Save this session as a file; \"sanitized\" leaves out the project's path, likely secrets, pictures and the text of files\n" +
         "/import FILE             Add an exported session to this project";
 
     void Fork(string rest)
@@ -128,6 +128,7 @@ internal sealed partial class Interactive
         File.WriteAllText(temp, CodeSessionTransfer.Export(session, sanitized));
         File.Move(temp, file, true);
         Term.Line("  Saved " + (sanitized ? "a sanitized copy of " : "") + "this session to " + file);
+        Term.Line(Term.Paint(Term.Dim, "  " + (sanitized ? CodeSanitizedCopy.Sanitized : CodeSanitizedCopy.Whole)));
     }
 
     void Import(string rest)

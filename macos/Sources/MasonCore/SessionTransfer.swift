@@ -64,51 +64,20 @@ public enum SessionTransfer {
         return Fork(session: fork, request: turn.request, restored: restored, skipped: skipped)
     }
 
-    static let secrets = try! NSRegularExpression(pattern: #"(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?<=(?:api[_-]?key|token|secret|password)\s{0,3}[:=]\s{0,3}["']?)[^\s"']{6,})"#, options: [.caseInsensitive])
-
-    /// The text with the project's path and anything that looks like a key or password taken out.
-    static func clean(_ text: String, root: String) -> String {
-        let moved = text.replacingOccurrences(of: root, with: "<workspace>")
-        return secrets.stringByReplacingMatches(in: moved, range: NSRange(moved.startIndex..., in: moved), withTemplate: "<redacted>")
+    /// What was typed after /export: a file's name, which can have spaces in it, and "sanitized" as the last word. Nil when
+    /// no file is named.
+    public static func exportWords(_ typed: String) -> (name: String, sanitized: Bool)? {
+        let name = typed.trimmingCharacters(in: .whitespaces)
+        guard let last = name.split(whereSeparator: \.isWhitespace).last else { return nil }
+        guard last.lowercased() == "sanitized" else { return (name, false) }
+        let rest = name.dropLast(last.count).trimmingCharacters(in: .whitespaces)
+        return rest.isEmpty ? nil : (rest, true)
     }
 
-    /// The session as a file. With `sanitize`, the project's path and likely secrets are removed, and so are the
-    /// contents of the files it changed.
-    /// A result without the numbered file lines read and edit results show (12<tab>text): file contents stay home.
-    static func withoutFileLines(_ text: String) -> String {
-        guard text.contains("\t") else { return text }
-        return text.components(separatedBy: "\n").filter { line in
-            guard let tab = line.firstIndex(of: "\t"), tab > line.startIndex else { return true }
-            return !line[..<tab].allSatisfy(\.isNumber)
-        }.joined(separator: "\n")
-    }
-
+    /// The session as a file. With `sanitize` it is `SanitizedCopy`.
     public static func export(_ session: Session, sanitize: Bool) throws -> Data {
-        var copy = session
-
+        var copy = sanitize ? SanitizedCopy.of(session) : session
         copy.pendingInput = nil
-        if sanitize {
-            let root = session.workspace
-            copy.workspace = "<workspace>"
-            copy.title = clean(copy.title, root: root)
-            copy.detail = clean(copy.detail, root: root)
-            for index in copy.messages.indices {
-                copy.messages[index].content = clean(withoutFileLines(copy.messages[index].content), root: root)
-                if let calls = copy.messages[index].toolCalls { copy.messages[index].toolCalls = calls.map { ToolCall(id: $0.id, name: $0.name, arguments: clean($0.arguments, root: root)) } }
-            }
-            if let archived = copy.archived { copy.archived = archived.map { ChatMessage(role: $0.role, content: clean($0.content, root: root), toolCalls: $0.toolCalls, toolCallId: $0.toolCallId) } }
-            for index in copy.activities.indices {
-                copy.activities[index].subject = clean(copy.activities[index].subject, root: root)
-                copy.activities[index].result = clean(withoutFileLines(copy.activities[index].result), root: root)
-            }
-            for index in copy.turns.indices {
-                copy.turns[index].request = clean(copy.turns[index].request, root: root)
-                copy.turns[index].answer = clean(copy.turns[index].answer, root: root)
-                copy.turns[index].changes = []
-            }
-            copy.comments = nil
-            copy.pendingNote = nil
-        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -139,7 +108,7 @@ public enum SessionTransfer {
 
     public static let help = """
     /fork NUMBER [files]     A new session from before request NUMBER; "files" also puts the project back as it was then
-    /export FILE [sanitized] Save this session as a file; "sanitized" removes the project's path, likely secrets and file contents
+    /export FILE [sanitized] Save this session as a file; "sanitized" leaves out the project's path, likely secrets, pictures and the text of files
     /import FILE             Add an exported session to this project
     """
 }

@@ -18,8 +18,7 @@ extern const char* const kHelp;
 /// goes back to how it was before that request: each later request's changes are undone, newest first. A file changed
 /// since is left alone and reported.
 SessionFork fork(Session& source, SessionStore& store, size_t index, bool restore_files);
-/// The session as a file. With `sanitize`, the project's path and likely secrets are removed, and so are the contents
-/// of the files it changed.
+/// The session as a file. With `sanitize` it is sanitized::copy.
 std::string export_session(const Session& session, bool sanitize);
 /// Adds an exported session to a project under a new identity. File history and undo stay with the original.
 Session import_session(const std::string& data, SessionStore& store, const std::string& workspace);

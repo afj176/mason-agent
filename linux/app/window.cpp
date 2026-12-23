@@ -8,6 +8,7 @@
 #include "visuals.hpp"
 #include "step_out.hpp"
 #include "experiments.hpp"
+#include "sanitized.hpp"
 
 #include <array>
 
@@ -2807,15 +2808,30 @@ void MainWindow::refresh_composer() {
 }
 
 void MainWindow::choose_export(const std::string& id, const std::string& title, bool sanitize) {
-    auto dialog = Gtk::FileDialog::create();
-    dialog->set_title(sanitize ? "Export a Sanitized Copy" : "Export Session");
-    dialog->set_initial_name(replace_all(utf8_prefix(title, 40), "/", "-") + (sanitize ? " (sanitized)" : "") + ".json");
-    dialog->save(*Glib::wrap(GTK_WINDOW(window_)), [this, dialog, id, sanitize](const Glib::RefPtr<Gio::AsyncResult>& result) {
+    // The file chooser has no room for words, so what the file will hold is said before it opens.
+    const char* heading = sanitize ? "Export a Sanitized Copy" : "Export Session";
+    auto about = Gtk::AlertDialog::create(heading);
+    about->set_detail(sanitize ? sanitized::kSanitized : sanitized::kWhole);
+    about->set_modal(true);
+    about->set_buttons({"Cancel", "Choose Where to Save…"});
+    about->set_cancel_button(0);
+    about->set_default_button(1);
+    about->choose(*Glib::wrap(GTK_WINDOW(window_)), [this, about, heading, id, title, sanitize](const Glib::RefPtr<Gio::AsyncResult>& chosen) {
         try {
-            if (const auto file = dialog->save_finish(result)) controller_.export_session(id, file->get_path(), sanitize);
+            if (about->choose_finish(chosen) != 1) return;
         } catch (const Glib::Error&) {
-            // Cancelled.
+            return;
         }
+        auto dialog = Gtk::FileDialog::create();
+        dialog->set_title(heading);
+        dialog->set_initial_name(replace_all(utf8_prefix(title, 40), "/", "-") + (sanitize ? " (sanitized)" : "") + ".json");
+        dialog->save(*Glib::wrap(GTK_WINDOW(window_)), [this, dialog, id, sanitize](const Glib::RefPtr<Gio::AsyncResult>& result) {
+            try {
+                if (const auto file = dialog->save_finish(result)) controller_.export_session(id, file->get_path(), sanitize);
+            } catch (const Glib::Error&) {
+                // Cancelled.
+            }
+        });
     });
 }
 

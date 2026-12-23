@@ -172,10 +172,12 @@ public enum FileMentions {
     /// The most characters of one referenced file the model is sent.
     public static let referenceCharacters = 60_000
 
+    static let referencedHeader = "Files the user referenced, as they are now:"
+
     /// The referenced files with their contents, for the request's user message; nil when there are none.
     public static func context(_ session: Session, workspace: Workspace) -> String? {
         guard let references = session.references, !references.isEmpty else { return nil }
-        var parts = ["Files the user referenced, as they are now:"]
+        var parts = [referencedHeader]
         for path in references {
             // A picture goes beside the request as an image, or as a note (harness-parity §13), not as text.
             if Documents.isImage(path) { parts.append("--- \(path)\n[an image: sent with the request]"); continue }

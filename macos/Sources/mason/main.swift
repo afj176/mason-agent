@@ -1224,12 +1224,11 @@ final class CLI: ModelSelection {
             Term.line("  " + session.detail)
             Term.line(Term.paint(Term.dim, "  The request was: ") + made.request)
         case "/export":
-            let words = rest.split(separator: " ").map(String.init)
-            guard let name = words.first else { throw MasonError("Use /export FILE, or /export FILE sanitized.") }
-            let sanitized = words.dropFirst().first?.lowercased() == "sanitized"
+            guard let (name, sanitized) = SessionTransfer.exportWords(rest) else { throw MasonError("Use /export FILE, or /export FILE sanitized.") }
             let file = URL(fileURLWithPath: (name as NSString).expandingTildeInPath, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
             try SessionTransfer.export(session, sanitize: sanitized).write(to: file, options: .atomic)
             Term.line("  Saved \(sanitized ? "a sanitized copy of " : "")this session to \(file.path)")
+            Term.line(Term.paint(Term.dim, "  " + (sanitized ? SanitizedCopy.sanitized : SanitizedCopy.whole)))
         case "/import":
             guard !rest.isEmpty else { throw MasonError("Use /import FILE.") }
             let file = URL(fileURLWithPath: (rest as NSString).expandingTildeInPath, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
@@ -1310,7 +1309,7 @@ final class CLI: ModelSelection {
     }
 
     func help() {
-        let rows = [
+        let rows: [(String, String)] = [
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/sessions delete NUMBER", "Delete a session from this folder, after you confirm"),

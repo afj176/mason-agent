@@ -738,11 +738,13 @@ public sealed partial class MainWindow
         {
             if(session==null||dialogOpen)return;
             sessionTools.Flyout.Hide();
-            var sanitize=new ToggleSwitch{Header="Remove the project path and anything that looks like a key or token",IsOn=true};
+            var sanitize=new ToggleSwitch{Header="Export a sanitized copy",IsOn=true};
+            var promise=Muted(CodeSanitizedCopy.Sanitized,14);
+            sanitize.Toggled+=(_,_)=>promise.Text=sanitize.IsOn?CodeSanitizedCopy.Sanitized:CodeSanitizedCopy.Whole;
             dialogOpen=true;
             try{
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Export session",Content=Stack(Muted("Saves the conversation and activity as a JSON file you can import on another computer. Undo history stays here.",14),sanitize),PrimaryButtonText="Choose file…",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                var picker=new Windows.Storage.Pickers.FileSavePicker{SuggestedFileName=string.Join("_",session.Title.Split(Path.GetInvalidFileNameChars()))};
+                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Export session",Content=Stack(Muted("Saves the conversation and activity as a JSON file you can import on another computer. Undo history stays here.",14),sanitize,promise),PrimaryButtonText="Choose file…",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
+                var picker=new Windows.Storage.Pickers.FileSavePicker{SuggestedFileName=string.Join("_",session.Title.Split(Path.GetInvalidFileNameChars()))+(sanitize.IsOn?" (sanitized)":"")};
                 picker.FileTypeChoices.Add("Mason session",new List<string>{".mason-session.json"});
                 WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
                 var file=await picker.PickSaveFileAsync();if(file==null)return;
