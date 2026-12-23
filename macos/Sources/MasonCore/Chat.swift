@@ -492,7 +492,11 @@ public enum Chat {
                     reply = try await model.stream(messages: conversation.messages, tools: [], onDelta: onDelta)
                 }
                 try Task.checkCancellation()
-                if reply.toolCalls.isEmpty, !tooled.isEmpty, case let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled).calls, !written.isEmpty { reply.toolCalls = written }
+                if reply.toolCalls.isEmpty, !tooled.isEmpty {
+                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled, markers: await model.toolCallMarkers(), lengthLimit: reply.finishReason == "length")
+                    if !written.calls.isEmpty { reply.toolCalls = written.calls; reply.text = written.before }
+                }
+                reply.readCalls()
                 if let tokens = reply.promptTokens { conversation.promptTokens = tokens }
                 guard let tools, !tooled.isEmpty, !reply.toolCalls.isEmpty else {
                     guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The model returned an empty answer. Try again, or choose another model.") }
@@ -515,9 +519,11 @@ public enum Chat {
                     tools.onStepStarted(starting)
                     onEvent(.activityStarted(row))
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
-                    if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader) }
+                    if let why = call.notRun { outcome = (.failed, why) }
+                    else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader) }
                     let (state, result) = outcome
-                    let made = step(call, arguments: arguments, state: state, result: result)
+                    var made = step(call, arguments: arguments, state: state, result: result)
+                    if call.notRun == WrittenJSON.cutWords { made.outcome = "not run · the reply was cut off" }
                     row.state = state; row.result = made.outcome
                     onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))

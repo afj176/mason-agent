@@ -29,6 +29,7 @@
 #include "turn_places.hpp"
 #include "sandbox.hpp"
 #include "rx.hpp"
+#include "written_calls.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -444,48 +445,6 @@ std::optional<int> whole_number(const json& arguments, const char* key) {
         if (!digits.empty() && digits.size() <= 9 && digits.find_first_not_of("0123456789") == std::string::npos) return std::stoi(digits);
     }
     return std::nullopt;
-}
-
-/// Tool arguments a model wrote as almost-JSON: inside a code fence, with trailing commas, or with closing brackets
-/// missing. Returns the repaired object as JSON text, or nothing when it cannot be read as one.
-std::optional<std::string> repair_arguments(const std::string& written) {
-    std::string text = trim(written);
-    if (starts_with(text, "```")) {
-        const size_t line = text.find('\n');
-        const size_t fence = text.rfind("```");
-        if (line != std::string::npos && fence != std::string::npos && fence > line) text = trim(text.substr(line + 1, fence - line - 1));
-    }
-    const size_t open = text.find('{');
-    if (open == std::string::npos) return std::nullopt;
-    text = text.substr(open);
-    static const rx::regex trailing(R"(,\s*([}\]]))");
-    text = rx::regex_replace(text, trailing, "$1");
-    // Close what was left open, outside strings.
-    std::string closers;
-    bool quoted = false, escaped = false;
-    size_t end = text.size();
-    for (size_t i = 0; i < text.size(); i++) {
-        const char c = text[i];
-        if (quoted) {
-            if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
-            else if (c == '"') quoted = false;
-            continue;
-        }
-        if (c == '"') quoted = true;
-        else if (c == '{') closers.push_back('}');
-        else if (c == '[') closers.push_back(']');
-        else if ((c == '}' || c == ']') && !closers.empty()) {
-            closers.pop_back();
-            if (closers.empty()) { end = i + 1; break; }
-        }
-    }
-    text = text.substr(0, end);
-    if (quoted) text += '"';
-    for (auto it = closers.rbegin(); it != closers.rend(); ++it) text += *it;
-    const json parsed = json::parse(text, nullptr, false);
-    if (!parsed.is_object()) return std::nullopt;
-    return parsed.dump();
 }
 
 /// The path arguments a call names, by argument name.
@@ -1906,41 +1865,27 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             const std::vector<ToolSpec>& sent = run_offered;
             ModelReply reply = ask_model(session, sent, cancel);
             // Calls the model wrote as text instead of through the tool-call channel are read in its template's format
-            // (docs/design/harness-parity.md §3). One that was meant but cannot be read goes back with the reason.
-            std::string unreadable;
+            // (docs/design/harness-parity.md §3), and the words beside them are the reply's text. One that was meant but
+            // cannot be read goes back with the reason.
+            WrittenCalls written;
             if (reply.tool_calls.empty()) {
-                const std::vector<std::pair<std::string, std::string>> markers = model_.template_markers();
-                std::string why;
-                const std::vector<ToolCall> written = recover_tool_calls(reply.text, recoverable, markers, &why);
-                for (const ToolCall& call : written) {
-                    reply.tool_calls.push_back(call);
-                    note(session, "recovered_call", "The model wrote a " + call.name + " call as text.");
-                }
-                if (written.empty() && looks_like_tool_call(reply.text, markers)) unreadable = why.empty() ? "its format could not be read" : why;
-                // The JSON fallback (docs/design/harness-like-codex-claude.md §4): its message is the reply's text, and a
-                // version 2 object whose tools could not be read goes back with the reason.
-                if (const std::optional<std::string> said = protocol_message(reply.text)) {
-                    if (written.empty() && !why.empty()) unreadable = why;
-                    else reply.text = *said;
-                }
+                written = written_calls(reply.text, recoverable, model_.template_markers(), reply.finish_reason == "length");
+                for (const ToolCall& call : written.calls) note(session, "recovered_call", "The model wrote a " + call.name + " call as text.");
+                reply.tool_calls = written.calls;
+                reply.text = written.text;
+                // The words before a call stay in the thread, as they do for a call of the tool-call channel.
+                if (!written.calls.empty() && !trim(reply.text).empty()) session.turns.back().notes.push_back({"text", reply.text, session.activities.size(), 0, ""});
             }
-            // Arguments that are almost JSON (a code fence, a trailing comma, a missing bracket) are repaired.
-            for (ToolCall& written : reply.tool_calls) {
-                if (json::parse(written.arguments, nullptr, false).is_object()) continue;
-                if (const std::optional<std::string> repaired = repair_arguments(written.arguments)) {
-                    written.arguments = *repaired;
-                    note(session, "format", "The arguments of a " + written.name + " call were not valid JSON and were repaired.");
-                }
-            }
+            for (const std::string& name : read_arguments(reply)) note(session, "format", "The arguments of a " + name + " call were not valid JSON and were repaired.");
             if (reply.prompt_tokens > 0) session.prompt_tokens = reply.prompt_tokens;
             session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
             if (reply.tokens_per_second > 0) session.tokens_per_second = session.turns.back().tokens_per_second = reply.tokens_per_second;
             report_progress(session);
-            if (!unreadable.empty()) {
-                if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + unreadable + "), three times in a row.");
+            if (!written.why.empty()) {
+                if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + written.why + "), three times in a row.");
                 unreadable_calls++;
                 session.messages.push_back({"assistant", reply.text, {}, ""});
-                session.messages.push_back({"user", "Your tool call could not be read: " + unreadable + ". Send it again through the tool-call channel, with the arguments as one JSON object.", {}, ""});
+                session.messages.push_back({"user", written.cut ? WrittenJson::kCutCall : "Your tool call could not be read: " + written.why + ". Send it again through the tool-call channel, with the arguments as one JSON object.", {}, ""});
                 note(session, "format", "The model wrote a tool call that could not be read and was asked again.");
                 store_.save(session);
                 continue;
@@ -3133,6 +3078,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     last_refused_ = false;
     if (!outside_search.empty()) {
         return finish("failed", outside_search + " is outside the project, so it was not searched. Search and list look only inside the project: give a path relative to it, or leave path out for the whole project.");
+    }
+    // docs/design/review-fixes.md §6: a call the reply stopped inside of holds half of what it was to say.
+    if (call.cut) {
+        last_refused_ = true;
+        return finish("failed", WrittenJson::kCutCall);
     }
     // Arguments that are not a JSON object, even after repair, are not guessed at; the batch stops here.
     if (!parsed.is_object() && !parsed.is_null() && trim(call.arguments) != "") {  // no arguments at all, or null, is {}

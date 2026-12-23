@@ -296,23 +296,7 @@ std::string request_purpose();
 
 /// The tools as text, for a server that rejected tools[]: how to write a call as JSON, then each tool.
 std::string text_tools(const std::vector<ToolSpec>& tools);
-/// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
-/// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
-std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools);
-/// docs/design/harness-parity.md §3: every call written as text, in the format the model's chat template uses. The
-/// markers come from the template (tool_call_markers) and then the usual ones; bodies may be JSON (one call, several,
-/// or an array) or <function=name><parameter=key>value</parameter> blocks. Arguments that are not valid JSON are kept as
-/// written for the agent to repair. `why`, when given, hears why a call that was there could not be read.
-std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools,
-                                         const std::vector<std::pair<std::string, std::string>>& template_markers = {}, std::string* why = nullptr);
 /// The opening and closing markers a chat template writes around a tool call (a closer may be empty: it runs to the end).
 std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template);
-/// docs/design/harness-like-codex-claude.md §4: the JSON fallback a model writes when its server takes no tools[]:
-/// {"version":2,"message":…,"tools":[{"name":…,"arguments":{…}}, …]} with 1–8 calls run in order, or version 1 with
-/// one "tool" (or null). The message of such a reply, or nothing when the text is not one.
-std::optional<std::string> protocol_message(const std::string& text);
-inline constexpr size_t kProtocolCalls = 8;
-/// Whether text carries a tool-call marker: a call was meant, even when it cannot be read.
-bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers = {});
 
 }  // namespace mason

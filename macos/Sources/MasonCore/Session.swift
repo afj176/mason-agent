@@ -31,8 +31,11 @@ public enum Permission: String, Codable, CaseIterable {
 public struct ToolCall: Codable, Equatable {
     public var id: String
     public var name: String
-    /// JSON object text, exactly as the model produced it.
+    /// JSON object text, as the model produced it; for a call the reply stopped inside of, the part that is complete.
     public var arguments: String
+    /// Set when the call can't be run, to what the model is told instead (ModelReply.readCalls). Not saved.
+    var notRun: String?
+    enum CodingKeys: String, CodingKey { case id, name, arguments }
     public init(id: String, name: String, arguments: String) { self.id = id; self.name = name; self.arguments = arguments }
 }
 

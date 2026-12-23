@@ -26,7 +26,9 @@ Permission permission_from_key(const std::string& key);
 
 struct ToolCall {
     std::string id, name;
-    std::string arguments;  ///< JSON object text, exactly as the model produced it.
+    std::string arguments;  ///< JSON object text, as the model produced it.
+    /// The reply stopped inside this call, so it is not run (docs/design/review-fixes.md §6). Known while the step runs only.
+    bool cut = false;
 };
 
 struct ChatMessage {

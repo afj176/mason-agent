@@ -287,15 +287,14 @@ final class HarnessParityTests: XCTestCase {
         let first = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(found.calls[0].arguments.utf8)) as? [String: Any])
         XCTAssertEqual(first["path"] as? String, "src/app.py")
         XCTAssertEqual(first["limit"] as? Int, 40)
-        XCTAssertEqual(ToolCallRecovery.repair("```json\n{\"path\": \"a.txt\", \"text\": \"hi"), "{\"path\":\"a.txt\",\"text\":\"hi\"}")
-        XCTAssertEqual(ToolCallRecovery.repair("{\"a\": [1, 2,], }"), "{\"a\":[1,2]}")
-        XCTAssertNil(ToolCallRecovery.repair("not json"))
+        XCTAssertEqual(WrittenJSON.arguments("```json\n{\"path\": \"a.txt\", \"lines\": [1, 2,], }\n```")?.json, "{\"path\": \"a.txt\", \"lines\": [1, 2]}")
+        XCTAssertNil(WrittenJSON.arguments("not json"))
     }
 
     func testAnUnreadableCallGoesBackWithTheReasonAtLeastTwice() async throws {
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
-        let broken = ModelReply(text: "<tool_call>\nplease read the file\n</tool_call>")
+        let broken = ModelReply(text: "<tool_call>\n{read the file}\n</tool_call>")
         let model = ScriptedModel([broken, broken, ModelReply(text: "Sorry, done.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Read a.txt")
         XCTAssertEqual(model.seen.count, 3)

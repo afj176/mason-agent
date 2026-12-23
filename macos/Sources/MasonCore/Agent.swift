@@ -1270,15 +1270,16 @@ public final class Agent {
                 // A call the model wrote as text instead of through the tool-call channel is recovered, in the format
                 // its chat template uses (harness-parity §3). One that cannot be read goes back with the reason.
                 if reply.toolCalls.isEmpty {
-                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered + runAllowed.filter { spec in !offered.contains { $0.name == spec.name } } + Agent.acceptedSpecs, markers: await model.toolCallMarkers())
+                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered + runAllowed.filter { spec in !offered.contains { $0.name == spec.name } } + Agent.acceptedSpecs, markers: await model.toolCallMarkers(), lengthLimit: reply.finishReason == "length")
                     // A reply in the fallback protocol (§4) says its message and lists its calls; that is how a model
                     // whose server takes no tool definitions calls tools, so it is not a catch.
                     let protocolled = ToolCallRecovery.protocolReply(reply.text)
                     if !written.calls.isEmpty {
                         reply.toolCalls = written.calls
                         unreadableCalls = 0
-                        if let protocolled { reply.text = protocolled.message }
-                        else { caught("recovered_call", "Read " + written.calls.map(\.name).joined(separator: ", ") + " written as text.", session: &session) }
+                        // Only the words before the calls are kept: a call is not shown again as text.
+                        reply.text = protocolled?.message ?? written.before
+                        if protocolled == nil { caught("recovered_call", "Read " + written.calls.map(\.name).joined(separator: ", ") + " written as text.", session: &session) }
                     } else if let protocolled, protocolled.calls.isEmpty, written.problem == nil {
                         reply.text = protocolled.message
                     } else if let problem = written.problem ?? protocolled.map({ "Your reply calls " + $0.calls.map(\.0).joined(separator: ", ") + ", which is not one of the offered tools. Use one of: " + offeredNames.joined(separator: ", ") + "." }) {
@@ -1301,6 +1302,7 @@ public final class Agent {
                     }
                 }
                 measuring = nil
+                reply.readCalls()
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
                 // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
                 if let held = heldAnswer {
@@ -1785,9 +1787,7 @@ public final class Agent {
     }
 
     func perform(_ given: ToolCall, in workspace: Workspace, session: inout Session) async -> String {
-        // Almost-JSON arguments (a fence, a trailing comma, a missing bracket) are repaired (harness-parity §3).
         let parsed = (try? JSONSerialization.jsonObject(with: Data(given.arguments.utf8))) as? [String: Any]
-            ?? ToolCallRecovery.repair(given.arguments).flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
         var arguments = parsed ?? [:]
         // An accepted older name runs as its offered tool and its step line shows the offered name; an offered tool
         // whose older form is still accepted is carried out by that form's code (§3).
@@ -1817,11 +1817,9 @@ public final class Agent {
             return state == .completed ? result : "Error: " + result
         }
         let readOnly = session.askOnly || session.permission == .readOnly
-        // Arguments that are not a JSON object cannot be run; the rest of the response is not run either (§2).
-        if parsed == nil, !call.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            batchStop = true
-            return finish(.failed, "The arguments of this \(given.name) call are not a valid JSON object, so it was not run. Send the call again with valid JSON arguments.")
-        }
+        // A call the reply stopped inside of, or whose arguments are not a JSON object, is not run, and neither is the rest
+        // of the response (docs/design/review-fixes.md §6).
+        if let why = given.notRun { batchStop = true; return finish(.failed, why) }
         do {
             // A tool switched off is off under every name it is known by.
             do { for name in Set([shown, given.name]).sorted() { try policy?.check(name, workflow: text("name")) } } catch { batchStop = true; throw error }

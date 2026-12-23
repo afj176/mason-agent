@@ -11,51 +11,70 @@ public struct CallMarkers: Equatable, Sendable {
 /// Some local models write a tool call as text instead of using the server's tool-call channel
 /// (docs/design/harness-parity.md §3). Mason reads it in the format the model's chat template uses: the markers come
 /// from the template itself, bodies may be JSON or `<parameter=name>` blocks, several calls per reply are accepted and
-/// almost-JSON is repaired. Text that is not a call is left alone; a call that cannot be read is reported, so it goes
-/// back to the model with the reason.
+/// almost-JSON is repaired (WrittenJSON). Text that is not a call is left alone; a call that cannot be read is reported,
+/// so it goes back to the model with the reason.
 public enum ToolCallRecovery {
     /// Markers every reply is read with, whatever the template says.
     public static let common = [CallMarkers(open: "<tool_call>", close: "</tool_call>")]
+
+    /// A call read from the text. `cut`: the reply stopped inside it (docs/design/review-fixes.md §6).
+    struct Found { var name: String; var arguments: String; var cut = false }
+    /// The calls at one place of the reply, from the marker before them to where they end.
+    struct Place { var at: Int; var end: Int; var calls: [Found] }
+    /// What the reply is read with: the offered tools, and whether it stopped at its length limit.
+    struct Rules {
+        var tools: [String: ToolSpec]
+        var lengthLimit: Bool
+        func offers(_ name: String) -> Bool { tools[name] != nil }
+        /// Whether a parameter of a tool is text.
+        func isText(_ parameter: String, of tool: String) -> Bool {
+            ((tools[tool]?.parameters["properties"] as? [String: Any])?[parameter] as? [String: Any])?["type"] as? String == "string"
+        }
+    }
 
     /// The first readable call, for callers that take one.
     public static func recover(from text: String, tools: [ToolSpec], markers: [CallMarkers] = []) -> ToolCall? {
         recoverAll(from: text, tools: tools, markers: markers).calls.first
     }
 
-    /// Every call the text holds, and what was wrong when it looked like a call that could not be read.
-    public static func recoverAll(from text: String, tools: [ToolSpec], markers: [CallMarkers] = []) -> (calls: [ToolCall], problem: String?) {
-        let names = Set(tools.map(\.name))
+    /// Every call the text holds, what was wrong when it looked like a call that could not be read, and the words before
+    /// the first call. `lengthLimit`: the reply stopped at its length limit.
+    public static func recoverAll(from text: String, tools: [ToolSpec], markers: [CallMarkers] = [], lengthLimit: Bool = false) -> (calls: [ToolCall], problem: String?, before: String) {
+        let rules = Rules(tools: Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first }), lengthLimit: lengthLimit)
         // The fallback protocol takes 1 to 8 calls a reply (harness-like-codex-claude.md §4).
-        if let reply = protocolReply(text), reply.calls.count > maxCalls {
-            return ([], "Your reply put \(reply.calls.count) calls in tools. Put 1 to \(maxCalls) calls in one reply; they run in order.")
+        let reply = readProtocol(text, lengthLimit: lengthLimit)
+        if let reply, reply.calls.count > maxCalls {
+            return ([], "Your reply put \(reply.calls.count) calls in tools. Put 1 to \(maxCalls) calls in one reply; they run in order.", text)
         }
-        var calls: [ToolCall] = []
-        var problems: [String] = []
-        let marked = segments(in: text, markers: markers + common)
-        for body in marked {
-            let found = parse(body)
-            if found.isEmpty { problems.append("the call inside the markers is neither JSON with name and arguments nor <function=…> with <parameter=…> blocks"); continue }
-            for (name, arguments) in found {
-                guard names.contains(name) else { problems.append("\(name) is not one of the offered tools"); continue }
-                calls.append(ToolCall(id: "recovered_" + UUID().uuidString.prefix(8), name: name, arguments: arguments))
+        let written = WrittenText(text)
+        // A call may write a file that holds another one, so the one around it is the call.
+        let marked = marked(written, markers: markers + common, rules)
+        var places: [Place] = []
+        for found in [marked, blocks(written, rules), fenced(written, rules), whole(written, rules)] where found.contains(where: { $0.calls.contains { rules.offers($0.name) } }) {
+            if places.isEmpty || (found[0].at < places[0].at && found[0].end > places[0].at) { places = found }
+        }
+        var calls: [ToolCall] = [], problem = places.isEmpty ? reply?.problem : nil, first = 0, fences = Fences()
+        for place in places.isEmpty ? marked : places {
+            if !place.calls.contains(where: { rules.offers($0.name) }), fences.isExample(written, place) { continue }
+            // Nothing readable, or not even the tool's name arrived.
+            if place.calls.isEmpty {
+                problem = problem ?? (lengthLimit && place.end == written.end ? WrittenJSON.cutWords
+                    : unreadable("the call inside the markers is neither JSON with name and arguments nor <function=…> with <parameter=…> blocks"))
+            }
+            for call in place.calls {
+                guard rules.offers(call.name) else { problem = problem ?? unreadable("\(call.name) is not one of the offered tools"); continue }
+                if calls.isEmpty { first = place.at }
+                var one = ToolCall(id: "recovered_" + UUID().uuidString.prefix(8), name: call.name, arguments: call.arguments)
+                if call.cut { one.notRun = WrittenJSON.cutWords }
+                calls.append(one)
             }
         }
-        if calls.isEmpty, marked.isEmpty {
-            // Unmarked: XML-style function blocks, fenced blocks, then the whole reply as one JSON object.
-            for (name, arguments) in functionBlocks(text) where names.contains(name) {
-                calls.append(ToolCall(id: "recovered_" + UUID().uuidString.prefix(8), name: name, arguments: arguments))
-            }
-            if calls.isEmpty {
-                for candidate in unmarkedCandidates(text) {
-                    for (name, arguments) in parse(candidate) where names.contains(name) {
-                        calls.append(ToolCall(id: "recovered_" + UUID().uuidString.prefix(8), name: name, arguments: arguments))
-                    }
-                    if !calls.isEmpty { break }
-                }
-            }
-        }
-        if !calls.isEmpty { return (calls, nil) }
-        return ([], problems.first.map { "Your tool call was written as text and could not be read: " + $0 + ". Call the tool again through the tool-call channel, or write it as JSON with name and arguments." })
+        guard !calls.isEmpty else { return ([], problem, text) }
+        let before = written[0..<first].replacingOccurrences(of: #"```[A-Za-z_]*\s*$"#, with: "", options: .regularExpression)
+        return (calls, nil, before.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    static func unreadable(_ why: String) -> String {
+        "Your tool call was written as text and could not be read: " + why + ". Call the tool again through the tool-call channel, or write it as JSON with name and arguments."
     }
 
     // MARK: markers from the template
@@ -83,48 +102,226 @@ public enum ToolCallRecovery {
         return found
     }
 
-    /// The text between each open marker and its close (or the next open marker, or the end).
-    static func segments(in text: String, markers: [CallMarkers]) -> [String] {
-        var found: [String] = []
+    // MARK: where a call stands
+
+    /// The calls behind the markers. A marker is one only when a call follows it (docs/design/review-fixes.md §11); an
+    /// answer may mention it.
+    static func marked(_ text: WrittenText, markers: [CallMarkers], _ rules: Rules) -> [Place] {
         for marker in markers {
-            var rest = text[...]
-            while let start = rest.range(of: marker.open) {
-                rest = rest[start.upperBound...]
-                var end = rest.endIndex
-                if let close = marker.close, let closing = rest.range(of: close) { end = closing.lowerBound }
-                if let next = rest.range(of: marker.open), next.lowerBound < end { end = next.lowerBound }
-                let body = String(rest[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !body.isEmpty { found.append(body) }
-                rest = rest[end...]
-                if let close = marker.close, rest.hasPrefix(close) { rest = rest.dropFirst(close.count) }
+            var found: [Place] = [], at = 0
+            while let start = text.find(marker.open, from: at) {
+                at = start + marker.open.utf8.count
+                guard callFollows(text, at, rules) else { continue }
+                let (calls, end) = readCalls(text, at, marker, rules)
+                found.append(Place(at: start, end: end, calls: calls))
+                at = end
             }
-            if !found.isEmpty { break }
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
+    /// Whether a call follows a marker: a "{" (alone or in a list), a `<function=…>` block, or the name of an offered tool
+    /// where a call's name stands. Nothing after it is a call only when the reply stopped there.
+    static func callFollows(_ text: WrittenText, _ from: Int, _ rules: Rules) -> Bool {
+        var at = past(text, from)
+        if text.starts("[", at: at) { at = past(text, at + 1) }
+        guard at < text.end else { return rules.lengthLimit }
+        if text.starts("{", at: at) || text.starts(functionOpen, at: at) { return true }
+        if let name = named(text, at)?.name, rules.offers(name) || rules.offers(String(name.prefix { $0 != ":" })) { return true }
+        guard rules.lengthLimit, text.end - at <= 100 else { return false }
+        let rest = text[at..<text.end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (Array(rules.tools.keys) + [functionOpen]).contains { $0.hasPrefix(rest) }
+    }
+
+    /// `<function=…>` blocks without markers. Without them, only calls to offered tools count.
+    static func blocks(_ text: WrittenText, _ rules: Rules) -> [Place] {
+        var found: [Place] = [], at = 0
+        while let start = text.find(functionOpen, from: at) {
+            let (calls, end) = functionBlocks(text, start, nil, rules)
+            at = calls.isEmpty ? start + functionOpen.utf8.count : end
+            // The bare tag in a sentence has neither parameters nor an end.
+            let ends = [parameterOpen, functionClose].contains { (text.find($0, from: start) ?? end) < end }
+            let offered = calls.filter { rules.offers($0.name) }
+            if !offered.isEmpty, ends || calls.last?.cut == true { found.append(Place(at: start, end: end, calls: offered)) }
         }
         return found
     }
 
+    /// The first code block that holds a call.
+    static func fenced(_ text: WrittenText, _ rules: Rules) -> [Place] {
+        var at = 0
+        while let start = text.find(fence, from: at) {
+            if let place = json(text, start, past(text, start), rules) { return [place] }
+            at = text.find(fence, from: start + fence.utf8.count).map { $0 + fence.utf8.count } ?? text.end
+        }
+        return []
+    }
+
+    /// The whole reply as one JSON object.
+    static func whole(_ text: WrittenText, _ rules: Rules) -> [Place] {
+        let at = text.past(0)
+        guard text.starts("{", at: at), let reply = json(text, at, at, rules) else { return [] }
+        let after = text[reply.end..<text.end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return after.isEmpty || after.hasSuffix("}") ? [reply] : []
+    }
+
+    /// The calls to offered tools in the JSON at a place, or nil when there are none.
+    static func json(_ text: WrittenText, _ start: Int, _ at: Int, _ rules: Rules) -> Place? {
+        let read = WrittenJSON.read(text, at: at)
+        guard read.state != .unreadable else { return nil }
+        let offered = jsonCalls(read, lengthLimit: rules.lengthLimit).filter { rules.offers($0.name) }
+        return offered.isEmpty ? nil : Place(at: start, end: read.end, calls: offered)
+    }
+
+    /// The code fences up to a place; the places come in order.
+    struct Fences {
+        var inside = false, at = 0
+        /// What stands in a code block of an answer that goes on after it is an example, unless it calls an offered tool.
+        mutating func isExample(_ text: WrittenText, _ place: Place) -> Bool {
+            while let next = text.find(fence, from: at), next < place.at { inside.toggle(); at = next + fence.utf8.count }
+            guard inside, let close = text.find(fence, from: place.end) else { return false }
+            return text.past(close + fence.utf8.count) < text.end
+        }
+    }
+
     // MARK: bodies
 
-    /// The calls in one body: a JSON object or array, `<function=…>` blocks, or a name followed by JSON arguments.
-    static func parse(_ body: String) -> [(String, String)] {
-        let blocks = functionBlocks(body)
-        if !blocks.isEmpty { return blocks }
-        var text = body
-        // DeepSeek-style: "function<sep>name\n```json {…} ```": the name sits after the separator marker.
-        if let match = Rx.matches(#"(?s)^(?:function)?\s*<[^<>]*sep[^<>]*>\s*([A-Za-z0-9_.:-]+)\s*(.*)$"#, in: text).first, match.count == 3 {
-            if let arguments = repair(match[2]) { return [(match[1], arguments)] }
+    static let fence = "```", functionOpen = "<function=", functionClose = "</function>", parameterOpen = "<parameter=", parameterClose = "</parameter>"
+
+    /// The calls from a place on: JSON (one, or a list), `<function=…>` blocks, or a name followed by its JSON arguments. A
+    /// file being written may hold the closing marker itself, so a call ends where it ends, not at the first marker in it.
+    static func readCalls(_ text: WrittenText, _ from: Int, _ marker: CallMarkers, _ rules: Rules) -> (calls: [Found], end: Int) {
+        var at = past(text, from)
+        if text.starts(functionOpen, at: at) { return functionBlocks(text, at, marker, rules) }
+        // "name {json}" or "name\n{json}"; DeepSeek writes "function<sep>name\n```json {…} ```".
+        let named = named(text, at)
+        if let named { at = past(text, named.end) }
+        if text.starts("{", at: at) || (named == nil && text.starts("[", at: at)), case let read = WrittenJSON.read(text, at: at), read.state != .unreadable {
+            guard let named else { return (jsonCalls(read, lengthLimit: rules.lengthLimit), read.end) }
+            return ([Found(name: named.name, arguments: read.json, cut: !read.runs(lengthLimit: rules.lengthLimit))], read.end)
         }
-        if text.hasPrefix("```") { text = repairedFence(text) }
-        if let data = text.data(using: .utf8), let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            return array.compactMap(call)
+        let end = markersEnd(text, from, marker)
+        guard let named, at == text.end, rules.lengthLimit else { return ([], end) }
+        return ([Found(name: named.name, arguments: "{}", cut: true)], end)
+    }
+
+    /// Where the markers end a call: the closing one, the next opening one, or the end of the reply.
+    static func markersEnd(_ text: WrittenText, _ from: Int, _ marker: CallMarkers?) -> Int {
+        guard let marker else { return text.end }
+        return min(marker.close.flatMap { text.find($0, from: from) } ?? text.end, text.find(marker.open, from: from) ?? text.end)
+    }
+
+    /// Past the spaces at a place, and the first line of a code block.
+    static func past(_ text: WrittenText, _ from: Int) -> Int {
+        let at = text.past(from)
+        guard text.starts(fence, at: at) else { return at }
+        // The call may begin on the fence's own line.
+        let begins = text.bytes[at...].firstIndex { [UInt8(ascii: "\n"), UInt8(ascii: "{"), UInt8(ascii: "["), UInt8(ascii: "<")].contains($0) } ?? text.end
+        return text.past(begins)
+    }
+
+    /// A tool's name where a call has it: before its arguments, a tag, a line break or the end, not in a sentence.
+    static func named(_ text: WrittenText, _ from: Int) -> (name: String, end: Int)? {
+        var start = separator(text, from) ?? from
+        for prefix in ["<invoke name=\"", "functions."] where text.starts(prefix, at: start) { start += prefix.utf8.count }
+        func isName(_ byte: UInt8) -> Bool {
+            switch byte {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "_"), UInt8(ascii: "."), UInt8(ascii: ":"), UInt8(ascii: "-"): return true
+            default: return false
+            }
         }
-        if let repaired = repair(text), let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any] {
-            if let listed = protocolCalls(object) { return listed }
-            if let one = call(object) { return [one] }
+        var end = start
+        while end < text.end, isName(text.bytes[end]) { end += 1 }
+        guard end > start, !"0123456789.:-".utf8.contains(text.bytes[start]) else { return nil }
+        while true {
+            var after = end
+            while after < text.end, text.bytes[after] == UInt8(ascii: " ") || text.bytes[after] == UInt8(ascii: "\t") { after += 1 }
+            if after == text.end || "\r\n{[<(:\"".utf8.contains(text.bytes[after]) { return (text[start..<end], end) }
+            // "read_file: the text" names the tool before the colon.
+            guard let colon = text.bytes[start..<end].lastIndex(of: UInt8(ascii: ":")) else { return nil }
+            end = colon
         }
-        // "name {json}" or "name\n{json}".
-        if let match = Rx.matches(#"(?s)^([A-Za-z_][A-Za-z0-9_.-]*)\s*(\{.*)$"#, in: text).first, match.count == 3, let arguments = repair(match[2]) { return [(match[1], arguments)] }
-        return []
+    }
+    /// Past "function<sep>", which DeepSeek writes before a call's name.
+    static func separator(_ text: WrittenText, _ from: Int) -> Int? {
+        let at = text.past(text.starts("function", at: from) ? from + 8 : from)
+        guard text.starts("<", at: at), let close = text.bytes[(at + 1)...].firstIndex(where: { $0 == UInt8(ascii: "<") || $0 == UInt8(ascii: ">") }),
+              text.bytes[close] == UInt8(ascii: ">"), text[at..<close].contains("sep") else { return nil }
+        return text.past(close + 1)
+    }
+
+    /// The calls in a piece of JSON: a list of them, one, or a reply in the fallback protocol. Only the last one can be the
+    /// one the reply stopped inside of, and only when it was still open.
+    static func jsonCalls(_ read: WrittenJSON, lengthLimit: Bool) -> [Found] {
+        guard let value = try? JSONSerialization.jsonObject(with: Data(read.json.utf8)) else { return [] }
+        var list = [value], around = 0
+        if let several = value as? [Any] { list = several; around = 1 }
+        else if let object = value as? [String: Any], let listed = protocolCalls(object) { list = listed.calls; around = listed.around }
+        let inside = !read.runs(lengthLimit: lengthLimit) && read.open > around
+        return list.enumerated().compactMap { index, item in
+            guard let object = item as? [String: Any], var one = call(object, lengthLimit: lengthLimit) else { return nil }
+            if inside, index == list.count - 1 { one.cut = true }
+            return one
+        }
+    }
+
+    /// {"name": …, "arguments": {…}}, the OpenAI shape {"function": {…}}, or "parameters" for the arguments.
+    static func call(_ object: [String: Any], lengthLimit: Bool) -> Found? {
+        let inner = object["function"] as? [String: Any] ?? object
+        guard let name = inner["name"] as? String ?? inner["tool"] as? String else { return nil }
+        let raw = inner["arguments"] ?? inner["parameters"] ?? NSNull()
+        if raw is NSNull { return Found(name: name, arguments: "{}") }
+        if let text = raw as? String {
+            guard let read = WrittenJSON.arguments(text, lengthLimit: lengthLimit), let given = (try? JSONSerialization.jsonObject(with: Data(read.json.utf8))) as? [String: Any] else { return nil }
+            return Found(name: name, arguments: encoded(given), cut: read.cut)
+        }
+        return (raw as? [String: Any]).map { Found(name: name, arguments: encoded($0)) }
+    }
+    static func encoded(_ arguments: [String: Any]) -> String {
+        (try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    /// `<function=name><parameter=key>value</parameter>…</function>` blocks (Qwen3 Coder and others). A value without its
+    /// closing tag is unfinished, so its call is too.
+    static func functionBlocks(_ text: WrittenText, _ from: Int, _ marker: CallMarkers?, _ rules: Rules) -> (calls: [Found], end: Int) {
+        var found: [Found] = [], at = from
+        func next(_ what: String, _ from: Int) -> Int { text.find(what, from: from) ?? text.end }
+        while case let start = text.past(at), text.starts(functionOpen, at: start) {
+            let name = start + functionOpen.utf8.count, tag = next(">", name)
+            guard tag < text.end, tag > name, tag - name <= 200, !text[name..<tag].contains(where: { $0.isWhitespace || "<\"'…".contains($0) }) else { break }
+            let tool = text[name..<tag]
+            at = tag + 1
+            var arguments: [String: Any] = [:], unfinished = false
+            var close = next(functionClose, at), stop = markersEnd(text, at, marker)
+            while case let parameter = next(parameterOpen, at), parameter < close, parameter < stop {
+                let value = next(">", parameter) + 1, ends = value > text.end ? text.end : next(parameterClose, value)
+                if ends == text.end { unfinished = true; break }
+                let key = text[(parameter + parameterOpen.utf8.count)..<(value - 1)]
+                arguments[key] = self.value(text, value..<ends, isText: rules.isText(key, of: tool))
+                // The value may hold the closing tags as text; the ones that count come after it.
+                at = ends + parameterClose.utf8.count
+                if close < at { close = next(functionClose, at) }
+                if stop < at { stop = markersEnd(text, at, marker) }
+            }
+            let closed = close < stop
+            at = closed ? close + functionClose.utf8.count : stop
+            found.append(Found(name: tool, arguments: encoded(arguments), cut: unfinished || (!closed && rules.lengthLimit)))
+            // Another block before the closing marker.
+            if marker != nil, case let another = next(functionOpen, at), another < markersEnd(text, at, marker) { at = another }
+        }
+        return (found, found.isEmpty ? markersEnd(text, at, marker) : at)
+    }
+    /// A parameter's value, without the line breaks around it. For a parameter that is not text, one that reads as JSON (a
+    /// number, true, a list) is that; anything else is text.
+    static func value(_ text: WrittenText, _ range: Range<Int>, isText: Bool) -> Any {
+        var range = range
+        if text.starts("\n", at: range.lowerBound), !range.isEmpty { range = (range.lowerBound + 1)..<range.upperBound }
+        if !range.isEmpty, text.bytes[range.upperBound - 1] == UInt8(ascii: "\n") { range = range.lowerBound..<(range.upperBound - 1) }
+        let written = text[range]
+        guard !isText, let parsed = try? JSONSerialization.jsonObject(with: Data(written.utf8), options: [.fragmentsAllowed]), !(parsed is String) else { return written }
+        return parsed
     }
 
     // MARK: the fallback protocol
@@ -132,101 +329,26 @@ public enum ToolCallRecovery {
     /// The most calls one fallback reply may carry.
     public static let maxCalls = 8
 
-    /// The calls of a fallback protocol reply: version 2's tools list, or version 1's one tool (null for none); nil when
-    /// the object is not one.
-    static func protocolCalls(_ object: [String: Any]) -> [(String, String)]? {
-        if let list = object["tools"] as? [[String: Any]] { return list.compactMap(call) }
+    /// The calls of a fallback protocol reply: version 2's tools list, or version 1's one tool (null for none), and how many
+    /// brackets are around each; nil when the object is not one.
+    static func protocolCalls(_ object: [String: Any]) -> (calls: [Any], around: Int)? {
+        if let list = object["tools"] as? [[String: Any]] { return (list, 2) }
         guard object["version"] != nil, object.keys.contains("tool") || object.keys.contains("tools") else { return nil }
-        if let one = object["tool"] as? [String: Any] { return call(one).map { [$0] } ?? [] }
-        return []
+        return ((object["tool"] as? [String: Any]).map { [$0] } ?? [], 1)
     }
 
     /// A reply written in the fallback protocol: what it says to the user, and its calls. nil for any other text.
     public static func protocolReply(_ text: String) -> (message: String, calls: [(String, String)])? {
-        var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if body.hasPrefix("```") { body = repairedFence(body) }
-        guard body.hasPrefix("{"), let repaired = repair(body), let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any],
-              object["version"] != nil || object["tools"] != nil, let calls = protocolCalls(object) else { return nil }
-        return ((object["message"] as? String) ?? "", calls)
+        guard let reply = readProtocol(text, lengthLimit: false), reply.problem == nil else { return nil }
+        return (reply.message, reply.calls.map { ($0.name, $0.arguments) })
     }
-
-    /// {"name": …, "arguments": {…}}, the OpenAI shape {"function": {…}}, or "parameters" for the arguments.
-    static func call(_ object: [String: Any]) -> (String, String)? {
-        let inner = object["function"] as? [String: Any] ?? object
-        guard let name = inner["name"] as? String ?? inner["tool"] as? String else { return nil }
-        let raw = inner["arguments"] ?? inner["parameters"] ?? [String: Any]()
-        if let text = raw as? String { return repair(text).map { (name, $0) } }
-        guard JSONSerialization.isValidJSONObject(raw), let encoded = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]),
-              (try? JSONSerialization.jsonObject(with: encoded)) is [String: Any] else { return nil }
-        return (name, String(decoding: encoded, as: UTF8.self))
-    }
-
-    /// `<function=name><parameter=key>value</parameter>…</function>` blocks (Qwen3 Coder and others). A value that
-    /// reads as JSON (a number, true, a list) is kept as that; anything else is text.
-    static func functionBlocks(_ text: String) -> [(String, String)] {
-        var found: [(String, String)] = []
-        for block in Rx.matches(#"(?s)<function=([A-Za-z0-9_.:-]+)>(.*?)(?:</function>|$)"#, in: text) where block.count == 3 {
-            var arguments: [String: Any] = [:]
-            for parameter in Rx.matches(#"(?s)<parameter=([A-Za-z0-9_.-]+)>\n?(.*?)\n?</parameter>"#, in: block[2]) where parameter.count == 3 {
-                let value = parameter[2]
-                if let data = value.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]), !(parsed is String) {
-                    arguments[parameter[1]] = parsed
-                } else {
-                    arguments[parameter[1]] = value
-                }
-            }
-            guard let encoded = try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]) else { continue }
-            found.append((block[1], String(decoding: encoded, as: UTF8.self)))
-        }
-        return found
-    }
-
-    /// JSON object texts worth trying when nothing was marked: fenced blocks, then the whole reply.
-    static func unmarkedCandidates(_ text: String) -> [String] {
-        var found: [String] = []
-        for match in Rx.matches(#"```[A-Za-z_]*\s*\n([\s\S]*?)```"#, in: text) where match.count > 1 {
-            found.append(match[1].trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("{"), trimmed.hasSuffix("}") { found.append(trimmed) }
-        return found.filter { $0.hasPrefix("{") || $0.hasPrefix("[") }
-    }
-
-    static func repairedFence(_ text: String) -> String {
-        guard let line = text.firstIndex(of: "\n"), let fence = text.range(of: "```", options: .backwards), fence.lowerBound > line else { return text }
-        return String(text[text.index(after: line)..<fence.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Tool arguments written as almost-JSON: inside a code fence, with trailing commas, or with closing brackets or
-    /// a closing quote missing (as Linux's repair_arguments). The repaired object as JSON text, or nil.
-    public static func repair(_ written: String) -> String? {
-        var text = written.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") { text = repairedFence(text) }
-        guard let open = text.firstIndex(of: "{") else { return nil }
-        text = String(text[open...])
-        text = text.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
-        var closers: [Character] = []
-        var quoted = false, escaped = false
-        var end = text.endIndex
-        var index = text.startIndex
-        while index < text.endIndex {
-            let c = text[index]
-            if quoted {
-                if escaped { escaped = false } else if c == "\\" { escaped = true } else if c == "\"" { quoted = false }
-            } else if c == "\"" { quoted = true }
-            else if c == "{" { closers.append("}") }
-            else if c == "[" { closers.append("]") }
-            else if (c == "}" || c == "]"), !closers.isEmpty {
-                closers.removeLast()
-                if closers.isEmpty { end = text.index(after: index); break }
-            }
-            index = text.index(after: index)
-        }
-        text = String(text[..<end])
-        if quoted { text += "\"" }
-        text += String(closers.reversed())
-        guard let data = text.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
-        return String(decoding: encoded, as: UTF8.self)
+    /// The same, with what was wrong when it stopped before anything in it could be run.
+    static func readProtocol(_ text: String, lengthLimit: Bool) -> (message: String, calls: [Found], problem: String?)? {
+        let written = WrittenText(text), read = WrittenJSON.read(written, at: past(written, 0))
+        guard read.state != .unreadable, let object = (try? JSONSerialization.jsonObject(with: Data(read.json.utf8))) as? [String: Any],
+              object["version"] != nil || object["tools"] != nil else { return nil }
+        let listed = protocolCalls(object), calls = listed == nil ? [] : jsonCalls(read, lengthLimit: lengthLimit)
+        guard read.state == .cut, calls.isEmpty else { return listed == nil ? nil : (object["message"] as? String ?? "", calls, nil) }
+        return ("", [], listed == nil ? "Your reply stopped before its JSON object was complete. Send it again, shorter." : WrittenJSON.cutWords)
     }
 }

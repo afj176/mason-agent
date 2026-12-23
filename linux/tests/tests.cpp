@@ -84,6 +84,7 @@
 #include "design_board.hpp"
 #include "design_look.hpp"
 #include "catalogue.hpp"
+#include "written_calls.hpp"
 
 using namespace mason;
 
@@ -168,6 +169,16 @@ static ModelReply say(const std::string& text) {
     ModelReply reply;
     reply.text = text;
     return reply;
+}
+/// The calls a reply's text holds, for checks that need no more, and why one could not be read.
+static std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools, const std::vector<std::pair<std::string, std::string>>& markers = {}, std::string* why = nullptr) {
+    const WrittenCalls read = written_calls(text, tools, markers, false);
+    if (why) *why = read.why;
+    return read.calls;
+}
+static std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools) {
+    const std::vector<ToolCall> calls = recover_tool_calls(text, tools);
+    return calls.empty() ? std::nullopt : std::make_optional(calls.front());
 }
 
 static void test_workspace() {
@@ -9527,7 +9538,6 @@ static void test_harness_parity() {
         CHECK(mistral.size() == 1 && mistral[0].name == "run_shell");
         std::string why;
         CHECK(recover_tool_calls("<tool_call>{\"name\": \"launch\", \"arguments\": {}}</tool_call>", tools, {}, &why).empty() && why.find("launch") != std::string::npos);
-        CHECK(looks_like_tool_call("<tool_call>broken"));
 
         // An unreadable call goes back with the reason; the third in a row fails the run.
         Sandbox box;
@@ -10532,6 +10542,8 @@ int main(int argc, char** argv) {
         {"a removed model server", test_removed_server},
         {"restart after an update", test_restart_after_update},
         {"changes during a run", test_changes_during_a_run},
+        {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
+        {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

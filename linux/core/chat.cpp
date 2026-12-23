@@ -6,6 +6,7 @@
 #include "numbers.hpp"
 #include "shell.hpp"
 #include "tools.hpp"
+#include "written_calls.hpp"
 
 #include <cctype>
 #include <chrono>
@@ -353,6 +354,12 @@ namespace {
 
 /// Carries out one tool call in a chat. Returns the result for the model; sets the step's subject and state.
 std::string perform(const ToolCall& call, ChatConversation& conversation, const ChatTools& tools, std::unique_ptr<web::Access>& access, Activity& step, const CancelToken& cancel) {
+    // docs/design/review-fixes.md §6: a call the reply stopped inside of holds half of what it was to say.
+    if (call.cut) {
+        step.state = "failed";
+        step.subject += std::string(step.subject.empty() ? "" : " · ") + "not run · the reply was cut off";
+        return WrittenJson::kCutCall;
+    }
     const json parsed = json::parse(call.arguments, nullptr, false);
     const json arguments = parsed.is_object() ? parsed : json::object();
     const auto text = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
@@ -572,8 +579,11 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         check_cancel(cancel);
         keep_thinking(reply);
         if (reply.tool_calls.empty() && !sent.empty()) {
-            reply.tool_calls = recover_tool_calls(reply.text, sent, model.template_markers());
+            WrittenCalls written = written_calls(reply.text, sent, model.template_markers(), reply.finish_reason == "length");
+            reply.tool_calls = std::move(written.calls);
+            reply.text = std::move(written.text);
         }
+        read_arguments(reply);
         if (reply.prompt_tokens > 0) conversation.prompt_tokens = reply.prompt_tokens;
         if (reply.tool_calls.empty() || sent.empty()) {
             if (trim(reply.text).empty()) throw Error("The model returned an empty answer. Try again, or choose another model.");

@@ -232,7 +232,6 @@ public struct StreamAssembler {
         reply.toolCalls = partial.keys.sorted().compactMap { index in
             guard var call = partial[index], !call.name.isEmpty else { return nil }
             if call.id.isEmpty { call.id = "call_\(index)" }
-            if call.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { call.arguments = "{}" }
             return call
         }
         return reply

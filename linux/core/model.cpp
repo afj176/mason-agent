@@ -5,8 +5,8 @@
 #include "model_memory.hpp"
 #include "models.hpp"
 #include "numbers.hpp"
-#include "policy.hpp"
 #include "rx.hpp"
+#include "written_calls.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1022,7 +1022,6 @@ ModelReply StreamAssembler::finish() {
         ToolCall call = partial_[index];
         if (call.name.empty()) continue;
         if (call.id.empty()) call.id = "call_" + std::to_string(index);
-        if (trim(call.arguments).empty()) call.arguments = "{}";
         reply_.tool_calls.push_back(std::move(call));
     }
     return reply_;
@@ -1055,7 +1054,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     // One request at a time on the GPU, across every Mason on this computer: the turn is held until the reply is in.
     const gpu_lock::Turn turn(cancel);
     // Every OpenAI-compatible server gets tools[] (docs/design/agent-loop.md §4). Only a server that rejected them is
-    // sent the tools as text, with calls written as JSON and read back by recover_tool_calls.
+    // sent the tools as text, with calls written as JSON and read back by written_calls.
     const bool native = tools.empty() || !tools_rejected_;
     json wire = json::array();
     for (const ChatMessage& message : messages) {
@@ -1285,155 +1284,7 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
     }
 }
 
-// ---- tool call recovery ----------------------------------------------------------------------------------------
-
-namespace {
-
-/// Offered, or accepted under an older name for an offered tool (§3: run_shell for run_command, check_page for browse_page).
-bool offered(const std::vector<ToolSpec>& tools, const std::string& name) {
-    const std::string now = canonical_tool(name);
-    return std::any_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name || tool.name == now; });
-}
-
-/// The protocol object's calls (§4): version 2's tools, or version 1's one tool. Nothing for another object.
-std::optional<std::vector<json>> protocol_calls(const json& value, std::string* why) {
-    if (!value.is_object() || !value.contains("version") || !(value.contains("tools") || value.contains("tool"))) return std::nullopt;
-    std::vector<json> calls;
-    if (value.contains("tools")) {
-        const json& listed = value["tools"];
-        if (listed.is_null()) return calls;
-        if (!listed.is_array()) {
-            if (why) *why = "tools must be a list of calls";
-            return calls;
-        }
-        if (listed.size() > kProtocolCalls) {
-            if (why) *why = "tools holds " + std::to_string(listed.size()) + " calls; send at most " + std::to_string(kProtocolCalls) + " in one reply";
-            return calls;
-        }
-        for (const json& item : listed) calls.push_back(item);
-        return calls;
-    }
-    if (value["tool"].is_object()) calls.push_back(value["tool"]);
-    return calls;
-}
-
-/// One call from a JSON object in any of the usual shapes: {"name", "arguments"}, {"function": {...}}, {"tool", "parameters"}.
-std::optional<ToolCall> call_from_json(const json& object, const std::vector<ToolSpec>& tools, std::string* why) {
-    if (!object.is_object()) return std::nullopt;
-    const json& inner = object.contains("function") && object["function"].is_object() ? object["function"] : object;
-    std::string name;
-    if (inner.contains("name") && inner["name"].is_string()) name = inner["name"].get<std::string>();
-    else if (inner.contains("tool") && inner["tool"].is_string()) name = inner["tool"].get<std::string>();
-    if (name.empty()) return std::nullopt;
-    if (!offered(tools, name)) {
-        if (why) *why = "there is no tool named " + name + " here";
-        return std::nullopt;
-    }
-    json arguments = inner.contains("arguments") ? inner["arguments"] : inner.contains("parameters") ? inner["parameters"] : json::object();
-    // Arguments written as a string stay as written: the agent repairs almost-JSON.
-    if (arguments.is_string()) return ToolCall{"recovered_" + new_id().substr(0, 8), name, arguments.get<std::string>()};
-    if (!arguments.is_object()) {
-        if (why) *why = "the arguments of " + name + " are not an object";
-        return std::nullopt;
-    }
-    return ToolCall{"recovered_" + new_id().substr(0, 8), name, arguments.dump()};
-}
-
-/// <function=name><parameter=key>value</parameter>…</function> (Qwen3-Coder and others). A value that reads as JSON
-/// (a number, true, an array) is kept as that; anything else is text.
-std::vector<ToolCall> calls_from_parameters(const std::string& body, const std::vector<ToolSpec>& tools, std::string* why) {
-    std::vector<ToolCall> calls;
-    static const rx::regex function(R"(<function=([A-Za-z0-9_.\-]+)>([\s\S]*?)(?:</function>|$))");
-    static const rx::regex parameter(R"(<parameter=([A-Za-z0-9_.\-]+)>\n?([\s\S]*?)\n?</parameter>)");
-    for (rx::sregex_iterator it(body.begin(), body.end(), function), end; it != end; ++it) {
-        const std::string name = (*it)[1].str(), inside = (*it)[2].str();
-        if (!offered(tools, name)) {
-            if (why) *why = "there is no tool named " + name + " here";
-            continue;
-        }
-        json arguments = json::object();
-        for (rx::sregex_iterator p(inside.begin(), inside.end(), parameter); p != end; ++p) {
-            const std::string value = (*p)[2].str();
-            const json parsed = json::parse(value, nullptr, false);
-            arguments[(*p)[1].str()] = !parsed.is_discarded() && !parsed.is_string() && !value.empty() && (parsed.is_number() || parsed.is_boolean() || parsed.is_array() || parsed.is_object()) ? parsed : json(value);
-        }
-        calls.push_back({"recovered_" + new_id().substr(0, 8), name, arguments.dump()});
-    }
-    return calls;
-}
-
-/// Every JSON value written one after another in `text` (objects, or arrays of them), read from its first '{' or '['.
-std::vector<json> json_values(const std::string& text) {
-    std::vector<json> values;
-    size_t at = 0;
-    while (at < text.size()) {
-        const size_t open = text.find_first_of("{[", at);
-        if (open == std::string::npos) break;
-        // The value's end: the bracket that closes the first one, outside strings.
-        int depth = 0;
-        bool quoted = false, escaped = false;
-        size_t close = std::string::npos;
-        for (size_t i = open; i < text.size(); i++) {
-            const char c = text[i];
-            if (quoted) {
-                if (escaped) escaped = false;
-                else if (c == '\\') escaped = true;
-                else if (c == '"') quoted = false;
-                continue;
-            }
-            if (c == '"') quoted = true;
-            else if (c == '{' || c == '[') depth++;
-            else if ((c == '}' || c == ']') && --depth == 0) { close = i; break; }
-        }
-        const std::string piece = text.substr(open, close == std::string::npos ? std::string::npos : close - open + 1);
-        const json value = json::parse(piece, nullptr, false);
-        if (!value.is_discarded()) values.push_back(value);
-        else values.push_back(json(piece));  // kept as text: perhaps almost-JSON
-        if (close == std::string::npos) break;
-        at = close + 1;
-    }
-    return values;
-}
-
-std::vector<ToolCall> calls_in_body(const std::string& body, const std::vector<ToolSpec>& tools, std::string* why) {
-    if (body.find("<function=") != std::string::npos) return calls_from_parameters(body, tools, why);
-    std::vector<ToolCall> calls;
-    for (const json& value : json_values(body)) {
-        if (const std::optional<std::vector<json>> listed = protocol_calls(value, why)) {
-            for (const json& item : *listed) {
-                if (auto call = call_from_json(item, tools, why)) calls.push_back(*call);
-            }
-            continue;
-        }
-        if (value.is_array()) {
-            for (const json& item : value) {
-                if (auto call = call_from_json(item, tools, why)) calls.push_back(*call);
-            }
-        } else if (value.is_string()) {
-            // Almost-JSON: the name is read, the arguments are left for the agent to repair.
-            static const rx::regex named(R"re("name"\s*:\s*"([A-Za-z0-9_.\-]+)"[\s\S]*?"(?:arguments|parameters)"\s*:\s*(\{[\s\S]*))re");
-            rx::smatch found;
-            const std::string written = value.get<std::string>();
-            if (rx::regex_search(written, found, named) && offered(tools, found[1].str())) {
-                std::string arguments = found[2].str();
-                while (!arguments.empty() && (arguments.back() == '}' || std::isspace(static_cast<unsigned char>(arguments.back())))) arguments.pop_back();
-                calls.push_back({"recovered_" + new_id().substr(0, 8), found[1].str(), arguments + "}"});
-            } else if (why) {
-                *why = "the call is not valid JSON";
-            }
-        } else if (auto call = call_from_json(value, tools, why)) {
-            calls.push_back(*call);
-        }
-    }
-    return calls;
-}
-
-std::string escape_regex(const std::string& text) {
-    static const rx::regex special(R"([.^$|()\[\]{}*+?\\])");
-    return rx::regex_replace(text, special, R"(\$&)");
-}
-
-}  // namespace
+// ---- the markers of a chat template ----------------------------------------------------------------------------
 
 std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template) {
     std::vector<std::pair<std::string, std::string>> markers;
@@ -1463,75 +1314,6 @@ std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::st
         add(token, close);
     }
     return markers;
-}
-
-std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools, const std::vector<std::pair<std::string, std::string>>& template_markers, std::string* why) {
-    // The template's own markers first, then the ones most templates use.
-    std::vector<std::pair<std::string, std::string>> markers = template_markers;
-    for (const auto& usual : std::vector<std::pair<std::string, std::string>>{{"<tool_call>", "</tool_call>"}, {"<|tool_call_start|>", "<|tool_call_end|>"}, {"[TOOL_CALLS]", ""}, {"<|python_tag|>", ""}}) {
-        if (std::find(markers.begin(), markers.end(), usual) == markers.end()) markers.push_back(usual);
-    }
-    for (const auto& [open, close] : markers) {
-        if (open.empty() || text.find(open) == std::string::npos) continue;
-        std::vector<ToolCall> calls;
-        const rx::regex between(escape_regex(open) + R"(([\s\S]*?))" + (close.empty() ? std::string("(?=" + escape_regex(open) + "|$)") : "(?:" + escape_regex(close) + "|$)"));
-        for (rx::sregex_iterator it(text.begin(), text.end(), between), end; it != end; ++it) {
-            const std::vector<ToolCall> found = calls_in_body((*it)[1].str(), tools, why);
-            calls.insert(calls.end(), found.begin(), found.end());
-            if (it->length(0) == 0) break;
-        }
-        if (!calls.empty()) return calls;
-    }
-    // Bare <function=…> blocks, fenced JSON, or a reply that is one JSON object.
-    if (text.find("<function=") != std::string::npos) {
-        std::vector<ToolCall> calls = calls_from_parameters(text, tools, why);
-        if (!calls.empty()) return calls;
-    }
-    std::vector<ToolCall> calls;
-    static const rx::regex fenced(R"(```[A-Za-z_]*\s*\n([\s\S]*?)```)");
-    for (rx::sregex_iterator it(text.begin(), text.end(), fenced), end; it != end; ++it) {
-        const std::string body = trim((*it)[1].str());
-        if (body.empty() || (body.front() != '{' && body.front() != '[')) continue;
-        const std::vector<ToolCall> found = calls_in_body(body, tools, why);
-        calls.insert(calls.end(), found.begin(), found.end());
-    }
-    if (!calls.empty()) return calls;
-    const std::string whole = trim(text);
-    if (!whole.empty() && ((whole.front() == '{' && whole.back() == '}') || (whole.front() == '[' && whole.back() == ']'))) return calls_in_body(whole, tools, why);
-    return {};
-}
-
-std::optional<std::string> protocol_message(const std::string& text) {
-    std::string body = trim(text);
-    // A fenced object reads the same.
-    if (starts_with(body, "```")) {
-        const size_t line = body.find('\n');
-        const size_t fence = body.rfind("```");
-        if (line == std::string::npos || fence == std::string::npos || fence <= line) return std::nullopt;
-        body = trim(body.substr(line + 1, fence - line - 1));
-    }
-    if (body.empty() || body.front() != '{' || body.back() != '}') return std::nullopt;
-    const json value = json::parse(body, nullptr, false);
-    if (!value.is_object() || !value.contains("version") || !value["version"].is_number_integer() || !(value.contains("tools") || value.contains("tool"))) return std::nullopt;
-    const int version = value["version"].get<int>();
-    if (version != 1 && version != 2) return std::nullopt;
-    return value.contains("message") && value["message"].is_string() ? value["message"].get<std::string>() : std::string();
-}
-
-std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools) {
-    const std::vector<ToolCall> calls = recover_tool_calls(text, tools);
-    if (calls.empty()) return std::nullopt;
-    return calls.front();
-}
-
-bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers) {
-    for (const auto& [open, close] : template_markers) {
-        if (!open.empty() && text.find(open) != std::string::npos) return true;
-    }
-    for (const char* sign : {"<tool_call>", "<function=", "<|tool_call", "[TOOL_CALLS]", "<|python_tag|>"}) {
-        if (text.find(sign) != std::string::npos) return true;
-    }
-    return false;
 }
 
 }  // namespace mason
