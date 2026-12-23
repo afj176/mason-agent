@@ -1,6 +1,7 @@
 #include "step_out.hpp"
 
 #include "sandbox.hpp"
+#include "sandbox_worktree.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
@@ -132,6 +133,7 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         return found;
     }
     // A write the read-only system refused outside the project, or bubblewrap refusing to start the program.
+    const std::optional<sandbox::Worktree> worktree = sandbox::worktree_of(workspace);
     for (const std::string& line : split(output, '\n')) {
         const bool read_only = contains_ci(line, "Read-only file system");
         const bool denied = contains_ci(line, "Permission denied");
@@ -142,7 +144,9 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         if (missing_program) continue;
         // §3 a protected project path (git init writing .git/config, a tool making .vscode): its read-only placeholder
         // answers with EROFS, EACCES, EBUSY (a rename onto it) or EEXIST. Only running outside can help.
-        const bool protected_path = std::any_of(sandbox::protected_paths().begin(), sandbox::protected_paths().end(), [&](const std::string& name) { return line.find(name) != std::string::npos; });
+        const bool protected_path = std::any_of(sandbox::protected_paths().begin(), sandbox::protected_paths().end(), [&](const std::string& name) { return line.find(name) != std::string::npos; }) ||
+                                    // or, in a worktree, the project's own Git data
+                                    (worktree && line.find(worktree->shared + "/") != std::string::npos);
         if (protected_path && (read_only || denied || contains_ci(line, "Device or resource busy") || contains_ci(line, "File exists") || contains_ci(line, "Operation not permitted"))) {
             Cause found;
             found.title = kBlockedTitle;

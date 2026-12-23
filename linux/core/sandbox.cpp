@@ -2,6 +2,7 @@
 
 #include "agent.hpp"
 #include "rx.hpp"
+#include "sandbox_worktree.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -424,8 +425,18 @@ std::vector<std::string> arguments(const Policy& policy) {
         // Under the private /tmp or a hidden home it is already out of sight, unless a writable root brought it back.
         const bool unseen = folder == "/tmp" || ((starts_with(folder, "/tmp/") || (policy.project.hide_home && inside(folder, home))) &&
                                                  !inside(folder, policy.cache) && std::none_of(policy.project.writable.begin(), policy.project.writable.end(), [&](const std::string& root) { return inside(folder, root); }));
-        if (!unseen) mask(folder);
+        if (unseen) continue;
+        if (!inside(real(policy.workspace), real(folder))) {
+            mask(folder);
+            continue;
+        }
+        // The copy a background or scheduled run works in is kept in Mason's data folder: hide the folder, then show
+        // this one copy in it again.
+        mask_one(real(folder));
+        args.insert(args.end(), {"--bind", policy.workspace, policy.workspace});
     }
+    const std::vector<std::string> worktree = worktree_mounts(policy.workspace);
+    args.insert(args.end(), worktree.begin(), worktree.end());
     // §3 protected paths in the project are read-only (a missing one has a placeholder for the run).
     for (const std::string& name : protected_paths()) {
         const std::string target = policy.workspace + "/" + name;
@@ -508,6 +519,7 @@ std::vector<std::string> overlay_writes(const fs::path& upper, const std::string
 
 std::vector<std::string> refused_paths(const std::string& output, const Policy& policy) {
     static const rx::regex absolute(R"((?:^|[\s'"`(:=])((?:/|~/)[^\s'"`):,]+))");
+    const std::optional<Worktree> worktree = worktree_of(policy.workspace);
     std::vector<std::string> found;
     for (const std::string& line : split(output, '\n')) {
         if (!contains_ci(line, "Read-only file system") && !contains_ci(line, "Permission denied") && !contains_ci(line, "EROFS") && !contains_ci(line, "EACCES") &&
@@ -522,6 +534,8 @@ std::vector<std::string> refused_paths(const std::string& output, const Policy& 
             path = expand(path, policy.home, policy.workspace);
             bool allowed = inside(path, policy.workspace) || inside(path, policy.cache) || inside(path, "/tmp") || inside(path, "/proc") || inside(path, "/dev") || inside(path, "/sys") || inside(path, "/var/tmp");
             for (const std::string& folder : policy.project.writable) allowed = allowed || inside(path, folder);
+            // A worktree's Git data belongs to the project, like the .git of a project itself.
+            if (worktree) allowed = allowed || inside(path, worktree->shared);
             if (!allowed && std::find(found.begin(), found.end(), path) == found.end()) found.push_back(path);
         }
     }

@@ -2,6 +2,7 @@
 
 #include "network.hpp"
 #include "sandbox.hpp"
+#include "sandbox_worktree.hpp"
 
 #include <algorithm>
 #include <sched.h>
@@ -107,6 +108,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     std::vector<std::string> arguments;
     sandbox::Policy policy;
     std::unique_ptr<sandbox::Placeholders> placeholders;
+    std::unique_ptr<sandbox::WorktreePlaceholder> worktree_settings;
     struct NamespaceFiles {
         int user = -1, net = -1;
         ~NamespaceFiles() { if (user >= 0) ::close(user); if (net >= 0) ::close(net); }
@@ -152,6 +154,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
             }
         }
         placeholders = std::make_unique<sandbox::Placeholders>(workspace.root());
+        worktree_settings = std::make_unique<sandbox::WorktreePlaceholder>(workspace.root());
         arguments = sandbox::arguments(policy);
         arguments.insert(arguments.begin(), sandbox_tool());
         const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
