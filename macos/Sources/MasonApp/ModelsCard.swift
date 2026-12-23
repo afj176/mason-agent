@@ -23,6 +23,7 @@ struct ModelCardView: View {
         let sizes = card.sizeView
         VStack(alignment: .leading, spacing: 20) {
             CardHead(page: page, item: item, card: card)
+            if let off = model.loaded.file(item.path)?.readerNote { ReaderNotice(note: off) }
             HStack(alignment: .bottom, spacing: 28) {
                 CardSizeInView(sizes: sizes)
                 CardButtons(page: page, item: item, card: card)
@@ -126,6 +127,25 @@ struct HubCardFacts: View {
 
 // MARK: the model
 
+/// A model that runs without its picture reader, and the newer llama.cpp that may read it.
+struct ReaderNotice: View {
+    @EnvironmentObject var model: AppModel
+    let note: String
+
+    var body: some View {
+        let newer = model.runtimeStatus.available
+        PanelNotice(title: note, warn: true) {
+            if let newer { Text(ReaderWords.out(newer)) }
+        } action: {
+            if newer != nil {
+                AccentButton(title: RuntimeCheck.updateButton) { model.installRuntime() }.disabled(model.modelBusy != nil)
+            } else if let path = model.runtimePath, !LlamaRuntime.isManaged(path) {
+                Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(LinkButtonStyle())
+            }
+        }
+    }
+}
+
 /// The state, the name that opens the list, what the model can do, and the bear.
 struct CardHead: View {
     @EnvironmentObject var model: AppModel
@@ -164,7 +184,14 @@ struct CardHead: View {
 
     var name: some View { CardName(page: page, name: card.name) }
 
-    var abilities: some View { CardAbilities(page: page, marks: AbilityMarks.of(model.fileDeclarations[item.path])) }
+    var abilities: some View { CardAbilities(page: page, marks: AbilityMarks.of(declared)) }
+
+    /// What the file declares, without images while the model runs without its reader.
+    var declared: DeclaredAbilities? {
+        var said = model.fileDeclarations[item.path]
+        if model.loaded.file(item.path)?.readerNote != nil { said?.vision = false; said?.companion = nil }
+        return said
+    }
 
     /// A model this llama.cpp can't load yet, and the way forward.
     @ViewBuilder var runtimeNeed: some View {

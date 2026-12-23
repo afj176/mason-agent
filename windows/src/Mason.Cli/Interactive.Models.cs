@@ -307,6 +307,7 @@ internal sealed partial class Interactive
                 var have = (await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None))?.Build;
                 Term.Line(Term.Paint(Term.Yellow, "  Needs a newer llama.cpp" + (have is { } b ? " · you have b" + b : "")));
                 if (!Confirm("Update llama.cpp and load " + model.Name + "?")) return false;
+                LlamaRuntime.SaveLack(host, settings.LlamaServer, model.Path);
                 if (await InstallRuntime(force: true) == null) return false;
                 settings = Library() with { EmbedGguf = false };
                 try { await ModelServing.CheckArchitecture(model, settings.LlamaServer, CancellationToken.None); }
@@ -356,6 +357,13 @@ internal sealed partial class Interactive
         }
         // run-fixes.md §3: a start that stepped down for memory runs at the smaller size and says so.
         if (live.StartNote is { } stepped) Term.Line(Term.Paint(Term.Yellow, "  " + stepped));
+        if (live.ReaderNote is { } off)
+        {
+            Term.Line(Term.Paint(Term.Yellow, "  " + off));
+            LlamaNotice? newer = null;
+            try { newer = LlamaRuntime.CachedNotice(await LlamaRuntime.CheckDaily(host, settings.LlamaServer, false, CancellationToken.None), settings.LlamaServer); } catch (OperationCanceledException) { }
+            Term.Line(Term.Paint(Term.Dim, newer != null ? $"  llama.cpp b{newer.New} is out (you have b{newer.Old}) · /models runtime" : LlamaRuntime.IsManaged(settings.LlamaServer) ? "  Mason looks for a newer llama.cpp every day." : "  https://github.com/ggml-org/llama.cpp/releases"));
+        }
         var ran = SetupOf(live);
         LaunchPreset.Save(host, model.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null, ran.ByHand);
         if (takesOver)
@@ -446,9 +454,10 @@ internal sealed partial class Interactive
         {
             var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct);
             // A build that can't use the graphics chip there is makes way for one that can.
+            int beyond = await LlamaRuntime.Beyond(host, settings.LlamaServer, ct);
             string wanted = File.Exists(settings.LlamaServer) && sample.Engine != EngineGraphics.NoBackend ? LlamaRuntime.BackendKey(settings.LlamaServer) : QuickSetup.Backend(sample);
-            var found = await LlamaRuntime.Latest(http, wanted, ct);
-            if (found == null && wanted != "cpu") { wanted = "cpu"; found = await LlamaRuntime.Latest(http, wanted, ct); }
+            var found = await LlamaRuntime.Latest(http, wanted, ct, beyond);
+            if (found == null && wanted != "cpu") { wanted = "cpu"; found = await LlamaRuntime.Latest(http, wanted, ct, beyond); }
             return (wanted, found);
         });
         if (release == null) { Term.Line(Term.Paint(Term.Red, "  No llama.cpp release for Windows was found.")); return null; }

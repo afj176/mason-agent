@@ -15,6 +15,8 @@ public sealed record ServedModel(Guid Id, LocalModel Model, AiEndpointProfile Pr
 {
     /// <summary>run-fixes.md §3: "Started at 64K: 128K did not fit in the graphics card's memory." when the start stepped down; else null.</summary>
     public string? StartNote { get; init; }
+    /// <summary>"Images are off: …" when it runs without the reader beside it; else null.</summary>
+    public string? ReaderNote { get; init; }
     public bool OnGpu { get; init; } = true;
     /// <summary>The graphics memory it took, measured while it loaded. Null when there was no reading.</summary>
     public double? MemoryGiB { get; init; }
@@ -82,7 +84,7 @@ public sealed class ModelServing : IDisposable
                 : Path.GetFileName(path).Equals("llama-server.exe", StringComparison.OrdinalIgnoreCase));
     }
 
-    public static string[] Arguments(LocalModel model, string alias, int port, bool gpu, string scriptDirectory, string manifest, ModelLaunchOptions? options=null)
+    public static string[] Arguments(LocalModel model, string alias, int port, bool gpu, string scriptDirectory, string manifest, ModelLaunchOptions? options=null, bool withReader=true)
     {
         if(!model.Launchable)throw new ArgumentException("Mason runs chat models. "+model.Support);
         options??=new(4096);options.Validate();
@@ -91,7 +93,7 @@ public sealed class ModelServing : IDisposable
         {
             using var input = File.OpenRead(model.Path); Span<byte> header = stackalloc byte[4];
             if (input.Read(header) != 4 || !header.SequenceEqual("GGUF"u8)) throw new InvalidDataException("Model is no longer a GGUF file.");
-            var companion=Projector(model.Path);
+            var companion=withReader?Projector(model.Path):null;
             var common=new List<string>{"-m", model.Path, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", alias, "-c", options.ContextTokens.ToString(), "--parallel", "1", };
             common.AddRange(options.Placed(gpu));
             if (gpu) common.AddRange(options.Cache.Arguments);
@@ -127,11 +129,17 @@ public sealed class ModelServing : IDisposable
             // run-fixes.md §3: a chat model that fails to start for memory (the failure is recorded at that size) starts
             // again at half the size, down to 32K, and says so.
             int asked = options?.ContextTokens ?? 0;
+            // A model whose reader this llama.cpp can't use still runs, without images. One found out before isn't tried again.
+            string server = RuntimePath(model, settings); string? readerOff = null;
+            var reader = ModelAdapters.UsesPython(model) ? null : Projector(model.Path);
+            string Off(bool tooNew) => ModelLoadLog.ReaderOff(tooNew, GgufHeader.TryRead(reader!) is not { } read || (read.SeesImages ?? read.HearsAudio != true));
+            if (reader != null && LlamaRuntime.Lacks(Store.Root, server).Contains(model.Path)) readerOff = Off(true);
             while (true)
             {
                 try
                 {
-                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path, replacing);
+                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path, replacing, reader != null && readerOff == null);
+                    if (readerOff != null) served = Update(served with { ReaderNote = readerOff });
                     if (options != null && options.ContextTokens < asked)
                     {
                         var note = ModelLadder.StartedNote(options.ContextTokens, asked);
@@ -139,6 +147,12 @@ public sealed class ModelServing : IDisposable
                         return Update(served with { StartNote = note });
                     }
                     return served;
+                }
+                catch (ModelReaderException e) when (readerOff == null)
+                {
+                    if (e.TooNew) LlamaRuntime.SaveLack(Store.Root, server, model.Path);
+                    readerOff = Off(e.TooNew);
+                    progress?.Invoke(readerOff);
                 }
                 catch (ModelLoadException e) when (gpu && options != null && ModelLadder.OutOfMemory(e.Message) && ModelLadder.StepDown(options.ContextTokens) is int smaller)
                 {
@@ -156,7 +170,7 @@ public sealed class ModelServing : IDisposable
         finally { if (startCancel == cancel) startCancel = null; starting = null; StateChanged?.Invoke(); }
     }
 
-    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged, ServedModel? replacing)
+    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged, ServedModel? replacing, bool withReader)
     {
         phase(ModelStartupPhase.Inspecting);
         options ??= new(); options.Validate();
@@ -200,7 +214,7 @@ public sealed class ModelServing : IDisposable
         ModelLog.Prune(Path.Combine(Store.Root, "model-servers"), ModelLog.Kept - 1);
         var folder = Path.Combine(Store.Root, "model-servers", id.ToString("N"));
         Directory.CreateDirectory(folder); var log = Path.Combine(folder, "runtime.log"); logged(log);
-        var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options);
+        var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options,withReader);
         // GGUF models run inside Mason unless the setting is off or this build cannot be embedded now.
         string? processReason = null;
         bool embed = !python && settings.EmbedGguf;
@@ -232,6 +246,9 @@ public sealed class ModelServing : IDisposable
             var status = ReadStatus(Path.Combine(folder, "manifest.json"));
             if (status != null) progress?.Invoke(status);
             var tail = Tail(log);
+            // A server of its own is stopped as soon as it says so; one inside Mason can't be, so it ends by itself.
+            if (withReader && (owner.IsRunning ? !owner.Embedded && ModelLoadLog.UnknownReader(tail) : ModelLoadLog.ReaderFailed(tail)))
+                throw new ModelReaderException(ModelLoadLog.UnknownReader(tail), ModelLoadLog.ReaderOff(ModelLoadLog.UnknownReader(tail), true));
             if (!owner.IsRunning) return (status == null ? "" : status + " ") + ModelLoadLog.Plain(tail, before.Free / 1024);
             if (current == ModelStartupPhase.Loading && ModelLoadLog.Percent(tail) is { } percent && starting?.Percent != percent) Stage(model, current, percent);
             return null;
@@ -253,13 +270,14 @@ public sealed class ModelServing : IDisposable
             double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
             if (!string.IsNullOrEmpty(before.Device))
                 FitHistory.Open(Store.Root, model, runtime, before.Device, gpu ? options.Cache : new())?.Save(recordContext, memory);
-            Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", memory);
+            Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", withReader || Projector(model.Path) == null ? memory : null); // what it took without its reader isn't what it takes
             Mason.Code.ModelRecords.SaveLaunch(Store.Root, profileId, model.Path);
             await declaring;
             return Update(served with { MemoryGiB = memory });
         }
         catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();string slow=$"Loading took longer than {ModelLadder.LoadLimit(model.Bytes).TotalMinutes:0} minutes. Try a smaller model or a shorter context.";Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
         catch (OperationCanceledException) { owner.Dispose(); throw; }
+        catch (ModelReaderException) { owner.Dispose(); throw; }   // it starts again without the reader
         catch (ModelLoadException e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
         catch (Exception e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
     }

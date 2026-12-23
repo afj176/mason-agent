@@ -229,6 +229,36 @@ internal static class UpdatesModelsChecks
               await Resolve(nightly.Replace(sha, new string('z', 64))) == null && await Resolve(nightly.Replace("github.com", "example.com")) == null,
             "llama.cpp: reject changed pointers, wrong tags, drafts, invalid hashes and foreign assets");
 
+        // A build that is too old for a model here: past the stable release when that is no newer.
+        var numbered = JsonSerializer.Serialize(new object[] {
+            new { tag_name = "b13002", prerelease = true, draft = false, assets = new[] { Asset("b13002", "llama-b13002-bin-win-vulkan-x64.zip") } },
+            new { tag_name = "b13001", prerelease = true, draft = false, assets = new[] { Asset("b13001", "llama-b13001-bin-win-cpu-x64.zip") } } });
+        int listed = 0;
+        async Task<string?> Past(int beyond)
+        {
+            using var client = new HttpClient(new Fake((request, _) => request.RequestUri!.AbsoluteUri switch
+            {
+                api + "/latest" => Status(200, stable),
+                pointer => Bytes("b12977\n"u8.ToArray()),
+                api + "/tags/b12977" => Status(200, nightly),
+                api + "?per_page=10" => Status(200, listed++ >= 0 ? numbered : ""),
+                _ => throw new Exception("Unexpected llama.cpp URL")
+            }));
+            return (await LlamaRuntime.Latest(client, "cpu", CancellationToken.None, beyond))?.Tag;
+        }
+        check(await Past(0) == "b12977" && await Past(12900) == "b12977" && listed == 0, "llama.cpp: the stable release is offered while it is newer than the build that is too old");
+        check(await Past(12977) == "b13001" && await Past(13001) == "b12977" && listed == 2, "llama.cpp: else the newest numbered build with this backend's files, and never an older one as newer");
+        var lackRoot = Path.Combine(Path.GetTempPath(), "mason-lacks-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(lackRoot);
+        try
+        {
+            var server = Path.Combine(lackRoot, "llama-server.exe"); File.WriteAllText(server, "one");
+            LlamaRuntime.SaveLack(lackRoot, server, @"D:\m\a.gguf"); LlamaRuntime.SaveLack(lackRoot, server, @"D:\m\b.gguf"); LlamaRuntime.SaveLack(lackRoot, server, @"d:\M\A.gguf");
+            bool kept = LlamaRuntime.Lacks(lackRoot, server) is { Count: 2 } lacks && lacks.Contains(@"D:\m\A.gguf") && LlamaRuntime.LoadCheck(lackRoot).Checked == null;
+            File.SetLastWriteTimeUtc(server, DateTime.UtcNow.AddHours(1));
+            check(kept && LlamaRuntime.Lacks(lackRoot, server).Count == 0 && LlamaRuntime.Lacks(lackRoot, "").Count == 0, "llama.cpp: what a build is too old for is remembered until that build is replaced");
+        }
+        finally { Directory.Delete(lackRoot, true); }
+
         var managed = Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", "llama-server.exe");
         var own = @"C:\tools\llama\llama-server.exe";
         var cache = new LlamaRuntimeCheck(DateTimeOffset.UtcNow, 8980, "b8980", "https://github.com/ggml-org/llama.cpp/releases/tag/b8980", "cpu");
@@ -268,6 +298,15 @@ internal static class UpdatesModelsChecks
             "Load failure: out of GPU memory reads with the sizes");
         check(ModelLoadLog.Plain("srv  load_model: failed to open GGUF file 'x.gguf'\n") == "llama.cpp stopped while loading: srv  load_model: failed to open GGUF file 'x.gguf'" &&
               ModelLoadLog.Plain("") == "llama.cpp stopped while loading before it wrote anything", "Load failure: otherwise the line llama.cpp stopped on");
+        const string readerLog = "0.10.447.405 E mtmd_init_from_file: error: load_hparams: unknown projector type: muse-glimmer-1.5\n0.10.447.416 E srv    load_model: failed to load multimodal model, 'mmproj.gguf'\n0.10.449.069 E srv  server_run_i: exiting due to model loading error";
+        check(ModelLoadLog.UnknownReader(readerLog) && ModelLoadLog.ReaderFailed(readerLog) && !ModelLoadLog.UnknownReader(refused) && !ModelLoadLog.ReaderFailed(refused) && !ModelLoadLog.ReaderFailed(memory) &&
+              ModelLoadLog.ReaderFailed("srv load_model: failed to load multimodal model, 'x'") && !ModelLoadLog.ReaderFailed(memory + "\nsrv load_model: failed to load multimodal model, 'x'"),
+            "Load failure: a reader that can't be used is told from a model that can't, and from too little memory");
+        check(ModelLoadLog.ReaderOff(true, true) == "Images are off: this llama.cpp can’t read them for this model yet." && ModelLoadLog.ReaderOff(false, true) == "Images are off: the image reader beside this model didn’t load." &&
+              ModelLoadLog.ReaderOff(true, false) == "Sound is off: this llama.cpp can’t read it for this model yet.", "A model running without its reader says what is off and why");
+        var claims = new Mason.Code.ModelDeclaration { ToolCalls = true, Vision = true, PipelineTag = "image-text-to-text" };
+        check(ModelsCard.ReadsImages(claims, false) == true && ModelsCard.ReadsImages(ModelsCard.WithoutReader(claims), false) == false && ModelsCard.WithoutReader(claims)!.ToolCalls == true,
+            "A model running without its reader doesn't claim to read images, whatever its file says");
         check(ModelLoadLog.Percent("llama_model_load: loading tensors 12%\nllama_model_load: loading tensors 62%\n") == 62 && ModelLoadLog.Percent("main: server is listening") == null,
             "Loading %: the newest percent from the log, none when the build prints none");
     }

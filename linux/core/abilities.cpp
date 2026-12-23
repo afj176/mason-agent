@@ -1,4 +1,5 @@
 #include "abilities.hpp"
+#include "models.hpp"
 #include "model_sizes.hpp"
 #include "computer.hpp"
 #include "model_memory.hpp"
@@ -651,13 +652,28 @@ DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
     return declared;
 }
 
+namespace {
+/// The engine in use can't read images for this model: it runs without its companion file.
+bool engine_lacks(const LocalModel& model, const fs::path& home) {
+    const std::vector<std::string> any = llama::load_check(home).lacks;
+    if (std::find(any.begin(), any.end(), model.path) == any.end()) return false;
+    const std::vector<std::string> now = llama::lacks(home, llama::find());
+    return std::find(now.begin(), now.end(), model.path) != now.end();
+}
+}  // namespace
+
 DeclaredAbilities known(const LocalModel& model, const fs::path& home) {
     DeclaredAbilities files = from_files(model, home);
+    const bool lacks = files.companion && engine_lacks(model, home);
+    if (lacks) files.companion = false, files.vision = false;
     // llama.cpp's answer when the model last ran confirms the files, and replaces their reading where they differ.
     if (std::optional<DeclaredAbilities> server = remembered(key_of_file(model.path), home)) {
         if (!server->tool_calls) server->tool_calls = files.tool_calls;
         // An empty list of levels is not "doesn't think" (Gemma 4 thinks and has none): the file's word stands.
         server->reasons = server->reasons || (!server->has_levels() && files.reasons);
+        // "No images" from a start without the companion file says nothing about a start with it.
+        if (lacks) server->vision = false;
+        else if (files.companion && !server->vision.value_or(false)) server->vision.reset();
         server->companion = files.companion;
         server->pipeline_tag = files.pipeline_tag;
         server->card_tags = files.card_tags;

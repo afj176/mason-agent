@@ -3897,6 +3897,7 @@ private:
             if (llama::managed(runtime)) {
                 term::line(paint(term::yellow, "  Needs a newer llama.cpp · you have b" + std::to_string(llama::build_of(runtime))) + paint(term::dim, std::string("  (") + error.what() + ")"));
                 if (!confirm("Update llama.cpp and load " + model.name + "?")) return false;
+                llama::save_lack(data_home(), runtime, model.path);
                 if (install_runtime(true).empty()) return false;
                 return start(model, context, cpu_only, plan, alongside);
             }
@@ -3932,6 +3933,12 @@ private:
         }
         // Started at a smaller size than asked (docs/design/run-fixes.md §3).
         if (!server->note.empty()) term::line(paint(term::yellow, "  " + server->note));
+        if (!server->reader_note.empty()) {
+            term::line(paint(term::yellow, "  " + server->reader_note));
+            const auto newer = llama::update_for(runtime, busy<llama::CheckState>("Looking for a newer llama.cpp", [](const auto&, const CancelToken& stop) { return llama::check(data_home(), false, std::time(nullptr), nullptr, stop); }));
+            term::line(paint(term::dim, newer ? "  llama.cpp " + newer->tag + " is out (you have b" + std::to_string(llama::build_of(runtime)) + ") · /models runtime"
+                                        : llama::managed(runtime) ? "  Mason looks for a newer llama.cpp every day." : "  https://github.com/ggml-org/llama.cpp/releases"));
+        }
         return true;
     }
 
@@ -3974,7 +3981,9 @@ private:
         }
         // A build that can't use the graphics chip here makes way for one that can.
         const bool vulkan = busy<bool>("Looking for a graphics chip", [](const auto&, const CancelToken&) { return recent_memory(std::chrono::seconds(60)).engine == MemoryReading::Engine::NoBackend; });
-        const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [vulkan](const auto&, const CancelToken& cancel) { return llama::latest(cancel, vulkan); });
+        const int beyond = llama::beyond(data_home(), llama::find());
+        const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [vulkan, beyond](const auto&, const CancelToken& cancel) { return llama::latest(cancel, vulkan, beyond); });
+        if (!vulkan) llama::require_newer(release, beyond);
         term::line("  llama.cpp " + release.tag + " · " + release.asset + " · " + byte_text(release.size));
         term::line(paint(term::dim, "  From the official ggml-org release on GitHub" + std::string(release.sha256.empty() ? "" : ", checked against the published file") + ", installed under " + llama::managed_folder().string()));
         if (!confirm("Download and install it?")) return "";

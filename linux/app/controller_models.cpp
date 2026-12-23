@@ -258,8 +258,10 @@ std::string Controller::install_engine(const llama::Release& release, const std:
 
 void Controller::update_runtime(bool vulkan) {
     const std::optional<llama::Release> known = vulkan ? std::nullopt : runtime_update;
-    run_task(engine_task_, "Finding the current llama.cpp release…", [this, known, vulkan](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        const llama::Release release = known ? *known : llama::latest(cancel, vulkan);
+    run_task(engine_task_, "Finding the current llama.cpp release…", [this, known, vulkan, current = runtime_path](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        const int beyond = llama::beyond(data_home(), current);
+        const llama::Release release = known ? *known : llama::latest(cancel, vulkan, beyond);
+        if (!vulkan) llama::require_newer(release, beyond);
         const std::string path = install_engine(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(path));
         return [this, release, path, library, vulkan] {
@@ -330,8 +332,12 @@ void Controller::update_runtime_and_load(const std::string& path) {
     const auto found = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& m) { return m.path == path; });
     if (found == local_models.end()) return;
     const LocalModel model = *found;
-    run_task(engine_task_, "Updating llama.cpp for " + model_card::display_name(model) + "…", [this, model](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        const llama::Release release = llama::latest(cancel);
+    run_task(engine_task_, "Updating llama.cpp for " + model_card::display_name(model) + "…", [this, model, current = runtime_path](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        // The stable release may be no newer than the build that is too old for it.
+        llama::save_lack(data_home(), current, model.path);
+        const int beyond = llama::beyond(data_home(), current);
+        const llama::Release release = llama::latest(cancel, false, beyond);
+        llama::require_newer(release, beyond);
         const std::string server = install_engine(release, progress, cancel);
         auto library = std::make_shared<const llama::Library>(llama::read_library(server));
         return [this, model, server, library, release] {

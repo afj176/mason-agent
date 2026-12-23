@@ -2239,6 +2239,7 @@ final class CLI: ModelSelection {
             case .needsRuntime(let text):
                 Term.line(Term.paint(Term.yellow, "  \(model.name): \(text)"))
                 Term.line(Term.paint(Term.dim, "  \(RuntimeGate.updateAndLoad): install the newest llama.cpp, then start it."))
+                RuntimeCheck.saveLack(model.path, runtime: found)
                 guard let installed = try await installRuntime(force: true) else { return false }
                 runtime = installed
                 if case .selectable = RuntimeGate.check(model, runtime: installed) {} else {
@@ -2283,6 +2284,15 @@ final class CLI: ModelSelection {
             Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + (takesOver ? "this session now uses \(model.name)" : "loaded beside \(endpointName) · /model switches to it"))
             // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
             if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }
+            if let off = started.readerNote {
+                Term.line(Term.paint(Term.yellow, "  " + off))
+                let checked = try await busy("Looking for a newer llama.cpp") { _ in await RuntimeCheck.refresh() }
+                if let newer = RuntimeCheck.notice(checked, runtime: runtime) {
+                    Term.line(Term.paint(Term.dim, "  " + RuntimeCheck.cliLine(newer, current: LlamaRuntime.build(at: runtime) ?? "an older build")))
+                } else {
+                    Term.line(Term.paint(Term.dim, LlamaRuntime.isManaged(runtime) ? "  Mason looks for a newer llama.cpp every day." : "  " + LlamaRuntime.releasesPage.absoluteString))
+                }
+            }
             return true
         case .failure(let error):
             endStage(stageLine(stage.value, frame: frame, seconds: seconds, failed: true, finished: true))
@@ -2298,7 +2308,9 @@ final class CLI: ModelSelection {
 
     func installRuntime(force: Bool) async throws -> String? {
         if !force, let existing = LlamaRuntime.find() { return existing }
+        let beyond = RuntimeCheck.beyond(runtime: LlamaRuntime.find())
         let release = try await busy("Finding the current llama.cpp release") { _ in try await RuntimeCheck.checkNow() }
+        try LlamaRuntime.requireNewer(release, than: beyond)
         if let path = LlamaRuntime.installed(for: release) {
             Term.line("  llama.cpp is up to date.")
             return path

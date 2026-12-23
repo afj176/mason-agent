@@ -621,8 +621,10 @@ void ModelsPage::refresh_card() {
     const std::string name = model_card::display_name(*model);
     const std::optional<model_card::Settings> running = server ? std::optional(Controller::settings_of(*server)) : std::nullopt;
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), c.home());
-    const model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, room.memory); }, running, loading, room,
+    model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, room.memory); }, running, loading, room,
                                                    record ? &*record : nullptr, !model->transformers);
+
+    if (!card.notice && server && !server->reader_note.empty()) card.notice = model_card::reader_notice(server->reader_note, c.runtime_update ? c.runtime_update->tag : "", llama::managed(c.runtime_path));
 
     // What it needs exactly, worked out behind the card: the sizes on show first, then the rest.
     if (!loading && !open) {
@@ -646,7 +648,9 @@ void ModelsPage::refresh_card() {
     details_.set_visible(true);
     size_block_.set_visible(true);
 
-    const std::vector<model_card::Can> can = model_card::can_do(open ? open->header->declared : c.declared(*model));
+    DeclaredAbilities abilities = open ? open->header->declared : c.declared(*model);
+    if (server && !server->reader_note.empty()) abilities.companion = false, abilities.vision = false;  // it runs without its reader
+    const std::vector<model_card::Can> can = model_card::can_do(abilities);
     std::string can_print;
     for (const model_card::Can& item : can) can_print += item.text + "|";
     if (can_print != can_shown_) {

@@ -2186,10 +2186,14 @@ void Controller::measure_needs(const LocalModel& model, const MemoryReading& whe
 }
 
 const DeclaredAbilities& Controller::declared(const LocalModel& model) const {
-    // What a server declares is written down once it has loaded (model-declared.json): everything is read again then.
+    // What a server declares is written down once it has loaded (model-declared.json), and what the engine is too old
+    // for in runtime-check.json: everything is read again then, and with another engine.
     std::error_code failure;
-    const auto written = fs::last_write_time(home() / "model-declared.json", failure);
-    const long long stamp = failure ? 0 : static_cast<long long>(written.time_since_epoch().count());
+    long long stamp = static_cast<long long>(std::hash<std::string>{}(runtime_path) >> 2);
+    for (const char* file : {"model-declared.json", "runtime-check.json"}) {
+        const auto written = fs::last_write_time(home() / file, failure);
+        stamp = static_cast<long long>(static_cast<unsigned long long>(stamp) * 31 + (failure ? 0 : static_cast<unsigned long long>(written.time_since_epoch().count())));
+    }
     if (stamp != declared_stamp_) {
         declared_stamp_ = stamp;
         declared_.clear();
@@ -2575,6 +2579,11 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
             if (in_use) model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
             if (!started->note.empty()) notice.emit(started->note);
+            // Without its picture reader: a newer llama.cpp is looked for now, past the stable release.
+            if (!started->reader_note.empty()) {
+                notice.emit(started->reader_note);
+                check_runtime();
+            }
             // Asked for before the load: the coding test.
             if (test_after_load_ == model.path) {
                 test_after_load_.clear();

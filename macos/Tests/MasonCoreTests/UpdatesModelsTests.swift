@@ -266,6 +266,106 @@ final class UpdatesModelsTests: XCTestCase {
         }
     }
 
+    /// A build that is too old for a model here: past the stable release, when that is no newer.
+    func testABuildTooOldForAModelLooksPastTheStableRelease() async throws {
+        let suffix = "bin-macos-arm64.tar.gz", api = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
+        func build(_ tag: String, prerelease: Bool = true, files: Bool = true) -> String {
+            let name = "llama-\(tag)-\(suffix)"
+            let asset = #"{"name":"\#(name)","size":9,"browser_download_url":"https://github.com/ggml-org/llama.cpp/releases/download/\#(tag)/\#(name)","digest":"sha256:\#(Self.sha)"}"#
+            return #"{"tag_name":"\#(tag)","prerelease":\#(prerelease),"assets":[\#(files ? asset : "")]}"#
+        }
+        let replies = ["\(api)/latest": build("b12977", prerelease: false), "\(api)?per_page=10": "[" + build("b13002", files: false) + "," + build("b13001") + "]"]
+        func latest(_ beyond: Int) async throws -> String {
+            try await LlamaRuntime.latest(suffix: suffix, beyond: beyond) { Data(try XCTUnwrap(replies[$0.url!.absoluteString]).utf8) }.tag
+        }
+        for (beyond, tag) in [(0, "b12977"), (12900, "b12977"), (12977, "b13001"), (13001, "b12977")] {
+            let found = try await latest(beyond)
+            XCTAssertEqual(found, tag, "beyond \(beyond)")
+        }
+        XCTAssertThrowsError(try LlamaRuntime.requireNewer(.init(tag: "b12977", asset: "a", url: LlamaRuntime.releasesPage, size: 1, sha256: nil), than: 13001))
+    }
+
+    func testWhatABuildIsTooOldForIsRememberedUntilItIsReplaced() throws {
+        let runtime = folder.appendingPathComponent("llama-server")
+        try Data("x".utf8).write(to: runtime)
+        var cache = RuntimeCheck.Cache(); cache.checkedAt = Date()
+        RuntimeCheck.save(cache, home: folder)
+        RuntimeCheck.saveLack("/m/a.gguf", home: folder, runtime: runtime.path)
+        RuntimeCheck.saveLack("/m/b.gguf", home: folder, runtime: runtime.path)
+        XCTAssertNil(RuntimeCheck.load(home: folder).checkedAt, "asked again at once")
+        XCTAssertEqual(RuntimeCheck.lacks(home: folder, runtime: runtime.path), ["/m/a.gguf", "/m/b.gguf"])
+        XCTAssertEqual(RuntimeCheck.lacks(home: folder, runtime: "/other/llama-server"), [])
+        XCTAssertEqual(RuntimeCheck.beyond(home: folder, runtime: runtime.path), 0, "only Mason's own build")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(3600)], ofItemAtPath: runtime.path)
+        XCTAssertEqual(RuntimeCheck.lacks(home: folder, runtime: runtime.path), [])
+    }
+
+    func testAModelStartsWithoutAReaderItsEngineCannotUse() async throws {
+        #if os(macOS)
+        let python = "/usr/bin/python3"
+        #else
+        let python = "/usr/bin/env python3"
+        #endif
+        // A stand-in llama-server: with --mmproj it says what llama.cpp says and hangs or stops; without, it answers.
+        let server = folder.appendingPathComponent("engine/llama-server"), mode = folder.appendingPathComponent("mode"), seen = folder.appendingPathComponent("args")
+        try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("""
+        #!\(python)
+        import sys, time, json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        args = sys.argv[1:]
+        open("\(seen.path)", "a").write(" ".join(args) + "\\n")
+        mode = open("\(mode.path)").read()
+        if "--mmproj" in args and mode != "ok":
+            if mode == "new":
+                print("E mtmd: error: load_hparams: unknown projector type: muse-glimmer-1.5", flush=True); time.sleep(60)
+            print("E srv load_model: failed to load multimodal model, 'x'\\nE srv: exiting due to model loading error", flush=True); sys.exit(1)
+        port, alias = int(args[args.index("--port") + 1]), args[args.index("--alias") + 1]
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def send(self, value):
+                body = json.dumps(value).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            def do_GET(self): self.send({"data": [{"id": alias}]} if self.path == "/v1/models" else {"status": "ok"})
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+        HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+        """.utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
+        let weights = folder.appendingPathComponent("seer/Seer-7B-Q4_K_M.gguf"), reader = folder.appendingPathComponent("seer/mmproj-Seer-7B-F16.gguf")
+        try FileManager.default.createDirectory(at: weights.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try (GgufHeader(entries: [("general.architecture", .text("llama")), ("tokenizer.chat_template", .text("{{ messages }}"))]).file() + Data(count: 1_100_000)).write(to: weights)
+        try GgufHeader(entries: [("general.architecture", .text("clip"))]).file().write(to: reader)
+        let model = try XCTUnwrap(ModelLibrary.scan([(name: "Test", url: weights.deletingLastPathComponent())]).first { $0.path.hasSuffix("Q4_K_M.gguf") })
+        XCTAssertEqual(model.role, .vision)
+        func start(_ how: String) async throws -> (note: String?, tries: Int) {
+            try how.write(to: mode, atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: seen)
+            let started = try await ModelServer.start(model, runtime: server.path, context: 4096, progress: { _ in })
+            defer { started.stop() }
+            return (started.readerNote, try String(contentsOf: seen, encoding: .utf8).split(separator: "\n").count)
+        }
+        let record = RuntimeCheck.file(DataHome.url), kept = try? Data(contentsOf: record)
+        defer { if let kept { try? kept.write(to: record) } else { try? FileManager.default.removeItem(at: record) } }
+        let began = Date()
+        var result = try await start("new")
+        XCTAssertEqual(result.note, "Images are off: this llama.cpp can't read them for this model yet.")
+        XCTAssertEqual(result.tries, 2)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 30, "stopped as soon as it said so")
+        XCTAssertEqual(RuntimeCheck.lacks(runtime: server.path), [model.path])
+        result = try await start("new")
+        XCTAssertEqual(result.tries, 1, "not tried again on this engine")
+        try? FileManager.default.removeItem(at: record)
+        result = try await start("broken")
+        XCTAssertEqual(result.note, "Images are off: the image reader beside this model didn't load.")
+        XCTAssertEqual(RuntimeCheck.lacks(runtime: server.path), [])
+        result = try await start("ok")
+        XCTAssertNil(result.note)
+        XCTAssertFalse(ReaderWords.failed(in: "failed to allocate buffer\nfailed to load multimodal model, 'x'"))
+        XCTAssertEqual(ReaderWords.off(tooNew: true, sees: false), "Sound is off: this llama.cpp can't read it for this model yet.")
+    }
+
     func testTheRuntimeNoticeIsOnlyForAKnownManagedBuild() {
         let managed = LlamaRuntime.managedFolder.appendingPathComponent("b7102/build/bin/llama-server").path
         var cache = RuntimeCheck.Cache()

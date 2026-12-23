@@ -305,7 +305,18 @@ public sealed partial class MainWindow
 
         card.Children.Add(Txt(hub != null ? ModelsCard.NotDownloaded : ModelsCard.Remembers(name), 12, Ink.Muted));
         if (modelNote is { } note && note.Path.Equals(m.Path, StringComparison.OrdinalIgnoreCase)) { var said = Wrapped(note.Text, 12, Ink.Warn); said.IsTextSelectionEnabled = true; card.Children.Add(said); }
+        if (live?.ReaderNote is { } off) card.Children.Add(ReaderLine(off));
         return Panel(card, new Thickness(24, 20, 24, 20));
+    }
+    /// <summary>"Images are off: …", with the newer engine that may read them when there is one.</summary>
+    Border ReaderLine(string note)
+    {
+        var newer = llamaNotice; bool own = !LlamaRuntime.IsManaged(librarySettings.LlamaServer);
+        var words = Wrapped(note + (newer != null ? $" llama.cpp b{newer.New} is out." : ""), 13, Ink.Text);
+        var button = newer != null ? Act("Update llama.cpp", () => _ = InstallLatestLlama(true), height: 30)
+            : own ? Act("Release page", () => _ = Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/ggml-org/llama.cpp/releases")), height: 30) : null;
+        if (button != null) button.IsEnabled = engineWork == null && modelLoad == null;
+        return TintBox(button == null ? words : Columns("* auto", 16, words, button), Ink.Warn, new Thickness(16, 10, 16, 10), 10, note);
     }
     /// <summary>The engine can't use the graphics chip that is there: what is wrong, and the button that fixes it.</summary>
     Border EngineProblem(EngineNotice notice)
@@ -364,7 +375,7 @@ public sealed partial class MainWindow
         var can = Across(16); can.Margin = new Thickness(0, 5, 0, 0);
         if (m.Launchable && Described(m) is { } about)
         {
-            foreach (var (yes, text) in ModelsCard.Abilities(about.Merged, about.Specialty, ProfileOf(m)?.ReaderSees == true))
+            foreach (var (yes, text) in ModelsCard.Abilities(ReaderOff(m) ? ModelsCard.WithoutReader(about.Merged) : about.Merged, about.Specialty, ProfileOf(m)?.ReaderSees == true && !ReaderOff(m)))
                 can.Children.Add(Across(6, Sign(yes ? "" : "", yes ? 12 : 10, yes ? Ink.Good : Ink.Warn), Txt(text, 13, Ink.Muted)));
             if (ReadsImages(m) == false && ListedFiles().Any(x => ReadsImages(x) == true)) { var link = Link("Show ones that can", () => { }, 13); link.Click += (_, _) => OpenPicker(pick, imagesOnly: true); can.Children.Add(link); }
         }

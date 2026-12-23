@@ -127,7 +127,11 @@ public sealed partial class MainWindow
     void StopMeasuring() { measure?.Cancel(); measure = null; measuring = null; }
     (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)? Described(LocalModel m) => HubOf(m) is { } hub ? hub.About : declarations.TryGetValue(m.Path, out var about) ? about : null;
     ModelRecord? RecordOf(LocalModel m) => modelRecords.GetValueOrDefault(ModelAbilities.KeyFor(m));
-    bool? ReadsImages(LocalModel m) => ModelsCard.ReadsImages(Described(m)?.Merged, (HubOf(m)?.Profile ?? memoryProfiles.GetValueOrDefault(m.Path))?.ReaderSees == true);
+    bool? ReadsImages(LocalModel m) => ReaderOff(m) ? false : ModelsCard.ReadsImages(Described(m)?.Merged, (HubOf(m)?.Profile ?? memoryProfiles.GetValueOrDefault(m.Path))?.ReaderSees == true);
+    /// <summary>The models the engine in use is too old for, wholly or for their images (runtime-check.json).</summary>
+    IReadOnlySet<string> engineLacks = new HashSet<string>();
+    /// <summary>The reader beside this model isn't used: it runs without it, or did the last time on this engine.</summary>
+    bool ReaderOff(LocalModel m) => LoadedModel(m)?.ReaderNote != null || engineLacks.Contains(m.Path);
     /// <summary>The files a model list shows: everything but the image readers, which belong to the model beside them.</summary>
     LocalModel[] ListedFiles() => libraryFiles.Where(m => m.Role != AgentRole.Projector).OrderBy(ModelsPage.Name, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Bytes).ToArray();
     /// <summary>Why a listed file can't be loaded now, in plain words; null when it can.</summary>
@@ -360,7 +364,7 @@ public sealed partial class MainWindow
         if (CantRun(m) is { } reason)
         {
             // A build Mason manages is updated first, and then the same load goes ahead.
-            if (m.Launchable && ModelPickState(m).Kind == ModelPickKind.NeedsRuntime && await InstallLatestLlama(false) && CantRun(m) is not { }) return await LoadModel(m, chosen, alongside);
+            if (m.Launchable && ModelPickState(m).Kind == ModelPickKind.NeedsRuntime && await UpdateFor(m) && CantRun(m) is not { }) return await LoadModel(m, chosen, alongside);
             if (CantRun(m) is { } still && !(m.Launchable && ModelPickState(m).Kind == ModelPickKind.NeedsRuntime)) await Notice("Model", still.Length > 0 ? still : reason);
             return null;
         }
@@ -395,6 +399,7 @@ public sealed partial class MainWindow
             if (takesOver) modelInUse.Use(served.Profile.Id);
             if (served.Profile.Checks.LastOrDefault() is { } check && check.State != "Passed") modelNote = (m.Path, "It loaded, but its test reply needs attention: " + check.Detail);
             else if (served.StartNote is { } smaller) modelNote = (m.Path, smaller);
+            if (served.ReaderNote != null) _ = RefreshLlamaNotice(false);
             return served;
         }
         catch (OperationCanceledException) { return null; }

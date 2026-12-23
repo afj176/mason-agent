@@ -102,9 +102,11 @@ void ModelsPage::fill_notice(Gtk::Box& box, const model_card::Notice& notice) {
     words->append(*line);
     box.append(*words);
     if (!notice.button.empty()) {
-        box.append(*button(notice.button, [this, vulkan = notice.fix == model_card::Notice::Fix::GetVulkan] {
-            soon([this, vulkan] {
-                if (vulkan) controller_.get_vulkan_engine();
+        box.append(*button(notice.button, [this, fix = notice.fix] {
+            soon([this, fix] {
+                if (fix == model_card::Notice::Fix::GetVulkan) controller_.get_vulkan_engine();
+                else if (fix == model_card::Notice::Fix::UpdateEngine) controller_.update_runtime();
+                else if (fix == model_card::Notice::Fix::OpenReleases) updates::open("https://github.com/ggml-org/llama.cpp/releases");
                 else controller_.check_engine();
             });
         }, true));
@@ -118,7 +120,11 @@ void ModelsPage::update_notice(Gtk::Box& box, const model_card::Notice& notice) 
     for (Gtk::Widget* child = box.get_first_child(); child; child = child->get_next_sibling()) {
         if (auto* fix = dynamic_cast<Gtk::Button*>(child)) fix->set_sensitive(busy.empty());
         auto* line = child->get_last_child();
-        if (line && line->get_name() == "notice-line") say(static_cast<Gtk::Label&>(*line), busy.empty() ? notice.text : busy);
+        if (line && line->get_name() == "notice-line") {
+            const std::string& text = busy.empty() ? notice.text : busy;
+            say(static_cast<Gtk::Label&>(*line), text);
+            line->set_visible(!text.empty());
+        }
     }
 }
 

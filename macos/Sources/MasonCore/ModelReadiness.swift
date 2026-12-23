@@ -248,8 +248,7 @@ public enum ModelReadiness {
     /// not enough memory (with what it needs and what is free when known), or llama.cpp's last line.
     public static func failure(log: String, managed: Bool, neededBytes: Int64?, freeBytes: Int64?) -> Error {
         if let architecture = RuntimeGate.unknownArchitecture(in: log) { return RuntimeTooOld(architecture: architecture, managed: managed) }
-        let lower = log.lowercased()
-        if ["out of memory", "failed to allocate", "insufficient memory", "outofmemory", "unable to allocate", "cudamalloc failed", "not enough memory"].contains(where: lower.contains) {
+        if outOfMemory(log) {
             if let neededBytes, let freeBytes, neededBytes > 0, freeBytes > 0 {
                 return MasonError("Not enough memory: needs \(gigabytes(neededBytes)) GB, \(gigabytes(freeBytes)) GB free")
             }
@@ -257,6 +256,11 @@ public enum ModelReadiness {
         }
         let last = log.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty } ?? "no output"
         return MasonError("llama.cpp stopped while loading: \(last.count > 200 ? String(last.prefix(199)) + "…" : last)")
+    }
+
+    static func outOfMemory(_ log: String) -> Bool {
+        let lower = log.lowercased()
+        return ["out of memory", "failed to allocate", "insufficient memory", "outofmemory", "unable to allocate", "cudamalloc failed", "not enough memory"].contains(where: lower.contains)
     }
 
     static func gigabytes(_ bytes: Int64) -> Int { max(1, Int((Double(bytes) / 1_073_741_824).rounded())) }

@@ -616,7 +616,8 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
     return best;
 }
 
-Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
+namespace {
+Release resolve_stable(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
     const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
     const json stable = json::parse(fetch(api + "latest", 0), nullptr, false);
     if (!stable.is_object() || stable.value("draft", false) || stable.value("prerelease", false))
@@ -638,8 +639,28 @@ Release resolve_release(const std::string& suffix, const std::function<std::stri
     if (auto result = build_release(build, suffix, tag)) return *result;
     throw Error("llama.cpp " + version + " points to " + tag + ", but it has no verified " + suffix + " download.");
 }
+}  // namespace
 
-Release latest(const CancelToken& cancel, bool vulkan) {
+Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch, int beyond) {
+    Release stable = resolve_stable(suffix, fetch);
+    if (beyond <= 0 || stable.build() > beyond) return stable;
+    const json releases = json::parse(fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", 0), nullptr, false);
+    if (!releases.is_array()) return stable;
+    std::optional<Release> newest;
+    for (const auto& release : releases) {
+        // The newest one may still be uploading its files, so only those with this computer's count.
+        const std::string tag = release.is_object() ? release.value("tag_name", "") : "";
+        const auto found = tag.empty() ? std::nullopt : build_release(release, suffix, tag);
+        if (found && (!newest || found->build() > newest->build())) newest = found;
+    }
+    return newest && newest->build() > beyond ? *newest : stable;
+}
+
+void require_newer(const Release& release, int beyond) {
+    if (beyond > 0 && release.build() <= beyond) throw Error("You have b" + std::to_string(beyond) + ", the newest llama.cpp there is. Mason looks for a newer one every day.");
+}
+
+Release latest(const CancelToken& cancel, bool vulkan, int beyond) {
     return resolve_release(asset_suffix(vulkan), [&](const std::string& url, int64_t size) {
         if (size == 0) {
             const HttpResponse response = http_get(url, {"Accept: application/vnd.github+json"}, 30, cancel);
@@ -654,7 +675,7 @@ Release latest(const CancelToken& cancel, bool vulkan) {
         } cleanup{file};
         http_download(url, file, size, {"github.com", "githubusercontent.com"}, nullptr, cancel);
         return read_file(file);
-    });
+    }, beyond);
 }
 
 namespace {
@@ -775,6 +796,24 @@ std::optional<bool> loads(const Library& library, const std::string& architectur
 
 namespace {
 fs::path check_path(const fs::path& home) { return home / "runtime-check.json"; }
+/// A build as it is now: its path and the time of the file it leads to.
+std::string stamp(const std::string& runtime) {
+    std::error_code failure;
+    const auto changed = fs::last_write_time(runtime, failure);
+    return runtime + "|" + std::to_string(failure ? 0 : changed.time_since_epoch().count());
+}
+void write_check(const fs::path& home, const CheckState& state) {
+    try {
+        json value = {{"checkedAt", state.checked_at}};
+        if (state.latest) {
+            value["latest"] = {{"tag", state.latest->tag}, {"asset", state.latest->asset}, {"url", state.latest->url}, {"sha256", state.latest->sha256}, {"size", state.latest->size}, {"page", state.latest->page}};
+        }
+        if (!state.lacks.empty()) value["lacks"] = state.lacks, value["lacksIn"] = state.lacks_in;
+        fs::create_directories(home);
+        write_file_atomic(check_path(home), value.dump(2));
+    } catch (const std::exception&) {
+    }
+}
 }  // namespace
 
 CheckState load_check(const fs::path& home) {
@@ -783,6 +822,7 @@ CheckState load_check(const fs::path& home) {
         const json value = json::parse(read_file(check_path(home)), nullptr, false);
         if (!value.is_object()) return state;
         state.checked_at = value.value("checkedAt", std::time_t{0});
+        if (value.contains("lacks")) state.lacks = value["lacks"].get<std::vector<std::string>>(), state.lacks_in = value.value("lacksIn", "");
         if (value.contains("latest") && value["latest"].is_object()) {
             const json& r = value["latest"];
             Release release{r.value("tag", ""), r.value("asset", ""), r.value("url", ""), r.value("sha256", ""), r.value("size", int64_t{0}), r.value("page", "")};
@@ -795,6 +835,25 @@ CheckState load_check(const fs::path& home) {
     return state;
 }
 
+std::vector<std::string> lacks(const fs::path& home, const std::string& runtime) {
+    if (runtime.empty()) return {};
+    const CheckState state = load_check(home);
+    return state.lacks.empty() || state.lacks_in != stamp(runtime) ? std::vector<std::string>{} : state.lacks;
+}
+
+void save_lack(const fs::path& home, const std::string& runtime, const std::string& model) {
+    std::vector<std::string> known = lacks(home, runtime);
+    if (runtime.empty() || std::find(known.begin(), known.end(), model) != known.end()) return;
+    known.push_back(model);
+    CheckState state = load_check(home);
+    state.lacks = std::move(known);
+    state.lacks_in = stamp(runtime);
+    state.checked_at = 0;  // asked again now, for a build that is newer than the stable one
+    write_check(home, state);
+}
+
+int beyond(const fs::path& home, const std::string& runtime) { return lacks(home, runtime).empty() ? 0 : build_of(runtime); }
+
 CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get, const CancelToken& cancel) {
     CheckState state = load_check(home);
     if (!force && state.checked_at != 0 && now >= state.checked_at && now - state.checked_at < 24 * 60 * 60) return state;
@@ -802,21 +861,17 @@ CheckState check(const fs::path& home, bool force, std::time_t now, const std::f
     try {
         check_cancel(cancel);
         if (get) state.latest = get();
-        else state.latest = latest(cancel);
+        else state.latest = latest(cancel, false, beyond(home, find()));
     } catch (const std::exception&) {
         // Offline: asked again tomorrow, and the last answer stays.
     }
     // Stopped on the way out: nothing was learned, so nothing is recorded and the next start asks again.
     if (is_cancelled(cancel)) return load_check(home);
-    try {
-        json value = {{"checkedAt", state.checked_at}};
-        if (state.latest) {
-            value["latest"] = {{"tag", state.latest->tag}, {"asset", state.latest->asset}, {"url", state.latest->url}, {"sha256", state.latest->sha256}, {"size", state.latest->size}, {"page", state.latest->page}};
-        }
-        fs::create_directories(home);
-        write_file_atomic(check_path(home), value.dump(2));
-    } catch (const std::exception&) {
-    }
+    // A model found too new while GitHub was asked is not forgotten.
+    const CheckState meanwhile = load_check(home);
+    state.lacks = meanwhile.lacks;
+    state.lacks_in = meanwhile.lacks_in;
+    write_check(home, state);
     return state;
 }
 
@@ -868,6 +923,19 @@ std::string load_failure(const std::string& tail, std::string* architecture) {
     while (!lines.empty() && trim(lines.back()).empty()) lines.pop_back();
     return lines.empty() ? "" : "llama.cpp stopped while loading: " + utf8_prefix(trim(lines.back()), 300);
 }
+
+bool unknown_reader(const std::string& tail) { return tail.find("unknown projector type") != std::string::npos; }
+
+bool reader_failed(const std::string& tail) {
+    return unknown_reader(tail) || (tail.find("failed to load multimodal model") != std::string::npos && load_failure(tail) != "Not enough GPU memory");
+}
+
+std::string reader_off_text(bool too_new, bool sees) {
+    return std::string(sees ? "Images are off: " : "Sound is off: ") +
+           (too_new ? std::string("this llama.cpp can't read ") + (sees ? "them" : "it") + " for this model yet." : std::string("the ") + (sees ? "image" : "sound") + " reader beside this model didn't load.");
+}
+
+ReaderFailed::ReaderFailed(bool newer) : Error(reader_off_text(newer, true)), too_new(newer) {}
 
 int load_percent(const std::string& line) {
     static const std::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
@@ -993,10 +1061,22 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     if (cpu_only || model.transformers) cache = {};
     std::unique_ptr<ModelServer> server;
     int failed_at = 0;
+    // A model whose reader this llama.cpp can't use still runs, without images. One found out before isn't tried again.
+    const bool has_reader = !model.transformers && model.role() == "vision" && !model.projector().empty();
+    const auto off = [&](bool too_new) { return reader_off_text(too_new, abilities::from_files(model, data_home()).companion); };
+    std::string reader_note;
+    if (has_reader) {
+        const std::vector<std::string> known = llama::lacks(data_home(), runtime);
+        if (std::find(known.begin(), known.end(), model.path) != known.end()) reader_note = off(true);
+    }
     while (!server) try {
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices);
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, has_reader && reader_note.empty());
     } catch (const Cancelled&) {
         throw;
+    } catch (const ReaderFailed& error) {
+        if (error.too_new) llama::save_lack(data_home(), runtime, model.path);
+        reader_note = off(error.too_new);
+        if (progress) progress(reader_note);
     } catch (const std::exception& error) {
         try {
             records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
@@ -1023,6 +1103,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         throw;
     }
     if (failed_at > 0) server->note = records::stepped_down(server->context, failed_at);
+    server->reader_note = reader_note;
     forget_memory_reading();
     abilities::register_server(server->endpoint, model.path);
     try {
@@ -1032,7 +1113,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     // The memory it took is measured after the model is ready, off the start path: the record is written when
     // nvidia-smi answers, and the model is in use meanwhile.
     const auto history = fit_file(model, runtime, before, cache, server->cpu_only);
-    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !before.shared && !server->cpu_only, before, history] {
+    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !before.shared && !server->cpu_only, whole = reader_note.empty(), before, history] {
         std::optional<double> used;
         if (measure) {
             // On a chip that shares the computer's memory, what every other app does would be counted too.
@@ -1041,7 +1122,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         }
         try {
             learn_fit(history, context, used.value_or(0));
-            records::record_start(home, key, name, context, true, "", used);
+            records::record_start(home, key, name, context, true, "", whole ? used : std::nullopt);  // what it took without its reader isn't what it takes
         } catch (const std::exception&) {
         }
     }).detach();
@@ -1066,7 +1147,7 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                         const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache,
-                                                        const std::string& devices) {
+                                                        const std::string& devices, bool with_reader) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -1092,7 +1173,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->cache = cache;
     server->devices = devices;
     cache.apply(arguments);
-    if (const std::string projector = model.projector(); model.role() == "vision" && !projector.empty()) arguments.insert(arguments.end(), {"--mmproj", projector});
+    if (with_reader) arguments.insert(arguments.end(), {"--mmproj", model.projector()});
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
 
@@ -1102,10 +1183,14 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     // Always throws: why the server stopped, from its log.
     auto stopped = [&]() {
         std::string architecture;
-        const std::string why = load_failure(log_tail(raw->log), &architecture);
+        const std::string tail = log_tail(raw->log);
+        if (with_reader && reader_failed(tail)) throw ReaderFailed(unknown_reader(tail));
+        const std::string why = load_failure(tail, &architecture);
         if (!architecture.empty()) throw RuntimeTooOld(architecture, runtime);
         throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
     };
+    // It would read all the weights before it stopped.
+    auto check_reader = [&] { if (with_reader && unknown_reader(log_tail(raw->log))) throw ReaderFailed(true); };
     const int minutes = load_minutes(gguf_total_bytes(model.path));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(minutes);
     const std::string late = model.name + " did not finish loading in " + std::to_string(minutes) + " minutes.";
@@ -1114,6 +1199,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     while (true) {
         if (is_cancelled(cancel)) throw Cancelled();  // the server stops when `server` is destroyed
         if (!raw->running()) stopped();
+        check_reader();
         if (std::chrono::steady_clock::now() >= deadline) throw Error(late + " Log: " + raw->log.string());
         if (port_listening(port, 50)) break;
         if (progress) progress(last_lines(raw->log, 1));
@@ -1123,9 +1209,12 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     try {
         wait_until_ready(raw->endpoint, deadline, cancel, [&] { if (stage) stage(2); }, [&] {
             if (progress) progress(last_lines(raw->log, 1));
+            check_reader();
             return raw->running();
         });
     } catch (const Cancelled&) {
+        throw;
+    } catch (const ReaderFailed&) {
         throw;
     } catch (const Error& error) {
         if (!raw->running()) stopped();

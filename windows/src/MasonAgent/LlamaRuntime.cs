@@ -10,7 +10,12 @@ namespace Mason;
 
 public sealed record LlamaBuildInfo(string Path, int? Build, string Version, IReadOnlySet<string> Architectures, string Backend);
 /// <summary>runtime-check.json: the newest llama.cpp release for a backend, as last checked.</summary>
-public sealed record LlamaRuntimeCheck(DateTimeOffset? Checked = null, int? Build = null, string? Tag = null, string? Page = null, string? Backend = null, string? Server = null, int? Have = null, string? Label = null);
+public sealed record LlamaRuntimeCheck(DateTimeOffset? Checked = null, int? Build = null, string? Tag = null, string? Page = null, string? Backend = null, string? Server = null, int? Have = null, string? Label = null)
+{
+    /// <summary>The models <see cref="LacksIn"/> (a build, as LlamaRuntime.Stamp names it) turned out too old for, wholly or for their images.</summary>
+    public string[] Lacks { get; init; } = [];
+    public string? LacksIn { get; init; }
+}
 /// <summary>"llama.cpp b&lt;New&gt; is out · You have b&lt;Old&gt; · &lt;Label&gt;", for a build Mason manages.</summary>
 public sealed record LlamaNotice(int New, int Old, string Label, string Tag, Uri Page, string Backend);
 public sealed record LlamaAsset(string Name, long Size, string Sha256, Uri Url);
@@ -122,7 +127,7 @@ public static partial class LlamaRuntime
 
     static async Task<JsonDocument> ReleaseMetadata(HttpClient http, string path, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases/" + path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases" + path);
         request.Headers.UserAgent.ParseAdd("MasonAgent/1.1"); request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException("GitHub release check failed (HTTP " + (int)response.StatusCode + ").");
@@ -130,9 +135,21 @@ public static partial class LlamaRuntime
         return await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
     }
 
-    public static async Task<LlamaRelease?> Latest(HttpClient http, string backend, CancellationToken ct)
+    /// <summary>The release to install: the stable one. When build <paramref name="beyond"/> is too old for a model here and the
+    /// stable one is no newer, the newest numbered build, if that is.</summary>
+    public static async Task<LlamaRelease?> Latest(HttpClient http, string backend, CancellationToken ct, int beyond = 0)
     {
-        using var latest = await ReleaseMetadata(http, "latest", ct).ConfigureAwait(false);
+        var stable = await Stable(http, backend, ct).ConfigureAwait(false);
+        if (beyond <= 0 || stable?.Build > beyond) return stable;
+        using var list = await ReleaseMetadata(http, "?per_page=10", ct).ConfigureAwait(false);
+        // The newest one may still be uploading its files, so the first with this backend's is taken.
+        var newest = ParseReleases(list.RootElement).Where(r => r.For(backend) != null).MaxBy(r => r.Build);
+        return newest?.Build > beyond ? newest : stable;
+    }
+
+    static async Task<LlamaRelease?> Stable(HttpClient http, string backend, CancellationToken ct)
+    {
+        using var latest = await ReleaseMetadata(http, "/latest", ct).ConfigureAwait(false);
         var stable = latest.RootElement;
         if (Flag(stable, "draft") || Flag(stable, "prerelease")) return null;
         string version = stable.GetProperty("tag_name").GetString() ?? "";
@@ -146,7 +163,7 @@ public static partial class LlamaRuntime
         await Download(http, pointer, bytes, _ => { }, ct).ConfigureAwait(false);
         string tag = Encoding.UTF8.GetString(bytes.ToArray()).Trim();
         if (!TagPattern().IsMatch(tag)) throw new IOException("The stable llama.cpp release references an invalid build.");
-        using var build = await ReleaseMetadata(http, "tags/" + tag, ct).ConfigureAwait(false);
+        using var build = await ReleaseMetadata(http, "/tags/" + tag, ct).ConfigureAwait(false);
         return ParseRelease(build.RootElement) is { } found && found.Tag == tag && found.For(backend) != null ? found : null;
     }
 
@@ -288,6 +305,22 @@ public static partial class LlamaRuntime
         }
     }
 
+    /// <summary>A build as it is now: one replaced in place is another build.</summary>
+    static string Stamp(string server) => server.ToUpperInvariant() + "|" + File.GetLastWriteTimeUtc(server).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    /// <summary>The models this build turned out too old for, wholly or for their images.</summary>
+    public static IReadOnlySet<string> Lacks(string root, string? server) =>
+        !string.IsNullOrWhiteSpace(server) && LoadCheck(root) is { Lacks.Length: > 0 } check && check.LacksIn == Stamp(server) ? check.Lacks.ToHashSet(StringComparer.OrdinalIgnoreCase) : new HashSet<string>();
+    /// <summary>Remembers that this build is too old for a model, so the next check looks past the stable release.</summary>
+    public static void SaveLack(string root, string server, string model)
+    {
+        var have = Lacks(root, server); if (have.Contains(model)) return;
+        try { SaveCheck(root, LoadCheck(root) with { Lacks = [.. have, model], LacksIn = Stamp(server), Checked = null }); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+    /// <summary>The number of this build when it is too old for a model here, else 0: what Latest has to go beyond.</summary>
+    public static async Task<int> Beyond(string root, string? server, CancellationToken ct) =>
+        Lacks(root, server).Count > 0 ? (await Inspect(server!, ct).ConfigureAwait(false))?.Build ?? 0 : 0;
+
     /// <summary>
     /// Looks for a newer llama.cpp for a build Mason manages, at most once a day (or always with <paramref name="force"/>),
     /// and caches the answer. Nothing is asked for a build the user chose themselves, or when update checks are off.
@@ -304,15 +337,17 @@ public static partial class LlamaRuntime
         {
             using var http = handler == null ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) : new HttpClient(handler, false);
             http.Timeout = TimeSpan.FromSeconds(20);
-            var release = await Latest(http, backend, ct).ConfigureAwait(false);
+            var release = await Latest(http, backend, ct, await Beyond(root, server, ct).ConfigureAwait(false)).ConfigureAwait(false);
             var have = await Inspect(server!, ct).ConfigureAwait(false);
-            saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend);
+            saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend) { Lacks = saved.Lacks, LacksIn = saved.LacksIn };
         }
         catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
             if (ct.IsCancellationRequested) throw;
             saved = saved with { Checked = at };
         }
+        // A model found too new while GitHub was asked is not forgotten.
+        if (LoadCheck(root) is { LacksIn: not null } meanwhile) saved = saved with { Lacks = meanwhile.Lacks, LacksIn = meanwhile.LacksIn };
         try { SaveCheck(root, saved); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return saved;
     }

@@ -523,6 +523,8 @@ public final class ModelServer {
     /// What the start has to say, such as `Started at 64K: 128K did not fit in this Mac's memory.`; nil when
     /// it started at the size asked for.
     public internal(set) var startNote: String?
+    /// "Images are off: …" when it runs without the reader beside it, else nil.
+    public internal(set) var readerNote: String?
 
     init(model: LocalModel, endpoint: ModelEndpoint, context: Int, log: URL, runFile: URL, process: Process) {
         self.model = model; self.endpoint = endpoint; self.context = context; self.log = log; self.runFile = runFile; self.process = process
@@ -616,17 +618,21 @@ public final class ModelServer {
         let history = FitObservation.file(model, runtime: runtime, cpu: cpuOnly, cache: cache)
         // The size that last ran out of memory, for the words when a smaller one started (run-fixes.md §3).
         var didNotFit: Int?
+        // A model whose reader this llama.cpp can't use still runs, without images. One found out before isn't tried again.
+        let reader = !model.transformers && model.role == .vision ? model.projector : nil
+        func off(_ tooNew: Bool) -> String { ReaderWords.off(tooNew: tooNew, sees: reader.map(ModelMemory.companion)?.vision ?? true) }
+        var readerNote = reader != nil && RuntimeCheck.lacks(runtime: runtime).contains(model.path) ? off(true) : nil
         while true {
             do {
-                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, stage: stage, progress: progress)
-                server.cache = cache; server.cpuOnly = cpuOnly
+                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, reader: readerNote == nil ? reader : nil, stage: stage, progress: progress)
+                server.cache = cache; server.cpuOnly = cpuOnly; server.readerNote = readerNote
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
                 let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
                 server.measuredBytes = measured.map { Int64(bounded: $0 * ModelMemory.gib) }
                 FitObservation.save(history, tokens: server.context, gib: measured)
-                ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measured)
+                ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: readerNote == nil ? measured : nil)  // what it took without its reader isn't what it takes
                 if var declared = await ModelAbilities.fromServer(server.endpoint) {
                     // Where the server doesn't say whether the model thinks, its file does.
                     if declared.thinks == nil { declared.reasoning = ModelAbilities.fromFile(model).thinks }
@@ -636,6 +642,10 @@ public final class ModelServer {
                 return server
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let failed as ReaderFailed {
+                if failed.tooNew { RuntimeCheck.saveLack(model.path, runtime: runtime) }
+                readerNote = off(failed.tooNew)
+                progress(readerNote!)
             } catch {
                 ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
                 // Out of memory at this size: the failure is recorded, and the start goes again at half the size, down to the coding floor.
@@ -647,7 +657,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), reader: URL? = nil, stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         if let incomplete = model.incomplete { throw MasonError(incomplete) }
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
@@ -678,32 +688,40 @@ public final class ModelServer {
         let processor = cpuOnly || MacMemory.read().processor
         // A started model with a companion file reads pictures or sound (run-fixes.md §4).
         let arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
-            + engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: model.role == .vision ? model.projector : nil)
+            + engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
         process.arguments = arguments
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("llama-server could not start: \(error.localizedDescription)") }
         stage(.load)
         let server = ModelServer(model: model, endpoint: ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias), context: tokens, log: log, runFile: runFile, process: process)
-        let managed = LlamaRuntime.isManaged(runtime), stoppedWord = "llama-server stopped"
+        let managed = LlamaRuntime.isManaged(runtime), stoppedWord = "llama-server stopped", unknownReader = "llama.cpp doesn't know this reader"
         do {
             // Readiness is asked every 75 ms, so a loaded model is in use at once; the log's last line (the load
             // percent) is read only about every 0.75 s, and the whole tail only when the server stopped.
-            var ticks = 0
+            var ticks = 0, looks = 0
             try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(loadLimit(model.bytes)), interval: ModelReadiness.pollInterval,
-                                          stopped: { process.isRunning ? nil : stoppedWord },
+                                          stopped: {
+                                              guard process.isRunning else { return stoppedWord }
+                                              // It would read all the weights before it stopped.
+                                              looks += 1
+                                              return reader != nil && looks % 4 == 0 && ReaderWords.unknown(in: lastLines(of: log, count: 60)) ? unknownReader : nil
+                                          },
                                           stage: stage, tick: { ticks += 1; if ticks % 10 == 1 { progress(lastLines(of: log, count: 1)) } })
         } catch is CancellationError {
             server.stop()
             throw CancellationError()
         } catch {
             server.stop()
+            if (error as? MasonError)?.description == unknownReader { throw ReaderFailed(tooNew: true) }
             if !process.isRunning || (error as? MasonError)?.description == stoppedWord {
                 // Give the watcher a moment to write the server's last words, then say why it stopped.
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                let said = lastLines(of: log, count: 60)
+                if reader != nil, ReaderWords.failed(in: said) { throw ReaderFailed(tooNew: ReaderWords.unknown(in: said)) }
                 // The same need and the same free memory as the Models page shows.
                 let need = ModelMemory.assess(cache.configured(ModelMemory.read(model, runtime: runtime)), memory: nil, context: tokens).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
-                throw ModelReadiness.failure(log: lastLines(of: log, count: 60), managed: managed,
+                throw ModelReadiness.failure(log: said, managed: managed,
                                              neededBytes: cpuOnly ? nil : need ?? MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
             }
             if (error as? MasonError)?.description == ModelReadiness.timedOut { throw MasonError("\(model.name) did not get ready in \(Int(loadLimit(model.bytes) / 60)) minutes. Log: \(log.path)") }

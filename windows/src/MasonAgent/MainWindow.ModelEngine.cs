@@ -181,6 +181,7 @@ public sealed partial class MainWindow
         try
         {
             var check = await Task.Run(() => LlamaRuntime.CheckDaily(Store.Root, server, force, CancellationToken.None));
+            engineLacks = LlamaRuntime.Lacks(Store.Root, server);
             SetLlamaNotice(LlamaRuntime.Notice(llamaBuild, check)); llamaChecked = LlamaRuntime.IsManaged(server) ? check.Checked : null;
             llamaCurrent = llamaNotice == null && LlamaRuntime.IsManaged(server) && check.Build is { } latest && llamaBuild?.Build >= latest && check.Backend == LlamaRuntime.BackendKey(server);
             ModelsChanged?.Invoke();
@@ -193,10 +194,11 @@ public sealed partial class MainWindow
     {
         if (engineWork != null) return false;
         var backend = chosen ?? llamaNotice?.Backend ?? (File.Exists(librarySettings.LlamaServer) ? LlamaRuntime.BackendKey(librarySettings.LlamaServer) : QuickSetup.Backend(gpuSample ?? await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, CancellationToken.None)));
-        LlamaRelease? release;
-        try { using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) }; release = await LlamaRuntime.Latest(http, backend, CancellationToken.None); }
+        LlamaRelease? release; int beyond = await LlamaRuntime.Beyond(Store.Root, librarySettings.LlamaServer, CancellationToken.None);
+        try { using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) }; release = await LlamaRuntime.Latest(http, backend, CancellationToken.None, beyond); }
         catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException) { await Notice("llama.cpp", "Couldn't reach GitHub to find the newest llama.cpp: " + e.Message); return false; }
         if (release?.For(backend) is not { } files) { await Notice("llama.cpp", "No llama.cpp release has a " + LlamaRuntime.BackendLabel(backend) + " build for Windows yet."); return false; }
+        if (beyond > 0 && release.Build <= beyond && backend == LlamaRuntime.BackendKey(librarySettings.LlamaServer)) { await Notice("llama.cpp", $"You have b{beyond}, the newest llama.cpp there is. Mason looks for a newer one every day."); return false; }
         if (!await AskFirst("Install llama.cpp " + release.Tag + "?", LlamaRuntime.BackendLabel(backend) + "\n" + string.Join("\n", files.Select(a => a.Name + " · " + HubFormat.Size(a.Size)))
             + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays on disk, and a loaded model keeps using it until you reload it.", "Download and install")) return false;
         var before = librarySettings.LlamaServer; var label = runtimeFacts.BuildLabel;
@@ -212,6 +214,8 @@ public sealed partial class MainWindow
         if (worked && askReload && ModelInUseNow() is { } live && !ModelAdapters.UsesPython(live.Model)) await ReloadOnNewBuild(live, before, label, release.Tag);
         return worked;
     }
+    /// <summary>The engine is too old for a model: the build that may run it, stable or not, is offered.</summary>
+    async Task<bool> UpdateFor(LocalModel m) { LlamaRuntime.SaveLack(Store.Root, librarySettings.LlamaServer, m.Path); return await InstallLatestLlama(false); }
     /// <summary>"Reload NAME on b13019?": if the new build can't run it, Mason goes back to the old one.</summary>
     async Task ReloadOnNewBuild(ServedModel live, string before, string label, string tag)
     {
