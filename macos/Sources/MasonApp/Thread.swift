@@ -672,7 +672,7 @@ struct ThreadComposer: View {
 
     /// While the model loads, a message sent waits and goes when it is ready. A model the running request waits for is
     /// said on its card instead.
-    var holding: Bool { model.modelChip.isLoading && model.imageAsk == nil || (model.heldMessage.map { !$0.chat } ?? false) }
+    var holding: Bool { model.modelChip.isLoading && model.imageQuestion == nil || (model.heldMessage.map { !$0.chat } ?? false) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

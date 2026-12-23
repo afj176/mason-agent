@@ -289,14 +289,6 @@ struct ApprovalCard: View {
                 PoseImage(pose: .awaitingApproval, height: 28)
                 Label("Review \(tool)", systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
             }
-            // Asked by a request in another session: say which, and offer to go there before answering.
-            if !model.runningHere, let other = model.runningTitle {
-                HStack {
-                    Text("Approval for " + other).font(.system(size: Size.ui)).fontWeight(.semibold).foregroundStyle(Brand.caution).lineLimit(1)
-                    Spacer()
-                    Button("Go to it") { model.goToRunning() }
-                }
-            }
             // The command as the model wrote it, in a box that wraps and scrolls past about eight lines; the shell and
             // the folder on one small line under it (small-model-harness.md §4).
             CommandBox(text: pending.request.title)

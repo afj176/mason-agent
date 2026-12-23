@@ -35,10 +35,10 @@ struct ReloadAsk: Equatable {
 
 /// The running request needs to look at something the model in use can't see (docs/design/models-page.md).
 struct ImageAsk {
+    let id: UUID
     let card: ImageCard
-    let answer: CheckedContinuation<ChatModel?, Never>
     /// True while the model to switch to loads.
-    var loading = false
+    let loading: Bool
 }
 
 extension AppModel {
@@ -79,16 +79,15 @@ extension AppModel {
     func askAboutImages(_ need: ImageNeed) async -> ChatModel? {
         let files = localModels, home = dataHome, inUse = server?.modelPath, memory = CardMemory.now(loaded: loaded.servers.map(\.use))
         let best = await Task.detached { ImageCandidate.best(ImageCandidate.find(files, inUse: inUse, memory: memory, home: home)) }.value
-        guard running, !Task.isCancelled else { return nil }
+        guard running, !Task.isCancelled, let questions else { return nil }
         let card = ImageCard(model: modelName, need: need, suggestion: best)
-        NSApp.requestUserAttention(.informationalRequest)
-        notify("Mason needs your answer", card.title)
-        return await withCheckedContinuation { imageAsk = ImageAsk(card: card, answer: $0) }
+        if case .model(let chosen) = await questions.ask(.images(card)) { return chosen }
+        return nil
     }
 
     /// The card's answer. Switching loads the suggested model in place of the one in use, and the request goes on with it.
     func answerImages(switching: Bool) {
-        guard let ask = imageAsk, !ask.loading else { return }
+        guard let ask = imageAsk, !ask.loading, answers(ask.id) else { return }
         guard switching else { endImageAsk(nil); return }
         guard let wanted = ask.card.suggestion, let item = localModels.first(where: { $0.path == wanted.path }) else {
             // Nothing to suggest: the page shows what is here and on Hugging Face. The card waits, and the request goes
@@ -100,12 +99,12 @@ extension AppModel {
         if loaded.file(item.path)?.isRunning == true { pick(item); return }
         guard modelBusy == nil else { notice = "Wait for the model work in progress to finish, then switch."; return }
         let before = server.map { (model: $0.model, setup: $0.setup) }
-        imageAsk?.loading = true
+        imageModelLoading = true
         start(item, waiting: true)
         Task {
             await modelTask?.value
             // It did not start, and the model the request was using made room for it: that one comes back.
-            if server == nil, let before, imageAsk != nil {
+            if server == nil, let before, imageQuestion != nil {
                 start(before.model, setup: before.setup, waiting: true)
                 await modelTask?.value
             }
@@ -115,7 +114,7 @@ extension AppModel {
 
     /// A model that reads images came into use while the card waits: the request goes on with it.
     func goOnWithImages() {
-        guard let ask = imageAsk, !ask.loading, let current = endpoint, let client = try? OpenAIClient(current) else { return }
+        guard imageQuestion != nil, !imageModelLoading, let current = endpoint, let client = try? OpenAIClient(current) else { return }
         let file = server?.model, home = dataHome
         Task {
             let reads: Bool
@@ -126,9 +125,10 @@ extension AppModel {
     }
 
     func endImageAsk(_ chosen: ChatModel?) {
-        guard let ask = imageAsk else { return }
-        imageAsk = nil
-        ask.answer.resume(returning: chosen)
+        imageModelLoading = false
+        guard let question = imageQuestion else { return }
+        questions?.resolve(question.id, chosen.map { .model($0) } ?? .no)
+        questionsChanged()
     }
 
     // MARK: thinking

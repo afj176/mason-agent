@@ -338,7 +338,7 @@ public enum BackgroundTasks {
             if let handle = try? FileHandle(forWritingTo: events) { _ = try? handle.seekToEnd(); try? handle.write(contentsOf: line + Data("\n".utf8)); try? handle.close() }
             else { try? (line + Data("\n".utf8)).write(to: events) }
         }
-        let cancelFile = place.appendingPathComponent("cancel").path, decisionFile = place.appendingPathComponent("decision.json")
+        let cancelFile = place.appendingPathComponent("cancel").path
         let main = Task { () -> Int32 in
             do {
                 let chosen: ChatModel
@@ -361,22 +361,8 @@ public enum BackgroundTasks {
                 try store.save(session)
                 record.change { $0.session = session.id.uuidString }
                 log("task.started", ["session": session.id.uuidString, "workspace": task.folder, "mode": task.mode.rawValue, "branch": task.branch ?? ""])
-                let agent = Agent(store: store, model: chosen, approve: { request in
-                    let approval = TaskApproval(id: String(UUID().uuidString.lowercased().prefix(8)), tool: request.tool, title: request.title, detail: String(request.detail.prefix(4000)), subject: request.subject)
-                    record.change { $0.state = needsOK; $0.approval = approval }
-                    log("approval.required", ["id": approval.id, "tool": approval.tool, "title": approval.title, "subject": approval.subject])
-                    var allowed = false
-                    while !Task.isCancelled, !FileManager.default.fileExists(atPath: cancelFile) {
-                        if let answer = read([String: String].self, decisionFile) {
-                            try? FileManager.default.removeItem(at: decisionFile)
-                            if answer["request"] == approval.id { allowed = answer["decision"] == "allow"; break }
-                        }
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                    }
-                    record.change { $0.state = "Running"; $0.approval = nil }
-                    log("approval.decided", ["id": approval.id, "allowed": allowed])
-                    return allowed
-                }, emit: { change in
+                let questions = QuestionLine(session: session.id)
+                let agent = Agent(store: store, model: chosen, approve: questions.approve, emit: { change in
                     switch change {
                     case .activityFinished(let activity):
                         record.change { $0.step = ($0.step ?? 0) + 1 }
@@ -389,7 +375,11 @@ public enum BackgroundTasks {
                 })
                 // Nobody watches a background or scheduled run: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true
+                let asking = Task { await ask(questions, record: record, place: place, log: log) }
                 await agent.run(&session, request: task.prompt)
+                // The record is the run's own again before its last state goes in.
+                questions.close(); asking.cancel()
+                await asking.value
                 let stopped = FileManager.default.fileExists(atPath: cancelFile)
                 let state = stopped ? "Stopped" : session.state == "Completed" ? "Done" : session.state == "Failed" ? "Failed" : "Stopped"
                 let ending = stopped ? "stopped" : session.ending?.code
@@ -424,6 +414,31 @@ public enum BackgroundTasks {
         let code = await main.value
         watcher.cancel()
         return code
+    }
+
+    /// Puts a run's questions in its record one after another, and gives each the answer the user writes there. The
+    /// record holds one question, and more can come at once: a command's connection asks while the run does
+    /// (docs/design/review-fixes.md §16).
+    static func ask(_ questions: QuestionLine, record: StatusRecord, place: URL, log: (String, [String: Any]) -> Void) async {
+        let cancelFile = place.appendingPathComponent("cancel").path, decisionFile = place.appendingPathComponent("decision.json")
+        while !Task.isCancelled {
+            guard let question = questions.current else { try? await Task.sleep(nanoseconds: 50_000_000); continue }
+            guard case .approval(let request) = question.kind else { questions.resolve(question.id, .no); continue }
+            let approval = TaskApproval(id: String(UUID().uuidString.lowercased().prefix(8)), tool: request.tool, title: request.title, detail: String(request.detail.prefix(4000)), subject: request.subject)
+            record.change { $0.state = needsOK; $0.approval = approval }
+            log("approval.required", ["id": approval.id, "tool": approval.tool, "title": approval.title, "subject": approval.subject])
+            var allowed = false
+            while questions.current?.id == question.id, !Task.isCancelled, !FileManager.default.fileExists(atPath: cancelFile) {
+                if let answer = read([String: String].self, decisionFile) {
+                    try? FileManager.default.removeItem(at: decisionFile)
+                    if answer["request"] == approval.id { allowed = answer["decision"] == "allow"; break }
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            record.change { $0.state = "Running"; $0.approval = nil }
+            log("approval.decided", ["id": approval.id, "allowed": allowed])
+            questions.resolve(question.id, allowed ? .yes : .no)
+        }
     }
 
     /// The worker's own record, changed and written under a lock because approvals and tool results arrive on different tasks.

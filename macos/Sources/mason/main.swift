@@ -23,11 +23,12 @@ final class Box<T>: @unchecked Sendable {
 /// by the live screen; this keeps what the loop acts on: approvals, follow-ups and what Mason caught.
 final class RunFeed: @unchecked Sendable {
     private let lock = NSLock()
-    private var asking: (ApprovalRequest, CheckedContinuation<Bool, Never>)?
+    /// What the run asks, one at a time (docs/design/review-fixes.md §16).
+    let questions: QuestionLine
     let screen: LiveScreen
     var done = false
 
-    init(started: Date = Date()) { screen = LiveScreen(started: started) }
+    init(session: UUID, started: Date = Date()) { questions = QuestionLine(session: session); screen = LiveScreen(started: started) }
 
     func push(_ event: AgentEvent) {
         screen.push(event)
@@ -46,16 +47,10 @@ final class RunFeed: @unchecked Sendable {
     /// Follow-ups that have begun since the last look, so the terminal can say so.
     var started: [String] = []
     func takeStarted() -> [String] { lock.lock(); defer { started = []; lock.unlock() }; return started }
-    func ask(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Bool, Never>) { lock.lock(); asking = (request, continuation); lock.unlock() }
-    func takeApproval() -> (ApprovalRequest, CheckedContinuation<Bool, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
-    /// A question with named answers (the sandbox question, harness-speed.md §6), answered with the choice's index.
-    private var choosing: (ApprovalRequest, CheckedContinuation<Int?, Never>)?
     /// The run needs a picture its model can't read; answered with the model to go on with, or nil.
     private var switching: (ImageNeed, CheckedContinuation<ChatModel?, Never>)?
     func switchForImages(_ need: ImageNeed, _ continuation: CheckedContinuation<ChatModel?, Never>) { lock.lock(); switching = (need, continuation); lock.unlock() }
     func takeSwitch() -> (ImageNeed, CheckedContinuation<ChatModel?, Never>)? { lock.lock(); defer { switching = nil; lock.unlock() }; return switching }
-    func choose(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Int?, Never>) { lock.lock(); choosing = (request, continuation); lock.unlock() }
-    func takeChoice() -> (ApprovalRequest, CheckedContinuation<Int?, Never>)? { lock.lock(); defer { choosing = nil; lock.unlock() }; return choosing }
 }
 
 final class CLI: ModelSelection {
@@ -460,14 +455,14 @@ final class CLI: ModelSelection {
             try? store.save(session)
         }
         let started = Date()
-        let feed = RunFeed(started: started), box = Box(session)
+        let feed = RunFeed(session: session.id, started: started), box = Box(session)
         feed.screen.root = workspace.root
         // Continue goes on with the paused request's own turn, so its answer, result card and files still print.
         let resumed = Agent.isContinue(input) && Agent.continuable(session)
         let firstActivity = session.activities.count, turnsBefore = session.turns.count - (resumed ? 1 : 0)
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
-        let agent = Agent(store: store, model: model, approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
-        agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
+        let agent = Agent(store: store, model: model, approve: feed.questions.approve, emit: feed.push)
+        agent.choose = feed.questions.choose
         if Term.interactive { agent.switchForImages = { need in await withCheckedContinuation { feed.switchForImages(need, $0) } } }
         // No step limit unless one is set: Step limit in Settings, /steps N, or --max-steps N.
         if let maxSteps { agent.stepLimit = maxSteps }
@@ -495,8 +490,18 @@ final class CLI: ModelSelection {
                              draft: String(decoding: typed, as: UTF8.self))
             for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
-            if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request)); Term.cursor(false); continue }
-            if let (request, answer) = feed.takeChoice() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: choose(request)); Term.cursor(false); continue }
+            if let question = feed.questions.current {
+                Term.setStatus(""); Term.cursor(true)
+                // Esc over an app Mason uses ends the request, and its question with it.
+                let waits = { feed.questions.current?.id == question.id }
+                switch question.kind {
+                case .approval(let request): feed.questions.resolve(question.id, approve(request, while: waits) ? .yes : .no)
+                case .choice(let request): feed.questions.resolve(question.id, choose(request, while: waits).map { .picked($0) } ?? .no)
+                case .images: feed.questions.resolve(question.id, .no)
+                }
+                Term.cursor(false)
+                continue
+            }
             if let (need, answer) = feed.takeSwitch() {
                 Term.setStatus(""); Term.cursor(true)
                 let chosen = await modelForImages(need)
@@ -530,6 +535,7 @@ final class CLI: ModelSelection {
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
         }
         await task.value
+        feed.questions.close()
         current.value = nil
         feed.screen.finish()
         Term.raw(false)
@@ -751,7 +757,7 @@ final class CLI: ModelSelection {
 
     /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines. A command ask numbers
     /// its four choices (board B): 1 Yes, 2 Yes, all commands this session, 3 Always allow "…" in this project, 4 No.
-    func approve(_ request: ApprovalRequest) -> Bool {
+    func approve(_ request: ApprovalRequest, while waits: () -> Bool) -> Bool {
         let tool = request.tool.replacingOccurrences(of: "_", with: " "), bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         Term.line(bar + Term.paint(Term.bold, "Review " + tool))
@@ -787,7 +793,7 @@ final class CLI: ModelSelection {
             // A command ask also takes its numbers: 1 is y, 2 all commands this session, 3 is a, 4 is n.
             let keys: [Character: Character] = command ? ["1": "y", "2": "s", "3": "a", "4": "n"] : [:]
             while choice == " " {
-                if current.value?.isCancelled == true { Term.line("cancelled"); return false }
+                if current.value?.isCancelled == true || !waits() { Term.line("cancelled"); return false }
                 guard let key = Term.key() else { continue }
                 if key == 3 || key == 27 { choice = "n" } else if let scalar = Unicode.Scalar(UInt32(key)) {
                     let typed = Character(Character(scalar).lowercased())
@@ -819,7 +825,7 @@ final class CLI: ModelSelection {
 
     /// A question with named answers, such as "This needs the internet": the choices are numbered and a number (or
     /// Esc for the last, which keeps things as they are) picks one.
-    func choose(_ request: ApprovalRequest) -> Int? {
+    func choose(_ request: ApprovalRequest, while waits: () -> Bool = { true }) -> Int? {
         let bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         for (index, line) in request.title.split(separator: "\n").prefix(6).enumerated() {
@@ -839,7 +845,7 @@ final class CLI: ModelSelection {
         }
         Term.drainKeys()
         while true {
-            if current.value?.isCancelled == true { Term.line("cancelled"); return nil }
+            if current.value?.isCancelled == true || !waits() { Term.line("cancelled"); return nil }
             guard let key = Term.key() else { continue }
             if key == 3 || key == 27 { Term.line(request.choices.last ?? ""); return request.choices.count - 1 }
             if key >= 49, Int(key) - 49 < request.choices.count {

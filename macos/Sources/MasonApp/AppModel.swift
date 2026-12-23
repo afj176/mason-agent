@@ -3,20 +3,6 @@ import Foundation
 import SwiftUI
 import MasonCore
 
-/// An approval the engine is waiting on, shown as a card above the composer.
-/// A question with named answers from the running request (the sandbox question, harness-speed.md §6).
-struct PendingChoice: Identifiable {
-    let id = UUID()
-    let request: ApprovalRequest
-    let answer: CheckedContinuation<Int?, Never>
-}
-
-struct PendingApproval: Identifiable {
-    let id = UUID()
-    let request: ApprovalRequest
-    let answer: CheckedContinuation<Bool, Never>
-}
-
 /// A question a chat is waiting on, shown as a card in the chat: Once, Always or No.
 struct ChatPendingApproval: Identifiable {
     let id = UUID()
@@ -78,17 +64,17 @@ final class AppModel: ObservableObject {
     var runningHere: Bool { running && runningSession == selection }
     /// The title of the session whose request is running, while one is.
     var runningTitle: String? { running ? sessions.first { $0.id == runningSession }?.title : nil }
-    /// Shows the session whose request is running.
-    func goToRunning() { if let id = runningSession { pane = .code; selection = id } }
     /// The running request's live turn. Not published: a token redraws the live tail only, never the window.
     let live = LiveRun()
     @Published var liveActivities: [Activity] = []
     /// What Mason caught during the running request, as it happens.
     @Published var liveCaught: [Caught] = []
-    @Published var approval: PendingApproval?
+    /// What the running request asks, and the question being asked now, whatever session is open. Cards and keys read
+    /// `question`, which is the open session's alone; the code is in Questions.swift.
+    var questions: QuestionLine?
+    @Published var asking: QuestionLine.Question?
     /// The first-time Full access warning is open (docs/design/access.md, board A).
     @Published var fullAccessAsk = false
-    @Published var choice: PendingChoice?
     var retrySessionID: UUID?
     func retrySessionSave() {
         guard let id = retrySessionID, let current = sessions.first(where: { $0.id == id }), let store else { return }
@@ -173,8 +159,8 @@ final class AppModel: ObservableObject {
     var server: ModelServer? { loaded.at(endpoint) }
     /// True when the model in use declares that it thinks, which shows the Thinking button.
     @Published var modelThinks = false
-    /// "NAME can't read images", while the running request waits for the answer.
-    @Published var imageAsk: ImageAsk?
+    /// True while the model the request switches to for an image loads.
+    @Published var imageModelLoading = false
     @Published var localModels: [LocalModel] = []
     /// Memory metadata for each startable model, read on every scan, for the Ladder panel.
     @Published var memoryProfiles: [String: ModelMemoryProfile] = [:]
@@ -807,17 +793,11 @@ final class AppModel: ObservableObject {
         if !(Agent.isContinue(text) && Agent.continuable(current)) { shown.turns.append(asked) }
         shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
         replace(shown)
+        // Everything it asks waits in one line: its own questions, its helpers' and its commands' connections'.
+        let questions = QuestionLine(session: current.id, changed: { [weak self] in Task { @MainActor in self?.questionsChanged() } })
+        self.questions = questions
         runTask = Task {
-            let agent = Agent(store: store, model: model, approve: { [weak self] request in
-                await withCheckedContinuation { continuation in
-                    Task { @MainActor in
-                        guard let self else { continuation.resume(returning: false); return }
-                        self.approval = PendingApproval(request: request, answer: continuation)
-                        NSApp.requestUserAttention(.informationalRequest)
-                        self.notify("Mason needs your approval", request.title)
-                    }
-                }
-            }, emit: { [weak self, live = self.live] event in
+            let agent = Agent(store: store, model: model, approve: questions.approve, emit: { [weak self, live = self.live] event in
                 // The stream goes straight to the live turn, flushed once per frame; only what changes the window hops
                 // to the main actor.
                 live.push(event)
@@ -828,16 +808,7 @@ final class AppModel: ObservableObject {
                 }
                 if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
-            agent.choose = { [weak self] request in
-                await withCheckedContinuation { continuation in
-                    Task { @MainActor in
-                        guard let self else { continuation.resume(returning: nil); return }
-                        self.choice = PendingChoice(request: request, answer: continuation)
-                        NSApp.requestUserAttention(.informationalRequest)
-                        self.notify("Mason needs your answer", request.title)
-                    }
-                }
-            }
+            agent.choose = questions.choose
             // The first time the request needs to look at something the model can't see, the thread asks what to do.
             agent.switchForImages = { [weak self] need in await self?.askAboutImages(need) }
             // Computer use shows "Mason is using {App} · Esc to stop" at the top of the screen while it works.
@@ -939,9 +910,7 @@ final class AppModel: ObservableObject {
     }
 
     private func finish(_ result: Session) {
-        if let pending = approval { pending.answer.resume(returning: false); approval = nil }
-        if let pending = choice { pending.answer.resume(returning: nil); choice = nil }
-        endImageAsk(nil)
+        questions?.close(); questions = nil; asking = nil; imageModelLoading = false
         // A run that ends on a question shows its answers panel at once, even when an earlier panel with the same
         // words was closed.
         if result.ask != nil { closedAsk = nil }
@@ -963,12 +932,19 @@ final class AppModel: ObservableObject {
         designRunFinished(result)
     }
 
-    func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) }; if let pending = choice { choose(pending, nil) }; endImageAsk(nil) }
+    /// Stops the running request: everything it asks is answered with no, and so is what it would ask on its way out.
+    func stop() {
+        runTask?.cancel()
+        questions?.close()
+        imageModelLoading = false
+        questionsChanged()
+    }
 
     /// Answers a question with named answers; nil keeps things as they are.
     func choose(_ pending: PendingChoice, _ index: Int?) {
-        choice = nil
-        pending.answer.resume(returning: index)
+        guard answers(pending.id) else { return }
+        questions?.resolve(pending.id, index.map { .picked($0) } ?? .no)
+        questionsChanged()
     }
 
     /// Goes on with a request paused at its step or time limit, with a fresh budget (harness-speed.md §8).
@@ -979,17 +955,19 @@ final class AppModel: ObservableObject {
     }
 
     func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil, allCommands: Bool = false) {
+        guard answers(pending.id) else { return }
         // "Allow all commands this session": for the session whose request asked.
-        if allow, allCommands, let asking = runningSession ?? selection {
+        if allow, allCommands {
             objectWillChange.send()
-            SessionAllow.allowCommands(asking)
+            SessionAllow.allowCommands(pending.session)
         }
-        if allow, let prefix = alwaysPrefix, let current = session {
+        // "Always allow": for the project of the session that asked (docs/design/review-fixes.md §5).
+        if allow, let prefix = alwaysPrefix, let current = sessions.first(where: { $0.id == pending.session }) {
             var rules = ApprovalRules(workspace: current.workspace)
             do { try rules.add(tool: pending.request.tool, prefix: prefix) } catch { notice = describe(error) }
         }
-        approval = nil
-        pending.answer.resume(returning: allow)
+        questions?.resolve(pending.id, allow ? .yes : .no)
+        questionsChanged()
     }
 
     /// Replaces the conversation so far with a summary from the model. The original messages stay in the session.
