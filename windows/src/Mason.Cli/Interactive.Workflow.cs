@@ -342,13 +342,7 @@ internal sealed partial class Interactive
             if (mine.Any(s => s.Title.Equals(slug, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An experiment named " + slug + " already exists.");
             var destination = scope.Root.TrimEnd('\\') + "-" + slug;
             var origin = await Busy("Copying the project into a worktree", token => CodeExperiment.Fork(session, destination, "mason/" + slug, token));
-            // The same fork the app makes: the conversation and plan travel with it.
-            var fork = store.New(destination); fork.Experiment = origin; fork.Model = session.Model; fork.AskedForImages = session.AskedForImages;
-            fork.Permission = session.Permission; fork.Mode = session.Mode; fork.Milestones = session.Milestones.ToArray();
-            fork.Messages.AddRange(session.Messages);
-            fork.Turns.AddRange(session.Turns.Where(t => !t.Rewound).Select(t => new CodeTurn { Role = t.Role, Text = t.Text, Evidence = t.Evidence }));
-            fork.Shell = session.Shell; fork.ShellExecutable = session.ShellExecutable; fork.Reasoning = session.Reasoning;
-            fork.Title = slug; store.Save(fork);
+            CodeExperiment.Continue(store, session, destination, origin, slug);
             Lines("Created " + destination + " on branch mason/" + slug + ".\nWork in it with mason --workspace \"" + destination + "\"; /experiment diff " + slug + " shows what it changed.");
             return;
         }

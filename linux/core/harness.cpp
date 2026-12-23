@@ -1,6 +1,7 @@
 #include "harness.hpp"
 #include "abilities.hpp"
 #include "git_state.hpp"
+#include "turn_places.hpp"
 
 #include <algorithm>
 #include <map>
@@ -677,7 +678,7 @@ size_t cut(const std::vector<ChatMessage>& messages, size_t keep) {
 }
 
 // Derive the latest corrections directly from turns, including after a failed digest.
-static std::string recent_requests(const Session& session) {
+std::string recent_requests(const Session& session) {
     std::vector<std::string> recent;
     for (auto it = session.turns.rbegin(); it != session.turns.rend() && recent.size() < 3; ++it) {
         if (it->undone) continue;
@@ -689,6 +690,8 @@ static std::string recent_requests(const Session& session) {
     return "\n\nRecent requests in order (history only, latest correction wins):\n" + join(recent, "\n");
 }
 
+bool carries_summary(const std::string& content) { return content.find(kSummaryHeading) != std::string::npos || content.find(kKeptNewest) != std::string::npos; }
+
 static std::string continuity_notes(const Session& session, size_t start) {
     std::string info;
     // The files touched and the current plan come back after the summary, as they are.
@@ -698,7 +701,7 @@ static std::string continuity_notes(const Session& session, size_t start) {
         info += "\n\nThe current plan:";
         for (const Session::PlanStep& step : session.plan_steps) info += std::string("\n") + (step.status == "completed" ? "[x] " : step.status == "in_progress" ? "[~] " : "[ ] ") + step.step;
     }
-    return info + recent_requests(session);
+    return info;
 }
 
 bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller) {
@@ -736,10 +739,12 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
         const size_t most = smaller ? 4500 : 14000;
         summary = utf8_length(folded) > most ? utf8_prefix(folded, most) + "\n[…]" : folded;
     }
-    const std::string block = std::string(kSummaryHeading) + "\n" + summary + continuity_notes(session, start);
+    session.earlier = Session::Earlier{std::string(kSummaryHeading) + "\n" + summary + continuity_notes(session, start), recent_requests(session)};
+    const std::string block = session.earlier->text();
     auto split = session.messages.begin() + static_cast<std::ptrdiff_t>(start);
     session.archived.insert(session.archived.end(), std::make_move_iterator(session.messages.begin() + 1), std::make_move_iterator(split));
     std::vector<ChatMessage> tail(std::make_move_iterator(split), std::make_move_iterator(session.messages.end()));
+    turn_places::shortened(session, start, !tail.empty() && tail.front().role != "user");
     if (tail.empty()) {
         // Nothing follows, so the summary travels with the next request, like an undo note.
         session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + block;
@@ -775,10 +780,12 @@ bool keep_newest(Session& session, int window, size_t keep) {
     // A tool result never starts the kept part without the call that asked for it.
     while (start < session.messages.size() && session.messages[start].role == "tool") start++;
     if (start <= 1) return false;
-    const std::string continuity = std::string(kKeptNewest) + continuity_notes(session, start);
+    session.earlier = Session::Earlier{std::string(kKeptNewest) + continuity_notes(session, start), recent_requests(session)};
+    const std::string continuity = session.earlier->text();
     auto split = session.messages.begin() + static_cast<std::ptrdiff_t>(start);
     session.archived.insert(session.archived.end(), std::make_move_iterator(session.messages.begin() + 1), std::make_move_iterator(split));
     std::vector<ChatMessage> tail(std::make_move_iterator(split), std::make_move_iterator(session.messages.end()));
+    turn_places::shortened(session, start, !tail.empty() && tail.front().role != "user");
     if (tail.empty()) {
         session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + continuity;
     } else if (tail.front().role == "user") {

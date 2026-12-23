@@ -265,6 +265,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var changes: [FileChange] = []
     public var undone = false
     public var firstActivity = 0
+    /// Where this request's messages begin in the conversation (TurnPlaces); nil in sessions saved before it was kept.
+    public var firstMessage: Int?
     /// What Mason caught and set right during this request.
     public var caught: [Caught]?
     /// When the request started and ended, for the "Worked 1m 12s" line; nil in sessions saved before they were kept.
@@ -342,6 +344,9 @@ public struct Session: Codable, Identifiable {
     /// Messages a compaction replaced with a summary, oldest first.
     public var archived: [ChatMessage]?
     public var compactions: Int?
+    /// What the latest compaction put in their place. It stands in the first message after them, and is kept here for a
+    /// rewind that takes that message away.
+    public var earlier: TurnPlaces.Earlier?
     /// Follow-ups waiting their turn, oldest first. "/queue" resumes them after a stop.
     public var pendingInput: [FollowUp]?
     /// Comments on lines of the project, sent with the next request.

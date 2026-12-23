@@ -112,6 +112,7 @@ public:
         made.suggested_note = clean(from.suggested_note);
         made.agent = from.agent;
         made.compactions = from.compactions;
+        if (from.earlier) made.earlier = Session::Earlier{clean(from.earlier->summary), clean(from.earlier->requests)};
         for (const Milestone& step : from.milestones) made.milestones.push_back({step.id, clean(step.title), clean(step.decision), clean(step.files), step.depends_on, step.workflow, std::nullopt});
         for (const Session::PlanStep& step : from.plan_steps) made.plan_steps.push_back({clean(step.step), step.status});
         if (from.repeat_stop) {
@@ -151,6 +152,7 @@ private:
         }
         made.undone = from.undone;
         made.first_activity = from.first_activity;
+        made.first_message = from.first_message;
         for (const Caught& entry : from.caught) made.caught.push_back(caught(entry));
         made.steps_saved = from.steps_saved;
         made.compactions = from.compactions;

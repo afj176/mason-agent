@@ -385,6 +385,8 @@ void Controller::fork_into_worktree(const std::string& name) {
         fork.network = current->network;
         fork.reasoning = current->reasoning;
         fork.messages = current->messages;
+        fork.earlier = current->earlier;
+        fork.pending_note = current->pending_note;
         for (const Turn& turn : current->turns) {
             if (turn.undone) continue;
             Turn copied;
@@ -394,6 +396,7 @@ void Controller::fork_into_worktree(const std::string& name) {
             copied.finished = turn.finished;
             copied.notes = turn.notes;
             copied.first_activity = 0;
+            copied.first_message = turn.first_message;
             fork.turns.push_back(std::move(copied));
         }
         fork.title = slug;

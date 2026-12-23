@@ -965,6 +965,7 @@ void record(Session& session, const std::string& path, const std::optional<std::
         Turn turn;
         turn.request = action.empty() ? "Changed " + path : action;
         turn.first_activity = session.activities.size();
+        turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
         session.turns.push_back(std::move(turn));
     }
     Turn& turn = session.turns.back();

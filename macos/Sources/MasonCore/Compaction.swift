@@ -12,6 +12,9 @@ public enum Compaction {
     /// The summary's fixed outline (harness-parity §9).
     public static let outline = ["The request", "Decisions", "Files touched", "Commands and their results", "Errors", "What's left"]
     public static let heading = "Summary of the earlier conversation (the original messages are archived):"
+    static let trimmedHeading = "The earlier steps of this session were archived without a summary to make room; the newest steps follow."
+    /// Whether a message holds what stands for the conversation before it.
+    static func carriesSummary(_ content: String) -> Bool { content.contains(heading) || content.contains(trimmedHeading) }
 
     /// The characters of a conversation, for estimating how much a compaction saved.
     public static func textSize(_ messages: [ChatMessage]) -> Int {
@@ -170,13 +173,17 @@ public enum Compaction {
         }
         guard !summary.isEmpty else { throw MasonError("The model returned no summary, so the conversation was left as it is.") }
         // Mason attaches the files touched and the current plan itself, so they never depend on the summary.
-        var block = heading + "\n" + summary + requests(session)
+        var block = heading + "\n" + summary
         let touched = filesTouched(older, session: session)
         if !touched.isEmpty { block += "\n\nFiles touched so far: " + touched.joined(separator: ", ") }
         if let plan = session.planSteps, !plan.isEmpty { block += "\n\nThe current plan (update it with update_plan):\n" + PlanStep.text(plan) }
+        let earlier = TurnPlaces.Earlier(summary: block, requests: requests(session))
+        session.earlier = earlier
+        block = earlier.text
         if session.archived == nil { session.archived = [] }
         session.archived?.append(contentsOf: older)
         var tail = Array(session.messages[start...])
+        TurnPlaces.shortened(&session, keptFrom: start, added: tail.first.map { $0.role != "user" } ?? false)
         if tail.isEmpty {
             // Nothing follows, so the summary travels with the next request, like an undo note.
             session.pendingNote = (session.pendingNote.map { $0 + "\n\n" } ?? "") + block
@@ -301,17 +308,21 @@ public enum Compaction {
         while start > 1, session.messages[start].role == "tool" { start -= 1 }
         guard start > 1 else { return false }
         let older = session.messages[1..<start]
-        var block = "The earlier steps of this session were archived without a summary to make room; the newest steps follow."
+        var block = trimmedHeading
         let touched = filesTouched(older, session: session)
         if !touched.isEmpty { block += "\n\nFiles touched so far: " + touched.joined(separator: ", ") }
         if let plan = session.planSteps, !plan.isEmpty { block += "\n\nThe current plan (update it with update_plan):\n" + PlanStep.text(plan) }
         // The request itself stays: it is the first user message.
         if session.turns.isEmpty, let request = older.first(where: { $0.role == "user" }) {
             block = String(request.content.prefix(1024)) + "\n\n" + block
-        } else { block += requests(session) }
+        }
+        let earlier = TurnPlaces.Earlier(summary: block, requests: requests(session))
+        session.earlier = earlier
+        block = earlier.text
         if session.archived == nil { session.archived = [] }
         session.archived?.append(contentsOf: older)
         var tail = Array(session.messages[start...])
+        TurnPlaces.shortened(&session, keptFrom: start, added: tail.first?.role != "user")
         if tail.first?.role == "user" { tail[0].content = block + "\n\n" + tail[0].content }
         else { tail.insert(ChatMessage(role: "user", content: block), at: 0) }
         session.messages = [session.messages[0]] + tail

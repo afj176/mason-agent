@@ -112,10 +112,11 @@ public enum Rewind {
         // The conversation's cut is found first, so nothing changes when it cannot be made.
         var cut: Int?
         if choice != .files {
-            guard let found = SessionTransfer.messageIndex(session, turn: index) else {
-                throw MasonError("That message was replaced by a summary when the session was compacted. Rewind to a later one.")
+            switch TurnPlaces.place(session, turn: index) {
+            case .at(let place): cut = place
+            case .summarized: throw MasonError("That message \(TurnPlaces.summarizedWhy) The conversation stays as it is. Rewind to a later one, or the files only.")
+            case .unknown: throw MasonError("That message \(TurnPlaces.unknownWhy) The conversation stays as it is. Rewind to another one, or the files only.")
             }
-            cut = found
         }
         if choice != .conversation {
             // Newest first, each later run's changes go back, with Undo run's conflict rule.
@@ -129,8 +130,7 @@ public enum Rewind {
             let turn = session.turns[index]
             let removed = Set(session.turns[index...].map(\.id))
             result.removedReplies = session.turns.count - index
-            session.messages = Array(session.messages.prefix(cut))
-            session.turns = Array(session.turns.prefix(index))
+            let summary = TurnPlaces.cut(&session, turn: index, at: cut)
             session.activities = Array(session.activities.prefix(min(turn.firstActivity, session.activities.count)))
             session.decisions = session.decisions?.filter { !removed.contains($0.turn) }
             if session.decisions?.isEmpty == true { session.decisions = nil }
@@ -145,6 +145,7 @@ public enum Rewind {
                 session.pendingNote = result.skipped.isEmpty ? nil
                     : "The user rewound to before an earlier request. These files were changed outside Mason and left as they are: " + result.skipped.joined(separator: ", ") + "."
             }
+            if let summary { session.pendingNote = summary + (session.pendingNote.map { "\n\n" + $0 } ?? "") }
         }
         session.updated = Date()
         try store.save(session)

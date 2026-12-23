@@ -146,7 +146,7 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
 /// Rewinds to before request `turn`. Files: each later request's files go back as Undo run puts them back, newest first,
 /// and a file changed outside Mason since is left as it is and named. Conversation: that request and every later one
 /// leave the session (messages, steps and turns), so the model no longer sees them. The caller puts the request's text
-/// back in the box.
+/// back in the box. Throws, with nothing changed, when the place to cut the conversation at isn't known.
 Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what);
 /// The CLI's list: one line per request, newest last: "Lets build a 5 page website…" and "6 files".
 std::vector<std::pair<std::string, std::string>> rewind_choices(const Session& session, const fs::path& home);

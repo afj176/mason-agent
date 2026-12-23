@@ -211,7 +211,7 @@ std::optional<std::string> Controller::rewind(const std::string& turn_id, mason:
     const std::string request = current->turns[index].request;
     const fs::path where = home_or_default(home());
     bool done = false;
-    apply(*this, current, running, [&](Session& s) { done = true; return mason::keep::rewind(s, where, index, what); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, what != mason::keep::Rewind::Conversation, restored_at);
+    apply(*this, current, running, [&](Session& s) { const mason::keep::Outcome outcome = mason::keep::rewind(s, where, index, what); done = true; return outcome; }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, what != mason::keep::Rewind::Conversation, restored_at);
     if (!done) return std::nullopt;
     return request;
 }

@@ -25,6 +25,7 @@
 #include "step_out.hpp"
 #include "edits.hpp"
 #include "file_mentions.hpp"
+#include "turn_places.hpp"
 #include "sandbox.hpp"
 
 #include <algorithm>
@@ -1672,7 +1673,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         else if (const std::string asked = to_lower(request); asked.find("computer") != std::string::npos || asked.find(" app") != std::string::npos || asked.find("window") != std::string::npos) request_context += std::string(computer::kOff) + "\n";
     }
     if (!session.messages.empty() && session.messages.front().role == "system") session.messages.front().content = prompt;
-    else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
+    else {
+        session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
+        turn_places::inserted(session, 0);
+    }
     // Hooks (docs/design/harness-parity.md §12): the user's run as they are; the project's are asked about once, and
     // again whenever they change.
     hooks_.clear();
@@ -1752,6 +1756,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         }
         prepared += "\n\n" + std::string(file_mentions::kReferencedHeader) + "\n" + listed;
     }
+    Turn turn;
+    turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
     session.messages.push_back({"user", (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + prepared, {}, ""});
     session.messages.back().images = std::move(session.pending_images);
     session.pending_images.clear();
@@ -1759,7 +1765,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // A suggestion belongs to the answer it came with; a new request leaves an undecided one behind.
     session.suggested_note.clear();
     suggested_note_ = false;
-    Turn turn;
     turn.request = input;
     turn.skills = added_skills;
     turn.first_activity = session.activities.size();
@@ -2422,6 +2427,7 @@ void Agent::close_open_calls(Session& session) {
         for (const ToolCall& call : calls) {
             if (answered.count(call.id)) continue;
             session.messages.insert(session.messages.begin() + static_cast<std::ptrdiff_t>(insert_at), ChatMessage{"tool", "Not run: the request was stopped first.", {}, call.id});
+            turn_places::inserted(session, insert_at);
             answered.insert(call.id);
             insert_at++;
         }
@@ -2710,6 +2716,7 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
     Turn turn;
     turn.request = request;
     turn.first_activity = session.activities.size();
+    turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
     turn.started = now_iso();
     session.turns.push_back(std::move(turn));
     session.state = "Running";

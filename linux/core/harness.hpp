@@ -159,6 +159,10 @@ constexpr size_t kClearAbove = 300;
 constexpr double kClearedEnough = 0.6;
 /// The thread's line for a compaction that only cleared old results.
 constexpr const char* kClearedLine = "Cleared old tool results to make room";
+/// The latest three requests in the user's words, as they stand after a summary; "" when there are none.
+std::string recent_requests(const Session& session);
+/// Whether a message holds what stands for the conversation before it.
+bool carries_summary(const std::string& content);
 /// What a cleared result says: "[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need
 /// it.]", naming the tool and its main argument.
 std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines);

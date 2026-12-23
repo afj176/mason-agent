@@ -1915,13 +1915,7 @@ public sealed partial class MainWindow
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
                 var dest=session.Workspace+"-"+slug;
                 var origin=await CodeExperiment.Fork(session,dest,"mason/"+slug,CancellationToken.None);
-                var fork=store.New(dest);fork.Experiment=origin;fork.Model=session.Model;
-                fork.Permission=session.Permission;fork.Mode=session.Mode;fork.Milestones=session.Milestones.ToArray();
-                fork.Messages.AddRange(session.Messages);
-                fork.Turns.AddRange(session.Turns.Where(t=>!t.Rewound).Select(t=>new CodeTurn{Role=t.Role,Text=t.Text,Evidence=t.Evidence}));
-                fork.Shell=session.Shell;fork.ShellExecutable=session.ShellExecutable;fork.Reasoning=session.Reasoning;
-                fork.Title=slug;store.Save(fork);
-                Select(fork,store.ProjectForWorkspace(dest));
+                Select(CodeExperiment.Continue(store,session,dest,origin,slug),store.ProjectForWorkspace(dest));
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
         MenuFlyoutItem RemoveProjectItem(CodeProject target)

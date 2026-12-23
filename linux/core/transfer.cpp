@@ -2,6 +2,7 @@
 
 #include "agent.hpp"
 #include "sanitized.hpp"
+#include "turn_places.hpp"
 
 namespace mason::transfer {
 
@@ -10,26 +11,11 @@ const char* const kHelp =
     "/export FILE [sanitized] Save this session as a file; \"sanitized\" leaves out the project's path, likely secrets, pictures and the text of files\n"
     "/import FILE             Add an exported session to this project";
 
-namespace {
-
-/// The position of the user message that began turn `index`, counted from the end so that messages a compaction
-/// replaced do not shift it. Nothing when that request has been summarized away.
-std::optional<size_t> message_index(const Session& session, size_t index) {
-    size_t remaining = session.turns.size() - index;
-    for (size_t position = session.messages.size(); position-- > 0;) {
-        if (session.messages[position].role != "user") continue;
-        if (--remaining == 0) return position;
-    }
-    return std::nullopt;
-}
-
-}  // namespace
-
 SessionFork fork(Session& source, SessionStore& store, size_t index, bool restore_files) {
     if (source.state == "Running") throw Error("Stop the request that is running before forking.");
     if (index >= source.turns.size()) throw Error("Give the number of a request in this session.");
-    const std::optional<size_t> cut = message_index(source, index);
-    if (!cut) throw Error("That request was replaced by a summary when the session was compacted. Fork from a later one.");
+    const turn_places::Place place = turn_places::find(source, index);
+    if (place.kind != turn_places::Place::Kind::At) throw Error(std::string("That request ") + turn_places::why(place) + (place.kind == turn_places::Place::Kind::Summarized ? " Fork from a later one." : " Fork from another one."));
     const Turn turn = source.turns[index];
     SessionFork made;
     made.request = turn.request;
@@ -50,8 +36,10 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
     copy.title = (utf8_length(source.title) > 46 ? utf8_prefix(source.title, 46) + "…" : source.title) + " · fork";
     copy.ask_only = source.ask_only;
     copy.agent = source.agent;
-    copy.messages.assign(source.messages.begin(), source.messages.begin() + static_cast<std::ptrdiff_t>(*cut));
-    copy.turns.assign(source.turns.begin(), source.turns.begin() + static_cast<std::ptrdiff_t>(index));
+    copy.messages = source.messages;
+    copy.turns = source.turns;
+    copy.earlier = source.earlier;
+    copy.pending_note = turn_places::cut(copy, index, place.at);
     copy.activities.assign(source.activities.begin(), source.activities.begin() + static_cast<std::ptrdiff_t>(std::min(turn.first_activity, source.activities.size())));
     copy.archived = source.archived;
     copy.compactions = source.compactions;
@@ -96,6 +84,7 @@ Session import_session(const std::string& data, SessionStore& store, const std::
     target.agent = source.agent;
     target.archived = source.archived;
     target.compactions = source.compactions;
+    target.earlier = source.earlier;
     target.detail = std::string("Imported ") + (exported.value("sanitized", false) ? "a sanitized" : "a") + " session. File history and undo stay with the original.";
     store.save(target);
     return target;

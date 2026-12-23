@@ -680,6 +680,7 @@ public enum DesignRecord {
             if session.turns.isEmpty {
                 var turn = Turn(request: note, firstActivity: session.activities.count)
                 turn.started = Date(); turn.finished = Date()
+                turn.firstMessage = session.messages.count
                 session.turns.append(turn)
             }
             let last = session.turns.count - 1

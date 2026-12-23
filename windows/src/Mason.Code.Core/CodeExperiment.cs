@@ -37,6 +37,17 @@ public static class CodeExperiment
         await CodeWorktree.Create(parent.Root,destination,branch,ct,revision);
         return new(parent.Root,session.Id,session.Turns.LastOrDefault()?.Id,revision);
     }
+    /// <summary>The session that goes on in the worktree: the conversation, its requests and the plan travel with it.</summary>
+    public static CodeSession Continue(CodeStore store,CodeSession session,string destination,ExperimentOrigin origin,string title)
+    {
+        var fork=store.New(destination);fork.Experiment=origin;fork.Title=title;fork.Model=session.Model;fork.AskedForImages=session.AskedForImages;
+        fork.Permission=session.Permission;fork.Mode=session.Mode;fork.Milestones=session.Milestones.ToArray();
+        fork.Messages.AddRange(session.Messages);
+        fork.Turns.AddRange(session.Turns.Where(t=>!t.Rewound).Select(t=>new CodeTurn{Role=t.Role,Text=t.Text,Evidence=t.Evidence,MessageIndex=t.MessageIndex}));
+        fork.Shell=session.Shell;fork.ShellExecutable=session.ShellExecutable;fork.Reasoning=session.Reasoning;
+        store.Save(fork);
+        return fork;
+    }
     public static async Task<string[]> Changed(CodeWorkspace fork,ExperimentOrigin origin,CancellationToken ct)
     {
         string tree=await Snapshot(fork,ct);

@@ -223,6 +223,7 @@ json to_json(const Session& session) {
             changes.push_back(std::move(item));
         }
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
+        if (turn.first_message) saved["firstMessage"] = *turn.first_message;
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
@@ -253,6 +254,7 @@ json to_json(const Session& session) {
     if (session.asked_for_images) result["askedForImages"] = true;
     if (!session.network.empty()) result["network"] = session.network;
     if (session.compactions > 0) result["compactions"] = session.compactions;
+    if (session.earlier) result["earlier"] = {{"summary", session.earlier->summary}, {"requests", session.earlier->requests}};
     if (!session.caught.empty()) result["caught"] = caught_json(session.caught);
     if (session.tokens_per_second > 0) result["tokensPerSecond"] = session.tokens_per_second;
     if (!session.automatic_compaction) result["automaticCompaction"] = false;
@@ -391,6 +393,7 @@ Session session_from_json(const json& value) {
         }
         session.milestones.push_back(std::move(milestone));
     }
+    if (value.contains("earlier") && value["earlier"].is_object()) session.earlier = Session::Earlier{value["earlier"].value("summary", ""), value["earlier"].value("requests", "")};
     for (const json& item : value.value("messages", json::array())) session.messages.push_back(message_from_json(item));
     for (const json& item : value.value("archived", json::array())) session.archived.push_back(message_from_json(item));
     for (const json& item : value.value("activities", json::array())) {
@@ -406,6 +409,7 @@ Session session_from_json(const json& value) {
         turn.answer = item.value("answer", "");
         turn.undone = item.value("undone", false);
         turn.first_activity = item.value("firstActivity", size_t{0});
+        if (item.contains("firstMessage") && item["firstMessage"].is_number_integer()) turn.first_message = item["firstMessage"].get<std::ptrdiff_t>();
         if (item.contains("steering") && item["steering"].is_array()) {
             for (const json& text : item["steering"]) {
                 if (text.is_string()) turn.steering.push_back(text.get<std::string>());
@@ -467,7 +471,7 @@ std::optional<int64_t> stamp_of(const fs::path& file, uintmax_t* size) {
 /// A session's summary, as the index keeps it: everything but the heavy parts.
 json light_json(const Session& session) {
     json light = to_json(session);
-    for (const char* heavy : {"messages", "activities", "turns", "archived", "caught"}) light.erase(heavy);
+    for (const char* heavy : {"messages", "activities", "turns", "archived", "caught", "earlier"}) light.erase(heavy);
     return light;
 }
 
@@ -796,6 +800,7 @@ void SessionStore::save(Session& session) {
         session.turns = std::move(full->turns);
         session.archived = std::move(full->archived);
         session.caught = std::move(full->caught);
+        session.earlier = std::move(full->earlier);
         session.partial = false;
     }
     session.updated = now_iso();
@@ -808,10 +813,11 @@ void SessionStore::save(Session& session) {
         std::vector<Activity> activities = std::move(session.activities);
         std::vector<Turn> turns = std::move(session.turns);
         std::vector<Caught> caught = std::move(session.caught);
-        session.messages.clear(), session.archived.clear(), session.activities.clear(), session.turns.clear(), session.caught.clear();
+        std::optional<Session::Earlier> earlier = std::move(session.earlier);
+        session.messages.clear(), session.archived.clear(), session.activities.clear(), session.turns.clear(), session.caught.clear(), session.earlier.reset();
         stub = session;
         session.messages = std::move(messages), session.archived = std::move(archived), session.activities = std::move(activities);
-        session.turns = std::move(turns), session.caught = std::move(caught);
+        session.turns = std::move(turns), session.caught = std::move(caught), session.earlier = std::move(earlier);
     }
     stub.partial = true;
     stub.partial_turns = latest->turns.size();

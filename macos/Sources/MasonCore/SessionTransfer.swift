@@ -22,24 +22,18 @@ public enum SessionTransfer {
         var session: Session
     }
 
-    /// The position of the user message that began turn `index`, counted from the end so that messages a compaction
-    /// replaced do not shift it. Nil when that request has been summarized away.
-    static func messageIndex(_ session: Session, turn index: Int) -> Int? {
-        var remaining = session.turns.count - index
-        for position in session.messages.indices.reversed() where session.messages[position].role == "user" {
-            remaining -= 1
-            if remaining == 0 { return position }
-        }
-        return nil
-    }
-
     /// A new session holding the conversation before request number `index` (from 0). With `restoreFiles`, the project
     /// goes back to how it was before that request: each later request's changes are undone, newest first. A file
     /// changed since is left alone and reported.
     public static func fork(_ source: inout Session, store: SessionStore, turn index: Int, restoreFiles: Bool) throws -> Fork {
         guard source.state != "Running" else { throw MasonError("Stop the request that is running before forking.") }
         guard source.turns.indices.contains(index) else { throw MasonError("Give the number of a request in this session.") }
-        guard let cut = messageIndex(source, turn: index) else { throw MasonError("That request was replaced by a summary when the session was compacted. Fork from a later one.") }
+        let cut: Int
+        switch TurnPlaces.place(source, turn: index) {
+        case .at(let place): cut = place
+        case .summarized: throw MasonError("That request \(TurnPlaces.summarizedWhy) Fork from a later one.")
+        case .unknown: throw MasonError("That request \(TurnPlaces.unknownWhy) Fork from another one.")
+        }
         let turn = source.turns[index]
         var restored: [String] = [], skipped: [String] = []
         if restoreFiles {
@@ -52,8 +46,10 @@ public enum SessionTransfer {
         fork.title = (source.title.count > 46 ? String(source.title.prefix(46)) + "…" : source.title) + " · fork"
         fork.askOnly = source.askOnly
         fork.agent = source.agent
-        fork.messages = Array(source.messages.prefix(cut))
-        fork.turns = Array(source.turns.prefix(index))
+        fork.messages = source.messages
+        fork.turns = source.turns
+        fork.earlier = source.earlier
+        fork.pendingNote = TurnPlaces.cut(&fork, turn: index, at: cut)
         fork.activities = Array(source.activities.prefix(min(turn.firstActivity, source.activities.count)))
         fork.archived = source.archived
         fork.compactions = source.compactions
@@ -101,6 +97,7 @@ public enum SessionTransfer {
         target.agent = source.agent
         target.archived = source.archived
         target.compactions = source.compactions
+        target.earlier = source.earlier
         target.detail = "Imported \(exported.sanitized ? "a sanitized" : "a") session. File history and undo stay with the original."
         try store.save(target)
         return target

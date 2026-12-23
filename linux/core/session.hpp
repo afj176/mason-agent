@@ -150,6 +150,9 @@ struct Turn {
     std::vector<FileChange> changes;
     bool undone = false;
     size_t first_activity = 0;
+    /// Where this request's messages begin in the conversation (turn_places.hpp); nothing in sessions saved before it was
+    /// kept.
+    std::optional<std::ptrdiff_t> first_message = std::nullopt;
     /// What Mason caught during this request.
     std::vector<Caught> caught;
     /// Steps a stopped loop would have used up to the step limit; 0 when none was stopped.
@@ -248,6 +251,14 @@ struct Session {
     /// Messages a compaction replaced with a summary, oldest first.
     std::vector<ChatMessage> archived;
     int compactions = 0;
+    /// What stands for the messages that the latest compaction took out: the summary, and the list of the newest requests
+    /// written after it. It is part of the first message after them, and is kept here for a rewind that takes that
+    /// message away.
+    struct Earlier {
+        std::string summary, requests;
+        std::string text() const { return summary + requests; }
+    };
+    std::optional<Earlier> earlier = std::nullopt;
     /// Follow-ups waiting their turn, oldest first. "/queue" resumes them after a stop.
     std::vector<FollowUp> pending_input;
     /// Comments on lines of the project, sent with the next request.

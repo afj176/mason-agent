@@ -1035,7 +1035,7 @@ public final class Agent {
         instructionFolders = []
         if helperScope == nil, let instructions = ProjectInstructions.base(workspace, home: userHome.path) { prompt += "\n\n" + instructions }
         if session.messages.first?.role == "system" { session.messages[0].content = prompt }
-        else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0) }
+        else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0); TurnPlaces.inserted(&session, at: 0) }
         // Hooks (harness-parity §12): the user's run as they are; the project's are asked about once, and again
         // whenever they change.
         hooks = []; stopBlocks = 0
@@ -1098,6 +1098,7 @@ public final class Agent {
                     // Refused: the request shows, but nothing goes to the model.
                     var refused = Turn(request: input, firstActivity: session.activities.count)
                     refused.started = Date()
+                    refused.firstMessage = session.messages.count
                     session.turns.append(refused)
                     session.state = "Stopped"
                     session.detail = "A UserPromptSubmit hook refused this request" + (submitted.reason.isEmpty ? "." : ": " + submitted.reason)
@@ -1115,9 +1116,10 @@ public final class Agent {
             let context = helperScope == nil ? requestContext(session, workspace: workspace, skills: builtin, matches: matches) : ""
             var message = ChatMessage(role: "user", content: context + (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced + pictures.note + hookNote)
             if !pictures.images.isEmpty { message.images = pictures.images }
+            var started = Turn(request: input, firstActivity: session.activities.count)
+            started.firstMessage = session.messages.count
             session.messages.append(message)
             session.pendingNote = nil
-            var started = Turn(request: input, firstActivity: session.activities.count)
             started.started = Date()
             started.skills = builtin.isEmpty ? nil : builtin
             let design = comments.filter(\.isDesign)
@@ -1629,6 +1631,7 @@ public final class Agent {
             while insertAt < session.messages.count, session.messages[insertAt].role == "tool" { insertAt += 1 }
             for call in message.toolCalls ?? [] where !answered.contains(call.id) {
                 session.messages.insert(ChatMessage(role: "tool", content: "Not run: the request was stopped first.", toolCallId: call.id), at: insertAt)
+                TurnPlaces.inserted(&session, at: insertAt)
                 answered.insert(call.id); insertAt += 1
             }
             index += 1

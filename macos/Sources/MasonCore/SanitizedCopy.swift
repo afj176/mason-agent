@@ -34,7 +34,7 @@ public struct SanitizedCopy {
         var made = Session(workspace: Self.workspace)
         made.id = from.id; made.title = clean(from.title); made.detail = clean(from.detail); made.updated = from.updated
         made.permission = from.permission; made.askOnly = from.askOnly; made.network = from.network; made.state = from.state
-        made.promptTokens = from.promptTokens; made.agent = from.agent; made.compactions = from.compactions
+        made.promptTokens = from.promptTokens; made.agent = from.agent; made.compactions = from.compactions; made.earlier = from.earlier.map { TurnPlaces.Earlier(summary: clean($0.summary), requests: clean($0.requests)) }
         made.repeatStop = from.repeatStop.map { RepeatStop(tool: $0.tool, subject: clean($0.subject), times: $0.times, model: $0.model) }
         made.ending = from.ending; made.reasoning = from.reasoning; made.askedAboutImages = from.askedAboutImages
         made.automaticCompaction = from.automaticCompaction; made.contextWindow = from.contextWindow; made.tokensPerSecond = from.tokensPerSecond
@@ -58,7 +58,7 @@ public struct SanitizedCopy {
 
     private func turn(_ from: Turn) -> Turn {
         var made = Turn(request: clean(from.request), firstActivity: from.firstActivity)
-        made.id = from.id; made.answer = clean(withoutCall(from.answer)); made.undone = from.undone; made.started = from.started; made.finished = from.finished
+        made.id = from.id; made.firstMessage = from.firstMessage; made.answer = clean(withoutCall(from.answer)); made.undone = from.undone; made.started = from.started; made.finished = from.finished
         made.caught = from.caught?.map(caught)
         made.notes = from.notes?.map { TurnNote(at: $0.at, text: clean(withoutCall($0.text))) }
         made.steering = from.steering?.map(clean); made.skills = from.skills; made.thought = from.thought

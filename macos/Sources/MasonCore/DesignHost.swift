@@ -22,6 +22,7 @@ extension Agent {
         let files = DesignVariants.files(for: original.path, count: max(2, min(4, count)), existing: existing)
         var turn = Turn(request: DesignWords.variantsHeader(original.name) + (way.isEmpty ? "" : " · " + way), firstActivity: session.activities.count)
         turn.started = Date()
+        turn.firstMessage = session.messages.count
         session.turns.append(turn)
         session.state = "Running"; session.detail = ""; session.ending = nil
         let base = session

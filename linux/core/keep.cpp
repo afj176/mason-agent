@@ -7,6 +7,7 @@
 #include "harness.hpp"
 #include "planning.hpp"
 #include "shell.hpp"
+#include "turn_places.hpp"
 #include "workspace.hpp"
 
 namespace mason::keep {
@@ -786,42 +787,15 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
 
 namespace {
 
-/// Where request `turn`'s own message starts in the conversation: the user message that carries its text, counted from
-/// the end so a request typed twice finds the right one. Nothing when compaction folded it into a summary.
-std::optional<size_t> request_message(const Session& session, size_t turn) {
-    const std::string request = trim(session.turns[turn].request);
-    if (request.empty()) return std::nullopt;
-    size_t later = 0;
-    for (size_t i = turn + 1; i < session.turns.size(); i++) later += trim(session.turns[i].request) == request ? 1 : 0;
-    for (size_t i = session.messages.size(); i-- > 0;) {
-        const ChatMessage& message = session.messages[i];
-        if (message.role != "user") continue;
-        const std::string content = trim(message.content);
-        if (content != request && !ends_with(content, "\n\n" + request) && !ends_with(content, request)) continue;
-        if (later == 0) return i;
-        later--;
-    }
-    return std::nullopt;
-}
-
-/// Takes request `turn` and every later one out of the session: their messages, steps and turns.
-void drop_turns(Session& session, size_t turn) {
-    // The first of these requests (or a later one) whose message is still in the conversation marks where it is cut.
-    std::optional<size_t> cut;
-    for (size_t i = turn; i < session.turns.size() && !cut; i++) cut = request_message(session, i);
-    if (cut) {
-        session.messages.erase(session.messages.begin() + static_cast<std::ptrdiff_t>(*cut), session.messages.end());
-    } else {
-        // Compaction folded these requests into its summary: only the instructions are kept, so nothing of them is left.
-        const bool system = !session.messages.empty() && session.messages.front().role == "system";
-        session.messages.erase(session.messages.begin() + (system ? 1 : 0), session.messages.end());
-    }
+/// Takes request `turn` and every later one out of the session: their messages from `at` on, steps and turns. Returns
+/// the summary that went with them, for the next request.
+std::string drop_turns(Session& session, size_t turn, size_t at) {
     const size_t first = std::min(session.turns[turn].first_activity, session.activities.size());
+    const std::string summary = turn_places::cut(session, turn, at);
     std::set<std::string> gone;
     for (size_t i = first; i < session.activities.size(); i++) gone.insert(session.activities[i].id);
     session.activities.erase(session.activities.begin() + static_cast<std::ptrdiff_t>(first), session.activities.end());
     session.caught.erase(std::remove_if(session.caught.begin(), session.caught.end(), [&](const Caught& entry) { return !entry.activity_id.empty() && gone.count(entry.activity_id); }), session.caught.end());
-    session.turns.erase(session.turns.begin() + static_cast<std::ptrdiff_t>(turn), session.turns.end());
     // Decisions about files no request still changes go with them.
     std::set<std::string> still;
     for (const Turn& item : session.turns) {
@@ -834,6 +808,7 @@ void drop_turns(Session& session, size_t turn) {
     session.prompt_tokens = 0;
     session.state = "Ready";
     session.detail.clear();
+    return summary;
 }
 
 }  // namespace
@@ -842,6 +817,12 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
     Outcome outcome;
     if (turn >= session.turns.size()) { outcome.message = "There is no such message to rewind to."; return outcome; }
     const std::string request = session.turns[turn].request;
+    // The conversation's cut is found first, so nothing changes when it cannot be made.
+    const turn_places::Place place = turn_places::find(session, turn);
+    if (what != Rewind::Files && place.kind != turn_places::Place::Kind::At) {
+        throw Error(std::string("That message ") + turn_places::why(place) + " The conversation stays as it is. Rewind to " +
+                    (place.kind == turn_places::Place::Kind::Summarized ? "a later one" : "another one") + ", or the files only.");
+    }
     if (what != Rewind::Conversation) {
         // Newest first, so each request's files go back to what the one before it left.
         for (size_t i = session.turns.size(); i-- > turn;) {
@@ -859,7 +840,7 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
             return std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) != outcome.conflicts.end();
         }), outcome.done.end());
     }
-    if (what != Rewind::Files) drop_turns(session, turn);
+    const std::string summary = what == Rewind::Files ? "" : drop_turns(session, turn, place.at);
     std::vector<std::string> said;
     if (what == Rewind::Files) said.push_back(outcome.done.empty() ? "No files to put back." : "Put back " + count_files(outcome.done.size()) + ".");
     else if (what == Rewind::Conversation) said.push_back("Rewound the conversation to before “" + short_request(request) + "”. The files are as they were.");
@@ -876,6 +857,7 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
     } else {
         session.pending_note.clear();
     }
+    if (!summary.empty()) session.pending_note = summary + (session.pending_note.empty() ? "" : "\n\n" + session.pending_note);
     return outcome;
 }
 
