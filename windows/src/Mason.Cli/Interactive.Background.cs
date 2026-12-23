@@ -39,8 +39,9 @@ internal sealed partial class Interactive
                 int n = Array.IndexOf(CodeBackground.List(tasks, projectScope.Root), id) + 1;
                 if (kind == CodeBackground.Watcher.DoneKind) { Term.Line(Term.Paint(Term.Accent, "  " + CodeBackground.Watcher.Words(spec.Name, kind)) + Term.Paint(Term.Dim, $"  ·  /bg apply {n} reviews its files")); return; }
                 // The run asking is named, so an OK is never given to the wrong request.
-                Term.Line(Term.Paint(Term.Yellow, "  Approval for " + spec.Name) + Term.Paint(Term.Dim, $"  ·  /bg allow {n} or /bg deny {n}  ·  /bg open {n} goes to it"));
-                if (tasks.Status(id).Decision is { } waiting) ShowRequest(waiting.Approval);
+                var status = tasks.Status(id);
+                Term.Line(Term.Paint(Term.Yellow, "  Approval for " + spec.Name) + Term.Paint(Term.Dim, $"  ·  {CodeBackground.HowToAnswer(n, status)}  ·  /bg open {n} goes to it"));
+                if (status.Decision is { } waiting) ShowRequest(waiting.Approval);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException) { }
         });
@@ -50,50 +51,49 @@ internal sealed partial class Interactive
     async Task Background(string rest)
     {
         var tasks = new LocalTasks(host);
-        rest = rest.Trim();
-        var words = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
-        string verb = words.Length == 0 ? "" : words[0].ToLowerInvariant();
-        Guid Numbered()
+        var runs = CodeBackground.List(tasks, projectScope.Root);
+        var command = BackgroundCommand.Read(rest, runs.Length);
+        switch (command.Verb)
         {
-            var runs = CodeBackground.List(tasks, projectScope.Root);
-            if (words.Length < 2 || !int.TryParse(words[1], out var n) || n < 1 || n > runs.Length)
-                throw new ArgumentException(runs.Length == 0 ? "No background runs in this project. /bg REQUEST starts one." : "Choose a run from 1 to " + runs.Length + ". /bg lists them.");
-            return runs[n - 1];
-        }
-        switch (verb)
-        {
-            case "": case "list": Lines(CodeBackground.ListText(tasks, projectScope.Root)); return;
+            case "list": Lines(CodeBackground.ListText(tasks, projectScope.Root)); return;
             case "help": Lines(CodeBackground.Usage); return;
-            case "allow" or "deny" when words.Length is 2 or 3 && int.TryParse(words[1], out _):
-            {
-                var id = Numbered(); var status = tasks.Status(id);
-                if (status.Decision is not { } waiting || !status.Active) throw new ArgumentException("Run " + words[1] + " is not waiting for an OK.");
-                var answered = CodeBackground.Answer(tasks, id, waiting, verb == "allow", words.Length == 3 ? words[2] : null, "/bg allow " + words[1]);
-                Lines(answered + ": " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 90));
+            case "allow" or "deny":
+                foreach (var said in CodeBackground.Answer(tasks, runs, command.Numbers, command.Verb == "allow")) Lines(Term.Clip(said, 110));
                 return;
-            }
-            case "stop" when words.Length == 2 && int.TryParse(words[1], out _):
-            {
-                var id = Numbered(); tasks.Cancel(id);
-                Lines("Stop " + tasks.Spec(id).Name + ": asked it to stop.");
+            case "pick": Lines(Term.Clip(CodeBackground.Pick(tasks, runs, command.Numbers[0], command.Numbers[1]), 110)); return;
+            case "open": await OpenBackground(tasks, runs[command.Numbers[0] - 1]); return;
+            case "apply": await ApplyBackground(tasks, runs[command.Numbers[0] - 1]); return;
+            case "stop":
+                foreach (var id in command.Numbers.Select(n => runs[n - 1]))
+                {
+                    bool active = tasks.Status(id).Active; var name = tasks.Spec(id).Name;
+                    tasks.Cancel(id);
+                    Lines(active ? "Stop " + name + ": asked it to stop." : name + " is not running.");
+                }
                 return;
-            }
-            case "open" when words.Length == 2 && int.TryParse(words[1], out _): await OpenBackground(tasks, Numbered()); return;
-            case "apply" when words.Length == 2 && int.TryParse(words[1], out _): await ApplyBackground(tasks, Numbered()); return;
-            case "discard" when words.Length == 2 && int.TryParse(words[1], out _):
-            {
-                var id = Numbered(); var spec = tasks.Spec(id);
-                if (tasks.Status(id).Active) throw new ArgumentException("Stop it first with /bg stop " + words[1] + ".");
-                Term.Write("  " + (spec.Branch != null ? "Remove the worktree " + spec.Workspace + " and branch " + spec.Branch + "? Changes you did not apply are lost." : "Remove " + spec.Name + " from the list? Its edits stay in your project folder.") + "  y/n › ");
-                if (Choose("yn\x1b", CancellationToken.None) != 'y') { Term.Line("kept"); return; }
-                Term.Line("yes");
-                await Busy("Discarding", async token => { await CodeBackground.Discard(tasks, id, token); return true; });
-                Lines("Discarded " + spec.Name + ".");
+            case "discard":
+                foreach (var n in command.Numbers) await DiscardBackground(tasks, runs[n - 1], n);
                 return;
-            }
         }
-        if (rest.StartsWith("--same-folder ", StringComparison.OrdinalIgnoreCase)) { await StartBackground(tasks, rest["--same-folder ".Length..].Trim(), sameFolder: true); return; }
-        await StartBackground(tasks, rest);
+        if (command.Doubtful)
+        {
+            Term.Write("  There is no /bg " + command.Request + ". Start it as a request?  y/n › ");
+            if (Choose("yn\x1b", CancellationToken.None) != 'y') { Term.Line("no"); Term.Line(Term.Paint(Term.Dim, "  Nothing was started. /bg help lists the commands.")); return; }
+            Term.Line("yes");
+        }
+        await StartBackground(tasks, command.Request, command.SameFolder);
+    }
+
+    /// <summary>/bg discard N: asks, then removes the run's worktree and branch.</summary>
+    async Task DiscardBackground(LocalTasks tasks, Guid id, int number)
+    {
+        var spec = tasks.Spec(id);
+        if (tasks.Status(id).Active) { Lines("Stop " + spec.Name + " first with /bg stop " + number + "."); return; }
+        Term.Write("  " + (spec.Branch != null ? "Remove the worktree " + spec.Workspace + " and branch " + spec.Branch + "? Changes you did not apply are lost." : "Remove " + spec.Name + " from the list? Its edits stay in your project folder.") + "  y/n › ");
+        if (Choose("yn\x1b", CancellationToken.None) != 'y') { Term.Line("kept"); return; }
+        Term.Line("yes");
+        await Busy("Discarding", async token => { await CodeBackground.Discard(tasks, id, token); return true; });
+        Lines("Discarded " + spec.Name + ".");
     }
 
     /// <summary>The model in use, as a background run reaches it: the same server, kept alive while the run needs it.</summary>
@@ -159,7 +159,7 @@ internal sealed partial class Interactive
             if (CodeBackground.State(status) == CodeBackground.NeedsOk && line != said)
             {
                 int n = Array.IndexOf(CodeBackground.List(tasks, projectScope.Root), id) + 1;
-                Term.Status(""); Term.Line("  " + Term.Paint(Term.Yellow, CodeBackground.NeedsOk) + Term.Paint(Term.Dim, $"  ·  /bg allow {n} or /bg deny {n}")); said = line;
+                Term.Status(""); Term.Line("  " + Term.Paint(Term.Yellow, CodeBackground.NeedsOk) + Term.Paint(Term.Dim, "  ·  " + CodeBackground.HowToAnswer(n, status))); said = line;
                 if (status.Decision is { } waiting) ShowRequest(waiting.Approval);
             }
             Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Term.Clip(line, Math.Max(20, Term.Width - 30))}  ·  Esc stops watching");

@@ -221,6 +221,8 @@ struct BackgroundApprovalCard: View {
     @EnvironmentObject var model: AppModel
     let task: MasonCore.BackgroundTask
     let approval: TaskApproval
+    /// When this question came into view. An answer counts from a moment later, as on every card.
+    @State private var since = Date()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -243,9 +245,12 @@ struct BackgroundApprovalCard: View {
         .background(Brand.caution.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.5)))
         .padding(.horizontal, 16).padding(.top, 8)
+        .onAppear { since = Date() }
+        .onChange(of: approval.id) { since = Date() }
     }
 
     func answer(_ allow: Bool) {
+        guard Date().timeIntervalSince(since) >= QuestionLine.glance, !model.keyHeldDown else { return }
         do { try BackgroundTasks.decide(task.id, request: approval.id, allow: allow, home: model.dataHome) } catch { model.notice = model.describe(error) }
         model.refreshBackground()
     }

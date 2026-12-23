@@ -379,13 +379,14 @@ public static partial class CodeBackground
         "/bg                  This project's background runs, newest first\n" +
         "/bg REQUEST          Run a request in the background, in its own worktree\n" +
         "/bg --same-folder REQUEST   The same, editing the project folder directly\n" +
-        "/bg allow N [C]      Allow what run N is waiting on, or pick choice C of its question (deny: /bg deny N)\n" +
+        "/bg allow N          Allow what run N is waiting on; /bg allow 1 2 answers both (deny: /bg deny N)\n" +
+        "/bg pick N C         Pick choice C of the question run N asks\n" +
         "/bg open N           Watch run N, or see what it did\n" +
         "/bg apply N          Review run N's files and apply all or some of them\n" +
         "/bg discard N        Remove run N's worktree and branch\n" +
         "/bg stop N           Stop run N";
 
-    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices needs the
+    /// <summary>/bg allow, deny and pick, and /task allow|deny: answers a waiting approval. A question with choices needs the
     /// choice's number to allow; deny picks its last choice, which keeps things as they are. Returns what was answered.</summary>
     public static string Answer(LocalTasks tasks, Guid id, TaskDecision waiting, bool allow, string? choice, string example)
     {
@@ -419,7 +420,7 @@ public static partial class CodeBackground
             var spec = tasks.Spec(runs[i]); var status = tasks.Status(runs[i]);
             lines.Add($"{i + 1,2}  {spec.Name}");
             lines.Add("    " + Line(status) + (spec.Branch != null ? " · in worktree " + spec.Branch : spec.Warning != null ? " · " + spec.Warning : ""));
-            if (State(status) == NeedsOk) lines.Add($"    /bg allow {i + 1} or /bg deny {i + 1}");
+            if (State(status) == NeedsOk) lines.Add("    " + HowToAnswer(i + 1, status));
             else if (State(status) == Done && spec.Branch != null) lines.Add($"    /bg apply {i + 1} reviews and applies its files · /bg discard {i + 1} removes it");
         }
         return string.Join("\n", lines);

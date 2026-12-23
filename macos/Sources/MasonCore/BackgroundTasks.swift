@@ -530,21 +530,12 @@ public enum BackgroundTasks {
         /bg here REQUEST       Run it in this project folder instead
         /bg init REQUEST       Make this folder a Git repository first, then run it in its own copy
         /bg                    The background runs of this project, newest first, numbered
-        /bg allow N · deny N   Answer what run N is waiting on
+        /bg allow N · deny N   Answer what run N is waiting on; /bg allow 1 2 answers both
         /bg open N             What run N has done; its session is in /resume and the app's session list
         /bg apply N [all|1 3]  The files run N changed; apply all of them or the ones you choose
         /bg discard N [yes]    Remove run N's worktree and branch, and their changes
         /bg stop N             Stop run N
         """
-
-    /// The run a number names in this project's list.
-    static func numbered(_ word: String, workspace: Workspace, home: URL) throws -> (number: Int, task: BackgroundTask, status: TaskStatus) {
-        let runs = all(workspace: workspace, home: home)
-        guard let number = Int(word), number >= 1, number <= runs.count else {
-            throw MasonError(runs.isEmpty ? "No background runs in this project." : "Name a run by its number, 1 to \(runs.count). /bg lists them.")
-        }
-        return (number, runs[number - 1].task, runs[number - 1].status)
-    }
 
     /// The file list `/bg apply N` shows before applying.
     public static func fileList(_ files: [BackgroundFile]) -> String {
@@ -556,33 +547,63 @@ public enum BackgroundTasks {
     /// Carries out `/bg …` and returns what to say. `launch` replaces starting a worker process in tests.
     public static func command(_ rest: String, workspace: Workspace, endpoint: ModelEndpoint?, permission: Permission, program: String,
                                home: URL = DataHome.url, launch: ((BackgroundTask) throws -> Void)? = nil) async throws -> String {
-        let trimmed = rest.trimmingCharacters(in: .whitespaces)
-        let words = trimmed.split(separator: " ").map(String.init)
-        let verb = words.first?.lowercased() ?? ""
-        let argument = String(trimmed.dropFirst(verb.count)).trimmingCharacters(in: .whitespaces)
+        let runs = all(workspace: workspace, home: home)
+        let command = try BackgroundCommand.read(rest, of: runs.count)
+        return try await carryOut(command, on: runs, workspace: workspace, endpoint: endpoint, permission: permission, program: program, home: home, launch: launch)
+    }
+
+    /// The same for a command that has been read. Its numbers mean `runs`, the list it was read with: a run that starts
+    /// while the user is asked something moves the others down.
+    public static func carryOut(_ command: BackgroundCommand, on runs: [(task: BackgroundTask, status: TaskStatus)], workspace: Workspace, endpoint: ModelEndpoint?,
+                                permission: Permission, program: String, home: URL = DataHome.url, launch: ((BackgroundTask) throws -> Void)? = nil) async throws -> String {
+        typealias Run = (number: Int, task: BackgroundTask, status: TaskStatus)
+        let several = command.runs.count > 1
+        /// Run N of the list, as it is now.
+        func numbered(_ number: Int) throws -> Run {
+            guard number >= 1, number <= runs.count else { throw MasonError("Choose a run from 1 to \(runs.count). /bg lists them.") }
+            let run = runs[number - 1]
+            return (number, run.task, (try? status(run.task.id, home: home)) ?? run.status)
+        }
+        /// Does one thing to each run the command names: what to say about them, and the ones it was done to. What can't be
+        /// done to one is said and the others go on; when it can't be done to any, that is an error.
+        func each(_ act: (Run) async throws -> String) async throws -> (said: String, done: [Int]) {
+            var said: [String] = [], done: [Int] = []
+            for number in command.runs {
+                do { said.append(try await act(try numbered(number))); done.append(number) } catch {
+                    let words = (error as? MasonError)?.description ?? error.localizedDescription
+                    said.append(several && !words.hasPrefix("Run \(number) ") ? "Run \(number): " + words : words)
+                }
+            }
+            guard !done.isEmpty else { throw MasonError(said.joined(separator: "\n")) }
+            return (said.joined(separator: "\n"), done)
+        }
         func begin(_ request: String, _ isolation: Isolation) async throws -> String {
             guard let endpoint else { throw MasonError("Choose a model first; a background run uses the one this session uses.") }
             let task = try await start(program: program, workspace: workspace, prompt: request, endpoint: endpoint, permission: permission, isolation: isolation, home: home, launch: launch)
             return startedWords(task) + "\n/bg lists background runs."
         }
-        switch verb {
-        case "", "list":
-            let runs = all(workspace: workspace, home: home)
+        switch command.verb {
+        case .list:
             if runs.isEmpty { return "No background runs in this project. /bg REQUEST starts one. " + explainer }
             return runs.prefix(20).enumerated().map { listRow($0.offset + 1, $0.element.task, $0.element.status, outcome: outcome($0.element.task.id, home: home)) }.joined(separator: "\n")
-        case "help": return usage
-        case "allow", "deny":
-            let run = try numbered(argument, workspace: workspace, home: home)
-            guard let approval = run.status.approval else { throw MasonError("Run \(run.number) is not waiting for your OK.") }
-            try decide(run.task.id, request: approval.id, allow: verb == "allow", home: home)
-            return (verb == "allow" ? "Allowed: " : "Denied: ") + approval.title
-        case "stop":
-            let run = try numbered(argument, workspace: workspace, home: home)
-            guard run.status.active else { throw MasonError("Run \(run.number) is not running.") }
-            try cancel(run.task.id, home: home)
-            return "Asked run \(run.number) to stop."
-        case "open":
-            let run = try numbered(argument, workspace: workspace, home: home)
+        case .help: return usage
+        case .allow, .deny:
+            let allow = command.verb == .allow
+            return try await each { run in
+                // It may have been answered in the app, or have ended, since it was read.
+                guard let approval = run.status.approval, (try? decide(run.task.id, request: approval.id, allow: allow, home: home)) != nil else {
+                    throw MasonError("Run \(run.number) is not waiting for an OK.")
+                }
+                return (several ? "Run \(run.number) · " : "") + (allow ? "Allowed: " : "Denied: ") + Visible.line(approval.title)
+            }.said
+        case .stop:
+            return try await each { run in
+                guard run.status.active else { throw MasonError("Run \(run.number) is not running.") }
+                try cancel(run.task.id, home: home)
+                return "Asked run \(run.number) to stop."
+            }.said
+        case .open:
+            let run = try numbered(command.runs.first ?? 0)
             var lines = [listRow(run.number, run.task, run.status, outcome: outcome(run.task.id, home: home))]
             if let approval = run.status.approval, !approval.detail.isEmpty { lines.append(approval.detail) }
             for line in try tail(run.task.id, lines: 16, home: home) {
@@ -596,19 +617,18 @@ public enum BackgroundTasks {
             }
             if run.status.session != nil { lines.append("Its session is \"\(run.task.title)\": /resume lists it, and the app shows it in the session list.") }
             return lines.joined(separator: "\n")
-        case "apply":
-            let parts = argument.split(separator: " ").map(String.init)
-            let run = try numbered(parts.first ?? "", workspace: workspace, home: home)
+        case .apply:
+            let run = try numbered(command.runs.first ?? 0)
             guard pill(run.status) == "Done" || !run.status.active else { throw MasonError("Run \(run.number) is still working. Wait until it is done.") }
             let files = try await changes(run.task)
             guard !files.isEmpty else { return "Run \(run.number) changed no files." }
-            let choice = parts.dropFirst().joined(separator: " ").replacingOccurrences(of: ",", with: " ").split(separator: " ").map(String.init)
+            let choice = command.files
             if choice.isEmpty {
                 return "Run \(run.number) changed \(files.count) file\(files.count == 1 ? "" : "s") in worktree \(run.task.branch ?? ""):\n" + fileList(files)
                     + "\nApply all with /bg apply \(run.number) all, or some with /bg apply \(run.number) 1 3."
             }
             var chosen: [String] = []
-            if choice.map({ $0.lowercased() }) == ["all"] { chosen = files.map(\.path) } else {
+            if choice == ["all"] { chosen = files.map(\.path) } else {
                 for word in choice {
                     guard let index = Int(word), index >= 1, index <= files.count else { throw MasonError("Choose files by their numbers, 1 to \(files.count), or all.") }
                     if !chosen.contains(files[index - 1].path) { chosen.append(files[index - 1].path) }
@@ -617,27 +637,27 @@ public enum BackgroundTasks {
             let result = try await apply(run.task, paths: chosen, home: home)
             return (result.applied.isEmpty ? "Applied nothing." : "Applied \(result.applied.count) file\(result.applied.count == 1 ? "" : "s") to this project: " + result.applied.joined(separator: ", ") + ".")
                 + (result.refused.isEmpty ? "" : "\nNot applied: " + result.refused.joined(separator: "; "))
-        case "discard":
-            let parts = argument.split(separator: " ").map(String.init)
-            let run = try numbered(parts.first ?? "", workspace: workspace, home: home)
-            guard let branch = run.task.branch else { throw MasonError("Run \(run.number) worked in the project folder itself; there is no worktree to discard.") }
-            guard parts.dropFirst().first?.lowercased() == "yes" else {
-                return "This removes the worktree of run \(run.number) and the branch \(branch), with every change in them. Type /bg discard \(run.number) yes to do it."
+        case .discard:
+            let (said, done) = try await each { run in
+                guard let branch = run.task.branch else { throw MasonError("Run \(run.number) worked in the project folder itself; there is no worktree to discard.") }
+                guard !run.status.active else { throw MasonError("Run \(run.number) is still working. Stop it first with /bg stop \(run.number).") }
+                guard command.confirmed else { return "This removes the worktree of run \(run.number) and the branch \(branch), with every change in them." }
+                try await discard(run.task, home: home)
+                return "Discarded run \(run.number): removed its worktree and the branch \(branch)."
             }
-            try await discard(run.task, home: home)
-            return "Discarded run \(run.number): removed its worktree and the branch \(branch)."
-        case "here":
-            guard !argument.isEmpty else { throw MasonError("Use /bg here REQUEST.") }
-            return try await begin(argument, .sameFolder)
-        case "init":
-            guard !argument.isEmpty else { throw MasonError("Use /bg init REQUEST.") }
+            if command.confirmed { return said }
+            let numbers = done.map { String($0) }.joined(separator: " ")
+            return said + (several ? "\n" : " ") + "Type /bg discard \(numbers) yes to do it."
+        case .here: return try await begin(command.request, .sameFolder)
+        case .initialise:
             try await initialise(workspace)
-            return "Made this folder a Git repository with a first commit of everything in it.\n" + (try await begin(argument, .worktree))
-        default:
+            return "Made this folder a Git repository with a first commit of everything in it.\n" + (try await begin(command.request, .worktree))
+        case .start:
+            guard !command.doubtful else { throw MasonError(command.unknown + " " + BackgroundCommand.notStarted) }
             guard isRepository(workspace) else {
                 throw MasonError(notGitQuestion + " /bg init REQUEST makes it one (git init and a first commit of everything here) and starts the run; /bg here REQUEST runs in this folder and edits your project directly.")
             }
-            return try await begin(trimmed, .worktree)
+            return try await begin(command.request, .worktree)
         }
     }
 

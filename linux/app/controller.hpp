@@ -71,8 +71,8 @@ public:
     void retry_save(const std::string& id);
     /// A send with no model to run: the window says so in a dialog that leads to Models (model_words::kNoModel).
     sigc::signal<void()> no_model;
-    /// Something that can't be taken back waits for a yes: the window shows this and calls `yes` for it.
-    struct Question { std::string title, text, button; std::function<void()> yes; };
+    /// Something waits for a yes: the window shows this and calls `yes` for it. `removes`: it can't be taken back.
+    struct Question { std::string title, text, button; std::function<void()> yes; bool removes = true; };
     sigc::signal<void(const Question&)> asks_first;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").
     sigc::signal<void(const std::string& kind, const std::string& path, int line)> present;

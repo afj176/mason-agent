@@ -598,9 +598,8 @@ extension AppModel {
                 case "/task", "/tasks": notice = try await BackgroundTasks.taskCommand(rest, workspace: project, endpoint: endpoint, permission: automatic ? .auto : (session.askOnly ? .readOnly : session.permission), program: masonProgram, home: home)
                 case "/bg":
                     // A run in a folder without Git asks first, as the Run in the background button does.
-                    let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
-                    let first = rest.split(separator: " ").first.map { $0.lowercased() } ?? ""
-                    if !verbs.contains(first), !BackgroundTasks.isRepository(project) {
+                    let read = try BackgroundCommand.read(rest, of: BackgroundTasks.all(workspace: project, home: home).count)
+                    if read.verb == .start, !read.doubtful, !BackgroundTasks.isRepository(project) {
                         backgroundAsk = rest
                         backgroundAsking = true
                         return

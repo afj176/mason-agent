@@ -90,7 +90,13 @@ public sealed class LocalTasks
         return result with {State="Interrupted", Detail="The worker exited. Its journal is retained. Tools were not replayed.", Decision=null};
     }
     public void Update(Guid id, LocalTaskStatus status) => Write(Path.Combine(Folder(id),"status.json"),status,true);
-    public IEnumerable<Guid> All(string workspace) => Everything().Where(id => { var spec = Spec(id); return string.Equals(spec.Home,workspace,StringComparison.OrdinalIgnoreCase) || string.Equals(spec.Workspace,workspace,StringComparison.OrdinalIgnoreCase); }).ToArray();
+    public IEnumerable<Guid> All(string workspace) => Everything().Where(Readable).Where(id => { var spec = Spec(id); return string.Equals(spec.Home,workspace,StringComparison.OrdinalIgnoreCase) || string.Equals(spec.Workspace,workspace,StringComparison.OrdinalIgnoreCase); }).ToArray();
+    /// <summary>A record that can't be read is left out where runs are listed, so the others still show.</summary>
+    public bool Readable(Guid id)
+    {
+        try { Spec(id); Status(id); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
+    }
     /// <summary>Every task in the profile that has a status, except the ones the user discarded.</summary>
     public IEnumerable<Guid> Everything() => Directory.Exists(root) ? Directory.EnumerateDirectories(root)
         .Select(Path.GetFileName).Where(x => Guid.TryParseExact(x,"N",out _)).Select(x => Guid.Parse(x!))

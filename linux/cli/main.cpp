@@ -32,6 +32,7 @@
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
+#include "background_command.hpp"
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
@@ -924,9 +925,10 @@ private:
                 if (ends_with(title, " needs your OK")) {
                     // Named for the run that asks, which is not this session, with the way to answer or go to it.
                     const std::string run = title.substr(0, title.size() - std::string(" needs your OK").size());
+                    const TaskStatus state = background::status(id, store_.home());
                     term::line("  " + paint(term::accent, "\u25cf Approval for " + run) +
-                               paint(term::dim, number == 0 ? "  (another project)" : "  /bg allow " + n + " · /bg deny " + n + " · /bg open " + n + " goes to it"));
-                    if (const auto asked = background::status(id, store_.home()).approval) show_request({asked->tool, asked->title, asked->detail, asked->subject, asked->choices});
+                               paint(term::dim, number == 0 ? "  (another project)" : "  ·  " + background::how_to_answer(number, state) + "  ·  /bg open " + n + " goes to it"));
+                    if (const auto& asked = state.approval) show_request({asked->tool, asked->title, asked->detail, asked->subject, asked->choices});
                     return;
                 }
                 term::line("  " + paint(term::accent, "\u25cf " + title) + paint(term::dim, "  " + body + (number == 0 ? "" : "  /bg apply " + n)));
@@ -939,31 +941,53 @@ private:
 
     /// /bg: the list, the numbered actions, and starting a run. Choices the engine leaves to the user are asked here.
     void background_command(const std::string& rest) {
-        const std::vector<std::string> words = split(trim(rest), ' ', false);
-        const std::string verb = words.empty() ? "" : to_lower(words[0]);
+        const fs::path home = store_.home();
+        const background::Runs runs = background::all(&workspace_, home);
+        const background::BgCommand asked = background::read_bg_command(rest, runs.size());
         auto say = [&](const std::string& text) {
             for (const std::string& line : split(text, '\n')) term::line("  " + line);
         };
-        auto run = [&](const std::string& arguments) { return background::bg_command(arguments, workspace_, endpoint, run_permission(), background::own_program(), store_.home()); };
-        const bool numbered = words.size() >= 2 && words[1].find_first_not_of("0123456789") == std::string::npos;
-        static const std::set<std::string> actions = {"allow", "deny", "open", "apply", "discard", "stop"};
-        const bool inspect = verb.empty() || (words.size() == 1 && (verb == "help" || verb == "list")) ||
-                             (numbered && actions.contains(verb));
-        if (!inspect && !ensure_model(endpoint, endpoint_name, pinned)) return;
-        if (verb == "apply" && numbered && words.size() == 2) {
-            say(run(rest));
-            if (!term::interactive) return;
-            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
-            if (state.active() || !chosen.isolated() || background::discarded(chosen.id, store_.home())) return;
-            term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
-            const std::string answer = trim(read_line().value_or(""));
-            if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + words[1] + " shows them again.")); return; }
-            say(run("apply " + words[1] + " " + answer));
+        if (asked.verb == "start") {
+            if (asked.doubtful && !confirm("There is no /bg " + asked.request + ". Start it as a request?")) {
+                term::line(paint(term::dim, "  Nothing was started. /bg help lists the commands."));
+                return;
+            }
+            if (!ensure_model(endpoint, endpoint_name, pinned)) return;
+            auto start = [&](const std::string& git) { say(background::start_command(asked.request, git, workspace_, endpoint, run_permission(), background::own_program(), home)); };
+            try {
+                start(asked.git);
+            } catch (const background::NotARepository&) {
+                // Asked once per project: initialise Git so the run gets its own copy, or run in the project folder.
+                if (!term::interactive) {
+                    start("here");
+                    return;
+                }
+                term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
+                term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
+                const std::string answer = to_lower(trim(read_line().value_or("")));
+                if (answer == "y" || answer == "yes") start("init");
+                else {
+                    background::remember_here(workspace_, home);
+                    start("here");
+                }
+            }
             return;
         }
-        if (verb == "open" && numbered && words.size() == 2) {
-            say(run(rest));
-            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
+        // The run is kept while a question about it is open: a new one can move the numbers meanwhile.
+        const std::string n = asked.numbers.empty() ? "" : std::to_string(asked.numbers[0]);
+        if (asked.verb == "apply" && asked.files.empty()) {
+            const auto& [chosen, state] = runs[static_cast<size_t>(asked.numbers[0]) - 1];
+            say(background::apply_text(n, chosen, "", home));
+            if (!term::interactive || state.active() || !chosen.isolated() || background::discarded(chosen.id, home)) return;
+            term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
+            const std::string answer = trim(read_line().value_or(""));
+            if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + n + " shows them again.")); return; }
+            say(background::apply_text(n, chosen, answer, home));
+            return;
+        }
+        if (asked.verb == "open") {
+            const auto& [chosen, state] = runs[static_cast<size_t>(asked.numbers[0]) - 1];
+            say(background::open_text(chosen, state, home));
             if (state.active() || state.session.empty()) return;
             // A finished run's session can be continued here, in its worktree.
             if (!term::interactive) { term::line(paint(term::dim, "  /resume lists its session; continuing it works in the run's worktree.")); return; }
@@ -973,37 +997,34 @@ private:
             const std::optional<Session> found = store_.open(state.session);
             if (!found) throw Error("This run's session could not be read.");
             session_ = *found;
-            term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + words[1] + " brings its changes here" : ""));
+            term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + n + " brings its changes here" : ""));
             return;
         }
-        if (verb == "discard" && numbered && words.size() == 2) {
-            const std::string asked = run(rest);
-            if (!starts_with(asked, "Discard ")) { say(asked); return; }
-            say(asked.substr(0, asked.find(" /bg discard")));
-            if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + words[1] + " confirm does it.")); return; }
-            term::write("  Discard it? [y/N] ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
-            if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
-            say(run("discard " + words[1] + " confirm"));
+        if (asked.verb == "discard" && !asked.sure) {
+            for (const int number : asked.numbers) {
+                try {
+                    ask_discard(std::to_string(number), runs[static_cast<size_t>(number) - 1].first, say);
+                } catch (const std::exception& error) {
+                    if (asked.numbers.size() == 1) throw;
+                    say(error.what());
+                }
+            }
             return;
         }
-        try {
-            say(run(rest));
-        } catch (const background::NotARepository&) {
-            // Asked once per project: initialise Git so the run gets its own copy, or run in the project folder.
-            if (!term::interactive) {
-                say(run("--here " + rest));
-                return;
-            }
-            term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
-            term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
-            if (answer == "y" || answer == "yes") say(run("--init " + rest));
-            else {
-                background::remember_here(workspace_, store_.home());
-                say(run("--here " + rest));
-            }
-        }
+        say(background::bg_command(rest, workspace_, endpoint, run_permission(), background::own_program(), home));
+    }
+
+    /// /bg discard for one run: asks before its worktree and branch go.
+    void ask_discard(const std::string& n, const BackgroundTask& run, const std::function<void(const std::string&)>& say) {
+        const bool loses = run.isolated() && !background::discarded(run.id, store_.home());
+        const std::string said = background::discard_text(n, run, false, store_.home());
+        if (!loses) { say(said); return; }
+        say(said.substr(0, said.rfind(" /bg discard")));
+        if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + n + " yes does it.")); return; }
+        term::write("  Discard it? [y/N] ");
+        const std::string answer = to_lower(trim(read_line().value_or("")));
+        if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
+        say(background::discard_text(n, run, true, store_.home()));
     }
 
     // ---- running a request -------------------------------------------------------------------------------------
@@ -2299,7 +2320,7 @@ private:
             {"/update install", "Download, verify and install the newer release"},
             {"/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"},
             {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
-            {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
+            {"/bg", "Background runs, numbered; /bg allow|deny|pick|open|apply|discard|stop N (see /bg help)"},
             {"/task", "Background runs by id, for scripts and older habits (see /task help)"},
             {"/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"},
             {"/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"},

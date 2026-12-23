@@ -1825,7 +1825,7 @@ public sealed partial class MainWindow
             try
             {
                 var tasks = new LocalTasks(Store.Root);
-                var asking = tasks.Everything().Select(id => (Id: id, Status: tasks.Status(id))).Where(r => CodeBackground.State(r.Status) == CodeBackground.NeedsOk && r.Status.Decision != null)
+                var asking = tasks.Everything().Where(tasks.Readable).Select(id => (Id: id, Status: tasks.Status(id))).Where(r => CodeBackground.State(r.Status) == CodeBackground.NeedsOk && r.Status.Decision != null)
                     .Where(r => session == null || session.Id != r.Status.Session).OrderBy(r => r.Status.Started).FirstOrDefault();
                 if (asking.Status == null) { backgroundAsk.IsOpen = false; backgroundAskFor = null; return; }
                 if (backgroundAskFor == asking.Status.Decision!.Id && backgroundAsk.IsOpen) return;

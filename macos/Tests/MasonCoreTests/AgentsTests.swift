@@ -301,7 +301,7 @@ final class BackgroundRunTests: XCTestCase {
     func testAFolderThatIsNotARepositoryIsAskedAboutOrRunsInPlace() async throws {
         let workspace = try Workspace(path: folder.path)
         do {
-            _ = try await BackgroundTasks.command("Tidy", workspace: workspace, endpoint: endpoint, permission: .auto, program: "/bin/sh", home: home, launch: { _ in XCTFail("not started") })
+            _ = try await BackgroundTasks.command("Tidy up the readme", workspace: workspace, endpoint: endpoint, permission: .auto, program: "/bin/sh", home: home, launch: { _ in XCTFail("not started") })
             XCTFail("a folder without Git is asked about first")
         } catch { XCTAssertTrue("\(error)".contains("/bg init REQUEST") && "\(error)".contains("/bg here REQUEST"), "\(error)") }
         var launched: [BackgroundTask] = []

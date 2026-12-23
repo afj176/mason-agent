@@ -48,6 +48,7 @@ core_sources = files(
   'core/snapshot_compare.cpp',
   'core/put_back.cpp',
   'core/message_box.cpp',
+  'core/background_command.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
 core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define])

@@ -1483,7 +1483,7 @@ void MainWindow::ask_first(const Controller::Question& question) {
     AdwDialog* dialog = adw_alert_dialog_new(question.title.c_str(), question.text.c_str());
     adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel");
     adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "yes", question.button.c_str());
-    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "yes", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "yes", question.removes ? ADW_RESPONSE_DESTRUCTIVE : ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
     adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
     g_signal_connect_data(dialog, "response", G_CALLBACK(respond), yes, release, GConnectFlags(0));
@@ -1492,7 +1492,7 @@ void MainWindow::ask_first(const Controller::Question& question) {
     GtkWidget* dialog = adw_message_dialog_new(GTK_WINDOW(window_), question.title.c_str(), question.text.c_str());
     adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Cancel");
     adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "yes", question.button.c_str());
-    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "yes", ADW_RESPONSE_DESTRUCTIVE);
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "yes", question.removes ? ADW_RESPONSE_DESTRUCTIVE : ADW_RESPONSE_SUGGESTED);
     adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
     adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
     g_signal_connect_data(dialog, "response", G_CALLBACK(respond), yes, release, GConnectFlags(0));

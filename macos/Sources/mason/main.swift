@@ -430,46 +430,55 @@ final class CLI: ModelSelection {
     /// /bg: starts a run in its own worktree, lists runs and acts on one by number. It asks before making a folder a
     /// Git repository, before applying files, and before discarding a run.
     func background(_ rest: String) async throws {
-        let words = rest.split(separator: " ").map(String.init)
-        let verb = words.first?.lowercased() ?? ""
-        var line = rest
+        // Its numbers keep meaning the runs as they are listed now, also after a question.
+        let runs = BackgroundTasks.all(workspace: workspace, home: home)
+        var command = try BackgroundCommand.read(rest, of: runs.count)
         func ask(_ question: String) -> String {
             Term.write("  " + question + "  › ")
             return (readLine() ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         }
         func say(_ text: String) { for row in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + row) } }
-        func run(_ text: String) async throws -> String {
-            try await BackgroundTasks.command(text, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home)
+        func run(_ command: BackgroundCommand) async throws -> String {
+            try await BackgroundTasks.carryOut(command, on: runs, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home)
         }
-        let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
-        if !verbs.contains(verb) || verb == "here" || verb == "init" {
+        if command.doubtful {
+            guard confirm(command.unknown + " Start it as a request?") else { say(Term.paint(Term.dim, BackgroundCommand.notStarted)); return }
+            command.doubtful = false
+        }
+        if command.starts {
             guard CLI.enter(workspace.root.path, home: home), await resolveModel() else { return }
         }
-        if !verbs.contains(verb), !BackgroundTasks.isRepository(workspace) {
+        if command.verb == .start, !BackgroundTasks.isRepository(workspace) {
             say(BackgroundTasks.notGitQuestion)
             guard Term.interactive else { say("/bg init REQUEST makes it one; /bg here REQUEST runs in this folder."); return }
             let answer = ask(Term.paint(Term.accent, "y") + " make it one (git init and a first commit of everything here)   " + Term.paint(Term.accent, "h") + " run in this folder   " + Term.paint(Term.dim, "Enter cancels"))
-            if answer == "y" || answer == "yes" { line = "init " + rest }
-            else if answer == "h" || answer == "here" { line = "here " + rest }
+            if answer == "y" || answer == "yes" { command.verb = .initialise }
+            else if answer == "h" || answer == "here" { command.verb = .here }
             else { say("Not started."); return }
         }
-        if verb == "apply", words.count == 2, Term.interactive {
-            let listing = try await run(rest)
+        if command.verb == .apply, command.files.isEmpty, Term.interactive {
+            let listing = try await run(command)
             say(listing)
             guard listing.contains("Apply all with") else { return }
             let answer = ask("Apply which files? " + Term.paint(Term.dim, "Enter for all, numbers like 1 3, n to cancel"))
             if answer == "n" || answer == "no" { say("Nothing applied."); return }
-            line = "apply \(words[1]) " + (answer.isEmpty ? "all" : answer)
+            command.files = answer.isEmpty ? ["all"] : BackgroundCommand.files(answer)
         }
-        if verb == "discard", words.count == 2, Term.interactive {
-            let warning = try await run(rest)
-            say(warning)
-            guard warning.contains(" yes to do it") else { return }
-            let answer = ask(Term.paint(Term.accent, "y") + " discard   " + Term.paint(Term.dim, "Enter keeps it"))
-            guard answer == "y" || answer == "yes" else { say("Kept."); return }
-            line = "discard \(words[1]) yes"
+        if command.verb == .discard, !command.confirmed, Term.interactive {
+            // Each run is asked about by itself. One that can't be discarded says why, and the next one follows.
+            for number in command.runs {
+                command.runs = [number]; command.confirmed = false
+                do {
+                    say(try await run(command))
+                    let answer = ask(Term.paint(Term.accent, "y") + " discard   " + Term.paint(Term.dim, "Enter keeps it"))
+                    guard answer == "y" || answer == "yes" else { say("Kept."); continue }
+                    command.confirmed = true
+                    say(try await run(command))
+                } catch { Term.line(Term.paint(Term.red, "✗ " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
+            }
+            return
         }
-        say(try await run(line))
+        say(try await run(command))
     }
 
     // MARK: running a request

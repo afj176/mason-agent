@@ -14,6 +14,7 @@
 #include "discover_state.hpp"
 #include "documents.hpp"
 #include "background.hpp"
+#include "background_command.hpp"
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
@@ -1216,12 +1217,28 @@ bool Controller::send(const std::string& text) {
         const std::string word = lowered.substr(0, space);
         if (word == "/bg") {
             const std::string rest = space == std::string::npos ? "" : trim(input.substr(space));
+            background::BgCommand asked;
+            try {
+                const Workspace project(current->workspace);
+                asked = background::read_bg_command(rest, background::all(&project, store_->home()).size());
+            } catch (const std::exception& error) {
+                // What was typed stays in the box, to be put right.
+                notice.emit(error.what());
+                return false;
+            }
             // "/bg REQUEST" is the same as Run in the background; the rest (list, allow, apply…) is the shared command.
-            const std::vector<std::string> parts = split(rest, ' ', false);
-            static const std::set<std::string> verbs = {"", "list", "help", "allow", "deny", "open", "apply", "discard", "stop"};
-            if (!parts.empty() && !verbs.count(to_lower(parts[0])) && to_lower(parts[0]) != "--here" && to_lower(parts[0]) != "--init") return run_in_background(rest);
-            host_command(word, rest);
-            return true;
+            if (asked.verb != "start" || !asked.git.empty()) {
+                host_command(word, rest);
+                return true;
+            }
+            if (!asked.doubtful) return run_in_background(asked.request);
+            // It stays in the box until the user says that it is a request.
+            asks_first.emit({"There is no /bg " + asked.request, "Start it as a request?", "Start", [this, request = asked.request, from = box()] {
+                                 if (from != box() || !run_in_background(request)) return;
+                                 drafts[from].text.clear();
+                                 draft_suggested.emit();
+                             }, false});
+            return false;
         }
         static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return true; }

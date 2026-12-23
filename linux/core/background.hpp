@@ -148,14 +148,19 @@ private:
     bool primed_ = false;
 };
 
-/// The /bg command, shared by the command line and the app. Returns what to tell the user. `permission` is the
-/// session's, which the run gets; NotARepository is thrown for a project without Git (the caller asks).
+/// The /bg command (background_command.hpp reads it), shared by the command line and the app. Returns what to tell the
+/// user. `permission` is the session's, which the run gets; NotARepository is thrown for a project without Git (the
+/// caller asks).
 std::string bg_command(const std::string& rest, const Workspace& workspace, const std::optional<ModelEndpoint>& endpoint, Permission permission, const std::string& program, const fs::path& home);
 /// Starts a request as a background run and says so. `git` is how a project without Git was answered: "" (ask:
 /// NotARepository is thrown unless the user chose the folder before), "init" or "here".
 std::string start_command(const std::string& request, const std::string& git, const Workspace& workspace, const std::optional<ModelEndpoint>& endpoint, Permission permission, const std::string& program, const fs::path& home);
-/// The run numbered N in /bg's list of this project, or an error that says so.
-std::pair<BackgroundTask, TaskStatus> numbered(const std::string& number, const Workspace& workspace, const fs::path& home);
+/// What /bg open, apply and discard do with one run, and say. `n` is its number in the list. `choice` is "all" or the
+/// files' numbers; without it the files are only listed. A worktree goes only when `sure`; otherwise this is the question
+/// to ask first, with the command that answers it at its end.
+std::string open_text(const BackgroundTask& run, const TaskStatus& status, const fs::path& home);
+std::string apply_text(const std::string& n, const BackgroundTask& run, const std::string& choice, const fs::path& home);
+std::string discard_text(const std::string& n, const BackgroundTask& run, bool sure, const fs::path& home);
 
 /// The older /task command. Returns what to tell the user.
 std::string command(const std::string& rest, const Workspace& workspace, const std::optional<ModelEndpoint>& endpoint, bool automatic, const std::string& program, const fs::path& home);

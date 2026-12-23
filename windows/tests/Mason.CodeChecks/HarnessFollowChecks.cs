@@ -319,12 +319,12 @@ static class HarnessFollowChecks
             var refusal = answer(id, pending!);
             return (await waiting.WaitAsync(TimeSpan.FromSeconds(10)), question, refusal);
         }
-        var picked = await Background((id, p) => { CodeBackground.Answer(tasks, id, p, true, "2", "/bg allow 1"); return null; });
-        check(picked.Allowed && picked.Question.Chosen == 1, "/bg allow N 2 answers a background run's question with its second choice");
+        var picked = await Background((id, p) => { CodeBackground.Answer(tasks, id, p, true, "2", "/bg pick 1"); return null; });
+        check(picked.Allowed && picked.Question.Chosen == 1, "/bg pick N 2 answers a background run's question with its second choice");
         var bare = await Background((id, p) =>
         {
             string? said = null;
-            try { CodeBackground.Answer(tasks, id, p, true, null, "/bg allow 1"); } catch (ArgumentException e) { said = e.Message; }
+            try { CodeBackground.Answer(tasks, id, p, true, null, "/bg pick 1"); } catch (ArgumentException e) { said = e.Message; }
             tasks.Decide(id, p.Id, true);
             return said;
         });

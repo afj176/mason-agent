@@ -6233,7 +6233,7 @@ static void test_background_runs() {
     // /bg REQUEST starts a run in its own worktree.
     const std::string started = background::bg_command("Tidy the styles", workspace, endpoint, Permission::Auto, "/bin/true", box.home);
     CHECK(starts_with(started, "Started in the background: Tidy the styles. It works in its own copy of the project (worktree "));
-    const auto newest = background::numbered("1", workspace, box.home);
+    const auto newest = background::all(&workspace, box.home).at(0);
     CHECK(newest.first.prompt == "Tidy the styles" && newest.first.permission == Permission::Auto && newest.first.isolated());
 
     // A schedule that is due starts a background run with the schedule's permission.
@@ -6267,7 +6267,7 @@ static void test_background_without_git() {
     CHECK(asked);
     const std::string here = background::bg_command("--here Fix add", workspace, endpoint, Permission::Auto, "/bin/true", box.home);
     CHECK(here == "Started in the background: Fix add. No git repository: this run edits your project folder directly. /bg lists it.");
-    const auto run = background::numbered("1", workspace, box.home);
+    const auto run = background::all(&workspace, box.home).at(0);
     CHECK(!run.first.isolated() && run.first.run_in == fs::weakly_canonical(box.project).string());
     // Choosing the folder once is remembered for the project.
     background::remember_here(workspace, box.home);
@@ -6278,7 +6278,7 @@ static void test_background_without_git() {
     const Workspace fresh(other.project.string());
     const std::string made = background::bg_command("--init Fix add", fresh, endpoint, Permission::Auto, "/bin/true", other.home);
     CHECK(starts_with(made, "Started in the background: Fix add. It works in its own copy of the project (worktree "));
-    const auto copied = background::numbered("1", fresh, other.home);
+    const auto copied = background::all(&fresh, other.home).at(0);
     CHECK(copied.first.isolated() && read_file(fs::path(copied.first.run_in) / "calc.py") == "def add(a, b):\n    return a - b\n");
     CHECK(shell::run("git status --porcelain", fresh, false).output.find("?? calc.py") != std::string::npos);  // the user's files are left as they were
 }
@@ -10488,6 +10488,9 @@ static void test_small_model_harness() {
 #include "rules_in_runs_tests.inc"
 #include "visible_tests.inc"
 #include "page_rules_tests.inc"
+#include "llama_build_tests.inc"
+#include "server_key_tests.inc"
+#include "background_command_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10547,6 +10550,7 @@ int main(int argc, char** argv) {
         {"a removed model server", test_removed_server},
         {"restart after an update", test_restart_after_update},
         {"pages of the project load only from this computer", test_page_rules},
+        {"what is typed after /bg", test_bg_words}, {"/bg answers several runs", test_bg_runs},
         {"changes during a run", test_changes_during_a_run},
         {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
