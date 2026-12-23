@@ -68,6 +68,7 @@ std::optional<EndingStyle> ending_style(const std::string& code) {
         {"step_limit", {"⏸", "warning", "Paused at the step limit", "Mason limit"}},
         {"time_limit", {"⏸", "warning", "Paused at the time limit", "Mason limit"}},
         {"model_dropped", {"⏸", "warning", "Paused: the model server dropped", "model server"}},
+        {"empty_reply", {"⏸", "warning", "Paused: the model sent no answer", "model"}},
         {"blocked", {"⊘", "warning", "Blocked by checks", "project"}},
         {"stopped", {"■", "neutral", "Stopped by you", "you"}},
         {"model_unavailable", {"✗", "danger", "Model unavailable", "model server"}},
@@ -85,6 +86,7 @@ std::string ending_hint(const std::string& code, bool terminal) {
     if (code == "model_stuck") return std::string(RepeatStop::kOrigin) + " Try rephrasing, or " + larger;
     if (code == "step_limit" || code == "time_limit") return terminal ? "Type /continue to resume this request with a fresh step budget, or send another message." : "Continue resumes this request with a fresh step budget, or send another message.";
     if (code == "model_dropped") return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.";
+    if (code == "empty_reply") return terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
 }

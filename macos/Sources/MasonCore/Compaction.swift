@@ -162,16 +162,13 @@ public enum Compaction {
                     \(chunk)
                     """),
             ]
-            // A tool-less call without thinking, up to about 3K tokens.
-            let reply = try await ModelPurpose.$current.withValue("digest") {
-                try await ModelPurpose.$maxTokens.withValue(tokens) {
-                    try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
-                }
-            }
-            let written = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // An empty summary is asked for once more (docs/design/review-fixes.md §7). Without one, the part read so far
+            // stands only when the conversation no longer fits as it is.
+            var written = try await digest(ask, model: model, tokens: tokens)
+            if written.isEmpty { written = try await digest(ask, model: model, tokens: tokens) }
             if !written.isEmpty { summary = written }
+            else if summary.isEmpty || hasRoom(promptTokens: session.promptTokens, window: window) { throw MasonError(noSummary) }
         }
-        guard !summary.isEmpty else { throw MasonError("The model returned no summary, so the conversation was left as it is.") }
         // Mason attaches the files touched and the current plan itself, so they never depend on the summary.
         var block = heading + "\n" + summary
         let touched = filesTouched(older, session: session)
@@ -196,6 +193,25 @@ public enum Compaction {
         session.promptTokens = nil
         session.compactions = (session.compactions ?? 0) + 1
         return true
+    }
+
+    /// What a compaction the user asked for says when the model wrote no summary.
+    static let noSummary = "The model returned no summary, so the conversation was left as it is."
+
+    /// One summary: a tool-less call without thinking, up to about 3K tokens.
+    static func digest(_ ask: [ChatMessage], model: ChatModel, tokens: Int) async throws -> String {
+        let reply = try await ModelPurpose.$current.withValue("digest") {
+            try await ModelPurpose.$maxTokens.withValue(tokens) {
+                try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
+            }
+        }
+        return reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether the conversation leaves room to go on as it is: half of what a step may need.
+    static func hasRoom(promptTokens: Int?, window: Int?) -> Bool {
+        guard let window, window > 0, let used = promptTokens else { return false }
+        return window - used >= min(8_192, max(512, window / 4)) / 2
     }
 
     // MARK: clearing old tool results first (run-fixes.md §3)
@@ -261,9 +277,10 @@ public enum Compaction {
 
     /// Makes room when the context is nearly full, as Codex and Claude Code do: old tool results are cleared first; when
     /// that brings the prompt under 60% of the context, no summary is asked for and this returns "cleared". Otherwise the
-    /// usual compaction runs (summary plus the kept recent turns) and this returns what it did.
-    public static func makeRoom(_ session: inout Session, model: ChatModel, keep: Int, window: Int?) async throws -> String {
-        let before = session.promptTokens, textBefore = textSize(session.messages)
+    /// usual compaction runs (summary plus the kept recent turns) and this returns what it did. `tell` hears why nothing
+    /// was shortened, when it was not.
+    public static func makeRoom(_ session: inout Session, model: ChatModel, keep: Int, window: Int?, tell: (String) -> Void = { _ in }) async throws -> String {
+        let before = session.promptTokens, textBefore = textSize(session.messages), whole = session.messages
         if clearOldToolResults(&session) > 0, let window, window > 0,
            let after = Compacted.estimate(before: before, textBefore: textBefore, textAfter: textSize(session.messages)),
            Double(after) < Double(window) * clearEnough {
@@ -271,21 +288,31 @@ public enum Compaction {
             session.promptTokens = after
             return "cleared"
         }
-        return try await compactOrTrim(&session, model: model, keep: keep, window: window)
+        let done = try await compactOrTrim(&session, model: model, keep: keep, window: window, tell: tell)
+        if done == "kept" { session.messages = whole }
+        return done
     }
 
-    /// Compaction that never ends a run (agent-loop.md §17): the usual summary, then a smaller one, then, when the
-    /// model could not summarise at all, the newest steps that fit with the older ones archived. Only Stop cancels it.
-    /// Returns what happened: "summarized", "smaller", "trimmed" or "" when there was nothing to do.
-    public static func compactOrTrim(_ session: inout Session, model: ChatModel, keep: Int, window: Int?) async throws -> String {
+    /// Compaction that never ends a run (agent-loop.md §17): the usual summary, then a smaller one after an error. When the
+    /// model wrote none, the conversation stays as it is while it still fits (docs/design/review-fixes.md §7); otherwise the
+    /// newest steps that fit are kept and the older ones archived. Only Stop cancels it.
+    /// Returns what happened: "summarized", "smaller", "kept", "trimmed" or "" when there was nothing to do.
+    public static func compactOrTrim(_ session: inout Session, model: ChatModel, keep: Int, window: Int?, tell: (String) -> Void = { _ in }) async throws -> String {
+        var why = "The model's summary was empty."
         do { return try await compact(&session, model: model, keep: keep, window: window) ? "summarized" : "" }
-        catch is CancellationError { throw CancellationError() }
-        catch {}
-        try Task.checkCancellation()
-        do { return try await compact(&session, model: model, keep: keep, window: window, tokens: summaryTokens / 3) ? "smaller" : "" }
-        catch is CancellationError { throw CancellationError() }
-        catch {}
-        try Task.checkCancellation()
+        catch {
+            try Task.checkCancellation()
+            // An empty summary was already asked for twice.
+            if (error as? MasonError)?.description != noSummary {
+                do { return try await compact(&session, model: model, keep: keep, window: window, tokens: summaryTokens / 3) ? "smaller" : "" }
+                catch { try Task.checkCancellation() }
+                why = ToolFailure.words(error)
+            }
+        }
+        if hasRoom(promptTokens: session.promptTokens, window: window) {
+            tell(why + (why.last?.isPunctuation == true ? "" : ".") + " Nothing was shortened; the run goes on with the whole conversation.")
+            return "kept"
+        }
         return trim(&session, window: window) ? "trimmed" : ""
     }
 

@@ -617,7 +617,11 @@ int estimate_tokens(const std::vector<ChatMessage>& messages) {
 }
 
 bool needed(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && prompt_tokens >= window * kThreshold; }
-bool needed(const Session& session, int window) { return needed(session.prompt_tokens, window); }
+bool needed(const Session& session, int window) {
+    return needed(session.prompt_tokens, window) && !(session.prompt_tokens < session.summary_again_at && has_room(session.prompt_tokens, window));
+}
+
+bool has_room(int prompt_tokens, int window) { return window - prompt_tokens >= std::clamp(window / 8, 256, 4096); }
 
 bool full(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && window - prompt_tokens < 128; }
 
@@ -714,6 +718,7 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
     session.messages.resize(1);
     session.messages.insert(session.messages.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
     session.prompt_tokens = 0;
+    session.summary_again_at = 0;
     session.compactions++;
     return true;
 }

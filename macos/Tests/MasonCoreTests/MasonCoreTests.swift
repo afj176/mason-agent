@@ -401,7 +401,7 @@ final class MasonCoreTests: XCTestCase {
     // MARK: run endings
 
     func testEveryEndingCodeHasAStyleAndAnUnknownOneHasNone() {
-        XCTAssertEqual(RunEnding.codes.count, 11)
+        XCTAssertEqual(RunEnding.codes.count, 12)
         for code in RunEnding.codes { XCTAssertNotNil(RunEnding.style(code), code) }
         XCTAssertNil(RunEnding.style("something_else"))
         XCTAssertNil(RunEnding.style(""))
@@ -512,7 +512,8 @@ final class MasonCoreTests: XCTestCase {
 
     func testStoppingAnUnreachableModelAndOtherErrorsEachHaveTheirEnding() async throws {
         let cases: [(Error, String, String)] = [
-            (CancellationError(), "Stopped", "stopped"),
+            // Nobody pressed Stop: the request to the model was given up by itself.
+            (CancellationError(), "Failed", "model_unavailable"),
             (MasonError.unavailable("The model server did not answer: Could not connect to the server."), "Failed", "model_unavailable"),
             (MasonError("Something else went wrong."), "Failed", "failed"),
         ]

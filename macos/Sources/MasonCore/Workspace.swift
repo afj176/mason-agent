@@ -21,6 +21,8 @@ public struct MasonError: Error, CustomStringConvertible, LocalizedError {
     public static func unavailable(_ description: String) -> MasonError { var error = MasonError(description); error.modelUnavailable = true; return error }
     /// The HTTP status the model server answered with, when it answered with an error.
     public var httpStatus: Int?
+    /// What it answered with then, as it came; `description` holds only the server's words.
+    var answer: String?
     public static func http(_ status: Int, _ description: String) -> MasonError { var error = unavailable(description); error.httpStatus = status; return error }
     /// True when a path was rejected: outside the project, absolute, or naming excluded content.
     public var invalidPath = false
@@ -171,6 +173,7 @@ public struct Workspace {
         let ignore = IgnoreRules(root: root)
         let named = alias(relative) ?? relative
         let start = named == "." || named.isEmpty ? root : try resolve(named)
+        guard start == root || FileManager.default.fileExists(atPath: start.path) else { throw MasonError("\(relative) does not exist.") }
         var found: [String] = []
         // Each folder travels with its project-relative prefix, so the result never depends on how the system spells the root.
         let startPrefix = start.path == root.path ? "" : String(start.path.dropFirst(root.path.count + 1)) + "/"

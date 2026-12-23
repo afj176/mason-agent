@@ -151,13 +151,16 @@ public struct StreamAssembler {
 
     /// Feeds one line of the event stream. Returns what it brought: text, thinking, tool calls starting and growing.
     public mutating func deltas(line: String) throws -> [ModelDelta] {
-        guard line.hasPrefix("data:") else { return [] }
+        guard line.hasPrefix("data:") else {
+            if let error = ServerWords.error(on: line) { throw error }
+            return []
+        }
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         received = true
         if payload == "[DONE]" { ended = true }
         guard payload != "[DONE]", let data = payload.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        if let error = object["error"] as? [String: Any] { throw MasonError("The model server reported: \(error["message"] as? String ?? "an error")") }
+        if let error = ServerWords.error(in: object) { throw error }
         if let usage = object["usage"] as? [String: Any] {
             if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
@@ -335,7 +338,7 @@ public final class OpenAIClient: ChatModel {
     /// Whether an error is the server refusing the `tools` field, not something else wrong with the request.
     static func rejectsTools(_ error: MasonError) -> Bool {
         guard let status = error.httpStatus, [400, 422, 500, 501].contains(status) else { return false }
-        let said = error.description.lowercased()
+        let said = (error.answer ?? error.description).lowercased()
         return said.contains("tool") || said.contains("function")
     }
 
@@ -477,7 +480,7 @@ public final class OpenAIClient: ChatModel {
     func chatRequest(messages: [ChatMessage], tools: [ToolSpec]) throws -> URLRequest {
         var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
         request.httpMethod = "POST"
-        request.timeoutInterval = 600
+        request.timeoutInterval = OpenAIClient.silence
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(ModelPurpose.current, forHTTPHeaderField: ModelPurpose.header)
         if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
@@ -526,6 +529,10 @@ public final class OpenAIClient: ChatModel {
     /// The waits between tries after a drop: 1, 2, 4, 8 and 16 seconds. Tests shorten them.
     static var backoff: [TimeInterval] = [1, 2, 4, 8, 16]
 
+    /// How long the server may send nothing before Mason stops waiting. Its silence counts, not how long a reply takes
+    /// (docs/design/review-fixes.md §25). Tests shorten it.
+    static var silence: TimeInterval = 600
+
     /// A failure worth asking again: the connection dropped or the stream was cut off, a 5xx or a 429.
     static func isDrop(_ error: MasonError) -> Bool {
         if error.incomplete { return true }
@@ -564,7 +571,7 @@ final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 600
+        configuration.timeoutIntervalForRequest = OpenAIClient.silence
         return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
     }()
 
@@ -596,6 +603,8 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var errorBody = Data()
     var status = 0
     var retryAfter: TimeInterval?
+    /// When the server last sent something, or was asked.
+    var heard = Date()
     var failure: Error?
     var continuation: CheckedContinuation<ModelReply, Error>?
     var task: URLSessionDataTask?
@@ -613,6 +622,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 self.continuation = continuation
                 let task = session.dataTask(with: request)
                 self.task = task
+                heard = Date()
                 lock.unlock()
                 StreamRouter.shared.register(task, self)
                 if Task.isCancelled { task.cancel() }
@@ -626,11 +636,13 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        heard = Date()
         retryAfter = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap { TimeInterval($0.trimmingCharacters(in: .whitespaces)) }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        heard = Date()
         guard status == 200 else { if errorBody.count < 4000 { errorBody.append(data) }; return }
         buffer.append(data)
         // Lines are read with an index and the consumed part removed once, not shifted after every line.
@@ -651,6 +663,12 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if let error {
             let code = (error as NSError).code
             if code == NSURLErrorCancelled { pending.resume(throwing: CancellationError()); return }
+            // Silence is not a dropped connection: asking again would only wait as long once more.
+            if code == NSURLErrorTimedOut, Date().timeIntervalSince(heard) >= OpenAIClient.silence * 0.9 {
+                let minutes = max(1, Int((OpenAIClient.silence / 60).rounded()))
+                pending.resume(throwing: MasonError.unavailable("The model server sent nothing for \(minutes) minute\(minutes == 1 ? "" : "s"), so Mason stopped waiting. Partial output is incomplete."))
+                return
+            }
             var failed = MasonError.unavailable("The model server did not answer: \(error.localizedDescription)")
             // A connection that was there and went away, as opposed to no server at all.
             failed.connectionLost = [NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut].contains(code) || (status == 200 && assembler.received)
@@ -658,8 +676,9 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return
         }
         guard status == 200 else {
-            let detail = String(decoding: errorBody, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (detail.isEmpty ? "" : " " + String(detail.prefix(600))))
+            let answer = String(decoding: errorBody, as: UTF8.self), said = ServerWords.of(answer)
+            var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (said.isEmpty ? "" : " " + said))
+            failed.answer = answer
             failed.retryAfter = retryAfter
             pending.resume(throwing: failed)
             return

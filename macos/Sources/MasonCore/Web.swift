@@ -360,12 +360,13 @@ extension Agent {
         let ask = approve, home = home, workspace = session.workspace
         // Full access opens any site without asking (board A).
         let full = AccessLevel.of(session) == .full
-        let made = WebReader(ask: { host in
+        let made = WebReader(ask: { [weak self] host in
             if full { return !ApprovalRules(home: home, workspace: workspace).denies(tool: "network", subject: host) }
             if NetworkSettings.alwaysAllowed(home: home, workspace: workspace).contains(host) { return true }
-            return await ask(ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
-                                             detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
-                                             subject: host))
+            let request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
+                                          detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
+                                          subject: host)
+            return await self?.waitingForUser { await ask(request) } ?? false
         }, transport: webTransport, resolve: webResolve, home: home)
         web = made
         return made

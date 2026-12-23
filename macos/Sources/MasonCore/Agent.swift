@@ -363,8 +363,9 @@ public final class Agent {
     public static func isContinue(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/continue" }
     /// Whether a session's latest request paused at its step or time limit and can go on with a fresh budget.
     public static func continuable(_ session: Session) -> Bool {
-        // A model server that kept dropping the step pauses too (harness-parity §2): Continue asks it again.
-        ["step_limit", "time_limit", "model_dropped"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
+        // A model server that kept dropping the step pauses too (harness-parity §2), and so does a model that sent no
+        // answer: Continue asks it again.
+        ["step_limit", "time_limit", "model_dropped", "empty_reply"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
     }
     /// Whether write_file over an existing file needs its text seen first (§3). Scripted tests written before the rule
     /// turn it off; nothing else does.
@@ -386,13 +387,20 @@ public final class Agent {
     /// How long one request may run, in seconds, before Mason pauses it as the user's stop would; nil (the default)
     /// is no limit. Time spent waiting for the user does not count (agent-loop.md §8). Tests set their own.
     public var timeLimit: TimeInterval? = Agent.savedTimeLimit()
-    /// Seconds of this request spent waiting for the user, and when the current wait began.
+    /// Seconds of this request spent waiting for the user, when the current wait began, and how many questions are open:
+    /// a command's question about a host can come while another one waits.
     private var waitedForUser: TimeInterval = 0
     private var waitingSince: Date?
+    private var questionsOpen = 0
     /// Runs `body` as time spent waiting for the user: it does not count toward the time limit.
     func waitingForUser<T>(_ body: () async -> T) async -> T {
-        withInbox { waitingSince = Date() }
-        defer { withInbox { if let since = waitingSince { waitedForUser += Date().timeIntervalSince(since) }; waitingSince = nil } }
+        withInbox { questionsOpen += 1; waitingSince = waitingSince ?? Date() }
+        defer {
+            withInbox {
+                questionsOpen -= 1
+                if questionsOpen == 0, let since = waitingSince { waitedForUser += Date().timeIntervalSince(since); waitingSince = nil }
+            }
+        }
         return await body()
     }
     /// Seconds of work since `started`, leaving out time spent waiting for the user.
@@ -401,6 +409,8 @@ public final class Agent {
     }
     /// Set when the running request's time limit expired, so its stop ends as time_limit rather than the user's stop.
     private var expired = false
+    /// What a step that was running then says.
+    var stoppedWords: String { withInbox { expired } ? "Stopped at the request's time limit." : "Stopped by the user." }
     /// Whether the latest tool call failed because Workspace rejected its path.
     var rejectedPath = false
     /// Set when the latest call was refused (policy, unknown tool) or its arguments did not parse: the rest of its
@@ -631,7 +641,7 @@ public final class Agent {
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
             let always = NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace)
-            network = try? NetworkRelay(approve: { host in
+            network = try? NetworkRelay(approve: { [weak self] host in
                 // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
                 if always.contains(host) { return true }
                 // A host refused earlier in this run is not asked about again (agent-loop.md §12).
@@ -644,9 +654,10 @@ public final class Agent {
                     // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
                     let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
                     let name = host.split(separator: ":").first.map(String.init) ?? host
-                    answer.allowed = await ask(ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
-                                                               detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
-                                                               subject: host))
+                    let request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
+                                                  detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
+                                                  subject: host)
+                    answer.allowed = await self?.waitingForUser { await ask(request) } ?? false
                     answered.signal()
                 }
                 answered.wait()
@@ -1176,6 +1187,10 @@ public final class Agent {
             var unchangedReads: [String: (result: String, count: Int)] = [:]
             // Set when the closing summary stopped at the output limit (agent-loop.md §17).
             var cutShort = false
+            // Empty replies in a row, and whether the run pauses because of them.
+            var empties = 0, noAnswer = false
+            // After a summary that did not come, the prompt size from which it is asked for again (§7).
+            var summaryAgainAt = 0
             // Failed calls since the last one that succeeded, and rejected paths in a row: a model that cannot get
             // past the same failure, or cannot name a path inside the project, is stuck.
             var failures: [Failure] = [], rejectedPaths = 0
@@ -1203,15 +1218,18 @@ public final class Agent {
                 if !session.compactsAutomatically {
                     // Off: never summarized by itself; a full context stops the run, with the originals kept.
                     if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
-                } else if Compaction.needed(session, window: window) {
+                } else if Compaction.needed(session, window: window), session.promptTokens ?? 0 >= summaryAgainAt || !Compaction.hasRoom(promptTokens: session.promptTokens, window: window) {
                     emit(.check(LiveWords.compacting))
                     emit(.modelCallStarted("compaction"))
                     let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
                     // Old tool results are cleared first; a summary is written only when that is not enough (run-fixes.md §3).
-                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window)
-                    if !done.isEmpty {
+                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window) { emit(.status($0)) }
+                    if done == "kept" {
+                        // The conversation still fits as it is; it is tried again once it has grown.
+                        summaryAgainAt = (session.promptTokens ?? 0) + (window ?? 0) / 20
+                    } else if !done.isEmpty {
                         // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
                         let mark = Compacted(at: session.activities.count, before: promptBefore,
                                              after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
@@ -1251,6 +1269,7 @@ public final class Agent {
                 // When a limit applies, the model sees it at the end of the step's context; the line is never saved.
                 var sent = session.messages
                 if let line = Agent.limitsLine(step: step, of: limit, worked: workedSince(began), of: timeLimit) { Agent.addStepNote(line, to: &sent) }
+                if empties > 0 { Agent.addStepNote(Agent.emptyReply, to: &sent) }
                 var reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
                     thinking.see(delta)
                     switch delta {
@@ -1306,6 +1325,15 @@ public final class Agent {
                     }
                 }
                 measuring = nil
+                if reply.isEmpty {
+                    empties += 1
+                    if empties > Agent.emptyRetries { noAnswer = true; break }
+                    caught("format", "The model sent an empty reply; Mason asked it again.", session: &session)
+                    emit(.status("The model's reply was empty · asking again · \(empties)/\(Agent.emptyRetries)"))
+                    persist(session)
+                    continue
+                }
+                empties = 0
                 reply.readCalls()
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
                 // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
@@ -1322,9 +1350,7 @@ public final class Agent {
                     cutShort = true
                 }
                 if reply.toolCalls.isEmpty {
-                    let cut = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lastComplete = session.turns[session.turns.count - 1].notes?.last?.text ?? ""
-                    session.turns[session.turns.count - 1].answer = cutShort ? (cut.isEmpty ? lastComplete : reply.text) + "\n\n" + Agent.cutShortNote : reply.text
+                    session.turns[session.turns.count - 1].answer = cutShort ? reply.text + "\n\n" + Agent.cutShortNote : reply.text
                     answered = reply.text
                     // A Stop hook may send the model back to work, with its reason (at most three times a request).
                     if !hooks.isEmpty, stopBlocks < 3 {
@@ -1581,6 +1607,9 @@ public final class Agent {
                 // The model cannot get past one failure, or cannot name a path inside the project: its doing, not Mason's.
                 session.state = "Stopped"; session.detail = stuck
                 end("model_stuck", &session)
+            } else if noAnswer {
+                session.state = "Stopped"; session.detail = Agent.emptyReplies
+                end("empty_reply", &session)
             } else if let repeated {
                 // The model looped, not Mason: the request stops there, what already landed stands, and it is never a failure.
                 end("model_loop", &session)
@@ -1597,7 +1626,7 @@ public final class Agent {
                 session.state = "Stopped"; session.detail = "Paused after \(limit ?? step) steps. Continue goes on with a fresh step budget."
                 end("step_limit", &session)
             }
-        } catch is CancellationError {
+        } catch is CancellationError where Task.isCancelled {
             session.state = "Stopped"
             if withInbox({ expired }) {
                 session.detail = "Mason paused this request at its \(max(1, Int(((timeLimit ?? 0) / 60).rounded())))-minute time limit. Completed edits and receipts are kept."
@@ -1612,8 +1641,10 @@ public final class Agent {
             session.detail = "The model server kept dropping this step (" + error.description + "). Continue asks it again."
             end("model_dropped", &session)
         } catch {
-            session.state = "Failed"; session.detail = (error as? MasonError)?.description ?? error.localizedDescription
-            end((error as? MasonError)?.modelUnavailable == true ? "model_unavailable" : "failed", &session)
+            // A request that was given up although nobody pressed Stop: the model's server, not the user, ended it.
+            let gaveUp = error is CancellationError
+            session.state = "Failed"; session.detail = gaveUp ? "The model stopped answering before it finished its response." : ToolFailure.words(error)
+            end(gaveUp || (error as? MasonError)?.modelUnavailable == true ? "model_unavailable" : "failed", &session)
         }
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
@@ -2123,11 +2154,9 @@ public final class Agent {
                 batchStop = true
                 throw MasonError("Unknown tool \(given.name). Use one of: " + offeredNames.joined(separator: ", "))
             }
-        } catch is CancellationError {
-            return finish(.failed, "Stopped by the user.")
         } catch {
             rejectedPath = (error as? MasonError)?.invalidPath == true
-            return finish(.failed, (error as? MasonError)?.description ?? error.localizedDescription)
+            return finish(.failed, Task.isCancelled ? stoppedWords : ToolFailure.words(error))
         }
     }
 

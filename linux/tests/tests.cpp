@@ -4446,7 +4446,7 @@ struct BrokenModel : ChatModel {
 
 static void test_run_endings() {
     // The one table: every code maps, and an unknown one falls back to the state.
-    for (const char* code : {"done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped", "model_unavailable", "failed"}) {
+    for (const char* code : {"done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "empty_reply", "blocked", "stopped", "model_unavailable", "failed"}) {
         const auto look = ending_style(code);
         CHECK(look && !look->glyph.empty() && !look->headline.empty() && !look->cause.empty());
         CHECK(look && (look->tone == "success" || look->tone == "warning" || look->tone == "accent" || look->tone == "neutral" || look->tone == "danger"));
@@ -10476,6 +10476,7 @@ static void test_small_model_harness() {
 #include "long_text_tests.inc"
 #include "sandbox_worktree_tests.inc"
 #include "sandbox_question_tests.inc"
+#include "model_reply_tests.inc"
 #include "number_text_tests.inc"
 #include "undrawn_block_tests.inc"
 #include "removed_server_tests.inc"
@@ -10532,6 +10533,7 @@ int main(int argc, char** argv) {
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
+        {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},

@@ -239,7 +239,7 @@ public enum Chat {
     public static func refusesTools(_ error: Error) -> Bool {
         guard let error = error as? MasonError, let status = error.httpStatus else { return false }
         if status == 501 { return true }
-        let text = error.description.lowercased()
+        let text = (error.answer ?? error.description).lowercased()
         return (status == 400 || status == 422) && (text.contains("tool") || text.contains("function"))
     }
 
@@ -387,10 +387,8 @@ public enum Chat {
             default:
                 throw MasonError("Unknown tool \(call.name).")
             }
-        } catch is CancellationError {
-            return (.failed, "Stopped by the user.")
         } catch {
-            return (.failed, (error as? MasonError)?.description ?? error.localizedDescription)
+            return (.failed, Task.isCancelled ? "Stopped by the user." : ToolFailure.words(error))
         }
     }
 

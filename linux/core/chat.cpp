@@ -308,7 +308,7 @@ bool refuses_tools(const std::exception& error) {
     const auto* answered = dynamic_cast<const ModelUnavailable*>(&error);
     if (!answered || answered->status == 0) return false;
     if (answered->status == 501) return true;
-    const std::string text = to_lower(answered->what());
+    const std::string text = to_lower(answered->what() + answered->answer);
     return (answered->status == 400 || answered->status == 422) && (text.find("tool") != std::string::npos || text.find("function") != std::string::npos);
 }
 
@@ -465,6 +465,21 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
     }
 }
 
+/// Shortens a long chat before its next answer. A summary that does not come is asked for once more; then the message
+/// goes with the whole chat while that still fits, else with its newest part (docs/design/review-fixes.md §7).
+bool shorten(Session& chat, ChatModel& model, int prompt_tokens, int window, const CancelToken& cancel) {
+    for (const bool smaller : {false, true}) {
+        try {
+            return compaction::compact(chat, model, 4, cancel, smaller);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception&) {
+            check_cancel(cancel);
+        }
+    }
+    return !compaction::has_room(prompt_tokens, window) && compaction::keep_newest(chat, window, 4);
+}
+
 }  // namespace
 
 void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
@@ -522,7 +537,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         Session holder;
         holder.messages = conversation.messages;
         holder.archived = conversation.archived;
-        if (compaction::compact(holder, model, 4, cancel)) {
+        if (shorten(holder, model, conversation.prompt_tokens, window, cancel)) {
             conversation.messages = holder.messages;
             conversation.archived = holder.archived;
             conversation.compactions++;

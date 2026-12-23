@@ -167,7 +167,7 @@ namespace {
 
 /// The endings that get a card at the end of the transcript: the ones the user should understand before going on.
 bool has_end_card(const std::string& code) {
-    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "model_unavailable" || code == "blocked";
+    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "empty_reply" || code == "model_unavailable" || code == "blocked";
 }
 
 /// At the end of a request that a loop, a limit, the model server or the project's checks ended: a calm card in the
@@ -180,7 +180,7 @@ Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const 
     card->set_margin_start(38);
     auto* glyph = Gtk::make_managed<Gtk::Image>();
     glyph->set_from_icon_name(ending.code == "model_loop" ? "view-refresh-symbolic"
-                              : ending.code == "step_limit" || ending.code == "time_limit" ? "media-playback-pause-symbolic"
+                              : ending.code == "step_limit" || ending.code == "time_limit" || ending.code == "empty_reply" ? "media-playback-pause-symbolic"
                               : ending.code == "model_unavailable" ? "network-offline-symbolic" : "action-unavailable-symbolic");
     glyph->set_pixel_size(20);
     glyph->set_valign(Gtk::Align::START);

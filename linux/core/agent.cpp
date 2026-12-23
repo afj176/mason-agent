@@ -1748,7 +1748,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     if (!required || !required->empty()) session.verification = "Project verification not run";
 
     try {
-        bool finished = false, asked = false;
+        bool finished = false, asked = false, silent = false;
         int repairs = 0;
         // The previous tool call of this request, with its arguments parsed, how many times in a row it was asked for,
         // and what each of those runs returned.
@@ -1824,13 +1824,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         enough = true;
                     }
                 }
-                if (!enough) {
+                if (!enough && compaction::cut(session.messages, 6) >= 3) {  // else nothing is old enough yet
                     emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
                     const std::string compacting = begin_check("Compacting the conversation");
                     // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
-                    // summary; if that fails too, the newest steps that fit are kept and the run goes on.
+                    // summary; if that fails too, the run goes on: with the whole conversation while that still fits
+                    // (docs/design/review-fixes.md §7), else with the newest steps that fit.
                     bool compacted = false;
                     bool kept_newest = false;
+                    bool left_whole = false;
                     try {
                         compacted = compaction::compact(session, model_, 6, cancel);
                     } catch (const Cancelled&) {
@@ -1841,13 +1843,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         } catch (const Cancelled&) {
                             throw;
                         } catch (const std::exception&) {
-                            kept_newest = compaction::keep_newest(session, window_, 6);
+                            left_whole = compaction::has_room(tokens_before, window_);
+                            if (left_whole) session.summary_again_at = tokens_before + window_ / 20;
+                            else kept_newest = compaction::keep_newest(session, window_, 6);
                         }
                     }
                     // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
                     // 26K → 14K", not a "Mason caught" entry.
-                    const int tokens_after = kept_newest || compacted ? compaction::estimate_tokens(session.messages) + overhead : 0;
-                    end_check(&session, compacting, compaction::line(tokens_before, tokens_after), kNoteState);
+                    const bool shortened = kept_newest || compacted;
+                    end_check(&session, compacting, shortened ? compaction::line(tokens_before, compaction::estimate_tokens(session.messages) + overhead) : compaction::kNotShortened, kNoteState);
                     if (kept_newest) {
                         store_.save(session);
                         unchanged_reads.clear();
@@ -1857,7 +1861,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchanged_reads.clear();
                     }
-                    else session.prompt_tokens = 0;
+                    else if (!left_whole) session.prompt_tokens = 0;
                 }
             }
             const std::vector<ToolSpec>& sent = run_offered;
@@ -1882,6 +1886,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             if (!written.why.empty()) {
                 if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + written.why + "), three times in a row.");
                 unreadable_calls++;
+                empty_replies = 0;
                 session.messages.push_back({"assistant", reply.text, {}, ""});
                 session.messages.push_back({"user", written.cut ? WrittenJson::kCutCall : "Your tool call could not be read: " + written.why + ". Send it again through the tool-call channel, with the arguments as one JSON object.", {}, ""});
                 note(session, "format", "The model wrote a tool call that could not be read and was asked again.");
@@ -1889,11 +1894,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 continue;
             }
             if (!reply.tool_calls.empty()) unreadable_calls = 0;
-            // An empty reply is not an answer: the model is asked once more before it counts as one.
-            if (reply.tool_calls.empty() && trim(reply.text).empty() && empty_replies < 2) {
-                empty_replies++;
-                session.messages.push_back({"assistant", reply.text, {}, ""});
-                session.messages.push_back({"user", "Your reply was empty. Continue the request with a tool call, or answer in plain text.", {}, ""});
+            // docs/design/review-fixes.md §7: an empty reply, or one with only thinking, is not an answer. The model is asked
+            // again up to two times; then the run pauses.
+            if (!reply.tool_calls.empty() || !trim(reply.text).empty()) empty_replies = 0;
+            else if (++empty_replies > 2) {
+                silent = true;
+                break;
+            } else {
+                session.messages.push_back({"assistant", "", {}, ""});
+                session.messages.push_back({"user", kEmptyReply, {}, ""});
                 note(session, "format", "The model sent an empty reply and was asked again.");
                 store_.save(session);
                 continue;
@@ -2310,6 +2319,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.state = "Needs your answer";
             session.detail = "Mason asked a question. Reply to continue.";
             end_run(session, "question");
+        } else if (silent) {
+            session.state = "Stopped";
+            session.detail = kEmptyReplies;
+            end_run(session, "empty_reply");
         } else if (finished) {
             session.state = "Completed";
             session.detail.clear();

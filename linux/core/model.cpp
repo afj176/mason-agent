@@ -923,6 +923,29 @@ size_t partial_tag(const std::string& text, const std::string& tag) {
     }
     return 0;
 }
+
+/// What a model server says about its own error, in its words: the message of an error object, or its text.
+std::string server_words(const json& answer) {
+    const json* at = &answer;
+    while (at->is_object()) {
+        const json* inner = nullptr;
+        for (const char* field : {"error", "message", "detail"}) {
+            const auto found = at->find(field);
+            if (inner || found == at->end()) continue;
+            if (found->is_string() ? !trim(found->get<std::string>()).empty() : found->is_structured()) inner = &*found;
+        }
+        if (!inner) return "";
+        at = inner;
+    }
+    return at->is_string() ? trim(at->get<std::string>()) : at->is_array() ? at->dump() : "";
+}
+/// The same from an answer as it came. A web page says nothing.
+std::string server_words(const std::string& answer) {
+    const std::string said = trim(answer);
+    const json value = json::parse(said, nullptr, false);
+    const std::string words = !value.is_discarded() ? server_words(value) : starts_with(said, "<") ? "" : said;
+    return utf8_length(words) > 600 ? utf8_prefix(words, 600) + "…" : words;
+}
 }  // namespace
 
 std::string StreamAssembler::split_thinking(const std::string& piece, std::string& reasoning) {
@@ -946,13 +969,16 @@ std::string StreamAssembler::split_thinking(const std::string& piece, std::strin
 }
 
 std::string StreamAssembler::feed(const std::string& line, const StreamSink* sink) {
+    const auto failed = [](const std::string& words) { throw Error("The model server reported: " + (words.empty() ? std::string("an error") : words)); };
+    // Older versions of llama.cpp send an error on a line of its own kind.
+    if (starts_with(line, "error:")) failed(server_words(line.substr(6)));
     if (!starts_with(line, "data:")) return "";
     const std::string payload = trim(line.substr(5));
     if (payload == "[DONE]") ended_ = true;
     if (payload == "[DONE]" || payload.empty()) return "";
     const json object = json::parse(payload, nullptr, false);
     if (!object.is_object()) return "";
-    if (object.contains("error") && object["error"].is_object()) throw Error("The model server reported: " + object["error"].value("message", "an error"));
+    if (object.contains("error") && !object["error"].is_null()) failed(server_words(object));
     if (object.contains("usage") && object["usage"].is_object() && object["usage"].contains("prompt_tokens") && object["usage"]["prompt_tokens"].is_number()) {
         reply_.prompt_tokens = object["usage"]["prompt_tokens"].get<int>();
     }
@@ -960,7 +986,11 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
     if (object.contains("timings") && object["timings"].is_object() && object["timings"].contains("predicted_per_second") && object["timings"]["predicted_per_second"].is_number()) {
         reply_.tokens_per_second = object["timings"]["predicted_per_second"].get<double>();
     }
-    if (!object.contains("choices") || !object["choices"].is_array() || object["choices"].empty()) return "";
+    if (!object.contains("choices") || !object["choices"].is_array()) {
+        if (const std::string words = server_words(object); !words.empty()) failed(words);
+        return "";
+    }
+    if (object["choices"].empty()) return "";
     const json& choice = object["choices"][0];
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
         reply_.finish_reason = choice["finish_reason"].get<std::string>();
@@ -1148,8 +1178,9 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         return stream(messages, tools, sink, cancel);
     }
     if (status != 200) {
-        const std::string detail = trim(error_body);
-        ModelUnavailable failure("The model server returned HTTP " + std::to_string(status) + "." + (detail.empty() ? "" : " " + utf8_prefix(detail, 600)), static_cast<int>(status));
+        const std::string words = server_words(error_body);
+        ModelUnavailable failure("The model server returned HTTP " + std::to_string(status) + "." + (words.empty() ? "" : " " + words), static_cast<int>(status));
+        failure.answer = utf8_prefix(error_body, 2000);
         if (const auto wait = reply_headers.find("retry-after"); wait != reply_headers.end()) {
             const std::string& value = wait->second;
             if (!value.empty() && value.find_first_not_of("0123456789.") == std::string::npos) failure.retry_after = std::min(300.0, decimal_number(value).value_or(0));

@@ -123,6 +123,7 @@ public enum HelperWords {
         case "blocked": return "blocked by checks"
         case "model_unavailable": return "model unavailable"
         case "model_dropped": return "model server dropped"
+        case "empty_reply": return "empty replies"
         default: return "failed"
         }
     }
@@ -262,7 +263,7 @@ extension Agent {
         let trace = progress.change {
             $0.running = false; $0.done = done; $0.summary = summary; $0.stoppedBecause = reason; $0.checks = checks
         }
-        if Task.isCancelled { return (.failed, "Stopped by the user.", trace) }
+        if Task.isCancelled { return (.failed, stoppedWords, trace) }
         var report: [String: Any] = [
             "done": done, "summary": summary, "files_changed": changed,
             "checks": checks.map { ["what": $0.what, "passed": $0.passed] as [String: Any] },

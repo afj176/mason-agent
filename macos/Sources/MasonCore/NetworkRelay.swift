@@ -214,6 +214,9 @@ public final class NetworkRelay: @unchecked Sendable {
     private let asking = NSLock()
     private var decided: [String: Bool] = [:]
     private var log: [String] = []
+    /// Seconds its earlier questions waited for an answer, and when the open one was asked.
+    private var waitedBefore: TimeInterval = 0
+    private var askedAt: Date?
     private var stopped = false
 
     /// `approve` is asked once for each host. `resolve` and `publicOnly` exist for tests; a real relay looks names up
@@ -278,10 +281,15 @@ public final class NetworkRelay: @unchecked Sendable {
         asking.lock(); defer { asking.unlock() }
         lock.lock(); let earlier = decided[host]; lock.unlock()
         if let earlier { return earlier }
+        lock.lock(); askedAt = Date(); lock.unlock()
         let answer = approve(host)
-        lock.lock(); decided[host] = answer; lock.unlock()
+        lock.lock(); decided[host] = answer; waitedBefore += askedAt.map { Date().timeIntervalSince($0) } ?? 0; askedAt = nil; lock.unlock()
         return answer
     }
+
+    /// Seconds its questions have waited for an answer so far, the open one too. A command's own time limit leaves them
+    /// out (docs/design/review-fixes.md §7).
+    var waited: TimeInterval { lock.lock(); defer { lock.unlock() }; return waitedBefore + (askedAt.map { Date().timeIntervalSince($0) } ?? 0) }
 
     private func handle(_ client: Int32) {
         defer { close(client) }

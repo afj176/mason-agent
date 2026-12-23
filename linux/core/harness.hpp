@@ -153,6 +153,8 @@ namespace compaction {
 constexpr double kThreshold = 0.75;
 bool needed(const Session& session, int window);
 bool needed(int prompt_tokens, int window);
+/// Whether an unshortened prompt can still be sent when no summary came: about an eighth of the context is left for the reply.
+bool has_room(int prompt_tokens, int window);
 /// What a coding run stops with when its context is full and automatic compaction is off (the same words as Windows).
 constexpr const char* kFullMessage = "Coding context is full and automatic compaction is off. Originals are retained; compact manually or load a larger context.";
 /// What a chat stops with in the same case. Chat has no manual compaction.
@@ -184,6 +186,8 @@ constexpr size_t kKeptResults = 8;
 constexpr size_t kClearAbove = 300;
 /// Clearing alone is enough when the prompt is then under this share of the window: no summary is asked for.
 constexpr double kClearedEnough = 0.6;
+/// The thread's line when no summary came and the run goes on with the whole conversation.
+constexpr const char* kNotShortened = "No summary came from the model, so nothing was shortened";
 /// The thread's line for a compaction that only cleared old results.
 constexpr const char* kClearedLine = "Cleared old tool results to make room";
 /// The latest three requests in the user's words, as they stand after a summary; "" when there are none.

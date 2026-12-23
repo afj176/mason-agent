@@ -309,8 +309,12 @@ public enum Shell {
             // The wrapper ends the command. Should it not be able to, all of it is ended from here: a stop always works.
             DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if !finished.hasFired { tree.killAll(); kill(root, SIGKILL) } }
         }
+        let began = Date(), waitedBefore = network?.waited ?? 0
         let deadline = Task {
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            // The time a question about a host waits for the user is not the command's (docs/design/review-fixes.md §7).
+            while !Task.isCancelled, case let left = timeout - Date().timeIntervalSince(began) + (network?.waited ?? 0) - waitedBefore, left > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(max(left, 0.05) * 1_000_000_000))
+            }
             if !Task.isCancelled, process.isRunning { collected.markTimedOut(); stop() }
         }
         await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }

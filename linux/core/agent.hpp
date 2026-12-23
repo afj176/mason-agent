@@ -174,6 +174,9 @@ public:
     static constexpr const char* kNobodyToAsk ="No one can answer during this run; decide yourself and say what you assumed.";
     /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
     static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
+    /// docs/design/review-fixes.md §7: what the model reads after an empty reply, and what the run says after the third in a row.
+    static constexpr const char* kEmptyReply = "Your reply was empty. Continue the request with a tool call, or answer in plain text.";
+    static constexpr const char* kEmptyReplies = "The model sent an empty reply three times.";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
     static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";
     /// docs/design/harness-like-codex-claude.md §3: a call under a name that is accepted but not offered, as the offered

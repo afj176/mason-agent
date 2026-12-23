@@ -102,11 +102,12 @@ struct RunEnding {
 struct EndingStyle {
     std::string glyph, tone, headline, cause;
 };
-/// The one table of endings: done, question, model_loop, model_stuck, step_limit, time_limit, blocked,
-/// stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
+/// The one table of endings: done, question, model_loop, model_stuck, step_limit, time_limit, model_dropped, empty_reply,
+/// blocked, stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
 std::optional<EndingStyle> ending_style(const std::string& code);
-/// Whether Continue resumes a run that ended this way: the step and time limits, and a model server that kept dropping.
-inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped"; }
+/// Whether Continue resumes a run that ended this way: the step and time limits, a model server that kept dropping, and a
+/// model that sent no answer.
+inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "empty_reply"; }
 /// The line said after an ending's detail, or empty when the ending has none.
 std::string ending_hint(const std::string& code, bool terminal = true);
 
@@ -256,6 +257,8 @@ struct Session {
     std::vector<Activity> activities;
     std::vector<Turn> turns;
     int prompt_tokens = 0;
+    /// Set when no summary came: the prompt has to grow to this before one is asked for again. Known while Mason runs only.
+    int summary_again_at = 0;
     /// Told to the model with the next request: what the user undid or redid outside the conversation.
     std::string pending_note;
     /// A note Mason suggested with suggest_note in the latest request, until the user keeps or dismisses it.

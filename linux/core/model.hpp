@@ -18,6 +18,8 @@ struct ModelUnavailable : Error {
     double retry_after = 0;
     /// Set when the server was reached and the connection then dropped, or the stream stopped part way.
     bool dropped = false;
+    /// The start of the server's whole answer; the message shows only its words.
+    std::string answer;
     /// docs/design/harness-parity.md §2: a dropped connection, an incomplete stream, a 5xx or a 429 is worth the same
     /// step again; a server that is not there at all, or a 4xx (a wrong model name, a refused request), is not.
     bool retryable() const { return dropped || status == 429 || status >= 500; }

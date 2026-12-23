@@ -747,7 +747,7 @@ final class CLI: ModelSelection {
             // The model looped, not Mason: said calmly, never as a failure.
             say(session.repeatStop?.explanation(kept: ending.kept > 0) ?? session.detail)
             say(RunEnding.hint(ending.code) ?? "")
-        case "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable":
+        case "model_stuck", "step_limit", "time_limit", "model_dropped", "empty_reply", "model_unavailable":
             say(session.detail)
             say(RunEnding.hint(ending.code) ?? "")
         case "failed", "blocked":
