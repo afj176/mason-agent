@@ -12,7 +12,7 @@ Like Codex and Claude Code, the model decides what to do and when it is done. Ma
 ## 2. After the model is done
 
 - Results the language servers already have are passed to the model.
-- The project's own hooks and verify workflow run when it has them.
+- The project's own hooks and verify workflow run when it has them and the user trusted the folder. A workflow that runs commands asks like any other command (`review-fixes.md`, section 4).
 - A review uses the model in use. There is no separate reviewer model.
 - All of these together hand the work back to the model at most once.
 - The prompt never asks for tests the user didn't request.
@@ -72,7 +72,7 @@ The model's final message is what the user gets, always. A status ("Needs verifi
 
 ## 12. Nobody to ask
 
-In `mason exec`, and in a scheduled or background run with no one watching, a question gets this reply: "No one can answer during this run; decide yourself and say what you assumed." The run then carries on. Within one run, an approval refused for a host or command is remembered for that run. A tool that keeps retrying the same host doesn't get asked about again.
+In `mason exec`, and in a scheduled or background run with no one watching, a question gets this reply: "No one can answer during this run; decide yourself and say what you assumed." The run then carries on. Within one run, a "no" is remembered for that host, for exactly that command and for exactly that edit, so a tool that keeps retrying doesn't get asked about again. Any message from the user clears it (`review-fixes.md`, section 8).
 
 ## 13. Sandbox hints only for real sandbox refusals
 

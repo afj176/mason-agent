@@ -20,8 +20,8 @@ like dates) · **Open**. No chart is added automatically (remove the per-column 
 
 A fenced ```` ```chart ```` block (JSON: `{"kind":"bar|line|area|donut|number","title","x":[...],"series":[{"name","values":[...]}],"unit"}`)
 is drawn inline, ~170 px tall, with the app's own drawing (Windows `ChartView`/`ChartModel` kinds; Swift Charts;
-Cairo). Header: title · **Copy image** · **Save** (PNG/SVG) · **Open**. A bad block shows as code with
-"Couldn't draw this chart: <reason>". Teach the model the block in the chat/ask system prompt (short, one example).
+Cairo). Header: title · **Copy image** · **Save** (PNG/SVG) · **Open**. A block that can't be drawn shows as code with
+"This block could not be drawn." (`review-fixes.md`, section 10). Teach the model the block in the chat/ask system prompt (short, one example).
 
 ## 4. Diagrams (V1)
 

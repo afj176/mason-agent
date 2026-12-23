@@ -16,7 +16,7 @@ When the server returns a call as text, Mason reads it in whatever format the mo
 
 ## 4. Project instructions
 
-Layered, as in Codex and Claude Code: the user file (`~/.mason/AGENTS.md`, also `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`), then the repository root, then each folder down to the file being worked on. `AGENTS.md` and `CLAUDE.md` count the same, and `CLAUDE.local.md` is read too. `@path` imports are followed one level. Too long is clipped with a note, never an error.
+Layered, as in Codex and Claude Code: the user file (`~/.mason/AGENTS.md`, also `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`), then the repository root, then each folder down to the file being worked on. `AGENTS.md` and `CLAUDE.md` count the same, and `CLAUDE.local.md` is read too. `@path` imports are followed one level, and a project's file can import only files inside the project (`review-fixes.md`, section 4). Too long is clipped with a note, never an error.
 
 ## 5. Sizes
 

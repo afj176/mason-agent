@@ -207,10 +207,12 @@ final class ModelFitTests: XCTestCase {
 
     func testFiguresAreMeasuredKeptAndForgottenWithTheirFile() async throws {
         let model = try modelFile(), runtime = try engine("echo \"MTL0 1000 $4 24\"; echo 'Host 1 0 1'")
-        let bytes = await ModelNeeds.measure(model, runtime: runtime, name: "f16", tokens: 2048, home: home)
-        XCTAssertEqual(bytes, 3074 * 1_048_576, "1000 + 2048 + 24, and 2 of the Host line")
-        let figure: Double = 3074 * 1_048_576
-        let expected: [String: [Int: Double]] = ["f16": [2048: figure]]
+        // An Intel Mac's engine runs on the processor, so there the usual format takes the processor's figures.
+        let processor = MacMemory.read().processor
+        let bytes = await ModelNeeds.measure(model, runtime: runtime, name: processor ? ModelNeeds.processorName : "f16", tokens: 2048, home: home)
+        let figure: Double = (processor ? 2 : 3074) * 1_048_576
+        XCTAssertEqual(bytes, figure, "1000 + 2048 + 24, and 2 of the Host line; the processor needs the Host line only")
+        let expected: [String: [Int: Double]] = processor ? ["f16": [2048: figure], ModelNeeds.processorName: [2048: figure]] : ["f16": [2048: figure]]
         XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), expected)
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("model-needs.json").path))
         XCTAssertEqual(ModelMemory.read(model, runtime: runtime, home: home).needs["f16"]?[2048], bytes, "every reader of a model gets them")

@@ -65,7 +65,7 @@ Rewind opens a dialog:
 Files: restore the workspace to that turn's `SnapshotBefore` from the current state, using the same snapshot
 restore and conflict rule as Undo run (a file changed outside Mason since is left as it is and named). Conversation:
 remove that turn and every later turn/message from the session (model context too) and put the request text in the
-composer. Disabled while a run is active ("Stop the run first"). Esc Esc in an empty composer opens a picker of
+composer. The cut is at the place the request kept for its messages (`review-fixes.md`, section 15). Disabled while a run is active ("Stop the run first"). Esc Esc in an empty composer opens a picker of
 your messages (newest first) that leads to the same dialog. Composer hint: "Esc Esc to rewind".
 
 Undo run / Redo on the result card keep working (they are rewind of the latest run, files only).

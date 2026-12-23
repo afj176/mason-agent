@@ -34,9 +34,10 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 ## What it does
 
 - **One window.** Your projects, sessions and chats are in the sidebar, and the conversation is in the centre.
+- **You trust a folder first.** A project's own instructions, workflows and hooks can steer the model and run programs, so Mason asks once, the first time you open a folder.
 - **You set the access.** A chip under the message box sets what Mason may do in the session: Plan (read and answer only), Ask before changes, Edit files, Auto or Full access. Shift+Tab switches it.
 - **Review what changed.** A run that changes files ends with a card listing them. Open the diff, then keep or undo each file or each part of one. Comment on a line to ask Mason to fix it.
-- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. On macOS and Linux, commands run in the system's sandbox: they can change only the project, and have no network unless you allow a destination. On Windows, commands run as you, so Mason asks the first time it wants to run one. Choose **Always allow** and commands that start the same way run without asking in that project, or **Allow all commands this session** to stop the asking until you close Mason.
+- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. On macOS and Linux, commands run in the system's sandbox: they can change only the project, and have no network unless you allow a destination. On Windows, commands run as you, so Mason asks the first time it wants to run one. Choose **Always allow** and commands that start the same way run without asking in that project, or **Allow all commands this session** to stop the asking until you close Mason. Settings lists these rules, and you can add your own there, also ones that always refuse, such as `git push`.
 - **Full access.** When you trust the run, Full access stops all asking for that session: edits, commands and sites go ahead, outside any sandbox. Your "Always deny" rules still apply, the chip turns amber so it is never on by surprise, and new sessions start back at Ask before changes.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you have edited since are left alone.
 - **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
@@ -56,7 +57,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/design-dark.png"><img src="docs/images/design-light.png" alt="A design session: the Drew 2 frames card and a logo drawn inline in the conversation, and the Design tab with home.html open, two numbered comment pins on it, and the chip 2 comments · home.html above the message box"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in five theme families, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in all nine theme families, light beside dark: Blueprint, Evergreen, Graphite, Kiln, Retro Neon, Tidepool, Saffron, Rosewood and Ultraviolet"></picture>
 
 
 
@@ -153,6 +154,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
 | `/access plan\|ask\|edits\|auto\|full` | Set what Mason may do: Plan, Ask before changes, Edit files, Auto or Full access |
+| `/rules` | What is always allowed or refused in this project. Add with `/rules deny git push` or `/rules allow edits src/`, remove with `/rules revoke 2` |
 | `/changes review\|keep` | Review changes when a run is done, or keep them |
 | `/computer` | Computer use: `on` or `off`, and which apps are always allowed or denied (`forget NAME`, `deny NAME`) |
 | `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
@@ -169,7 +171,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 
 **Options.** `mason --workspace PATH` opens another folder and `--resume` continues the last session. `--plan`, `--review`, `--edits`, `--auto` or `--full-access` sets the access level. To use a server Mason didn't start, pass `--endpoint URL --model ID`.
 
-**In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It defaults to Plan. Use `--edits` for file edits or `--auto` for commands subject to the platform and project permissions. Add `--fail-on-approval` to exit with status 2 if any operation required interactive approval, even when the model recovered. The `run.checks` event reports the count in `approvalsUnavailable`.
+**In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It defaults to Plan. Use `--edits` for file edits or `--auto` for commands subject to the platform and project permissions. Add `--fail-on-approval` to exit with status 2 if any operation required interactive approval, even when the model recovered. The `run.checks` event reports the count in `approvalsUnavailable`. In a folder you haven't trusted yet, the project's own workflows, hooks, MCP servers and imports are left out: open it once in `mason`, or add `--trust`.
 
 ```sh
 mason exec --workspace . --endpoint http://127.0.0.1:8080 --model MODEL_ID --auto --prompt-file request.txt

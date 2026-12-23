@@ -36,7 +36,7 @@ Mason asks only about a refusal the failure can be tied to. The command must hav
 
 ## 3. What commands may not change, even inside the project
 
-Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. Git commits, branches and fetches into `.git` otherwise work.
+Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git` itself when it is a file, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. Git commits, branches and fetches into `.git` otherwise work.
 
 ## 4. What commands may not read
 

@@ -58,7 +58,8 @@ suggestion falls to the floor (32K). The model never got more, although 32K used
 
 **Compaction, like Codex and Claude Code.** Both compact only when the context is nearly full: Claude Code first
 clears old tool results, then writes a summary and keeps going; Codex writes a handoff summary and keeps your recent
-messages. Mason's threshold (about 88%) stays the same. Before it asks the model for a summary:
+messages. Mason starts at 75% of the loaded context on every platform (`review-fixes.md`, section 9). Before it asks the
+model for a summary:
 
 1. Clear old tool results:
    - replace the output of each tool result older than the last 8 tool results, and longer than 300 characters, with

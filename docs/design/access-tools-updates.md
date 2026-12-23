@@ -156,7 +156,7 @@ The app tells people when a newer Mason release is out. It never downloads or in
 - **Source:** `https://api.github.com/repos/afj176/mason-agent/releases/latest`. Read `tag_name` (strip a leading `v`)
   and `html_url`. Compare it with this build's version (major.minor.patch, numerically). Send no identifying data, and
   use a generic User-Agent: `MasonAgent-UpdateCheck`.
-- **When:** at app start, at most once every 24 hours. Cache the last check time, the latest version and its URL in the
+- **When:** at app start and while the app stays open, at most once every 24 hours. Cache the last check time, the latest version and its URL in the
   Mason data folder (`update-check.json`). The check is in the background and never blocks startup, and failures are
   silent.
 - **Setting:** Settings › General gets a switch **Check for updates** (on by default) with the note `Once a day, Mason

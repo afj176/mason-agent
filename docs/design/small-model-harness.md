@@ -30,10 +30,7 @@ What the model gets back from a tool is capped at about a tenth of the window, b
 
 ## 3. Command rules that understand chained commands
 
-- A command is split into parts at `&&`, `||`, `;`, `|` and line breaks outside quotes. A leading `cd DIR` part is dropped.
-- An allow rule matches a part when the part starts with the rule at a word boundary: `dotnet build` matches `dotnet build -c Release`, not `dotnet buildx`.
-- A command runs without asking only when every part matches an allow rule and no part matches a deny rule. A part with `$(` or a backtick always asks.
-- "Always allow" offers the first remaining part's program and its first argument when that argument is not an option (`dotnet build`, `git status`, `npm test`). It never offers a `cd`.
+How a command is read in each shell, which saved rule answers for it, and what "Always allow" offers is in `review-fixes.md`, section 1, since 2026-12-23. In short: a command is split into parts, an allow rule must match every part and a deny rule any part, `dotnet build` matches `dotnet build -c Release` and not `dotnet buildx`, and a command Mason can't read for certain always asks.
 
 ## 4. The ask
 
