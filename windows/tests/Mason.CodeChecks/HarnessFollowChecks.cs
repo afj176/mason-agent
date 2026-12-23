@@ -222,7 +222,10 @@ static class HarnessFollowChecks
             "a response with three calls on the last allowed step runs all three, then pauses");
         var asking = Fresh("ask-batch", new() { ["one.txt"] = "1\n", ["two.txt"] = "2\n" });
         await Engine((_, step) => step == 0 ? Tool("read_file", new { path = "one.txt" }) with { More = [Tool("ask_user", new { question = "Which one?" }), Tool("read_file", new { path = "two.txt" })] } : Done("Read.")).Run(asking, "Read and ask.", default);
-        int askAt = asking.Messages.FindIndex(m => m.Role == "user" && m.Content.StartsWith("The agent requested user input", StringComparison.Ordinal));
+        int askAt = asking.Messages.FindIndex(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":\"ask_user\"", StringComparison.Ordinal) && m.Content.Contains(CodeAsks.Asked, StringComparison.Ordinal));
+        var askSent = CodeNativeProtocol.Project(asking.Messages);
+        check(askSent.Count(m => m.Role == "tool") == 3 && askSent.Where(m => m.Role == "assistant").SelectMany(m => m.ToolCalls ?? []).All(c => askSent.Any(m => m.Role == "tool" && m.ToolCallId == c.Id)) &&
+            askSent.All(m => m.Content != CodeNativeProtocol.NoResult), "a question is saved with a result like every other call, so all three calls of the response go back with theirs");
         int notRunAt = asking.Messages.FindIndex(m => m.Role == "user" && m.Content.Contains("Not run") && m.Content.Contains("asked the user first"));
         check(asking.State == "Waiting for input" && askAt >= 0 && notRunAt > askAt && asking.Activities.Count(a => a.Tool == "read_file") == 1 &&
             asking.Messages.Count(m => m.Continues) == 2, "a call after a question in the same response gets a Not run result instead of none");

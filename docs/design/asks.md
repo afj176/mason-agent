@@ -24,6 +24,12 @@ yourself." Invalid options are a response error the model repairs, like a blank 
 The session keeps the open ask (question, options, recommended) until the next user message; it is saved with the
 session so it survives a restart.
 
+**Result.** The call gets a result like any other tool (all engines): "Asked the user. The request stops here; their
+reply will come as the next message." The user's answer follows as the next message. Up to 2.38.1 Windows saved a note
+in place of the result, and a small model repeated the sentence that went back in its place; sessions saved that way
+are read with the note as the result. No call goes back without a result: one whose result was never saved says so in
+the result, never in the model's words.
+
 **Panel.** While the session waits on an ask with options, the panel sits on top of the message box, same width
 (720 px), 14 px radius, 1 px accent-tinted border:
 

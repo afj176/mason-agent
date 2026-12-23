@@ -266,6 +266,8 @@ public static class CodeNativeProtocol
     public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null)=>server.NativeTools
         ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available),ParallelToolCalls=true,TimeoutMinutes=15 }
         :new() { Purpose="mason:step",Reasoning=reasoning,JsonOutput=server.Llama,TimeoutMinutes=15 };
+    /// <summary>The result of a call whose real result was never saved.</summary>
+    public const string NoResult="No result was saved for this call. Do not assume it ran.";
     public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
     {
         var result=new List<AiMessage>();string? pending=null;int sequence=0;
@@ -280,26 +282,30 @@ public static class CodeNativeProtocol
             if(message.Role=="assistant")
             {
                 var action=CodeProtocol.Parse(message.Content);
-                bool paired=action.Tool!=null&&i+1<messages.Count&&messages[i+1].Role=="user"&&messages[i+1].Content.StartsWith("{\"tool_result\":",StringComparison.Ordinal);
-                if(paired)
+                if(action.Tool==null){result.Add(new("assistant",action.Message));continue;}
+                var id="call_"+(++sequence).ToString("D6");
+                var call=new AiToolCall(id,action.Tool,action.Arguments.GetRawText());
+                // A later call from the same response joins its assistant message, as the model sent it; its result
+                // follows the earlier calls' results (harness-speed §2).
+                int open=result.FindLastIndex(m=>m.Role=="assistant");
+                if(message.Continues&&open>=0&&result[open].ToolCalls is {Count:>0} calls&&result.Skip(open+1).All(m=>m.Role=="tool"))
                 {
-                    pending="call_"+(++sequence).ToString("D6");
-                    var call=new AiToolCall(pending,action.Tool!,action.Arguments.GetRawText());
-                    // A later call from the same response joins its assistant message, as the model sent it; its result
-                    // follows the earlier calls' results (harness-speed §2).
-                    int open=result.FindLastIndex(m=>m.Role=="assistant");
-                    if(message.Continues&&open>=0&&result[open].ToolCalls is {Count:>0} calls&&result.Skip(open+1).All(m=>m.Role=="tool"))
-                    {
-                        var tools=result.Skip(open+1).ToArray();
-                        result.RemoveRange(open+1,tools.Length);
-                        result[open]=result[open] with { ToolCalls=calls.Append(call).ToArray() };
-                        result.AddRange(tools);
-                        continue;
-                    }
-                    // agent-loop.md §16: the reasoning stays in the session for display; only the text and calls go back.
-                    result.Add(new("assistant",action.Message) { ToolCalls=new AiToolCall[] { call } });continue;
+                    var tools=result.Skip(open+1).ToArray();
+                    result.RemoveRange(open+1,tools.Length);
+                    result[open]=result[open] with { ToolCalls=calls.Append(call).ToArray() };
+                    result.AddRange(tools);
                 }
-                result.Add(new("assistant",string.IsNullOrWhiteSpace(action.Message)?"An unconfirmed tool intent was recorded without an execution receipt. Do not assume it succeeded.":action.Message));continue;
+                // agent-loop.md §16: the reasoning stays in the session for display; only the text and calls go back.
+                else result.Add(new("assistant",action.Message) { ToolCalls=new AiToolCall[] { call } });
+                var next=i+1<messages.Count&&messages[i+1].Role=="user"?messages[i+1].Content:null;
+                if(next!=null&&next.StartsWith("{\"tool_result\":",StringComparison.Ordinal))pending=id;
+                // A question saved by an earlier version: the note after it is its result.
+                else if(next!=null&&CodeAsks.IsEarlierNote(action.Tool,next)){result.Add(new("tool",next) { ToolCallId=id });i++;}
+                // A call whose result was never saved (Mason closed mid-step) still goes back as the call, with a result
+                // that says so, as Codex and Claude send an interrupted call. It is never put in the model's own words:
+                // a small model repeats what it reads as its last reply.
+                else result.Add(new("tool",NoResult) { ToolCallId=id });
+                continue;
             }
             if(pending!=null&&message.Role=="user"&&message.Content.StartsWith("{\"tool_result\":",StringComparison.Ordinal))
             {

@@ -723,9 +723,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // docs/design/asks.md: the question (or the reason for more access) stays in the reply; the answers go on the message box.
                     if (!turn.Text.Contains(ask.Text, StringComparison.Ordinal)) turn.Text = (turn.Text.Length == 0 ? "" : turn.Text + "\n\n") + ask.Text;
                     session.Ask = ask;
-                    session.Messages.Add(new("user", ask.Kind == CodeAsk.AccessKind
-                        ? "The agent asked the user for more access: " + ask.Text + ". Wait for the next user message."
-                        : "The agent requested user input: " + ask.Text + (ask.Options.Length > 0 ? " Offered answers: " + string.Join("; ", ask.Options) + "." : "") + " Wait for the next user message."));
+                    // The call gets a result like any other (as on macOS and Linux). Without one the question had no
+                    // result to send back, and a small model repeated the words that stood in for it.
+                    session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool!, Guid.NewGuid(), "Completed", ask.Kind == CodeAsk.AccessKind ? CodeAsks.AccessAsked : CodeAsks.Asked)));
                     NotRunQueued(AfterAsk);
                     session.State = "Waiting for input"; session.Detail = "Waiting for your answer"; Save(); return;
                 }
