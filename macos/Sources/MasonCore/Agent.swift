@@ -510,7 +510,7 @@ public final class Agent {
     public var choose: ((ApprovalRequest) async -> Int?)?
     let emit: (AgentEvent) -> Void
     /// The project as last read, so each command only re-reads the files that changed.
-    var snapshot: [String: Snapshot.Entry] = [:]
+    var snapshot: Snapshot.Files = [:]
     var home: URL { store.folder.deletingLastPathComponent() }
     /// Follow-ups that arrive while a request runs, from whichever thread the user interface is on.
     private let inboxLock = NSLock()
@@ -1001,7 +1001,7 @@ public final class Agent {
         var verified = false
         let autoCommit = helperScope == nil && session.commitAfterRun == true && session.background == nil
         let dirty = autoCommit ? await Keeping.dirtyPaths(workspace) : []
-        var checked: [String: Snapshot.Entry]?
+        var checked: Snapshot.Files?
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
         let comments = resuming ? [] : session.comments ?? []
         do { try Review.validate(workspace, comments: comments) }
@@ -1849,6 +1849,10 @@ public final class Agent {
                Agent.paths(of: call).contains(where: { !scope.contains(Agent.scopePath($0, workspace: workspace)) }) {
                 return finish(.denied, HelperWords.outsideScope(scope))
             }
+            // An edit of the ignore rules may hide files that a later command changes: what the project holds is read first.
+            if !readOnly, ActivityScenes.edits.contains(call.name), (Agent.paths(of: call) + [text("path") ?? ""]).contains(where: { $0.hasSuffix("ignore") }) {
+                snapshot = Snapshot.capture(workspace, previous: snapshot).entries
+            }
             switch call.name {
             case "find_symbol":
                 let (state, result) = try await findSymbol(arguments, in: workspace, session: &session)
@@ -1979,7 +1983,7 @@ public final class Agent {
                 }
                 try workspace.write(path, after)
                 seen[key] = after
-                record(path: path, before: before, after: after, session: &session)
+                record(path: key, before: before, after: after, session: &session)
                 let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
                 return finish(.completed, Agent.changeResult(before == nil ? "Created" : "Edited", path: path, before: before, after: after, loose: loose, region: call.name == "edit_file") + said)
             case "update_plan":
@@ -2188,22 +2192,12 @@ public final class Agent {
     }
 
     func recordDeleted(path: String, before: String?, session: inout Session) {
-        let turn = session.turns.count - 1
-        if let index = session.turns[turn].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turn].changes[index].after = ""
-            session.turns[turn].changes[index].afterBlob = nil
-            session.turns[turn].changes[index].afterMissing = true
-        } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: "", afterMissing: true)) }
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: "", afterMissing: true))
     }
 
     /// Keeps the first "before" of each file per request, so undo returns to the state the request started from.
     func record(path: String, before: String?, after: String, session: inout Session) {
-        let turn = session.turns.count - 1
-        if let index = session.turns[turn].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turn].changes[index].after = after
-            session.turns[turn].changes[index].afterBlob = nil
-            session.turns[turn].changes[index].afterMissing = nil
-        } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: after)) }
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: after, made: before == nil ? true : nil))
         designWrote(path, text: after, session: &session)
         // A write by the model raises the design change at once, before the folder watcher hears of it (§9.1).
         DesignHub.shared.post(workspace: session.workspace, paths: [path])
@@ -2222,7 +2216,7 @@ public final class Agent {
 
     /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an
     /// edit; anything binary or over the text limit goes to the blob store.
-    func recordCommandChanges(since before: [String: Snapshot.Entry], in workspace: Workspace, session: inout Session) -> [String] {
+    func recordCommandChanges(since before: Snapshot.Files, in workspace: Workspace, session: inout Session) -> [String] {
         let after = Snapshot.capture(workspace, previous: before)
         snapshot = after.entries
         let blobs = BlobStore(home: home)
@@ -2236,61 +2230,51 @@ public final class Agent {
         for change in Snapshot.changes(from: before, to: after.entries) {
             let new = split(change.after)
             if change.after != nil, new.text == nil, new.blob == nil { continue }   // could not be saved, so it cannot be undone
-            if let index = session.turns[turn].changes.firstIndex(where: { $0.path == change.path }) {
-                session.turns[turn].changes[index].byCommand = true
-                session.turns[turn].changes[index].after = new.text ?? ""
-                session.turns[turn].changes[index].afterBlob = new.blob
-                session.turns[turn].changes[index].afterMissing = change.after == nil ? true : nil
-            } else {
-                let old = split(change.before)
-                if change.before != nil, old.text == nil, old.blob == nil { continue }
-                session.turns[turn].changes.append(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
-                                                              afterMissing: change.after == nil ? true : nil, byCommand: true))
-            }
+            // Of a file this request already changed, the first "before" stays, so this one need not be kept.
+            let known = session.turns[turn].changes.first { $0.path == change.path }
+            let old = change.before != nil && known?.deleted == false ? (text: "", blob: nil) : split(change.before)
+            if change.before != nil, old.text == nil, old.blob == nil { continue }
+            session.turns[turn].add(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
+                                               afterMissing: change.after == nil ? true : nil, byCommand: true, made: change.before == nil ? change.made : nil))
             paths.append(change.path)
             if let text = new.text, change.after != nil { designWrote(change.path, text: text, session: &session) }
         }
+        session.turns[turn].note(unread: snapshot)
         // What the model saw of a file a command changed is no longer its text; the result names the file instead.
         for path in paths { seen[path] = nil }
         if !paths.isEmpty { searchFiles = nil; searchResume = nil }
         return paths
     }
 
-    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = [] }
+    /// `skipped` were changed again since; `left` could not go back, or may be the user's own.
+    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = []; public var left: [NotPutBack] = [] }
 
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it.
     /// A file changed again since is left alone and reported.
     public static func undoLatest(_ session: inout Session, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
-        guard let index = session.turns.lastIndex(where: { !$0.changes.isEmpty && $0.undone == redo }) else { return nil }
+        guard let index = session.latestToMove(redo: redo) else { return nil }
         return try undoRun(&session, turn: session.turns[index].id, store: store, redo: redo)
     }
 
     /// UndoRun(turn): puts back every file one request changed (or, with `redo`, reapplies them), as the result card's
     /// Undo run does. A file the user already undid on its own is not touched again; a file changed since is left alone.
     public static func undoRun(_ session: inout Session, turn: UUID, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
-        guard let index = session.turns.firstIndex(where: { $0.id == turn }), !session.turns[index].changes.isEmpty, session.turns[index].undone == redo else { return nil }
-        let workspace = try Workspace(path: session.workspace)
-        let blobs = BlobStore(home: store.folder.deletingLastPathComponent())
-        var result = UndoResult()
-        let undoneAlone = Set((session.decisions ?? []).filter { $0.turn == turn && $0.state == Keeping.State.undone.rawValue }.map(\.path))
-        for change in session.turns[index].changes {
-            if !redo, undoneAlone.contains(change.path) { result.restored.append(change.path); continue }
-            // nil means "the file does not exist" on that side, so errors are kept apart from nil here.
-            let before: Data?, after: Data?, current: Data?
-            do { before = try change.beforeBytes(blobs); after = try change.afterBytes(blobs); current = try workspace.data(change.path) }
-            catch { result.skipped.append(change.path); continue }
-            let expected = redo ? before : after
-            let target = redo ? after : before
-            guard current == expected else { result.skipped.append(change.path); continue }
-            if let target { try workspace.write(change.path, data: target) } else { try workspace.delete(change.path) }
-            result.restored.append(change.path)
-        }
+        guard let index = session.turns.firstIndex(where: { $0.id == turn }), session.turns[index].undone == redo else { return nil }
+        let unread = redo ? nil : session.turns[index].unread
+        guard !session.turns[index].changes.isEmpty || unread != nil else { return nil }
+        let undoneAlone = redo ? [] : Set((session.decisions ?? []).filter { $0.turn == turn && $0.state == Keeping.State.undone.rawValue }.map(\.path))
+        let started = session.turns[index].started
+        let moved = PutBack.move(session.turns[index].changes.filter { !undoneAlone.contains($0.path) }.map { ($0, started) }, redo: redo,
+                                 blobs: Keeping.blobs(store), in: try Workspace(path: session.workspace))
+        let back = undoneAlone.union(moved.done)
+        let named = Set(moved.changed + moved.left.map(\.path)), more = PutBack.changed(unread, in: session.workspace).filter { !named.contains($0.path) }
+        let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more)
         session.turns[index].undone = !redo
         // Reapplied files are to decide again; undone ones need no decision.
         let paths = Set(session.turns[index].changes.map(\.path))
         session.decisions = session.decisions?.filter { !($0.turn == turn && paths.contains($0.path)) }
         let note = redo ? "The user reapplied the changes of an earlier request." : "The user undid the file changes of the request \"\(session.turns[index].request.prefix(200))\"."
-        session.pendingNote = note + " Read affected files again before relying on what you saw earlier."
+        if !paths.isEmpty { session.pendingNote = note + " Read affected files again before relying on what you saw earlier." }
         try store.save(session)
         return result
     }

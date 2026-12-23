@@ -6,8 +6,9 @@ import Foundation
 public enum Snapshot {
     /// `settled` is false when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
-    public struct Entry { let size: Int; let modified: Date; let data: Data; var settled = true }
-    public struct Change { public let path: String; public let before: Data?; public let after: Data? }
+    public struct Entry { let size: Int; let modified: Date; let data: Data; var settled = true; var born: Date? }
+    /// `made` is false for a file that is new here but may have been somewhere else before.
+    public struct Change { public let path: String; public let before: Data?; public let after: Data?; var made = true }
 
     public static let maxFileBytes = 8 * 1024 * 1024
     public static let maxTotalBytes = 256 * 1024 * 1024
@@ -17,35 +18,33 @@ public enum Snapshot {
     static let settle: TimeInterval = 2
 
     /// Reads the project. A file whose size and modification time match a settled entry in `previous` is taken from
-    /// there instead of being read again. `complete` is false when a limit left some files out; those are not tracked.
-    public static func capture(_ workspace: Workspace, previous: [String: Entry] = [:]) -> (entries: [String: Entry], complete: Bool) {
+    /// there instead of being read again, and what `previous` knew stays known. `complete` is false when a limit left some
+    /// files out; those are not tracked, but the capture knows that they are there.
+    public static func capture(_ workspace: Workspace, previous: Files = [:]) -> (entries: Files, complete: Bool) {
+        var files: Files = [:]
         let started = Date()
-        var entries: [String: Entry] = [:]
+        files.root = workspace.root; files.began = diskClock()
         var total = 0
-        guard let listing = try? workspace.files(limit: maxFiles) else { return ([:], false) }
-        var complete = !listing.truncated
-        for path in listing.paths {
-            let url = workspace.root.appendingPathComponent(path)
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date else { complete = false; continue }
-            if size > maxFileBytes || total + size > maxTotalBytes { complete = false; continue }
-            if let known = previous[path], known.settled, known.size == size, known.modified == modified { entries[path] = known; total += size; continue }
-            guard let data = try? Data(contentsOf: url) else { complete = false; continue }
-            entries[path] = Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle))
-            total += data.count
+        let listing = try? workspace.files(limit: maxFiles, notes: &files.notes)
+        if listing == nil { files.notes.leftOut.insert("") }
+        var complete = listing?.truncated == false && !files.notes.leftOut.contains("")
+        for path in listing?.paths ?? [] {
+            guard let entry = entry(workspace.root.appendingPathComponent(path), known: previous[path], total: &total, started: started) else { complete = false; files.notes.leftOut.insert(path); continue }
+            files.entries[path] = entry
         }
-        return (entries, complete)
+        files.keep(previous)
+        return (files, complete)
     }
 
-    /// What differs between two captures, in path order.
-    public static func changes(from before: [String: Entry], to after: [String: Entry]) -> [Change] {
-        var found: [Change] = []
-        for (path, old) in before {
-            if let new = after[path] { if new.data != old.data { found.append(Change(path: path, before: old.data, after: new.data)) } }
-            else { found.append(Change(path: path, before: old.data, after: nil)) }
-        }
-        for (path, new) in after where before[path] == nil { found.append(Change(path: path, before: nil, after: new.data)) }
-        return found.sorted { $0.path < $1.path }
+    /// One file as it is now; nil when it can't be read or is over a limit. `total` counts what was taken so far.
+    static func entry(_ file: URL, known: Entry?, total: inout Int, started: Date) -> Entry? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date,
+              size <= maxFileBytes, total + size <= maxTotalBytes else { return nil }
+        if let known, known.settled, known.size == size, known.modified == modified { total += size; return known }
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        total += data.count
+        return Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle), born: born(file.path))
     }
 }
 
@@ -123,7 +122,8 @@ public enum StoredSnapshots {
     }
 
     /// Moves the project from snapshot `from` to snapshot `to`. Only a file still exactly as `from` recorded it is
-    /// touched; one that changed since (and is not already as `to` has it) is left alone and reported.
+    /// touched; one that changed since (and is not already as `to` has it) is left alone and reported. So is one that
+    /// `to` does not name although it was there already: the ignore rules or a limit only hid it.
     static func restore(home: URL, workspace: Workspace, from: UUID, to: UUID) throws -> Restore {
         let root = workspace.root.path
         guard let a = read(home: home, root: root, id: from), let b = read(home: home, root: root, id: to) else {
@@ -133,6 +133,8 @@ public enum StoredSnapshots {
         for file in a.files { left[file.path] = file.hash }
         for file in b.files { right[file.path] = file.hash }
         var result = Restore()
+        // The files of `from` were put in place after `to` was taken.
+        let taken = (try? FileManager.default.attributesOfItem(atPath: folder(home, root).appendingPathComponent(to.uuidString + ".json").path))?[.modificationDate] as? Date
         for path in Set(left.keys).union(right.keys).sorted() {
             let fromHash = left[path], toHash = right[path]
             if fromHash == toHash { continue }
@@ -140,9 +142,10 @@ public enum StoredSnapshots {
             if current == toHash { continue }
             guard current == fromHash else { result.conflicts.append(path); continue }
             if let toHash {
-                guard let data = content(home: home, root: root, hash: toHash) else { result.conflicts.append(path); continue }
-                try workspace.write(path, data: data)
-            } else { try workspace.delete(path) }
+                guard let data = content(home: home, root: root, hash: toHash), (try? workspace.write(path, data: data)) != nil else { result.conflicts.append(path); continue }
+            } else {
+                guard let taken, let file = try? workspace.resolve(path), let born = Snapshot.born(file.path), born >= taken, (try? workspace.delete(path)) != nil else { result.conflicts.append(path); continue }
+            }
             result.restored.append(path)
         }
         return result

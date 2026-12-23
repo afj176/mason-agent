@@ -224,19 +224,18 @@ public enum Keeping {
     static func blobs(_ store: SessionStore) -> BlobStore { BlobStore(home: store.folder.deletingLastPathComponent()) }
 
     /// Each path the session changed in requests that were not undone: the first "before", the latest "after" and the
-    /// latest request that touched it, in the order the files were first changed.
-    static func merged(_ session: Session) -> [(change: FileChange, turn: UUID)] {
-        var merged: [String: (FileChange, UUID)] = [:], order: [String] = []
+    /// latest request that touched it, in the order the files were first changed. `started` is when the request began
+    /// that the file's "before" is from.
+    static func merged(_ session: Session) -> [(change: FileChange, turn: UUID, started: Date?)] {
+        var merged: [String: (change: FileChange, turn: UUID, started: Date?)] = [:], order: [String] = []
         for turn in session.turns where !turn.undone {
             for change in turn.changes {
-                if var existing = merged[change.path] {
-                    existing.0.after = change.after; existing.0.afterBlob = change.afterBlob; existing.0.afterMissing = change.afterMissing
-                    existing.1 = turn.id
-                    merged[change.path] = existing
-                } else { merged[change.path] = (change, turn.id); order.append(change.path) }
+                if let existing = merged[change.path] {
+                    merged[change.path] = (existing.change.then(change), turn.id, change.created ? turn.started : existing.started)
+                } else { merged[change.path] = (change, turn.id, turn.started); order.append(change.path) }
             }
         }
-        return order.compactMap { merged[$0] }.map { (change: $0.0, turn: $0.1) }
+        return order.compactMap { merged[$0] }
     }
 
     /// The decision that still holds for a path: made against the request that last changed it.
@@ -368,32 +367,42 @@ public enum Keeping {
     /// Undo(file): the file goes back to how it was before this session; a file Mason created is deleted. A file that
     /// changed after Mason's last edit is left alone.
     public static func undo(_ session: inout Session, path: String, store: SessionStore) throws -> Outcome {
-        let workspace = try Workspace(path: session.workspace)
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         if decision(session, path: path, turn: entry.turn) == .undone { return Outcome(message: "\(path) is already undone.") }
-        let blobs = blobs(store)
-        let before: Data?, after: Data?, current: Data?
-        do { before = try entry.change.beforeBytes(blobs); after = try entry.change.afterBytes(blobs); current = try workspace.data(path) }
-        catch { return Outcome(conflicts: [path], message: "\(path) could not be put back: " + ((error as? MasonError)?.description ?? error.localizedDescription)) }
-        guard current == after else { return Outcome(conflicts: [path], message: conflictWords([path])) }
-        if let before { try workspace.write(path, data: before) } else if current != nil { try workspace.delete(path) }
-        decide(&session, paths: [(path, entry.turn)], state: .undone)
-        session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user undid your changes to \(path). Read it again before relying on what you saw earlier."
-        try store.save(session)
+        let moved = try putBack(&session, where: { $0 == path }, store: store)
+        if let left = moved.left.first { return Outcome(conflicts: [path], message: "\(path) could not be put back: \(left.why).") }
+        guard moved.changed.isEmpty else { return Outcome(conflicts: [path], message: conflictWords([path])) }
         return Outcome(done: [path], message: (entry.change.created ? "Removed \(path), which Mason created." : "Put \(path) back as it was."))
     }
 
     /// Undo all: every file not already undone goes back; conflicts are left alone and named.
     public static func undoAll(_ session: inout Session, store: SessionStore) throws -> Outcome {
-        var outcome = Outcome()
-        for entry in merged(session) where decision(session, path: entry.change.path, turn: entry.turn) != .undone {
-            let one = try undo(&session, path: entry.change.path, store: store)
-            outcome.done += one.done; outcome.conflicts += one.conflicts
+        let unread = session.turns.filter { !$0.undone }.flatMap { $0.unread ?? [] }
+        return try undoEach(&session, where: { _ in true }, unread: unread, store: store)
+    }
+
+    /// `unread` are the files these requests may have changed unseen: those that are not as they were at first are named.
+    static func undoEach(_ session: inout Session, where chosen: (String) -> Bool, unread: [UnreadFile], store: SessionStore) throws -> Outcome {
+        var moved = try putBack(&session, where: chosen, store: store)
+        var named = Set(moved.changed + moved.left.map(\.path))
+        moved.left += PutBack.changed(unread.filter { named.insert($0.path).inserted }, in: session.workspace)
+        let count = moved.done.count, words = [conflictWords(moved.changed), NotPutBack.words(moved.left)].filter { !$0.isEmpty }
+        return Outcome(done: moved.done, conflicts: moved.changed + moved.left.map(\.path),
+                       message: ([count == 0 && words.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files")."] + words).joined(separator: " "))
+    }
+
+    /// Puts the chosen files that are not undone yet back as they were before this session, and keeps what came of it.
+    private static func putBack(_ session: inout Session, where chosen: (String) -> Bool, store: SessionStore) throws -> PutBack.Result {
+        let workspace = try Workspace(path: session.workspace)
+        let entries = merged(session).filter { chosen($0.change.path) && decision(session, path: $0.change.path, turn: $0.turn) != .undone }
+        let moved = PutBack.move(entries.map { ($0.change, $0.started) }, blobs: blobs(store), in: workspace)
+        guard !moved.done.isEmpty else { return moved }
+        decide(&session, paths: entries.filter { moved.done.contains($0.change.path) }.map { ($0.change.path, $0.turn) }, state: .undone)
+        for path in moved.done {
+            session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user undid your changes to \(path). Read it again before relying on what you saw earlier."
         }
-        let count = outcome.done.count
-        outcome.message = (count == 0 && outcome.conflicts.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files").")
-            + (outcome.conflicts.isEmpty ? "" : " " + conflictWords(outcome.conflicts))
-        return outcome
+        try store.save(session)
+        return moved
     }
 
     /// UndoPart(file, hunk): one part of the file's current diff goes back as it was. `hunk` is the part as the panel

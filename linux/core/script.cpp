@@ -4,6 +4,7 @@
 #include "agent.hpp"
 #include "background.hpp"
 #include "experiments.hpp"
+#include "git_state.hpp"
 #include "computer.hpp"
 #include "browse.hpp"
 #include "navigation.hpp"
@@ -244,14 +245,13 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             return 0;
         }
         if (operation == "git-status") {
-            if (!fs::exists(fs::path(workspace.root()) / ".git")) {
+            if (!git_state::is_repository(workspace.root())) {
                 event("git.status", {{"repository", false}, {"output", ""}});
                 return 0;
             }
-            // Nothing in the repository's own settings is allowed to start a program for this.
-            const CommandResult result = shell::run("git -c core.fsmonitor= -c core.hooksPath=/dev/null --no-optional-locks status --porcelain=v1 --branch", workspace, shell::sandbox_available(), 20, cancel);
-            event("git.status", {{"repository", true}, {"exit", result.exit_code}, {"output", result.output}});
-            return result.exit_code == 0 ? 0 : 2;
+            const auto [code, said] = git_state::status_text(workspace.root(), cancel);
+            event("git.status", {{"repository", true}, {"exit", code}, {"output", said}});
+            return code == 0 ? 0 : 2;
         }
         if (operation == "symbol") {
             const std::string path = get("path"), mode = get("mode");

@@ -222,6 +222,7 @@ json to_json(const Session& session) {
             if (!change.after_blob.empty()) item["afterBlob"] = change.after_blob;
             if (change.after_missing) item["afterMissing"] = true;
             if (change.by_command) item["byCommand"] = true;
+            if (change.noted) item["noted"] = true;
             changes.push_back(std::move(item));
         }
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
@@ -441,6 +442,7 @@ Session session_from_json(const json& value) {
             entry.after_blob = change.value("afterBlob", "");
             entry.after_missing = change.value("afterMissing", false);
             entry.by_command = change.value("byCommand", false);
+            entry.noted = change.value("noted", false);
             turn.changes.push_back(std::move(entry));
         }
         session.turns.push_back(std::move(turn));

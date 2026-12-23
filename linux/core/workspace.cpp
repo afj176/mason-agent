@@ -60,6 +60,11 @@ bool Workspace::forbidden(const std::string& name) {
     return false;
 }
 
+bool Workspace::forbidden_path(const std::string& path) {
+    const std::vector<std::string> parts = split(path, '/', false);
+    return std::any_of(parts.begin(), parts.end(), forbidden);
+}
+
 fs::path Workspace::resolve(const std::string& given) const {
     const std::string relative = relative_form(given);
     if (relative.empty() || relative.size() > 1000 || relative[0] == '/' || relative[0] == '~' ||
@@ -136,8 +141,11 @@ void Workspace::remove(const std::string& relative) const {
     fs::remove(resolve(relative), failure);
 }
 
-FileListing Workspace::files(const std::string& under, size_t limit) const {
+FileListing Workspace::files(const std::string& under, size_t limit, const std::function<void(const std::string&)>& left_out) const {
     FileListing listing;
+    const auto leave = [&](const std::string& name) {
+        if (left_out) left_out(name);
+    };
     const IgnoreRules rules(root_);
     std::vector<fs::path> pending = {under.empty() || relative_form(under) == "." ? fs::path(root_) : resolve(under)};
     while (!pending.empty() && !listing.truncated) {
@@ -145,19 +153,31 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
         pending.pop_back();
         std::vector<fs::directory_entry> entries;
         std::error_code failure;
-        for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) entries.push_back(*it);
+        for (fs::directory_iterator it(folder, failure), end; !failure && it != end; it.increment(failure)) entries.push_back(*it);
+        if (failure && folder != root_) leave(folder.native().substr(root_.size() + 1) + "/");
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.path().native() < b.path().native(); });
         for (const auto& entry : entries) {
             const std::string name = entry.path().filename().string();
-            if (forbidden(name) || entry.is_symlink(failure)) continue;
-            const bool folder = entry.is_directory(failure);
+            if (forbidden(name)) continue;
             auto relative = entry.path().native().substr(root_.size() + 1);
-            if (rules.ignored_here(relative, folder)) continue;
+            if (entry.is_symlink(failure)) {
+                leave(relative);
+                leave(relative + "/");
+                continue;
+            }
+            const bool folder = entry.is_directory(failure);
+            if (rules.ignored_here(relative, folder)) {
+                leave(folder ? relative + "/" : relative);
+                continue;
+            }
             if (folder) {
                 pending.push_back(entry.path());
                 continue;
             }
-            if (!entry.is_regular_file(failure)) continue;
+            if (!entry.is_regular_file(failure)) {
+                leave(relative);
+                continue;
+            }
             if (listing.paths.size() >= limit) {
                 listing.truncated = true;
                 break;

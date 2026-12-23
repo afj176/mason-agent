@@ -121,6 +121,7 @@ private:
 
 struct UndoResult {
     std::vector<std::string> restored, skipped;
+    std::string kept;  ///< The files that could not be put back, each with the reason: "a.txt (its version can't be read from Git)".
 };
 
 

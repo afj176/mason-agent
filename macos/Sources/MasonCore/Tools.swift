@@ -681,7 +681,7 @@ extension Agent {
             }
             try workspace.write(path, after)
             seen[key] = after
-            record(path: path, before: before, after: after, session: &session)
+            record(path: key, before: before, after: after, session: &session)
             let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
             return (.completed, Agent.changeResult("Edited", path: path, before: before, after: after, loose: loose, changes: edits.count) + said)
 

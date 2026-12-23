@@ -130,15 +130,8 @@ extension Keeping {
 
     /// Undo these (This run): each named file goes back as Undo file puts it; a file changed since is left alone.
     public static func undo(_ session: inout Session, paths: Set<String>, store: SessionStore) throws -> Outcome {
-        var outcome = Outcome()
-        for entry in merged(session) where paths.contains(entry.change.path) && decision(session, path: entry.change.path, turn: entry.turn) != .undone {
-            let one = try undo(&session, path: entry.change.path, store: store)
-            outcome.done += one.done; outcome.conflicts += one.conflicts
-        }
-        let count = outcome.done.count
-        outcome.message = (count == 0 && outcome.conflicts.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files").")
-            + (outcome.conflicts.isEmpty ? "" : " " + conflictWords(outcome.conflicts))
-        return outcome
+        let last = session.turns.last, unread = last?.undone == false ? last?.unread ?? [] : []
+        return try undoEach(&session, where: paths.contains, unread: unread, store: store)
     }
 }
 

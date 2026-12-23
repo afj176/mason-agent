@@ -182,12 +182,71 @@ public static partial class CodeSnapshots
     public static void Finish(string settingsRoot, string workspace, Guid before, WorkspaceSnapshot after)
     {
         if (Read(settingsRoot, workspace, before) is not { } earlier) return;
+        after = LookedUp(settingsRoot, workspace, earlier, after);
         if (!SnapshotView.Comparable(earlier, after)) { Compare(settingsRoot, workspace, earlier, after, fresh: true); return; }
         if (!earlier.Stopped || earlier.LeftOut == null) return;
         // The list was cut off, so a file only the later one has may have been there all along; its creation time says so.
         var root = Path.GetFullPath(workspace); var listed = new SnapshotView(earlier); var began = (earlier.Began ?? earlier.At).UtcDateTime;
         var older = after.Files.Where(f => listed.Find(f.Path) == null && !listed.LeftOut(f.Path) && File.GetCreationTimeUtc(Path.Combine(root, f.Path)) < began).Select(f => f.Path).ToArray();
         if (older.Length > 0) Rewrite(Folder(settingsRoot, workspace), earlier with { LeftOut = [.. earlier.LeftOut, .. older] });
+    }
+
+    /// <summary>The later list, with what became of the files only it leaves out. They were known before, so the folder
+    /// says it (docs/design/review-fixes.md §2), as long as it is as that snapshot found it: a file that is gone was
+    /// deleted, one with other content was changed.</summary>
+    internal static WorkspaceSnapshot LookedUp(string settingsRoot, string workspace, WorkspaceSnapshot earlier, WorkspaceSnapshot later)
+    {
+        var folder = Folder(settingsRoot, workspace); var found = new List<SnapshotFile>();
+        foreach (var (was, now, known) in OutOfSight(workspace, earlier, later))
+        {
+            if (!known || now?.Length > MaxFileBytes) continue;
+            if (now == null) { found.Add(was with { Size = -1, Written = -1, Hash = "", Missing = true, Blob = null }); continue; }
+            byte[] bytes;
+            try { bytes = File.ReadAllBytes(now.FullName); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            var hash = CodeProtocol.Hash(bytes);
+            if (hash == was.Hash) continue;
+            Store(folder, hash, bytes);
+            found.Add(was with { Size = bytes.Length, Written = now.LastWriteTimeUtc.Ticks, Hash = hash, Blob = null });
+        }
+        if (found.Count == 0) return later;
+        later = later with { Files = Listed(later.Files.Concat(found)) };
+        Rewrite(folder, later);
+        return later;
+    }
+
+    /// <summary>The files the earlier list has and the later one could not see, each with the file the folder has there now
+    /// (null: none), unless nothing has written to it since. Not known: Mason can't look, or a link is in the way.</summary>
+    static IEnumerable<(SnapshotFile Was, FileInfo? Now, bool Known)> OutOfSight(string workspace, WorkspaceSnapshot earlier, WorkspaceSnapshot later)
+    {
+        if (later.LeftOut == null || later.LeftOut.Length == 0 && !later.Stopped) yield break;
+        var scope = new CodeWorkspace(workspace); var seen = new SnapshotView(later);
+        var folders = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in earlier.Files)
+        {
+            if (file.Missing || seen.Find(file.Path) != null || seen.Lost(file.Path) || !later.Stopped && !seen.LeftOut(file.Path)) continue;
+            int at = file.Path.LastIndexOf('/'); var parent = at < 0 ? "." : file.Path[..at];
+            if (!folders.TryGetValue(parent, out var full)) folders[parent] = full = Reachable(parent);
+            var info = full == null ? null : new FileInfo(Path.Combine(full, file.Path[(at + 1)..]));
+            var (now, known) = info == null ? (null, false) : Look(info);
+            if (now == null || !known || !CodeSnapshotGit.Untouched(now, file, earlier)) yield return (file, now, known);
+        }
+
+        string? Reachable(string folder)
+        {
+            try { return scope.Resolve(folder); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        }
+        static (FileInfo? File, bool Known) Look(FileInfo info)
+        {
+            try
+            {
+                var kind = info.Attributes;
+                // No such file, or a folder in its place.
+                if ((int)kind == -1 || (kind & FileAttributes.Directory) != 0) return (null, true);
+                return (info, (kind & FileAttributes.ReparsePoint) == 0);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (null, false); }
+        }
     }
 
     /// <summary>Saves a snapshot that learned more, without making it look newer than it is.</summary>
@@ -220,14 +279,24 @@ public static partial class CodeSnapshots
     {
         var (a, b) = Both(settingsRoot, workspace, from, to);
         var root = Path.GetFullPath(workspace);
-        return Compare(settingsRoot, workspace, a, b).Select(change =>
+        var changes = Compare(settingsRoot, workspace, a, b).Select(change =>
         {
             var full = Path.Combine(root, change.Path);
             var current = File.Exists(full) ? CurrentHash(full) : null;
             if (!change.ToLost && (current == change.To || change.ToCommit && SameText(full, current, change.To))) return change with { There = true };
             if (change.FromLost) return change;
             return change with { Conflict = current != change.From && !(change.FromCommit && SameText(full, current, change.From)) };
-        }).ToArray();
+        }).ToList();
+        // What to go back to is known, and the list to leave could not see it: a file that is gone comes back, and one that
+        // is no longer the same is left alone and named.
+        if (a.At > b.At)
+        {
+            var listed = changes.Select(c => c.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var (was, now, known) in OutOfSight(workspace, b, a))
+                if (!listed.Contains(was.Path) && !(known && now != null && now.Length == was.Size && CurrentHash(now.FullName) == was.Hash))
+                    changes.Add(new(was.Path, null, was.Hash, now != null || !known));
+        }
+        return changes.OrderBy(c => c.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     /// <summary>Whether a file in the folder holds the text of a version that came from a commit: only the line endings differ.</summary>

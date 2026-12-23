@@ -26,6 +26,7 @@
 #include "step_out.hpp"
 #include "edits.hpp"
 #include "file_mentions.hpp"
+#include "put_back.hpp"
 #include "turn_places.hpp"
 #include "sandbox.hpp"
 #include "rx.hpp"
@@ -958,11 +959,9 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         return Outcome{outcome.completed ? "completed" : "failed", said};
     }
     if (call.name == "git_status") {
-        std::error_code failure;
-        if (!fs::exists(fs::path(workspace.root()) / ".git", failure)) return Outcome{"completed", "This project is not a Git repository."};
-        // Nothing in the repository's own settings is allowed to start a program for this.
-        const CommandResult result = shell::run("git -c core.fsmonitor= -c core.hooksPath=/dev/null --no-optional-locks status --porcelain=v1 --branch", workspace, shell::sandbox_available(), 20, cancel);
-        return Outcome{result.exit_code == 0 ? "completed" : "failed", result.output.empty() ? "Nothing to report." : result.output};
+        if (!git_state::is_repository(workspace.root())) return Outcome{"completed", "This project is not a Git repository."};
+        const auto [code, said] = git_state::status_text(workspace.root(), cancel);
+        return Outcome{code == 0 ? "completed" : "failed", said.empty() ? "Nothing to report." : said};
     }
     if (call.name == "delegate_readonly") {
         const std::string answer = ask_readonly(arguments, workspace, cancel);
@@ -1187,7 +1186,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         // A file already dirty when the request began may contain the user's work, even after a command rewrites it.
         std::optional<git_state::Status> initial;
         if (depth_ == 0 && keep::commits(session, store_.home())) {
-            try { initial = git_state::status(Workspace(session.workspace)); } catch (const std::exception&) {}
+            try { initial = git_state::status(Workspace(session.workspace).root()); } catch (const std::exception&) {}
         }
         // Each request has its own stop signal: steering sets it, and so does the caller's stop.
         const CancelToken turn = make_cancel();
@@ -1237,13 +1236,10 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             ran.finished = now_iso();
             // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed.
             if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, store_.home())) {
-                std::set<std::string> dirty;
-                if (initial) for (const auto& file : initial->files) dirty.insert(file.path);
-                const bool overlap = std::any_of(ran.changes.begin(), ran.changes.end(), [&](const auto& change) { return dirty.count(change.path); });
-                std::string message;
-                if (!commit_allowed_ || is_cancelled(cancel)) message = "Automatic commit skipped";
-                else if (!initial || overlap) message = "Automatic commit skipped due to pre-existing or unknown Git changes";
-                else message = keep::commit(session, store_.home(), ran).message;
+                std::optional<std::set<std::string>> dirty;
+                if (initial) dirty.emplace();
+                if (initial) for (const auto& file : initial->files) dirty->insert(file.path);
+                const std::string message = !commit_allowed_ || is_cancelled(cancel) ? "Automatic commit skipped" : keep::commit(session, store_.home(), ran, dirty).message;
                 if (!message.empty()) emit_({AgentEvent::Kind::Status, message, {}});
             }
             store_.save(session);
@@ -2012,7 +2008,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (checked) {
                     bool complete = false;
                     const auto final = snapshot::capture(*workspace, {}, &complete);
-                    bool matches = complete && gate_config() == required && snapshot::changes(*checked, final).empty();
+                    bool matches = complete && gate_config() == required && snapshot::changes(*checked, final, &*workspace).empty();
                     // The commit uses the recorded bytes, so checking a different working copy cannot authorize it.
                     std::set<std::string> seen;
                     const BlobStore blobs(store_.home());
@@ -2744,7 +2740,12 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
             for (const FileChange& change : outcome.copy.turns.back().changes) {
                 const auto existing = std::find_if(mine.changes.begin(), mine.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
                 if (existing == mine.changes.end()) mine.changes.push_back(change);
-                else *existing = change;
+                else {
+                    // Undo goes back to what the file was before this request first changed it, not before the helper did.
+                    existing->after = change.after;
+                    existing->after_blob = change.after_blob;
+                    existing->after_missing = change.after_missing;
+                }
                 seen_.erase(seen_key(workspace, change.path));
             }
         }
@@ -3684,12 +3685,17 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
 std::vector<std::string> Agent::record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session) {
     snapshot_ = snapshot::capture(workspace, before);
     const BlobStore blobs(store_.home());
-    // Text is kept in the session like an edit; anything binary or over the text limit goes to the blob store.
+    // Text is kept in the session like an edit; anything binary or over the text limit goes to the blob store. So does
+    // what comes after the first megabytes: a command can move the project to another branch, thousands of files at once,
+    // and the session is saved again at every step.
+    constexpr size_t kMaxText = 8 * 1024 * 1024;
+    size_t text_size = 0;
     struct Side { std::optional<std::string> text; std::string blob; bool saved = true; };
     auto side = [&](const std::shared_ptr<const std::string>& data) {
         Side result;
         if (!data) return result;
-        if (data->size() <= Workspace::kMaxFileBytes && is_valid_utf8(*data)) {
+        if (data->size() <= Workspace::kMaxFileBytes && text_size + data->size() <= kMaxText && is_valid_utf8(*data)) {
+            text_size += data->size();
             result.text = *data;
             return result;
         }
@@ -3702,11 +3708,14 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
     };
     Turn& turn = session.turns.back();
     std::vector<std::string> paths;
-    for (const snapshot::Change& change : snapshot::changes(before, snapshot_)) {
+    for (const snapshot::Change& change : snapshot::changes(before, snapshot_, &workspace)) {
         const Side now = side(change.after);
         if (!now.saved) continue;
         auto existing = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
-        if (existing != turn.changes.end()) {
+        if (existing != turn.changes.end() && existing->before == now.text && existing->before_blob == now.blob) {
+            // The file is as it was before the request: put away and taken back (git stash), made and removed again.
+            turn.changes.erase(existing);
+        } else if (existing != turn.changes.end()) {
             existing->by_command = true;
             existing->after = now.text.value_or("");
             existing->after_blob = now.blob;
@@ -3715,10 +3724,11 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             const Side old = side(change.before);
             if (!old.saved) continue;
             FileChange entry{change.path, old.text, now.text.value_or("")};
-            entry.before_blob = old.blob;
+            entry.before_blob = change.lost ? FileChange::kLost : old.blob;
             entry.after_blob = now.blob;
             entry.after_missing = !change.after;
             entry.by_command = true;
+            entry.noted = true;
             turn.changes.push_back(std::move(entry));
         }
         // The model's own command changed it, so what it last saw of the file is now what the command left.
@@ -3736,30 +3746,8 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
     auto found = std::find_if(session.turns.rbegin(), session.turns.rend(), [&](const Turn& turn) { return !turn.changes.empty() && turn.undone == redo; });
     if (found == session.turns.rend()) return std::nullopt;
     const Workspace workspace(session.workspace);
-    const BlobStore blobs(store.home());
-    UndoResult result;
-    for (const FileChange& change : found->changes) {
-        // Each side is the file's bytes, or nothing when the file did not exist there.
-        std::optional<std::string> before = change.before, after = change.after, current;
-        bool readable = true;
-        if (!change.before_blob.empty()) { before = blobs.get(change.before_blob); readable = readable && before.has_value(); }
-        if (change.after_missing) after.reset();
-        else if (!change.after_blob.empty()) { after = blobs.get(change.after_blob); readable = readable && after.has_value(); }
-        try {
-            current = workspace.data(change.path);
-        } catch (const std::exception&) {
-            readable = false;
-        }
-        const std::optional<std::string>& expected = redo ? before : after;
-        const std::optional<std::string>& target = redo ? after : before;
-        if (!readable || current != expected) {
-            result.skipped.push_back(change.path);
-            continue;
-        }
-        if (target) workspace.write_data(change.path, *target);
-        else workspace.remove(change.path);
-        result.restored.push_back(change.path);
-    }
+    const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *found, BlobStore(store.home()), redo));
+    const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept)};
     found->undone = !redo;
     session.pending_note = (redo ? std::string("The user reapplied the changes of an earlier request.")
                                  : "The user undid the file changes of the request \"" + utf8_prefix(found->request, 200) + "\".") +

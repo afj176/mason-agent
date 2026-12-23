@@ -150,7 +150,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     SnapshotChange[] CommandChanges(CodeSession session, WorkspaceSnapshot before)
     {
         if (CommandSnapshot(session) is not { } after) return [];
-        try { return CodeSnapshots.Compare(store.SettingsRoot, session.Workspace, before, after, fresh: true); }
+        try { return CodeSnapshots.Compare(store.SettingsRoot, session.Workspace, before, CodeSnapshots.LookedUp(store.SettingsRoot, session.Workspace, before, after), fresh: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return []; }
     }
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)

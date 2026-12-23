@@ -222,6 +222,9 @@ public struct FileChange: Codable, Equatable {
     public var afterMissing: Bool? = nil
     /// True when a command, not an edit tool, made the change.
     public var byCommand: Bool? = nil
+    /// For a file that was not there before: true when Mason knows that the request made it, so Undo may delete it; false
+    /// when it may have been somewhere else. nil in the sessions of earlier versions (docs/design/review-fixes.md §2).
+    public var made: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;
@@ -294,6 +297,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var answering: [ReviewComment]?
     /// Set when parts of the project were left out because its folder isn't trusted: the thread says Trust.leftOut.
     public var leftOut: Bool?
+    /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
+    public var unread: [UnreadFile]?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

@@ -64,7 +64,7 @@ public struct SanitizedCopy {
         made.steering = from.steering?.map(clean); made.skills = from.skills; made.thought = from.thought
         made.reasoning = from.reasoning.map { clean(withoutCall($0)) }; made.compacted = from.compacted
         made.changes = from.changes.map { change in
-            FileChange(path: clean(change.path), before: change.before.map(leftOut), after: leftOut(change.after), afterMissing: change.afterMissing, byCommand: change.byCommand)
+            FileChange(path: clean(change.path), before: change.before.map(leftOut), after: leftOut(change.after), afterMissing: change.afterMissing, byCommand: change.byCommand, made: change.made)
         }
         return made
     }

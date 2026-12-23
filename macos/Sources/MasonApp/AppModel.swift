@@ -1178,8 +1178,11 @@ final class AppModel: ObservableObject {
             guard let result = try Agent.undoLatest(&current, store: store, redo: redo) else { notice = redo ? "Nothing to redo." : "Nothing to undo in this session."; return }
             replace(current)
             restoredAt = Date()
-            let verb = redo ? "reapplied" : "put back"
-            notice = "\(result.restored.count) file\(result.restored.count == 1 ? "" : "s") \(verb)." + (result.skipped.isEmpty ? "" : " Changed since and left alone: \(result.skipped.joined(separator: ", ")).")
+            let count = result.restored.count, verb = redo ? "reapplied" : "put back"
+            var said = "\(count) \(count == 1 ? "file" : "files") \(verb)."
+            if !result.skipped.isEmpty { said += " Changed since and left alone: \(result.skipped.joined(separator: ", "))." }
+            if !result.left.isEmpty { said += " " + NotPutBack.words(result.left) }
+            notice = said
         } catch { notice = describe(error) }
     }
 

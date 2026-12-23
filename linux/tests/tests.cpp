@@ -10065,13 +10065,13 @@ static void test_agent_loop() {
         box.write("calc.py", "changed\n");
         box.write("new.txt", "n\n");
         const snapshot::Map dirty = snapshot::capture(workspace, clean);
-        CHECK(dirty.size() == 2 && snapshot::from_git(dirty) && dirty.at("calc.py").base && *dirty.at("calc.py").base == original && !dirty.at("new.txt").base);
-        const std::vector<snapshot::Change> made = snapshot::changes(clean, dirty);
+        CHECK(dirty.size() == 2 && dirty.git && dirty.at("calc.py").base.size() == 40 && dirty.at("new.txt").base.empty());
+        const std::vector<snapshot::Change> made = snapshot::changes(clean, dirty, &workspace);
         CHECK(made.size() == 2 && made[0].path == "calc.py" && made[0].before && *made[0].before == original && *made[0].after == "changed\n" && made[1].path == "new.txt" && !made[1].before);
         fs::remove(box.project / "new.txt");
         box.write("calc.py", original);
         const snapshot::Map back = snapshot::capture(workspace, dirty);
-        const std::vector<snapshot::Change> undone = snapshot::changes(dirty, back);
+        const std::vector<snapshot::Change> undone = snapshot::changes(dirty, back, &workspace);
         CHECK(back.empty() && undone.size() == 2 && undone[0].after && *undone[0].after == original && !undone[1].after);
         // A command's change in a repository is recorded with HEAD's text as its before.
         SessionStore store(box.home);
@@ -10100,7 +10100,8 @@ static void test_agent_loop() {
         ScriptedModel model;
         model.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}),
                          call("run_shell", {{"command", "echo made > made.txt"}}), say("I fixed add so it returns the sum. Also made a file.")};
-        // The repository's own hooks run with the commit: the user's git settings are respected.
+        // The repository's own hooks do not run with the commit (docs/design/review-fixes.md §4); own_git_tests.inc has
+        // those the user set up for all their repositories, which do.
         repo.write(".git/hooks/pre-commit", "#!/bin/sh\ntouch .git/hook-ran\n");
         fs::permissions(repo.project / ".git/hooks/pre-commit", fs::perms::owner_all);
         // The user edits another file and the same file while Mason works: neither edit is committed.
@@ -10116,7 +10117,7 @@ static void test_agent_loop() {
         const std::string committed = shell::run("git show HEAD:calc.py", workspace, false, 20).output;
         CHECK(trim(subject) == "Fixed add so it returns the sum");
         CHECK(files.find("calc.py") != std::string::npos && files.find("made.txt") != std::string::npos && files.find("other.txt") == std::string::npos);
-        CHECK(fs::exists(repo.project / ".git/hook-ran"));
+        CHECK(!fs::exists(repo.project / ".git/hook-ran"));
         CHECK(committed == "def add(a, b):\n    return a + b\n" && repo.read("calc.py").find("the user's line") != std::string::npos && repo.read("other.txt") == "user edit\n");
         keep::File created;
         created.path = "hello.txt";

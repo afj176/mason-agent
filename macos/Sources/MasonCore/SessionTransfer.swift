@@ -12,6 +12,7 @@ public enum SessionTransfer {
         public var request: String
         public var restored: [String] = []
         public var skipped: [String] = []
+        public var left: [NotPutBack] = []
     }
 
     struct Exported: Codable {
@@ -35,11 +36,11 @@ public enum SessionTransfer {
         case .unknown: throw MasonError("That request \(TurnPlaces.unknownWhy) Fork from another one.")
         }
         let turn = source.turns[index]
-        var restored: [String] = [], skipped: [String] = []
+        var restored: [String] = [], skipped: [String] = [], left: [NotPutBack] = []
         if restoreFiles {
-            while let latest = source.turns.lastIndex(where: { !$0.changes.isEmpty && !$0.undone }), latest >= index {
+            while let latest = source.latestToMove(), latest >= index {
                 guard let result = try Agent.undoLatest(&source, store: store) else { break }
-                restored += result.restored; skipped += result.skipped
+                restored += result.restored; skipped += result.skipped; left += result.left
             }
         }
         var fork = try store.create(workspace: source.workspace, permission: source.permission.allowsAuto ? .reviewEdits : source.permission)
@@ -54,10 +55,15 @@ public enum SessionTransfer {
         fork.archived = source.archived
         fork.compactions = source.compactions
         fork.milestones = source.milestones
-        fork.detail = "Forked before “\(turn.request.count > 50 ? String(turn.request.prefix(50)) + "…" : turn.request)”. Edit the request and send it."
-            + (restoreFiles ? " Files put back: \(restored.count)" + (skipped.isEmpty ? "." : "; changed since and left alone: " + skipped.joined(separator: ", ") + ".") : "")
+        let request = turn.request.count > 50 ? String(turn.request.prefix(50)) + "…" : turn.request
+        fork.detail = "Forked before “\(request)”. Edit the request and send it."
+        if restoreFiles {
+            fork.detail += " Files put back: \(restored.count)"
+            fork.detail += skipped.isEmpty ? "." : "; changed since and left alone: \(skipped.joined(separator: ", "))."
+            if !left.isEmpty { fork.detail += " " + NotPutBack.words(left) }
+        }
         try store.save(fork)
-        return Fork(session: fork, request: turn.request, restored: restored, skipped: skipped)
+        return Fork(session: fork, request: turn.request, restored: restored, skipped: skipped, left: left)
     }
 
     /// What was typed after /export: a file's name, which can have spaces in it, and "sanitized" as the last word. Nil when
@@ -92,7 +98,7 @@ public enum SessionTransfer {
         target.title = source.title + " · imported"
         target.messages = source.messages
         target.activities = source.activities
-        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.undone = false; return turn }
+        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.unread = nil; turn.undone = false; return turn }
         target.askOnly = source.askOnly
         target.agent = source.agent
         target.archived = source.archived

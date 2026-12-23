@@ -335,10 +335,7 @@ public enum ActivityScenes {
         var merged: [String: FileChange] = [:], order: [String] = []
         for turn in session.turns where !turn.undone {
             for change in turn.changes {
-                if var existing = merged[change.path] {
-                    existing.after = change.after; existing.afterBlob = change.afterBlob; existing.afterMissing = change.afterMissing
-                    merged[change.path] = existing
-                } else { merged[change.path] = change; order.append(change.path) }
+                if let existing = merged[change.path] { merged[change.path] = existing.then(change) } else { merged[change.path] = change; order.append(change.path) }
             }
         }
         return order.compactMap { merged[$0] }

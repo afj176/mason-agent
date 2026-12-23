@@ -1680,7 +1680,8 @@ private:
             const std::optional<UndoResult> result = Agent::undo_latest(session_, store_, redo);
             if (!result) { term::line(paint(term::dim, redo ? "  Nothing to redo." : "  Nothing to undo in this session.")); return true; }
             term::line(paint(term::green, "  ✓ " + std::to_string(result->restored.size()) + " file" + (result->restored.size() == 1 ? "" : "s") + (redo ? " reapplied" : " put back")) +
-                       (result->skipped.empty() ? "" : paint(term::yellow, "  ·  changed since, left alone: " + join(result->skipped, ", "))));
+                       (result->skipped.empty() ? "" : paint(term::yellow, "  ·  changed since, left alone: " + join(result->skipped, ", "))) +
+                       (result->kept.empty() ? "" : paint(term::yellow, "  ·  could not be put back: " + result->kept)));
             return true;
         }
         if (name == "/rules") { rules(rest); return true; }

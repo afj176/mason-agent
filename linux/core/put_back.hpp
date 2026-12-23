@@ -1,0 +1,43 @@
+// Taking files from one recorded version to another (docs/design/review-fixes.md §2 and §3): Undo, Redo, Rewind and
+// "Undo this file" all write through here. A file that changed since is left alone, and so is one whose version can't
+// be read any more.
+#pragma once
+#include "harness.hpp"
+
+namespace mason::put_back {
+
+/// The two sides of a recorded change as bytes: the text, or Mason's copy of it; nothing when there was no file.
+/// `readable` turns false when that copy is gone.
+std::optional<std::string> before(const FileChange& change, const BlobStore& blobs, bool& readable);
+std::optional<std::string> after(const FileChange& change, const BlobStore& blobs, bool& readable);
+
+/// Why a change can't be taken back, in words; empty when it can. Its earlier version may be gone from Git. And a record
+/// that does not say what else was in the folder (FileChange::noted) may call a file new that was there all along: the
+/// file system knows when it was made.
+std::string why_not(const Workspace& workspace, const Turn& turn, const FileChange& change);
+
+/// One file, from the version it should still have to the one it gets.
+struct Step {
+    std::string path;
+    std::optional<std::string> from, to;
+    std::string why = "";  ///< Set for a file that stays as it is, in words.
+    bool readable = true;  ///< False when Mason's own copy of one of the two is gone.
+};
+/// The steps that undo a request's changes, or make them again.
+std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const BlobStore& blobs, bool redo = false);
+
+using Reasons = std::vector<std::pair<std::string, std::string>>;  ///< A path, and why in words.
+struct Moved {
+    std::vector<std::string> done;       ///< Files that were written or removed.
+    std::vector<std::string> same;       ///< Files that already are as they should be.
+    std::vector<std::string> conflicts;  ///< Files that changed since, left alone.
+    Reasons kept;                        ///< Files that could not be put back.
+};
+/// Files that go come first, so a folder can take the place of a file and a file that of a folder. One file that can't
+/// be written does not leave the others half way.
+Moved move(const Workspace& workspace, const std::vector<Step>& steps);
+
+/// "a.txt (its version can't be read from Git), b.txt (it could not be written) and 3 more"
+std::string words(const Reasons& kept);
+
+}  // namespace mason::put_back

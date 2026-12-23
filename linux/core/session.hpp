@@ -119,7 +119,13 @@ struct FileChange {
     std::string before_blob = "", after_blob = "";
     bool after_missing = false;  ///< A command deleted the file.
     bool by_command = false;     ///< A command, not an edit tool, made the change.
+    /// Mason looked at everything in the folder before the command ran, ignored files too, so a file it made is new
+    /// (docs/design/review-fixes.md §2). Sessions of Mason 2.38 and earlier don't say so.
+    bool noted = false;
 
+    /// before_blob of a file whose earlier version could not be read from Git. No blob has this name.
+    static constexpr const char* kLost = "lost";
+    bool lost() const { return before_blob == kLost; }
     bool opaque() const { return !before_blob.empty() || !after_blob.empty(); }
     bool created() const { return !before && before_blob.empty(); }
     bool deleted() const { return after_missing; }

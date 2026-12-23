@@ -30,6 +30,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
             if (!result) break;
             made.restored.insert(made.restored.end(), result->restored.begin(), result->restored.end());
             made.skipped.insert(made.skipped.end(), result->skipped.begin(), result->skipped.end());
+            if (!result->kept.empty()) made.kept += (made.kept.empty() ? "" : ", ") + result->kept;
         }
     }
     Session copy = store.create(source.workspace, auto_or_full(source.permission) ? Permission::ReviewEdits : source.permission);
@@ -47,6 +48,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
     copy.detail = "Forked before “" + (utf8_length(turn.request) > 50 ? utf8_prefix(turn.request, 50) + "…" : turn.request) + "”. Edit the request and send it.";
     if (restore_files) {
         copy.detail += " Files put back: " + std::to_string(made.restored.size()) + (made.skipped.empty() ? "." : "; changed since and left alone: " + join(made.skipped, ", ") + ".");
+        if (!made.kept.empty()) copy.detail += " Could not be put back: " + made.kept + ".";
     }
     store.save(copy);
     made.session = copy;

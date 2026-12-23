@@ -146,6 +146,35 @@ static class UndoCommitChecks
         CodeRewind.Undo(store, large.Session, large.Request.Id);
         check(File.Exists(large.At("video.bin")), "Undo does not delete a file that was too large to keep before the run");
 
+        // What a run hides was known before it, so a file it also deletes or changes there comes back too.
+        foreach (var where in new[] { "no Git", "not in Git", "in Git", "in Git, and the run commits" })
+        {
+            var p = new Project(store, root, "hidden-" + where.Replace(",", "").Replace(' ', '-').ToLowerInvariant(), git: where != "no Git");
+            p.Write("app.cs", "one\n"); if (where == "not in Git") p.Commit("first");
+            p.Write("dist/gone.js", "mine"); p.Write("dist/deep/changed.js", "mine"); p.Write("dist/same.js", "mine"); if (where.StartsWith("in Git")) p.Commit("first");
+            var p1 = p.Files();
+            await p.Do("Leave the output out of Git", null, [Tool("write_file", new { path = ".gitignore", content = "dist/\n" }), Shell("del dist\\gone.js & echo other> dist\\deep\\changed.js"),
+                .. where.EndsWith("commits") ? new[] { Git("add", "-A"), Git("commit", "-q", "-m", "by the run") } : []]);
+            var p2 = p.Files();
+            check(CodeTurnRewind.FilesOf(store, p.Session, p.Request).Order(StringComparer.Ordinal).SequenceEqual([".gitignore", "dist/deep/changed.js", "dist/gone.js"]),
+                "a folder the run hides, " + where + ": what it deleted and changed there is listed: " + string.Join(", ", CodeTurnRewind.FilesOf(store, p.Session, p.Request)));
+            var undone = CodeRewind.Undo(store, p.Session, p.Request.Id);
+            check(Differences(p1, p.Files()) == "" && undone.Conflicts.Length + undone.NotPutBack.Length == 0, "a folder the run hides, " + where + ": Undo puts all of it back: " + Differences(p1, p.Files()));
+            CodeRewind.Redo(store, p.Session, p.Request.Id);
+            check(Differences(p2, p.Files()) == "", "a folder the run hides, " + where + ": Redo brings the run's files again: " + Differences(p2, p.Files()));
+            // Two runs back, where neither end of the later one saw the folder.
+            await p.Do("Go on", null, Tool("write_file", new { path = "b.txt", content = "b\n" }));
+            var rewound = CodeTurnRewind.Apply(store, p.Session, p.Session.Turns.First(t => t.Role == "user").Id, RewindScope.Files);
+            check(p.Read("dist/gone.js") == "mine" && (p.Read("dist/deep/changed.js") == "mine" || rewound.Files!.Conflicts.SequenceEqual(["dist/deep/changed.js"])),
+                "a folder the run hides, " + where + ": Rewind over two runs puts a file back or names it: " + Differences(p1, p.Files()) + " · " + string.Join(", ", rewound.Files!.Conflicts));
+        }
+        // What can't be read any more can't be put back safely, so it is named.
+        var grown = new Project(store, root, "grown-too-large", git: false);
+        grown.Write("a.txt", "a\n"); grown.Write("log.txt", "short\n");
+        await grown.Do("Fill the log", () => { using var log = File.OpenWrite(grown.At("log.txt")); log.SetLength(CodeSnapshots.MaxFileBytes + 1); }, Tool("write_file", new { path = "b.txt", content = "b\n" }));
+        var left = CodeRewind.Undo(store, grown.Session, grown.Request.Id);
+        check(left.Conflicts.SequenceEqual(["log.txt"]) && grown.Read("b.txt") == "<none>", "a file that grew past the limit during the run is left as it is and named: " + left);
+
         // §3: commits the run makes itself.
         Project Tracked(string name)
         {

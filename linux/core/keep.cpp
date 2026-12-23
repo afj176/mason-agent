@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <set>
 
+#include "git_state.hpp"
 #include "harness.hpp"
+#include "own_git.hpp"
 #include "planning.hpp"
-#include "shell.hpp"
+#include "put_back.hpp"
 #include "turn_places.hpp"
 #include "workspace.hpp"
 #include "rx.hpp"
@@ -15,17 +17,6 @@ namespace mason::keep {
 namespace {
 
 const char* const kSettingsFile = "changes.json";
-
-/// One side of a recorded change as bytes: its text, or its blob; nothing for a file that was not there.
-std::optional<std::string> side(const std::optional<std::string>& text, const std::string& blob, bool missing, const BlobStore& blobs, bool& readable) {
-    if (missing) return std::nullopt;
-    if (!blob.empty()) {
-        std::optional<std::string> found = blobs.get(blob);
-        readable = readable && found.has_value();
-        return found;
-    }
-    return text;
-}
 
 std::string fingerprint(const std::optional<std::string>& content) { return content ? sha256_hex(*content).substr(0, 16) : "gone"; }
 
@@ -47,6 +38,14 @@ std::string conflict_words(const std::vector<std::string>& paths) {
            (paths.size() == 1 ? "it was" : "they were") + " left alone.";
 }
 
+/// What an undo says of the files it did not put back.
+std::vector<std::string> left_words(const Outcome& outcome) {
+    std::vector<std::string> said;
+    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
+    if (!outcome.kept.empty()) said.push_back("Could not be put back: " + put_back::words(outcome.kept) + ".");
+    return said;
+}
+
 void decide(Session& session, const std::string& path, const std::string& state, const std::string& version) {
     auto found = std::find_if(session.decisions.begin(), session.decisions.end(), [&](const FileDecision& item) { return item.path == path; });
     if (state.empty()) {
@@ -66,20 +65,19 @@ std::vector<File> merge(const Session& session, const fs::path& home, const std:
         if (!only_turn.empty() && turn.id != only_turn) continue;
         for (const FileChange& change : turn.changes) {
             bool readable = true;
-            const std::optional<std::string> after = side(change.after, change.after_blob, change.after_missing, blobs, readable);
+            const std::optional<std::string> after = put_back::after(change, blobs, readable);
             auto existing = std::find_if(found.begin(), found.end(), [&](const File& item) { return item.path == change.path; });
             if (existing == found.end()) {
                 File file;
                 file.path = change.path;
-                file.before = side(change.before, change.before_blob, change.created(), blobs, readable);
+                file.before = put_back::before(change, blobs, file.before_read);
                 file.created = change.created();
-                file.opaque = change.opaque() || !readable;
                 found.push_back(std::move(file));
                 existing = found.end() - 1;
-            } else {
-                existing->opaque = existing->opaque || change.opaque() || !readable;
             }
+            existing->opaque = existing->opaque || change.opaque() || !readable;
             existing->after = after;
+            existing->after_read = readable;
             existing->deleted = change.after_missing;
             existing->by_command = existing->by_command || change.by_command;
             existing->turn = turn.id;
@@ -327,47 +325,63 @@ Outcome keep_all(Session& session, const fs::path& home) {
     return outcome;
 }
 
+namespace {
+
+/// Puts these files back as they were before the session first changed them, all in one go.
+Outcome put_files_back(Session& session, const std::vector<File>& chosen) {
+    const Workspace workspace(session.workspace);
+    std::vector<put_back::Step> steps;
+    for (const File& file : chosen) {
+        put_back::Step step{file.path, file.after, file.before};
+        step.readable = file.before_read && file.after_read;
+        for (const Turn& turn : session.turns) {
+            const auto first = turn.undone ? turn.changes.end() : std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; });
+            if (first == turn.changes.end()) continue;
+            step.why = put_back::why_not(workspace, turn, *first);
+            break;
+        }
+        steps.push_back(std::move(step));
+    }
+    const put_back::Moved moved = put_back::move(workspace, steps);
+    for (const File& file : chosen) {
+        for (const std::vector<std::string>* back : {&moved.done, &moved.same}) {
+            if (std::find(back->begin(), back->end(), file.path) != back->end()) decide(session, file.path, "undone", file.version);
+        }
+    }
+    return {moved.done, moved.conflicts, "", moved.kept};
+}
+
+/// The same for several files, with what to say of them.
+Outcome undo_several(Session& session, const std::vector<File>& chosen) {
+    Outcome outcome = put_files_back(session, chosen);
+    std::vector<std::string> said = left_words(outcome);
+    if (!outcome.done.empty()) said.insert(said.begin(), "Put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
+    outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
+    if (!outcome.done.empty()) session.pending_note = "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.";
+    return outcome;
+}
+
+}  // namespace
+
 Outcome undo_file(Session& session, const fs::path& home, const std::string& path) {
     Outcome outcome;
     const std::optional<File> file = find_file(session, home, path);
     if (!file) { outcome.message = path + " isn't one of this session's changes."; return outcome; }
     if (file->state == "undone") { outcome.message = base(path) + " is already put back."; return outcome; }
-    const Workspace workspace(session.workspace);
-    std::optional<std::string> current;
-    bool readable = true;
-    try {
-        current = workspace.data(path);
-    } catch (const std::exception&) {
-        readable = false;
-    }
-    if (!readable || current != file->after || (file->opaque && !file->created && !file->before)) {
-        outcome.conflicts.push_back(path);
-        outcome.message = conflict_words(outcome.conflicts);
+    outcome = put_files_back(session, {*file});
+    if (!outcome.ok()) {
+        outcome.message = join(left_words(outcome), " ");
         return outcome;
     }
-    if (file->before) workspace.write_data(path, *file->before);
-    else workspace.remove(path);
-    decide(session, path, "undone", file->version);
-    outcome.done.push_back(path);
-    outcome.message = (file->created ? "Removed " : "Put back ") + base(path) + ".";
+    outcome.message = outcome.done.empty() ? base(path) + " is already put back." : (file->created ? "Removed " : "Put back ") + base(path) + ".";
     session.pending_note = "The user undid your changes to " + path + ". Read it again before relying on what you saw earlier.";
     return outcome;
 }
 
 Outcome undo_all(Session& session, const fs::path& home) {
-    Outcome outcome;
-    for (const File& file : files(session, home)) {
-        if (!file.state.empty()) continue;
-        const Outcome one = undo_file(session, home, file.path);
-        outcome.done.insert(outcome.done.end(), one.done.begin(), one.done.end());
-        outcome.conflicts.insert(outcome.conflicts.end(), one.conflicts.begin(), one.conflicts.end());
-    }
-    std::vector<std::string> said;
-    if (!outcome.done.empty()) said.push_back("Put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
-    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
-    outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
-    if (!outcome.done.empty()) session.pending_note = "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.";
-    return outcome;
+    std::vector<File> open = files(session, home);
+    open.erase(std::remove_if(open.begin(), open.end(), [](const File& file) { return !file.state.empty(); }), open.end());
+    return undo_several(session, open);
 }
 
 Outcome undo_part(Session& session, const fs::path& home, const std::string& path, size_t index) {
@@ -420,30 +434,13 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     if (turn == session.turns.end() || turn->changes.empty()) { outcome.message = "That run changed no files."; return outcome; }
     if (turn->undone) { outcome.message = "That run is already undone."; return outcome; }
     const Workspace workspace(session.workspace);
-    const BlobStore blobs(home);
-    for (const FileChange& change : turn->changes) {
-        bool readable = true;
-        const std::optional<std::string> before = side(change.before, change.before_blob, change.created(), blobs, readable);
-        const std::optional<std::string> after = side(change.after, change.after_blob, change.after_missing, blobs, readable);
-        std::optional<std::string> current;
-        try {
-            current = workspace.data(change.path);
-        } catch (const std::exception&) {
-            readable = false;
-        }
-        if (!readable || current != after) {
-            outcome.conflicts.push_back(change.path);
-            continue;
-        }
-        if (before) workspace.write_data(change.path, *before);
-        else workspace.remove(change.path);
-        outcome.done.push_back(change.path);
-        decide(session, change.path, "", "");
-    }
+    const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *turn, BlobStore(home)));
+    outcome = {moved.done, moved.conflicts, "", moved.kept};
+    for (const std::string& path : moved.done) decide(session, path, "", "");
+    for (const std::string& path : moved.same) decide(session, path, "", "");
     turn->undone = true;
-    std::vector<std::string> said;
-    said.push_back("Undid the run: put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
-    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
+    std::vector<std::string> said = left_words(outcome);
+    said.insert(said.begin(), "Undid the run: put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = join(said, " ");
     session.pending_note = "The user undid the file changes of the request \"" + utf8_prefix(turn->request, 200) + "\". Read affected files again before relying on what you saw earlier.";
     return outcome;
@@ -489,59 +486,90 @@ std::string commit_message(const std::string& answer, const std::vector<File>& f
     return subject + "\n\nChanged by Mason:" + body + "\n";
 }
 
-Outcome commit(const Session& session, const fs::path& home, const Turn& turn) {
+Outcome commit(const Session& session, const fs::path& home, const Turn& turn, const std::optional<std::set<std::string>>& dirty) {
     Outcome outcome;
     if (!is_repository(session)) { outcome.message = "Not committed: this project isn't a Git repository."; return outcome; }
-    // The files this run changed, its commands' included, as the run left them (docs/design/agent-loop.md §10).
-    std::vector<File> chosen;
-    for (const File& file : files_of(session, home, turn.id)) {
-        if (file.state != "undone") chosen.push_back(file);
-    }
-    if (chosen.empty()) return outcome;
     const Workspace workspace(session.workspace);
-    // A separate index holds HEAD plus Mason's version of each file, so an edit the user made meanwhile (in these files
-    // or any other, staged or not) is never committed. git commit itself runs, so the repository's hooks, signing,
-    // identity and the user's other settings apply (sandboxed commands cannot plant .git/hooks); only the file monitor
-    // is not started.
-    const fs::path scratch = home / "tmp" / ("commit-" + new_id().substr(0, 12));
-    fs::create_directories(scratch);
-    struct Cleanup {
-        fs::path folder;
-        ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
-    } cleanup{scratch};
-    std::string script = "set -e\ng() { git -c core.fsmonitor= \"$@\"; }\nexport GIT_INDEX_FILE=" + shell::quote((scratch / "index").string()) +
-                         "\ng read-tree HEAD 2>/dev/null || g read-tree --empty\n";
+    const std::string& root = workspace.root();
     std::vector<std::string> paths;
-    for (size_t i = 0; i < chosen.size(); i++) {
-        const File& file = chosen[i];
-        const std::string path = shell::quote(file.path);
-        paths.push_back(file.path);
-        if (file.deleted || (!file.after && !file.opaque)) {
-            script += "g update-index --force-remove -- " + path + "\n";
-            continue;
+    try {
+        // The files this run changed, its commands' included, as the run left them (docs/design/agent-loop.md §10). What
+        // the current commit already has needs no other: the model may have committed its work itself, or moved to another
+        // commit (docs/design/review-fixes.md §3).
+        std::set<std::string> open;
+        for (const git_state::Dirty& file : git_state::read_status(root).files) open.insert(file.path);
+        std::vector<File> chosen;
+        for (File& file : files_of(session, home, turn.id)) {
+            if (file.state != "undone" && file.after_read && open.count(file.path)) chosen.push_back(std::move(file));
         }
-        std::string source = path;
-        if (file.after) {
+        if (chosen.empty()) return outcome;
+        if (!dirty || std::any_of(chosen.begin(), chosen.end(), [&](const File& file) { return dirty->count(file.path) > 0; })) {
+            outcome.message = "Automatic commit skipped due to pre-existing or unknown Git changes";
+            return outcome;
+        }
+        if (git_state::mid_merge(root)) { outcome.message = "Not committed: a merge or rebase is not finished yet."; return outcome; }
+        // A separate index holds HEAD plus Mason's version of each file, so an edit the user made meanwhile (in these files
+        // or any other, staged or not) is never committed. git commit itself runs, so the user's identity, signing and
+        // hooks apply; which programs run for those is their own settings' choice, never the repository's (own_git).
+        const fs::path scratch = home / "tmp" / ("commit-" + new_id().substr(0, 12));
+        fs::create_directories(scratch);
+        struct Cleanup {
+            fs::path folder;
+            ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
+        } cleanup{scratch};
+        const std::vector<std::string> programs = own_git::programs(root);
+        const auto git = [&](const std::vector<std::string>& arguments, own_git::Call call) {
+            call.index = (scratch / "index").string();
+            own_git::Result said = own_git::run(root, programs, arguments, call);
+            if (said.code == 0) return said.output;
+            const std::vector<std::string> words = plain_lines(said.error);
+            throw Error(words.empty() ? "Git stopped" : clip(words.back(), 120));
+        };
+        const bool first = own_git::run(root, programs, {"rev-parse", "--verify", "--quiet", "HEAD^{commit}"}).code != 0;
+        git(first ? std::vector<std::string>{"read-tree", "--empty"} : std::vector<std::string>{"read-tree", "HEAD"}, {});
+        std::string as_they_are, gone;
+        for (size_t i = 0; i < chosen.size(); i++) {
+            const File& file = chosen[i];
+            if (!file.after) { gone += file.path + '\0'; continue; }
+            std::optional<std::string> current;
+            try {
+                current = workspace.data(file.path);
+            } catch (const std::exception&) {
+            }
+            if (current == file.after) { as_they_are += file.path + '\0'; continue; }
+            // The user changed the file after Mason did: Mason's version is committed, theirs stays in the working tree.
             const fs::path copy = scratch / ("file-" + std::to_string(i));
             write_file_atomic(copy, *file.after);
-            source = shell::quote(copy.string());
+            const std::string blob = trim(git({"hash-object", "-w", "--path=" + file.path, "--", copy.string()}, {.use = own_git::Use::Add}));
+            const std::string listed = git({"ls-files", "-s", "-z", "--", file.path}, {});
+            std::error_code ignored;
+            const bool runs = (fs::status(fs::path(root) / file.path, ignored).permissions() & fs::perms::owner_exec) != fs::perms::none;
+            git({"update-index", "--add", "--cacheinfo", (listed.size() > 6 ? listed.substr(0, 6) : runs ? "100755" : "100644") + "," + blob + "," + file.path}, {});
         }
-        script += "blob=$(g hash-object -w --path=" + path + " -- " + source + ")\n"
-                  "mode=$(g ls-files -s -- " + path + " | cut -c1-6)\n"
-                  "if [ -z \"$mode\" ]; then if [ -x " + path + " ]; then mode=100755; else mode=100644; fi; fi\n"
-                  "g update-index --add --cacheinfo \"$mode,$blob,\"" + path + "\n";
-    }
-    write_file_atomic(scratch / "message", commit_message(turn.answer, chosen));
-    std::string quoted;
-    for (const std::string& path : paths) quoted += " " + shell::quote(path);
-    script += "g commit -q -F " + shell::quote((scratch / "message").string()) + "\nunset GIT_INDEX_FILE\ng reset -q --" + quoted + " >/dev/null 2>&1 || true\n";
-    const fs::path script_file = scratch / "commit.sh";
-    write_file_atomic(script_file, script);
-    const CommandResult result = shell::run("sh " + shell::quote(script_file.string()), workspace, false, 120);
-    if (result.exit_code != 0) {
+        if (!gone.empty()) git({"update-index", "--force-remove", "-z", "--stdin"}, {.input = gone});
+        // Git lists none of these as ignored, or they would not be open; "--force" is for one the user added all the same.
+        if (!as_they_are.empty()) git({"add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.use = own_git::Use::Add, .input = as_they_are});
+        // "A", path, "M", path…: what the commit will hold, against the current one (or nothing, before the first).
+        const std::vector<std::string> staged = split(git({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z"}, {}), '\0', false);
+        std::vector<File> committed;
+        std::string names;
+        for (size_t i = 0; i + 1 < staged.size(); i += 2) {
+            File file;
+            file.path = staged[i + 1];
+            file.created = staged[i] == "A";
+            file.deleted = staged[i] == "D";
+            paths.push_back(file.path);
+            names += file.path + '\0';
+            committed.push_back(std::move(file));
+        }
+        if (committed.empty()) return outcome;
+        write_file_atomic(scratch / "message", commit_message(turn.answer, committed));
+        git({"commit", "-q", "-F", (scratch / "message").string()}, {.use = own_git::Use::Commit, .seconds = 120});
+        // The user's index follows the new commit for these files only; anything else they staged stays staged.
+        own_git::run(root, programs, {"reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.input = names});
+    } catch (const Error& error) {
         outcome.conflicts = paths;
-        const std::vector<std::string> said = plain_lines(result.output);
-        outcome.message = "Couldn't commit: " + (said.empty() ? std::string("Git stopped") : clip(said.back(), 120));
+        outcome.message = std::string("Couldn't commit: ") + error.what();
         return outcome;
     }
     outcome.done = paths;
@@ -579,48 +607,47 @@ std::vector<File> uncommitted(const Session& session, const fs::path& home) {
     std::vector<File> found;
     if (!is_repository(session)) return found;
     const Workspace workspace(session.workspace);
-    const CommandResult status = shell::run("git -c core.fsmonitor= status --porcelain=v1 -z --untracked-files=all", workspace, false, 30);
-    if (status.exit_code != 0) return found;
-    const std::vector<File> mine = merge(session, home, "");
-    std::vector<std::string> fields;
-    std::string field;
-    for (char c : status.output) {
-        if (c == '\0') { fields.push_back(field); field.clear(); }
-        else field += c;
-    }
-    if (!field.empty()) fields.push_back(field);
-    for (size_t i = 0; i < fields.size() && found.size() < 200; i++) {
-        const std::string& entry = fields[i];
-        if (entry.size() < 4) continue;
-        const std::string code = entry.substr(0, 2);
-        const std::string path = entry.substr(3);
-        // A rename names the old path in the next field.
-        if (code[0] == 'R' || code[0] == 'C') i++;
-        if (!path.empty() && path.back() == '/') continue;
+    std::optional<git_state::Status> status = git_state::status(workspace.root());
+    if (!status) return found;
+    if (status->files.size() > 200) status->files.resize(200);
+    std::vector<std::pair<std::string, std::string>> asked;
+    std::vector<git_state::Data> now;
+    for (const git_state::Dirty& item : status->files) {
         File file;
-        file.path = path;
-        const bool untracked = code == "??" || code[0] == 'A';
-        if (!untracked) {
-            const CommandResult head = shell::run("git -c core.fsmonitor= show " + shell::quote("HEAD:" + path), workspace, false, 30);
-            if (head.exit_code == 0 && !head.truncated) file.before = head.output;
-            else if (head.exit_code == 0) file.opaque = true;
-        }
-        file.created = !file.before && !file.opaque;
+        file.path = item.path;
+        file.created = item.base.empty();
         try {
-            file.after = workspace.data(path);
+            file.after = workspace.data(item.path);
         } catch (const std::exception&) {
             file.opaque = true;
         }
         file.deleted = !file.after && !file.opaque;
-        const auto is_binary = [](const std::optional<std::string>& text) { return text && text->find('\0') != std::string::npos; };
-        if (is_binary(file.before) || is_binary(file.after) || (file.after && file.after->size() > 2'000'000)) file.opaque = true;
+        // A protected file's text is not shown, so it is not asked for either.
+        asked.push_back({file.opaque ? "" : item.base, item.path});
+        now.push_back(file.after ? std::make_shared<const std::string>(*file.after) : nullptr);
+        found.push_back(std::move(file));
+    }
+    std::vector<git_state::Version> versions(found.size());
+    try {
+        versions = git_state::versions(workspace.root(), asked, snapshot::kMaxFileBytes, snapshot::kMaxTotalBytes, [&](size_t at) { return now[at]; });
+    } catch (const Error&) {
+    }
+    const std::vector<File> mine = merge(session, home, "");
+    const auto is_binary = [](const std::optional<std::string>& text) { return text && text->find('\0') != std::string::npos; };
+    std::vector<File> shown;
+    for (size_t i = 0; i < found.size(); i++) {
+        File& file = found[i];
+        if (versions[i].data) file.before = *versions[i].data;
+        // Git compares with its filters off, so a Git LFS file can look changed and be what it was.
+        if (!file.created && file.after && (file.before == file.after || (!file.before && git_state::is_original(fs::path(workspace.root()) / file.path, versions[i])))) continue;
+        file.opaque = file.opaque || (!file.created && !file.before) || is_binary(file.before) || is_binary(file.after) || (file.after && file.after->size() > 2'000'000);
         if (!file.opaque) {
             const DiffCounts counts = diff_counts(file.before, file.after.value_or(""));
             file.added = counts.added;
             file.removed = counts.removed;
         }
         file.version = fingerprint(file.after);
-        const auto own = std::find_if(mine.begin(), mine.end(), [&](const File& item) { return item.path == path; });
+        const auto own = std::find_if(mine.begin(), mine.end(), [&](const File& item) { return item.path == file.path; });
         if (own != mine.end()) {
             file.state = own->state;
             file.turn = own->turn;
@@ -628,9 +655,9 @@ std::vector<File> uncommitted(const Session& session, const fs::path& home) {
         } else {
             file.outside = true;
         }
-        found.push_back(std::move(file));
+        shown.push_back(std::move(file));
     }
-    return found;
+    return shown;
 }
 
 std::vector<File> filtered(const Session& session, const fs::path& home, Filter filter) {
@@ -706,19 +733,11 @@ Outcome keep_these(Session& session, const fs::path& home, const std::vector<std
 }
 
 Outcome undo_these(Session& session, const fs::path& home, const std::vector<std::string>& paths) {
-    Outcome outcome;
-    for (const File& file : files(session, home)) {
-        if (!file.state.empty() || std::find(paths.begin(), paths.end(), file.path) == paths.end()) continue;
-        const Outcome one = undo_file(session, home, file.path);
-        outcome.done.insert(outcome.done.end(), one.done.begin(), one.done.end());
-        outcome.conflicts.insert(outcome.conflicts.end(), one.conflicts.begin(), one.conflicts.end());
-    }
-    std::vector<std::string> said;
-    if (!outcome.done.empty()) said.push_back("Put back " + count_files(outcome.done.size()) + ".");
-    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
-    outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
-    if (!outcome.done.empty()) session.pending_note = "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.";
-    return outcome;
+    std::vector<File> chosen = files(session, home);
+    chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](const File& file) {
+        return !file.state.empty() || std::find(paths.begin(), paths.end(), file.path) == paths.end();
+    }), chosen.end());
+    return undo_several(session, chosen);
 }
 
 std::string panel_from_saved(const std::string& saved) {
@@ -760,14 +779,14 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
         if (item.undone) continue;
         for (const FileChange& change : item.changes) {
             bool readable = true;
-            const std::optional<std::string> after = side(change.after, change.after_blob, change.after_missing, blobs, readable);
+            const std::optional<std::string> after = put_back::after(change, blobs, readable);
             auto existing = std::find_if(sides.begin(), sides.end(), [&](const auto& entry) { return entry.first.path == change.path; });
             if (existing == sides.end()) {
                 RewindFile file;
                 file.path = change.path;
                 file.created = change.created();
                 file.opaque = change.opaque() || !readable;
-                sides.push_back({file, {side(change.before, change.before_blob, change.created(), blobs, readable), after}});
+                sides.push_back({file, {put_back::before(change, blobs, readable), after}});
             } else {
                 existing->first.opaque = existing->first.opaque || change.opaque() || !readable;
                 existing->second.second = after;
@@ -824,6 +843,10 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
                     (place.kind == turn_places::Place::Kind::Summarized ? "a later one" : "another one") + ", or the files only.");
     }
     if (what != Rewind::Conversation) {
+        const auto named = [&](const std::string& path) {
+            return std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) != outcome.conflicts.end() ||
+                   std::any_of(outcome.kept.begin(), outcome.kept.end(), [&](const auto& item) { return item.first == path; });
+        };
         // Newest first, so each request's files go back to what the one before it left.
         for (size_t i = session.turns.size(); i-- > turn;) {
             if (session.turns[i].undone || session.turns[i].changes.empty()) continue;
@@ -831,29 +854,32 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
             for (const std::string& path : one.done) {
                 if (std::find(outcome.done.begin(), outcome.done.end(), path) == outcome.done.end()) outcome.done.push_back(path);
             }
+            for (const auto& [path, why] : one.kept) {
+                if (!named(path)) outcome.kept.push_back({path, why});
+            }
             for (const std::string& path : one.conflicts) {
-                if (std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) == outcome.conflicts.end()) outcome.conflicts.push_back(path);
+                if (!named(path)) outcome.conflicts.push_back(path);
             }
         }
         // A file put back by one request and left alone by an earlier one is still changed: it is named, not counted.
-        outcome.done.erase(std::remove_if(outcome.done.begin(), outcome.done.end(), [&](const std::string& path) {
-            return std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) != outcome.conflicts.end();
-        }), outcome.done.end());
+        outcome.done.erase(std::remove_if(outcome.done.begin(), outcome.done.end(), named), outcome.done.end());
     }
     const std::string summary = what == Rewind::Files ? "" : drop_turns(session, turn, place.at);
     std::vector<std::string> said;
     if (what == Rewind::Files) said.push_back(outcome.done.empty() ? "No files to put back." : "Put back " + count_files(outcome.done.size()) + ".");
     else if (what == Rewind::Conversation) said.push_back("Rewound the conversation to before “" + short_request(request) + "”. The files are as they were.");
     else said.push_back("Rewound to before “" + short_request(request) + "”" + (outcome.done.empty() ? "." : " and put back " + count_files(outcome.done.size()) + "."));
-    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
+    for (const std::string& words : left_words(outcome)) said.push_back(words);
     outcome.message = join(said, " ");
     // What the model is told with the next request.
     if (what == Rewind::Conversation && session.turns.size() == turn) {
         session.pending_note = "The user rewound the conversation to an earlier point but kept the files as they are now. Read files again before relying on what you saw earlier.";
     } else if (what == Rewind::Files) {
         session.pending_note = "The user put the files back as they were before the request \"" + utf8_prefix(request, 200) + "\". Read affected files again before relying on what you saw earlier.";
-    } else if (!outcome.conflicts.empty()) {
-        session.pending_note = "These files were changed outside Mason and kept as they are: " + names(outcome.conflicts) + ". Read them before relying on them.";
+    } else if (!outcome.ok()) {
+        std::vector<std::string> left = outcome.conflicts;
+        for (const auto& [path, why] : outcome.kept) left.push_back(path);
+        session.pending_note = "These files were kept as they are: " + names(left) + ". Read them before relying on them.";
     } else {
         session.pending_note.clear();
     }

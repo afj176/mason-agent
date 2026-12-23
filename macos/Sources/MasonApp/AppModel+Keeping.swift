@@ -49,7 +49,8 @@ extension AppModel {
             replace(current)
             reviewRevision += 1
             restoredAt = Date()
-            if !result.skipped.isEmpty { notice = Keeping.conflictWords(result.skipped) }
+            let words = [Keeping.conflictWords(result.skipped), NotPutBack.words(result.left)].filter { !$0.isEmpty }
+            if !words.isEmpty { notice = words.joined(separator: " ") }
         } catch { notice = describe(error) }
     }
 

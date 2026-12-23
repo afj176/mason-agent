@@ -4,6 +4,7 @@
 // Nothing here is final: the user's own commit is. The app and the CLI both read from here.
 #pragma once
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct File {
     std::string path;
     std::optional<std::string> before, after;  ///< Nothing when the file did not exist (before) or was deleted (after).
     bool created = false, deleted = false, opaque = false, by_command = false;
+    bool before_read = true, after_read = true;  ///< False when Mason's own copy of that side is gone.
     int added = 0, removed = 0;
     std::string state;    ///< "", "kept" or "undone"
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
@@ -66,16 +68,19 @@ struct Hunk {
 };
 std::vector<Hunk> hunks(const std::optional<std::string>& before, const std::string& after);
 
-/// What an operation did, in plain words: the files it changed, the ones it left alone because they changed since.
+/// What an operation did, in plain words: the files it changed, the ones it left alone because they changed since, and
+/// the ones it could not put back, each with the reason.
 struct Outcome {
     std::vector<std::string> done, conflicts;
     std::string message;
-    bool ok() const { return conflicts.empty(); }
+    std::vector<std::pair<std::string, std::string>> kept = {};
+    bool ok() const { return conflicts.empty() && kept.empty(); }
 };
 /// Marks a file's change decided; nothing on disk changes.
 Outcome keep_file(Session& session, const fs::path& home, const std::string& path);
 Outcome keep_all(Session& session, const fs::path& home);
-/// Puts the file back as it was before this session (deletes a file Mason created).
+/// Puts the file back as it was before this session (deletes a file Mason created). A file Mason can't put back stays as
+/// it is and is named with the reason (docs/design/review-fixes.md §2 and §3).
 Outcome undo_file(Session& session, const fs::path& home, const std::string& path);
 /// Every file not yet kept, put back.
 Outcome undo_all(Session& session, const fs::path& home);
@@ -85,8 +90,11 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
 Outcome undo_run(Session& session, const fs::path& home, const std::string& turn_id);
 /// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch,
 /// docs/design/agent-loop.md §10): Mason's version of each file the run changed, its commands' changes included, and
-/// never an edit the user made meanwhile. The user's git settings, signing included, apply.
-Outcome commit(const Session& session, const fs::path& home, const Turn& turn);
+/// never an edit the user made meanwhile. It goes on top of the current commit and holds only what that one does not
+/// have yet; when nothing is left it says nothing (docs/design/review-fixes.md §3). `dirty` is what differed from the
+/// commit before the request (nothing: not known); such a file may hold the user's work, so there is no commit then. The
+/// user's git settings, signing included, apply, with programs only they chose (§4).
+Outcome commit(const Session& session, const fs::path& home, const Turn& turn, const std::optional<std::set<std::string>>& dirty = std::set<std::string>{});
 /// The commit message: a short summary from the run's answer (or, when it says too little, from the files), then the files.
 std::string commit_message(const std::string& answer, const std::vector<File>& files);
 

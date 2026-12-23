@@ -1062,7 +1062,11 @@ final class CLI: ModelSelection {
             Term.line((outcome.conflicts.isEmpty ? Term.paint(Term.green, "  ✓ ") : Term.paint(Term.yellow, "  · ")) + outcome.message)
         case "/undo", "/redo":
             guard let result = try Agent.undoLatest(&session, store: store, redo: name == "/redo") else { Term.line(Term.paint(Term.dim, name == "/undo" ? "  Nothing to undo in this session." : "  Nothing to redo.")); break }
-            Term.line(Term.paint(Term.green, "  ✓ \(result.restored.count) file\(result.restored.count == 1 ? "" : "s") \(name == "/undo" ? "put back" : "reapplied")") + (result.skipped.isEmpty ? "" : Term.paint(Term.yellow, "  ·  changed since, left alone: " + result.skipped.joined(separator: ", "))))
+            let count = result.restored.count, verb = name == "/undo" ? "put back" : "reapplied"
+            var said = Term.paint(Term.green, "  ✓ \(count) \(count == 1 ? "file" : "files") \(verb)")
+            if !result.skipped.isEmpty { said += Term.paint(Term.yellow, "  ·  changed since, left alone: " + result.skipped.joined(separator: ", ")) }
+            if !result.left.isEmpty { said += Term.paint(Term.yellow, "  ·  could not be put back: " + NotPutBack.list(result.left)) }
+            Term.line(said)
         case "/rules":
             var rules = ApprovalRules(workspace: session.workspace)
             if rest.lowercased().hasPrefix("revoke"), let number = Int(rest.dropFirst(6).trimmingCharacters(in: .whitespaces)), number >= 1, number <= rules.rules.count {

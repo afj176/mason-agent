@@ -162,6 +162,12 @@ public struct Workspace {
     /// Project-relative file paths in a stable order, skipping what the project's ignore files ignore and other version
     /// control folders. `truncated` is true when the limit cut the listing.
     public func files(under relative: String = ".", limit: Int = 2000) throws -> (paths: [String], truncated: Bool) {
+        var unused = WalkNotes()
+        return try files(under: relative, limit: limit, notes: &unused)
+    }
+
+    /// The same, with what is there and was not listed.
+    func files(under relative: String = ".", limit: Int, notes: inout WalkNotes) throws -> (paths: [String], truncated: Bool) {
         let ignore = IgnoreRules(root: root)
         let named = alias(relative) ?? relative
         let start = named == "." || named.isEmpty ? root : try resolve(named)
@@ -173,17 +179,20 @@ public struct Workspace {
         while let (folder, prefix) = pending.popLast(), !truncated {
             // Sort names once. Construct URLs only for folders and inspect links without following them.
             let directory = folder.path
-            let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { notes.leftOut.insert(String(prefix.dropLast())); continue }
             for name in entries.sorted() {
                 if Workspace.forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" { continue }
                 var metadata = stat()
-                guard lstat(directory + "/" + name, &metadata) == 0 else { continue }
+                guard lstat(directory + "/" + name, &metadata) == 0 else { notes.leftOut.insert(prefix + name); continue }
                 let kind = metadata.st_mode & mode_t(S_IFMT)
                 let isFolder = kind == mode_t(S_IFDIR)
-                guard isFolder || kind == mode_t(S_IFREG) else { continue }
-                if ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) { continue }
+                guard isFolder || kind == mode_t(S_IFREG), !ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) else { notes.leftOut.insert(prefix + name); continue }
                 if isFolder { pending.append((folder.appendingPathComponent(name, isDirectory: true), prefix + name + "/")); continue }
-                if found.count >= limit { truncated = true; break }
+                if found.count >= limit {
+                    truncated = true
+                    notes.cut = (String(prefix.dropLast()), name); notes.unseen = Set(pending.map { String($0.1.dropLast()) })
+                    break
+                }
                 found.append(prefix + name)
             }
         }

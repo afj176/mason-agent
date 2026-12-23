@@ -1,6 +1,8 @@
 // Pieces the agent loop builds on: what a command changed, custom agents and commands, and conversation compaction.
 #pragma once
+#include <chrono>
 #include <map>
+#include <unordered_set>
 
 #include "model.hpp"
 #include "workspace.hpp"
@@ -13,25 +15,50 @@ namespace mason {
 /// created, changed or deleted can be recorded and undone. Excluded folders are not followed.
 namespace snapshot {
 
+using Data = std::shared_ptr<const std::string>;
+using Time = std::chrono::system_clock::time_point;
+
 struct Entry {
     uintmax_t size = 0;
     fs::file_time_type modified;
-    std::shared_ptr<const std::string> data;
+    Data data;
     /// False when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
     bool settled = true;
-    /// From Git (docs/design/agent-loop.md §9): in a repository a capture holds only the files that differ from HEAD,
-    /// and a file it leaves out is as HEAD has it. `base` is the file in HEAD (null when HEAD lacks it), `missing` a
-    /// file HEAD has that is deleted, and `head` the commit `base` came from.
-    bool git = false, missing = false;
-    std::shared_ptr<const std::string> base;
-    std::string head;
+    /// In a repository: a file HEAD has that is deleted, and Git's name for HEAD's version of this file (empty when HEAD
+    /// does not have it).
+    bool missing = false;
+    std::string base = "";
 };
-using Map = std::map<std::string, Entry>;
+
+/// Paths, where one that ends in "/" is a folder and stands for all it holds.
+class Names {
+public:
+    void add(const std::string& name) { all_.insert(name); }
+    bool cover(const std::string& path) const;
+
+private:
+    std::unordered_set<std::string> all_;
+};
+
+/// One capture. In a repository it holds only the files that differ from HEAD, and a file it leaves out is as HEAD has
+/// it (docs/design/agent-loop.md §9); elsewhere it holds every file.
+struct Map : std::map<std::string, Entry> {
+    bool git = false;
+    std::string head;  ///< In a repository, HEAD's commit; empty before the first one.
+    /// What was on disk and is not held (docs/design/review-fixes.md §2): what the ignore rules hide, files over the size
+    /// limits, links, nested repositories and what could not be read.
+    std::shared_ptr<const Names> left_out;
+    bool stopped = false;  ///< The file limit cut it off.
+    Time began;            ///< When it began, by the clock that gives files their creation times.
+};
 
 struct Change {
     std::string path;
-    std::shared_ptr<const std::string> before, after;  ///< Null when the file did not exist on that side.
+    Data before, after;  ///< Null when the file did not exist on that side.
+    /// What the file was before can't be read any more: Git no longer has that version, or only a filter program could
+    /// make the file from it.
+    bool lost = false;
 };
 
 constexpr uintmax_t kMaxFileBytes = 8 * 1024 * 1024;
@@ -43,13 +70,13 @@ constexpr size_t kMaxFiles = 5000;
 /// taken from there instead of being read again. `complete` is set to false when a limit left some files out; those
 /// are not tracked.
 Map capture(const Workspace& workspace, const Map& previous = {}, bool* complete = nullptr);
-/// Whether a capture came from Git: it then holds only the files that differ from HEAD.
-bool from_git(const Map& map);
-/// A file's content in a capture: its own entry, else (for a Git capture) as HEAD has it, taken from `other`'s base.
-/// Null when the file did not exist.
-std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other = {});
-/// What differs between two captures, in path order.
-std::vector<Change> changes(const Map& before, const Map& after);
+/// What differs between two captures of a project, in path order (docs/design/review-fixes.md §2 and §3). `after` was
+/// taken just now, so a file it leaves out is as the folder has it. A file one of them can't speak for counts as
+/// unchanged, and one that was committed meanwhile is compared with the version in the earlier capture's own commit.
+/// Without `workspace` the two lists alone are compared.
+std::vector<Change> changes(const Map& before, const Map& after, const Workspace* workspace = nullptr);
+/// When the file system says a file was created; nothing when it does not say.
+std::optional<Time> created_at(const fs::path& file);
 
 /// Mason 2.13 to 2.21 put the original code in place for a moment to run a project's tests on it, and recorded the
 /// swap in home/test-proof/<project key>.json first. When such a record is still there, that run was interrupted: each

@@ -99,6 +99,8 @@ public enum Rewind {
         public var restored: [String] = []
         /// Files changed outside Mason since, left as they are.
         public var skipped: [String] = []
+        /// Files that could not go back, or that may be the user's own.
+        public var left: [NotPutBack] = []
         public var removedReplies = 0
     }
 
@@ -120,10 +122,11 @@ public enum Rewind {
         }
         if choice != .conversation {
             // Newest first, each later run's changes go back, with Undo run's conflict rule.
-            while let latest = session.turns.lastIndex(where: { !$0.changes.isEmpty && !$0.undone }), latest >= index {
+            while let latest = session.latestToMove(), latest >= index {
                 guard let undone = try Agent.undoRun(&session, turn: session.turns[latest].id, store: store) else { break }
                 for path in undone.restored where !result.restored.contains(path) { result.restored.append(path) }
-                for path in undone.skipped where !result.skipped.contains(path) { result.skipped.append(path) }
+                for file in undone.left where !result.left.contains(where: { $0.path == file.path }) { result.left.append(file) }
+                for path in undone.skipped where !result.skipped.contains(path) && !result.left.contains(where: { $0.path == path }) { result.skipped.append(path) }
             }
         }
         if let cut {
@@ -142,8 +145,9 @@ public enum Rewind {
             if choice == .conversation, !(session.turns.isEmpty && turn.changes.isEmpty) {
                 session.pendingNote = "The user rewound the conversation to before an earlier request but kept the files as they are now. Read files again before relying on what you saw earlier."
             } else if choice == .both {
-                session.pendingNote = result.skipped.isEmpty ? nil
-                    : "The user rewound to before an earlier request. These files were changed outside Mason and left as they are: " + result.skipped.joined(separator: ", ") + "."
+                let changed = result.skipped.isEmpty ? "" : " These files were changed outside Mason and left as they are: " + result.skipped.joined(separator: ", ") + "."
+                let left = result.left.isEmpty ? "" : " " + NotPutBack.words(result.left)
+                session.pendingNote = (changed + left).isEmpty ? nil : "The user rewound to before an earlier request." + changed + left
             }
             if let summary { session.pendingNote = summary + (session.pendingNote.map { "\n\n" + $0 } ?? "") }
         }
@@ -161,6 +165,7 @@ public enum Rewind {
         if choice != .files { parts.append("removed \(result.removedReplies) \(result.removedReplies == 1 ? "reply" : "replies")") }
         var text = Steps.sentence(parts.joined(separator: " and ")) + "."
         if !result.skipped.isEmpty { text += " " + Keeping.conflictWords(result.skipped) }
+        if !result.left.isEmpty { text += " " + NotPutBack.words(result.left) }
         return text
     }
 }

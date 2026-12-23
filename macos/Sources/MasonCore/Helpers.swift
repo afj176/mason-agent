@@ -226,6 +226,7 @@ extension Agent {
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
         child.userHome = userHome; child.trustHome = trustHome
+        child.snapshot = snapshot
         var helper = Session(workspace: session.workspace)
         helper.title = "Helper: " + HelperWords.firstLine(task, limit: 50)
         helper.permission = session.permission
@@ -242,17 +243,14 @@ extension Agent {
         let turn = session.turns.count - 1
         var changed: [[String: Any]] = []
         for change in helper.turns.last?.changes ?? [] {
-            if let index = session.turns[turn].changes.firstIndex(where: { $0.path == change.path }) {
-                session.turns[turn].changes[index].after = change.after
-                session.turns[turn].changes[index].afterBlob = change.afterBlob
-                session.turns[turn].changes[index].afterMissing = change.afterMissing
-            } else { session.turns[turn].changes.append(change) }
+            session.turns[turn].add(change)
             // The helper wrote this file: what this request's model saw of it is no longer its text (as after a command).
             seen[Agent.scopePath(change.path, workspace: workspace)] = nil
             let counts = ActivityScenes.lineCounts(change)
             changed.append(["path": change.path, "added": counts.added, "removed": counts.removed])
         }
-        snapshot = Snapshot.capture(workspace, previous: snapshot).entries
+        snapshot = Snapshot.capture(workspace, previous: child.snapshot).entries
+        session.turns[turn].note(unread: snapshot)
 
         let done = helper.state == "Completed"
         let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page", "browse_page"].contains($0.tool) && $0.state != .skipped }

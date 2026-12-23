@@ -8,6 +8,7 @@ struct SessionFork {
     Session session;
     std::string request;  ///< The request the fork stops before, for the user to edit and send again.
     std::vector<std::string> restored, skipped;
+    std::string kept;  ///< The files that could not be put back, each with the reason.
 };
 
 namespace transfer {
@@ -16,7 +17,7 @@ constexpr size_t kMaxBytes = 24 * 1024 * 1024;
 extern const char* const kHelp;
 /// A new session holding the conversation before request number `index` (from 0). With `restore_files`, the project
 /// goes back to how it was before that request: each later request's changes are undone, newest first. A file changed
-/// since is left alone and reported.
+/// since is left alone and reported, and so is one that can't be put back.
 SessionFork fork(Session& source, SessionStore& store, size_t index, bool restore_files);
 /// The session as a file. With `sanitize` it is sanitized::copy.
 std::string export_session(const Session& session, bool sanitize);

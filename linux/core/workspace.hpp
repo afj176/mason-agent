@@ -34,6 +34,8 @@ public:
     const std::string& root() const { return root_; }
 
     static bool forbidden(const std::string& name);
+    /// Whether a project-relative path has such a name anywhere in it.
+    static bool forbidden_path(const std::string& path);
     /// The paths small models use for the project itself, written as Mason reads them: "/", "/workspace", "./" and
     /// the project's absolute folder are ".", and "/workspace/<rest>" or "<absolute folder>/<rest>" are "<rest>".
     /// Any other path comes back unchanged; `corrected`, when given, says whether it was one of these.
@@ -46,8 +48,10 @@ public:
     /// A file's bytes, or nothing when it does not exist. Used to compare and restore files of any kind.
     std::optional<std::string> data(const std::string& relative) const;
     void write_data(const std::string& relative, const std::string& bytes) const;
-    /// Project-relative file paths in a stable order, skipping excluded folders and links.
-    FileListing files(const std::string& under = ".", size_t limit = 2000) const;
+    /// Project-relative file paths in a stable order, skipping excluded folders and links. `left_out` is told what the
+    /// walk passed by, as long as it goes on: what the ignore rules hide, links and what is no file or can't be read. A
+    /// folder ends in "/".
+    FileListing files(const std::string& under = ".", size_t limit = 2000, const std::function<void(const std::string&)>& left_out = nullptr) const;
     /// Case-insensitive text search over the project's UTF-8 files.
     /// `under` is a folder (everything under it) or one file; `glob` keeps the files whose name (or, with a "/", path
     /// under `under`) matches it.

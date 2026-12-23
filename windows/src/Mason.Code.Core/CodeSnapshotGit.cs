@@ -51,8 +51,8 @@ static class CodeSnapshotGit
             // Mason's own scratch space and protected names are never project files, on any side.
             if (Protected(path)) continue;
             // What the ignore rules hide is noted, not read (review-fixes.md §2); so is a nested repository, which shows as its folder.
-            if (kind == '!' || path.EndsWith('/')) { leftOut.Add(path); continue; }
-            if (ignore.Ignored(path, false)) { leftOut.Add(path); continue; }
+            // A file Git keeps is one it names here whatever an ignore rule says.
+            if (kind == '!' || path.EndsWith('/') || kind != 'T' && ignore.Ignored(path, false)) { leftOut.Add(path); continue; }
             if (files.Count >= CodeSnapshots.MaxFiles) { truncated = stopped = true; break; }
             known.TryGetValue(path, out var before);
             string? baseHash = headId != null && sameHead && before?.Base is { } b && (stored(b) || File.Exists(CodeOwnGit.LfsOriginal(root, b))) ? b : null;
@@ -199,12 +199,11 @@ static class CodeSnapshotGit
     const int KeepCopies = 200;
 
     /// <summary>Whether the file is still exactly the one the snapshot read.</summary>
-    static bool Untouched(string root, SnapshotFile file, WorkspaceSnapshot snapshot)
-    {
-        if (file.Written < 0 || file.Written >= (snapshot.Began ?? snapshot.At).UtcTicks - CodeSnapshots.SettleTicks) return false;
-        var info = new FileInfo(Path.Combine(root, file.Path.Replace('/', Path.DirectorySeparatorChar)));
-        return info.Exists && info.Length == file.Size && info.LastWriteTimeUtc.Ticks == file.Written;
-    }
+    static bool Untouched(string root, SnapshotFile file, WorkspaceSnapshot snapshot) =>
+        Untouched(new FileInfo(Path.Combine(root, file.Path.Replace('/', Path.DirectorySeparatorChar))), file, snapshot);
+    internal static bool Untouched(FileInfo info, SnapshotFile file, WorkspaceSnapshot snapshot) =>
+        file.Written >= 0 && file.Written < (snapshot.Began ?? snapshot.At).UtcTicks - CodeSnapshots.SettleTicks &&
+        info.Exists && info.Length == file.Size && info.LastWriteTimeUtc.Ticks == file.Written;
 
     sealed record Row(string Path, string? ModeA, string? IdA, string? ModeB, string? IdB);
 

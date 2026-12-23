@@ -108,6 +108,10 @@ ending. The step shows `Denied by project rule · git push`.
   enough) and files over the size limits.
 - A path that one side noted, or that lies in a folder it noted, is unknown on that side. It counts as unchanged:
   Undo, Redo and Rewind never delete, create or rewrite it, and it is not listed as a change.
+- What only the later snapshot leaves out was known before, so the folder itself is asked while that snapshot is
+  compared: a file that is gone counts as deleted, one with other content as changed. One that Mason can't read any more
+  (too large now, a link, no access) can't be put back safely: Undo leaves it and names it. Ignore rules never apply to
+  files Git keeps.
 - When a snapshot stopped at its file limit, a path only the later one has counts as created only if the file system
   says the file was made after the earlier snapshot began.
 
