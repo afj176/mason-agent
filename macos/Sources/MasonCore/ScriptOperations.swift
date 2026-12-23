@@ -242,10 +242,13 @@ public enum ScriptOperations {
                     event("git.status", ["repository": false, "output": ""])
                     return 0
                 }
-                // Nothing in the repository's own settings is allowed to start a program for this.
-                let result = try await Shell.run("git -c core.fsmonitor= -c core.hooksPath=/dev/null --no-optional-locks status --porcelain=v1 --branch", in: workspace, sandboxed: Shell.sandboxAvailable, timeout: 20)
-                event("git.status", ["repository": true, "exit": Int(result.exitCode), "output": result.output])
-                return result.exitCode == 0 ? 0 : 2
+                do {
+                    event("git.status", ["repository": true, "exit": 0, "output": try await OwnGit(workspace.root).listing()])
+                    return 0
+                } catch let error as MasonError {
+                    event("git.status", ["repository": true, "exit": 1, "output": error.description])
+                    return 2
+                }
 
             case "symbol":
                 let path = try get("path"), mode = try get("mode")

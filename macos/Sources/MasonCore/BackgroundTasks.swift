@@ -122,9 +122,10 @@ public enum BackgroundTasks {
     /// their own copies. Only when the user said yes.
     public static func initialise(_ workspace: Workspace) async throws {
         guard !isRepository(workspace) else { return }
-        _ = try await Experiments.git(workspace, ["init", "-q"])
-        _ = try await Experiments.git(workspace, ["add", "--all", "--", "."])
-        _ = try await Experiments.git(workspace, ["commit", "-q", "--allow-empty", "-m", "First commit, made by Mason for background runs"])
+        try await OwnGit(workspace.root).ask(["init", "-q"])
+        let git = try await OwnGit(workspace.root)
+        try await git.stage(try await git.open().files.map(\.path), use: .add)
+        try await git.ask(["commit", "-q", "--allow-empty", "-m", "First commit, made by Mason for background runs"], options: Experiments.ownIdentity)
     }
 
     /// A short branch name from the request: "fix-the-login-form-1a2b".
@@ -471,9 +472,8 @@ public enum BackgroundTasks {
         guard FileManager.default.fileExists(atPath: fork.path) else { throw MasonError("The worktree is gone, so there is nothing to apply.") }
         var files: [BackgroundFile] = []
         let now = try await Experiments.changedNow(fork)
-        let worktree = try Workspace(path: fork.path)
         for path in now.paths {
-            let diff = try await Experiments.fileDiff(worktree, revision: fork.revision, tree: now.tree, path: path)
+            let diff = String(decoding: try await Experiments.fileDiff(fork, now, path: path), as: UTF8.self)
             var added = 0, removed = 0, hunks = 0
             for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
                 if line.hasPrefix("@@ ") { hunks += 1 }
@@ -497,7 +497,7 @@ public enum BackgroundTasks {
         var applied: [String] = [], refused: [String] = []
         for path in chosen {
             guard now.paths.contains(path) else { refused.append(path + ": not changed by this run"); continue }
-            do { try await Experiments.applyFile(fork, path: path, tree: now.tree); applied.append(path) }
+            do { try await Experiments.applyFile(fork, path: path, now: now); applied.append(path) }
             catch { refused.append((error as? MasonError)?.description ?? path) }
         }
         var outcome = outcome(task.id, home: home)
@@ -514,10 +514,10 @@ public enum BackgroundTasks {
         guard fork.path.hasPrefix(realPath(folder(task.id, home).path) + "/") || fork.path.hasPrefix(folder(task.id, home).path + "/") else {
             throw MasonError("The worktree is not where Mason made it, so it was left alone.")
         }
-        let project = try Workspace(path: task.workspace)
-        if FileManager.default.fileExists(atPath: fork.path) { _ = try await Experiments.git(project, ["worktree", "remove", "--force", fork.path]) }
-        else { _ = try? await Experiments.git(project, ["worktree", "prune"]) }
-        _ = try? await Experiments.git(project, ["branch", "-D", fork.branch])
+        let git = try await OwnGit(Workspace(path: task.workspace).root)
+        if FileManager.default.fileExists(atPath: fork.path) { try await git.ask(["worktree", "remove", "--force", fork.path]) }
+        else { _ = try? await git.ask(["worktree", "prune"]) }
+        _ = try? await git.ask(["branch", "-D", fork.branch])
         var outcome = outcome(task.id, home: home)
         outcome.discarded = true
         saveOutcome(outcome, task.id, home: home)

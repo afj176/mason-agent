@@ -1395,7 +1395,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "apply_patch": return await ApplyPatch(scope, session, a, request => Review(request), path => Refuse(new(tool, "", "") { Files = [path] }), ct);
             case "git_status":
                 CodeProtocol.Exact(a);
-                await Review(new(tool,"Inspect full Git status?","Git runs with your Windows account; the repository's hooks and filters stay off."));
                 return new(JsonSerializer.Serialize(await CodeGit.FullStatus(scope.Root,ct)));
             case "repository_map":
                 CodeProtocol.Exact(a,"query");

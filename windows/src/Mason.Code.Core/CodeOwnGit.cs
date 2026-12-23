@@ -17,7 +17,9 @@ internal enum GitUse
     /// <summary>Adding files for a commit the user asked for. The filters run, as with the user's own "git add":
     /// without them a Git LFS file would be committed whole and an encrypted file in plain text.</summary>
     Add,
-    /// <summary>A push the user asked for: it may reach the network.</summary>
+    /// <summary>A commit the user asked for. It is signed when they sign their commits, by a program of their own choice.</summary>
+    Commit,
+    /// <summary>A push the user asked for: it may reach the network, and is signed like a commit.</summary>
     Push
 }
 
@@ -26,11 +28,13 @@ internal enum GitUse
 /// programs: hooks, a file monitor, filters, a diff or text conversion program. None of them runs in these calls, and
 /// submodules are not entered. The repository chooses the names of its filters and of the hooks in its configuration,
 /// so those are switched off through the environment (GIT_CONFIG_KEY_n), where a name may hold any character; "-c" would
-/// cut a name at its first "=".
+/// cut a name at its first "=". Git's housekeeping after a commit is left to the user's own next Git call: it can start a
+/// program of the repository's too (gc.recentObjectsHook).
 /// </summary>
 internal static class CodeOwnGit
 {
-    static readonly string[] Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"];
+    static readonly string[] Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+        "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
     const string Probe = "mason.environment";
 
     /// <summary>The filters and hooks set up in the configuration (the repository's, the user's and the system's, with
@@ -49,7 +53,28 @@ internal static class CodeOwnGit
     /// <summary>Runs Git in <paramref name="root"/> with the programs <see cref="Programs"/> named switched off.</summary>
     internal static OwnGitResult Run(string root, string[] programs, IEnumerable<string> args, byte[]? input = null, string? index = null,
         GitUse use = GitUse.Look, int seconds = 60, long limit = long.MaxValue, CancellationToken ct = default) =>
-        Start(root, programs, args, input, index, use, seconds, limit, ct, null);
+        Start(root, programs, use is GitUse.Commit or GitUse.Push ? Signing(root, ct).Concat(args) : args, input, index, use, seconds, limit, ct, null);
+
+    /// <summary>The programs that sign, for a call that may sign. Whether to sign and with which key can be the repository's
+    /// choice, but a program its configuration names does not run: the user's own does, or Git's when they set none.</summary>
+    internal static string[] Signing(string root, CancellationToken ct = default)
+    {
+        var said = Start(root, [], ["config", "--show-scope", "--null", "--get-regexp", @"^gpg\.(.+\.)?(program|defaultkeycommand)$"], null, null, GitUse.Look, 30, long.MaxValue, ct, null);
+        var own = new Dictionary<string, string>(StringComparer.Ordinal); var replaced = new HashSet<string>(StringComparer.Ordinal);
+        // A Git before 2.26 can't say whose settings these are, so its own programs are used.
+        if (said.Code is not (0 or 1)) replaced.UnionWith(["gpg.openpgp.program", "gpg.x509.program", "gpg.ssh.program"]);
+        var fields = said.Text.Split('\0');
+        for (int i = 0; said.Code == 0 && i + 1 < fields.Length; i += 2)
+        {
+            var setting = fields[i + 1].Split('\n', 2);
+            string key = setting[0] == "gpg.program" ? "gpg.openpgp.program" : setting[0]; // Git's older name for the same setting
+            if (fields[i] is "local" or "worktree") replaced.Add(key); else own[key] = setting.ElementAtOrDefault(1) ?? "";
+        }
+        return replaced.SelectMany(key => new[] { "-c", key + "=" + (own.GetValueOrDefault(key) ?? key switch
+        {
+            "gpg.openpgp.program" => "gpg", "gpg.x509.program" => "gpgsm", "gpg.ssh.program" => "ssh-keygen", _ => ""
+        }) }).ToArray();
+    }
 
     /// <summary>One Git call off the caller's thread: what it printed, or an exception with Git's words when it failed.</summary>
     internal static Task<string> Ask(string root, IEnumerable<string> args, CancellationToken ct, string input = "", string? index = null, bool raw = false,

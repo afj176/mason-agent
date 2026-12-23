@@ -118,5 +118,10 @@ final class RunProject {
     }
 }
 
+/// Compared byte by byte, since Swift takes a CR and an LF together for one character. A failure shows both.
+func assertSame(_ found: String?, _ wanted: String, _ name: String, file: StaticString = #filePath, line: UInt = #line) {
+    func shown(_ text: String?) -> String { text?.replacingOccurrences(of: "\r", with: "␍").replacingOccurrences(of: "\n", with: "␊") ?? "no file" }
+    XCTAssertTrue(found.map { $0.utf8.elementsEqual(wanted.utf8) } ?? false, name + ": " + shown(found), file: file, line: line)
+}
 /// A command as the model asks for it.
 func shell(_ command: String) -> ModelReply { call("run_shell", ["command": command]) }

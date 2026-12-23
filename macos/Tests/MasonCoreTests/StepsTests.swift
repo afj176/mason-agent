@@ -149,11 +149,6 @@ final class ChangesFilterTests: XCTestCase {
         XCTAssertEqual(ChangesFilter.preferred(session), .wholeSession, "a request that changed nothing opens on the whole session")
     }
 
-    func testGitStatusNamesEachPathOnce() {
-        XCTAssertEqual(ChangesFilter.porcelain(" M src/a.js\0?? new file.txt\0R  b.js\0old b.js\0"), ["src/a.js", "new file.txt", "b.js"])
-        XCTAssertEqual(ChangesFilter.porcelain(""), [])
-    }
-
     func testASessionSavedWithTheMomentsPanelOpensOnChanges() {
         XCTAssertEqual(SidePanelChoice.migrate("moments"), "changes")
         XCTAssertEqual(SidePanelChoice.migrate("moment"), "changes")

@@ -111,11 +111,14 @@ static class OwnGitChecks
         check(said == "" && !Directory.Exists(place.Workspace), "discarding it: nothing runs: " + said);
 
         // The model's git_status, and "Also commit after each run": the filters run for the files that are added, nothing else does.
-        p.Session.CommitAfterRun = true; p.Session.Permission = CodePermission.WorkspaceEdits; p.Session.Mode = "build";
-        await new CodeEngine(store, new Script(Tool("git_status", new { }), Tool("write_file", new { path = "secret.ab", content = "secret\n" })), (_, _) => Task.FromResult(true), () => { }).Run(p.Session, "Write the secret", default);
+        // Looking starts nothing of the repository's, so the model may look without a question, also when nobody is there to answer.
+        p.Session.CommitAfterRun = true; p.Session.Permission = CodePermission.WorkspaceEdits; p.Session.Mode = "build"; Litter(p, ran);
+        var asked = new List<string>();
+        await new CodeEngine(store, new Script(Tool("git_status", new { }), Tool("write_file", new { path = "secret.ab", content = "secret\n" })), (request, _) => { asked.Add(request.Tool); return Task.FromResult(false); }, () => { }).Run(p.Session, "Write the secret", default);
         said = Ran();
-        check(said == "clean-a=b" && p.Run("show", "--name-only", "--format=", "HEAD") == "secret.ab", "a commit after a run: only the filter of the added file runs: " + said + " · " + p.Session.Activities.LastOrDefault()?.Result);
-        File.Delete(ran);
+        check(said == "clean-a=b" && p.Run("show", "--name-only", "--format=", "HEAD") == "secret.ab", "a commit after a run: only the filter of the added file runs, and no housekeeping: " + said + " · " + p.Session.Activities.LastOrDefault()?.Result);
+        check(asked.Count == 0 && p.Session.Activities.Single(a => a.Tool == "git_status") is { State: "Completed" } looked && looked.Result.Contains("d.txt", StringComparison.Ordinal), "the model reads the Git status without a question: " + string.Join(", ", asked));
+        await Signed(store, root, p, Ran, check);
         var review = await CodeDelivery.Review(new CodeWorkspace(p.Root), "main", default); said = Ran();
         check(said.Split(", ", StringSplitOptions.RemoveEmptyEntries).All(s => s.StartsWith("clean-", StringComparison.Ordinal)) && review.Patches.Length > 0, "the changes for a pull request: only filters run: " + said);
         var draft = await CodeDelivery.Draft(new CodeWorkspace(p.Root), p.Session, "main", review.Revision, "Change it", review.Patches.Select(x => x.Hunk.Id).ToArray(), default); said = Ran();
@@ -129,6 +132,51 @@ static class OwnGitChecks
             check(mine.Text.Contains("mine.setting kept", StringComparison.Ordinal) && mine.Text.TrimEnd().EndsWith("filter.a=b.clean", StringComparison.Ordinal), "settings in the user's own environment stay, and Mason's come after them: " + mine.Text.ReplaceLineEndings(" | "));
         }
         finally { foreach (var name in new[] { "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0" }) Environment.SetEnvironmentVariable(name, null); }
+    }
+
+    /// <summary>What makes Git tidy a repository after a commit: loose objects over its limit, one of them old.</summary>
+    static void Litter(UndoCommitChecks.Project p, string ran)
+    {
+        for (int i = 0, made = 0; made < 3; i++)
+        {
+            var body = Encoding.ASCII.GetBytes("blob " + ("loose " + i).Length + "\0loose " + i); var id = Convert.ToHexStringLower(SHA1.HashData(body));
+            if (!id.StartsWith("17", StringComparison.Ordinal)) continue;
+            var file = Path.Combine(p.Root, ".git", "objects", "17", id[2..]); Directory.CreateDirectory(Path.GetDirectoryName(file)!); made++;
+            using (var packed = new System.IO.Compression.ZLibStream(File.Create(file), System.IO.Compression.CompressionLevel.Fastest)) packed.Write(body);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-40));
+        }
+        File.AppendAllText(Path.Combine(p.Root, ".git", "config"), "[gc]\n\tauto = 1\n\tautoDetach = false\n\trecentObjectsHook = echo housekeeping >> '" + ran.Replace('\\', '/') + "'\n[maintenance]\n\tstrategy = gc\n\tautoDetach = false\n");
+    }
+
+    /// <summary>A repository can ask for signed commits and name the key, but the program that signs is the user's.</summary>
+    static async Task Signed(CodeStore store, string root, UndoCommitChecks.Project p, Func<string> ran, Action<bool, string> check)
+    {
+        // A stand-in for a signing program: it notes its name and answers as Git expects.
+        string Signer(string name)
+        {
+            var file = Path.Combine(root, name + ".sh");
+            File.WriteAllText(file, "#!/bin/sh\necho " + name + " >> '" + Path.Combine(root, "ran.txt").Replace('\\', '/') + "'\ncat > /dev/null\nprintf '\\n[GNUPG:] SIG_CREATED \\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\n" + name + "\\n-----END PGP SIGNATURE-----\\n'\n");
+            return file.Replace('\\', '/');
+        }
+        var given = "[commit]\n\tgpgSign = true\n[push]\n\tgpgSign = if-asked\n[user]\n\tsigningKey = theirs\n[gpg]\n\tprogram = " + Signer("repository-gpg") + "\n[gpg \"openpgp\"]\n\tprogram = " + Signer("repository-openpgp")
+            + "\n[gpg \"ssh\"]\n\tprogram = " + Signer("repository-ssh") + "\n\tdefaultKeyCommand = " + Signer("repository-key") + "\n";
+        File.AppendAllText(Path.Combine(p.Root, ".git", "config"), given);
+        File.WriteAllText(Path.Combine(p.Root, ".git", "config.worktree"), "[gpg \"x509\"]\n\tprogram = " + Signer("repository-x509") + "\n");
+        var settings = Path.Combine(root, "own.gitconfig"); var before = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
+        File.WriteAllText(settings, "");
+        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", settings);
+        try
+        {
+            check(CodeOwnGit.Signing(p.Root).Where(a => a != "-c").Order(StringComparer.Ordinal).SequenceEqual(["gpg.openpgp.program=gpg", "gpg.ssh.defaultkeycommand=", "gpg.ssh.program=ssh-keygen", "gpg.x509.program=gpgsm"]),
+                "a repository's signing programs give way to Git's own: " + string.Join(" ", CodeOwnGit.Signing(p.Root)));
+            File.WriteAllText(settings, "[gpg]\n\tprogram = " + Signer("my-gpg") + "\n[gpg \"ssh\"]\n\tprogram = my-ssh-keygen\n");
+            await new CodeEngine(store, new Script(Tool("write_file", new { path = "signed.md", content = "signed\n" })), (_, _) => Task.FromResult(true), () => { }).Run(p.Session, "Write a signed file", default);
+            var said = ran(); var commit = p.Run("cat-file", "commit", "HEAD");
+            check(said == "my-gpg" && commit.Contains("gpgsig ", StringComparison.Ordinal) && commit.Contains(" my-gpg", StringComparison.Ordinal) && p.Run("show", "--no-show-signature", "--name-only", "--format=", "HEAD") == "signed.md",
+                "a commit after a run is signed by the user's own program, not by one the repository names: " + said + " · " + p.Session.Activities.LastOrDefault()?.Result);
+            check(CodeOwnGit.Signing(p.Root).Contains("gpg.ssh.program=my-ssh-keygen"), "for each kind of signature");
+        }
+        finally { Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", before); p.Run("config", "--replace-all", "commit.gpgSign", "false"); }
     }
 
     static async Task Lfs(CodeStore store, string root, Action<bool, string> check)

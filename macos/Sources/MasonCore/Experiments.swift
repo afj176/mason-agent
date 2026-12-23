@@ -17,36 +17,23 @@ public struct Experiment: Codable, Equatable {
 public struct ExperimentHunk: Equatable {
     public let id: String
     public let title: String
-    public let patch: String
+    /// The patch as Git wrote it. A file need not be UTF-8, and then its text below is only for reading.
+    let bytes: Data
+    public var patch: String { String(decoding: bytes, as: UTF8.self) }
 }
 
 public enum Experiments {
-    /// Nothing in the repository's own settings may start a program, and paths are never read as patterns.
-    static let options = "-c core.hooksPath=/dev/null -c core.fsmonitor= -c core.quotepath=false -c commit.gpgsign=false --no-optional-locks --literal-pathspecs"
-    static let ownIdentity = " -c user.name='Mason Experiment' -c user.email=mason@localhost"
+    /// The name on Mason's own commits: where an experiment or a background run started.
+    static let ownIdentity = ["-c", "user.name=Mason Experiment", "-c", "user.email=mason@localhost"]
 
-    /// Runs git in `workspace` and returns what it printed. This is not sandboxed: a worktree lives outside the project.
-    /// `identity` false leaves a commit to carry the user's own name.
-    /// With `userSettings`, git runs as the user's own would: their hooks, signing and identity (a commit after a run).
-    static func git(_ workspace: Workspace, _ arguments: [String], index: String? = nil, identity: Bool = true, userSettings: Bool = false) async throws -> String {
-        let printed = FileManager.default.temporaryDirectory.appendingPathComponent("mason-git-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: printed) }
-        let chosen = userSettings ? "-c core.quotepath=false --literal-pathspecs" : options + (identity ? ownIdentity : "")
-        let command = (index.map { "GIT_INDEX_FILE=" + Shell.quote($0) + " " } ?? "") + "git " + chosen + " " + arguments.map(Shell.quote).joined(separator: " ") + " > " + Shell.quote(printed.path)
-        let result = try await Shell.run(command, in: workspace, sandboxed: false, timeout: 90)
-        guard result.exitCode == 0, !result.timedOut else {
-            throw MasonError("git \(arguments.first ?? "") failed: " + result.output.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return String(decoding: (try? Data(contentsOf: printed)) ?? Data(), as: UTF8.self)
-    }
-
-    /// The tree of everything in the checkout now, built in a private index so the user's own index is untouched.
-    static func snapshot(_ workspace: Workspace) async throws -> String {
+    /// The tree of everything in the checkout now, built in a private index so the user's own index is untouched. With
+    /// `.add` the files go through the repository's filters, for a commit the user asked for.
+    static func snapshot(_ git: OwnGit, use: GitUse = .look) async throws -> String {
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-index-" + UUID().uuidString).path
         defer { try? FileManager.default.removeItem(atPath: index); try? FileManager.default.removeItem(atPath: index + ".lock") }
-        _ = try await git(workspace, ["read-tree", "HEAD"], index: index)
-        _ = try await git(workspace, ["add", "--all", "--", "."], index: index)
-        return try await git(workspace, ["write-tree"], index: index).trimmingCharacters(in: .whitespacesAndNewlines)
+        try await git.ask(["read-tree", "HEAD"], index: index)
+        try await git.stage(try await git.open().files.map(\.path), index: index, use: use)
+        return try await git.line(["write-tree"], index: index)
     }
 
     /// Adds a worktree for a new branch at `destination`, which must be a new folder outside the project.
@@ -61,7 +48,9 @@ public enum Experiments {
         guard !FileManager.default.fileExists(atPath: real), real != root, !(real + "/").hasPrefix(root + "/"), !(root + "/").hasPrefix(real + "/") else {
             throw MasonError("Choose a new worktree path outside the project.")
         }
-        _ = try await git(project, ["worktree", "add", "-b", branch, "--", real, revision])
+        try await OwnGit(project.root).ask(["worktree", "add", "-b", branch, "--", real, revision])
+        // A Git LFS file that can't be filled in stays the pointer that the repository holds.
+        try? await OwnGit(URL(fileURLWithPath: real)).fillPointers()
         return realPath(real)
     }
 
@@ -107,90 +96,112 @@ public enum Experiments {
     /// A commit of the project exactly as it stands, uncommitted and untracked files included, made without touching
     /// the user's branch, index or files. Experiments and background runs start their worktrees from it.
     public static func capture(_ workspace: Workspace, message: String = "Mason experiment starting state") async throws -> String {
-        let head = try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let tree = try await snapshot(workspace)
-        guard try await snapshot(workspace) == tree, try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines) == head else {
+        let git = try await OwnGit(workspace.root)
+        let head = try await git.line(["rev-parse", "--verify", "HEAD"]), tree = try await snapshot(git)
+        guard try await snapshot(git) == tree, try await git.line(["rev-parse", "--verify", "HEAD"]) == head else {
             throw MasonError("The project changed while it was being captured. Try again.")
         }
-        return try await git(workspace, ["commit-tree", tree, "-p", head, "-m", message]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await git.line(["commit-tree", tree, "-p", head, "-m", message], options: ownIdentity)
     }
 
-    /// Applies every change the experiment made to one file, in one piece, to the project it came from. Git checks
-    /// that it fits first; nothing is changed when it does not.
-    /// `tree` is the worktree's state when the caller already took it.
-    public static func applyFile(_ experiment: Experiment, path: String, tree given: String? = nil) async throws {
-        let fork = try Workspace(path: experiment.path)
-        guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw MasonError("Name a file inside the worktree.") }
+    /// A worktree as it is now, and the files that changed in it since the experiment began.
+    struct Now {
+        let git: OwnGit
         let tree: String
-        if let given { tree = given } else { tree = try await snapshot(fork) }
-        let diff = try await fileDiff(fork, revision: experiment.revision, tree: tree, path: path)
-        guard !diff.isEmpty else { throw MasonError("\(path) has no changes to apply.") }
-        let patch = FileManager.default.temporaryDirectory.appendingPathComponent("mason-patch-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: patch) }
-        try Data(diff.utf8).write(to: patch)
-        let parent = try Workspace(path: experiment.parent)
-        do { _ = try await git(parent, ["apply", "--check", "--whitespace=nowarn", patch.path]) }
-        catch { throw MasonError("\(path) changed in the project since, so its changes do not fit and nothing was changed.") }
-        _ = try await git(parent, ["apply", "--whitespace=nowarn", patch.path])
+        let paths: [String]
     }
 
-    /// One file's whole diff between two trees.
-    static func fileDiff(_ fork: Workspace, revision: String, tree: String, path: String) async throws -> String {
-        try await git(fork, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", revision, tree, "--", path])
-    }
-
-    /// The worktree's state now and the files changed in it since the experiment began, read once for several uses.
-    static func changedNow(_ experiment: Experiment) async throws -> (tree: String, paths: [String]) {
-        let fork = try Workspace(path: experiment.path)
-        let tree = try await snapshot(fork)
-        let paths = try await git(fork, ["diff", "--no-renames", "--name-only", experiment.revision, tree, "--"]).split(separator: "\n").map(String.init)
-        return (tree, paths)
+    /// Read once for several uses. `use` is `.add` when what comes of it is a commit the user asked for.
+    static func changedNow(_ experiment: Experiment, use: GitUse = .look) async throws -> Now {
+        let git = try await OwnGit(Workspace(path: experiment.path).root), tree = try await snapshot(git, use: use)
+        return Now(git: git, tree: tree, paths: try await git.names(["diff-tree", "-r", "-z", "--no-renames", "--name-only", experiment.revision, tree]))
     }
 
     /// The files the experiment has changed since it began.
-    public static func changed(_ experiment: Experiment) async throws -> [String] {
-        let fork = try Workspace(path: experiment.path)
-        let tree = try await snapshot(fork)
-        return try await git(fork, ["diff", "--no-renames", "--name-only", experiment.revision, tree, "--"]).split(separator: "\n").map(String.init)
+    public static func changed(_ experiment: Experiment) async throws -> [String] { try await changedNow(experiment).paths }
+
+    /// One file's whole diff since the experiment began.
+    static func fileDiff(_ experiment: Experiment, _ now: Now, path: String) async throws -> Data {
+        guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw MasonError("Name a file inside the worktree.") }
+        return try await now.git.bytes(["diff-tree", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", experiment.revision, now.tree, "--", path])
+    }
+
+    /// Applies everything the experiment changed in one file to the project it came from, or nothing: a file is written when
+    /// every change in it fits (docs/design/review-fixes.md §24). `now` is the worktree's state when the caller already has it.
+    public static func applyFile(_ experiment: Experiment, path: String) async throws { try await applyFile(experiment, path: path, now: changedNow(experiment)) }
+
+    static func applyFile(_ experiment: Experiment, path: String, now: Now) async throws {
+        let diff = try await fileDiff(experiment, now, path: path), parent = try await OwnGit(Workspace(path: experiment.parent).root)
+        guard !diff.isEmpty else { throw MasonError("\(path) has no changes to apply.") }
+        var applied = try await copy(path, of: experiment, now, to: parent.root)
+        if applied == nil { applied = try await write(diff, path: path, to: parent) }
+        guard applied == true else { throw MasonError("\(path) changed in the project since, so its changes do not fit and nothing was changed.") }
+    }
+
+    /// False when it does not fit. Git checks the whole patch before it writes, and the user's index is left alone. Where a
+    /// change fits in several places Git takes the nearest, which need not be the one that was changed, so that is not left to it.
+    private static func write(_ patch: Data, path: String, to parent: OwnGit) async throws -> Bool {
+        let file = parent.root.appendingPathComponent(path).path
+        func current() -> Data? {
+            // Of a link, Git holds where it leads.
+            if let link = try? FileManager.default.destinationOfSymbolicLink(atPath: file) { return Data(link.utf8) }
+            return FileManager.default.contents(atPath: file)
+        }
+        guard PatchPlaces.fits(patch, in: current),
+              try await parent.run(["apply", "--check", "--whitespace=nowarn", "-"], input: patch).code == 0 else { return false }
+        try await parent.ask(["apply", "--whitespace=nowarn", "-"], input: patch)
+        return true
+    }
+
+    /// A Git LFS file is copied as it is: the repository holds only a pointer to it, and that is no text a patch could change.
+    /// Nil when this is not such a file, false when the project's file is no longer the one the experiment began with.
+    private static func copy(_ path: String, of experiment: Experiment, _ now: Now, to parent: URL) async throws -> Bool? {
+        let began = try await now.git.pointers([path], in: experiment.revision)[path]
+        if began == nil { guard try await now.git.pointers([path], in: now.tree)[path] != nil else { return nil } }
+        let source = now.git.root.appendingPathComponent(path), target = parent.appendingPathComponent(path), folder = target.deletingLastPathComponent(), files = FileManager.default
+        let same: Bool
+        if let began { same = OwnGit.isRegular(target) && (began.isContent(of: target) || files.contents(atPath: target.path).flatMap(LfsPointer.init) == began) }
+        else if let text = try await now.git.stored([path], in: experiment.revision)[path] { same = OwnGit.isRegular(target) && files.contents(atPath: target.path) == text }
+        else { same = !OwnGit.isFile(target) && !files.fileExists(atPath: target.path) }
+        // A linked folder must not lead out of the project.
+        var near = folder
+        while !files.fileExists(atPath: near.path), near.path.count > parent.path.count { near.deleteLastPathComponent() }
+        guard same, (realPath(near.path) + "/").hasPrefix(realPath(parent.path) + "/") else { return false }
+        guard OwnGit.isFile(source) else { try files.removeItem(at: target); return true }
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let mode = try files.attributesOfItem(atPath: (began == nil ? source : target).path)[.posixPermissions]
+        try Data(contentsOf: source, options: .mappedIfSafe).write(to: target, options: .atomic)
+        if let mode { try files.setAttributes([.posixPermissions: mode], ofItemAtPath: target.path) }
+        return true
     }
 
     /// One file's changes, a hunk at a time. A file that was added, deleted or changed mode comes as one piece.
-    public static func hunks(_ experiment: Experiment, path: String) async throws -> [ExperimentHunk] {
-        let fork = try Workspace(path: experiment.path)
-        guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw MasonError("Name a file inside the experiment.") }
-        let tree = try await snapshot(fork)
-        let diff = try await git(fork, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", experiment.revision, tree, "--", path])
+    public static func hunks(_ experiment: Experiment, path: String) async throws -> [ExperimentHunk] { try await hunks(experiment, path: path, now: changedNow(experiment)) }
+
+    static func hunks(_ experiment: Experiment, path: String, now: Now) async throws -> [ExperimentHunk] {
+        let diff = try await fileDiff(experiment, now, path: path)
         if diff.isEmpty { return [] }
-        func hunk(_ title: String, _ patch: String) -> ExperimentHunk { ExperimentHunk(id: fingerprint(patch), title: title, patch: patch) }
-        let whole = diff as NSString
-        let starts = try NSRegularExpression(pattern: "^@@ [-+0-9, ]+ @@[^\\n]*", options: .anchorsMatchLines).matches(in: diff, range: NSRange(location: 0, length: whole.length))
-        if starts.isEmpty || diff.contains("\nnew file mode ") || diff.contains("\ndeleted file mode ") || diff.contains("\nold mode ") {
-            return [hunk("Whole file · " + path, diff)]
-        }
-        let header = whole.substring(to: starts[0].range.location)
-        return starts.enumerated().map { index, match in
-            let end = index + 1 < starts.count ? starts[index + 1].range.location : whole.length
-            return hunk(whole.substring(with: match.range), header + whole.substring(with: NSRange(location: match.range.location, length: end - match.range.location)))
+        func hunk(_ title: String, _ patch: Data) -> ExperimentHunk { ExperimentHunk(id: fingerprint(patch), title: title, bytes: patch) }
+        let starts = PatchPlaces.starts(diff), header = diff[..<(starts.first ?? diff.endIndex)], about = String(decoding: header, as: UTF8.self)
+        if starts.isEmpty || ["\nnew file mode ", "\ndeleted file mode ", "\nold mode "].contains(where: about.contains) { return [hunk("Whole file · " + path, diff)] }
+        return starts.enumerated().map { index, start in
+            let end = index + 1 < starts.count ? starts[index + 1] : diff.endIndex, part = diff[start..<end]
+            return hunk(String(decoding: part.prefix { $0 != 10 }, as: UTF8.self), header + part)
         }
     }
 
-    /// Applies one hunk to the project the experiment came from. Git checks the hunk's context first, and the user's
+    /// Applies one hunk to the project the experiment came from. The hunk's context is checked first, and the user's
     /// index is left alone. The id is refused when the experiment has changed since the hunk was read.
     public static func apply(_ experiment: Experiment, path: String, hunk id: String) async throws {
         guard let chosen = try await hunks(experiment, path: path).first(where: { $0.id == id }) else { throw MasonError("The experiment changed, or there is no hunk \(id) in \(path). Read the diff again.") }
-        let patch = FileManager.default.temporaryDirectory.appendingPathComponent("mason-patch-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: patch) }
-        try Data(chosen.patch.utf8).write(to: patch)
-        let parent = try Workspace(path: experiment.parent)
-        do { _ = try await git(parent, ["apply", "--check", "--whitespace=nowarn", patch.path]) }
-        catch { throw MasonError("The hunk does not fit the project as it is now, so nothing was changed. " + ((error as? MasonError)?.description ?? "")) }
-        _ = try await git(parent, ["apply", "--whitespace=nowarn", patch.path])
+        guard try await write(chosen.bytes, path: path, to: OwnGit(Workspace(path: experiment.parent).root)) else { throw MasonError("The hunk does not fit the project as it is now, so nothing was changed.") }
     }
 
     /// A short name for a patch's exact text (FNV-1a), so a hunk that has changed is not applied by an old name.
-    static func fingerprint(_ text: String) -> String {
+    static func fingerprint(_ text: String) -> String { fingerprint(Data(text.utf8)) }
+    static func fingerprint(_ bytes: Data) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in text.utf8 { hash ^= UInt64(byte); hash = hash &* 0x0000_0100_0000_01b3 }
+        for byte in bytes { hash ^= UInt64(byte); hash = hash &* 0x0000_0100_0000_01b3 }
         return String(String(hash, radix: 16).suffix(8))
     }
 
@@ -239,9 +250,9 @@ public enum Experiments {
             let experiment = try named(words[1])
             let path = words[2..<(words.count - 1)].joined(separator: " "), id = words[words.count - 1]
             if id.lowercased() == "all" {
-                let found = try await hunks(experiment, path: path)
+                let now = try await changedNow(experiment), found = try await hunks(experiment, path: path, now: now)
                 guard !found.isEmpty else { throw MasonError("\(experiment.name) has not changed \(path).") }
-                for hunk in found { try await apply(experiment, path: path, hunk: hunk.id) }
+                try await applyFile(experiment, path: path, now: now)
                 return "Applied \(found.count) hunk\(found.count == 1 ? "" : "s") of \(path) from \(experiment.name) to this project."
             }
             try await apply(experiment, path: path, hunk: id)

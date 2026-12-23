@@ -1011,7 +1011,7 @@ public final class Agent {
         var invalidJSON = false
         var verified = false
         let autoCommit = helperScope == nil && session.commitAfterRun == true && session.background == nil
-        let dirty = autoCommit ? await Keeping.dirtyPaths(workspace) : []
+        let commit = autoCommit ? await RunCommit(workspace) : nil
         var checked: Snapshot.Files?
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
         let comments = resuming ? [] : session.comments ?? []
@@ -1684,12 +1684,8 @@ public final class Agent {
         }
         if wantsCommit && canCommit,
            let turn = session.turns.last, Agent.keptFiles(turn) > 0 {
-            let kept = Keeping.stillAsRunLeft(turn, workspace: workspace)
-            let paths = kept.paths.filter { dirty?.contains($0) == false }
-            if paths.count != kept.paths.count { emit(.status("Skipped files with pre-existing or unknown Git changes")) }
             do {
-                if !kept.skipped.isEmpty { emit(.status("Not committed, changed since the run: " + kept.skipped.joined(separator: ", "))) }
-                if let said = try await Keeping.commit(workspace, paths: paths, message: Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: paths)) {
+                if let said = try await commit?.finish(turn, workspace: workspace, say: { emit(.status($0)) }) {
                     session.detail = session.detail.isEmpty ? said : session.detail + " " + said
                     emit(.status(said))
                 }

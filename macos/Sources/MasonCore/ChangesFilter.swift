@@ -82,39 +82,22 @@ public enum ChangesFilter: String, CaseIterable, Equatable, Sendable {
         return text + " \(count) \(from) \(verb) — see them under Whole session."
     }
 
-    /// The paths `git status --porcelain=v1 -z` names (renames by their new path).
-    public static func porcelain(_ output: String) -> [String] {
-        var paths: [String] = []
-        let fields = output.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
-        var index = 0
-        while index < fields.count {
-            let field = fields[index]
-            guard field.count > 3 else { index += 1; continue }
-            let status = field.prefix(2)
-            paths.append(String(field.dropFirst(3)))
-            // A rename or copy is followed by the path it came from.
-            index += status.contains("R") || status.contains("C") ? 2 : 1
-        }
-        return paths
-    }
-
     /// The files that differ from Git's HEAD, as files to review: the session's own where it changed them, the others
     /// against HEAD. nil when the project is not a Git repository.
     public static func uncommitted(_ session: Session, files: [Keeping.File], workspace: Workspace) async -> [Keeping.File]? {
-        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path),
-              let status = try? await Experiments.git(workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]) else { return nil }
+        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path), let git = try? await OwnGit(workspace.root), let open = try? await git.open().files.prefix(400) else { return nil }
         let own = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        var made: [Keeping.File] = []
-        let fallback = session.turns.last?.id ?? UUID()
-        for path in porcelain(status).prefix(400) {
-            if let file = own[path] { made.append(file); continue }
-            let head = try? await Experiments.git(workspace, ["show", "HEAD:" + path])
-            let current = (try? workspace.data(path)).flatMap { String(data: $0, encoding: .utf8) }
-            let counts = Diff.counts(before: head, after: current ?? "")
-            made.append(Keeping.File(path: path, turn: fallback, state: .open, created: head == nil, deleted: current == nil, opaque: false,
-                                     before: head, current: current, added: counts.added, removed: counts.removed))
+        let fallback = session.turns.last?.id ?? UUID(), head = (try? await git.atHead(open.map(\.path).filter { own[$0] == nil })) ?? [:]
+        return open.map { file in
+            if let mine = own[file.path] { return mine }
+            func text(_ data: Data?) -> String? { data.flatMap { LfsPointer($0) == nil ? String(data: $0, encoding: .utf8) : nil } }
+            let created = file.code == "??" || file.code.hasPrefix("A"), deleted = !OwnGit.isFile(workspace.root.appendingPathComponent(file.path))
+            let before = text(head[file.path]), current = deleted ? nil : text(try? workspace.data(file.path))
+            // What is no text, or what Mason does not read, is not shown as text.
+            let opaque = (!created && before == nil) || (!deleted && current == nil), counts = opaque ? (0, 0) : Diff.counts(before: before, after: current ?? "")
+            return Keeping.File(path: file.path, turn: fallback, state: .open, created: created, deleted: deleted, opaque: opaque,
+                                before: opaque ? nil : before, current: opaque ? nil : current, added: counts.0, removed: counts.1)
         }
-        return made
     }
 }
 

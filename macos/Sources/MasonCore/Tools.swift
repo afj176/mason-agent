@@ -622,10 +622,7 @@ extension Agent {
 
         case "git_status":
             guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else { return (.completed, "This project is not a Git repository.") }
-            // Nothing in the repository's own settings is allowed to start a program for this.
-            let command = "git -c core.fsmonitor= -c core.hooksPath=/dev/null --no-optional-locks status --porcelain=v1 --branch"
-            let result = try await Shell.run(command, in: workspace, sandboxed: Shell.sandboxAvailable, timeout: 20)
-            return (result.exitCode == 0 ? .completed : .failed, result.output.isEmpty ? "Nothing to report." : result.output)
+            return (.completed, try await OwnGit(workspace.root).listing())
 
         case "delegate_readonly":
             guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), (1...2000).contains(question.count),

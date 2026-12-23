@@ -431,29 +431,6 @@ public enum Keeping {
 
     // MARK: committing
 
-    /// Capture existing edits before the run. A failed status query leaves automatic commits disabled.
-    static func dirtyPaths(_ workspace: Workspace) async -> Set<String>? {
-        guard let status = try? await Experiments.git(workspace, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]) else { return nil }
-        return Set(status.split(separator: "\0").map { String($0.dropFirst(3)) })
-    }
-
-    /// Commit only the selected files, leaving unrelated staged changes alone.
-    public static func commit(_ workspace: Workspace, paths: [String], message: String) async throws -> String? {
-        guard !paths.isEmpty else { return nil }
-        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else {
-            throw MasonError("Not committed: this project is not a Git repository.")
-        }
-        var subject = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        if subject.isEmpty { subject = "Mason run" }
-        // Only these paths, with the user's own git settings: hooks, identity and signing (agent-loop.md §10).
-        _ = try await Experiments.git(workspace, ["add", "--all", "--"] + paths, userSettings: true)
-        let staged = try await Experiments.git(workspace, ["diff", "--cached", "--name-only", "--"] + paths, userSettings: true)
-        guard !staged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        _ = try await Experiments.git(workspace, ["commit", "-m", subject, "--"] + paths, userSettings: true)
-        let head = try await Experiments.git(workspace, ["rev-parse", "--short", "HEAD"], userSettings: true).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Committed \(paths.count) \(paths.count == 1 ? "file" : "files") as \(head)."
-    }
-
     /// A short commit message from the run's own answer and file list (agent-loop.md §10): the answer's first sentence
     /// as the subject (the request when there is no answer), then the files.
     public static func commitMessage(answer: String?, request: String, paths: [String]) -> String {

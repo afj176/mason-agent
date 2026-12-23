@@ -355,7 +355,7 @@ public static class CodeChangeDecisions
             if (staged.Length == 0) return null;
             committed = staged.Select(f => f[1]).ToArray();
             string message = CommitMessage(answer, committed, staged.Where(f => f[0] == "A").Select(f => f[1]).ToArray());
-            await CodeExperiment.Git(scope, ["commit", "--quiet", "-m", message], ct, index: index, snapshotIdentity: false);
+            await CodeExperiment.Git(scope, ["commit", "--quiet", "-m", message], ct, index: index, snapshotIdentity: false, use: GitUse.Commit);
         }
         finally { foreach (var file in new[] { index, index + ".lock" }) if (File.Exists(file)) File.Delete(file); }
         // The real index follows the new commit for these files only; anything else the user staged stays staged.
