@@ -1718,7 +1718,7 @@ private:
             if (starts_with(to_lower(rest), "run ")) {
                 const std::string wanted = to_lower(trim(rest.substr(4)));
                 std::optional<Schedule> found;
-                for (const Schedule& item : schedules::load(store_.home())) {
+                for (const Schedule& item : schedules::read_list(store_.home())) {
                     if (to_lower(item.name) == wanted) found = item;
                 }
                 if (!found) throw Error("No schedule named " + wanted + ". /schedule lists them.");
@@ -4709,11 +4709,14 @@ int main(int argc, char** argv) {
         if (run_due) {
             // For a system timer (cron, systemd): run whatever is due, say what happened, and leave.
             SessionStore store;
-            const std::vector<Schedule> due = schedules::due(schedules::load(store.home()));
-            if (due.empty()) std::cout << "No schedule is due.\n";
-            for (const Schedule& schedule : due) {
-                std::cout << schedule.name << " in " << schedule.workspace << ": " << schedules::start(schedule, store.home(), background::own_program()) << std::endl;
+            bool any = false;
+            for (const Schedule& schedule : schedules::due(schedules::read_list(store.home()))) {
+                const std::string outcome = schedules::start(schedule, store.home(), background::own_program(), true);
+                if (outcome.empty()) continue;  // the app has this one
+                std::cout << schedule.name << " in " << schedule.workspace << ": " << outcome << std::endl;
+                any = true;
             }
+            if (!any) std::cout << "No schedule is due.\n";
             return 0;
         }
         if (endpoint_url.empty() != model_id.empty()) throw Error("Use --endpoint and --model together.");

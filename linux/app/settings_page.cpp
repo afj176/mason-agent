@@ -550,7 +550,13 @@ void SettingsPage::refresh() {
     } catch (const std::exception& error) {
         problem = error.what();
     }
-    const std::vector<Schedule> all_schedules = schedules::load(home);
+    std::vector<Schedule> all_schedules;
+    std::string unreadable_schedules;
+    try {
+        all_schedules = schedules::read_list(home);
+    } catch (const std::exception& error) {
+        unreadable_schedules = error.what();
+    }
     const ApprovalRules rules(home, workspace);
     const std::vector<Definition> agents = workspace.empty() ? std::vector<Definition>{} : customization::agents(home, workspace);
     const std::vector<Definition> commands = workspace.empty() ? std::vector<Definition>{} : customization::commands(home, workspace);
@@ -600,6 +606,7 @@ void SettingsPage::refresh() {
     for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + mcp::variable_names(server) + "|";
     for (const auto& [name, offered] : c.mcp_offered) print += name + std::to_string(offered.size()) + "|";
     for (const Schedule& schedule : all_schedules) print += schedule.id + (schedule.enabled ? "1" : "0") + schedule.last_outcome + std::to_string(schedule.last_run) + "|";
+    print += unreadable_schedules;
     const computer::Settings computer_use = c.computer_settings();
     print += std::string("cu:") + (computer_use.enabled ? "1" : "0") + (computer_use.show_hidden_after ? "1" : "0");
     for (const auto& entry : computer_use.always_allowed) print += "a:" + entry.id + "|";
@@ -907,11 +914,13 @@ void SettingsPage::refresh() {
 
     // ---- schedules ----
     AdwPreferencesGroup* schedule_group = group(content_, "Schedules", "Requests Mason runs by itself while this app is open (or when mason --run-due is run). A scheduled run is unattended: nothing is approved for it, so it runs at Plan unless it is marked Auto.");
-    if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
+    if (!unreadable_schedules.empty()) row(schedule_group, unreadable_schedules, home.string());
+    else if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
     for (const Schedule& schedule : all_schedules) {
         const std::string name = schedule.name;
         std::string detail = schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "Plan") + "  ·  " + fs::path(schedule.workspace).filename().string() + "\n" + utf8_prefix(schedule.prompt, 120);
-        if (!schedule.last_outcome.empty()) detail += "\nLast run: " + schedule.last_outcome;
+        if (!schedules::folder_there(schedule)) detail += std::string("\n") + schedules::kFolderGone + ": " + schedule.workspace;
+        else if (!schedule.last_outcome.empty()) detail += "\nLast run: " + schedule.last_outcome;
         AdwActionRow* line = row(schedule_group, schedule.name, detail);
         button(line, "Run Now", [&c, name] { c.schedule_command("run " + name); });
         button(line, "Remove", [&c, name] { c.schedule_command("remove " + name); c.changed.emit(); });

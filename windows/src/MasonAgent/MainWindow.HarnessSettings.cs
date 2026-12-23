@@ -148,25 +148,27 @@ public sealed partial class MainWindow
 
         // ── G7 schedules ───────────────────────────────────────────────────────────────────────────
         var schedulesHost = new StackPanel { Spacing = 4 };
-        void RenderSchedules()
+        int schedulesDrawn = 0;
+        async void RenderSchedules()
         {
+            int drawing = ++schedulesDrawn;
+            // Off the window's thread: a folder on a drive that is away can take its time to say so.
+            List<(CodeSchedule Schedule, bool Here)> all = []; string? unreadable = null;
+            try { all = await Task.Run(() => CodeSchedules.Shown(Store.Root, scope.Root)); } catch (IOException e) { unreadable = e.Message; } catch (Exception e) { Fail(e); return; }
+            if (drawing != schedulesDrawn) return;
             schedulesHost.Children.Clear();
-            var all = CodeSchedules.Load(Store.Root).Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (all.Count == 0) schedulesHost.Children.Add(SettingsCard("\uE823", "No scheduled runs", "Run a request on a schedule as a background task, for example nightly tests or a weekly dependency review. Runs happen while Mason is open; a missed run starts once when it next opens."));
-            foreach (var schedule in all)
+            if (unreadable != null) schedulesHost.Children.Add(SettingsCard("\uE823", unreadable, Store.Root));
+            else if (all.Count == 0) schedulesHost.Children.Add(SettingsCard("\uE823", "No scheduled runs", "Run a request on a schedule as a background task, for example nightly tests or a weekly dependency review. Runs happen while Mason is open; a missed run starts once when it next opens."));
+            foreach (var (schedule, here) in all)
             {
-                var toggle = Switch(schedule.Enabled, on => { UpdateSchedule(schedule.Id, s => s with { Enabled = on }); }, "Enable " + schedule.Name);
-                var run = SubtleIconButton("\uE768", "Run now", (_, _) => { RunSchedule(schedule); RenderSchedules(); });
-                var remove = SubtleIconButton("\uE74D", "Remove " + schedule.Name, (_, _) => { try { CodeSchedules.Save(Store.Root, CodeSchedules.Load(Store.Root).Where(s => s.Id != schedule.Id).ToList()); RenderSchedules(); } catch (Exception e) { Fail(e); } });
-                var last = schedule.LastRun is { } at ? " · last " + at.ToLocalTime().ToString("g") + (schedule.LastOutcome.Length > 0 ? " (" + schedule.LastOutcome + ")" : "") : "";
+                var toggle = Switch(schedule.Enabled, on => ChangeSchedules(() => CodeSchedules.Switch(Store.Root, schedule.Id, on, DateTimeOffset.Now)), "Enable " + schedule.Name);
+                var run = SubtleIconButton("\uE768", "Run now", async (_, _) => { await RunSchedule(schedule); RenderSchedules(); });
+                var remove = SubtleIconButton("\uE74D", "Remove " + schedule.Name, (_, _) => ChangeSchedules(() => CodeSchedules.Remove(Store.Root, schedule.Id)));
+                var last = !here ? " · " + CodeSchedules.FolderGone + ": " + schedule.Workspace : schedule.LastRun is { } at ? " · last " + at.ToLocalTime().ToString("g") + (schedule.LastOutcome.Length > 0 ? " (" + schedule.LastOutcome + ")" : "") : "";
                 schedulesHost.Children.Add(SettingsCard("\uE823", schedule.Name, schedule.Describe() + (schedule.Auto ? " · Auto" : " · Plan") + last, Row(run, remove, toggle)));
             }
         }
-        void UpdateSchedule(Guid id, Func<CodeSchedule, CodeSchedule> change)
-        {
-            try { var all = CodeSchedules.Load(Store.Root); var i = all.FindIndex(s => s.Id == id); if (i < 0) return; all[i] = change(all[i]); CodeSchedules.Save(Store.Root, all); RenderSchedules(); }
-            catch (Exception e) { Fail(e); }
-        }
+        void ChangeSchedules(Action change) { try { change(); RenderSchedules(); } catch (Exception e) { Fail(e); } }
         async Task AddSchedule()
         {
             var connections = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.ManagedCapability is null or AiCapability.Chat).ToList();
@@ -184,7 +186,7 @@ public sealed partial class MainWindow
             try
             {
                 var schedule = new CodeSchedule(Guid.NewGuid(), name.Text.Trim(), scope.Root, Typed(prompt).Trim(), connections[model.SelectedIndex].Id, auto.IsOn, (ScheduleCadence)cadence.Selected, TimeOnly.FromTimeSpan(time.Time), (DayOfWeek)Math.Max(0, day.SelectedIndex)) { LastRun = DateTimeOffset.Now };
-                CodeSchedules.Save(Store.Root, CodeSchedules.Load(Store.Root).Append(schedule).ToList());
+                CodeSchedules.Add(Store.Root, schedule);
                 RenderSchedules(); Say("Scheduled “" + schedule.Name + "” · next " + schedule.Next(DateTimeOffset.Now).ToString("g") + ".");
             }
             catch (Exception e) { Fail(e); }

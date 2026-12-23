@@ -455,8 +455,7 @@ final class AppModel: ObservableObject {
         for schedule in chosen {
             // A due schedule starts a background run, through the same path as Run in the background.
             scheduleStatus = "Starting the schedule \(schedule.name)"
-            await Schedules.run(schedule, home: home, program: masonProgram)
-            let outcome = Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "started"
+            guard let outcome = await Schedules.run(schedule, home: home, program: masonProgram, whenDue: name == nil).outcome else { continue }  // mason --run-due has this one
             notify("Scheduled: \(schedule.name)", outcome)
         }
         refreshBackground()
@@ -470,7 +469,9 @@ final class AppModel: ObservableObject {
         let home = store.folder.deletingLastPathComponent()
         if arguments.lowercased().hasPrefix("run ") {
             let name = arguments.dropFirst(4).trimmingCharacters(in: .whitespaces)
-            guard Schedules.load(home: home).contains(where: { $0.name.lowercased() == name.lowercased() }) else { notice = "No schedule named \(name)."; return }
+            do {
+                guard try Schedules.read(home: home).contains(where: { $0.name.lowercased() == name.lowercased() }) else { notice = "No schedule named \(name)."; return }
+            } catch { notice = describe(error); return }
             notice = "Starting \(name) now as a background run. Its session appears in the sidebar, and Settings, Project lists it under Background."
             Task { await runDueSchedules(only: name) }
             return

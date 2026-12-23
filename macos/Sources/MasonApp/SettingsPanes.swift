@@ -497,19 +497,25 @@ struct McpSection: View {
 struct SchedulesPane: View {
     @EnvironmentObject var model: AppModel
     @State private var schedules: [Schedule] = []
+    /// Those whose project folder is gone.
+    @State private var gone: Set<UUID> = []
+    /// What to show when the list can't be read.
+    @State private var unreadable: String?
     @State private var newSchedule = ""
 
     var body: some View {
         Form {
             Section {
-                if schedules.isEmpty { Text("No schedules. Add one below; it will work in the current project with the model that is running now.").foregroundStyle(.secondary) }
+                if let unreadable { Text(unreadable).foregroundStyle(.secondary).help(DataHome.url.path) }
+                else if schedules.isEmpty { Text("No schedules. Add one below; it will work in the current project with the model that is running now.").foregroundStyle(.secondary) }
                 ForEach(schedules) { schedule in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(schedule.name).fontWeight(.medium)
                             Text("\(schedule.summary)  ·  \(schedule.auto ? "Auto" : "Plan")  ·  \(URL(fileURLWithPath: schedule.workspace).lastPathComponent)").font(.caption).foregroundStyle(.secondary)
                             Text(schedule.prompt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            if !schedule.lastOutcome.isEmpty { Text("Last run: \(schedule.lastOutcome)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                            if gone.contains(schedule.id) { Text(Schedules.folderGone + ": " + schedule.workspace).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                            else if !schedule.lastOutcome.isEmpty { Text("Last run: \(schedule.lastOutcome)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         }
                         Spacer()
                         Button("Run Now") { model.scheduleCommand("run " + schedule.name) }
@@ -532,7 +538,11 @@ struct SchedulesPane: View {
         .onAppear(perform: load)
     }
 
-    func load() { schedules = Schedules.load(home: DataHome.url) }
+    func load() {
+        do { schedules = try Schedules.read(home: DataHome.url); unreadable = nil }
+        catch { schedules = []; unreadable = model.describe(error) }
+        gone = Set(schedules.filter { !Schedules.folderThere($0) }.map(\.id))
+    }
 
     /// Runs a /schedule command quietly; problems are shown, successes show in the list.
     func run(_ arguments: String) {

@@ -1810,7 +1810,7 @@ final class ScheduleTests: XCTestCase {
 
         // It starts as a background run through the same path as /bg; the worker runs here with a scripted model.
         var launched: [BackgroundTask] = []
-        let id = await Schedules.run(due[0], home: home, program: "/bin/sh", launch: { launched.append($0) })
+        let id = await Schedules.run(due[0], home: home, program: "/bin/sh", launch: { launched.append($0) }).task
         XCTAssertEqual(launched.map(\.id), [try XCTUnwrap(id)])
         XCTAssertEqual(launched[0].schedule, "report")
         XCTAssertEqual(launched[0].mode, .readOnly, "the schedule's permission")
@@ -1834,8 +1834,8 @@ final class ScheduleTests: XCTestCase {
         var gone = after
         gone.workspace = base.appendingPathComponent("missing").path
         let none = await Schedules.run(gone, home: home, program: "/bin/sh", launch: { _ in XCTFail("nothing starts") })
-        XCTAssertNil(none)
-        XCTAssertFalse(Schedules.load(home: home)[0].lastOutcome.hasPrefix("Started"))
+        XCTAssertNil(none.task)
+        XCTAssertEqual(Schedules.load(home: home)[0].lastOutcome, "Project folder not found")
     }
 }
 

@@ -47,6 +47,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
 }
 if(args.Length==2 && args[0]=="--sanitized-export-checks"){int count=0;SanitizedExportChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" sanitized export checks passed.");return;}
 if(args.Length==2 && args[0]=="--open-sessions-checks"){int count=0;OpenSessionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" open-session checks passed.");return;}
+if(args.Length==2 && args[0]=="--schedule-checks"){int count=0;ScheduleChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" schedule checks passed.");return;}
 if(args.Length==2 && args[0]=="--damaged-file-checks"){int count=0;DamagedFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" damaged-file checks passed.");return;}
 if(args.Length==2 && args[0]=="--large-session-checks"){int count=0;await LargeSessionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" large-session checks passed.");return;}
 if(args.Length==2 && args[0]=="--request-places-checks"){int count=0;await RequestPlacesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" request-place checks passed.");return;}
@@ -553,6 +554,7 @@ try
     await RequestPlacesChecks.Run(root, Check);
     OpenSessionsChecks.Run(root, Check);
     DamagedFileChecks.Run(root, Check);
+    ScheduleChecks.Run(root, Check);
     await LargeSessionChecks.Run(root, Check);
     await QuestionLineChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);

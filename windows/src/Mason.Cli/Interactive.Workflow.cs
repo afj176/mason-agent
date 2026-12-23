@@ -149,7 +149,7 @@ internal sealed partial class Interactive
         if (rest.StartsWith("run ", StringComparison.OrdinalIgnoreCase))
         {
             var name = rest[4..].Trim();
-            var found = CodeSchedules.Load(host).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No schedule named " + name + ". /schedule lists them.");
+            var found = CodeSchedules.Read(host).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No schedule named " + name + ". /schedule lists them.");
             Term.Line(Term.Paint(Term.Dim, "  Starting " + found.Name + " now as a background run…"));
             var outcome = CodeSchedules.Start(host, found, OwnProgram, BindSchedule(host));
             Term.Line("  " + outcome.Outcome + Term.Paint(Term.Dim, outcome.Task is { } ? "  ·  /bg lists it" : ""));
@@ -177,7 +177,9 @@ internal sealed partial class Interactive
     {
         var home = Path.GetFullPath(DataHome());
         CodeTrust.FirstStart(home);
-        var started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now);
+        IReadOnlyList<(string Name, string Outcome)> started;
+        try { started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now); }
+        catch (IOException e) { Console.Error.WriteLine(e.Message); return 1; }
         if (started.Count == 0) Console.WriteLine("No schedule is due.");
         foreach (var (name, outcome) in started) Console.WriteLine(name + ": " + outcome);
         return started.Any(s => s.Outcome != "started") ? 2 : 0;

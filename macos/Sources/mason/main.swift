@@ -140,13 +140,13 @@ final class CLI: ModelSelection {
                 // For a system timer (launchd, cron): run whatever is due, say what happened, and leave.
                 // Each due schedule starts as a background run, which keeps going after this command returns.
                 let home = DataHome.url
-                let due = Schedules.due(Schedules.load(home: home))
-                if due.isEmpty { print("No schedule is due.") }
-                for schedule in due {
-                    print("Starting \(schedule.name) in \(schedule.workspace)…")
-                    await Schedules.run(schedule, home: home, program: ScriptOperations.ownProgram)
-                    print("  " + (Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "started"))
+                var any = false
+                for schedule in Schedules.due(try Schedules.read(home: home)) {
+                    guard let outcome = await Schedules.run(schedule, home: home, program: ScriptOperations.ownProgram, whenDue: true).outcome else { continue }  // the app has this one
+                    print("\(schedule.name) in \(schedule.workspace): \(outcome)")
+                    any = true
                 }
+                if !any { print("No schedule is due.") }
                 return 0
             }
             guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
@@ -1124,9 +1124,9 @@ final class CLI: ModelSelection {
         case "/schedule", "/schedules":
             if rest.lowercased().hasPrefix("run ") {
                 let name = rest.dropFirst(4).trimmingCharacters(in: .whitespaces)
-                guard let found = Schedules.load(home: home).first(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No schedule named \(name). /schedule lists them.") }
-                await Schedules.run(found, home: home, program: ScriptOperations.ownProgram)
-                Term.line("  " + (Schedules.load(home: home).first { $0.id == found.id }?.lastOutcome ?? "started") + Term.paint(Term.dim, "  ·  /bg follows it"))
+                guard let found = try Schedules.read(home: home).first(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No schedule named \(name). /schedule lists them.") }
+                let (task, outcome) = await Schedules.run(found, home: home, program: ScriptOperations.ownProgram)
+                Term.line("  " + (outcome ?? "") + (task == nil ? "" : Term.paint(Term.dim, "  ·  /bg follows it")))
             } else {
                 for line in try Schedules.command(rest, home: home, workspace: workspace.root.path, endpoint: endpoint).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             }

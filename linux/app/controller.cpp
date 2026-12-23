@@ -1803,7 +1803,12 @@ void Controller::schedule_command(const std::string& arguments) {
     if (starts_with(to_lower(arguments), "run ")) {
         const std::string name = trim(arguments.substr(4));
         bool known = false;
-        for (const Schedule& item : schedules::load(store_->home())) known = known || to_lower(item.name) == to_lower(name);
+        try {
+            for (const Schedule& item : schedules::read_list(store_->home())) known = known || to_lower(item.name) == to_lower(name);
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+            return;
+        }
         if (!known) { notice.emit("No schedule named " + name + "."); return; }
         notice.emit("Running " + name + " now, unattended. Its session appears in the sidebar when it finishes.");
         run_due_schedules(name);
@@ -1835,12 +1840,13 @@ void Controller::run_due_schedules(const std::string& only) {
     const CancelToken cancel = schedule_cancel_;
     const auto alive = alive_;
     const std::string program = mason_program();
-    schedule_thread_ = std::thread([this, chosen, cancel, alive, program] {
+    schedule_thread_ = std::thread([this, chosen, cancel, alive, program, when_due = only.empty()] {
         for (const Schedule& schedule : chosen) {
             if (is_cancelled(cancel)) break;
             // A due schedule starts a background run, the same way Run in the background does.
-            const std::string outcome = schedules::start(schedule, store_->home(), program);
+            const std::string outcome = schedules::start(schedule, store_->home(), program, when_due);
             if (!*alive) return;
+            if (outcome.empty()) continue;  // mason --run-due has this one
             const std::string name = schedule.name;
             post([this, name, outcome] {
                 relist();
