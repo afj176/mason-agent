@@ -74,6 +74,9 @@ void set_pose(PoseView& view, const std::string& name, int height, const std::st
 Gtk::Image* app_icon(int size);
 /// Removes every child of a box.
 void clear(Gtk::Box& box);
+/// Shows what is typed in a message box. When text came back to the one in view, in front of what was typed there since,
+/// the cursor stays where it was in that; another one opens with the cursor at its end.
+void show_typed(Gtk::TextView& field, const std::string& text, bool same_box);
 /// A notice with a pose beside it: pose::attention when the environment needs the user, pose::failed when something broke.
 Gtk::Widget* problem_notice(const std::string& name, const std::string& title, const std::string& detail);
 /// The line that says who is speaking: "You", or the app icon and "Mason Agent".

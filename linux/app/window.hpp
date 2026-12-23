@@ -139,6 +139,10 @@ private:
     Gtk::ScrolledWindow transcript_scroll_;
     Gtk::Box attachments_{Gtk::Orientation::HORIZONTAL, 6};
     Gtk::TextView draft_;
+    /// Whose box draft_ shows: what is typed there goes in the controller's `drafts` under this name.
+    std::string box_shown_;
+    bool showing_draft_ = false;
+    void show_draft();
     Gtk::Button attach_{"Attach…"}, send_{"Send"}, stop_{"Stop"};
     /// Output limit and pinned reference for the selected chat.
     Gtk::MenuButton options_;
@@ -164,7 +168,7 @@ private:
     /// (docs/design/small-model-harness.md §7), above the message box as in a session.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8}, gate_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_, gate_text_;
-    Gtk::Button gate_load_, gate_models_{"Open Models"};
+    Gtk::Button held_cancel_{"Cancel"}, gate_load_, gate_models_{"Open Models"};
     models_view::SendGate gate_;
     void refresh_gate();
     /// The answer being written (docs/design/live-runs.md): the message sent and the live items, after the saved
@@ -260,6 +264,7 @@ private:
     /// While a model loads: `Your message will send when the model is ready.` and Cancel, over the request box.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_;
+    Gtk::Button held_cancel_{"Cancel"};
     /// No model to answer (docs/design/small-model-harness.md §7): `No model is running.` with `Load <model>` and
     /// Open Models, or `Choose a model to start.` with Open Models, in the same box; Send is off meanwhile.
     Gtk::Box gate_row_{Gtk::Orientation::HORIZONTAL, 8};
@@ -385,6 +390,13 @@ private:
     Gtk::ScrolledWindow transcript_scroll_;
     Gtk::Box approval_slot_{Gtk::Orientation::VERTICAL, 0};
     Gtk::TextView draft_;
+    /// Whose box draft_ shows: what is typed there goes in the controller's `drafts` under this name.
+    std::string box_shown_;
+    bool showing_draft_ = false;
+    /// Puts the text of the session in view in draft_ when it is not there yet.
+    void show_draft();
+    /// Empties a session's box when its message has gone.
+    void clear_draft(const std::string& box);
     // ---- Access and Tools (access_tools.cpp): the request box's two chips, and the Add tools dialog ----
     /// The access chip (docs/design/access.md): pencil, the level's name, chevron. Its menu: WHAT MASON MAY DO with the
     /// five levels, then Internet, "Review changes when done", "Also commit after each run" and More access settings….

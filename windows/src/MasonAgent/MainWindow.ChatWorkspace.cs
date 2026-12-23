@@ -55,6 +55,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(message, "Chat message"); ComposerBox(message);
         var attachmentRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var attachmentHint = Text("", 12); attachmentHint.Opacity = .7;
+        var cancelEdit = new HyperlinkButton { Content = "Cancel edit", FontSize = 11, Padding = new Thickness(4, 0, 4, 0), MinHeight = 0, Visibility = Visibility.Collapsed };
         var state = Text("Messages and conversation history stay on this computer.", 12); state.IsTextSelectionEnabled = true;
         var transcript = new StackPanel { Spacing = 18, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(24, 20, 24, 18) };
         var transcriptScroll = new ScrollViewer { Content = transcript, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -71,7 +72,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Preview view");
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
-        Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
+        string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
         // The reply block Preview draws now; a block says "Showing in Preview" only while the panel is open on it.
         string? previewDrawn = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
@@ -134,8 +135,8 @@ public sealed partial class MainWindow
             using var cancellation = new CancellationTokenSource(); usageCancellation = cancellation;
             try
             {
-                var input = ChatRequests.UserContent(Typed(message), selected.DraftAttachments);
-                int? before = editing.HasValue ? selected.Turns.FindIndex(t => t.Id == editing) : null;
+                var input = ChatRequests.UserContent(Typed(message), selected.BoxAttachments);
+                int? before = selected.Edit is { } edit ? selected.Turns.FindIndex(t => t.Id == edit.Turn) : null;
                 var request = ChatRequests.BuildRaw(selected, input, before);
                 if (!ChatCompactor.FitsWire(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
                 using var client = new LocalAiClient();
@@ -351,14 +352,15 @@ public sealed partial class MainWindow
         void RenderDraft()
         {
             attachmentRow.Children.Clear();
-            foreach (var file in conversation.DraftAttachments.ToArray())
+            foreach (var file in conversation.BoxAttachments.ToArray())
             {
-                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.DraftAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy;
+                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.BoxAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy;
                 attachmentRow.Children.Add(ChatSurface(Row(Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))), remove), new Thickness(3)));
             }
-            attachmentRow.Visibility = conversation.DraftAttachments.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            int sendable = conversation.DraftAttachments.Count(a => a.Sendable), previewOnly = conversation.DraftAttachments.Count - sendable;
-            attachmentHint.Text = editing.HasValue ? "Editing your last message · sending replaces its answer" : sendable + previewOnly == 0 ? "" : $"{sendable} text attachment(s) included with your next message" + (previewOnly > 0 ? $" · {previewOnly} preview only" : "");
+            attachmentRow.Visibility = conversation.BoxAttachments.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            int sendable = conversation.BoxAttachments.Count(a => a.Sendable), previewOnly = conversation.BoxAttachments.Count - sendable;
+            cancelEdit.Visibility = conversation.Edit != null && !busy ? Visibility.Visible : Visibility.Collapsed;
+            attachmentHint.Text = conversation.Edit != null ? "Editing your last message · sending replaces its answer" + (conversation.Draft.Trim().Length > 0 || conversation.DraftAttachments.Count > 0 ? " · what you were writing comes back after it" : "") : sendable + previewOnly == 0 ? "" : $"{sendable} text attachment(s) included with your next message" + (previewOnly > 0 ? $" · {previewOnly} preview only" : "");
             QueueContextUsage();
         }
         // thread-first.md §1: a chat reads like a session thread. Your message is a right-aligned bubble; the reply is
@@ -400,7 +402,7 @@ public sealed partial class MainWindow
             {
                 var edit = Button("Edit", (_, _) =>
                 {
-                    if (busy) return; editing = turn.Id; conversation.DraftAttachments = turn.Attachments.ToList(); message.Text = turn.Text; RenderDraft(); message.Focus(FocusState.Programmatic);
+                    if (busy) return; if (conversation.Edit?.Turn != turn.Id) conversation.Edit = new(turn); ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length;
                 });
                 actions.Children.Add(edit); lastActions.Add(edit);
             }
@@ -434,7 +436,7 @@ public sealed partial class MainWindow
             transcript.Children.Clear(); welcomeHost = null; turnActions.Clear(); lastActions.Clear();
             if (conversation.Turns.Count == 0)
             {
-                var welcome = ChatWelcome(prompt => { message.Text = prompt; message.Focus(FocusState.Programmatic); message.SelectionStart = prompt.Length; });
+                var welcome = ChatWelcome(message);
                 FitWelcome(welcome, transcriptScroll.ActualHeight - 40); welcomeHost = welcome;
                 transcript.Children.Add(welcome); welcomeArt.Visibility = Visibility.Collapsed; return;
             }
@@ -479,9 +481,9 @@ public sealed partial class MainWindow
         };
         void Select(ChatConversation selected)
         {
-            Sync(); conversation = selected; saved.Selected = selected.Id; editing = null; loading = true;
+            Sync(); conversation = selected; saved.Selected = selected.Id; loading = true;
             state.Text = "Ready · draft context is counted by the selected local server; generation starts when you choose Send.";
-            title.Text = conversation.Title; message.Text = conversation.Draft; system.Text = conversation.SystemPrompt; LoadSettings(); loading = false;
+            title.Text = conversation.Title; message.Text = conversation.Box; system.Text = conversation.SystemPrompt; LoadSettings(); loading = false;
             refreshNativeChatProfiles(); RenderTranscript(); RenderDraft(); RefreshArtifacts(); History(); Save();
         }
         void New()
@@ -497,7 +499,8 @@ public sealed partial class MainWindow
         libraryToggle.Visibility = Visibility.Collapsed;
         history.SelectionChanged += (_, _) => { if (!refreshingHistory && !busy && history.SelectedItem is ChatHistoryItem item) Select(item.Conversation); };
         historySearch.TextChanged += (_, _) => History();
-        message.TextChanged += (_, _) => { if (!loading) { conversation.Draft = Typed(message); BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
+        // While a message is on its way the box is closed, and the chat keeps what was in it until the answer starts.
+        message.TextChanged += (_, _) => { if (!loading && !busy) { conversation.Box = Typed(message); BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
         newChat = Button("New chat", (_, _) => New(), true); newChat.HorizontalAlignment = HorizontalAlignment.Stretch;
         newChat.Content = Row(new FontIcon { Glyph = "\uE710", FontSize = 12 }, new TextBlock { Text = "New chat" });
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(newChat, "New chat");
@@ -620,10 +623,10 @@ public sealed partial class MainWindow
             if (busy) return;
             try
             {
-                if (conversation.DraftAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
+                if (conversation.BoxAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
                 var picker = new FileOpenPicker(AppWindow.Id); foreach (var ext in new[] { ".md", ".txt", ".csv", ".tsv", ".json", ".html", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".cs", ".py", ".js", ".ts", ".sql", ".xml", ".log" }) picker.FileTypeFilter.Add(ext);
                 var file = await picker.PickSingleFileAsync(); if (file == null) return;
-                var attachment = await Task.Run(() => library.Import(file.Path)); conversation.DraftAttachments.Add(attachment);
+                var attachment = await Task.Run(() => library.Import(file.Path)); conversation.BoxAttachments.Add(attachment);
                 RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); Save();
             }
             catch (Exception error) { state.Text = "Attachment: " + error.Message; }
@@ -637,13 +640,19 @@ public sealed partial class MainWindow
             foreach (var action in turnActions) action.IsEnabled = enabled;
             ServerControls();
         }
-        async Task Send(string? retryInput = null, int? replaceAt = null)
+        // The box shows the message being edited, or the one being written.
+        void ShowBox() { if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
+        cancelEdit.Click += (_, _) => CancelEdit();
+        void CancelEdit() { if (busy || conversation.Edit == null) return; conversation.Edit = null; ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length; }
+        // Sends what is in the box, or an earlier message again (Retry). What is being typed then stays in the box.
+        async Task Send(ChatTurn? again = null)
         {
             if (busy || aiOperation != null) { state.Text = "Finish or cancel the active AI request first."; return; }
             if (CurrentModel() is not AiEndpointProfile profile) { ProfileState(); return; }
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showChatGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            var input = (retryInput ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
-            var attached = conversation.DraftAttachments.ToList(); int before = replaceAt ?? (editing.HasValue ? conversation.Turns.FindIndex(t => t.Id == editing) : conversation.Turns.Count);
+            var input = (again?.Text ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
+            var attached = (again?.Attachments ?? conversation.BoxAttachments).ToList();
+            var replaced = again?.Id ?? conversation.Edit?.Turn; int before = conversation.Turns.FindIndex(t => t.Id == replaced); if (before < 0) before = conversation.Turns.Count;
             AiMessage[] request; string content, key;
             try
             {
@@ -671,7 +680,7 @@ public sealed partial class MainWindow
             if (welcomeHost != null) { transcript.Children.Clear(); welcomeHost = null; }
             liveView.Update(live.Snapshot());
             AppendMessages(transcript, sent, liveView.Panel); followTail = true;
-            message.Text = ""; editing = null;
+            if (again == null) message.Text = "";
             var clock = System.Diagnostics.Stopwatch.StartNew();
             long shownVersion = -1, lastClock = 0, lastPhrase = 0;
             // About 30 frames a second: rows update in place when the turn moved, clocks four times a second, the one
@@ -691,8 +700,7 @@ public sealed partial class MainWindow
             void Unsent(string reason)
             {
                 frame.Stop(); transcript.Children.Remove(sent); transcript.Children.Remove(liveView.Panel);
-                if (message.Text.Length == 0) message.Text = input;
-                state.Text = reason; aiOperation = null; Enabled(true); QueueContextUsage();
+                state.Text = reason; aiOperation = null; Enabled(true); ShowBox(); QueueContextUsage();
             }
             try
             {
@@ -720,11 +728,14 @@ public sealed partial class MainWindow
             var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = plan.Summary };
             conversation.Turns.Add(user); conversation.Turns.Add(answer); conversation.Updated = DateTimeOffset.UtcNow;
             if (conversation.Title == "New conversation") conversation.Title = ChatConversation.TitleFrom(input);
-            title.Text = conversation.Title; conversation.Draft = ""; conversation.DraftAttachments.Clear();
+            title.Text = conversation.Title;
+            // The answer starts: what was sent leaves the box, and what was being written meanwhile is back in it.
+            if (again == null) { if (conversation.Edit != null) conversation.Edit = null; else { conversation.Draft = ""; conversation.DraftAttachments.Clear(); } }
+            else if (conversation.Edit is { } edit && !conversation.Turns.Any(t => t.Id == edit.Turn)) edit.Turn = user.Id; // Retry sent its message again
             chatStreaming = answer; chatLiveView = liveView;
             // Editing or retrying an earlier message replaces the turns after it: the one rebuild happens before any token.
-            if (replacing) { RenderTranscript(); followTail = true; }
-            RenderDraft(); History(); Save();
+            if (replacing) { RenderTranscript(); sent = (FrameworkElement)transcript.Children[transcript.Children.IndexOf(liveView.Panel) - 1]; followTail = true; }
+            ShowBox(); History(); Save();
             // Text from every round is kept: a preamble before a tool call stays in the answer, and each tool row sits where it ran.
             var text = new StringBuilder(); var reasoning = new StringBuilder(); var starts = new Queue<int>(); var steps = new List<ChatToolStep>();
             double? firstText = null; // seconds from Send to the first streamed answer text, measured here rather than by the server
@@ -773,9 +784,10 @@ public sealed partial class MainWindow
         async Task Retry()
         {
             if (busy) return; int index = conversation.Turns.FindLastIndex(t => t.Role == "user"); if (index < 0) return;
-            var turn = conversation.Turns[index]; conversation.DraftAttachments = turn.Attachments.ToList(); await Send(turn.Text, index);
+            await Send(conversation.Turns[index]);
         }
         OnEnter(message, (_, shift) => shift ? null : Send());
+        message.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape && !busy && conversation.Edit != null) { e.Handled = true; CancelEdit(); } };
         // Growing content (streaming, final Markdown) moves the end away without the reader scrolling.
         // Only an upward scroll stops following; reaching the end resumes it.
         double lastOffset = 0;
@@ -862,9 +874,10 @@ public sealed partial class MainWindow
             }));
         }
         attachmentHint.Style = Token("MasonCaptionTertiary"); attachmentHint.FontSize = 11;
-        attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => attachmentHint.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
+        var hintRow = Row(attachmentHint, cancelEdit);
+        attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => hintRow.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
-        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
+        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(hintRow); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
         // The model in use is shared: when it changes, this page follows.
         Guid? asked = null;
         ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state); compose.Children.Add(unreadChats);
@@ -873,8 +886,8 @@ public sealed partial class MainWindow
         void Menu(string text, RoutedEventHandler action) { var item = new MenuFlyoutItem { Text = text }; item.Click += action; menu.Items.Add(item); }
         Menu("Rename conversation", async (_, _) =>
         {
-            if (busy || dialogOpen) return; var input = new TextBox { Text = conversation.Title, MaxLength = 100 }; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, "Conversation title"); dialogOpen = true;
-            try { if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Rename conversation", Content = input, PrimaryButtonText = "Save", CloseButtonText = "Cancel" }.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text)) { conversation.Title = input.Text.Trim(); title.Text = conversation.Title; History(); Save(); } } finally { dialogOpen = false; }
+            if (busy || dialogOpen) return; var input = new TextBox { Text = conversation.Title, MaxLength = 100 }; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, "Conversation title");
+            await Form("Rename conversation", input, "Save", () => { conversation.Title = NameIn(input); title.Text = conversation.Title; History(); Save(); });
         });
         Menu("Export conversation as Markdown", async (_, _) =>
         {

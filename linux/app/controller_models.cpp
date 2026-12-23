@@ -419,8 +419,10 @@ void Controller::load_chosen() {
 }
 
 void Controller::cancel_load() {
-    held_message.clear();
     waiting_load_.reset();
+    next_load_ = nullptr;
+    // What waited for the model is back where it was typed at once.
+    if (!starting_path.empty()) held.give_back(drafts);
     if (load_task_.busy()) load_task_.cancel->store(true);
     changed.emit();
 }
@@ -431,14 +433,7 @@ void Controller::model_ready_now() {
         const std::string kept = runtime_path;
         std::thread([kept] { llama::prune_older(kept); }).detach();
     }
-    if (!held_message.empty()) {
-        const std::string text = held_message;
-        const bool chat = held_in_chat_;
-        held_message.clear();
-        held_in_chat_ = false;
-        if (chat) send_chat(text);
-        else send(text);
-    }
+    send_held();
 }
 
 }  // namespace mason::app

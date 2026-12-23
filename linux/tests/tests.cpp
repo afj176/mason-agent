@@ -10500,6 +10500,8 @@ static void test_small_model_harness() {
 #include "damaged_file_tests.inc"
 #include "schedule_tests.inc"
 #include "computer_focus_tests.inc"
+#include "undo_commit_tests.inc"
+#include "message_box_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10544,6 +10546,8 @@ int main(int argc, char** argv) {
         {"changes during a run", test_changes_during_a_run},
         {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
+        {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records},
+        {"message boxes", test_message_boxes},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

@@ -327,21 +327,18 @@ public sealed partial class MainWindow
         }
         var startTerminal = Button("Start workspace terminal", async (_, _) =>
         {
-            if (dialogOpen) return;
-            dialogOpen = true;
-            try
+            if (session.Mode != "build" || session.Permission < CodePermission.Auto) { message.Text = "Select Auto in Build to start a workspace terminal."; return; }
+            var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
+            var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
+            await Form("Start a terminal", Stack(executable, args), "Start", () =>
             {
-                if (session.Mode != "build" || session.Permission < CodePermission.Auto) throw new InvalidOperationException("Select Auto in Build to start a workspace terminal.");
-                var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
-                var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
-                var dialog = new ContentDialog { Title = "Start a terminal", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Content = Stack(executable, args), PrimaryButtonText = "Start", CloseButtonText = "Cancel" };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-                var command = new TerminalLaunch(executable.Text.Trim(), System.Text.Json.JsonSerializer.Deserialize<string[]>(args.Text) ?? [], ".");
+                string[] given;
+                try { given = System.Text.Json.JsonSerializer.Deserialize<string[]>(args.Text) ?? []; }
+                catch (System.Text.Json.JsonException) { throw new ArgumentException("Write the arguments as a list, for example [\"/D\",\"/Q\"]."); }
+                var command = new TerminalLaunch(executable.Text.Trim(), given, ".");
                 tasks.Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), session.Workspace, "Terminal · " + command.Executable, "", "terminal", CodePermission.Auto, terminal: command);
                 RefreshTerminals();
-            }
-            catch (Exception e) { message.Text = e.Message; }
-            finally { dialogOpen = false; }
+            });
         });
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => { Refresh(); RefreshTerminals(); };

@@ -179,6 +179,11 @@ void ChatStore::reload() {
     conversations_ = std::move(found);
 }
 
+std::vector<ChatConversation> ChatStore::all() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    return conversations_;
+}
+
 ChatConversation ChatStore::create() {
     ChatConversation conversation;
     save(conversation);

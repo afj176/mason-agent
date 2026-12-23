@@ -46,12 +46,26 @@ public sealed class ChatConversation
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public string Draft { get; set; } = "";
     public List<ChatAttachment> DraftAttachments { get; set; } = [];
+    /// <summary>The message being edited. The one that was being written waits in Draft and DraftAttachments, and is back in the
+    /// box once the edit is sent or given up (docs/design/review-fixes.md §25).</summary>
+    [JsonIgnore] public ChatEdit? Edit { get; set; }
+    /// <summary>What the message box holds: the edit, or the message being written.</summary>
+    [JsonIgnore] public string Box { get => Edit?.Text ?? Draft; set { if (Edit != null) Edit.Text = value; else Draft = value; } }
+    [JsonIgnore] public List<ChatAttachment> BoxAttachments => Edit?.Attachments ?? DraftAttachments;
     public List<ChatTurn> Turns { get; set; } = [];
     /// <summary>Which tools this conversation offers: Web and Skills start on, MCP off.</summary>
     public ChatToolSwitches Tools { get; set; } = new();
     public override string ToString() => Title;
     /// <summary>The name a chat gets from its first message: one line, at most 54 characters.</summary>
     public static string TitleFrom(string message) { var line = message.ReplaceLineEndings(" "); return line.Length > 54 ? line[..54] + "…" : line; }
+}
+
+/// <summary>An earlier message in the box to change and send again. The message itself stays as it is until then.</summary>
+public sealed class ChatEdit(ChatTurn turn)
+{
+    public Guid Turn { get; set; } = turn.Id;
+    public string Text { get; set; } = turn.Text;
+    public List<ChatAttachment> Attachments { get; } = turn.Attachments.ToList();
 }
 
 /// <summary>Stop sequences: as many as a request may carry, and none longer than it allows. Checked where they are typed and
@@ -252,7 +266,7 @@ public sealed class ChatLibrary : IDisposable
                 if (synced.GetValueOrDefault(theirs.Id) != Snapshot(theirs))
                 {
                     if (!write) MarkInterrupted([theirs]);
-                    foreach (var property in typeof(ChatConversation).GetProperties().Where(p => p.CanWrite)) property.SetValue(held, property.GetValue(theirs));
+                    foreach (var property in typeof(ChatConversation).GetProperties().Where(p => p.CanWrite && !p.IsDefined(typeof(JsonIgnoreAttribute), false))) property.SetValue(held, property.GetValue(theirs));
                 }
                 merged.Add(held);
             }

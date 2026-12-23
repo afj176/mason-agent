@@ -40,9 +40,13 @@ public sealed partial class MainWindow
         readonly StackPanel content = new() { Spacing = 9 };
         readonly TextBlock count = new() { Style = Token("MasonCaptionStrong"), VerticalAlignment = VerticalAlignment.Center };
         readonly Border countBadge;
+        // The box for a new note and those of notes being changed stay while the list around them is drawn again, so what is
+        // typed in them stays too, also while the tray is closed (docs/design/review-fixes.md §25). Each project has its own.
         TextBox? input;
-        string about = "";
-        Guid? editing;
+        string about = "", shownRoot = "";
+        readonly Dictionary<string, (TextBox Input, string About)> unfinished = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<Guid, TextBox> editing = [];
+        FrameworkElement? undoBar;
         bool confirmClear;
         (string Message, ProjectNote[] Notes)? undo;
         string error = "";
@@ -76,9 +80,9 @@ public sealed partial class MainWindow
             Tray.Child = content;
             Tray.Visibility = Visibility.Collapsed;
             Tray.ActualThemeChanged += (_, _) => { if (IsOpen) Render(); };
-            Tray.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape && editing == null) { e.Handled = true; Close(); } };
+            Tray.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape) { e.Handled = true; Close(); } };
             AutomationProperties.SetName(Tray, "Notes");
-            undoTimer.Tick += (_, _) => { undoTimer.Stop(); undo = null; Render(); };
+            undoTimer.Tick += (_, _) => { undoTimer.Stop(); undo = null; if (undoBar != null) content.Children.Remove(undoBar); };
             RefreshCount();
         }
 
@@ -99,11 +103,11 @@ public sealed partial class MainWindow
         public void Open(string? prefill = null)
         {
             if (Place() == null) return;
-            confirmClear = false; editing = null; error = "";
+            confirmClear = false; error = "";
             bool wasOpen = IsOpen;
             Tray.Visibility = Visibility.Visible;
             Render();
-            if (prefill != null && input != null) { input.Text = prefill; input.SelectionStart = prefill.Length; }
+            if (prefill != null) Fill(prefill);
             input?.Focus(FocusState.Programmatic);
             if (!wasOpen) Fluent.Appear(Tray, 18);
             RefreshCount(); Changed?.Invoke();
@@ -112,7 +116,7 @@ public sealed partial class MainWindow
         public void Close()
         {
             if (!IsOpen) return;
-            Tray.Visibility = Visibility.Collapsed; confirmClear = false; editing = null;
+            Tray.Visibility = Visibility.Collapsed; confirmClear = false;
             RefreshCount(); Changed?.Invoke();
         }
 
@@ -140,10 +144,40 @@ public sealed partial class MainWindow
             undo = (message, notes); undoTimer.Stop(); undoTimer.Start();
         }
 
+        // A suggested note goes into the box; what is typed there follows it.
+        static readonly string[] Examples = ["We use pnpm, not npm", "Tests live in tests/", "Keep the public API stable"];
+        void Fill(string note)
+        {
+            if (input is not { } box) return;
+            string typed = box.Text.Trim(); if (Examples.Contains(typed) || typed == note) typed = "";
+            box.Text = typed.Length == 0 ? note : note + " " + typed;
+            box.Focus(FocusState.Programmatic); box.SelectionStart = note.Length;
+        }
+
+        // A box goes from the old list to the new one. Its Tag is the panel it is in: Parent says nothing once that is off the page.
+        static void Move(TextBox box, Panel to)
+        {
+            (box.Tag as Panel)?.Children.Remove(box);
+            box.Tag = to; to.Children.Add(box);
+        }
+
         public void Render()
         {
-            content.Children.Clear();
+            var typing = editing.Values.Append(input).FirstOrDefault(b => b != null && b.FocusState != FocusState.Unfocused);
+            var caret = typing == null ? (0, 0) : (typing.SelectionStart, typing.SelectionLength);
+            Draw();
+            if (typing?.Focus(FocusState.Programmatic) == true) typing.Select(caret.Item1, caret.Item2);
+        }
+
+        void Draw()
+        {
+            content.Children.Clear(); undoBar = null;
             if (Place() is not { } at) return;
+            if (shownRoot != at.Scope.Root)
+            {
+                if (input != null) unfinished[shownRoot] = (input, about);
+                (input, about) = unfinished.TryGetValue(at.Scope.Root, out var mine) ? mine : (null, ""); shownRoot = at.Scope.Root;
+            }
             ProjectNote[] notes;
             try { notes = Notes(at); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
@@ -157,18 +191,19 @@ public sealed partial class MainWindow
 
             // Add a note: the words, optionally the file it is about, and Add.
             bool full = notes.Length >= CodeNotes.Limit;
-            input = new TextBox
+            if (input == null)
             {
-                PlaceholderText = full ? $"{CodeNotes.Limit} of {CodeNotes.Limit}. Remove one to add another." : "Something Mason should always know about this project",
-                MaxLength = CodeNotes.TextLimit, IsEnabled = !full, VerticalAlignment = VerticalAlignment.Center
-            };
-            AutomationProperties.SetName(input, "New note");
+                input = new TextBox { MaxLength = CodeNotes.TextLimit, VerticalAlignment = VerticalAlignment.Center };
+                AutomationProperties.SetName(input, "New note");
+                input.KeyDown += (_, e) =>
+                {
+                    if (e.Key == VirtualKey.Enter) { e.Handled = true; AddFromInput(); }
+                    else if (e.Key == VirtualKey.Escape) { e.Handled = true; Close(); }
+                };
+            }
+            input.PlaceholderText = full ? $"{CodeNotes.Limit} of {CodeNotes.Limit}. Remove one to add another." : "Something Mason should always know about this project";
+            input.IsEnabled = !full;
             var addButton = Button("Add", (_, _) => AddFromInput(), true); addButton.IsEnabled = !full;
-            input.KeyDown += (_, e) =>
-            {
-                if (e.Key == VirtualKey.Enter) { e.Handled = true; AddFromInput(); }
-                else if (e.Key == VirtualKey.Escape) { e.Handled = true; Close(); }
-            };
             var aboutButton = new Button { Content = about.Length == 0 ? "About a file…" : about + "  ✕", VerticalAlignment = VerticalAlignment.Center, IsEnabled = !full };
             if (about.Length > 0) { aboutButton.FontFamily = new FontFamily("Cascadia Mono, Consolas"); ToolTipService.SetToolTip(aboutButton, "The note stops being sent when this file changes. Click to remove."); }
             aboutButton.Click += (_, _) =>
@@ -185,7 +220,7 @@ public sealed partial class MainWindow
             addRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
             addRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             addRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            addRow.Children.Add(input); Grid.SetColumn(aboutButton, 1); addRow.Children.Add(aboutButton); Grid.SetColumn(addButton, 2); addRow.Children.Add(addButton);
+            Move(input, addRow); Grid.SetColumn(aboutButton, 1); addRow.Children.Add(aboutButton); Grid.SetColumn(addButton, 2); addRow.Children.Add(addButton);
             content.Children.Add(addRow);
             if (error.Length > 0) { var e = Muted(error, 12); e.Foreground = (Brush)Application.Current.Resources["SystemFillColorCriticalBrush"]; content.Children.Add(e); }
 
@@ -204,7 +239,7 @@ public sealed partial class MainWindow
                 link.Click += (_, _) => Act(() => { CodeNotes.Restore(at.Home, at.Scope.Root, offer.Notes); undo = null; undoTimer.Stop(); });
                 var words = Text(offer.Message, 13); words.VerticalAlignment = VerticalAlignment.Center;
                 bar.Child = Row(words, link);
-                content.Children.Add(bar);
+                content.Children.Add(undoBar = bar);
             }
 
             if (confirmClear && notes.Length > 0)
@@ -231,13 +266,13 @@ public sealed partial class MainWindow
                 content.Children.Add(footer);
             }
 
-            void AddFromInput()
-            {
-                if (input == null || string.IsNullOrWhiteSpace(input.Text)) return;
-                var text = input.Text; var source = about;
-                Act(() => { CodeNotes.Add(at.Home, at.Scope, text, source); about = ""; });
-                input?.Focus(FocusState.Programmatic);
-            }
+        }
+
+        void AddFromInput()
+        {
+            if (input is not { } box || string.IsNullOrWhiteSpace(box.Text) || Place() is not { } at) return;
+            Act(() => { CodeNotes.Add(at.Home, at.Scope, box.Text, about); box.Text = about = ""; });
+            box.Focus(FocusState.Programmatic);
         }
 
         FrameworkElement Empty()
@@ -245,10 +280,10 @@ public sealed partial class MainWindow
             var pose = new Image { Source = PoseSource(PosePlanning, 76), Height = 76, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
             AutomationProperties.SetAccessibilityView(pose, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
             var examples = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            foreach (var example in new[] { "We use pnpm, not npm", "Tests live in tests/", "Keep the public API stable" })
+            foreach (var example in Examples)
             {
                 var chip = new HyperlinkButton { Content = example, Padding = new Thickness(8, 1, 8, 2) };
-                chip.Click += (_, _) => { if (input != null) { input.Text = example; input.SelectionStart = example.Length; input.Focus(FocusState.Programmatic); } };
+                chip.Click += (_, _) => Fill(example);
                 examples.Children.Add(chip);
             }
             var words = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
@@ -275,23 +310,25 @@ public sealed partial class MainWindow
             grid.Children.Add(pin);
 
             var body = new StackPanel { Spacing = 2 };
-            if (editing == note.Id)
-            {
-                var edit = new TextBox { Text = note.Text, MaxLength = Math.Max(CodeNotes.TextLimit, note.Text.Length), AcceptsReturn = false, TextWrapping = TextWrapping.Wrap };
-                AutomationProperties.SetName(edit, "Edit note");
-                edit.KeyDown += (_, e) =>
-                {
-                    if (e.Key == VirtualKey.Enter) { e.Handled = true; var text = edit.Text; Act(() => { CodeNotes.Edit(at.Home, at.Scope.Root, note.Id, text); editing = null; }); }
-                    else if (e.Key == VirtualKey.Escape) { e.Handled = true; editing = null; Render(); }
-                };
-                edit.Loaded += (_, _) => { edit.Focus(FocusState.Programmatic); edit.SelectionStart = edit.Text.Length; };
-                body.Children.Add(edit);
-            }
+            if (editing.TryGetValue(note.Id, out var open)) Move(open, body);
             else
             {
                 var words = new TextBlock { Text = note.Text, Style = Token("MasonBody"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = false };
                 ToolTipService.SetToolTip(words, "Click to edit");
-                words.Tapped += (_, _) => { editing = note.Id; Render(); };
+                words.Tapped += (_, _) =>
+                {
+                    var edit = new TextBox { Text = note.Text, MaxLength = Math.Max(CodeNotes.TextLimit, note.Text.Length), AcceptsReturn = false, TextWrapping = TextWrapping.Wrap };
+                    AutomationProperties.SetName(edit, "Edit note");
+                    edit.KeyDown += (_, e) =>
+                    {
+                        if (e.Key == VirtualKey.Enter) { e.Handled = true; Act(() => { CodeNotes.Edit(at.Home, at.Scope.Root, note.Id, edit.Text); editing.Remove(note.Id); }); }
+                        else if (e.Key == VirtualKey.Escape) { e.Handled = true; editing.Remove(note.Id); Render(); }
+                    };
+                    RoutedEventHandler? shown = null;
+                    shown = (_, _) => { edit.Loaded -= shown; edit.Focus(FocusState.Programmatic); edit.SelectionStart = edit.Text.Length; };
+                    edit.Loaded += shown;
+                    editing[note.Id] = edit; Render();
+                };
                 body.Children.Add(words);
             }
             var meta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };

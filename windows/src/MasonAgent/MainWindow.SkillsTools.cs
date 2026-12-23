@@ -61,14 +61,13 @@ public sealed partial class MainWindow
             var name = new TextBox { Header = "Name", PlaceholderText = "release-notes", MaxLength = 48 };
             var description = new TextBox { Header = "Description", PlaceholderText = "Write release notes from the merged pull requests" };
             var content = Stack(Muted("Saved as .mason/skills/NAME/SKILL.md in the project, so it travels with the repository. The agent sees the name and description, and reads the rest when the work calls for it.", 14), name, description);
-            if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "New skill", Content = content, PrimaryButtonText = "Create", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
-            try
+            string? file = null;
+            await Form("New skill", content, "Create", () =>
             {
-                var file = CodeSkills.Create(scope.Root, name.Text.Trim(), description.Text.Trim());
+                file = CodeSkills.Create(scope.Root, name.Text.Trim(), description.Text.Trim());
                 Render(); say("Created " + Path.GetRelativePath(scope.Root, file) + ".");
-                OpenWithDefault(file);
-            }
-            catch (Exception e) { fail(e); }
+            });
+            if (file != null) try { OpenWithDefault(file); } catch (Exception e) { fail(e); }
         }
         Render();
         return (Row(IconButton("\uE710", "New skill…", async (_, _) => await Create(), true), Button("Refresh", (_, _) => Render())), host);

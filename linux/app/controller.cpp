@@ -62,10 +62,21 @@ Controller::Controller() {
     }
     try {
         chat_store_ = std::make_unique<ChatStore>();
-        chats_ = chat_store_->conversations();
+        chats_ = chat_store_->all();
         if (!chats_.empty()) chat_selection = chats_.front().id;
     } catch (const std::exception&) {
         // Chat stays empty when its folder cannot be opened; the coding sessions are unaffected.
+    }
+    if (store_) {
+        std::set<std::string> boxes;
+        for (const Session& item : sessions_) boxes.insert(item.id);
+        for (const ChatConversation& item : chats_) boxes.insert(message_box::of_chat(item.id));
+        try {
+            drafts = message_box::read(read_file(store_->home() / "drafts.json"), boxes);
+        } catch (const std::exception&) {
+            // Nothing was typed.
+        }
+        drafts_saved_ = message_box::saved(drafts, held);
     }
     runtime_path = llama::find();
     refresh_downloads();
@@ -82,6 +93,7 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    keep_drafts();
     if (discover_) discover_->stop();
     // The design watchers stop before anything they post to goes.
     design_states_.clear();
@@ -338,7 +350,7 @@ void Controller::fork_session(const std::string& turn_id, bool restore_files) {
         replace(source);
         replace(made.session);
         selection = made.session.id;
-        forked_request = made.request;
+        drafts.put_back(made.session.id, {made.request});
         if (restore_files) restored_at = std::chrono::steady_clock::now();
         notice.emit(made.session.detail);
     } catch (const std::exception& error) {
@@ -377,7 +389,10 @@ void Controller::set_thinking(const std::string& choice, bool in_chat) {
 
 const std::vector<std::string>& Controller::project_files() {
     const Session* current = session();
-    const std::string root = current ? current->workspace : "";
+    return files_of(current ? current->workspace : "");
+}
+
+const std::vector<std::string>& Controller::files_of(const std::string& root) {
     const auto now = std::chrono::steady_clock::now();
     if (root != project_files_root_ || now - project_files_read_ > std::chrono::seconds(5)) {
         project_files_root_ = root;
@@ -701,11 +716,8 @@ void Controller::keep_design_variant(const std::string& original, const std::str
 }
 
 void Controller::run_design_variants(const std::string& frame, int count, const std::string& direction) {
-    if (running || !session()) return;
-    run_work_ = [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); };
-    send(design::variants_request(frame, count, direction));
-    // A send that did not start (no model yet) leaves nothing behind for the next request.
-    if (!running) run_work_ = nullptr;
+    submit(design::variants_request(frame, count, direction),
+           [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); });
 }
 
 bool Controller::open_handed_off(const std::string& file) {
@@ -912,10 +924,11 @@ void Controller::new_session(const std::string& folder) {
     if (path.empty()) return;
     try {
         const Workspace workspace(path);
-        // Reuse an untouched session rather than collecting empty ones; one that another mason has open is left to it.
+        // Reuse an untouched session rather than collecting empty ones; one that another mason has open is left to it, and
+        // one with a message in its box, or waiting for a model, is not empty.
         std::vector<std::string> empty;
         for (const Session& item : sessions_) {
-            if (item.workspace == workspace.root() && item.turn_count() == 0) empty.push_back(item.id);
+            if (item.workspace == workspace.root() && item.turn_count() == 0 && !drafts.has(item.id) && !held.holds(item.id)) empty.push_back(item.id);
         }
         for (const std::string& id : empty) {
             std::optional<Session> changed_there;
@@ -962,6 +975,8 @@ void Controller::remove_session(const std::string& id) {
         notice.emit(kOpenThere);
         return;
     }
+    drafts.forget(id);
+    held.forget(id);
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; }), sessions_.end());
     if (selection == id) selection = sessions_.empty() ? "" : sessions_.front().id;
     changed.emit();
@@ -1120,7 +1135,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const std::string model_path = loaded_.in_use() ? loaded_.in_use()->model.path : "";
-    std::thread([this, alive, name, rest, folder, home, target, automatic, permission, model_path] {
+    std::thread([this, alive, name, rest, folder, home, target, automatic, permission, model_path, from = box()] {
         std::string said, request;
         try {
             const Workspace workspace(folder);
@@ -1148,25 +1163,28 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         } catch (const std::exception& error) {
             said = error.what();
         }
-        post([this, alive, name, said, request] {
+        post([this, alive, name, said, request, from] {
             if (!*alive) return;
             notice.emit(said + (name == "/remote" && drop_removed_servers() ? " Its model was in use, so no model is in use now." : ""));
-            // Feedback to act on is put in the request box for the user to send.
-            if (!request.empty()) draft_suggested.emit(request);
+            // Feedback to act on is put in the session's message box for the user to send.
+            if (!request.empty()) {
+                drafts.put_back(from, {request});
+                if (from == box()) draft_suggested.emit();
+            }
             // What the command changed shows on the Settings page at once.
             changed.emit();
         });
     }).detach();
 }
 
-void Controller::send(const std::string& text) {
+bool Controller::send(const std::string& text) {
     const std::string input = trim(text);
     const Session* current = session();
     // Comments pinned to lines are a request of their own, with or without typed text.
-    if (running || !current || !store_ || (input.empty() && current->comments.empty())) return;
+    if (busy_elsewhere() || running || !current || !store_ || (input.empty() && current->comments.empty())) return false;
     // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
     const std::string lowered = to_lower(input);
-    if (lowered == "/compact") { compact(); return; }
+    if (lowered == "/compact") { compact(); return true; }
     if (lowered == "/compact auto" || starts_with(lowered, "/compact auto ")) {
         try {
             const auto [on, said] = compaction::auto_text(lowered.substr(13), current->automatic_compaction);
@@ -1175,21 +1193,21 @@ void Controller::send(const std::string& text) {
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
-        return;
+        return true;
     }
-    if (lowered == "/mcp") { show_mcp_servers(); return; }
+    if (lowered == "/mcp") { show_mcp_servers(); return true; }
     if (lowered == "/mcp import") {
         try {
             notice.emit(mcp::import_project(current->workspace, store_->home()));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
-        return;
+        return true;
     }
     if (lowered == "/schedule" || lowered == "/schedules" || starts_with(lowered, "/schedule ")) {
         const size_t space = input.find(' ');
         schedule_command(space == std::string::npos ? "" : trim(input.substr(space)));
-        return;
+        return true;
     }
     {
         // Commands that act on the project or on Mason itself, shared with the command line.
@@ -1200,45 +1218,41 @@ void Controller::send(const std::string& text) {
             // "/bg REQUEST" is the same as Run in the background; the rest (list, allow, apply…) is the shared command.
             const std::vector<std::string> parts = split(rest, ' ', false);
             static const std::set<std::string> verbs = {"", "list", "help", "allow", "deny", "open", "apply", "discard", "stop"};
-            if (!parts.empty() && !verbs.count(to_lower(parts[0])) && to_lower(parts[0]) != "--here" && to_lower(parts[0]) != "--init") run_in_background(rest);
-            else host_command(word, rest);
-            return;
+            if (!parts.empty() && !verbs.count(to_lower(parts[0])) && to_lower(parts[0]) != "--here" && to_lower(parts[0]) != "--init") return run_in_background(rest);
+            host_command(word, rest);
+            return true;
         }
         static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
-        if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
+        if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return true; }
     }
     if (lowered == "/roles" || lowered == "/role" || starts_with(lowered, "/roles ") || starts_with(lowered, "/role ")) {
         notice.emit(model_words::kOneModel);
-        return;
+        return true;
     }
     if (lowered == "/thinking" || lowered == "/reasoning" || starts_with(lowered, "/thinking ") || starts_with(lowered, "/reasoning ")) {
         const size_t space = input.find(' ');
         if (space == std::string::npos) notice.emit("Thinking: " + thinking::label(current->reasoning) + ". " + thinking::kUsage);
         else set_thinking(trim(input.substr(space)), false);
-        return;
+        return true;
     }
-    if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
-    if (!endpoint && !starting_path.empty()) {
-        // The model is loading: the message is held and sent when it is ready.
-        held_message = text;
-        held_in_chat_ = false;
-        changed.emit();
-        return;
-    }
-    if (!endpoint) {
-        no_model.emit();
-        return;
-    }
+    if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return true; }
+    return submit(text);
+}
+
+bool Controller::may_start(const std::string& id) {
     // A background run's session can be continued here once it has finished, not while its worker still writes it.
-    if (works_in_background(current->id)) {
+    if (works_in_background(id)) {
         notice.emit(kStillGoing);
-        return;
+        return false;
     }
-    if (!(current = editable())) {
-        // The message goes back in the box, to be sent when the session is free or in another one.
-        draft_suggested.emit(text);
-        return;
-    }
+    return claim(id);
+}
+
+bool Controller::begin(const message_box::Outgoing& message) {
+    if (running || !endpoint || !store_ || !whole(message.box) || !may_start(message.box)) return false;
+    const Session* current = whole(message.box);
+    const std::string input = trim(message.message.text), lowered = to_lower(input);
+    if (!current || (input.empty() && current->comments.empty())) return false;
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
@@ -1249,10 +1263,9 @@ void Controller::send(const std::string& text) {
     // Show the request at once; the engine's copy replaces it when the run ends.
     Session working = *current;
     // Pictures from Attach image go with this request, as @image.png does.
-    for (const auto& image : request_images) working.pending_images.push_back(image.second);
-    request_images.clear();
+    for (const auto& image : message.message.pictures) working.pending_images.push_back(image.second);
     // Files named as @path join the session's references, so the model gets their contents (at most six).
-    if (!mason::file_mentions::attach(working, input, project_files()).empty()) {
+    if (!mason::file_mentions::attach(working, input, files_of(working.workspace)).empty()) {
         try {
             store_->save(working);
         } catch (const std::exception&) {
@@ -1286,9 +1299,7 @@ void Controller::send(const std::string& text) {
     const auto alive = alive_;
     run_endpoint_ = target;
     // Variants (or other host work) replace the plain request for this one run.
-    auto work = std::move(run_work_);
-    run_work_ = nullptr;
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, work]() mutable {
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, work = message.work]() mutable {
         try {
             OpenAIClient model(target);
             Agent agent(
@@ -1344,9 +1355,11 @@ void Controller::send(const std::string& text) {
             live_activities.clear();
             paused_model_.reset();
             start_waiting();
+            send_held();
         });
     });
     changed.emit();
+    return true;
 }
 
 void Controller::end_run(Session& session) {
@@ -1358,8 +1371,8 @@ void Controller::end_run(Session& session) {
     }
 }
 
-void Controller::follow_up(const std::string& text, bool steer) {
-    if (!running || trim(text).empty() || approval) return;
+bool Controller::follow_up(const std::string& text, bool steer) {
+    if (!running_here() || trim(text).empty() || approval) return false;
     try {
         std::lock_guard<std::mutex> guard(agent_lock_);
         if (!active_agent_) throw Error("This request cannot take a follow-up. Wait for it to finish, or stop it.");
@@ -1369,9 +1382,10 @@ void Controller::follow_up(const std::string& text, bool steer) {
         if (steer) waiting_steers.sent(text);
     } catch (const std::exception& error) {
         notice.emit(error.what());
-        return;
+        return false;
     }
     changed.emit();
+    return true;
 }
 
 void Controller::run_queued() {
@@ -1384,7 +1398,7 @@ std::string Controller::running_title() const {
     for (const Session& item : sessions_) {
         if (item.id == running_session) return utf8_length(item.title) > 40 ? utf8_prefix(item.title, 39) + "…" : item.title;
     }
-    return "the running request";
+    return "";
 }
 
 void Controller::go_to_running() {
@@ -1455,7 +1469,7 @@ const ChatConversation* Controller::chat() const {
 }
 
 void Controller::select_chat(const std::string& id) {
-    if (chat_running || id == chat_selection) return;
+    if (id == chat_selection) return;
     chat_selection = id;
     changed.emit();
 }
@@ -1467,7 +1481,7 @@ void Controller::reload_chats() {
     if (print == chats_print_) return;
     chats_print_ = print;
     chat_store_->reload();
-    std::vector<ChatConversation> fresh = chat_store_->conversations();
+    std::vector<ChatConversation> fresh = chat_store_->all();
     // Only a change on disk is shown; the selected chat follows its newer version, or the newest when it is gone.
     auto same = [](const std::vector<ChatConversation>& a, const std::vector<ChatConversation>& b) {
         if (a.size() != b.size()) return false;
@@ -1483,14 +1497,24 @@ void Controller::reload_chats() {
     changed.emit();
 }
 
+void Controller::read_chats() {
+    std::vector<ChatConversation> fresh = chat_store_->all();
+    // The one being answered stays as it was: its question and what is written so far are drawn under it as they come.
+    for (ChatConversation& item : fresh) {
+        const auto shown = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& chat) { return chat.id == item.id; });
+        if (chat_running && item.id == running_chat && shown != chats_.end()) item = *shown;
+    }
+    chats_ = std::move(fresh);
+}
+
 void Controller::configure_chat(const std::string& reasoning, int max_tokens, const std::string& reference) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running) return;
+    if (!current || !chat_store_ || answering_here()) return;
     ChatConversation updated = *current;
     try {
         chat::configure(updated, reasoning, max_tokens, reference);
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1499,14 +1523,19 @@ void Controller::configure_chat(const std::string& reasoning, int max_tokens, co
 }
 
 void Controller::new_chat() {
-    if (!chat_store_ || chat_running) return;
-    // Reuse an untouched chat rather than collecting empty ones.
+    if (!chat_store_) return;
+    // Reuse an untouched chat rather than collecting empty ones. One with a message in its box, waiting for a model or
+    // being answered is not empty.
     for (const ChatConversation& item : chats_) {
-        if (item.messages.size() <= 1) { chat_selection = item.id; changed.emit(); return; }
+        const std::string its_box = message_box::of_chat(item.id);
+        if (item.messages.size() > 1 || drafts.has(its_box) || held.holds(its_box) || (chat_running && item.id == running_chat)) continue;
+        chat_selection = item.id;
+        changed.emit();
+        return;
     }
     try {
         const ChatConversation created = chat_store_->create();
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = created.id;
         changed.emit();
     } catch (const std::exception& error) {
@@ -1517,44 +1546,30 @@ void Controller::new_chat() {
 void Controller::delete_chat(const std::string& id) {
     const auto found = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == id; });
     if (found == chats_.end()) return;
-    if (chat_running && id == chat_selection) { notice.emit("Stop the answer before deleting this chat."); return; }
+    if (chat_running && id == running_chat) { notice.emit("Stop the answer before deleting this chat."); return; }
     asks_first.emit({"Delete this chat?", "“" + found->title + "” and its messages will be removed from this computer.", "Delete", [this, id] { remove_chat(id); }});
 }
 
 void Controller::remove_chat(const std::string& id) {
     if (!chat_store_) return;
-    if (chat_running && id == chat_selection) { notice.emit("Stop the answer before deleting this chat."); return; }
+    if (chat_running && id == running_chat) { notice.emit("Stop the answer before deleting this chat."); return; }
+    drafts.forget(message_box::of_chat(id));
+    held.forget(message_box::of_chat(id));
     chat_store_->remove(id);
-    chats_ = chat_store_->conversations();
+    read_chats();
     if (chat_selection == id) chat_selection = chats_.empty() ? "" : chats_.front().id;
     changed.emit();
 }
 
-void Controller::attach_image(const std::string& path) {
-    if (request_images.size() >= 5) { notice.emit("Attach at most 5 images to one request."); return; }
-    try {
-        if (documents::kind_of(path) != "image") throw Error(fs::path(path).filename().string() + " is not an image Mason can send (png, jpg, gif or webp).");
-        std::error_code failure;
-        if (fs::file_size(path, failure) > 10 * 1024 * 1024) throw Error(fs::path(path).filename().string() + " is larger than 10 MB.");
-        const std::string name = fs::path(path).filename().string();
-        for (const auto& existing : request_images) {
-            if (existing.first == name) return;
-        }
-        request_images.emplace_back(name, documents::data_url(path, read_file(path)));
-        changed.emit();
-    } catch (const std::exception& error) {
-        notice.emit(error.what());
-    }
-}
-
 void Controller::attach_to_chat(const std::string& path) {
-    if (chat_attachments.size() >= ChatAttachment::kMaxPerMessage) { notice.emit("Attach at most 5 files to one message."); return; }
+    std::vector<ChatAttachment>& files = chat_draft().files;
+    if (files.size() >= ChatAttachment::kMaxPerMessage) { notice.emit("Attach at most 5 files to one message."); return; }
     try {
         ChatAttachment file = ChatAttachment::from_file(path);
-        for (const ChatAttachment& existing : chat_attachments) {
+        for (const ChatAttachment& existing : files) {
             if (existing.name == file.name) return;
         }
-        chat_attachments.push_back(std::move(file));
+        files.push_back(std::move(file));
         changed.emit();
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1562,45 +1577,57 @@ void Controller::attach_to_chat(const std::string& path) {
 }
 
 void Controller::detach_from_chat(const std::string& name) {
-    chat_attachments.erase(std::remove_if(chat_attachments.begin(), chat_attachments.end(), [&](const ChatAttachment& file) { return file.name == name; }), chat_attachments.end());
+    std::erase_if(chat_draft().files, [&](const ChatAttachment& file) { return file.name == name; });
     changed.emit();
 }
 
-void Controller::send_chat(const std::string& text) {
-    const ChatConversation* current = chat();
-    if (!current || chat_running || !chat_store_) return;
-    if (trim(text).empty() && chat_attachments.empty()) return;
-    if (!endpoint && !starting_path.empty()) {
-        held_message = text;
-        held_in_chat_ = true;
-        changed.emit();
-        return;
+bool Controller::send_chat(const std::string& text) {
+    if (!chat() || !chat_store_ || (trim(text).empty() && chat_draft().files.empty())) return false;
+    if (chat_running) {
+        // One chat is answered at a time. What was typed here stays here.
+        const auto other = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == running_chat; });
+        if (!answering_here()) notice.emit(message_box::chat_busy(other == chats_.end() ? "" : other->title));
+        return false;
     }
-    if (!endpoint) {
+    const bool loading = !endpoint && !starting_path.empty();
+    if (!endpoint && !loading) {
         no_model.emit();
-        return;
+        return false;
     }
+    message_box::Outgoing message{chat_box(), {text, {}, std::exchange(chat_draft().files, {})}};
+    if (loading) {
+        held.hold(std::move(message));
+        changed.emit();
+        return true;
+    }
+    if (begin_chat(message)) return true;
+    chat_draft().files = std::move(message.message.files);
+    return false;
+}
+
+bool Controller::begin_chat(const message_box::Outgoing& message) {
+    const auto current = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return message_box::of_chat(item.id) == message.box; });
+    if (chat_running || !endpoint || !chat_store_ || current == chats_.end()) return false;
     if (chat_thread_.joinable()) chat_thread_.join();
     chat_running = true;
+    running_chat = current->id;
     chat_turn.start();
     chat_problem.clear();
     chat_steps.clear();
     chat_approval.reset();
-    chat_sending = trim(text);
-    for (const ChatAttachment& file : chat_attachments) chat_sending += (chat_sending.empty() ? "" : "\n") + std::string("📎 ") + file.name;
+    chat_sending = trim(message.message.text);
+    for (const ChatAttachment& file : message.message.files) chat_sending += (chat_sending.empty() ? "" : "\n") + std::string("📎 ") + file.name;
     chat_cancel_ = make_cancel();
     {
         std::lock_guard<std::mutex> guard(approval_lock_);
         chat_answer_.reset();
     }
-    const std::vector<ChatAttachment> files = chat_attachments;
-    chat_attachments.clear();
     const ModelEndpoint target = *endpoint;
     chat_endpoint_ = target;
     const CancelToken cancel = chat_cancel_;
     const fs::path home = store_ ? store_->home() : data_home();
-    changed.emit();
-    chat_thread_ = std::thread([this, working = *current, text, files, target, cancel, home]() mutable {
+    chat_thread_ = std::thread([this, before = *current, message, target, cancel, home] {
+        ChatConversation working = before;
         std::string problem;
         try {
             OpenAIClient model(target);
@@ -1635,15 +1662,18 @@ void Controller::send_chat(const std::string& text) {
                 event.lines = lines;
                 feed(true, event);
             };
-            chat::send(working, text, files, model, *chat_store_, sink, cancel, &tools);
+            chat::send(working, message.message.text, message.message.files, model, *chat_store_, sink, cancel, &tools);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
         }
-        post([this, problem] {
-            // The store has the conversation as far as it got: with the answer, or with the question alone.
-            chats_ = chat_store_->conversations();
+        post([this, problem, before, message] {
+            // The store has the conversation as far as it got: with the answer, or with the question alone. A message it did
+            // not take, such as one that is too long, is back in its box.
             chat_running = false;
+            read_chats();
+            const auto after = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == before.id; });
+            if (!message_box::took(before, after == chats_.end() ? nullptr : &*after)) drafts.put_back(message);
             chat_turn.finish();
             chat_steps.clear();
             chat_approval.reset();
@@ -1652,8 +1682,11 @@ void Controller::send_chat(const std::string& text) {
             changed.emit();
             if (!problem.empty()) notice.emit(problem);
             start_waiting();
+            send_held();
         });
     });
+    changed.emit();
+    return true;
 }
 
 void Controller::stop_chat() {
@@ -1678,12 +1711,12 @@ bool Controller::chat_calls_tools() const {
 
 void Controller::set_chat_tool(const std::string& group, bool on) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running) return;
+    if (!current || !chat_store_ || answering_here()) return;
     ChatConversation updated = *current;
     try {
         chat::set_tool(updated, group, on);
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1733,6 +1766,7 @@ void Controller::compact() {
             live.finish();
             changed.emit();
             notice.emit(message);
+            send_held();
         });
     });
 }
@@ -1755,12 +1789,12 @@ void Controller::set_automatic_compaction(const std::string& id, bool on) {
 
 void Controller::set_chat_automatic_compaction(bool on) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running || current->automatic_compaction == on) return;
+    if (!current || !chat_store_ || answering_here() || current->automatic_compaction == on) return;
     ChatConversation updated = *current;
     updated.automatic_compaction = on;
     try {
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1861,13 +1895,13 @@ void Controller::run_due_schedules(const std::string& only) {
 
 std::string Controller::mason_program() const { return (fs::path(background::own_program()).parent_path() / "mason").string(); }
 
-void Controller::run_in_background(const std::string& text, const std::string& git) {
+bool Controller::run_in_background(const std::string& text, const std::string& git) {
     const Session* current = session();
     const std::string input = trim(text);
-    if (!current || !store_ || input.empty()) return;
+    if (!current || !store_ || input.empty()) return false;
     if (!endpoint) {
         no_model.emit();
-        return;
+        return false;
     }
     const fs::path home = store_->home();
     std::string answer = git;
@@ -1877,33 +1911,37 @@ void Controller::run_in_background(const std::string& text, const std::string& g
             // Asked once per project: the answer "run in this folder" is remembered.
             if (!background::runs_here(workspace, home)) {
                 git_question.emit(input);
-                return;
+                return true;
             }
             answer = "here";
         }
         if (git == "here") background::remember_here(workspace, home);
     } catch (const std::exception& error) {
         notice.emit(error.what());
-        return;
+        return false;
     }
     const std::string folder = current->workspace, program = mason_program();
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const ModelEndpoint target = *endpoint;
     const auto alive = alive_;
     notice.emit("Starting in the background: copying the project into its own worktree");
-    std::thread([this, alive, input, answer, folder, program, permission, target, home] {
+    std::thread([this, alive, input, answer, folder, program, permission, target, home, from = box()] {
         std::string said;
+        bool started = false;
         try {
             said = background::start_command(input, answer, Workspace(folder), target, permission, program, home);
+            started = true;
         } catch (const std::exception& error) {
             said = error.what();
         }
         if (!*alive) return;
-        post([this, said] {
+        post([this, said, started, input, from] {
+            if (!started) drafts.put_back(from, {input});
             notice.emit(said);
             changed.emit();
         });
     }).detach();
+    return true;
 }
 
 void Controller::background_answer(const std::string& id, bool allow, int choice) {
@@ -2137,6 +2175,7 @@ void Controller::run_task(Task& task, const std::string& label, TaskWork work) {
 void Controller::after_switch() {
     // The request that waits because its model can't read images carries on with whichever model is in use now.
     if (image_ask() && endpoint && !(*endpoint == run_endpoint_)) answer_images(true);
+    send_held();
     changed.emit();
 }
 
@@ -2634,7 +2673,6 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         starting_path.clear();
         starting_stage.clear();
         load_percent = -1;
-        held_message.clear();
         if (!endpoint && before) {
             endpoint = before;
             endpoint_name = before_name;
@@ -2642,10 +2680,12 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
             show_in_use();
         }
         read_memory_now();
-        // The newer choice that cancelled this one starts now.
-        if (auto next = std::exchange(next_load_, nullptr)) {
-            next();
-        } else if (image_ask()) {
+        // The newer choice that cancelled this one starts now, and what waited for a model waits for that one. Otherwise it
+        // goes back where it was typed.
+        const auto next = std::exchange(next_load_, nullptr);
+        if (next) next();
+        if (starting_path.empty()) held.give_back(drafts);
+        if (!next && image_ask()) {
             // The request still waits: the model it was using comes back for it.
             if (endpoint) after_switch();
             else if (const auto back = std::exchange(paused_model_, std::nullopt)) start_model(back->model, back->settings);

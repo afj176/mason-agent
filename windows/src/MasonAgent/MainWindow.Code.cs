@@ -291,14 +291,16 @@ public sealed partial class MainWindow
             {
                 var site=new CodeWebsite(new CodeWorkspace(owner.Workspace));
                 if (site.PreviewTarget(owner) is {} target) { OpenTab(target.Kind, target.Target, true); return; }
-                dialogOpen=true;
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Open website",Content=address,PrimaryButtonText="Open",CloseButtonText="Cancel"}.ShowAsync()!=ContentDialogResult.Primary || owner!=session)return;
-                var value=address.Text.Trim();
-                if(CodeWebsite.IsPage(value) && !Uri.TryCreate(value,UriKind.Absolute,out _)){site.Page(value);OpenTab("site",value,true);}
-                else OpenTab("web",CodeProtocol.PreviewUri(value).AbsoluteUri,true);
+                (string Kind,string Target)? chosen=null;
+                await Form("Open website",address,"Open",()=>
+                {
+                    var value=address.Text.Trim();
+                    if(CodeWebsite.IsPage(value) && !Uri.TryCreate(value,UriKind.Absolute,out _)){site.Page(value);chosen=("site",value);}
+                    else chosen=("web",CodeProtocol.PreviewUri(value).AbsoluteUri);
+                });
+                if(chosen is var (kind,address1) && owner==session)OpenTab(kind,address1,true);
             }
             catch (Exception error) { state.Text = error.Message; }
-            finally { dialogOpen = false; }
         }
         preview=Button("Website",async (_,_)=>await OpenWebsite());
         websiteShortcut=ChatIcon("Open project website","\uE774",async (_,_)=>await OpenWebsite());
@@ -1099,7 +1101,7 @@ public sealed partial class MainWindow
             {
                 var done=CodeTurnRewind.Apply(store,owner,turn.Id,chosen);
                 state.Text=done.Summary;
-                draft.Text=done.Draft;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;
+                PutInBox(draft,done.Draft);
             }
             catch(Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException or InvalidDataException){state.Text=error.Message;}
             turnViews.Clear();resultCards.Clear();workedViews.Clear();workedOpen.Clear();
@@ -1121,17 +1123,13 @@ public sealed partial class MainWindow
         {
             if(dialogOpen)return;
             var name=new TextBox{Text=target.Title??"",PlaceholderText="Session name"};AutomationProperties.SetName(name,"Session name");
-            dialogOpen=true;
-            try
+            await Form("Rename session",name,"Rename",()=>
             {
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Rename session",Content=name,PrimaryButtonText="Rename",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                var value=name.Text.Trim();if(value.Length==0)return;
-                target.Title=value;store.Save(target);
+                var (value,before)=(NameIn(name),target.Title??"");
+                target.Title=value;try{store.Save(target);}catch{target.Title=before;throw;}
                 if(target==session)title.Text=value;
                 RefreshSidebar();
-            }
-            catch(Exception error){state.Text=error.Message;}
-            finally{dialogOpen=false;}
+            });
         }
         branch = Button("Repository", (_, _) => { }); branch.MaxWidth = 200;
         ToolTipService.SetToolTip(branch, "Repository information for the selected project; this does not switch folders.");
@@ -1935,18 +1933,16 @@ public sealed partial class MainWindow
         async Task ForkIntoWorktree()
         {
             if(session==null||codeOperation!=null||dialogOpen)return;
-            dialogOpen=true;
-            try{
-                var name=new TextBox{PlaceholderText="Task name"};
-                var dlg=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Create a Git worktree",Content=Stack(CodeNote("Fork the current checkout, including pending file edits, and continue in a sibling worktree."),name),PrimaryButtonText="Create",CloseButtonText="Cancel"};
-                if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
+            var owner=session;var name=new TextBox{PlaceholderText="Task name"};AutomationProperties.SetName(name,"Task name");
+            await Form("Create a Git worktree",Stack(CodeNote("Fork the current checkout, including pending file edits, and continue in a sibling worktree."),name),"Create",async()=>
+            {
                 var slug=name.Text.Trim();
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
-                var dest=session.Workspace+"-"+slug;
-                var origin=await CodeExperiment.Fork(session,dest,"mason/"+slug,CancellationToken.None);
-                CodeTrust.TrustCopy(Store.Root,session.Workspace,dest);
-                Select(CodeExperiment.Continue(store,session,dest,origin,slug),store.ProjectForWorkspace(dest));
-            }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
+                var dest=owner.Workspace+"-"+slug;
+                var origin=await CodeExperiment.Fork(owner,dest,"mason/"+slug,CancellationToken.None);
+                CodeTrust.TrustCopy(Store.Root,owner.Workspace,dest);
+                Select(CodeExperiment.Continue(store,owner,dest,origin,slug),store.ProjectForWorkspace(dest));
+            });
         }
         MenuFlyoutItem RemoveProjectItem(CodeProject target)
         {
@@ -2277,7 +2273,7 @@ public sealed partial class MainWindow
             IReadOnlyList<CodeDefinition> custom = [];
             try { custom = CodeCustomization.Commands(store.SettingsRoot, session.Workspace); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             foreach (var command in custom)
-                yield return new TitleHit("\uE756", "/" + command.Name + (command.Description.Length > 0 ? " · " + command.Description : ""), "Custom command", () => { Navigate("Code"); draft.Text = "/" + command.Name + " "; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; });
+                yield return new TitleHit("\uE756", "/" + command.Name + (command.Description.Length > 0 ? " · " + command.Description : ""), "Custom command", () => { Navigate("Code"); PutInBox(draft, "/" + command.Name + " ", custom.Select(c => "/" + c.Name + " ")); });
             foreach (var view in CodeViews)
                 yield return Command(view + " view", () => SelectView(view));
             yield return Command("Notes", () => notesTray.Open());
@@ -2558,7 +2554,7 @@ public sealed partial class MainWindow
                     // The new session screen (thread-first.md §2): the pose, the question, the request box and three suggestions.
                     var slot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
                     var screen = NewSessionScreen(project?.Name ?? "this project", session.Workspace, slot,
-                        prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; });
+                        prompt => PutInBox(draft, prompt, CodeStarters.For(session.Workspace).Append(CodeDesign.Words.StartText)));
                     // Board 3: the project picker chip sits at the left of the request box's control row.
                     composerProject.Content = project != null ? ProjectChip(project) : null;
                     PlaceComposer(slot);
@@ -2708,7 +2704,7 @@ public sealed partial class MainWindow
                         var request = turn;
                         container = RequestWithActions(turn.Text,
                             copy: () => { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(request.Text.ReplaceLineEndings("\n")); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); state.Text = "Copied your message."; },
-                            edit: () => { draft.Text = request.Text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; },
+                            edit: () => PutInBox(draft, request.Text),
                             rewind: () => _ = RewindTo(request),
                             running: () => codeOperation != null || session?.State is "Running" or "Awaiting review");
                         container.HorizontalAlignment = HorizontalAlignment.Right;

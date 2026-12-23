@@ -114,6 +114,24 @@ final class MessageBoxTests: XCTestCase {
         XCTAssertEqual(HeldMessages.afterRequest(nil), "Your message will send after the request in another session.")
     }
 
+    func testAMessageThatCannotBeSentGoesBackAndTheNextHasItsTurn() throws {
+        var held = HeldMessages(), drafts = Drafts()
+        for (text, box) in [("fix the header", one), ("add a test", two), ("/review src", one), ("hello", chat)] { held.hold(.init(text, in: box)) }
+        drafts[one] = "typed since"
+        // The first session is open in another mason: what waits for it goes back, in the order it was sent.
+        held.giveBack(try XCTUnwrap(held.next(chat: false)), to: &drafts)
+        XCTAssertEqual(drafts[one], "fix the header\n\n/review src\n\ntyped since")
+        XCTAssertEqual(held.next(chat: false)?.box, two)
+        XCTAssertEqual(held.waiting.map(\.text), ["hello"])
+        // A chat's message comes back with its files. What a button asked for doesn't: the button is still there.
+        held.giveBack(.init("look", files: [ChatAttachment(name: "a.txt", content: "a")], in: chat), to: &drafts)
+        XCTAssertEqual(drafts[chat], "look\n\nhello"); XCTAssertEqual(drafts[files: chat].map(\.name), ["a.txt"])
+        for text in ["/continue", "/queue"] { held.giveBack(.init(text, in: two), to: &drafts) }
+        held.giveBack(.init("Variants of home · darker", design: DesignAsk(variants: .init(frame: "design/home.html", count: 3, direction: "darker")), in: two), to: &drafts)
+        XCTAssertEqual(drafts[two], "")
+        XCTAssertTrue(held.waiting.isEmpty)
+    }
+
     /// Variants and Build it go out as what they are, and nothing of them is left for the next request.
     func testWhatTheDesignTabAsksGoesWithItsOwnMessage() {
         var held = HeldMessages(), drafts = Drafts()

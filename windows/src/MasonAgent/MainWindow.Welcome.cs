@@ -79,6 +79,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>A column of starter prompts. Choosing one only fills the composer; nothing is sent.</summary>
+    static StackPanel PromptList(TextBox box, params (string Label, string Glyph, string Prompt)[] prompts) =>
+        PromptList(prompt => PutInBox(box, prompt, prompts.Select(p => p.Prompt)), prompts);
     static StackPanel PromptList(Action<string> fill, params (string Label, string Glyph, string Prompt)[] prompts)
     {
         var list = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
@@ -172,13 +174,13 @@ public sealed partial class MainWindow
     }
 
     /// <summary>Empty conversation on the Chat page.</summary>
-    Grid ChatWelcome(Action<string> fill)
+    Grid ChatWelcome(TextBox box)
     {
         return WelcomeHost(520,
             Centered(MascotImage(PoseListening, 88, "listening")),
             WelcomeTitle("Ask anything", 26),
             WelcomeBody("Think a problem through, or attach a document and ask about it. Chat uses the model you choose; conversations are saved on this computer."),
-            PromptList(fill,
+            PromptList(box,
                 ("Think through a design decision", "", "Help me think through a design decision. Here is the situation: "),
                 ("Explain an error", "", "Explain this error and its most likely causes:\n\n"),
                 ("Review a snippet", "", "Review this code for bugs and unclear naming:\n\n"),

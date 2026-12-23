@@ -144,7 +144,7 @@ ThinkingButton::ThinkingButton(Controller& controller, bool in_chat) : controlle
 void ThinkingButton::refresh() {
     // Thinking belongs to the conversation; without a model that thinks there is nothing to choose.
     set_visible(!folded_ && controller_.model_thinks());
-    set_sensitive(in_chat_ ? !controller_.chat_running : !controller_.running);
+    set_sensitive(in_chat_ ? !controller_.answering_here() : !controller_.running);
     std::vector<Entry> entries;
     for (const thinking::Choice& choice : thinking::choices()) entries.push_back({choice.key, choice.label, in_chat_ ? choice.chat : choice.code});
     const std::string level = controller_.thinking(in_chat_);

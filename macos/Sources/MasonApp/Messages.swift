@@ -39,14 +39,16 @@ extension AppModel {
     // MARK: messages that wait for the model
 
     /// A model is ready, or a request has ended: the next held message is sent in its own session or chat, whatever is
-    /// open.
+    /// open. One that can't be sent there keeps none of the others waiting.
     func sendHeld() {
         guard endpoint != nil, !modelChip.isLoading else { return }
-        if !running, let message = held.next(chat: false), case .session(let id) = message.box, !begin(message.text, in: id, design: message.design) {
-            drafts.putBack(message.text, in: message.box)
+        while !running, let message = held.next(chat: false) {
+            if case .session(let id) = message.box, begin(message.text, in: id, design: message.design) { continue }
+            held.giveBack(message, to: &drafts)
         }
-        if !chatRunning, let message = held.next(chat: true), case .chat(let id) = message.box, !beginChat(message.text, files: message.files, in: id) {
-            drafts.putBack(message.text, files: message.files, in: message.box)
+        while !chatRunning, let message = held.next(chat: true) {
+            if case .chat(let id) = message.box, beginChat(message.text, files: message.files, in: id) { continue }
+            held.giveBack(message, to: &drafts)
         }
     }
 

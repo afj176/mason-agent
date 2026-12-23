@@ -60,15 +60,13 @@ public sealed partial class MainWindow
             var askOnly = new ToggleSwitch { Header = "Ask only (no edits or commands)", IsOn = agent };
             var content = Stack(Muted("Saved as " + Path.Combine(".mason", agent ? "agents" : "commands", "NAME.md") + " in the project, so it travels with the repository.", 14), name, description, body);
             if (agent) content.Children.Add(askOnly);
-            if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = agent ? "New agent" : "New command", Content = new ScrollViewer { Content = content, MaxHeight = 460 }, PrimaryButtonText = "Create", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
-            try
+            await Form(agent ? "New agent" : "New command", content, "Create", async () =>
             {
                 // Read the boxes on the UI thread; only the file work runs on the worker (a TextBox read off-thread throws).
                 string nameText = name.Text, descriptionText = description.Text, bodyText = Typed(body); bool askOnlyOn = askOnly.IsOn;
                 var path = await Task.Run(() => CodeCustomization.Create(scope.Root, agent, nameText, descriptionText, bodyText, askOnlyOn));
                 RenderDefinitions(); Say("Created " + Path.GetRelativePath(scope.Root, path) + ".");
-            }
-            catch (Exception e) { Fail(e); }
+            }, 460);
         }
         RenderDefinitions();
 
@@ -135,14 +133,11 @@ public sealed partial class MainWindow
             void Arrange() { stdioPanel.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; endpoint.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
             kind.Changed += _ => Arrange(); Arrange();
             var content = Stack(name, kind.View, stdioPanel, endpoint, headers, timeLimit, Divider(), Row(new TextBlock { Text = "Allowed tools", Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center }, discover), toolNote, tools);
-            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = existing == null ? "Add MCP server" : "Edit " + existing.Name, Content = new ScrollViewer { Content = content, MaxHeight = 520 }, PrimaryButtonText = "Save", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-            try
+            await Form(existing == null ? "Add MCP server" : "Edit " + existing.Name, content, "Save", () =>
             {
                 var all = CodeMcpRegistry.ReadAll(Store.Root).Where(s => s.Name != (existing?.Name ?? name.Text.Trim())).ToList();
                 all.Add(Draft()); CodeMcpRegistry.Save(Store.Root, all); RenderMcp(); Say("Saved " + name.Text.Trim() + ".");
-            }
-            catch (Exception e) { Fail(e); }
+            }, 520);
         }
         RenderMcp();
 
@@ -182,14 +177,12 @@ public sealed partial class MainWindow
             var auto = new ToggleSwitch { Header = "Allow edits without asking (Auto; commands need a saved rule)", IsOn = false };
             cadence.Changed += i => day.Visibility = i == 3 ? Visibility.Visible : Visibility.Collapsed; day.Visibility = Visibility.Collapsed;
             var content = Stack(name, prompt, new TextBlock { Text = "Cadence", Style = Token("MasonBody") }, cadence.View, Row(time, day), model, auto);
-            if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Schedule a run", Content = new ScrollViewer { Content = content, MaxHeight = 520 }, PrimaryButtonText = "Schedule", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
-            try
+            await Form("Schedule a run", content, "Schedule", () =>
             {
                 var schedule = new CodeSchedule(Guid.NewGuid(), name.Text.Trim(), scope.Root, Typed(prompt).Trim(), connections[model.SelectedIndex].Id, auto.IsOn, (ScheduleCadence)cadence.Selected, TimeOnly.FromTimeSpan(time.Time), (DayOfWeek)Math.Max(0, day.SelectedIndex)) { LastRun = DateTimeOffset.Now };
                 CodeSchedules.Add(Store.Root, schedule);
                 RenderSchedules(); Say("Scheduled “" + schedule.Name + "” · next " + schedule.Next(DateTimeOffset.Now).ToString("g") + ".");
-            }
-            catch (Exception e) { Fail(e); }
+            }, 520);
         }
         RenderSchedules();
 

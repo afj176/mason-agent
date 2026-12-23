@@ -100,9 +100,7 @@ public sealed partial class MainWindow
             if (item.Workflow.Length == 0)
             {
                 var observation = new TextBox { Header = "What did you verify?", AcceptsReturn = true, MaxLength = 2000 };
-                var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Record human review",
-                    Content = observation, PrimaryButtonText = "Record observation", CloseButtonText = "Cancel" };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                if (!await Form("Record human review", observation, "Record observation", () => { if (observation.Text.Trim().Length == 0) throw new ArgumentException("Write what you observed."); })) return;
                 note = Typed(observation);
             }
             var plan = session.Milestones;

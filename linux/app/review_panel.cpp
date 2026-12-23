@@ -169,8 +169,7 @@ void MainWindow::refresh_surface() {
         const std::string target = focused ? focused->path : design_now->frames.front().path;
         build->signal_clicked().connect([this, target] {
             Glib::signal_idle().connect_once([this, target] {
-                controller_.send(design::build_request(target));
-                if (controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
+                if (controller_.send(design::build_request(target)) && controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
             });
         });
         surface_.append(*build);

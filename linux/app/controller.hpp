@@ -34,6 +34,7 @@
 #include "file_mentions.hpp"
 #include "design.hpp"
 #include "open_sessions.hpp"
+#include "message_box.hpp"
 
 namespace mason::app {
 
@@ -136,10 +137,15 @@ public:
     bool running = false;
     /// The session the running request belongs to, which need not be the one in view.
     std::string running_session;
-    /// Its title, for "Approval for <title>" and "Stop <title>" when another session is in view.
+    /// Whether that is the session in view: only there does the message box steer it, stop it and queue for it.
+    bool running_here() const { return running && running_session == selection; }
+    /// Its title, for "Approval for <title>" when another session is in view, cut to a line, or empty.
     std::string running_title() const;
     /// Shows the session the running request belongs to.
     void go_to_running();
+    /// Says that a request is running, and where, when it is not in the session in view. A message stays in the box it was
+    /// typed in then (docs/design/review-fixes.md §25).
+    bool busy_elsewhere();
     /// The running request's live turn: thinking, text, tool rows and checks, in order, appended to and never cleared.
     live::Turn live;
     /// The turn of the running session it belongs to; empty while only compaction runs.
@@ -149,10 +155,13 @@ public:
     RunProgress live_progress;
     std::vector<Caught> live_caught;
     std::optional<ApprovalRequest> approval;
-    void send(const std::string& text);
+    /// Sends a message in the session in view: a command is done, a request starts, or it waits for the model that loads.
+    /// False when it was not taken; the user is told why, and the text belongs in the box still.
+    bool send(const std::string& text);
     void stop();
-    /// Hands a message to the running request: queued for after it completes, or steering it now.
-    void follow_up(const std::string& text, bool steer);
+    /// Hands a message to the running request of the session in view: queued for after it completes, or steering it now.
+    /// False when it was not taken.
+    bool follow_up(const std::string& text, bool steer);
     /// Follow-ups sent during the current request that have not started yet.
     int waiting_follow_ups = 0;
     /// Steering messages shown in the thread at once, with "Mason reads this at its next step" under them, until the
@@ -183,8 +192,8 @@ public:
     /// Runs one of the commands the app shares with the command line (/experiment, /deliver, /task, /roles, /policy,
     /// /network) and shows what it says.
     void host_command(const std::string& name, const std::string& rest);
-    /// Emitted when a command hands back text to put in the request box.
-    sigc::signal<void(const std::string&)> draft_suggested;
+    /// Emitted when a command has put text in the box of the session in view.
+    sigc::signal<void()> draft_suggested;
     /// Tells the user which MCP servers are registered and what each may call.
     void show_mcp_servers();
     /// Mason's data folder, or an empty path when it could not be opened.
@@ -210,7 +219,8 @@ public:
     // ---- background runs ----
     /// Starts a request as a background run, in its own worktree. `git` answers what a project without Git asks:
     /// "" asks (through git_question), "init" initialises a repository, "here" runs in the project folder.
-    void run_in_background(const std::string& text, const std::string& git = "");
+    /// False when it was not taken; when it can't start later on, the text is back in the box.
+    bool run_in_background(const std::string& text, const std::string& git = "");
     /// The project has no Git repository and the user has not chosen yet: the window asks, then runs it again with the answer.
     sigc::signal<void(const std::string& text)> git_question;
     void background_answer(const std::string& id, bool allow, int choice = -1);
@@ -273,6 +283,7 @@ public:
     /// The project's files for the Files panel and the @ picker (at most 2,000), read again when older than a few
     /// seconds or for another project.
     const std::vector<std::string>& project_files();
+    const std::vector<std::string>& files_of(const std::string& project);
     /// A/M marks for the files the current session changed (file_mentions::marks), the files the user undid left out.
     mason::file_mentions::Marks file_marks();
     /// Takes one file off the session's references (the chips over the request box).
@@ -331,10 +342,8 @@ public:
     bool reviewing = false;
 
     // ---- fork, export and import ----
-    /// Opens a new session holding the conversation before this request. The request is left in `forked_request`
-    /// for the window to put back in the request box.
+    /// Opens a new session holding the conversation before this request, with the request in its message box.
     void fork_session(const std::string& turn_id, bool restore_files);
-    std::string forked_request;
     void export_session(const std::string& id, const std::string& path, bool sanitize);
     void import_session(const std::string& path, const std::string& workspace);
 
@@ -354,12 +363,13 @@ public:
     const ChatConversation* chat() const;
     std::string chat_selection;
     bool chat_running = false;
+    /// The chat being answered, which need not be the one in view, or the one answered last.
+    std::string running_chat;
+    bool answering_here() const { return chat_running && running_chat == chat_selection; }
     /// The answer being written: thinking, text and tool steps, as they arrive.
     live::Turn chat_turn;
     /// Why the last answer did not arrive, until the next message is sent.
     std::string chat_problem;
-    /// Files waiting to go with the next message.
-    std::vector<ChatAttachment> chat_attachments;
     void select_chat(const std::string& id);
     /// Reads the chats again, so ones mason chat made or continued appear. Never while a reply is running.
     void reload_chats();
@@ -369,12 +379,9 @@ public:
     /// Asks before the chat is deleted.
     void delete_chat(const std::string& id);
     void attach_to_chat(const std::string& path);
-    /// Pictures that go with the next coding request (the request box's Attach image), as name and data: address — the
-    /// same as @image.png (docs/design/harness-parity.md §13). At most five.
-    std::vector<std::pair<std::string, std::string>> request_images;
-    void attach_image(const std::string& path);
     void detach_from_chat(const std::string& name);
-    void send_chat(const std::string& text);
+    /// Sends a message in the chat in view, or keeps it for the model that loads. False when it was not taken.
+    bool send_chat(const std::string& text);
     void stop_chat();
     /// Switches web, skills or mcp on or off for the selected chat; the choice is saved with it.
     void set_chat_tool(const std::string& group, bool on);
@@ -387,6 +394,29 @@ public:
     /// A question the chat is waiting on: a host to read or an MCP call to make.
     std::optional<ApprovalRequest> chat_approval;
     void answer_chat(ChatAnswer answer);
+
+    // ---- message boxes (docs/design/review-fixes.md §18 and §25) ----
+    /// What is typed and attached in every session's and every chat's box, and the messages that wait for a model.
+    message_box::Drafts drafts;
+    message_box::Waiting held;
+    /// The box of the session in view, and of the chat in view.
+    const std::string& box() const { return selection; }
+    std::string chat_box() const { return message_box::of_chat(chat_selection); }
+    message_box::Message& draft() { return drafts[box()]; }
+    message_box::Message& chat_draft() { return drafts[chat_box()]; }
+    /// A picture for the next request of the session in view, the same as @image.png (docs/design/harness-parity.md §13):
+    /// from a file, or as its data. At most five go with one request; one of the same name takes the place of the other.
+    void attach_image(const std::string& path);
+    void attach_picture(const std::string& name, const std::string& data);
+    /// A new session in a project that was picked. What is typed in one that has not started goes along: the same request,
+    /// for another project.
+    void pick_project(const std::string& folder);
+    /// The line above a box: its message waits for the model, or for what runs before it. Empty when none waits.
+    std::string held_line(bool in_chat) const;
+    /// Cancel on that line: the model stops loading, and what waited is back in its box.
+    void cancel_held(bool in_chat);
+    /// Writes what is typed to disk when it changed, once a second and as Mason closes.
+    void keep_drafts();
 
     // ---- the model in use (docs/design/models-page.md) ----
     // One choice for the whole app: every screen shows and changes this.
@@ -566,11 +596,8 @@ public:
     };
     /// The title-bar chip: `<model> · local`, `<model> · loading`, `No model running`, `Couldn't load <model>`.
     ModelChip model_chip() const;
-    /// Stops a load at once (Cancel in the composer, or Esc in the chip).
+    /// Stops a load at once (Cancel in the composer, or Esc in the chip). Messages that wait for it go back to their boxes.
     void cancel_load();
-    /// The message sent while a model loads, held until it is ready, and the words the composer shows meanwhile.
-    std::string held_message;
-    static constexpr const char* kHeldNote = "Your message will send when the model is ready.";
     /// Why the last load failed, and which model; cleared by the next load.
     std::string load_failure, load_failure_model;
     /// The loading percentage from the server log, or -1.
@@ -601,9 +628,22 @@ private:
     /// The model the last runtime update left running on the old build.
     std::string reload_path_;
     std::thread speed_thread_;
-    bool held_in_chat_ = false;
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();
+    /// Starts a request in the session in view, or keeps it for the model that loads. `work` is what Mason does there in
+    /// place of a request.
+    bool submit(const std::string& text, message_box::Work work = nullptr);
+    /// Starts a request in its session, whatever is in view. False when it could not start; the user is told why.
+    bool begin(const message_box::Outgoing& message);
+    bool begin_chat(const message_box::Outgoing& message);
+    /// Shows the chats as the store has them now.
+    void read_chats();
+    /// Whether a request can start in a session, which opens it. When it can't, the user is told why.
+    bool may_start(const std::string& id);
+    /// Sends what waited, each message in its own session or chat: when a model is ready, and when a request or an answer
+    /// has ended. What can't be sent goes back to its box.
+    void send_held();
+    std::string drafts_saved_;
 
     /// Runs `work` on the main thread soon. Safe to call from any thread. With `state` false, `changed` does not follow.
     void post(std::function<void()> work, bool state = true);
@@ -699,8 +739,6 @@ private:
     /// The engine working on the current request, set and cleared by the run thread under the lock.
     std::mutex agent_lock_;
     Agent* active_agent_ = nullptr;
-    /// Work the next run does instead of a plain request (Variants), then cleared.
-    std::function<void(Agent&, Session&, const CancelToken&)> run_work_;
     /// One design state per project, kept while the app runs; each listener posts to the main thread.
     std::map<std::string, std::unique_ptr<design::DesignState>> design_states_;
     CancelToken chat_cancel_;

@@ -64,10 +64,16 @@ public sealed partial class MainWindow
     {
         if (dialogOpen) return;
         var token = new PasswordBox { Header = "Hugging Face read token", PlaceholderText = hubToken.Length > 0 ? "A token is saved · enter to replace" : "hf_…" };
+        var reason = ReasonLine();
         var dialog = new ContentDialog
         {
             XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Hugging Face access", PrimaryButtonText = "Save token", SecondaryButtonText = "Remove token", CloseButtonText = "Close",
-            Content = Stack(Text("Public repositories do not require a token. For gated models, accept access terms on the model page first.", 14), token, Text("Stored with Windows user encryption. Used only for Hugging Face, separately from your connection keys.", 12))
+            Content = Stack(Text("Public repositories do not require a token. For gated models, accept access terms on the model page first.", 14), token, reason, Text("Stored with Windows user encryption. Used only for Hugging Face, separately from your connection keys.", 12))
+        };
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            if (System.Text.RegularExpressions.Regex.IsMatch(token.Password.Trim(), "^hf_[A-Za-z0-9]+$")) return;
+            args.Cancel = true; ShowReason(reason, "Enter a Hugging Face token beginning with hf_.");
         };
         dialogOpen = true;
         ContentDialogResult result;
@@ -76,7 +82,6 @@ public sealed partial class MainWindow
         try
         {
             var secret = result == ContentDialogResult.Secondary ? "" : token.Password.Trim();
-            if (result == ContentDialogResult.Primary && !System.Text.RegularExpressions.Regex.IsMatch(secret, "^hf_[A-Za-z0-9]+$")) throw new ArgumentException("Enter a Hugging Face token beginning with hf_.");
             var next = downloadSettings with { ProtectedToken = secret.Length == 0 ? "" : Store.Protect(secret) }; Store.Write("model-download-settings.json", next); downloadSettings = next; hubToken = secret;
         }
         catch (Exception error) { await Notice("Hugging Face access", error.Message); }

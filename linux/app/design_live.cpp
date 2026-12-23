@@ -842,10 +842,15 @@ void MainWindow::build_compare_view() {
     fix->signal_clicked().connect([this, result = *comparison] {
         Glib::signal_idle().connect_once([this, result] {
             // The list, with both pictures, as a new request.
+            const auto attached = controller_.draft().pictures;
             controller_.attach_image(result.frame_png.string());
             controller_.attach_image(result.built_png.string());
-            controller_.send(design::fix_request(result));
-            design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
+            if (!controller_.send(design::fix_request(result))) {
+                controller_.draft().pictures = attached;
+                refresh_composer();
+                return;
+            }
+            if (controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
             if (design::DesignState* now = controller_.design_state()) now->set_comparison(std::nullopt);
         });
     });
@@ -1127,8 +1132,17 @@ void MainWindow::design_send_adjustments() {
     const std::vector<design::Adjustment> list = state->adjustments();
     if (list.empty()) return;
     const std::string text = design::adjustments_request(list);
-    const auto finish = [this](const std::string& request) {
-        controller_.send(request);
+    const auto finish = [this, box = controller_.box()](const std::string& request, const std::string& before_png, const std::string& after_png) {
+        // The pictures take a moment. When another session is in view by then, or a request runs, the adjustments wait here.
+        if (controller_.box() != box || controller_.running) return;
+        const auto attached = controller_.draft().pictures;
+        if (!before_png.empty()) controller_.attach_picture("before.png", data_url(before_png));
+        if (!after_png.empty()) controller_.attach_picture("after.png", data_url(after_png));
+        if (!controller_.send(request)) {
+            controller_.draft().pictures = attached;
+            refresh_composer();
+            return;
+        }
         if (design::DesignState* now = controller_.design_state()) now->clear_adjustments();
         design_selected_.clear();
     };
@@ -1145,20 +1159,14 @@ void MainWindow::design_send_adjustments() {
         run_script(view, hide, [this, view, show, text, finish](std::string) {
             snapshot_view(view, [this, view, show, text, finish](std::string before_png) {
                 run_script(view, show, [this, view, text, finish, before_png](std::string) {
-                    snapshot_view(view, [this, text, finish, before_png](std::string after_png) {
-                        for (const auto& [when, png] : {std::pair<const char*, std::string>{"before", before_png}, {"after", after_png}}) {
-                            if (png.empty() || controller_.request_images.size() >= 5) continue;
-                            controller_.request_images.emplace_back(std::string(when) + ".png", data_url(png));
-                        }
-                        finish(text);
-                    });
+                    snapshot_view(view, [text, finish, before_png](std::string after_png) { finish(text, before_png, after_png); });
                 });
             });
         });
         return;
     }
 #endif
-    finish(text);
+    finish(text, "", "");
 }
 
 // ---- §4 a design system read from the project -----------------------------------------------------------------------------
@@ -1688,11 +1696,13 @@ std::string MainWindow::design_compose(const std::string& text) {
         const json captured = json::parse(design_draw_elements_.empty() ? "{}" : design_draw_elements_, nullptr, false);
         const bool same = captured.is_object() && captured.value("frame", "") == frame;
         const std::vector<design::Element> elements = same && captured.contains("elements") ? design::elements_of(captured["elements"]) : std::vector<design::Element>{};
-        out += "\n\nThe user drew on " + frame + ": " + design::describe_marks(marks, elements) + ".";
-        if (same && !design_draw_png_.empty() && controller_.request_images.size() < 5) {
+        // A message that came back to the box has it already.
+        const std::string drawn = "The user drew on " + frame + ": " + design::describe_marks(marks, elements) + ".";
+        if (out.find(drawn) == std::string::npos) out += "\n\n" + drawn;
+        if (same && !design_draw_png_.empty()) {
             if (const std::optional<design::Picture> picture = design::decode_png(design_draw_png_)) {
                 const double scale = picture->width / std::max(1.0, captured.value("width", 1.0));
-                controller_.request_images.emplace_back("drawing-" + fs::path(frame).stem().string() + ".png", data_url(design::encode_png(design::with_marks(*picture, marks, scale, frame_ink()))));
+                controller_.attach_picture("drawing-" + fs::path(frame).stem().string() + ".png", data_url(design::encode_png(design::with_marks(*picture, marks, scale, frame_ink()))));
             }
         }
         if (const Session* session = controller_.session()) design_marks_sent_ = session->id;

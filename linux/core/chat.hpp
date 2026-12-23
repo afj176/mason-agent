@@ -71,6 +71,8 @@ public:
     const fs::path& folder() const { return folder_; }
     /// Newest first.
     const std::vector<ChatConversation>& conversations() const { return conversations_; }
+    /// The same as a copy that is safe to take while another thread writes an answer.
+    std::vector<ChatConversation> all() const;
     /// Reads the folder again, newest first, so chats another program saved (mason chat, or the app) appear.
     void reload();
     ChatConversation create();

@@ -58,6 +58,13 @@ public struct HeldMessages: Equatable {
         return waiting.remove(at: index)
     }
 
+    /// A message that was taken to be sent and could not go, as when its session is open in another mason: it goes back
+    /// where it was typed with what else waits for that box, and the next box has its turn.
+    public mutating func giveBack(_ message: Message, to drafts: inout Drafts) {
+        waiting.insert(message, at: 0)
+        giveBack(to: &drafts, only: message.box)
+    }
+
     /// A session or chat that is deleted takes what is held for it along.
     public mutating func forget(_ box: Drafts.Box) { waiting.removeAll { $0.box == box } }
 

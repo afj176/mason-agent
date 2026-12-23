@@ -71,7 +71,7 @@ public static class ChatContent
                 result.Add(new($"{name} · {++index} · {turn.At.ToLocalTime():t}", kind, block.Text));
             }
         }
-        result.AddRange(conversation.DraftAttachments.Select(a => new ChatArtifact(a.Name, a.Kind, a.Text, a)));
+        result.AddRange(conversation.BoxAttachments.Select(a => new ChatArtifact(a.Name, a.Kind, a.Text, a)));
         return result;
     }
     public static DataTable Table(string text, string kind)
