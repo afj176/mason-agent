@@ -482,6 +482,8 @@ private:
     int context_window_ = 0;  ///< The model's context window, when the latest run reported it.
     /// Asks, once per project without Git, whether to initialise one or run in the project folder.
     void ask_git(const std::string& text);
+    /// The question before something that can't be taken back, such as deleting a session.
+    void ask_first(const Controller::Question& question);
     /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
     sigc::connection background_timer_;
     Gtk::Label waiting_;

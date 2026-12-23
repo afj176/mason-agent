@@ -154,6 +154,7 @@ struct RootView: View {
         } message: {
             Text("Making it one runs git init and commits everything in it once, so the run can work in its own copy. Run in this folder: " + BackgroundTasks.noRepository)
         }
+        .modifier(DeleteDialog())
         // Closing Add tools refreshes the Tools popovers and chips.
         .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
         // With no model to run, say so in a dialog that leads to Models, not in a line that is easy to miss.

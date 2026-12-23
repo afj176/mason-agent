@@ -359,6 +359,15 @@ std::vector<std::pair<BackgroundTask, TaskStatus>> all(const Workspace* workspac
     return found;
 }
 
+bool works_on(const std::string& session, const fs::path& home) {
+    try {
+        const auto runs = all(nullptr, home);
+        return std::any_of(runs.begin(), runs.end(), [&](const auto& run) { return run.second.session == session && run.second.active(); });
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 std::vector<std::string> tail(const std::string& id, size_t lines, const fs::path& home) {
     const fs::path file = folder(checked(id), home) / "events.jsonl";
     if (!fs::exists(file)) return {};

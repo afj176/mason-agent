@@ -1,5 +1,6 @@
 // Sessions: the conversation with the model, what the tools did, and what each request changed.
 #pragma once
+#include <functional>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -177,6 +178,7 @@ struct Turn {
 /// version it was decided on, so a later change to the file asks again.
 struct FileDecision {
     std::string path, state, version;
+    bool operator==(const FileDecision&) const = default;
 };
 
 /// A note on one line of a file. `revision` is the file's SHA-256 when the note was made; a note on a line the
@@ -193,6 +195,7 @@ struct ReviewComment {
     std::string selector = "", description = "";
     double x = 0, y = 0;
     bool design() const { return !selector.empty(); }
+    bool operator==(const ReviewComment&) const = default;
 };
 
 struct MilestoneReceipt {
@@ -200,6 +203,7 @@ struct MilestoneReceipt {
     std::string at = now_iso();
     std::string revision, detail;
     bool manual = false;  ///< True when a person recorded what they saw; false when a workflow passed.
+    bool operator==(const MilestoneReceipt&) const = default;
 };
 
 /// One step of a saved plan: what it decides, the files it covers, what must come first, and how it is checked
@@ -210,6 +214,7 @@ struct Milestone {
     std::vector<std::string> files, depends_on;
     std::string workflow;
     std::optional<MilestoneReceipt> receipt;
+    bool operator==(const Milestone&) const = default;
 };
 
 /// What the model asked the user and is waiting on (docs/design/asks.md): a question from ask_user, with its short
@@ -322,6 +327,9 @@ ChatMessage message_from_json(const json& item);
 json to_json(const Session& session);
 Session session_from_json(const json& value);
 
+/// What the user changed in a session, to be made in another copy of it (session_changes.hpp).
+using SessionChange = std::vector<std::function<void(Session&)>>;
+
 /// Sessions as one JSON file each, written atomically. A session interrupted mid-run is marked so on load; nothing is replayed.
 /// Sessions are written on a background thread, newest first: a save replaces any write of the same session still
 /// waiting. The list is read from home/session-index.json, which holds each session's summary, so opening Mason does
@@ -371,6 +379,13 @@ public:
     Session create(const std::string& workspace, Permission permission = Permission::ReviewEdits);
     void save(Session& session);
     void remove(const std::string& id);
+    /// The user changed the session while a run works on a copy of its own (docs/design/review-fixes.md §19). The change
+    /// is written into what was saved last, and goes into every copy saved until end_run.
+    void change_during_run(const Session& before, const Session& after);
+    /// The run's copy as the user should see it: with what they changed meanwhile.
+    Session with_changes(Session session) const;
+    /// The run is over: its copy gets what the user changed meanwhile, and is saved with it.
+    void end_run(Session& session);
 
 private:
     SessionStore(fs::path home, bool persist);
@@ -385,6 +400,10 @@ private:
     std::optional<Session> read_again(const std::string& id, bool interrupted);
     fs::path lock_file(const std::string& id) const { return folder_ / (id + ".lock"); }
     bool running_elsewhere(const Session& session) const;
+    /// What the user changed in the sessions runs work on, oldest first.
+    std::map<std::string, std::vector<SessionChange>> meanwhile_;
+    /// Saves this copy as it is. Called with lock_ held.
+    void write(Session& session);
     /// The app saves from the engine thread and the main thread; saving, creating and removing take this lock.
     mutable std::mutex lock_;
 };

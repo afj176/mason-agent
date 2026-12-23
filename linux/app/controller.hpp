@@ -70,6 +70,9 @@ public:
     void retry_save(const std::string& id);
     /// A send with no model to run: the window says so in a dialog that leads to Models (model_words::kNoModel).
     sigc::signal<void()> no_model;
+    /// Something that can't be taken back waits for a yes: the window shows this and calls `yes` for it.
+    struct Question { std::string title, text, button; std::function<void()> yes; };
+    sigc::signal<void(const Question&)> asks_first;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").
     sigc::signal<void(const std::string& kind, const std::string& path, int line)> present;
 
@@ -80,7 +83,8 @@ public:
     std::string selection;
     void select(const std::string& id);
     void new_session(const std::string& folder = "");
-    void remove_session(const std::string& id);
+    /// Asks before the session is deleted, or says why it can't be now (docs/design/review-fixes.md §19).
+    void delete_session(const std::string& id);
     void set_permission(Permission permission);
     /// Sets the session's access level (docs/design/access.md): Plan is ask-only; the others set the permission.
     void set_level(access_tools::Level level);
@@ -357,7 +361,8 @@ public:
     void new_chat();
     /// Sets the selected chat's reasoning level ("default" for the server's own), output limit (0 for none) and pinned reference.
     void configure_chat(const std::string& reasoning, int max_tokens, const std::string& reference);
-    void remove_chat(const std::string& id);
+    /// Asks before the chat is deleted.
+    void delete_chat(const std::string& id);
     void attach_to_chat(const std::string& path);
     /// Pictures that go with the next coding request (the request box's Attach image), as name and data: address — the
     /// same as @image.png (docs/design/harness-parity.md §13). At most five.
@@ -603,6 +608,12 @@ private:
     void relist();
     /// Saves a changed session and shows it.
     void keep(Session& session);
+    /// Whether a session can be deleted now; when it can't, the user is told why.
+    bool may_delete(const std::string& id);
+    /// The run in this session is over: its copy gets what the user changed meanwhile.
+    void end_run(Session& session);
+    void remove_session(const std::string& id);
+    void remove_chat(const std::string& id);
     /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
     void run_download(const UnfinishedDownload& job);
     /// One kind of work with models, on its own thread: one at a time of each kind.

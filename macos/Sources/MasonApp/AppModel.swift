@@ -37,6 +37,8 @@ final class AppModel: ObservableObject {
     var draftsSaving: Task<Void, Never>?
     /// The ask whose answers panel the user closed with ✕ (see askKey), so the message box shows instead.
     @Published var closedAsk: String?
+    /// The session or chat "Delete …?" asks about (Deleting.swift).
+    @Published var deleteAsk: DeleteAsk?
     /// Sending with no model to run: the "Choose a model first" alert, which leads to Models.
     @Published var noModelShown = false
     /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
@@ -87,7 +89,7 @@ final class AppModel: ObservableObject {
     func retrySessionSave() {
         guard let id = retrySessionID, let current = sessions.first(where: { $0.id == id }), let store else { return }
         do {
-            try store.save(current)
+            try store.saveShown(current)
             retrySessionID = nil
             notice = nil
         } catch { notice = "The session could not be saved: " + describe(error) }
@@ -508,7 +510,7 @@ final class AppModel: ObservableObject {
     }
 
     func deleteChat(_ chat: ChatConversation) {
-        guard !(chatRunning && chat.id == runningChat) else { notice = "Stop the answer before deleting this chat."; return }
+        guard mayDelete(chat) else { return }
         chatStore?.delete(chat.id)
         drafts.forget(.chat(chat.id)); held.forget(.chat(chat.id))
         chats.removeAll { $0.id == chat.id }
@@ -682,7 +684,7 @@ final class AppModel: ObservableObject {
     }
     func save(_ session: Session) {
         replace(session)
-        do { try store?.save(session) } catch { notice = "The session could not be saved: \(describe(error))" }
+        do { try store?.saveShown(session) } catch { notice = "The session could not be saved: \(describe(error))" }
     }
 
     // MARK: one program per session (docs/design/review-fixes.md §14)
@@ -750,7 +752,7 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ session: Session) {
-        guard !(running && session.id == selection) else { notice = "Stop the run before deleting this session."; return }
+        guard mayDelete(session) else { return }
         do { try store?.delete(session.id) } catch { notice = "This session is open in another Mason. Close it there before you delete it."; return }
         drafts.forget(.session(session.id)); held.forget(.session(session.id))
         sessions.removeAll { $0.id == session.id }
@@ -912,6 +914,8 @@ final class AppModel: ObservableObject {
         if !(Agent.isContinue(text) && Agent.continuable(current)) { shown.turns.append(asked) }
         shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
         replace(shown)
+        // From here what the run does and what the user changes in the session go together.
+        store.runStarts(shown)
         // Everything it asks waits in one line: its own questions, its helpers' and its commands' connections'.
         let questions = QuestionLine(session: current.id, changed: { [weak self] in Task { @MainActor in self?.questionsChanged() } })
         self.questions = questions
@@ -990,7 +994,7 @@ final class AppModel: ObservableObject {
             frameWritten(activity)
         case .followUp(let state, let text):
             // The previous request is finished: show it as it ended, and the follow-up as the request now running.
-            var shown = state
+            var shown = store?.runFollows(state) ?? state
             var next = Turn(request: text, firstActivity: state.activities.count)
             next.started = Date()
             shown.turns.append(next)
@@ -1030,7 +1034,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func finish(_ result: Session) {
+    private func finish(_ ended: Session) {
+        // With what the user changed in the session meanwhile.
+        let result = store?.runEnded(ended) ?? ended
         questions?.close(); questions = nil; asking = nil; imageModelLoading = false
         // A run that ends on a question shows its answers panel at once, even when an earlier panel with the same
         // words was closed.
@@ -1099,15 +1105,18 @@ final class AppModel: ObservableObject {
         running = true; runningSession = current.id; liveActivities = []
         live.begin(status: LiveWords.checkingPhase)
         live.push(.check(LiveWords.compacting))
+        store.runStarts(current)
         runTask = Task {
             var working = current
             do {
                 if try await Compaction.compact(&working, model: client, keep: 0) {
+                    working = store.runEnded(working)
                     try store.save(working)
                     replace(working)
                     notice = "The conversation was replaced by a summary, which goes with your next request. The original messages are kept."
                 } else { notice = "There is nothing to compact yet." }
             } catch { notice = describe(error) }
+            _ = store.runEnded(current)
             live.end()
             running = false
             settleModels()

@@ -10523,6 +10523,8 @@ int main(int argc, char** argv) {
         {"numbers in text", test_numbers_in_text},
         {"rich blocks: shown as their source", test_undrawn_blocks}, {"rich blocks: limits", test_block_limits}, {"rich blocks: scrambled", test_scrambled_blocks},
         {"a removed model server", test_removed_server},
+        {"restart after an update", test_restart_after_update},
+        {"changes during a run", test_changes_during_a_run},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

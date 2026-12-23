@@ -469,6 +469,8 @@ public final class SessionStore: @unchecked Sendable {
     /// Each session's latest save; a queued write that is no longer the latest is skipped (newest wins).
     private var generations: [UUID: Int] = [:]
     private var indexPending = false
+    /// The sessions a request runs in, with what the user changes in them meanwhile (RunEdits.swift).
+    let running = RunningSessions()
     /// One writer, in order: saves during a run are encoded and written here, off the run's own path.
     private let writer = DispatchQueue(label: "mason.sessions.writer", qos: .utility)
     // Compact JSON: a session is written after every tool call, and spaces only cost time (harness-speed.md §9).
@@ -624,7 +626,7 @@ public final class SessionStore: @unchecked Sendable {
             writer.async { [weak self] in self?.writeFailures[session.id] = MasonError(SessionLock.elsewhereWords) }
             return
         }
-        var copy = session
+        var copy = running.ran(session)
         copy.updated = Date()
         let generation = remember(copy)
         let encoder = encoder
@@ -707,6 +709,7 @@ public final class SessionStore: @unchecked Sendable {
     }
 
     public func delete(_ id: UUID) throws {
+        guard !running.has(id) else { throw MasonError(RunEdits.stopFirst) }
         guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
         lock.lock()
         loaded[id] = nil

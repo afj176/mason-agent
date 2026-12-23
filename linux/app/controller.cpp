@@ -39,6 +39,7 @@ namespace mason::app {
 
 namespace {
 constexpr const char* kStillGoing = "This run is still going in the background. Watch it here, or stop it first in Settings › Background.";
+constexpr const char* kOpenThere = "This session is open in another Mason. Close it there before you delete it.";
 }  // namespace
 
 Controller::Controller() {
@@ -219,7 +220,7 @@ void Controller::flush_feed() {
             }
             case AgentEvent::Kind::FollowUp: {
                 // The previous request is finished: show it as it ended, and the follow-up as the request now running.
-                Session shown = *event.session;
+                Session shown = store_->with_changes(*event.session);
                 Turn turn;
                 turn.request = event.text;
                 turn.first_activity = shown.activities.size();
@@ -276,15 +277,7 @@ void Controller::look_at_session(bool say) {
     if (say && (view.changed || elsewhere != before)) changed.emit();
 }
 
-bool Controller::works_in_background(const std::string& id) const {
-    try {
-        for (const auto& [run, state] : background::all(nullptr, store_->home())) {
-            if (state.session == id && state.active()) return true;
-        }
-    } catch (const std::exception&) {
-    }
-    return false;
-}
+bool Controller::works_in_background(const std::string& id) const { return store_ && background::works_on(id, store_->home()); }
 
 bool Controller::claim(const std::string& id) {
     std::optional<Session> changed_there;
@@ -536,7 +529,10 @@ void Controller::retry_save(const std::string& id) {
 
 void Controller::keep(Session& session) {
     try {
-        store_->save(session);
+        // A run works on a copy of its own and saves that one: what the user changes meanwhile has to be in it too.
+        const auto shown = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == session.id; });
+        if (running && session.id == running_session && shown != sessions_.end()) store_->change_during_run(*shown, session);
+        else store_->save(session);
         // A write of this session that failed in the background is said now; the newest copy is kept for the next.
         if (const std::string failed = store_->take_write_error(session.id); !failed.empty()) notice.emit(failed);
     } catch (const std::exception& error) {
@@ -925,15 +921,28 @@ void Controller::new_session(const std::string& folder) {
     changed.emit();
 }
 
+bool Controller::may_delete(const std::string& id) {
+    if ((running && id == running_session) || works_in_background(id)) notice.emit("Stop the run before deleting this session.");
+    else if (store_ && store_->elsewhere(id)) notice.emit(kOpenThere);
+    else return true;
+    return false;
+}
+
+void Controller::delete_session(const std::string& id) {
+    const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (found == sessions_.end() || !may_delete(id)) return;
+    asks_first.emit({"Delete coding session?",
+                     found->title + "\n" + found->workspace + "\n\nDeletes this session's conversation, activity, checkpoints and saved change history. Workspace files stay on disk; deleting a session does not undo its edits.",
+                     "Delete session", [this, id] { remove_session(id); }});
+}
+
 void Controller::remove_session(const std::string& id) {
-    if (running && id == selection) {
-        notice.emit("Stop the run before deleting this session.");
-        return;
-    }
+    // It may have started to work, or was opened elsewhere, while the question was open.
+    if (!may_delete(id)) return;
     try {
         if (store_) store_->remove(id);
     } catch (const std::exception&) {
-        notice.emit("This session is open in another Mason. Close it there before you delete it.");
+        notice.emit(kOpenThere);
         return;
     }
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; }), sessions_.end());
@@ -1241,6 +1250,8 @@ void Controller::send(const std::string& text) {
             Turn turn;
             turn.request = review::request(input, shown.comments);
             answering_pins = design::comments(shown);
+            // They went with this request; what is pinned from now on waits for the next one.
+            shown.comments.clear();
             turn.first_activity = shown.activities.size();
             live_turn_id = turn.id;
             shown.turns.push_back(std::move(turn));
@@ -1294,12 +1305,13 @@ void Controller::send(const std::string& text) {
         if (!*alive) return;
         SessionStore::flush();
         const auto save_error = store_->take_write_error(working.id);
-        post([this, working, save_error] {
+        post([this, working, save_error]() mutable {
             approval.reset();
             if (!computer_app.empty()) {
                 computer_app.clear();
                 computer_changed.emit("");
             }
+            end_run(working);
             replace(working);
             const std::optional<EndingStyle> look = working.ending ? ending_style(working.ending->code) : std::nullopt;
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
@@ -1318,6 +1330,15 @@ void Controller::send(const std::string& text) {
         });
     });
     changed.emit();
+}
+
+void Controller::end_run(Session& session) {
+    // Its name, comments and plan as the user left them while it ran (docs/design/review-fixes.md §19).
+    try {
+        store_->end_run(session);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
 }
 
 void Controller::follow_up(const std::string& text, bool steer) {
@@ -1474,6 +1495,13 @@ void Controller::new_chat() {
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }
+}
+
+void Controller::delete_chat(const std::string& id) {
+    const auto found = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == id; });
+    if (found == chats_.end()) return;
+    if (chat_running && id == chat_selection) { notice.emit("Stop the answer before deleting this chat."); return; }
+    asks_first.emit({"Delete this chat?", "“" + found->title + "” and its messages will be removed from this computer.", "Delete", [this, id] { remove_chat(id); }});
 }
 
 void Controller::remove_chat(const std::string& id) {
@@ -1676,8 +1704,14 @@ void Controller::compact() {
         } catch (const std::exception& error) {
             message = error.what();
         }
-        post([this, working, done, message] {
-            if (done) replace(working);
+        post([this, working, done, message]() mutable {
+            // Without a summary the session stays as it is shown.
+            const Session* shown = done ? nullptr : whole(working.id);
+            if (shown) working = *shown;
+            if (done || shown) {
+                end_run(working);
+                replace(working);
+            }
             running = false;
             live.finish();
             changed.emit();

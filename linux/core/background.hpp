@@ -100,6 +100,8 @@ std::string start(const std::string& program, const Workspace& workspace, const 
 /// The run's state. A worker that has gone without finishing is reported as stopped.
 TaskStatus status(const std::string& id, const fs::path& home);
 std::optional<BackgroundTask> task(const std::string& id, const fs::path& home);
+/// Whether a run that has not ended works in this session. Its own worker writes the session then.
+bool works_on(const std::string& session, const fs::path& home);
 /// Every run, newest first; only one project's when `workspace` is given.
 std::vector<std::pair<BackgroundTask, TaskStatus>> all(const Workspace* workspace, const fs::path& home);
 /// The end of what the run has done so far, one JSON object per line.

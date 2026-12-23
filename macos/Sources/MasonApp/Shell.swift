@@ -290,7 +290,7 @@ struct ShellSidebar: View {
                                 if model.chatApproval?.chat == chat.id { AsksPill() }
                                 else if model.chatRunning, model.runningChat == chat.id { Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running") }
                             }
-                            .contextMenu { Button("Delete Chat", role: .destructive) { model.deleteChat(chat) } }
+                            .contextMenu { Button("Delete Chat…", role: .destructive) { model.askToDelete(chat) } }
                         }
                     }
                     if model.sessions.isEmpty {
@@ -369,7 +369,7 @@ struct SessionRow: View {
             Button("Export a Sanitized Copy…") { model.exportSession(session, sanitize: true) }
             Button("Import a Session Into This Project…") { model.importSession(into: project) }
             Divider()
-            Button("Delete Session", role: .destructive) { model.delete(session) }
+            Button("Delete Session…", role: .destructive) { model.askToDelete(session) }
         }
     }
 }
@@ -385,7 +385,6 @@ struct SessionHeader: View {
     var compact = false
     @State private var renaming = false
     @State private var newTitle = ""
-    @State private var confirmDelete = false
     @State private var forking = false
     @State private var worktreeName = ""
 
@@ -445,9 +444,6 @@ struct SessionHeader: View {
         } message: {
             Text("Fork the current checkout, including pending file edits, and continue in a sibling worktree.")
         }
-        .confirmationDialog("Delete \(session.title)?", isPresented: $confirmDelete) {
-            Button("Delete Session", role: .destructive) { model.delete(session) }
-        } message: { Text("The session's conversation is removed. Files in the project stay as they are.") }
     }
 
     /// Everything else a session can do, so nothing from the earlier window is out of reach.
@@ -462,7 +458,7 @@ struct SessionHeader: View {
                 .help("Opens every step with its full output, as it happens. Off: one line each.")
             Divider()
             Button("Session Settings…") { openSettings() }
-            Button("Delete Session…", role: .destructive) { confirmDelete = true }
+            Button("Delete Session…", role: .destructive) { model.askToDelete(session) }
             // Under More, only what Codex and Claude Code also offer for a session (follow-codex-claude): background
             // tasks, commit and pull request, the model, undo, fork and export. Mason's other tools stay reachable from
             // their panels and slash commands.

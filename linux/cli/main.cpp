@@ -1553,6 +1553,7 @@ private:
                 const int chosen = words.size() == 2 ? std::atoi(words[1].c_str()) : 0;
                 if (chosen < 1 || static_cast<size_t>(chosen) > mine.size()) throw Error("Use /sessions delete NUMBER. /sessions lists them.");
                 const Session doomed = mine[static_cast<size_t>(chosen) - 1];
+                if (background::works_on(doomed.id, store_.home())) throw Error("Stop the run before deleting this session.");
                 const std::string question = "Delete session " + std::to_string(chosen) + ", " + doomed.title + "?";
                 if (!term::interactive) { term::line("  " + question + " Not confirmed: there is no terminal to ask."); return true; }
                 term::write("  " + question + " y/n ");

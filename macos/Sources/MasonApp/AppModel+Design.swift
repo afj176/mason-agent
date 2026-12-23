@@ -94,6 +94,8 @@ final class DesignModel: ObservableObject {
     var opener = DesignLive.Opener()
     /// The picture of each frame with its marks, made when a mark is drawn, sent with the next message (§7).
     var markPictures: [String: String] = [:]
+    /// The marks that went with the running request.
+    var marksSent: [DesignMark] = []
 
     // Look, Match and Stretch (docs/design/design-canvas.md §6–§8): the one design system every view here reads.
     /// What the design system offers the Look bar, or nil without a tokens file.
@@ -661,11 +663,18 @@ extension AppModel {
         // A frame the run never finished writing stops drawing; a proposal the run wrote is read back.
         design.drafts = [:]; design.draftLines = [:]
         design.reload()
-        if !result.designState.marks.isEmpty {
+        let sent = Set(design.marksSent.map(\.id))
+        design.marksSent = []
+        if result.designState.marks.contains(where: { sent.contains($0.id) }) {
             var cleared = result
-            cleared.designState.marks = []
+            cleared.designState.marks.removeAll { sent.contains($0.id) }
             save(cleared)
-            design.markPictures = design.markPictures.filter { !$0.key.hasPrefix(result.id.uuidString + "|") }
+            // Marks drawn since stay for the next message, in a picture without the ones that went.
+            let prefix = result.id.uuidString + "|"
+            for key in design.markPictures.keys where key.hasPrefix(prefix) {
+                design.markPictures[key] = nil
+                pictureMarks(on: String(key.dropFirst(prefix.count)), in: cleared)
+            }
         }
         guard designBuilding else { return }
         designBuilding = false
@@ -792,7 +801,7 @@ extension AppModel {
             if !list.isEmpty { draft = DesignAdjust.request(list) + (draft.isEmpty ? "" : "\n\n" + draft); clearPendingAdjustments(); send() }
             return
         }
-        let name = (design.focus.map(DesignState.name(of:)) ?? "frame") as NSString
+        let name = (design.focus.map(DesignState.name(of:)) ?? "frame") as NSString, id = selection
         design.showingBefore = true
         design.showAdjustments(list)
         DesignSnapshot.take(view, name: name.deletingPathExtension + "-before") { [weak self] before in
@@ -800,7 +809,8 @@ extension AppModel {
             self.design.showingBefore = false
             self.design.showAdjustments(list)
             DesignSnapshot.take(view, name: name.deletingPathExtension + "-after") { [weak self] after in
-                guard let self, var current = self.editable() else { return }
+                // Another session may have been opened while the pictures were taken; the changes wait in their own.
+                guard let self, self.selection == id, var current = self.editable() else { return }
                 let pictures = [before, after].compactMap { $0 }
                 if !pictures.isEmpty { current.pendingImages = (current.pendingImages ?? []) + pictures; self.save(current) }
                 self.draft = DesignAdjust.request(list) + (self.draft.isEmpty ? "" : "\n\n" + self.draft)
@@ -893,7 +903,9 @@ extension AppModel {
 
     /// The message with this session's marks described by element (after what was typed), and their pictures (§7).
     func designMarksSent(_ text: String, in current: Session) -> (String, [String]) {
-        guard case let marks = current.designState.marks, !marks.isEmpty else { return (text, []) }
+        let marks = current.designState.marks
+        design.marksSent = marks
+        guard !marks.isEmpty else { return (text, []) }
         let frames = marks.reduce(into: [String]()) { if !$0.contains($1.frame) { $0.append($1.frame) } }
         let described = DesignMarks.request(marks)
         return ((text.isEmpty ? "" : text + "\n\n") + described, frames.compactMap { design.markPictures[AppModel.markKey(current, $0)] })

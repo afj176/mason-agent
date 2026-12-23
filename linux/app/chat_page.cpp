@@ -384,7 +384,7 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
         });
         actions->add_action("delete", [this] {
             Glib::signal_idle().connect_once([this] {
-                if (const ChatConversation* current = controller_.chat()) controller_.remove_chat(current->id);
+                if (const ChatConversation* current = controller_.chat()) controller_.delete_chat(current->id);
             });
         });
         more_.set_menu_model(model);
@@ -563,7 +563,7 @@ void ChatPage::refresh() {
             remove->set_tooltip_text("Delete this chat");
             gtk_accessible_update_property(GTK_ACCESSIBLE(remove->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Delete chat " + chat.title).c_str(), -1);
             const std::string id = chat.id;
-            remove->signal_clicked().connect([this, id] { controller_.remove_chat(id); });
+            remove->signal_clicked().connect([this, id] { controller_.delete_chat(id); });
             auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
             line->append(*title);
             line->append(*remove);

@@ -1032,7 +1032,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         actions->add_action("worktree", later([this] { choose_worktree_fork(); }));
         actions->add_action("export", later([this] { if (const Session* s = controller_.session()) choose_export(s->id, s->title, false); }));
         actions->add_action("settings", later([this] { show_center("settings"); }));
-        actions->add_action("delete", later([this] { if (const Session* s = controller_.session()) controller_.remove_session(s->id); }));
+        actions->add_action("delete", later([this] { if (const Session* s = controller_.session()) controller_.delete_session(s->id); }));
         header_more_.set_menu_model(menu);
         header_more_.insert_action_group("session", actions);
     }
@@ -1251,6 +1251,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     controller_.computer_changed.connect([this](const std::string& app) { show_strip(app); });
     // With no model to run, say so in a dialog that leads to Models, not in a toast where it is easy to miss.
     controller_.no_model.connect([this] { show_no_model(); });
+    controller_.asks_first.connect([this](const Controller::Question& question) { ask_first(question); });
     controller_.models_requested.connect([this] {
         show_center("models");
         models_.show_page("card");
@@ -1434,6 +1435,33 @@ void MainWindow::ask_git(const std::string& text) {
     adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "init", ADW_RESPONSE_SUGGESTED);
     adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
     g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
+}
+
+void MainWindow::ask_first(const Controller::Question& question) {
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        if (std::string(response ? response : "") == "yes") Glib::signal_idle().connect_once(*static_cast<std::function<void()>*>(data));
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<std::function<void()>*>(data); };
+    auto* yes = new std::function<void()>(question.yes);
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(question.title.c_str(), question.text.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "yes", question.button.c_str());
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "yes", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), yes, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(window_));
+#else
+    GtkWidget* dialog = adw_message_dialog_new(GTK_WINDOW(window_), question.title.c_str(), question.text.c_str());
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Cancel");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "yes", question.button.c_str());
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "yes", ADW_RESPONSE_DESTRUCTIVE);
+    adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), yes, release, GConnectFlags(0));
     gtk_window_present(GTK_WINDOW(dialog));
 #endif
 }
@@ -2031,7 +2059,7 @@ void MainWindow::refresh_sidebar() {
             menu->append("Delete Session", "row.delete");
             auto actions = Gio::SimpleActionGroup::create();
             const std::string id = item.id, named = item.title, folder = item.workspace;
-            actions->add_action("delete", [this, id] { controller_.remove_session(id); });
+            actions->add_action("delete", [this, id] { Glib::signal_idle().connect_once([this, id] { controller_.delete_session(id); }); });
             const bool automatic = item.automatic_compaction;
             actions->add_action_bool("autocompact", [this, id, automatic] {
                 Glib::signal_idle().connect_once([this, id, automatic] { controller_.set_automatic_compaction(id, !automatic); });
@@ -2068,7 +2096,7 @@ void MainWindow::refresh_sidebar() {
         menu->append("Delete Chat", "chatrow.delete");
         auto actions = Gio::SimpleActionGroup::create();
         const std::string id = chat.id;
-        actions->add_action("delete", [this, id] { Glib::signal_idle().connect_once([this, id] { controller_.remove_chat(id); }); });
+        actions->add_action("delete", [this, id] { Glib::signal_idle().connect_once([this, id] { controller_.delete_chat(id); }); });
         row->insert_action_group("chatrow", actions);
         auto* popover = Gtk::make_managed<Gtk::PopoverMenu>(menu);
         popover->set_parent(*row);

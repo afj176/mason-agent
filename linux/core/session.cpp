@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "chat.hpp"
+#include "session_changes.hpp"
 #include "session_lock.hpp"
 
 #include <algorithm>
@@ -845,6 +846,48 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 void SessionStore::save(Session& session) {
     if (!take(session.id)) throw Error(session_lock::kElsewhere);
     std::lock_guard<std::mutex> guard(lock_);
+    const auto changed = meanwhile_.find(session.id);
+    if (changed == meanwhile_.end()) return write(session);
+    // A run saves its own copy, which stays as it is while the run works on it.
+    Session copy = session;
+    for (const SessionChange& change : changed->second) session_changes::make(change, copy);
+    write(copy);
+    session.updated = copy.updated;
+}
+
+void SessionStore::change_during_run(const Session& before, const Session& after) {
+    std::lock_guard<std::mutex> guard(lock_);
+    std::vector<SessionChange>& changes = meanwhile_[after.id];
+    changes.push_back(session_changes::between(before, after));
+    // On disk at once, so it is not lost with the run. One that can't be read now gets it with the run's next save.
+    const auto listed = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == after.id; });
+    std::optional<Session> latest = listed != sessions_.end() ? whole(*listed) : std::nullopt;
+    if (!latest || latest->partial) return;
+    // Read from disk, a session that runs is taken for one that was cut off.
+    latest->state = listed->state;
+    latest->detail = listed->detail;
+    for (const SessionChange& change : changes) session_changes::make(change, *latest);
+    write(*latest);
+}
+
+Session SessionStore::with_changes(Session session) const {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (const auto changed = meanwhile_.find(session.id); changed != meanwhile_.end()) {
+        for (const SessionChange& change : changed->second) session_changes::make(change, session);
+    }
+    return session;
+}
+
+void SessionStore::end_run(Session& session) {
+    std::lock_guard<std::mutex> guard(lock_);
+    const auto changed = meanwhile_.find(session.id);
+    if (changed == meanwhile_.end()) return;
+    for (const SessionChange& change : changed->second) session_changes::make(change, session);
+    meanwhile_.erase(changed);
+    write(session);
+}
+
+void SessionStore::write(Session& session) {
     // A summary from the index is never written as the session: its conversation, activities and turns are read
     // first and kept, with the summary's own changes on top.
     if (session.partial) {
@@ -898,6 +941,7 @@ void SessionStore::remove(const std::string& id) {
     if (persist_) writer().add({home_, id, nullptr, true});
     kept_.erase(id);
     recent_.erase(id);
+    meanwhile_.erase(id);
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; }), sessions_.end());
     if (persist_) session_lock::release(lock_file(id));
 }
