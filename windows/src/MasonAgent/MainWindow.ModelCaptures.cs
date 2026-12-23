@@ -104,6 +104,14 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-discover-compare", () => Find(at: m => new(DiscoverStep.Compare, Ids: m.DistinctBy(x => x.Id).Take(3).Select(x => x.Id).ToArray()))));
         extraCaptures.Add(("models-discover-title", () => { Find(); OpenTitleList(); }));
 
+        // A model running without the image reader beside it, with and without a newer llama.cpp that may read it.
+        void WithoutReader(bool newer)
+        {
+            var live = Served(gemma, 32768) with { ReaderNote = ModelLoadLog.ReaderOff(true, true) };
+            Show([live], live); if (newer) SetLlamaNotice(new(13638, 13019, "CUDA", "b13638", new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b13638"), "cuda-12.4")); ModelsChanged?.Invoke();
+        }
+        extraCaptures.Add(("models-reader-off", () => WithoutReader(true)));
+        extraCaptures.Add(("models-reader-off-newest", () => WithoutReader(false)));
         extraCaptures.Add(("models-start", () => Show([], null)));
         extraCaptures.Add(("models-picker", () => { Show([], null); Press("Choose a model"); }));
         extraCaptures.Add(("models-picker-hub", () =>

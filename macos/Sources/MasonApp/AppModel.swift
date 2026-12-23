@@ -1202,6 +1202,12 @@ final class AppModel: ObservableObject {
                 if takesOver { self.use(started.endpoint, name: model.displayName) }
                 // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
                 if let said = started.startNote { self.notice = said }
+                // Without its picture reader: a newer llama.cpp is looked for now, past the stable release.
+                if let off = started.readerNote {
+                    self.notice = off
+                    let home = self.dataHome
+                    Task { [weak self] in _ = await RuntimeCheck.refresh(home: home); self?.refreshRuntimeNotice() }
+                }
                 self.sendHeld()
             } catch is CancellationError {
                 done()
@@ -1280,7 +1286,9 @@ final class AppModel: ObservableObject {
         let old = runtimePath
         modelTask = Task {
             do {
+                let beyond = RuntimeCheck.beyond(home: dataHome, runtime: old)
                 let release = try await RuntimeCheck.checkNow(home: dataHome)
+                try LlamaRuntime.requireNewer(release, than: beyond)
                 let path = try await LlamaRuntime.install(release, progress: { [weak self] text in Task { @MainActor in self?.modelBusy = text } }, work: { [weak self] step in
                     Task { @MainActor in if self?.modelsPage.engineWork != nil { self?.modelsPage.engineWork = step } }
                 })

@@ -118,9 +118,12 @@ std::string asset_suffix(bool vulkan = false);
 bool vulkan_loader();
 /// The newest non-draft, non-prerelease release in GitHub's list that has a pinned asset with `suffix`. Nothing when none has.
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix);
-/// Resolve the stable release. Fetch receives zero for metadata or the exact size of nightly-tag.txt.
-Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch);
-Release latest(const CancelToken& cancel = nullptr, bool vulkan = false);
+/// Resolve the stable release. Fetch receives zero for metadata or the exact size of nightly-tag.txt. When build `beyond`
+/// is too old for a model here and the stable release is no newer, the newest numbered build is taken, if that is.
+Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch, int beyond = 0);
+Release latest(const CancelToken& cancel = nullptr, bool vulkan = false, int beyond = 0);
+/// Throws when a build that is too old for a model here is the newest there is.
+void require_newer(const Release& release, int beyond);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
 /// name when the build's folder is in use) and returns the llama-server path. Older builds are kept. `bytes` hears how
 /// much of the download is here.
@@ -146,8 +149,17 @@ std::optional<bool> loads(const Library& library, const std::string& architectur
 struct CheckState {
     std::time_t checked_at = 0;
     std::optional<Release> latest;
+    /// The models a build (`lacks_in`, its path and time) turned out too old for, wholly or for their images.
+    std::vector<std::string> lacks;
+    std::string lacks_in;
 };
 CheckState load_check(const fs::path& home);
+/// The models this build turned out too old for. One replaced in place is another build.
+std::vector<std::string> lacks(const fs::path& home, const std::string& runtime);
+/// Remembers that this build is too old for a model, so the next check looks past the stable release.
+void save_lack(const fs::path& home, const std::string& runtime, const std::string& model);
+/// This build's number when it is too old for a model here, else 0: what `latest` has to go beyond.
+int beyond(const fs::path& home, const std::string& runtime);
 /// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws. Once `cancel` is set
 /// the check gives up and records nothing, so the next start asks again.
 CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get = nullptr, const CancelToken& cancel = nullptr);
@@ -165,6 +177,18 @@ std::string runtime_too_old_text(const std::string& architecture);
 /// Reads why llama-server stopped from its log: an architecture it doesn't know, out of GPU memory, or its last line.
 /// Empty when the log says nothing useful. `architecture` receives the unknown architecture when that was the cause.
 std::string load_failure(const std::string& log_tail, std::string* architecture = nullptr);
+
+/// The picture reader (mmproj) beside a model didn't load; the model itself may. `too_new`: this llama.cpp doesn't know it.
+struct ReaderFailed : Error {
+    explicit ReaderFailed(bool too_new);
+    bool too_new;
+};
+/// llama.cpp doesn't know the kind of reader. It says so at once, then reads all the weights before it stops.
+bool unknown_reader(const std::string& log_tail);
+/// The model stopped over its reader and nothing else: memory has its own answer, a smaller size.
+bool reader_failed(const std::string& log_tail);
+/// `Images are off: this llama.cpp can't read them for this model yet.` `sees` is false for a reader of sound only.
+std::string reader_off_text(bool too_new, bool sees);
 
 /// After a server lists the model: poll /health until 200 (503 is still loading; 404 is an older build, which goes on),
 /// then send one warm-up reply (`Reply with OK.`, 8 tokens) and retry it on 503 or a timeout, until `deadline`.
@@ -244,10 +268,12 @@ public:
     /// Said once it started, when it started at a smaller size than asked: "Started at 64K: 128K did not fit in the
     /// graphics card's memory." (docs/design/run-fixes.md §3).
     std::string note;
+    /// "Images are off: …" when it runs without the reader beside it, else empty.
+    std::string reader_note;
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices);
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;

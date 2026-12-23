@@ -55,6 +55,10 @@ Bug fixes that come with it:
   size and SHA-256 and allow only the numbered build it names, even if GitHub marks that build as a prerelease.
   Require official GitHub download URLs and SHA-256 digests for the platform's archives, including matching CUDA
   runtime libraries on Windows.
+- A stable release can be older than a model. When the managed build turned out too old for a model here (`lacks` in
+  `runtime-check.json`, kept until that build is replaced) and the stable release is no newer, take the newest numbered
+  build with verified files for this computer. Everyone else stays on stable. When there is nothing newer, say
+  `You have b<n>, the newest llama.cpp there is. Mason looks for a newer one every day.`
 - An unknown current build number never counts as outdated.
 - Install into a fresh folder name when the target is in use (no delete of a loaded build).
 - macOS/Linux: sort managed builds by build number, not as strings; a user's own build chosen in settings is not
@@ -72,6 +76,19 @@ the `libllama` next to `llama-server`). When the build can't load it:
 - Every load path checks it first: picker, Models page, role auto-start, quick setup, CLI `/models start`.
 - If a load still fails with llama.cpp's `unknown model architecture`, the error says
   `This llama.cpp can't run <arch> models yet. Update llama.cpp and try again.` with the same button.
+
+### The image reader is too new, or doesn't load
+
+The model runs without the reader (`mmproj`) beside it; only images are off.
+
+- `unknown projector type` in the log: stop at once (a model running inside Mason ends by itself), remember it in
+  `lacks`, and start again without the reader. Later starts on that build leave it out from the beginning.
+- `failed to load multimodal model` for another reason, but not for memory: start again without it, remember nothing.
+- The card says `Images are off: this llama.cpp can't read them for this model yet.` (or `… the image reader beside this
+  model didn't load.`; `Sound is off: …` for a reader of sound only), then `llama.cpp b<new> is out.` with `Update
+  llama.cpp`, or `Release page` for the user's own build. The CLI prints the same after a start.
+- Until then the model isn't said to read images anywhere. Its failed try is not a failed start, and memory measured
+  without the reader is not kept as what the model takes.
 
 ## D. Loaded means ready
 

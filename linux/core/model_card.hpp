@@ -111,12 +111,14 @@ struct Segment {
 
 /// What stands between the engine and the graphics chip, in the card's notice box.
 struct Notice {
-    enum class Fix { None, GetVulkan, CheckAgain };
+    enum class Fix { None, GetVulkan, CheckAgain, UpdateEngine, OpenReleases };
     std::string heading, text, button;
     Fix fix = Fix::None;
 };
 /// The notice for this reading, or nothing. `full_speed`: this model would sit wholly on the chip.
 std::optional<Notice> engine_notice(const MemoryReading& memory, bool full_speed);
+/// A model that runs without its reader: what is off, and the newer engine (`update`, its tag) that may read it.
+Notice reader_notice(const std::string& note, const std::string& update, bool managed);
 
 enum class State { NotLoaded, Loading, InUse, OtherInUse, Loaded };
 enum class Action { Load, Reload, Switch, Alongside, Use, Unload, TestSpeed };

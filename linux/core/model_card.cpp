@@ -209,6 +209,12 @@ std::optional<Notice> engine_notice(const MemoryReading& memory, bool full_speed
     }
 }
 
+Notice reader_notice(const std::string& note, const std::string& update, bool managed) {
+    if (!update.empty()) return {note, "llama.cpp " + update + " is out.", "Update llama.cpp", Notice::Fix::UpdateEngine};
+    if (!managed) return {note, "", "Release page", Notice::Fix::OpenReleases};
+    return {note, "", "", Notice::Fix::None};
+}
+
 // ---- the card ---------------------------------------------------------------------------------------------------
 
 static const char* const kTooBig = "Too big for this computer";

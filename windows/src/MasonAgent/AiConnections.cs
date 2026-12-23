@@ -20,6 +20,13 @@ public sealed class ModelLoadException(string reason, string? log = null, string
     public string? Architecture => architecture;
 }
 
+/// <summary>The picture reader beside a model didn't load; the model itself may. <see cref="TooNew"/> when this llama.cpp doesn't
+/// know the reader, so a newer one may.</summary>
+public sealed class ModelReaderException(bool tooNew, string reason) : InvalidOperationException(reason)
+{
+    public bool TooNew => tooNew;
+}
+
 /// <summary>Reads a loading server's log: its load percent when it prints one, and the plain reason when it stops.</summary>
 public static partial class ModelLoadLog
 {
@@ -53,6 +60,13 @@ public static partial class ModelLoadLog
         if (last.Length > 240) last = last[..240] + "…";
         return "llama.cpp stopped while loading: " + last;
     }
+    /// <summary>llama.cpp doesn't know the kind of reader (mmproj) beside the model. It says so at once, then reads all the weights before it stops.</summary>
+    public static bool UnknownReader(string tail) => tail.Contains("unknown projector type", StringComparison.OrdinalIgnoreCase);
+    /// <summary>The model stopped over its reader and nothing else: memory has its own answer, a smaller size.</summary>
+    public static bool ReaderFailed(string tail) => UnknownReader(tail) || tail.Contains("failed to load multimodal model", StringComparison.OrdinalIgnoreCase) && !OutOfMemory().IsMatch(tail);
+    /// <summary>What a model that started without its reader says. <paramref name="sees"/> is false for a reader of sound only.</summary>
+    public static string ReaderOff(bool tooNew, bool sees) => (sees ? "Images are off: " : "Sound is off: ")
+        + (tooNew ? $"this llama.cpp can’t read {(sees ? "them" : "it")} for this model yet." : $"the {(sees ? "image" : "sound")} reader beside this model didn’t load.");
     [System.Text.RegularExpressions.GeneratedRegex(@"(?i)out of memory|failed to allocate .*buffer|cudaMalloc failed|ErrorOutOfDeviceMemory")] private static partial System.Text.RegularExpressions.Regex OutOfMemory();
     [System.Text.RegularExpressions.GeneratedRegex(@"(?i)allocat\w*\s+([0-9]+(?:\.[0-9]+)?)\s*MiB")] private static partial System.Text.RegularExpressions.Regex Allocation();
     [System.Text.RegularExpressions.GeneratedRegex(@"(?i)error|failed|invalid|fatal|exception|unable|cannot|can't")] private static partial System.Text.RegularExpressions.Regex Problem();

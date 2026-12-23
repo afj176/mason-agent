@@ -62,7 +62,7 @@ internal sealed partial class Interactive
     {
         if (local.Length == 0) await Scan();
         var reading = await ReadMemory(local);
-        var settings = Library(); var facts = await Facts(settings, CancellationToken.None); bool managed = LlamaRuntime.IsManaged(settings.LlamaServer);
+        var settings = Library(); var facts = await Facts(settings, CancellationToken.None); bool managed = LlamaRuntime.IsManaged(settings.LlamaServer); var lacks = LlamaRuntime.Lacks(host, settings.LlamaServer);
         var rows = await Task.Run(() => local.Select(m =>
         {
             var about = m.Launchable ? ModelAbilities.Describe(m) : default;
@@ -72,7 +72,8 @@ internal sealed partial class Interactive
                 : !Startable(m) ? "Load it in the desktop app." : ModelCompatibility.Pick(m, facts, settings.LlamaServer, managed) is { CanPick: false } pick ? pick.Text : null;
             ContextTile[] tiles = m.Launchable ? Tiles(m, room, record) : [];
             var setup = LoadedFile(m) is { } live ? SetupOf(live) : StartSetup(m, room);
-            return new FileRow(m, about.Merged, about.Specialty, record, ModelsCard.ReadsImages(about.Merged, memory?.ReaderSees == true), setup, tiles, cant);
+            bool off = LoadedFile(m)?.ReaderNote != null || lacks.Contains(m.Path); var declared = off ? ModelsCard.WithoutReader(about.Merged) : about.Merged;
+            return new FileRow(m, declared, about.Specialty, record, ModelsCard.ReadsImages(declared, memory?.ReaderSees == true && !off), setup, tiles, cant);
         }).ToArray());
         return (rows, reading);
     }
@@ -91,7 +92,7 @@ internal sealed partial class Interactive
             var memory = reading.Profiles.GetValueOrDefault(live.Model.Path); var room = RoomFor(live.Model, reading); var view = ModelsCard.View(memory, room, setup, HistoryOf(live.Model, setup, reading));
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
                 + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
-            Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, memory?.ReaderSees == true).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
+            Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, memory?.ReaderSees == true && live.ReaderNote == null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
             if (ModelLadder.PrecisionWarning(live.Model) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
             double held = HeldGiB(live, reading), total = live.OnGpu ? ModelsCard.TotalGiB(room) : room?.SystemTotalGiB ?? 0; bool shared = live.OnGpu && ModelsCard.Shared(room); var chip = ModelsCard.CardName(room);
             Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsCard.CodingLine(setup.Context, row.Record).Text, ModelsCard.PlacementLine(setup, chip, view.SystemGiB, memory?.Blocks ?? 0, view.Known, shared: shared, noGraphics: ModelsCard.NoGraphics(room)).Text,

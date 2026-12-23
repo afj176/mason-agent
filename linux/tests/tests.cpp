@@ -5134,6 +5134,9 @@ port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') +
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
 if mode == 'arch':
     print("llama_model_load: error loading model architecture: unknown model architecture: 'qwen9'", flush=True); sys.exit(1)
+if mode in ('reader', 'broken') and '--mmproj' in args:
+    if mode == 'reader': print("E mtmd_get_memory_usage: error: load_hparams: unknown projector type: muse-glimmer-1.5", flush=True); import time; time.sleep(60)
+    print("E srv load_model: failed to load multimodal model, 'mmproj.gguf'\nE srv server_run_i: exiting due to model loading error", flush=True); sys.exit(1)
 if mode == 'memory':
     print("ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory", flush=True); sys.exit(1)
 state = {'health': 0, 'chat': 0}
@@ -5279,6 +5282,37 @@ static void test_updates_and_models() {
     nightly = original_build;
     stable["assets"][0]["browser_download_url"] = "https://example.com/nightly-tag.txt";
     CHECK_THROWS(resolve());
+    // A build that is too old for a model here: past the stable release, when that is no newer.
+    nightly = original_build;
+    stable["assets"][0]["browser_download_url"] = pointer;
+    json past_build = {{"tag_name", "b13001"}, {"prerelease", true}, {"assets", json::array({{
+        {"name", "llama-b13001-bin-ubuntu-x64.tar.gz"}, {"size", 9}, {"browser_download_url", downloads + "b13001/llama-b13001-bin-ubuntu-x64.tar.gz"}, {"digest", "sha256:" + std::string(64, 'b')}}})}};
+    const json numbered = json::array({{{"tag_name", "b13002"}, {"prerelease", true}, {"assets", json::array()}}, past_build});
+    int listed = 0;
+    auto past = [&](int beyond) {
+        return llama::resolve_release("bin-ubuntu-x64.tar.gz", [&](const std::string& url, int64_t) {
+            if (url == api + "latest") return stable.dump();
+            if (url == pointer) return std::string("b12977\n");
+            if (url == api + "tags/b12977") return nightly.dump();
+            CHECK(url == "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10");
+            listed++;
+            return numbered.dump();
+        }, beyond).tag;
+    };
+    CHECK(past(0) == "b12977" && past(12900) == "b12977" && listed == 0);
+    CHECK(past(12977) == "b13001" && past(13001) == "b12977" && listed == 2);
+    CHECK_THROWS(llama::require_newer(llama::Release{"b12977"}, 13001));
+    // What a build is too old for is remembered until that build is replaced.
+    llama::save_lack(box.home, newest, "/m/a.gguf");
+    llama::save_lack(box.home, newest, "/m/b.gguf");
+    llama::save_lack(box.home, newest, "/m/a.gguf");
+    CHECK(llama::lacks(box.home, newest).size() == 2 && llama::beyond(box.home, newest) == llama::build_of(newest) && llama::load_check(box.home).checked_at == 0);
+    CHECK(llama::lacks(box.home, own.string()).empty() && llama::beyond(box.home, own.string()) == 0 && llama::beyond(box.home, "") == 0);
+    llama::check(box.home, false, 1'800'000'000, [&] { return picked; });
+    CHECK(llama::lacks(box.home, newest).size() == 2);
+    fs::last_write_time(newest, fs::last_write_time(newest) + std::chrono::hours(1));
+    CHECK(llama::lacks(box.home, newest).empty());
+    fs::remove(box.home / "runtime-check.json");
     // The daily check, cached beside update-check.json; only a managed build with a known number is ever outdated.
     int llama_asked = 0;
     const llama::CheckState runtime_state = llama::check(box.home, false, 1'900'000'000, [&] { llama_asked++; return picked; });
@@ -5392,6 +5426,48 @@ static void test_updates_and_models() {
         said.clear();
         try { ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr); } catch (const std::exception& error) { said = error.what(); }
         CHECK(said == "Not enough GPU memory to load Coder-7B-Q4_K_M." || starts_with(said, "Not enough GPU memory: needs "));
+        // A picture reader this llama.cpp doesn't know: the model runs without it, at once, and the next start doesn't try it.
+        const fs::path reader = file.parent_path() / "mmproj-Coder-7B-F16.gguf";
+        GgufHeader().text("general.architecture", "clip").write(reader, 64);
+        setenv("MASON_FAKE_ARGS", (box.base / "args").c_str(), 1);
+        for (int round = 0; round < 2; round++) {
+            setenv("MASON_FAKE_SERVER", round == 0 ? "reader" : "ok", 1);
+            const auto began = std::chrono::steady_clock::now();
+            started = ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr);
+            CHECK(started && started->running() && started->reader_note == "Images are off: this llama.cpp can't read them for this model yet.");
+            CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(30) && read_file(box.base / "args").find("--mmproj") == std::string::npos);
+            CHECK(llama::lacks(data_home(), fake.string()) == std::vector<std::string>{coder.path});
+            started.reset();
+        }
+        // One that is damaged is left out too, but a newer llama.cpp is not the answer.
+        fs::remove(data_home() / "runtime-check.json");
+        setenv("MASON_FAKE_SERVER", "broken", 1);
+        started = ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr);
+        CHECK(started && started->reader_note == "Images are off: the image reader beside this model didn't load." && llama::lacks(data_home(), fake.string()).empty());
+        started.reset();
+        setenv("MASON_FAKE_SERVER", "ok", 1);
+        started = ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr);
+        CHECK(started && started->reader_note.empty() && read_file(box.base / "args").find("--mmproj") != std::string::npos);
+        started.reset();
+        unsetenv("MASON_FAKE_ARGS");
+        // What an engine is too old for isn't promised, and "no images" from such a start is forgotten with that engine.
+        DeclaredAbilities blind;
+        blind.source = "llama.cpp", blind.vision = false, blind.tool_calls = true;
+        abilities::remember(abilities::key_of_file(coder.path), blind, data_home());
+        CHECK(abilities::known(coder, data_home()).reads_images());
+        Preferences chosen = Preferences::load();
+        const std::string own_before = chosen.runtime;
+        chosen.runtime = fake.string();
+        chosen.save();
+        llama::save_lack(data_home(), llama::find(), coder.path);
+        CHECK(!abilities::known(coder, data_home()).reads_images());
+        fs::remove(data_home() / "runtime-check.json");
+        fs::remove(data_home() / "model-declared.json");
+        chosen.runtime = own_before;
+        chosen.save();
+        fs::remove(reader);
+        CHECK(!reader_failed("ErrorOutOfDeviceMemory\nfailed to load multimodal model, 'x'") && !reader_failed("unknown model architecture: 'qwen9'"));
+        CHECK(model_card::reader_notice("Images are off: x", "b13638", true).fix == model_card::Notice::Fix::UpdateEngine && model_card::reader_notice("Images are off: x", "", true).button.empty() && model_card::reader_notice("Images are off: x", "", false).fix == model_card::Notice::Fix::OpenReleases);
         // An engine that was asked and has no chip to use: a start on the processor, whatever was typed.
         setenv("MASON_FAKE_SERVER", "ok", 1);
         setenv("MASON_FAKE_DEVICES", "  (none)", 1);

@@ -200,6 +200,10 @@ public enum ModelAbilities {
             let reads = model.projector.map(ModelMemory.companion) ?? (vision: true, audio: false)
             declared.vision = reads.vision; declared.companion = true
             if reads.audio { declared.audio = true }
+            // The engine in use is too old for it: the model runs without.
+            if reads.vision, RuntimeCheck.load(home: home).lacks?.contains(model.path) == true, RuntimeCheck.lacks(home: home, runtime: LlamaRuntime.find()).contains(model.path) {
+                declared.vision = false; declared.companion = nil
+            }
         }
         // The engine has read a file Mason couldn't: once it has run, its answer stands in for the file's.
         if declared.unreadable == true, let said = cached(ModelRecords.key(file: model.path), home: home), said.source != "file", said.toolCalls != nil || said.reasoning != nil {

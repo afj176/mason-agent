@@ -142,6 +142,9 @@ public enum LiveStrip {
 extension ModelAbilities {
     /// Whether a local model reads images, by its cached server declaration, else its files and card.
     public static func readsImages(_ model: LocalModel, home: URL = DataHome.url) -> Bool {
-        readsImages(server: cached(ModelRecords.key(file: model.path), home: home).flatMap { $0.source == "file" ? nil : $0 }, file: fromFile(model, home: home))
+        let file = fromFile(model, home: home)
+        // "No images" from a start without the companion file says nothing about a start with it.
+        if !model.transformers, model.role == .vision { return file.vision == true }
+        return readsImages(server: cached(ModelRecords.key(file: model.path), home: home).flatMap { $0.source == "file" ? nil : $0 }, file: file)
     }
 }

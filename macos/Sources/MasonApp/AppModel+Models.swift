@@ -261,6 +261,8 @@ extension AppModel {
         if case .ownRuntimeTooOld = pickState(model) { NSWorkspace.shared.open(LlamaRuntime.releasesPage); return }
         if let failure = modelFailure, failure.tooOld?.managed == false { NSWorkspace.shared.open(LlamaRuntime.releasesPage); return }
         modelFailure = nil
+        // The stable release may be no newer than the build that is too old for it.
+        if let runtimePath { RuntimeCheck.saveLack(model.path, home: dataHome, runtime: runtimePath) }
         installRuntime(then: model)
     }
 

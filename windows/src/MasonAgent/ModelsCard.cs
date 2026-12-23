@@ -558,6 +558,8 @@ public static class ModelsCard
     // ---- what it can do --------------------------------------------------------------------------------------------
 
     /// <summary>True, false, or null when nothing says: an image reader beside the file counts.</summary>
+    /// <summary>What a model does while it runs without its image reader, whatever its file or an earlier start said.</summary>
+    public static ModelDeclaration? WithoutReader(ModelDeclaration? declared) => declared == null ? null : declared with { Vision = false, CompanionVision = false };
     public static bool? ReadsImages(ModelDeclaration? declared, bool reader) =>
         reader || declared?.ReadsImages == true ? true : declared == null || !declared.ImagesDeclared && declared.ToolCalls == null && declared.Thinks == null ? null : false;
     public static bool Thinks(ModelDeclaration? declared) => declared?.Thinks == true || declared?.Reasoning.Length > 0;

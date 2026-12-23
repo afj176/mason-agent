@@ -154,18 +154,38 @@ public enum LlamaRuntime {
         return list.compactMap { buildRelease($0, suffix: suffix) }.sorted { ($0.build ?? 0) > ($1.build ?? 0) }
     }
 
-    public static func latest(fetch: UpdateCheck.Fetch? = nil) async throws -> Release {
-        try await latest(suffix: assetSuffix, fetch: fetch ?? { try await Net.data($0) })
+    /// The stable release. When build `beyond` is too old for a model here and the stable release is no newer, the newest
+    /// numbered build is taken, if that is.
+    public static func latest(beyond: Int = 0, fetch: UpdateCheck.Fetch? = nil) async throws -> Release {
+        try await latest(suffix: assetSuffix, beyond: beyond, fetch: fetch ?? { try await Net.data($0) })
+    }
+
+    static func latest(suffix: String, beyond: Int, fetch: UpdateCheck.Fetch) async throws -> Release {
+        let stable = try await latest(suffix: suffix, fetch: fetch)
+        guard beyond > 0, (stable.build ?? 0) <= beyond else { return stable }
+        let data = try await ask(URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")!, fetch)
+        // The newest one may still be uploading its files, so only those with this computer's count.
+        let builds = ((try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? [])
+            .compactMap { buildRelease($0, suffix: suffix, pinnedTag: $0["tag_name"] as? String) }
+        guard let newest = builds.max(by: { ($0.build ?? 0) < ($1.build ?? 0) }), (newest.build ?? 0) > beyond else { return stable }
+        return newest
+    }
+
+    /// Throws when a build that is too old for a model here is the newest there is.
+    public static func requireNewer(_ release: Release, than beyond: Int) throws {
+        if beyond > 0, (release.build ?? 0) <= beyond { throw MasonError("You have b\(beyond), the newest llama.cpp there is. Mason looks for a newer one every day.") }
+    }
+
+    private static func ask(_ url: URL, _ fetch: UpdateCheck.Fetch) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
+        if url.host == "api.github.com" { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
+        return try await fetch(request)
     }
 
     /// Stable v-tags carry nightly-tag.txt. Only that numbered build can bypass the prerelease filter.
     static func latest(suffix: String, fetch: UpdateCheck.Fetch) async throws -> Release {
-        func get(_ url: URL) async throws -> Data {
-            var request = URLRequest(url: url, timeoutInterval: 15)
-            request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
-            if url.host == "api.github.com" { request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
-            return try await fetch(request)
-        }
+        func get(_ url: URL) async throws -> Data { try await ask(url, fetch) }
         let api = URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases")!
         let data = try await get(api.appendingPathComponent("latest"))
         guard let stable = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -338,6 +358,23 @@ public struct RuntimeTooOld: Error, LocalizedError, CustomStringConvertible {
     public var errorDescription: String? { description }
 }
 
+/// The picture reader (mmproj) beside a model didn't load; the model itself may. `tooNew`: this llama.cpp doesn't know it.
+struct ReaderFailed: Error { let tooNew: Bool }
+
+/// What llama.cpp says about the reader beside a model, and what a model that started without it says.
+public enum ReaderWords {
+    /// llama.cpp doesn't know the kind of reader. It says so at once, then reads all the weights before it stops.
+    static func unknown(in log: String) -> Bool { log.contains("unknown projector type") }
+    /// The model stopped over its reader and nothing else: memory has its own answer, a smaller size.
+    static func failed(in log: String) -> Bool { unknown(in: log) || (log.contains("failed to load multimodal model") && !ModelReadiness.outOfMemory(log)) }
+    /// `sees` is false for a reader of sound only.
+    public static func off(tooNew: Bool, sees: Bool) -> String {
+        (sees ? "Images are off: " : "Sound is off: ")
+            + (tooNew ? "this llama.cpp can't read \(sees ? "them" : "it") for this model yet." : "the \(sees ? "image" : "sound") reader beside this model didn't load.")
+    }
+    public static func out(_ release: LlamaRuntime.Release) -> String { "llama.cpp \(release.tag) is out." }
+}
+
 /// Reads a model's architecture and checks it against the llama.cpp build before any load.
 public enum RuntimeGate {
     public static let updateAndLoad = "Update and load"
@@ -381,7 +418,39 @@ public enum RuntimeCheck {
     public struct Cache: Codable, Equatable {
         public var checkedAt: Date?
         public var latest: LlamaRuntime.Release?
+        /// The models a build (`lacksIn`, its path and time) turned out too old for, wholly or for their images.
+        public var lacks: [String]?
+        public var lacksIn: String?
         public init() {}
+    }
+
+    /// A build as it is now: its path and the time of the file it leads to.
+    static func stamp(_ runtime: String) -> String {
+        let changed = (try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: runtime).resolvingSymlinksInPath().path))?[.modificationDate] as? Date
+        return "\(runtime)|\(changed?.timeIntervalSince1970 ?? 0)"
+    }
+
+    /// The models this build turned out too old for. One replaced in place is another build.
+    public static func lacks(home: URL = DataHome.url, runtime: String?) -> [String] {
+        let cache = load(home: home)
+        guard let runtime, let known = cache.lacks, !known.isEmpty, cache.lacksIn == stamp(runtime) else { return [] }
+        return known
+    }
+
+    /// Remembers that this build is too old for a model, so the next check looks past the stable release.
+    public static func saveLack(_ model: String, home: URL = DataHome.url, runtime: String) {
+        let known = lacks(home: home, runtime: runtime)
+        guard !known.contains(model) else { return }
+        var cache = load(home: home)
+        cache.lacks = known + [model]; cache.lacksIn = stamp(runtime)
+        cache.checkedAt = nil  // asked again now, for a build that is newer than the stable one
+        save(cache, home: home)
+    }
+
+    /// The number of Mason's own build when it is too old for a model here, else 0: what `latest` has to go beyond.
+    public static func beyond(home: URL = DataHome.url, runtime: String?) -> Int {
+        guard let runtime, LlamaRuntime.isManaged(runtime), !lacks(home: home, runtime: runtime).isEmpty else { return 0 }
+        return LlamaRuntime.build(at: runtime).flatMap(LlamaRuntime.buildNumber) ?? 0
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("runtime-check.json") }
@@ -400,8 +469,8 @@ public enum RuntimeCheck {
 
     /// An explicit check or install also updates the daily check's record. Surface errors to the caller.
     public static func checkNow(home: URL = DataHome.url, fetch: UpdateCheck.Fetch? = nil) async throws -> LlamaRuntime.Release {
-        let release = try await LlamaRuntime.latest(fetch: fetch)
-        var cache = Cache()
+        let release = try await LlamaRuntime.latest(beyond: beyond(home: home, runtime: LlamaRuntime.find()), fetch: fetch)
+        var cache = load(home: home)  // what the build is too old for stays known
         cache.checkedAt = Date()
         cache.latest = release
         save(cache, home: home)
@@ -415,7 +484,10 @@ public enum RuntimeCheck {
         guard UpdateCheck.load(home: home).enabled else { return cache }
         if !force, let checked = cache.checkedAt, now.timeIntervalSince(checked) < UpdateCheck.interval, checked <= now { return cache }
         cache.checkedAt = now
-        if let newest = try? await LlamaRuntime.latest(fetch: fetch) { cache.latest = newest }
+        if let newest = try? await LlamaRuntime.latest(beyond: beyond(home: home, runtime: LlamaRuntime.find()), fetch: fetch) { cache.latest = newest }
+        // A model found too new while GitHub was asked is not forgotten.
+        let meanwhile = load(home: home)
+        cache.lacks = meanwhile.lacks; cache.lacksIn = meanwhile.lacksIn
         save(cache, home: home)
         return cache
     }
