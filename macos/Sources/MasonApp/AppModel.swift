@@ -30,7 +30,7 @@ struct DownloadState: Equatable {
 final class AppModel: ObservableObject {
     @Published var sessions: [Session] = []
     /// Another session shows nothing of the last one's in Preview, so no reply block reads "Showing in Preview".
-    @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil; lookAtSession() } } }
+    @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil; questions?.opened(); lookAtSession() } } }
     /// What is typed in every session's and every chat's message box; `draft` and `chatDraft` are the open ones
     /// (Messages.swift).
     @Published var drafts = Drafts() { didSet { draftsChanged() } }
@@ -109,7 +109,7 @@ final class AppModel: ObservableObject {
         // Chats mason chat saved since are picked up when the Chat page is shown.
         didSet {
             if pane == .chat, oldValue != .chat { reloadChats() }
-            if pane != oldValue { previewItem = nil; previewSheet = false }
+            if pane != oldValue { previewItem = nil; previewSheet = false; questions?.opened() }
         }
     }
     /// The observer that reloads chats when Mason becomes the active app.

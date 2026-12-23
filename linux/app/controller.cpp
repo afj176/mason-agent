@@ -1305,7 +1305,12 @@ bool Controller::begin(const message_box::Outgoing& message) {
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
-                    post([this, request] { approval = request; notification.emit("Mason needs your approval", request.title); });
+                    post([this, request, cancel] {
+                        approval = request;
+                        // Stop came before the question could be shown: the answer is no.
+                        if (cancel->load()) answer(false);
+                        else notification.emit("Mason needs your approval", request.title);
+                    });
                     std::unique_lock<std::mutex> guard(approval_lock_);
                     approval_answered_.wait(guard, [&] { return approval_answer_.has_value(); });
                     const bool allow = *approval_answer_;
@@ -1399,10 +1404,6 @@ std::string Controller::running_title() const {
         if (item.id == running_session) return utf8_length(item.title) > 40 ? utf8_prefix(item.title, 39) + "…" : item.title;
     }
     return "";
-}
-
-void Controller::go_to_running() {
-    if (!running_session.empty()) select(running_session);
 }
 
 void Controller::stop() {

@@ -10501,6 +10501,7 @@ static void test_small_model_harness() {
 #include "computer_focus_tests.inc"
 #include "undo_commit_tests.inc"
 #include "message_box_tests.inc"
+#include "session_list_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10531,6 +10532,7 @@ int main(int argc, char** argv) {
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},
         {"design: state from files", test_design_state}, {"design: the aligned canvas", test_design_board}, {"design: look and match", test_design_look}, {"design: the watcher", test_design_watcher}, {"design: comments, text, knobs and variants", test_design_edits}, {"design: cards and skills", test_design_cards_and_skills}, {"design: rendering and export", test_design_render_and_export}, {"design: the agent and the CLI", test_design_agent_and_cli}, {"design: variants side by side", test_design_variants_side_by_side},
+        {"design: questions of variants wait in line", test_design_variants_questions},
         {"run fixes: thoughts folded", test_run_fixes_thoughts}, {"run fixes: steer shown at once", test_run_fixes_steer}, {"run fixes: context and KV estimate", test_run_fixes_context},
         {"run fixes: clearing old tool results", test_run_fixes_clearing}, {"run fixes: projector one folder up", test_run_fixes_projector}, {"run fixes: view_design", test_run_fixes_view_design},
         {"run fixes: starting a design", test_run_fixes_start_design},
@@ -10559,6 +10561,7 @@ int main(int argc, char** argv) {
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
         {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records},
         {"message boxes", test_message_boxes},
+        {"session list marks", test_session_list_marks},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

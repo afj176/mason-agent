@@ -729,3 +729,73 @@ static void test_design_variants_side_by_side() {
     const auto finished = std::count_if(events.begin(), events.end(), [](const AgentEvent& event) { return event.kind == AgentEvent::Kind::ActivityFinished && event.activity.tool == "delegate_task"; });
     CHECK(finished == 3);
 }
+
+static void test_design_variants_questions() {
+    // The line: whoever comes first is served first, one at a time.
+    {
+        QuestionLine line;
+        std::mutex lock;
+        std::vector<int> served;
+        int open = 0, most = 0;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; i++) {
+            threads.emplace_back([&, i] {
+                const QuestionLine::Place place(line);
+                {
+                    const std::lock_guard<std::mutex> hold(lock);
+                    served.push_back(i);
+                    most = std::max(most, ++open);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(i == 0 ? 400 : 5));
+                const std::lock_guard<std::mutex> hold(lock);
+                open--;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        for (std::thread& thread : threads) thread.join();
+        CHECK(served == (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}) && most == 1);
+    }
+
+    // Three helpers that each ask before they write: one card at a time, and every answer reaches the helper that asked.
+    {
+        Sandbox box;
+        const Workspace workspace(box.project.string());
+        box.write("design/home.html", "<h1>Home</h1>");
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::ReviewEdits);
+        GatedModel model;
+        std::atomic<int> open{0}, most{0};
+        std::vector<std::string> asked;
+        Agent agent(store, model, [&](const ApprovalRequest& request) {
+            most = std::max(most.load(), ++open);
+            asked.push_back(request.subject);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            open--;
+            return request.subject != "design/home.v3.html";
+        }, [](const AgentEvent&) {});
+        agent.run_variants(session, "design/home.html", 3, "");
+        CHECK(most == 1 && asked.size() == 3);
+        CHECK(fs::exists(box.project / "design/home.v2.html") && !fs::exists(box.project / "design/home.v3.html") && fs::exists(box.project / "design/home.v4.html"));
+    }
+
+    // Stop while the first card is open: it answers that one, and those that wait are never shown.
+    for (int round = 0; round < 8; round++) {
+        Sandbox box;
+        const Workspace workspace(box.project.string());
+        box.write("design/home.html", "<h1>Home</h1>");
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::ReviewEdits);
+        GatedModel model;
+        const CancelToken stop = std::make_shared<std::atomic<bool>>(false);
+        int asked = 0;
+        Agent agent(store, model, [&](const ApprovalRequest&) {
+            asked++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            stop->store(true);
+            return false;
+        }, [](const AgentEvent&) {});
+        agent.run_variants(session, "design/home.html", 3, "", stop);
+        CHECK(asked == 1 && session.state == "Stopped");
+        CHECK(!fs::exists(box.project / "design/home.v2.html") && !fs::exists(box.project / "design/home.v3.html") && !fs::exists(box.project / "design/home.v4.html"));
+    }
+}

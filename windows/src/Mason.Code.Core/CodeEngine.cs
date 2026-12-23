@@ -48,18 +48,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Answers given during one run: a refusal always, and an approval too when nobody is watching, so a tool that
     /// retries the same thing is not asked about again (agent-loop.md §12). A helper is given its run's own.</summary>
     internal CodeRunAnswers Answers { get; init; } = new();
-    /// <summary>Time this request spent waiting for the user, and when the current wait began (agent-loop.md §8).</summary>
-    long waitedTicks, waitingSince;
-    /// <summary>Asks the user. The wait does not count toward the time limit.</summary>
-    async Task<bool> AskUser(CodeApproval request, CancellationToken token)
+    readonly CodeWaitClock waits = new();
+    readonly CodeQuestionLine questions = new();
+    /// <summary>The engine this one is a helper of: their questions wait in its line, and a wait counts for both.</summary>
+    CodeEngine? HelperOf { get; init; }
+    /// <summary>Asks the user, in line. The wait does not count toward the time limit. <paramref name="settled"/> is looked at
+    /// when it is this question's turn: the answer to an earlier one can have settled it (a saved rule, all commands).</summary>
+    async Task<bool> AskUser(CodeApproval request, CancellationToken token, Func<bool?>? settled = null)
     {
-        Interlocked.Exchange(ref waitingSince, System.Diagnostics.Stopwatch.GetTimestamp());
-        try { return await approve(request, token); }
-        finally
-        {
-            long since = Interlocked.Exchange(ref waitingSince, 0);
-            if (since != 0) Interlocked.Add(ref waitedTicks, System.Diagnostics.Stopwatch.GetTimestamp() - since);
-        }
+        waits.Start(); HelperOf?.waits.Start();
+        try { return await (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(request, token), token); }
+        finally { waits.Stop(); HelperOf?.waits.Stop(); }
     }
     /// <summary>Offers to switch to a model that reads images (models-page.md, "When the model can't read images"): the host
     /// shows one card and returns when the user kept going or the other model is ready. Null where nobody can answer.</summary>
@@ -76,33 +75,29 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         session.AskedForImages = true;
         var (state, detail) = (session.State, session.Detail);
         session.State = "Awaiting review"; session.Detail = "Waiting for you"; store.Save(session); Changed();
-        Interlocked.Exchange(ref waitingSince, System.Diagnostics.Stopwatch.GetTimestamp());
+        waits.Start();
         try { await offer(session, ct); }
         finally
         {
-            long since = Interlocked.Exchange(ref waitingSince, 0);
-            if (since != 0) Interlocked.Add(ref waitedTicks, System.Diagnostics.Stopwatch.GetTimestamp() - since);
+            waits.Stop();
             session.State = state; session.Detail = detail; store.Save(session); Changed();
         }
         ct.ThrowIfCancellationRequested();
         return await reader.ReadsImages(ct);
     }
-    /// <summary>Asks once per run for a plain yes/no approval naming its subject: a refusal is remembered for the run, an
-    /// approval too when nobody is watching.</summary>
-    async Task<bool> AskOncePerRun(CodeApproval request, CancellationToken token)
+    /// <summary>Asks once per run for a plain yes/no approval naming its subject: a refusal is remembered for the run and its
+    /// helpers, an approval too when nobody is watching.</summary>
+    async Task<bool> AskOncePerRun(CodeApproval request, CancellationToken token, Func<bool?>? settled = null)
     {
         if (Answers.Given(request) is { } known) return known;
-        bool answer = await AskUser(request, token);
+        bool answer = await AskUser(request, token, () => Answers.Given(request) ?? settled?.Invoke());
         if (!answer || Unattended) Answers.Keep(request, answer);
         return answer;
     }
+    /// <summary>The session the user sees and answers for: a helper's questions are its parent's.</summary>
+    internal static Guid Asking(CodeSession session) => (session.HelperParent ?? session).Id;
     /// <summary>Seconds of work since <paramref name="started"/>, leaving out time spent waiting for the user.</summary>
-    TimeSpan WorkedSince(long started)
-    {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp(), since = Interlocked.Read(ref waitingSince);
-        long waiting = Interlocked.Read(ref waitedTicks) + (since == 0 ? 0 : now - since);
-        return System.Diagnostics.Stopwatch.GetElapsedTime(started, now) - TimeSpan.FromSeconds(waiting / (double)System.Diagnostics.Stopwatch.Frequency);
-    }
+    TimeSpan WorkedSince(long started) => System.Diagnostics.Stopwatch.GetElapsedTime(started) - waits.Waited;
     /// <summary>The words for the time limit in force, for the pause message.</summary>
     string TimeLimitWords() => TimeLimit is { } limit ? (limit.TotalMinutes >= 1 ? $"{(int)Math.Round(limit.TotalMinutes)}-minute" : $"{(int)Math.Round(limit.TotalSeconds)}-second") : "set";
     /// <summary>agent-loop.md §9: what the model read stays known across requests and restarts. A file whose bytes changed
@@ -301,7 +296,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // agent-loop.md §9: what the model read carries across the session's requests; a file changed since is forgotten.
         RestoreSeen(session, scope);
         if (session.HelperParent == null) Answers.Clear();
-        waitedTicks = 0;
+        waits.Reset();
         var listing = await Task.Run(() => scope.Files(".", 120), cancellation);
         var instructions = scope.Instructions();
         // Notes are read fresh, so a note added in the app or in mason reaches the next model call.
@@ -321,7 +316,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var developer_evidence = evidence.Select(e => e.ForModel(scope)).ToArray();
         // docs/design/harness-parity.md §12: this request's hooks; SessionStart and UserPromptSubmit run here, the rest below.
         var priorState = session.State;
-        var hookRun = await CodeHookRun.Start(store.SettingsRoot, session, scope.Root, scope.Trusted, AskUser, waiting => { session.State = waiting ? "Awaiting review" : priorState; store.Save(session); Changed(); }, cancellation);
+        var hookRun = await CodeHookRun.Start(store.SettingsRoot, session, scope.Root, scope.Trusted, (ask, token) => AskUser(ask, token), waiting => { session.State = waiting ? "Awaiting review" : priorState; store.Save(session); Changed(); }, cancellation);
         var (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
@@ -470,7 +465,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // agent-loop.md §8: no time limit unless the user sets one, and time waiting for the user never counts toward it.
         var callerCancellation=cancellation;using var runDeadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);cancellation=runDeadline.Token;
         long runStarted=System.Diagnostics.Stopwatch.GetTimestamp();
-        using var limitTimer=TimeLimit is {} limit ? new Timer(_=>{ if(waitingSince==0 && WorkedSince(runStarted)>=limit) try{runDeadline.Cancel();}catch(ObjectDisposedException){} },null,TimeSpan.FromSeconds(1),TimeSpan.FromSeconds(1)) : null;
+        using var limitTimer=TimeLimit is {} limit ? new Timer(_=>{ if(!waits.Waiting && WorkedSince(runStarted)>=limit) try{runDeadline.Cancel();}catch(ObjectDisposedException){} },null,TimeSpan.FromSeconds(1),TimeSpan.FromSeconds(1)) : null;
         if(newTask)session.UnverifiedJobs.Clear();
         await using var services=new CodeRunServices(scope,cancellation,session.UnverifiedJobs,store.SettingsRoot);
         services.Hooks=hookRun;
@@ -493,7 +488,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 var offered=new HashSet<string>(CodeSchema.Available(session));
                 if (Unattended && session.Permission == CodePermission.WorkspaceEdits && services.Hooks?.Any != true &&
-                    !CodeSessionAllows.Commands(session.Id) && !CodeApprovalRules.Load(store.SettingsRoot, CodeApprovalRules.Home(session)).Any(r => r.Allow && !r.Idle && (r.Tool == "*" || CodeCommandRules.IsCommandTool(r.Tool))))
+                    !CodeSessionAllows.Commands(Asking(session)) && !CodeApprovalRules.Load(store.SettingsRoot, CodeApprovalRules.Home(session)).Any(r => r.Allow && !r.Idle && (r.Tool == "*" || CodeCommandRules.IsCommandTool(r.Tool))))
                     offered.ExceptWith(["run_command", "run_shell", "start_job", "start_terminal"]);
                 if(services.Skills.Length>0)offered.Add("read_skill");
                 // computer-use.md §11.2: offered only when computer use is on, and never to a helper.
@@ -1240,7 +1235,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(CodeAccess.IsFull(session)){services.WebAllowed.Add(host);return true;}
                     var question=new CodeApproval("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request; Always adds it to this project's allowed hosts."){Subject=host};
                     if(Answers.Given(question)==null){session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();}
-                    bool allowed=await AskOncePerRun(question,token);
+                    bool allowed=await AskOncePerRun(question,token,()=>CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host)?true:null);
                     token.ThrowIfCancellationRequested();session.State="Running";
                     if(allowed)services.WebAllowed.Add(host);
                     return allowed;
@@ -1695,7 +1690,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 else
                 {
                     session.State="Awaiting review";session.Detail="Review required · language server";store.Save(session);Changed();
-                    allowed=await AskUser(request,ct);ct.ThrowIfCancellationRequested();session.State="Running";
+                    allowed=await AskUser(request,ct,()=>Rules(request).Rule?.Allow);ct.ThrowIfCancellationRequested();session.State="Running";
                 }
                 languages.Answers[server.Name]=allowed;
             }
@@ -1720,7 +1715,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             // §12: a PreToolUse hook that allowed this call answers for the user; otherwise Notification hooks hear that Mason is asking.
             // access.md: Full access answers every ask, and "Allow all commands this session" answers commands; deny rules came first.
             if(CodeAccess.IsFull(session)){activity.Authorization=CodeFullAccess.Note;return;}
-            if(CodeSessionAllows.IsCommand(request)&&CodeSessionAllows.Commands(session.Id)){activity.Authorization=CodeSessionAllows.Note;return;}
+            if(CodeSessionAllows.IsCommand(request)&&CodeSessionAllows.Commands(Asking(session))){activity.Authorization=CodeSessionAllows.Note;return;}
             if(services.Hooks is {AllowsCurrent:true}){activity.Authorization="Allowed by a PreToolUse hook";return;}
             bool asks = Answers.Given(request) == null;
             if (asks)
@@ -1728,13 +1723,23 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(services.Hooks is {} hooks)await hooks.Notify(request.Description,ct);
                 session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
             }
-            bool allowed = await AskOncePerRun(request, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
+            // While it waited in line, a rule saved on an earlier card or "all commands" can have answered this one.
+            CodeRuleVerdict? settled = null;
+            bool allowed = await AskOncePerRun(request, ct, () =>
+            {
+                var now = Rules(request);
+                if (now.Answer == CodeRuleAnswer.Deny || allowRule && now.Rule != null) { settled = now; return now.Answer == CodeRuleAnswer.Allow; }
+                return CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(Asking(session)) ? true : null;
+            });
+            ct.ThrowIfCancellationRequested(); session.State = "Running";
+            if (settled is { Answer: CodeRuleAnswer.Deny }) Refuse(request);
             if (!allowed && Unattended)
             {
                 activity.Authorization = "Approval unavailable";
                 throw new UnauthorizedAccessException("This unattended run cannot obtain approval. The operation did not run. Do not repeat it. Report the limitation if it prevents completion.");
             }
-            activity.Authorization = !allowed ? asks ? "Declined" : "Previously declined" : CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
+            activity.Authorization = !allowed ? asks ? "Declined" : "Previously declined" : settled?.Rule is { } by ? "Allowed by project rule · " + (by.Subject.Length == 0 ? "any" : by.Subject)
+                : CodeSessionAllows.IsCommand(request) && CodeSessionAllows.Commands(Asking(session)) ? CodeSessionAllows.Note : "Allowed once";
             if (!allowed) throw new UnauthorizedAccessException("The user declined this operation. Do not repeat it without new user instructions.");
         }
     }

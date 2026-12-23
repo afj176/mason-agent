@@ -140,6 +140,12 @@ final class QuestionLineTests: XCTestCase {
         line.resolve(one, .yes)
         XCTAssertFalse(line.canAnswer(two), "the second click of a double click is not for the next card")
         XCTAssertTrue(line.canAnswer(two, at: Date().addingTimeInterval(1)))
+        // It waited while another session was open: a Return pressed as its own opens is not for the card either.
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertTrue(line.canAnswer(two))
+        line.opened()
+        XCTAssertFalse(line.canAnswer(two))
+        XCTAssertTrue(line.canAnswer(two, at: Date().addingTimeInterval(1)))
         line.close()
         _ = await (first, second)
     }

@@ -325,7 +325,7 @@ void ModelMenu::refresh() {
 
 std::string image_card_print(const Controller& controller) {
     const std::optional<model_card::ImageModel> found = controller.image_model();
-    return "images|" + controller.running_session + "|" + controller.selection + "|" + controller.starting_path + "|" + controller.endpoint_name + "|" +
+    return "images|" + controller.running_session + "|" + controller.starting_path + "|" + controller.endpoint_name + "|" +
            (found ? found->model.path + std::to_string(found->context) : "");
 }
 
@@ -343,12 +343,9 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
     auto* words = column(3);
     words->set_hexpand(true);
     words->set_valign(Gtk::Align::CENTER);
-    const bool elsewhere = !controller.running_session.empty() && controller.running_session != controller.selection;
-    const std::string about = elsewhere ? " · " + controller.running_title() : "";
     auto buttons = [&] {
         auto* row = parts::row(16);
         row->set_valign(Gtk::Align::CENTER);
-        if (elsewhere) row->append(*button("Go to it", [&controller] { soon([&controller] { controller.go_to_running(); }); }));
         return row;
     };
     if (!controller.starting_path.empty()) {
@@ -358,7 +355,7 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
             if (model.path == controller.starting_path) name = model_card::display_name(model);
         }
         card->append(*pose_picture(pose::loading_model, 48, "loading"));
-        words->append(*wrapped("Loading " + name + about, {"mp-strong"}));
+        words->append(*wrapped("Loading " + name, {"mp-strong"}));
         words->append(*wrapped("This request carries on when it's ready.", {"mp-muted"}));
         card->append(*words);
         auto* row = buttons();
@@ -367,7 +364,7 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
         return placed;
     }
     const std::optional<model_card::ImageModel> found = controller.image_model();
-    words->append(*wrapped((controller.endpoint_name.empty() ? "This model" : controller.endpoint_name) + " can't read images" + about, {"mp-strong"}));
+    words->append(*wrapped((controller.endpoint_name.empty() ? "This model" : controller.endpoint_name) + " can't read images", {"mp-strong"}));
     words->append(*wrapped(model_card::image_ask(request.detail, found), {"mp-muted"}));
     card->append(*words);
     auto* row = buttons();

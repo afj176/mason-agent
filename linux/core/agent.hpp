@@ -14,6 +14,7 @@
 #include "harness.hpp"
 #include "mcp.hpp"
 #include "network.hpp"
+#include "question_line.hpp"
 #include "web.hpp"
 #include "policy.hpp"
 #include "tools.hpp"
@@ -383,8 +384,9 @@ private:
     std::string perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::string network_note(size_t since);
     std::function<void(const std::string&, const std::string&, int)> present_;
-    /// For a variant helper run_variants started on a thread: its approvals go to the parent, one at a time.
+    /// For a variant helper run_variants started on a thread: its approvals go to the parent, in the parent's line.
     std::function<bool(const ApprovalRequest&)> helper_approve_;
+    QuestionLine questions_;
     /// What variant helpers share with the parent while they run side by side: its events, approvals and session.
     std::mutex helpers_lock_;
     struct Search {

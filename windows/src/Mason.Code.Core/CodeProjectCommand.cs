@@ -29,7 +29,7 @@ public static class CodeProjectCommand
         if (saved.FirstOrDefault(r => r is { Allow: false }) is { } denied) return (false, CodeApprovalRules.Denied(denied));
         if (saved.FirstOrDefault(r => r != null) is { } rule) return (true, "Allowed by project rule · " + (rule.Subject.Length == 0 ? "any" : rule.Subject));
         if (CodeAccess.IsFull(session)) return (true, CodeFullAccess.Note);
-        return CodeSessionAllows.Commands(session.Id) ? (true, CodeSessionAllows.Note) : null;
+        return CodeSessionAllows.Commands(CodeEngine.Asking(session)) ? (true, CodeSessionAllows.Note) : null;
     }
 
     static readonly ConcurrentDictionary<(Guid Session, string Command), bool> allowed = new();

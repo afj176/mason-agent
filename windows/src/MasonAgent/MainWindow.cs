@@ -89,7 +89,12 @@ public sealed partial class MainWindow : Window
         Navigate("Code");
         StartScheduler();
 
-        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () => { codeOperation?.Cancel(); aiOperation?.Cancel(); }));
+        // Escape stops the run on screen. It never stops one in another session, which would answer its question too (review-fixes.md §5).
+        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () =>
+        {
+            if (aiOperation != codeOperation) aiOperation?.Cancel();
+            if (codeRunOnScreen?.Invoke() == true) codeOperation?.Cancel();
+        }));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.K, VirtualKeyModifiers.Control, FocusTitleSearch));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.N, VirtualKeyModifiers.Control, () => newCodeSession?.Invoke(null)));
@@ -170,7 +175,7 @@ public sealed partial class MainWindow : Window
         if(!pages.ContainsKey(name)) return;
         bool changed = currentRoute != name;
         string from = currentRoute;
-        currentRoute = name;
+        currentRoute = name; if (changed) pageShown = Environment.TickCount64;
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
         if(name == "Settings" && changed) refreshWebSearch?.Invoke();
         if(name == "Models and connections") ModelsChanged?.Invoke();

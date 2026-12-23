@@ -139,10 +139,8 @@ public:
     std::string running_session;
     /// Whether that is the session in view: only there does the message box steer it, stop it and queue for it.
     bool running_here() const { return running && running_session == selection; }
-    /// Its title, for "Approval for <title>" when another session is in view, cut to a line, or empty.
+    /// Its title, cut to a line, or empty.
     std::string running_title() const;
-    /// Shows the session the running request belongs to.
-    void go_to_running();
     /// Says that a request is running, and where, when it is not in the session in view. A message stays in the box it was
     /// typed in then (docs/design/review-fixes.md §25).
     bool busy_elsewhere();
@@ -155,6 +153,11 @@ public:
     RunProgress live_progress;
     std::vector<Caught> live_caught;
     std::optional<ApprovalRequest> approval;
+    /// The session that waits for an answer from the user, or empty.
+    std::string asking_session() const { return approval ? running_session : ""; }
+    /// The question, while the session that asked it is in view: another one shows none of it and answers none
+    /// (docs/design/review-fixes.md §5).
+    const ApprovalRequest* approval_here() const { return approval && running_here() ? &*approval : nullptr; }
     /// Sends a message in the session in view: a command is done, a request starts, or it waits for the model that loads.
     /// False when it was not taken; the user is told why, and the text belongs in the box still.
     bool send(const std::string& text);

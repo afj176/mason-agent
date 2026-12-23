@@ -23,8 +23,15 @@ public sealed partial class CodeEngine
         if (hooks != null) await hooks.Notify(request.Description, cancellation);
         var (state, detail) = (session.State, session.Detail);
         session.State = "Awaiting review"; session.Detail = "Review required · run command"; store.Save(session); Changed();
-        bool allowed = await AskOncePerRun(request, cancellation); cancellation.ThrowIfCancellationRequested();
+        string? note = null;
+        bool allowed = await AskOncePerRun(request, cancellation, () =>
+        {
+            var again = request;
+            if (CodeProjectCommand.Answered(store.SettingsRoot, session, ref again, name) is not { } settled) return null;
+            note = settled.Note; return settled.Allowed;
+        });
+        cancellation.ThrowIfCancellationRequested();
         session.State = state; session.Detail = detail; store.Save(session); Changed();
-        return !allowed ? null : CodeSessionAllows.Commands(session.Id) ? CodeSessionAllows.Note : "Allowed once";
+        return !allowed ? null : note ?? (CodeSessionAllows.Commands(Asking(session)) ? CodeSessionAllows.Note : "Allowed once");
     }
 }

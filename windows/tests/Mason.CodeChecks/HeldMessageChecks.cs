@@ -39,6 +39,13 @@ static class HeldMessageChecks
         held.Add(new(first, "but skip the tests"));
         check(held.Next is { Resume: false } both && both.Text == CodeEngine.ContinueRequest + "\n\nbut skip the tests", "a message typed after Continue goes with it");
         held.GiveBack();
+
+        // It is sent while another session is open: what is typed there, and beside the message in its own session, stays.
+        held.Add(new(first, "Fix the menu")); draft = held.Draft(first, "and one more thing");
+        check(held.Taken(held.Next!, draft) == "and one more thing" && !held.In(first), "once the run has it, its session keeps only what was typed in its box since");
+        held.Add(new(first, "Fix the menu")); draft = held.Draft(first, "");
+        check(held.Taken(held.Next!, draft) == "" && held.Next == null, "and nothing when nothing was typed");
+        check(held.Taken(new(second, "Try again"), "half a thought") == "half a thought", "a message that did not wait takes nothing out of the box");
         Func<CodeEngine, CodeSession, CancellationToken, Task> work = (_, _, _) => Task.CompletedTask;
         held.Add(new(first, "", Work: work)); held.Add(new(first, "Then this"));
         bool own = held.Next?.Work == work && held.Draft(first, "") == "Then this"; held.Remove(held.Next!);

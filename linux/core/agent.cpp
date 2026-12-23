@@ -2793,9 +2793,11 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
                 const std::lock_guard<std::mutex> hold(helpers_lock_);
                 if (emit_) emit_(event);
             });
-            host.helper_approve_ = [this, &session](const ApprovalRequest& asked) {
+            host.helper_approve_ = [this, &session, &cancel](const ApprovalRequest& asked) {
+                const QuestionLine::Place turn(questions_);
                 const std::lock_guard<std::mutex> hold(helpers_lock_);
-                return allowed(asked, session);
+                // Stop answers every waiting question with no.
+                return !(cancel && cancel->load()) && allowed(asked, session);
             };
             host.action_limit = action_limit;
             host.unattended = unattended;

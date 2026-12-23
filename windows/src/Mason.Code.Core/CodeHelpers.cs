@@ -193,9 +193,10 @@ public sealed partial class CodeEngine
         helper.ContextTokens = Math.Max(1, prompt.Length / 4);
         session.Helpers.Add(helper);
         session.Detail = "Helper · " + helper.Headline; store.Save(session); Changed();
-        // The helper asks through the parent's approval path and never gets more than the parent's permission.
-        var engine = new CodeEngine(store, model, (request, token) => approve(request with { Description = "Helper · " + request.Description }, token), changed, diagnostic)
-            { ModelName = ModelName, Assists = Assists, Answers = Answers };
+        // The helper asks through the parent's approval path, in the parent's line, and never gets more than the parent's
+        // permission. What "Always allow" would save stays the file or command itself.
+        var engine = new CodeEngine(store, model, (request, token) => approve(request with { Subject = request.RuleSubject, Description = "Helper · " + request.Description }, token), changed, diagnostic)
+            { ModelName = ModelName, Assists = Assists, Answers = Answers, HelperOf = this };
         try { await engine.Run(child, prompt, ct); }
         finally
         {

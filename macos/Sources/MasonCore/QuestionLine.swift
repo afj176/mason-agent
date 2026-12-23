@@ -39,7 +39,7 @@ public final class QuestionLine: @unchecked Sendable {
     private let changed: () -> Void
     private let lock = NSLock()
     private var line: [(question: Question, answer: CheckedContinuation<Answer, Never>)] = []
-    /// Since when the first question is being asked.
+    /// Since when the first question is on screen.
     private var since = Date.distantPast
     private var closed = false
 
@@ -73,6 +73,9 @@ public final class QuestionLine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return line.first?.question.id == id && now.timeIntervalSince(since) >= QuestionLine.glance
     }
+
+    /// The session was brought into view: its card is on screen only from now.
+    public func opened() { lock.lock(); since = Date(); lock.unlock() }
 
     /// Gives a question its answer and brings up the next. False when it had one already.
     @discardableResult

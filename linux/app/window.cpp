@@ -1994,11 +1994,19 @@ void MainWindow::refresh_sidebar() {
     // A session has a row once something happened in it, while it is open, and while a message waits in its box.
     const std::string open_id = center_ == "code" ? controller_.selection : "";
     const auto listed = [&](const Session& item) { return listed_in_sidebar(item, open_id) || controller_.drafts.has(item.id) || controller_.held.holds(item.id); };
-    const auto answering = [this](const ChatConversation& chat) { return controller_.chat_running && chat.id == controller_.running_chat; };
+    std::set<std::string> waiting;
+    for (const auto& [task, status] : controller_.background_waiting) waiting.insert(status.session);
+    const auto session_mark = [&](const Session& item) {
+        return row_mark(item, controller_.running ? controller_.running_session : "", controller_.asking_session(), waiting, has_review_cached(item));
+    };
+    const auto chat_mark = [this](const ChatConversation& chat) {
+        if (!controller_.chat_running || chat.id != controller_.running_chat) return RowMark::None;
+        return controller_.chat_approval ? RowMark::NeedsYou : RowMark::Working;
+    };
     std::string fingerprint = controller_.selection + "|" + controller_.chat_selection + "|" + center_ + "|";
     for (const std::string& project : controller_.projects()) fingerprint += project + "|";
-    for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + (has_review_cached(item) ? "r" : "-") + (item.ask ? "q" : "-") + (listed(item) ? "l" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
-    for (const ChatConversation& chat : controller_.chats()) fingerprint += chat.id + chat.title + (answering(chat) ? "w" : "-") + "|";
+    for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + std::to_string(static_cast<int>(session_mark(item))) + (listed(item) ? "l" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
+    for (const ChatConversation& chat : controller_.chats()) fingerprint += chat.id + chat.title + std::to_string(static_cast<int>(chat_mark(chat))) + "|";
     const std::string unreadable = controller_.unreadable_sessions();
     fingerprint += unreadable;
     if (fingerprint == sidebar_shown_) return;
@@ -2032,9 +2040,9 @@ void MainWindow::refresh_sidebar() {
         row->add_css_class("group-row");
         sidebar_.append(*row);
     };
-    // One 30 px row: the title, and at the right a spinner while it runs or the accent dot when it waits for review.
-    // A session waiting on an ask shows an `Asks` pill instead of the review dot (docs/design/asks.md §4).
-    const auto item_row = [this](const std::string& title, const std::string& key, bool running, bool review, bool asks) {
+    // One 30 px row: the title, and at the right the `Needs you` pill while it waits for the user (docs/design/asks.md
+    // §4), a dot while it runs, or the accent dot when it waits for review.
+    const auto item_row = [this](const std::string& title, const std::string& key, RowMark mark) {
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
         box->add_css_class("item-row");
         auto* name = Gtk::make_managed<Gtk::Label>(title);
@@ -2042,20 +2050,20 @@ void MainWindow::refresh_sidebar() {
         name->set_hexpand(true);
         name->set_ellipsize(Pango::EllipsizeMode::END);
         box->append(*name);
-        if (running) {
+        if (mark == RowMark::NeedsYou) {
+            auto* pill = Gtk::make_managed<Gtk::Label>("Needs you");
+            pill->add_css_class("asks-pill");
+            pill->set_valign(Gtk::Align::CENTER);
+            pill->set_tooltip_text("Waiting on your answer");
+            box->append(*pill);
+        } else if (mark == RowMark::Working) {
             // One quiet dot while it works; the thread has the one moving indicator (docs/design/live-runs.md).
             auto* dot = Gtk::make_managed<Gtk::Box>();
             dot->add_css_class("running-dot");
             dot->set_valign(Gtk::Align::CENTER);
             dot->set_tooltip_text("Working");
             box->append(*dot);
-        } else if (asks) {
-            auto* pill = Gtk::make_managed<Gtk::Label>("Needs you");
-            pill->add_css_class("asks-pill");
-            pill->set_valign(Gtk::Align::CENTER);
-            pill->set_tooltip_text("Waiting on your answer");
-            box->append(*pill);
-        } else if (review) {
+        } else if (mark == RowMark::Review) {
             auto* dot = Gtk::make_managed<Gtk::Box>();
             dot->add_css_class("review-dot");
             dot->set_valign(Gtk::Align::CENTER);
@@ -2077,8 +2085,7 @@ void MainWindow::refresh_sidebar() {
         });
         for (const Session& item : controller_.sessions()) {
             if (item.listed_under() != project || !listed(item)) continue;
-            const bool running = controller_.running && item.id == controller_.running_session;
-            auto* row = item_row(item.title, item.id, running, !running && has_review_cached(item), !running && item.ask.has_value());
+            auto* row = item_row(item.title, item.id, session_mark(item));
             // Right-click: the session's own menu.
             auto menu = Gio::Menu::create();
             auto compact_item = Gio::MenuItem::create("Compact Conversation", "row.compact");
@@ -2143,7 +2150,7 @@ void MainWindow::refresh_sidebar() {
         show_center("chat");
     });
     for (const ChatConversation& chat : controller_.chats()) {
-        auto* row = item_row(chat.title, "chat:" + chat.id, answering(chat), false, false);
+        auto* row = item_row(chat.title, "chat:" + chat.id, chat_mark(chat));
         // Right-click: delete the chat.
         auto menu = Gio::Menu::create();
         menu->append("Delete Chat", "chatrow.delete");
@@ -2393,12 +2400,8 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     outer->set_margin_end(24);
     outer->set_margin_top(8);
     outer->set_margin_bottom(4);
-    // When the request that asks is not the session in view, the card names it and can go to it.
-    const Session* viewed = controller_.session();
-    const bool elsewhere = !controller_.running_session.empty() && (!viewed || viewed->id != controller_.running_session);
     const bool command = !request.heading.empty();
-    const std::string headline = command ? request.heading : "Review " + tool;
-    auto* heading = Gtk::make_managed<Gtk::Label>(elsewhere ? "Approval for " + controller_.running_title() + " · " + headline : headline);
+    auto* heading = Gtk::make_managed<Gtk::Label>(command ? request.heading : "Review " + tool);
     heading->set_xalign(0);
     heading->set_hexpand(true);
     heading->set_wrap(true);
@@ -2406,12 +2409,6 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
     top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
     top->append(*heading);
-    if (elsewhere) {
-        auto* go = Gtk::make_managed<Gtk::Button>("Go to it");
-        go->set_valign(Gtk::Align::CENTER);
-        go->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.go_to_running(); }); });
-        top->append(*go);
-    }
     card->append(*top);
     if (command) {
         // The command as the model wrote it, in a monospace box that wraps and scrolls past about eight lines; the
@@ -2631,7 +2628,7 @@ void MainWindow::refresh_transcript() {
         Glib::signal_idle().connect_once([this] {
             scroll_to_latest();
             // The keyboard belongs in the request box, not on the first line of the conversation.
-            if (!controller_.approval && !notes_open() && adw_view_stack_get_visible_child(stack_) == GTK_WIDGET(session_stack_.gobj())) draft_.grab_focus();
+            if (!controller_.approval_here() && !notes_open() && adw_view_stack_get_visible_child(stack_) == GTK_WIDGET(session_stack_.gobj())) draft_.grab_focus();
         });
     }
     const bool running_here = controller_.running && session->id == controller_.running_session;
@@ -2747,13 +2744,15 @@ void MainWindow::refresh_transcript() {
             thread_tail_.append(*row);
         }
     }
+    // What the running request asks shows in its own session only (docs/design/review-fixes.md §5).
     std::string asking;
-    if (controller_.approval) asking = controller_.image_ask() ? image_card_print(controller_) : controller_.approval->title + controller_.running_session;
+    const ApprovalRequest* request = controller_.approval_here();
+    if (request) asking = controller_.image_ask() ? image_card_print(controller_) : request->title + controller_.running_session;
     for (const auto& item : controller_.background_waiting) asking += "|bg:" + item.second.approval->id;
     if (asking != approval_shown_) {
         approval_shown_ = asking;
         clear(approval_slot_);
-        if (controller_.approval) approval_slot_.append(controller_.image_ask() ? *image_card(controller_, *controller_.approval) : *approval_widget(*controller_.approval));
+        if (request) approval_slot_.append(controller_.image_ask() ? *image_card(controller_, *request) : *approval_widget(*request));
         // A background run that needs an OK shows here too, named for the run when another session is in view.
         size_t shown = 0;
         for (const auto& [task, status] : controller_.background_waiting) {
@@ -2868,7 +2867,7 @@ void MainWindow::refresh_composer() {
     refresh_references();
     const bool has_text = !trim(draft_.get_buffer()->get_text()).empty();
     const bool here = controller_.running_here();
-    const bool can_follow_up = has_text && !controller_.approval;
+    const bool can_follow_up = has_text && !controller_.approval_here();
     // Line comments waiting to go with the next message: a pill, and the list with a way to drop each.
     std::string print;
     if (session) {

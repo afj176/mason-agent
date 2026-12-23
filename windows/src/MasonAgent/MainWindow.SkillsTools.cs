@@ -159,8 +159,13 @@ public sealed partial class MainWindow
     Task<ChatApprovalAnswer> ChatApproval(Panel host, ChatApprovalRequest request, CancellationToken cancellation)
     {
         var answer = new TaskCompletionSource<ChatApprovalAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
-        FrameworkElement card = null!;
-        void Answer(ChatApprovalAnswer value) { host.Children.Remove(card); answer.TrySetResult(value); }
+        FrameworkElement card = null!; long shown = Environment.TickCount64;
+        void Answer(ChatApprovalAnswer value)
+        {
+            // As with a session's questions: a double click that answered one never answers the next, which nobody has read yet.
+            if (Environment.TickCount64 - Math.Max(shown, pageShown) < CodeSessionQuestions.GlanceMilliseconds) return;
+            host.Children.Remove(card); answer.TrySetResult(value);
+        }
         var once = IconButton("\uE73E", "Once", (_, _) => Answer(ChatApprovalAnswer.Once), true);
         var always = IconButton("\uE8FB", request.Kind == "host" ? "Always in Chat" : "Always", (_, _) => Answer(ChatApprovalAnswer.Always));
         var no = IconButton("\uE711", "No", (_, _) => Answer(ChatApprovalAnswer.No));

@@ -334,6 +334,13 @@ bool untouched(const Session& session);
 /// disk, and New session in that project opens it again.
 bool listed_in_sidebar(const Session& session, const std::string& open_id);
 
+/// What the end of a session's row in the list says.
+enum class RowMark { None, NeedsYou, Working, Review };
+/// A session needs the user while its running request asks something (`asking` is that session), while its background run
+/// needs an OK (`waiting`), or when its last answer was a question. That goes before everything else: the question shows
+/// nowhere but there (docs/design/review-fixes.md §5). `running` is the session whose request runs, or empty.
+RowMark row_mark(const Session& session, const std::string& running, const std::string& asking, const std::set<std::string>& waiting, bool review);
+
 json message_json(const ChatMessage& message);
 ChatMessage message_from_json(const json& item);
 json to_json(const Session& session);

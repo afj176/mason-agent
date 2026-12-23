@@ -858,6 +858,13 @@ bool untouched(const Session& session) {
 
 bool listed_in_sidebar(const Session& session, const std::string& open_id) { return !untouched(session) || session.id == open_id; }
 
+RowMark row_mark(const Session& session, const std::string& running, const std::string& asking, const std::set<std::string>& waiting, bool review) {
+    if (session.id == asking || waiting.count(session.id)) return RowMark::NeedsYou;
+    if (session.id == running) return RowMark::Working;
+    if (session.ask) return RowMark::NeedsYou;
+    return review ? RowMark::Review : RowMark::None;
+}
+
 std::vector<Session> SessionStore::sessions_in(const std::string& workspace) const {
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;

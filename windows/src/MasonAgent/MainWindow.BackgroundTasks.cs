@@ -78,6 +78,9 @@ public sealed partial class MainWindow
         return new TaskModelOptions(Binding(mainId), CodeThinking.ForCode(session));
     }
 
+    /// <summary>What a notification about a session carries: a click on it opens that session.</summary>
+    static string NotifiedSession(CodeSession session) => "session=" + session.Id.ToString("N");
+
     /// <summary>B3 and B5: every second, copies background runs into the session list and tells the user when one is done or
     /// needs an OK. <paramref name="synced"/> gets the sessions that changed.</summary>
     void WatchBackground(CodeStore store, Action<IReadOnlyList<CodeSession>> synced)
@@ -97,8 +100,16 @@ public sealed partial class MainWindow
         });
         Notifications.Invoked += argument =>
         {
-            if (!argument.StartsWith("background=", StringComparison.Ordinal) || !Guid.TryParseExact(argument["background=".Length..], "N", out var id)) return;
-            DispatcherQueue.TryEnqueue(() => { Activate(); openBackgroundRun?.Invoke(id); });
+            int at = argument.IndexOf('=');
+            if (at < 0 || argument[..at] is not ("background" or "session") || !Guid.TryParseExact(argument[(at + 1)..], "N", out var id)) return;
+            bool background = argument.StartsWith("background", StringComparison.Ordinal);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                Activate();
+                if (background) { openBackgroundRun?.Invoke(id); return; }
+                try { if (store.Find(id) is { } about) openCodeSession?.Invoke(about); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            });
         };
         // The folder is looked at off the UI thread each second; while a run is active or after a task's status file
         // changed, the journals are read off the UI thread too, and only copying them into the sessions happens here.

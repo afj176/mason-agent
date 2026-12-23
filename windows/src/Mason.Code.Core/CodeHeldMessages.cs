@@ -38,8 +38,14 @@ public sealed class CodeHeldMessages
     /// <summary>What the message box shows for a session with this draft: what waits is left out.</summary>
     public string Box(Guid session, string draft) => In(session) ? boxes.GetValueOrDefault(session, "") : draft;
 
-    /// <summary>The run has it now.</summary>
     public void Remove(CodeOutgoing message) => waiting.Remove(message);
+    /// <summary>The run has it now. What stays in its session's draft: what else waits there, and what is typed in its box.</summary>
+    public string Taken(CodeOutgoing message, string draft)
+    {
+        string box = Box(message.Session, draft);
+        waiting.Remove(message);
+        return Draft(message.Session, box);
+    }
     /// <summary>What waits in one session, or everywhere, is not sent. The text goes back to its box: the draft says it already.</summary>
     public void GiveBack(Guid? session = null) => waiting.RemoveAll(m => session == null || m.Session == session);
 

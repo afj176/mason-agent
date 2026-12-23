@@ -37,6 +37,10 @@ public sealed partial class MainWindow
     Func<CodeProject, Task>? removeCodeProject;
     Func<ChatConversation?>? currentChat;
     Func<bool>? codeBusy;
+    /// <summary>Whether the run or compaction that works is the one on screen.</summary>
+    Func<bool>? codeRunOnScreen;
+    /// <summary>Whether a session's run waits for an answer (docs/design/review-fixes.md §5).</summary>
+    Func<Guid, bool>? codeAsks;
 
     /// <summary>Redraws the sidebar's lists; the pages call it when sessions, chats or the selection change.</summary>
     void RefreshSidebar() { if (sidebar.Child != null) DispatcherQueue.TryEnqueue(RenderSidebar); }
@@ -254,12 +258,14 @@ public sealed partial class MainWindow
         // Keep automatically has no review step, so it never leaves a dot.
         bool review = !running && session.Review;
         string? meaning = null;
-        if (running) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
-        // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot.
-        else if (session.Ask != null)
+        bool asks = codeAsks?.Invoke(session.Id) == true;
+        if (running && !asks) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
+        // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot, and one whose
+        // run waits for an answer shows it instead of the ring.
+        else if (asks || session.Ask != null)
         {
             var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Needs you", Style = Token("MasonAsksPillText") } };
-            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = session.Ask == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
+            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = asks ? "waiting for your answer" : session.Ask == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
         }
         else if (review)
         {
