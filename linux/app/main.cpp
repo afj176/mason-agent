@@ -1,5 +1,6 @@
 // Mason Agent for Linux: a GTK 4 and libadwaita app over the masoncore engine.
 #include <adwaita.h>
+#include <clocale>
 #include <gtkmm.h>
 
 #include "controller.hpp"
@@ -10,6 +11,12 @@
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
+    // The system's language, except for how it writes numbers: Mason's own words are English, and its numbers go into
+    // files, pages and commands, where 1240.5 has a point. GTK and gtkmm would each set all of it when they start.
+    std::setlocale(LC_ALL, "");
+    std::setlocale(LC_NUMERIC, "C");
+    gtk_disable_setlocale();
+    Glib::set_init_to_users_preferred_locale(false);
     // The app's requests take their turn on the GPU ahead of background runs.
     mason::gpu_lock::configure(mason::data_home(), false);
     // It reads its command line (`--open-session FILE --design FRAME`, docs/design/design-tools.md §9.4); a second

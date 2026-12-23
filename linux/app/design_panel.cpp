@@ -5,11 +5,11 @@
 
 #include "browser.hpp"
 #include "design.hpp"
+#include "numbers.hpp"
 #include "visuals.hpp"
 #include "rx.hpp"
 
 #include <cmath>
-#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -752,15 +752,7 @@ void MainWindow::refresh_design() {
                         well->property_rgba().signal_changed().connect([well, apply] { apply(well->get_rgba().to_string()); });
                         item->append(*well);
                     } else if (knob.kind == "length" || knob.kind == "number") {
-                        rx::smatch parts;
-                        static const rx::regex number("^(-?[0-9]*\\.?[0-9]+)([a-z%]*)$");
-                        const std::string trimmed = trim(value);
-                        double at = 0;
-                        std::string unit;
-                        if (rx::regex_match(trimmed, parts, number)) {
-                            at = std::stod(parts[1].str());
-                            unit = parts[2].str();
-                        }
+                        const auto [at, unit] = design::knob_number(value).value_or(std::pair(0.0, std::string()));
                         const double low = knob.max > knob.min ? knob.min : 0, high = knob.max > knob.min ? knob.max : std::max(1.0, at * 3);
                         auto* slider = Gtk::make_managed<Gtk::Scale>(Gtk::Orientation::HORIZONTAL);
                         slider->set_range(low, high);
@@ -768,11 +760,7 @@ void MainWindow::refresh_design() {
                         slider->set_digits(unit.empty() ? 2 : 0);
                         slider->set_draw_value(true);
                         slider->set_value(at);
-                        slider->signal_value_changed().connect([slider, apply, unit] {
-                            std::ostringstream text;
-                            text << slider->get_value();
-                            apply(text.str() + unit);
-                        });
+                        slider->signal_value_changed().connect([slider, apply, unit = unit] { apply(design::knob_text(slider->get_value(), unit)); });
                         item->append(*slider);
                     } else {
                         auto* entry = Gtk::make_managed<Gtk::Entry>();
@@ -1637,18 +1625,16 @@ Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
             const double radius = std::min(system->radius, 18.0);
             const bool light = accent.get_red() * 0.299 + accent.get_green() * 0.587 + accent.get_blue() * 0.114 > 160.0 / 255;
             const std::string colour = accent.to_string();
-            std::ostringstream rule;
-            rule << "radius:" << radius << ";accent:" << colour;
-            const std::string key = std::to_string(std::hash<std::string>{}(rule.str()) % 1000000007);
+            const std::string rounded = decimal_text(radius, 2), key = std::to_string(std::hash<std::string>{}("radius:" + rounded + ";accent:" + colour) % 1000000007);
             static std::set<std::string> styled;
             if (styled.insert(key).second) {
-                std::ostringstream css;
-                css << ".design-sample-" << key << " { border-radius: " << radius << "px; padding: 6px 14px; font-size: 12px; }\n"
-                    << ".design-sample-" << key << ".filled { background: " << colour << "; color: " << (light ? "black" : "white") << "; }\n"
-                    << ".design-sample-" << key << ".outlined { border: 1px solid " << colour << "; color: " << colour << "; }\n"
-                    << ".design-sample-" << key << ".inset { border: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.04); padding: 6px 12px; }\n";
+                const std::string sample = ".design-sample-" + key;
+                const std::string css = sample + " { border-radius: " + rounded + "px; padding: 6px 14px; font-size: 12px; }\n" +
+                                        sample + ".filled { background: " + colour + "; color: " + (light ? "black" : "white") + "; }\n" +
+                                        sample + ".outlined { border: 1px solid " + colour + "; color: " + colour + "; }\n" +
+                                        sample + ".inset { border: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.04); padding: 6px 12px; }\n";
                 auto provider = Gtk::CssProvider::create();
-                provider->load_from_data(css.str());
+                provider->load_from_data(css);
                 Gtk::StyleProvider::add_provider_for_display(Gdk::Display::get_default(), provider, GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
             }
             auto* samples = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);

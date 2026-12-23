@@ -3,6 +3,7 @@
 #include "generation.hpp"
 #include "model_memory.hpp"
 #include "models.hpp"
+#include "numbers.hpp"
 #include "policy.hpp"
 #include "rx.hpp"
 
@@ -1074,7 +1075,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         ModelUnavailable failure("The model server returned HTTP " + std::to_string(status) + "." + (detail.empty() ? "" : " " + utf8_prefix(detail, 600)), static_cast<int>(status));
         if (const auto wait = reply_headers.find("retry-after"); wait != reply_headers.end()) {
             const std::string& value = wait->second;
-            if (!value.empty() && value.find_first_not_of("0123456789.") == std::string::npos) failure.retry_after = std::min(300.0, std::atof(value.c_str()));
+            if (!value.empty() && value.find_first_not_of("0123456789.") == std::string::npos) failure.retry_after = std::min(300.0, decimal_number(value).value_or(0));
         }
         throw failure;
     }
@@ -1173,7 +1174,7 @@ bool local_port_open(const std::string& url) {
     static const rx::regex local(R"(^https?://(127\.0\.0\.1|localhost|\[::1\])(:(\d+))?(/|$))", rx::regex::icase);
     rx::smatch match;
     if (!rx::regex_search(url, match, local)) return true;
-    const int port = match[3].matched ? std::stoi(match[3].str()) : (starts_with(to_lower(url), "https") ? 443 : 80);
+    const int port = match[3].matched ? whole_number(match[3].str()).value_or(0) : (starts_with(to_lower(url), "https") ? 443 : 80);
     if (match[1].str() == "[::1]") return true;  // IPv6 loopback: left to the HTTP probe
     return port > 0 && port < 65536 ? port_listening(port) : true;
 }

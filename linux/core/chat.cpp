@@ -3,6 +3,7 @@
 #include "step_out.hpp"
 
 #include "mcp.hpp"
+#include "numbers.hpp"
 #include "shell.hpp"
 #include "tools.hpp"
 
@@ -629,11 +630,7 @@ std::optional<double> number(const std::string& cell) {
         else return std::nullopt;
     }
     if (digits == 0) return std::nullopt;
-    try {
-        return std::stod(text);
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    return decimal_number(text);
 }
 
 namespace {

@@ -10471,6 +10471,7 @@ static void test_small_model_harness() {
 #include "long_text_tests.inc"
 #include "sandbox_worktree_tests.inc"
 #include "sandbox_question_tests.inc"
+#include "number_text_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10500,6 +10501,7 @@ int main(int argc, char** argv) {
         {"long text: patterns", test_patterns}, {"long text: lines of 10 MB", test_long_lines}, {"long text: rows of dashes", test_rows_of_dashes},
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
+        {"numbers in text", test_numbers_in_text},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

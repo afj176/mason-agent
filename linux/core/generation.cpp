@@ -1,10 +1,11 @@
 #include "generation.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstdio>
 
 #include "models.hpp"
+#include "numbers.hpp"
 
 namespace mason::generation {
 
@@ -57,10 +58,7 @@ void save(const std::map<std::string, double>& values, const ModelEndpoint& endp
 }  // namespace
 
 std::string shown(double value, const GenerationField& field) {
-    char text[64];
-    if (field.whole) std::snprintf(text, sizeof text, "%lld", static_cast<long long>(value));
-    else std::snprintf(text, sizeof text, "%g", value);
-    return text;
+    return decimal_text(value, field.whole ? 0 : 6);
 }
 
 std::map<std::string, double> values(const ModelEndpoint& endpoint, const fs::path& home) {
@@ -160,9 +158,10 @@ std::string command(const std::string& rest, const std::optional<ModelEndpoint>&
         save(kept, *endpoint, home);
         return field->label + " is left to the server's default for " + endpoint->model + ".";
     }
-    char* end = nullptr;
-    const double value = std::strtod(words[1].c_str(), &end);
-    const bool number = end && *end == '\0' && end != words[1].c_str() && std::isfinite(value);
+    double value = 0;
+    const char* const last = words[1].data() + words[1].size();
+    const auto [end, problem] = std::from_chars(words[1].data() + (words[1][0] == '+' ? 1 : 0), last, value);
+    const bool number = problem == std::errc() && end == last && std::isfinite(value);
     if (!number || value < field->low || value > field->high || (field->whole && value != std::round(value))) {
         throw Error(field->label + " is a " + (field->whole ? "whole number" : "number") + " from " + shown(field->low, *field) + " to " + shown(field->high, *field) + ", or off.");
     }

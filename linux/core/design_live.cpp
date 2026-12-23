@@ -6,6 +6,7 @@
 #include "browser.hpp"
 #include "computer.hpp"
 #include "model.hpp"
+#include "numbers.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
@@ -701,9 +702,9 @@ std::string hex_colour(const std::string& css) {
     rx::smatch match;
     char out[16];
     if (rx::regex_match(text, match, rgb)) {
-        if (match[4].matched && match[4].str() != "1" && std::stod(match[4].str()) == 0) return "transparent";
-        std::snprintf(out, sizeof out, "#%02x%02x%02x", std::clamp(static_cast<int>(std::stod(match[1].str())), 0, 255), std::clamp(static_cast<int>(std::stod(match[2].str())), 0, 255),
-                      std::clamp(static_cast<int>(std::stod(match[3].str())), 0, 255));
+        if (match[4].matched && match[4].str() != "1" && decimal_number(match[4].str()).value_or(0) == 0) return "transparent";
+        const auto part = [&](size_t group) { return static_cast<int>(std::clamp(decimal_number(match[group].str()).value_or(0), 0.0, 255.0)); };
+        std::snprintf(out, sizeof out, "#%02x%02x%02x", part(1), part(2), part(3));
         return out;
     }
     static const rx::regex hex3("^#([0-9a-f])([0-9a-f])([0-9a-f])$");
@@ -1288,6 +1289,9 @@ std::string family_of(const std::string& value) {
     return trim(first);
 }
 
+/// The whole pixels a rule's number names. No page has a size past 10,000, and "." is none.
+int pixels(const std::string& number) { return static_cast<int>(std::clamp(decimal_number(number).value_or(0), 0.0, 10000.0)); }
+
 bool generic_family(const std::string& family) {
     static const std::set<std::string> generic = {"sans-serif", "serif", "monospace", "system-ui", "cursive", "fantasy", "inherit", "initial", "unset", "ui-sans-serif", "ui-serif", "ui-monospace", "-apple-system", "blinkmacsystemfont"};
     return family.empty() || generic.count(to_lower(family)) || starts_with(to_lower(family), "var(");
@@ -1410,7 +1414,7 @@ std::vector<Proposal> read_system_from(const std::string& project, std::string* 
     std::sort(faces.rbegin(), faces.rend());
     static const rx::regex size_rule("font-size\\s*:\\s*([0-9.]+)px", rx::regex::icase);
     std::map<int, size_t> sizes;
-    for (auto it = rx::sregex_iterator(all.begin(), all.end(), size_rule); it != rx::sregex_iterator(); ++it) sizes[static_cast<int>(std::stod((*it)[1].str()))]++;
+    for (auto it = rx::sregex_iterator(all.begin(), all.end(), size_rule); it != rx::sregex_iterator(); ++it) sizes[pixels((*it)[1].str())]++;
     int body_size = 16, display_size = 0;
     size_t most = 0;
     for (const auto& [size, count] : sizes) {
@@ -1451,7 +1455,7 @@ std::vector<Proposal> read_system_from(const std::string& project, std::string* 
             static const rx::regex number("([0-9.]+)px");
             const std::string value = (*it)[1].str();
             for (auto n = rx::sregex_iterator(value.begin(), value.end(), number); n != rx::sregex_iterator(); ++n) {
-                const int px = static_cast<int>(std::stod((*n)[1].str()));
+                const int px = pixels((*n)[1].str());
                 if (px > 0 && px <= 128) counts[px]++;
             }
         }

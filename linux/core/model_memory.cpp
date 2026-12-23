@@ -1,6 +1,7 @@
 #include "model_memory.hpp"
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
+#include "numbers.hpp"
 #include "planning.hpp"
 #include "rx.hpp"
 #include <cstdlib>
@@ -34,12 +35,6 @@ bool whole(double value) { return value == std::floor(value); }
 std::string without_period(std::string text) {
     while (!text.empty() && text.back() == '.') text.pop_back();
     return text;
-}
-
-std::string fixed(double value, int decimals) {
-    char buffer[64];
-    std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
-    return buffer;
 }
 
 }  // namespace
@@ -206,7 +201,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
             const double state_bytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2;
             profile.kv_bytes_per_token = (attention + mtp) * kv_heads * (key_length + value_length) * 2;
             profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
-            profile.basis = "Qwen hybrid: " + fixed(attention, 0) + " full-attention + " + fixed(recurrent, 0) + " recurrent layers; " + fixed(mtp, 0) +
+            profile.basis = "Qwen hybrid: " + fixed_text(attention, 0) + " full-attention + " + fixed_text(recurrent, 0) + " recurrent layers; " + fixed_text(mtp, 0) +
                             " optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding";
             return profile;
         }
@@ -252,7 +247,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
         }
         profile.kv_bytes_per_token = cached_heads * (key_length + value_length) * 2;
         profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
-        profile.basis = recurrent_layers > 0 || kv_map ? "GGUF header: " + fixed(attention_layers, 0) + " layers keep a per-token cache, " + fixed(recurrent_layers, 0) +
+        profile.basis = recurrent_layers > 0 || kv_map ? "GGUF header: " + fixed_text(attention_layers, 0) + " layers keep a per-token cache, " + fixed_text(recurrent_layers, 0) +
                                                               " recurrent layers keep a fixed state. FP16 KV cache and bounded prompt batching"
                                                         : "GGUF file size, FP16 KV cache and bounded prompt batching";
         return profile;
@@ -289,7 +284,7 @@ std::string precision_label(const MemoryProfile& profile, const std::string& fil
     if (quant.empty()) quant = quant_in_name(file_name);
     const std::optional<double> bits = profile.bits_per_weight();
     if (!bits) return quant;
-    return (quant.empty() ? "" : quant + " · ") + fixed(*bits, 1) + " bits/weight";
+    return (quant.empty() ? "" : quant + " · ") + fixed_text(*bits, 1) + " bits/weight";
 }
 
 std::string precision_warning(const MemoryProfile& profile) {
@@ -712,7 +707,7 @@ std::optional<int> parse_context_size(const std::string& text) {
     const std::string whole = value.substr(0, point), part = point == std::string::npos ? "" : value.substr(point + 1);
     const auto digits = [](const std::string& s) { return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); }); };
     if (whole.empty() || whole.size() > 10 || !digits(whole) || !digits(part) || part.size() > 3 || (point != std::string::npos && (multiplier == 1 || part.empty()))) return std::nullopt;
-    const double tokens = std::round(std::stod(value) * multiplier);
+    const double tokens = std::round(decimal_number(value).value_or(0) * multiplier);
     if (tokens < 512 || tokens > INT32_MAX) return std::nullopt;
     return static_cast<int>(tokens);
 }
@@ -728,7 +723,7 @@ std::string group_digits(int64_t value) {
     return (value < 0 ? "-" : "") + out;
 }
 
-std::string gib_text(double gib) { return fixed(gib, 1); }
+std::string gib_text(double gib) { return fixed_text(gib, 1); }
 
 std::string gib_range(const FitAssessment& fit) {
     const std::string low = gib_text(fit.low_gib), high = gib_text(fit.high_gib);

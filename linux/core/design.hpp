@@ -86,6 +86,10 @@ std::vector<Token> tokens_of(const std::string& css);
 std::string token_kind(const std::string& value);
 /// A frame's own knobs: `--name: value; /* knob: Label, min–max */`.
 std::vector<Knob> frame_knobs(const std::string& text);
+/// The number and the unit of a knob's value: "1240px" is 1240 and "px". Nothing when the value isn't one number.
+std::optional<std::pair<double, std::string>> knob_number(const std::string& value);
+/// The value a slider gives, as a page and a file read it: "1240px", "0.85".
+std::string knob_text(double number, const std::string& unit);
 /// DESIGN.md's display name: its first "# " heading without "design system", else `folder_name`.
 std::string system_name(const std::string& design_md, const std::string& folder_name);
 /// The design folder of a project: design/, else designs/ (a doop export), else design/ (not there yet).

@@ -1,4 +1,5 @@
 #include "design_look.hpp"
+#include "numbers.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -28,18 +29,11 @@ size_t find_any_case(const std::string& text, const std::string& part, size_t fr
     return found == text.end() ? std::string::npos : static_cast<size_t>(found - text.begin());
 }
 
-// The app sets the user's locale, where a decimal point may be a comma; CSS has none.
+// CSS writes a decimal point, whatever the system's language does.
 double number_from(const std::string& text) {
     double value = 0;
     std::from_chars(text.data(), text.data() + text.size(), value);
     return value;
-}
-std::string decimal(double value, int most) {
-    char out[400];
-    std::string text(out, std::to_chars(out, out + sizeof out, value, std::chars_format::fixed, most).ptr);
-    if (text.find('.') != std::string::npos) text.erase(text.find_last_not_of('0') + 1);
-    if (ends_with(text, ".")) text.pop_back();
-    return text == "-0" ? "0" : text;
 }
 
 // ---- lengths in a token's value ------------------------------------------------------------------------------------
@@ -84,7 +78,7 @@ double px(const std::string& value) {
 }
 
 /// Whole px; other units to three decimals.
-std::string sized(double n, const std::string& unit) { return decimal(unit == "px" ? std::floor(n + 0.5) : std::floor(n * 1000 + 0.5) / 1000, 3); }
+std::string sized(double n, const std::string& unit) { return decimal_text(unit == "px" ? std::floor(n + 0.5) : std::floor(n * 1000 + 0.5) / 1000, 3); }
 
 std::string scaled(const std::string& value, double by) {
     std::string out;
@@ -527,7 +521,7 @@ std::vector<Finding> find_matches(const std::vector<Card>& cards, const std::map
             const std::vector<Same> sets = disagree(all, slack, clear, links);
             // One finding for a part: links first, then height.
             if (sets.empty() || std::any_of(found.begin(), found.end(), [&](const Finding& made) { return starts_with(made.key, name + "|" + part + "|"); })) return;
-            const auto say = [&](double value) { return !links ? decimal(value, 1) + " px" : value == 0 ? "none" : value == 1 ? "1 link" : decimal(value, 0) + " links"; };
+            const auto say = [&](double value) { return !links ? decimal_text(value, 1) + " px" : value == 0 ? "none" : value == 1 ? "1 link" : decimal_text(value, 0) + " links"; };
             Finding finding;
             std::vector<std::string> details;
             for (size_t i = 0; i < sets.size(); i++) {
@@ -737,7 +731,7 @@ void leave_match(const std::string& project, const std::string& key) {
 
 std::string kept_look(int tokens, const std::string& file) { return "Kept the look: " + std::to_string(tokens) + (tokens == 1 ? " value in " : " values in ") + file + "."; }
 std::string to_match(size_t count) { return std::to_string(count) + " to match"; }
-std::string matched(double px, size_t pages) { return "Titles use " + decimal(px, 1) + " px on " + std::to_string(pages) + (pages == 1 ? " more page." : " more pages."); }
+std::string matched(double px, size_t pages) { return "Titles use " + decimal_text(px, 1) + " px on " + std::to_string(pages) + (pages == 1 ? " more page." : " more pages."); }
 std::string runs_off(int pixels) { return "runs " + std::to_string(pixels) + " px off the edge"; }
 
 int stretched_width(double width, int own) {

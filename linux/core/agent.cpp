@@ -19,6 +19,7 @@
 #include "bundles.hpp"
 #include "chat.hpp"
 #include "notes.hpp"
+#include "numbers.hpp"
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
 #include "visuals.hpp"
@@ -2906,8 +2907,8 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
                 static const rx::regex counted("\\(\\+(\\d+) \xE2\x88\x92(\\d+)\\)");
                 rx::smatch match;
                 if (rx::regex_search(event.activity.result, match, counted)) {
-                    row.added = std::stoi(match[1].str());
-                    row.removed = std::stoi(match[2].str());
+                    row.added = whole_number(match[1].str()).value_or(0);
+                    row.removed = whole_number(match[2].str()).value_or(0);
                 }
                 if (helpers::is_check(event.activity.tool) && (row.state == "completed" || row.state == "failed")) card.checks.push_back({event.activity.subject, row.state == "completed"});
                 show();

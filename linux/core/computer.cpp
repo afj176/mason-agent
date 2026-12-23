@@ -1,10 +1,10 @@
 #include "computer.hpp"
+#include "numbers.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <map>
-#include <sstream>
 #include <thread>
 #include <unistd.h>
 
@@ -753,9 +753,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 for (int waited = 0; waited < static_cast<int>(seconds * 10) && !escaped_->load() && !(cancel && cancel->load()); waited++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 frame_ = capture_frame();
                 picture = frame_;
-                std::ostringstream shown;
-                shown << seconds;
-                step = "Waited " + shown.str() + " s";
+                step = "Waited " + decimal_text(seconds, 2) + " s";
             } else if (name == "cursor_position") {
                 if (frame_.width == 0) frame_ = capture_frame();
                 const auto [px, py] = driver_->pointer();

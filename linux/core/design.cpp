@@ -3,11 +3,13 @@
 #include "browser.hpp"
 #include "computer.hpp"
 #include "design_board.hpp"
+#include "numbers.hpp"
 #include "rx.hpp"
 #include "transfer.hpp"
 #include "web.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cerrno>
 #include <cstring>
@@ -38,11 +40,7 @@ std::optional<double> number_in(const std::string& text) {
     static const rx::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)");
     rx::smatch match;
     if (!rx::regex_search(text, match, pattern)) return std::nullopt;
-    try {
-        return std::stod(match[1].str());
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    return decimal_number(match[1].str());
 }
 
 std::string without_comments(const std::string& css) {
@@ -251,8 +249,8 @@ std::vector<Knob> frame_knobs(const std::string& text) {
         knob.kind = token_kind(knob.value);
         knob.source = "frame";
         if ((*it)[4].matched && (*it)[5].matched) {
-            knob.min = std::stod((*it)[4].str());
-            knob.max = std::stod((*it)[5].str());
+            knob.min = decimal_number((*it)[4].str()).value_or(0);
+            knob.max = decimal_number((*it)[5].str()).value_or(0);
         } else if (const auto value = number_in(knob.value); value && knob.kind != "color") {
             knob.min = 0;
             knob.max = std::max(*value * 2, *value + 48);
@@ -261,6 +259,16 @@ std::vector<Knob> frame_knobs(const std::string& text) {
     }
     return found;
 }
+
+std::optional<std::pair<double, std::string>> knob_number(const std::string& value) {
+    static const rx::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)([a-z%]*)\\s*$");
+    rx::smatch match;
+    if (!rx::regex_match(value, match, pattern)) return std::nullopt;
+    const auto number = decimal_number(match[1].str());
+    return number ? std::optional(std::pair(*number, match[2].str())) : std::nullopt;
+}
+
+std::string knob_text(double number, const std::string& unit) { return decimal_text(number, 3) + unit; }
 
 std::string system_name(const std::string& design_md, const std::string& folder_name) {
     for (const std::string& line : split(design_md, '\n')) {
@@ -764,7 +772,8 @@ std::optional<std::pair<std::string, std::string>> partial_write(const std::stri
                 const char next = arguments[at + 1];
                 if (next == 'u') {
                     if (at + 6 > arguments.size()) break;
-                    const unsigned code = static_cast<unsigned>(std::stoul(arguments.substr(at + 2, 4), nullptr, 16));
+                    unsigned code = 0xFFFD;  // four characters that are no code stand for one that can't be read
+                    std::from_chars(arguments.data() + at + 2, arguments.data() + at + 6, code, 16);
                     if (code < 0x80) out += static_cast<char>(code);
                     else if (code < 0x800) {
                         out += static_cast<char>(0xC0 | (code >> 6));
@@ -1072,7 +1081,7 @@ std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string
     for (const Frame& frame : snapshot.frames) {
         if (frame.variant_of != original) continue;
         rx::smatch match;
-        const int number = rx::regex_search(frame.path, match, numbered) ? std::stoi(match[1].str()) : 0;
+        const int number = rx::regex_search(frame.path, match, numbered) ? whole_number(match[1].str()).value_or(0) : 0;
         found.emplace_back(number, frame.path);
     }
     std::sort(found.begin(), found.end());
@@ -1226,10 +1235,7 @@ std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot
         static const rx::regex number("\\d*\\.?\\d+");
         rx::smatch found;
         if (rx::regex_search(token.value, found, number)) {
-            try {
-                card.radius = std::stod(found.str()) * (token.value.find("rem") != std::string::npos ? 16 : 1);
-            } catch (const std::exception&) {
-            }
+            if (const auto value = decimal_number(found.str())) card.radius = *value * (token.value.find("rem") != std::string::npos ? 16 : 1);
         }
         break;
     }
