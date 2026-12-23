@@ -73,6 +73,16 @@ extension OwnGit {
         return said.snapshot().0
     }
 
+    /// The files Git keeps although an ignore rule matches them, without the ones Mason never opens. None outside a repository.
+    static func keptThoughIgnored(_ project: URL) async -> [String] {
+        guard FileManager.default.fileExists(atPath: project.appendingPathComponent(".git").path), let git = try? await OwnGit(project) else { return [] }
+        var kept: Set<String> = []
+        for rules in ["--exclude-standard", "--exclude-per-directory=.masonignore"] {
+            if let names = try? await git.names(["ls-files", "-z", "--cached", "--ignored", rules]) { kept.formUnion(names) }
+        }
+        return kept.filter { (path: String) -> Bool in !path.split(separator: "/").contains { Workspace.unlisted(String($0)) } }.sorted()
+    }
+
     /// Of these files, the Git LFS ones that are the original of what Git has in its index.
     private func unchanged(_ paths: [String]) async throws -> Set<String> {
         Set(try await pointers(paths, in: ":0").filter { $0.value.isContent(of: root.appendingPathComponent($0.key)) }.keys)

@@ -1908,7 +1908,7 @@ public final class Agent {
             }
             // An edit of the ignore rules may hide files that a later command changes: what the project holds is read first.
             if !readOnly, ActivityScenes.edits.contains(call.name), (Agent.paths(of: call) + [text("path") ?? ""]).contains(where: { $0.hasSuffix("ignore") }) {
-                snapshot = Snapshot.capture(workspace, previous: snapshot).entries
+                snapshot = await projectBefore(workspace).entries
             }
             switch call.name {
             case "find_symbol":
@@ -2081,7 +2081,7 @@ public final class Agent {
                 }
                 emit(.status(sandboxed ? "Running sandboxed command" : "Running command"))
                 // The project is read before and after, so whatever the command changed can be shown and undone.
-                let before = Snapshot.capture(workspace, previous: snapshot)
+                let before = await projectBefore(workspace)
                 var result: CommandResult
                 let through = sandboxed ? relay(session) : nil, heard = through?.receipts.count ?? 0
                 // The output shows in the call's row as it arrives.
@@ -2269,6 +2269,13 @@ public final class Agent {
         DesignChecks.wrote(&session, clean)
         if let design = session.design { emit(.designChecks(design.checks, tick: design.tick)) }
         DesignVersions.save(workspace, frame: clean, content: text, who: "mason", request: session.turns.last?.request ?? "")
+    }
+
+    /// The project as it is before a step that may change any file. Git is asked once a run which files it keeps although an
+    /// ignore rule matches them.
+    func projectBefore(_ workspace: Workspace) async -> (entries: Snapshot.Files, complete: Bool) {
+        if snapshot.kept == nil { snapshot.kept = await OwnGit.keptThoughIgnored(workspace.root) }
+        return Snapshot.capture(workspace, previous: snapshot)
     }
 
     /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an

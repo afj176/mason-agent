@@ -52,6 +52,26 @@ final class UndoLeavesAloneTests: XCTestCase {
         XCTAssertEqual(project.read("local.db"), "my data"); XCTAssertEqual(project.read("uploads/photo.jpg"), "a photo"); XCTAssertNil(project.read("made.txt"))
     }
 
+    // MARK: what Git keeps
+
+    func testAnIgnoreRuleHasNoSayOverWhatGitKeeps() async throws {
+        for rules in [".gitignore", ".masonignore"] {
+            let project = try project()
+            try project.write("dist/bundle.js", "one\n"); try project.write("dist/other.js", "other\n"); try project.write("dist/.env", "KEY=1\n"); try project.write(rules, "dist/\n")
+            try project.git("add", "--force", "."); try project.git("commit", "-q", "-m", "first")
+            try project.write("dist/mine.js", "mine\n")
+            try await project.round("kept files, " + rules, changes: ["dist/bundle.js", "dist/other.js"], [shell("echo two > dist/bundle.js"), shell("rm dist/other.js")])
+
+            project.session.commitAfterRun = true
+            // What an ignore rule hides and Git does not keep is still not known, and a secret is never read.
+            await project.run("Build it", [shell("echo three > dist/bundle.js; echo x > dist/made.js; echo changed > dist/mine.js; echo KEY=2 > dist/.env")])
+            XCTAssertEqual(project.listed, ["dist/bundle.js"], rules); XCTAssertEqual(project.session.detail, "Committed 1 file.", rules)
+            XCTAssertEqual(try project.git("show", "--name-only", "--format=", "HEAD"), "dist/bundle.js", rules)
+            _ = try Agent.undoLatest(&project.session, store: project.store)
+            XCTAssertEqual(project.read("dist/bundle.js"), "one\n"); XCTAssertEqual(project.read("dist/mine.js"), "changed\n"); XCTAssertEqual(project.read("dist/made.js"), "x\n")
+        }
+    }
+
     // MARK: what a run hides
 
     /// A project whose dist folder no rule hides yet.

@@ -558,7 +558,7 @@ extension Agent {
             var report = BrowserCheck.report(result, page: path)
             // A capture step's pictures are saved under design/assets/ and its HTML points at them (design-tools.md §9.2).
             if !result.captures.isEmpty {
-                let before = Snapshot.capture(workspace, previous: snapshot)
+                let before = await projectBefore(workspace)
                 for capture in result.captures {
                     let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: !readOnly)
                     report += "\n" + DesignRender.capturedLine(capture.selector, elements: capture.elements, pictures: saved.saved) + "\n"
@@ -728,7 +728,7 @@ extension Agent {
                                                                   : "Started job \(id). Read it with poll_job; it stops when this request ends.")
             }
             emit(.status(call.name == "run_command" ? "Running the command" : "Running the workflow"))
-            let before = Snapshot.capture(workspace, previous: snapshot)
+            let before = await projectBefore(workspace)
             var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
             var sandboxNote: String?, ranOutside = false

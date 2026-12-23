@@ -43,6 +43,9 @@ extension Snapshot {
         /// Files that are still there but can't be read any more, such as one that grew too large: `entries` has them as they
         /// were last.
         var unread: Set<String> = []
+        /// The files Git keeps although an ignore rule matches them, which are files like any other (docs/design/review-fixes.md
+        /// §2); nil when Git was not asked. A capture hands them on to the next one of a run.
+        var kept: [String]?
         var root: URL?
         /// When the capture began, by the clock files are stamped with.
         var began: Date?
@@ -127,6 +130,13 @@ extension Snapshot.Files {
         // A file where one of these had its folder is new, and it has to go before the folder can come back.
         for path in project.inPlace where entries[path] == nil {
             if case .there(let now) = project.look(at: path) { entries[path] = now }
+        }
+        for path in kept ?? [] where entries[path] == nil && earlier.entries[path] == nil && entries.count < Snapshot.maxFiles {
+            switch project.look(at: path) {
+            case .there(let now): entries[path] = now
+            case .unknown: notes.leftOut.insert(path)
+            case .gone: break
+            }
         }
     }
 }

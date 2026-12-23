@@ -75,6 +75,9 @@ public struct Workspace {
             || secretSuffixes.contains { lower.hasSuffix($0) }
     }
 
+    /// Names that no listing shows, whatever the ignore files say.
+    static func unlisted(_ name: String) -> Bool { forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" }
+
     /// The project-relative path for the ways small models name the project itself: "/", "/workspace",
     /// "/workspace/<rest>", "./", the absolute project folder and "<project folder>/<rest>". nil for any other path,
     /// which is then taken as written (and anything else absolute is refused).
@@ -184,7 +187,7 @@ public struct Workspace {
             let directory = folder.path
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { notes.leftOut.insert(String(prefix.dropLast())); continue }
             for name in entries.sorted() {
-                if Workspace.forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" { continue }
+                if Workspace.unlisted(name) { continue }
                 var metadata = stat()
                 guard lstat(directory + "/" + name, &metadata) == 0 else { notes.leftOut.insert(prefix + name); continue }
                 let kind = metadata.st_mode & mode_t(S_IFMT)

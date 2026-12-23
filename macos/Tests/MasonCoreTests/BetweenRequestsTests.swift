@@ -1,0 +1,74 @@
+import XCTest
+@testable import MasonCore
+
+/// What you do to a file between two requests is yours (docs/design/review-fixes.md §2).
+final class BetweenRequestsTests: XCTestCase {
+    private var made: [RunProject] = []
+    override func tearDown() { made.forEach { $0.remove() }; made = [] }
+    private func project(git: Bool = false) throws -> RunProject { let new = try RunProject(git: git); made.append(new); return new }
+    private func edit(_ path: String, _ old: String, _ new: String) -> [ModelReply] {
+        [call("read_file", ["path": path]), call("edit_file", ["path": path, "old_text": old, "new_text": new])]
+    }
+
+    func testUndoFileGoesBackToYourLastVersion() async throws {
+        let project = try project()
+        for name in ["a.txt", "plain.txt", "gone.txt", "back.txt"] { try project.write(name, "one\ntwo\n") }
+        try project.write("a.bin", Data([0xff, 1])); try project.write("plain.bin", Data([0xff, 1]))
+        let first = "echo made > new.txt; rm gone.txt back.txt; printf '\\377\\002' > a.bin; printf '\\377\\002' > plain.bin"
+        await project.run("First", edit("a.txt", "one", "ONE") + edit("plain.txt", "one", "ONE") + [shell(first)])
+        // You go on in files that Mason changed, made and deleted.
+        let mine = ["a.txt": "ONE\ntwo\nmine\n", "new.txt": "made\nmine\n", "back.txt": "mine\n"]
+        for (path, text) in mine { try project.write(path, text) }
+        try project.write("a.bin", Data([0xff, 3]))
+        let second = "echo more >> new.txt; echo more >> back.txt; printf '\\377\\004' > a.bin; printf '\\377\\004' > plain.bin"
+        await project.run("Second", edit("a.txt", "two", "TWO") + edit("plain.txt", "two", "TWO") + [shell(second)])
+        await project.run("Third", edit("a.txt", "TWO", "2"))
+
+        let files = Dictionary(uniqueKeysWithValues: Keeping.files(project.session, workspace: try Workspace(path: project.root.path)).map { ($0.path, $0) })
+        for (path, text) in mine { assertSame(files[path]?.before, text, path + ": its change begins at your version"); XCTAssertEqual(files[path]?.created, false, path) }
+        XCTAssertEqual(files["a.txt"].map { [$0.added, $0.removed] }, [1, 1], "your line is not counted as Mason's")
+        assertSame(files["plain.txt"]?.before, "one\ntwo\n", "a file only Mason changed begins where the first request found it")
+        XCTAssertEqual(ActivityScenes.sessionChanges(project.session).map(\.before), Keeping.files(project.session, workspace: nil).map(\.before), "every list says the same")
+
+        for path in ["a.txt", "new.txt", "back.txt", "a.bin", "plain.txt", "plain.bin", "gone.txt"] {
+            let said = try Keeping.undo(&project.session, path: path, store: project.store)
+            XCTAssertEqual(said.conflicts, [], path + ": " + said.message)
+        }
+        for (path, text) in mine { assertSame(project.read(path), text, path + ": Undo file goes back to your version, not past it") }
+        XCTAssertEqual(try Data(contentsOf: project.at("a.bin")), Data([0xff, 3]), "the same for a file that is no text")
+        assertSame(project.read("plain.txt"), "one\ntwo\n", "and all the way back where nothing of yours is in between"); assertSame(project.read("gone.txt"), "one\ntwo\n", "a deleted file comes back")
+        XCTAssertEqual(try Data(contentsOf: project.at("plain.bin")), Data([0xff, 1]))
+    }
+
+    /// Undoing a request between two others, or one file, is Mason's own doing: the change goes on from there.
+    func testWhatWasUndoneInBetweenIsNotYours() async throws {
+        let project = try project()
+        try project.write("a.txt", "one\ntwo\n"); try project.write("b.txt", "one\ntwo\n")
+        await project.run("First", edit("a.txt", "one", "ONE") + edit("b.txt", "one", "ONE"))
+        await project.run("Second", edit("a.txt", "two", "TWO"))
+        _ = try Agent.undoLatest(&project.session, store: project.store)
+        XCTAssertEqual(try Keeping.undo(&project.session, path: "b.txt", store: project.store).conflicts, [])
+        await project.run("Third", edit("a.txt", "two", "2") + edit("b.txt", "two", "2"))
+        XCTAssertEqual(try Keeping.undoAll(&project.session, store: project.store).conflicts, [])
+        assertSame(project.read("a.txt"), "one\ntwo\n", "back to before the first request"); assertSame(project.read("b.txt"), "one\ntwo\n", "the same for a file undone by itself")
+    }
+
+    /// Rewind goes back one request at a time, so what you did between two of them stays.
+    func testRewindLeavesWhatYouDidBetweenTwoRequests() async throws {
+        for commits in [false, true] {
+            let project = try project(git: true)
+            for (path, text) in ["a.txt": "one\n", "b.txt": "bee\n", "c.txt": "sea\n", "gone.txt": "gone\n"] { try project.write(path, text) }
+            try project.commit("start")
+            project.session.commitAfterRun = commits
+            await project.run("First", edit("a.txt", "one", "two") + edit("c.txt", "sea", "see") + [shell("echo made > made.txt; rm gone.txt")])
+            try project.write("b.txt", "bee mine\n"); try project.write("between.txt", "mine\n"); try project.write("c.txt", "see mine\n")
+            await project.run("Second", edit("a.txt", "two", "three") + edit("c.txt", "see", "saw") + [shell("echo more >> made.txt; echo hers >> between.txt")])
+            let result = try Rewind.apply(&project.session, turn: 0, choice: .files, store: project.store)
+            assertSame(project.read("a.txt"), "one\n", "what only Mason changed goes all the way back"); assertSame(project.read("gone.txt"), "gone\n", "a deleted file is there again"); XCTAssertNil(project.read("made.txt"))
+            assertSame(project.read("b.txt"), "bee mine\n", "a file you changed stays"); assertSame(project.read("between.txt"), "mine\n", "and one you made, as you left it")
+            assertSame(project.read("c.txt"), "see mine\n", "your version of a file both requests changed stays")
+            XCTAssertEqual(result.skipped, ["c.txt"], "and is named"); XCTAssertEqual(result.left, [])
+            XCTAssertEqual(try project.git("log", "--format=%s").components(separatedBy: "\n").last, "start", "the commits stay")
+        }
+    }
+}

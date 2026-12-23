@@ -23,7 +23,7 @@ public enum Snapshot {
     public static func capture(_ workspace: Workspace, previous: Files = [:]) -> (entries: Files, complete: Bool) {
         var files: Files = [:]
         let started = Date()
-        files.root = workspace.root; files.began = diskClock()
+        files.root = workspace.root; files.began = diskClock(); files.kept = previous.kept
         var total = 0
         let listing = try? workspace.files(limit: maxFiles, notes: &files.notes)
         if listing == nil { files.notes.leftOut.insert("") }

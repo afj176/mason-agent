@@ -332,16 +332,8 @@ public enum ActivityScenes {
 
     // MARK: Changes and the receipt
 
-    /// Every file the session changed and has not undone, merged across requests: the original before, the latest after.
-    public static func sessionChanges(_ session: Session) -> [FileChange] {
-        var merged: [String: FileChange] = [:], order: [String] = []
-        for turn in session.turns where !turn.undone {
-            for change in turn.changes {
-                if let existing = merged[change.path] { merged[change.path] = existing.then(change) } else { merged[change.path] = change; order.append(change.path) }
-            }
-        }
-        return order.compactMap { merged[$0] }
-    }
+    /// Every file the session changed and has not undone, merged across requests as the list of changed files has them.
+    public static func sessionChanges(_ session: Session) -> [FileChange] { Keeping.merged(session).map(\.change) }
 
     /// The session's change to a path, matched the way the activity named it.
     public static func change(for path: String, in changes: [FileChange]) -> FileChange? {

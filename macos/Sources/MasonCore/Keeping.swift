@@ -225,14 +225,17 @@ public enum Keeping {
 
     /// Each path the session changed in requests that were not undone: the first "before", the latest "after" and the
     /// latest request that touched it, in the order the files were first changed. `started` is when the request began
-    /// that the file's "before" is from.
+    /// that the file's "before" is from. What you did to a file between two requests is yours, so its change begins after
+    /// that (docs/design/review-fixes.md §2).
     static func merged(_ session: Session) -> [(change: FileChange, turn: UUID, started: Date?)] {
         var merged: [String: (change: FileChange, turn: UUID, started: Date?)] = [:], order: [String] = []
         for turn in session.turns where !turn.undone {
             for change in turn.changes {
-                if let existing = merged[change.path] {
-                    merged[change.path] = (existing.change.then(change), turn.id, change.created ? turn.started : existing.started)
-                } else { merged[change.path] = (change, turn.id, turn.started); order.append(change.path) }
+                let earlier = merged[change.path]
+                if earlier == nil { order.append(change.path) }
+                if let earlier, change.follows(earlier.change) {
+                    merged[change.path] = (earlier.change.then(change), turn.id, change.created ? turn.started : earlier.started)
+                } else { merged[change.path] = (change, turn.id, turn.started) }
             }
         }
         return order.compactMap { merged[$0] }
@@ -313,26 +316,30 @@ public enum Keeping {
         return hunks
     }
 
-    /// The text with one part of its diff put back as it was.
+    /// The text with one part of its diff put back as it was. Every other line keeps its own ending.
     public static func revert(before: String?, current: String, hunk: Int) -> String {
         let rows = Diff.lines(before: before, after: current)
-        var output: [String] = [], part = -1, inChange = false
+        let now = Diff.split(current).ends, was = Diff.split(before ?? "").ends
+        // A line that comes back takes the ending the whole file has now, or its own when the file has both kinds.
+        let kinds = Set(now).subtracting([""]), only = kinds.count == 1 ? kinds.first : nil
+        var output: [(text: String, end: String)] = [], part = -1, inChange = false
         for row in rows {
-            if row.kind == .same { inChange = false; output.append(row.text); continue }
+            if row.kind == .same { inChange = false; output.append((row.text, now[row.number - 1])); continue }
             if !inChange { part += 1; inChange = true }
             let undoing = part == hunk
             switch row.kind {
-            case .added: if !undoing { output.append(row.text) }
-            case .removed: if undoing { output.append(row.text) }
+            case .added: if !undoing { output.append((row.text, now[row.number - 1])) }
+            case .removed: if undoing { output.append((row.text, only ?? was[row.number - 1])) }
             case .same: break
             }
         }
-        // Compared as bytes: "\r\n" is one Character, so a Character search would miss it.
-        let crlf = current.utf8.contains(13)
-        let newline = crlf ? "\r\n" : "\n"
+        let usual = only ?? Diff.usual(kinds.isEmpty ? was : now)
         let endsWithNewline = current.utf8.last == 10 || (current.isEmpty && before?.utf8.last == 10)
-        var text = output.joined(separator: newline)
-        if endsWithNewline, !output.isEmpty { text += newline }
+        var text = ""
+        for (index, line) in output.enumerated() {
+            text += line.text
+            if index < output.count - 1 || endsWithNewline { text += line.end.isEmpty ? usual : line.end }
+        }
         return text
     }
 
@@ -364,8 +371,8 @@ public enum Keeping {
         return Outcome(done: open.map(\.change.path), message: count == 0 ? "Every file is already decided." : "Kept \(count) \(count == 1 ? "file" : "files"). " + notFinal)
     }
 
-    /// Undo(file): the file goes back to how it was before this session; a file Mason created is deleted. A file that
-    /// changed after Mason's last edit is left alone.
+    /// Undo(file): the file goes back to how it was before this session, or to the version you last edited yourself; a
+    /// file Mason created is deleted. A file that changed after Mason's last edit is left alone.
     public static func undo(_ session: inout Session, path: String, store: SessionStore) throws -> Outcome {
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         if decision(session, path: path, turn: entry.turn) == .undone { return Outcome(message: "\(path) is already undone.") }

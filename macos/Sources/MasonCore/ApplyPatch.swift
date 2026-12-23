@@ -113,9 +113,8 @@ public enum ApplyPatch {
     /// then ignoring trailing whitespace, then ignoring surrounding whitespace. Every line keeps its own line ending, and an
     /// added one takes the one that most of the file has (docs/design/review-fixes.md §24).
     public static func apply(_ op: FileOp, to text: String) throws -> String {
-        var (lines, ends) = split(text)
-        let crlf = ends.filter { $0 == "\r\n" }.count, lf = ends.filter { $0 == "\n" }.count
-        let usual = crlf > lf ? "\r\n" : "\n", unfinished = ends.last == ""
+        let file = Diff.split(text), usual = Diff.usual(file.ends), unfinished = file.ends.last == ""
+        var lines = file.lines.map(String.init), ends = file.ends
         var cursor = 0
         for hunk in op.hunks {
             for anchor in hunk.anchors {
@@ -153,19 +152,6 @@ public enum ApplyPatch {
             if index < lines.count - 1 || !unfinished { whole += ends[index].isEmpty ? usual : ends[index] }
         }
         return whole
-    }
-
-    /// A file's lines, and how each ends: "\n", "\r\n", or "" for a last line without an ending. Read byte by byte, since Swift
-    /// takes a CR and an LF together for one character.
-    static func split(_ text: String) -> (lines: [String], ends: [String]) {
-        var lines: [String] = [], ends: [String] = [], rest = Substring(text).utf8
-        while !rest.isEmpty {
-            guard let stop = rest.firstIndex(of: 10) else { lines.append(String(Substring(rest))); ends.append(""); break }
-            let line = rest[..<stop], crlf = line.last == 13, text = crlf ? line.dropLast() : line
-            lines.append(String(Substring(text))); ends.append(crlf ? "\r\n" : "\n")
-            rest = rest[rest.index(after: stop)...]
-        }
-        return (lines, ends)
     }
 
     /// Where these lines are, and whether they were found only by ignoring the whitespace around them.

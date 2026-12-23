@@ -9,11 +9,27 @@ public struct DiffLine: Equatable {
 }
 
 public enum Diff {
-    static func lines(_ text: String?) -> [Substring] {
-        guard let text, !text.isEmpty else { return [] }
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-        let trimmed = normalized.hasSuffix("\n") ? normalized.dropLast() : Substring(normalized)
-        return trimmed.split(separator: "\n", omittingEmptySubsequences: false)
+    static func lines(_ text: String?) -> [Substring] { split(text ?? "").lines }
+
+    /// A text's lines, and how each ends: "\n", "\r\n", or "" for a last line without an ending. Read byte by byte, since Swift
+    /// takes a CR and an LF together for one character.
+    static func split(_ text: String) -> (lines: [Substring], ends: [String]) {
+        var text = text
+        text.makeContiguousUTF8()
+        var lines: [Substring] = [], ends: [String] = [], rest = Substring(text).utf8
+        while !rest.isEmpty {
+            guard let stop = rest.firstIndex(of: 10) else { lines.append(Substring(rest)); ends.append(""); break }
+            let line = rest[..<stop], crlf = line.last == 13
+            lines.append(Substring(crlf ? line.dropLast() : line)); ends.append(crlf ? "\r\n" : "\n")
+            rest = rest[rest.index(after: stop)...]
+        }
+        return (lines, ends)
+    }
+
+    /// The ending that most of these lines have.
+    static func usual(_ ends: [String]) -> String {
+        let crlf = ends.filter { $0 == "\r\n" }.count, lf = ends.filter { $0 == "\n" }.count
+        return crlf > lf ? "\r\n" : "\n"
     }
 
     /// Line diff of two texts. Shared leading and trailing lines are matched first; the middle uses a

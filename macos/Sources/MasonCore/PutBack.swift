@@ -120,6 +120,14 @@ enum PutBack {
 }
 
 extension FileChange {
+    /// Whether this change found the file as the earlier one left it.
+    func follows(_ earlier: FileChange) -> Bool {
+        if created || earlier.deleted { return created && earlier.deleted }
+        if beforeBlob == nil, earlier.afterBlob == nil { return (before ?? "").utf8.elementsEqual(earlier.after.utf8) }
+        let found = beforeBlob ?? StoredSnapshots.hash(Data((before ?? "").utf8))
+        return found == earlier.afterBlob ?? StoredSnapshots.hash(Data(earlier.after.utf8))
+    }
+
     /// This change and a later one of the same file as one: how the file was at first, and how it is now.
     func then(_ later: FileChange) -> FileChange {
         var all = self
