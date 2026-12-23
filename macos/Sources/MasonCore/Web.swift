@@ -392,7 +392,7 @@ extension Agent {
 
 extension WebReader {
     /// An offset argument however the model wrote it.
-    static func offset(_ value: Any?) -> Int { max(0, (value as? Int) ?? (value as? Double).map(Int.init) ?? (value as? String).flatMap(Int.init) ?? 0) }
+    static func offset(_ value: Any?) -> Int { max(0, Agent.integer(value) ?? 0) }
 }
 
 /// The real transport: URLSession with no cookies, no cache and no redirects (WebReader follows them itself), going

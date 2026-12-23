@@ -320,7 +320,7 @@ enum ReadonlyHelper {
         for item in listed.prefix(8) {
             let answer = (item["answer"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let path = item["path"] as? String ?? ""
-            let line = (item["line"] as? Int) ?? (item["line"] as? Double).map(Int.init) ?? (item["line"] as? String).flatMap(Int.init) ?? 0
+            let line = (item["line"] as? Int) ?? (item["line"] as? Double).flatMap { Int(given: $0) } ?? (item["line"] as? String).flatMap(Int.init) ?? 0
             let quote = (item["quote"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             guard !answer.isEmpty, !quote.isEmpty, let file = files.first(where: { $0.path == path || $0.path == ActivityScenes.normalize(path) }) else { dropped += 1; continue }
             let lines = file.text.split(separator: "\n", omittingEmptySubsequences: false)

@@ -268,10 +268,10 @@ public struct DesignState: Equatable, Sendable {
     static func svgSize(_ text: String) -> (Int, Int)? {
         guard let tag = Rx.first(#"<svg\b[^>]*>"#, in: text, options: [.caseInsensitive])?.first else { return nil }
         if let box = Rx.first(#"viewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']"#, in: tag, options: [.caseInsensitive]),
-           let width = Double(box[1]), let height = Double(box[2]), width > 0, height > 0 { return (Int(width.rounded()), Int(height.rounded())) }
+           let width = Double(box[1]), let height = Double(box[2]), width > 0, height > 0 { return (Int(bounded: width.rounded()), Int(bounded: height.rounded())) }
         if let width = Rx.first(#"\swidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']"#, in: tag).flatMap({ Double($0[1]) }),
            let height = Rx.first(#"\sheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']"#, in: tag).flatMap({ Double($0[1]) }), width > 0, height > 0 {
-            return (Int(width.rounded()), Int(height.rounded()))
+            return (Int(bounded: width.rounded()), Int(bounded: height.rounded()))
         }
         return nil
     }
@@ -590,7 +590,7 @@ public enum DesignComments {
         let text = (comment.element ?? comment.quote).replacingOccurrences(of: "\n", with: " ")
         let what = comment.elementDescription.map { "the \($0)" } ?? "an element"
         return "On \(comment.path), \(what) (selector `\(comment.selector ?? "")`" + (text.isEmpty ? "" : ", text “\(text)”")
-            + ", at \(Int(comment.x ?? 0)),\(Int(comment.y ?? 0))): \(comment.note)"
+            + ", at \(Int(bounded: comment.x ?? 0)),\(Int(bounded: comment.y ?? 0))): \(comment.note)"
     }
 }
 
@@ -1325,7 +1325,7 @@ public enum DesignFrameScript {
     public static let readScroll = "[window.scrollX || 0, window.scrollY || 0]"
     public static func scroll(_ point: [Double]) -> String? {
         guard point.count == 2, point.allSatisfy({ $0.isFinite }), point != [0, 0] else { return nil }
-        return "window.scrollTo(\(Int(point[0])), \(Int(point[1])));"
+        return "window.scrollTo(\(Int(bounded: point[0])), \(Int(bounded: point[1])));"
     }
 
     static func quoted(_ text: String) -> String {

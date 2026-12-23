@@ -158,6 +158,7 @@ public enum SitePreview {
 
     /// True when something accepts connections on 127.0.0.1 at `port`.
     public static func listening(_ port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
         #if canImport(Darwin)
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         #else

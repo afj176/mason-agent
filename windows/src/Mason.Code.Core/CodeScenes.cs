@@ -134,7 +134,7 @@ public static partial class CodeScenes
         if (passed == null && Count(output, UnittestRan()) is { } ran)
         {
             var broken = UnittestFailed().Match(output);
-            int bad = broken.Success ? broken.Groups["n"].Captures.Sum(c => int.Parse(c.Value)) : 0;
+            int bad = broken.Success ? broken.Groups["n"].Captures.Sum(c => int.TryParse(c.Value, out int n) && n < 1_000_000 ? n : 0) : 0;
             passed = ran - bad; failed ??= bad > 0 ? bad : null;
         }
         var failures = output.Replace("\r\n", "\n").Split('\n')

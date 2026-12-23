@@ -41,7 +41,7 @@ public enum ModelPanels {
         if !coming.isEmpty {
             let total = coming.reduce(0.0) { $0 + Double($1.total) }, received = coming.reduce(0.0) { $0 + Double($1.received) }
             // It says 100% only by going away.
-            return News("\(total > 0 ? min(99, max(0, Int(received * 100 / total + 1e-9))) : 0)%")
+            return News("\(total > 0 ? min(99, max(0, Int(bounded: received * 100 / total + 1e-9))) : 0)%")
         }
         return News(jobs.contains { $0.state == .paused } ? "Paused" : "")
     }

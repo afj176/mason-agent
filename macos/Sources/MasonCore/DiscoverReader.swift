@@ -401,7 +401,7 @@ public final class DiscoverReader: @unchecked Sendable {
         } else {
             let kind = ask.audio ? "&pipeline_tag=any-to-any" : ask.images ? "&pipeline_tag=image-text-to-text" : ""
             // About two billion parameters to a gigabyte at the smaller sizes; the real files are judged afterwards.
-            let size = ask.underGb.map { "&num_parameters=" + DiscoverReader.encoded("max:\(max(1, Int(($0 * 2).rounded(.up))))B") } ?? ""
+            let size = ask.underGb.map { "&num_parameters=" + DiscoverReader.encoded("max:\(max(1, Int(bounded: ($0 * 2).rounded(.up))))B") } ?? ""
             found = try await list("limit=60&sort=trendingScore&filter=gguf" + kind + size + query, budget)
         }
         if found.isEmpty, named || day == nil {

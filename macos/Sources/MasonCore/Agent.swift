@@ -1887,7 +1887,7 @@ public final class Agent {
                 var scope: (path: String?, glob: String?) = (nil, nil)
                 if call.name == "search_next" {
                     guard let last = lastSearch else { throw MasonError("search_next continues a search_files call, and this request has not made one.") }
-                    guard let cursor = (arguments["cursor"] as? String).flatMap({ Int($0) }) ?? (arguments["cursor"] as? Int), cursor > 0 else { throw MasonError("search_next needs the cursor the search returned.") }
+                    guard let cursor = Agent.integer(arguments["cursor"]), cursor > 0 else { throw MasonError("search_next needs the cursor the search returned.") }
                     query = last.query; skip = cursor; scope = (last.path, last.glob)
                 } else {
                     if let refused = Agent.outsideProject(text("path"), workspace: workspace) { throw MasonError(refused) }

@@ -39,7 +39,7 @@ public sealed partial class MainWindow
             view.FontFamily = new FontFamily("Cascadia Code, Consolas");
             var pattern = @"(""(?:\\.|[^""\\])*""|'[^'\r\n]*'|\b(?:using|async|await|return|yield|for|foreach|if|else|var|int|string|public|private|class|void|new|const|let|function|def|import|from|SELECT|FROM|WHERE|true|false|null)\b|//[^\n]*|\b\d+(?:\.\d+)?\b)";
             int start = 0;
-            foreach (Match match in Regex.Matches(value, pattern, RegexOptions.None, TimeSpan.FromSeconds(1)))
+            foreach (Match match in Mason.Code.RichText.Matches(new Regex(pattern, RegexOptions.None, Mason.Code.RichText.Time), value))
             {
                 if (match.Index > start) paragraph.Inlines.Add(new Run { Text = value[start..match.Index] });
                 var run = new Run { Text = match.Value };
@@ -58,7 +58,10 @@ public sealed partial class MainWindow
                 case Mason.Code.RichInlineKind.Code: paragraph.Inlines.Add(new Run { Text = span.Text, FontFamily = new FontFamily("Cascadia Code, Consolas") }); break;
                 case Mason.Code.RichInlineKind.Link when Uri.TryCreate(span.Url, UriKind.Absolute, out var uri):
                 {
-                    var link = new Hyperlink { NavigateUri = uri }; link.Inlines.Add(new Run { Text = span.Text }); paragraph.Inlines.Add(link); break;
+                    var link = new Hyperlink(); link.Inlines.Add(new Run { Text = span.Text });
+                    // Windows takes fewer addresses than .NET does; one it refuses stays as its words.
+                    try { link.NavigateUri = uri; } catch (Exception) { paragraph.Inlines.Add(new Run { Text = span.Text }); break; }
+                    paragraph.Inlines.Add(link); break;
                 }
                 default: paragraph.Inlines.Add(new Run { Text = span.Text }); break;
             }
@@ -70,6 +73,14 @@ public sealed partial class MainWindow
         var body = new StackPanel { Spacing = 13 };
         foreach (var block in ChatContent.Blocks(markdown))
         {
+            // Each block on its own: one that can't be drawn shows its source, the others are as usual (review-fixes.md §10).
+            int before = body.Children.Count;
+            try { Add(block); }
+            catch (Exception) { while (body.Children.Count > before) body.Children.RemoveAt(before); body.Children.Add(UndrawnBlock(block)); }
+        }
+        return body;
+        void Add(ChatBlock block)
+        {
             if (block.Kind == "code")
             {
                 // rich-replies.md: every block is a card. Charts and diagrams are drawn; code carries its file or language.
@@ -80,10 +91,10 @@ public sealed partial class MainWindow
                     "mermaid" => DiagramBlock(block, preview),
                     _ => CodeBlock(block, preview, workspace, openFile)
                 });
-                continue;
+                return;
             }
-            if (block.Kind == "table") { body.Children.Add(TableBlock(block.Text, preview)); continue; }
-            if (block.Kind == "text" && PictureBlock(block.Text, workspace, openFile) is { } picture) { body.Children.Add(picture); continue; }
+            if (block.Kind == "table") { body.Children.Add(TableBlock(block, preview)); return; }
+            if (block.Kind == "text" && PictureBlock(block, workspace, openFile) is { } picture) { body.Children.Add(picture); return; }
             if (block.Kind == "list")
             {
                 // Marker column, then the item's text with its inline code, bold and links; nesting indents the row.
@@ -102,7 +113,7 @@ public sealed partial class MainWindow
                     var text = ChatInline(item.Text); Grid.SetColumn(text, 1);
                     row.Children.Add(marker); row.Children.Add(text); list.Children.Add(row);
                 }
-                body.Children.Add(list); continue;
+                body.Children.Add(list); return;
             }
             double font = block.Kind switch { "h1" => 27, "h2" => 22, "h3" => 19, "h4" or "h5" or "h6" => 17, _ => 15 };
             var content = ChatInline(block.Text, font);
@@ -110,6 +121,5 @@ public sealed partial class MainWindow
             if (block.Kind == "quote") { var quote = new Border { Child = content, BorderThickness = new Thickness(3, 0, 0, 0), Padding = new Thickness(14, 5, 0, 5) }; void Rule() => quote.BorderBrush = AccentBrush(quote.ActualTheme == ElementTheme.Dark); quote.Loaded += (_, _) => Rule(); quote.ActualThemeChanged += (_, _) => Rule(); body.Children.Add(quote); }
             else body.Children.Add(content);
         }
-        return body;
     }
 }

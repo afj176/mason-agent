@@ -101,7 +101,7 @@ func saveImage<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String
 // MARK: - Code
 
 /// Code: header with the file and lines when the block names a project file, else the language; Copy everywhere and
-/// Open file for a project file; colours by language.
+/// Open file for a project file; colours by language. `note` is a quiet line under it.
 struct CodeCard: View {
     @EnvironmentObject var model: AppModel
     let block: MarkdownBlock
@@ -114,13 +114,13 @@ struct CodeCard: View {
         let header = self.header
         let file = header.path.flatMap { model.projectFile($0) }
         VStack(alignment: .leading, spacing: 6) {
-            if let note { Text(note).font(.system(size: 12)).foregroundStyle(Brand.critical) }
             BlockCard(label: file != nil ? header.label : (header.language.isEmpty ? "Code" : header.language)) {
                 Button("Copy") { copyToPasteboard(block.text) }
                 if let file { Button("Open file") { model.openFile(file, line: header.lines?.lowerBound ?? 1) } }
             } content: {
                 CodeLines(text: block.text, language: header.language.isEmpty ? CodeHeader.language(of: header.path ?? "") : header.language)
             }
+            if let note { Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted) }
         }
     }
 }
@@ -367,31 +367,24 @@ struct ChartDrawing: View {
 
 // MARK: - Diagrams
 
-/// A mermaid flowchart or sequence diagram drawn natively. Header: Diagram · Show source · Copy image · Open. A kind
-/// that is not drawn shows as code with Show source pressed and a note.
+/// A mermaid flowchart or sequence diagram drawn natively. Header: Diagram · Show source · Copy image · Open.
 struct DiagramCard: View {
     @EnvironmentObject var model: AppModel
+    let diagram: Diagram
     let source: String
     @State private var sourceShown = false
 
     var body: some View {
-        let diagram = Diagram.parse(source)
-        let drawable: Bool = { if case .unsupported = diagram { return false }; return true }()
-        VStack(alignment: .leading, spacing: 6) {
-            BlockCard(label: "Diagram", showing: model.isShowing(source)) {
-                Button(sourceShown || !drawable ? "Hide source" : "Show source") { sourceShown.toggle() }.disabled(!drawable)
-                if drawable {
-                    Button("Copy image") { let size = DiagramDrawing.size(diagram); copyImage(DiagramDrawing(diagram: diagram), width: size.width, height: size.height) }
-                    Button("Open") { model.openInPreview(PreviewItem(kind: .diagram, title: "Diagram", source: source, fromConversation: true)) }
-                }
-            } content: {
-                if sourceShown || !drawable {
-                    CodeLines(text: source, language: "text")
-                } else {
-                    ScrollView(.horizontal) { DiagramDrawing(diagram: diagram).padding(12) }
-                }
+        BlockCard(label: "Diagram", showing: model.isShowing(source)) {
+            Button(sourceShown ? "Hide source" : "Show source") { sourceShown.toggle() }
+            Button("Copy image") { let size = DiagramDrawing.size(diagram); copyImage(DiagramDrawing(diagram: diagram), width: size.width, height: size.height) }
+            Button("Open") { model.openInPreview(PreviewItem(kind: .diagram, title: "Diagram", source: source, fromConversation: true)) }
+        } content: {
+            if sourceShown {
+                CodeLines(text: source, language: "text")
+            } else {
+                ScrollView(.horizontal) { DiagramDrawing(diagram: diagram).padding(12) }
             }
-            if !drawable { Text(Diagram.notDrawn).font(.system(size: 12)).foregroundStyle(Brand.muted) }
         }
     }
 }
@@ -595,7 +588,7 @@ struct PreviewItemView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(16)
-            }
+            } else { notDrawn("chart") }
         case .table:
             if let table = Tables.find(in: item.source).first {
                 ScrollView {
@@ -604,10 +597,10 @@ struct PreviewItemView: View {
                     }
                     .padding(12)
                 }
-            }
+            } else { notDrawn("") }
         case .diagram:
             let diagram = Diagram.parse(item.source)
-            ScrollView([.horizontal, .vertical]) { DiagramDrawing(diagram: diagram).padding(16) }
+            if diagram.drawable { ScrollView([.horizontal, .vertical]) { DiagramDrawing(diagram: diagram).padding(16) } } else { notDrawn("mermaid") }
         case .picture:
             PictureView(url: url(item.source)).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .pdf:
@@ -615,6 +608,11 @@ struct PreviewItemView: View {
         case .page:
             Text(item.source).font(.system(size: 12)).foregroundStyle(Brand.muted).padding(16)
         }
+    }
+
+    /// Its source, as in the reply.
+    func notDrawn(_ language: String) -> some View {
+        ScrollView { CodeCard(block: MarkdownBlock(kind: .code, text: item.source, language: language, closed: true), note: RichBlocks.notDrawn).padding(16) }
     }
 
     func url(_ source: String) -> URL? {

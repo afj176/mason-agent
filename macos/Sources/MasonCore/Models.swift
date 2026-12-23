@@ -392,7 +392,7 @@ public enum MemoryFit {
     /// What models may use on this Mac with nothing else open.
     public static var ceilingBytes: Int64 { MacMemory.read().ceiling }
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
-    public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
+    public static func neededBytes(weights: Int64) -> Int64 { Int64(bounded: Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
     /// The context a Transformers folder starts with: the coding floor, or the most it holds when that is less. Its
     /// memory under Python is not estimated well enough to offer more by itself.

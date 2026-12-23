@@ -254,6 +254,9 @@ public static partial class CodeDesign
     /// <summary>Whether the text already says its size (mason:frame).</summary>
     public static bool StatesSize(string text) => Meta.IsMatch(text);
 
+    /// <summary>A side as a frame's text states it; one that isn't a number counts as not stated.</summary>
+    static double Side(string text) => double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var side) ? Math.Min(side, 1_000_000) : 0;
+
     /// <summary>A frame's size, kind, deck and variant from its path and text (§9.1).</summary>
     public static DesignFrame Describe(string path, string folder, string text)
     {
@@ -265,13 +268,13 @@ public static partial class CodeDesign
         int w = 0, h = 0;
         if (Meta.Match(text) is { Success: true } m)
         {
-            w = int.Parse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[3].Value);
-            h = int.Parse(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[4].Value);
+            w = (int)Side(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[3].Value);
+            h = (int)Side(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[4].Value);
         }
         else if (svg)
         {
-            if (ViewBox.Match(text) is { Success: true } v) { w = (int)Math.Round(double.Parse(v.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)); h = (int)Math.Round(double.Parse(v.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture)); }
-            else if (SvgWidth.Match(text) is { Success: true } sw && SvgHeight.Match(text) is { Success: true } sh) { w = (int)double.Parse(sw.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture); h = (int)double.Parse(sh.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture); }
+            if (ViewBox.Match(text) is { Success: true } v) { w = (int)Math.Round(Side(v.Groups[1].Value)); h = (int)Math.Round(Side(v.Groups[2].Value)); }
+            else if (SvgWidth.Match(text) is { Success: true } sw && SvgHeight.Match(text) is { Success: true } sh) { w = (int)Side(sw.Groups[1].Value); h = (int)Side(sh.Groups[1].Value); }
         }
         if (w <= 0 || h <= 0) (w, h) = kind == "slide" ? (SlideWidth, SlideHeight) : (DesktopWidth, DesktopHeight);
         w = Math.Clamp(w, 16, 8192); h = Math.Clamp(h, 16, 8192);
@@ -379,6 +382,8 @@ public static partial class CodeDesign
             var value = m.Groups[2].Value.Trim();
             var kind = KindOf(value);
             if (kind != "color" && min == null) (min, max) = LengthRange(value);
+            if (min > max) (min, max) = (max, min); // written the other way round
+            if (min is { } low && max is { } high && !(double.IsFinite(low) && double.IsFinite(high))) (min, max) = (null, null);
             knobs.Add(new(m.Groups[3].Value.Trim(), m.Groups[1].Value, value, kind, min, max, "frame", frame));
         }
         return knobs;
@@ -390,6 +395,7 @@ public static partial class CodeDesign
         var number = Regex.Match(value, @"-?\d*\.?\d+");
         if (!number.Success) return (null, null);
         var n = double.Parse(number.Value, System.Globalization.CultureInfo.InvariantCulture);
+        if (!double.IsFinite(n)) return (null, null);
         return (0, Math.Max(value.EndsWith("rem") || value.EndsWith("em") ? 8 : 64, Math.Ceiling(n * 2)));
     }
 

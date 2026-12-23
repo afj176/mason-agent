@@ -159,10 +159,10 @@ public enum DesignRender {
         var shot = (width, height)
         if let box = object["region"] as? [String: Any], let x = box["x"] as? Double, let y = box["y"] as? Double, let w = box["w"] as? Double, let h = box["h"] as? Double, w >= 1, h >= 1 {
             var crop = URLComponents()
-            crop.queryItems = [URLQueryItem(name: "page", value: "/" + path), URLQueryItem(name: "x", value: String(Int(x))), URLQueryItem(name: "y", value: String(Int(y))),
+            crop.queryItems = [URLQueryItem(name: "page", value: "/" + path), URLQueryItem(name: "x", value: String(Int(bounded: x))), URLQueryItem(name: "y", value: String(Int(bounded: y))),
                                URLQueryItem(name: "fw", value: String(width)), URLQueryItem(name: "fh", value: String(height))]
             address = "http://127.0.0.1:\(server.port)/__mason/design-crop?" + (crop.percentEncodedQuery ?? "")
-            shot = (Int(w.rounded(.up)), Int(h.rounded(.up)))
+            shot = (Int(bounded: w.rounded(.up)), Int(bounded: h.rounded(.up)))
         }
         view.picture = await screenshot(browser: browser, address: address, width: shot.0, height: shot.1, scale: 1)
         return view

@@ -95,7 +95,7 @@ public sealed partial class MainWindow
         FrameworkElement? shown = null;
         void Set(bool show)
         {
-            if (show && shown == null) { shown = StepDetail(session, step, openInChanges, openTab); holder.Children.Add(shown); }
+            if (show && shown == null) { shown = Drawn(() => StepDetail(session, step, openInChanges, openTab), name); holder.Children.Add(shown); }
             if (shown != null) shown.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             chevron.Glyph = show ? "" : "";
             label.FontWeight = show ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
@@ -240,6 +240,6 @@ public sealed partial class MainWindow
         if (index < 0) return null;
         var call = session.Activities[index];
         string key = call.State + "|" + call.Result.Length;
-        return (key, () => CodeSteps.For(session, index, index + 1) is { Count: > 0 } steps ? StepDetail(session, steps[0], openInChanges, openTab) : new Border());
+        return (key, () => Drawn(() => CodeSteps.For(session, index, index + 1) is { Count: > 0 } steps ? StepDetail(session, steps[0], openInChanges, openTab) : new Border(), session.Activities[index].Tool));
     }
 }

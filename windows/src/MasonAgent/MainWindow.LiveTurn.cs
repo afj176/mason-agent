@@ -203,7 +203,7 @@ public sealed partial class MainWindow
             {
                 if (tailView != null) { View.Children.Remove(tailView); tailView = null; tail = ""; }
                 var segment = text[frozen..boundary];
-                if (segment.Trim().Length > 0) View.Children.Add(markdown(segment));
+                if (segment.Trim().Length > 0) View.Children.Add(Drawn(segment, false));
                 frozen = boundary;
             }
             var open = text[frozen..];
@@ -212,12 +212,20 @@ public sealed partial class MainWindow
                 tail = open; LiveStats.TailRenders++;
                 FrameworkElement next = open.Trim().Length == 0 ? new Border() : CodeStreamText.OpenTable(open)
                     ? new TextBlock { Text = open.TrimEnd(), FontSize = 13, LineHeight = 20, Opacity = .8, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Cascadia Mono, Consolas") }
-                    : markdown(open);
+                    : Drawn(open, true);
                 if (tailView != null) { int at = View.Children.IndexOf(tailView); View.Children[at] = next; }
                 else View.Children.Add(next);
                 tailView = next;
             }
             if (done) { Done = true; tailView = null; }
+        }
+        // This runs on a timer, where an error ends the app: text that can't be drawn at all shows as it was written.
+        FrameworkElement Drawn(string part, bool more)
+        {
+            arriving = more;
+            try { return markdown(part); }
+            catch (Exception) { return new TextBlock { Text = part.Trim(), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }; }
+            finally { arriving = false; }
         }
     }
 

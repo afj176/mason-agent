@@ -396,7 +396,7 @@ public enum DesignMatch {
             for rule in rules where !found.contains(where: { $0.key.hasPrefix(group + "|" + rule.part + "|") }) {
                 let all: [Page] = pages.compactMap { card in parts[card.path].flatMap(rule.of).map { Page(card: card, value: $0) } }
                 guard let sets = disagree(all, rule), let like = sets.first else { continue }
-                func say(_ v: Double) -> String { rule.links ? v == 0 ? "none" : v == 1 ? "1 link" : "\(Int(v)) links" : DesignLook.plain((v * 10).rounded() / 10) + " px" }
+                func say(_ v: Double) -> String { rule.links ? v == 0 ? "none" : v == 1 ? "1 link" : "\(Int(bounded: v)) links" : DesignLook.plain((v * 10).rounded() / 10) + " px" }
                 let odd = sets.dropFirst().flatMap { $0.cards.map(\.path) }
                 var uses: [Use] = []
                 if rule.usable {
@@ -549,7 +549,7 @@ public enum DesignStretch {
     /// The width a page is shown at when the handle is at `wanted`: 320 to 1440, caught at a phone, a tablet and a desktop.
     public static func width(_ wanted: Double, own: Int) -> Int {
         let width = min(Double(max(1440, own)), max(320, wanted)).rounded()
-        return [390, 834, 1440].first { abs(width - Double($0)) < 14 } ?? Int(width)
+        return [390, 834, 1440].first { abs(width - Double($0)) < 14 } ?? Int(bounded: width)
     }
 
     /// Whether a page has the handle: one of a size, not a slide, a piece or an SVG.

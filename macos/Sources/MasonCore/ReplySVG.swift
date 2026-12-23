@@ -136,7 +136,7 @@ public enum ReplySVG {
     }
 
     static func document(width: Double, height: Double, _ body: String) -> String {
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(Int(width.rounded(.up)))\" height=\"\(Int(height.rounded(.up)))\" viewBox=\"0 0 \(n(width)) \(n(height))\" font-family=\"-apple-system, Segoe UI, sans-serif\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(Int(bounded: width.rounded(.up)))\" height=\"\(Int(bounded: height.rounded(.up)))\" viewBox=\"0 0 \(n(width)) \(n(height))\" font-family=\"-apple-system, Segoe UI, sans-serif\">"
             + "<rect width=\"100%\" height=\"100%\" fill=\"#FFFFFF\"/>" + body + "</svg>\n"
     }
 }
@@ -219,22 +219,18 @@ public enum ReplyPrint {
     }
 
     /// Saves a chart or diagram block to `.mason/out/<slug>.svg` in the project and returns the line to print:
-    /// `▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month.svg`. A block that cannot be drawn says why.
+    /// `▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month.svg`. nil for a block that is not drawn, which
+    /// is printed as its source.
     public static func save(_ block: MarkdownBlock, in root: URL) -> String? {
-        let language = block.fenceLanguage
-        guard language == "chart" || language == "mermaid" else { return nil }
         let svg: String, what: String, title: String
-        if language == "chart" {
-            switch ChartSpec.parse(block.text) {
-            case .failure(let problem): return "▸ " + problem.message
-            case .success(let spec):
-                svg = ReplySVG.chart(spec); what = "Chart"; title = spec.title.isEmpty ? "chart" : spec.title
-            }
-        } else {
-            let diagram = Diagram.parse(block.text)
-            guard let drawn = ReplySVG.diagram(diagram) else { return "▸ Diagram · " + Diagram.notDrawn }
+        switch block.shown {
+        case .chart(let spec):
+            svg = ReplySVG.chart(spec); what = "Chart"; title = spec.title.isEmpty ? "chart" : spec.title
+        case .diagram(let diagram):
+            guard let drawn = ReplySVG.diagram(diagram) else { return nil }
             svg = drawn; what = "Diagram"
             title = PreviewItem.diagramTitle(diagram).replacingOccurrences(of: "Diagram · ", with: "").replacingOccurrences(of: " → ", with: " ")
+        default: return nil
         }
         let folder = root.appendingPathComponent(".mason/out")
         let base = RichBlocks.slug(title)

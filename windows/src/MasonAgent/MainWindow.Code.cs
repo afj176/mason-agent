@@ -2677,7 +2677,7 @@ public sealed partial class MainWindow
                         container.HorizontalAlignment = HorizontalAlignment.Right;
                     }
                     // A reply that streamed in the live turn keeps its view: the finished thread does not re-render it.
-                    else container = liveNow == null && liveTurn?.TextFor(index) is { } streamed ? streamed : CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
+                    else container = liveNow == null && liveTurn?.TextFor(index) is { } streamed ? streamed : Drawn(() => CodeMarkdown(turn.Text, a => OpenTextArtifact(a)), turn.Text);
                     if (turn.Evidence.Length > 0)
                     {
                         var captured = Stack(container);
@@ -2710,7 +2710,7 @@ public sealed partial class MainWindow
                         // Kept between refreshes, so an opened "Worked …" line stays open.
                         string workedKey = (preferences.FullStepDetails ? "full|" : "") + start + "|" + items.Count + "|" + worked + "|" + string.Join(",", items.Select(a => a.State));
                         if (!workedViews.TryGetValue(start, out var line) || line.Key != workedKey)
-                            workedViews[start] = line = (workedKey, WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true)));
+                            workedViews[start] = line = (workedKey, Drawn(() => WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true)), worked));
                         desired.Add(line.View);
                     }
                     activityShown = true;

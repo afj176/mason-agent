@@ -211,7 +211,7 @@ public enum ActivityScenes {
         var best: Int?
         for match in pattern.matches(in: text, range: range) {
             for group in 1..<match.numberOfRanges {
-                if let found = Range(match.range(at: group), in: text), let value = Int(text[found]) { best = value; break }
+                if let found = Range(match.range(at: group), in: text), let value = Int(text[found]) { best = Int(bounded: value); break }
             }
         }
         return best
@@ -241,7 +241,7 @@ public enum ActivityScenes {
             if let match = unittestFailed.firstMatch(in: output, range: range), let inner = Range(match.range(at: 1), in: output) {
                 for part in output[inner].split(separator: ",") {
                     let pair = part.trimmingCharacters(in: .whitespaces).split(separator: "=")
-                    if pair.count == 2, pair[0] == "failures" || pair[0] == "errors", let value = Int(pair[1]) { bad += value }
+                    if pair.count == 2, pair[0] == "failures" || pair[0] == "errors", let value = Int(pair[1]) { bad += Int(bounded: value) }
                 }
             }
             passed = ran - bad
@@ -367,7 +367,7 @@ public enum ActivityScenes {
         let turn = session.turns.last
         var request = (turn?.request ?? session.title).trimmingCharacters(in: .whitespacesAndNewlines)
         if request.count > 120 { request = String(request.prefix(119)) + "…" }
-        let seconds = calls.count > 1 ? Int(calls[calls.count - 1].at.timeIntervalSince(calls[0].at)) : 0
+        let seconds = calls.count > 1 ? Int(bounded: calls[calls.count - 1].at.timeIntervalSince(calls[0].at)) : 0
         let changed = turn.map { $0.undone ? [] : $0.changes } ?? []
         let files = changed.map { change -> RunReceipt.File in
             let counts = lineCounts(change)

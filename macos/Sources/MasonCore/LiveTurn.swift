@@ -32,12 +32,12 @@ public struct LiveItem: Identifiable, Equatable {
 
     /// "Thinking · 12s" while live, "Thought for 12s" after.
     public func thinkingLabel(now: Date = Date()) -> String {
-        let seconds = Int(((ended ?? now).timeIntervalSince(started)).rounded(.down))
+        let seconds = Int(bounded: ((ended ?? now).timeIntervalSince(started)).rounded(.down))
         return ended == nil ? "Thinking · \(max(0, seconds))s" : "Thought for \(max(1, seconds))s"
     }
 
     /// Seconds since the item started, or how long it took.
-    public func elapsed(now: Date = Date()) -> Int { max(0, Int((ended ?? now).timeIntervalSince(started))) }
+    public func elapsed(now: Date = Date()) -> Int { max(0, Int(bounded: (ended ?? now).timeIntervalSince(started))) }
 }
 
 /// The words for a tool row: `Writing index.html · 412 lines`, `Reading app.js`, `Running npm test`.

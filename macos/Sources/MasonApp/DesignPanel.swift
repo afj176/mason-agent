@@ -1410,7 +1410,7 @@ struct DesignKnobsColumn: View {
     }
 
     static func format(_ number: Double) -> String {
-        number.rounded() == number || abs(number) >= 10 ? String(Int(number.rounded())) : String(format: "%.2f", number)
+        number.rounded() == number || abs(number) >= 10 ? String(Int(bounded: number.rounded())) : String(format: "%.2f", number)
     }
 }
 

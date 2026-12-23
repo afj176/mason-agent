@@ -338,9 +338,10 @@ extension Term {
     static func reply(_ text: String, root: URL) -> [String] {
         var lines: [String] = []
         for block in MarkdownBlocks.split(text, final: true) {
+            let shown = block.shown
             switch block.kind {
             case .table:
-                if let table = Tables.find(in: block.text).first {
+                if case .table(let table) = shown {
                     // On a terminal: markers become bold and long cells wrap to the width (less the two-column indent).
                     lines += ReplyPrint.table(table, tty: tty, width: tty ? width - 2 : nil, bold: { paint(bold, $0) })
                 } else { lines += markdown(block.text) }
@@ -359,6 +360,7 @@ extension Term {
                     else { lines += markdown(line) }
                 }
             }
+            if shown == .notDrawn { lines.append(paint(dim, RichBlocks.notDrawn)) }
             lines.append("")
         }
         if lines.last == "" { lines.removeLast() }

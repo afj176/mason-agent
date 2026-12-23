@@ -96,9 +96,11 @@ public sealed partial class MainWindow
         var paragraph = new Paragraph(); text.Blocks.Add(paragraph);
         var runs = new List<(Run Run, RichTokenKind Kind)>();
         var lines = code.Replace("\r\n", "\n").Split('\n');
+        // Each coloured word is an element of its own: thousands of lines of them would hold up the window for seconds.
+        bool coloured = lines.Length <= RichLimits.CodeLines && code.Length <= RichLimits.CodeCharacters;
         for (int i = 0; i < lines.Length; i++)
         {
-            foreach (var token in RichCode.Tokens(lines[i], language))
+            foreach (var token in coloured ? RichCode.Tokens(lines[i], language) : [new(RichTokenKind.Plain, lines[i])])
             {
                 var run = new Run { Text = token.Text }; paragraph.Inlines.Add(run);
                 if (token.Kind != RichTokenKind.Plain) runs.Add((run, token.Kind));
@@ -134,7 +136,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>A code block: its file and lines (or the language), Copy, and Open file when it names a project file.</summary>
-    FrameworkElement CodeBlock(ChatBlock block, Action<ChatArtifact>? preview, string? workspace, Action<string, int?>? openFile, string? note = null, bool sourceShown = true)
+    FrameworkElement CodeBlock(ChatBlock block, Action<ChatArtifact>? preview, string? workspace, Action<string, int?>? openFile)
     {
         var fence = RichFence.Parse(block.Info.Length > 0 ? block.Info : block.Language, block.Before);
         var actions = new List<(string, Action<bool>)> { ("Copy", _ => ChatCopy(block.Text)) };
@@ -146,7 +148,6 @@ public sealed partial class MainWindow
         else if (fence.Language == "html" && preview != null) actions.Add(("Open", _ => { ShowingInPreview(BlockKey("html", block.Text)); preview(new("Page", "html", block.Text)); }));
         var body = new StackPanel();
         body.Children.Add(CodeBody(block.Text, fence.Language));
-        if (note != null) body.Children.Add(new TextBlock { Text = note, FontSize = 12, Style = Token("MasonCaptionTertiary"), Margin = new Thickness(12, 0, 12, 10), TextWrapping = TextWrapping.Wrap });
         var mark = fence.Language == "html" ? PreviewMark(BlockKey("html", block.Text)) : null;
         return BlockCard(fence.Label, body, mark, actions.ToArray());
     }
@@ -154,12 +155,12 @@ public sealed partial class MainWindow
     // ---- tables ----------------------------------------------------------------------------------------------------
 
     /// <summary>A real table: header row, row lines, numbers right-aligned in tabular figures, up to <paramref name="max"/> rows.</summary>
-    static FrameworkElement TableView(RichTable table, int max, Action<int>? sort = null, int sortedBy = -1, bool descending = false)
+    static FrameworkElement TableView(RichTable table, int max, Action<int>? sort = null, int sortedBy = -1, bool descending = false, Action? failed = null)
     {
         // Cells wrap (never "…") and show their bold, italic, code and links; TablePanel shares the card's width.
         int columns = table.Header.Length;
         var numeric = Enumerable.Range(0, columns).Select(table.Numeric).ToArray();
-        var panel = new TablePanel(numeric);
+        var panel = new TablePanel(numeric, failed);
         var rows = table.Rows.Take(max).ToArray();
         for (int r = 0; r <= rows.Length; r++)
         {
@@ -200,14 +201,24 @@ public sealed partial class MainWindow
     /// columns that fit keep theirs and the long ones share the rest of the card and wrap, so a two-column text table
     /// fills the card. When even the narrowest text columns do not fit, the table scrolls sideways.
     /// </summary>
-    sealed class TablePanel(bool[] numeric) : Panel
+    sealed class TablePanel(bool[] numeric, Action? failed) : Panel
     {
         readonly List<(Border Line, FrameworkElement[] Cells)> rows = [];
         double[] widths = [], heights = [];
         public double Viewport = double.PositiveInfinity;
         public void AddRow(Border line, FrameworkElement[] cells) { rows.Add((line, cells)); Children.Add(line); foreach (var cell in cells) Children.Add(cell); }
 
-        protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size available)
+        // The window asks for these sizes in the middle of its layout, where an error can't be caught any more.
+        bool broken;
+        Windows.Foundation.Size Guarded(Func<Windows.Foundation.Size> layout)
+        {
+            if (!broken) try { return layout(); } catch (Exception) { broken = true; AfterDrawing(this, failed); }
+            return new(0, 0);
+        }
+        protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size available) => Guarded(() => Sized(available));
+        protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size final) => Guarded(() => Placed(final));
+
+        Windows.Foundation.Size Sized(Windows.Foundation.Size available)
         {
             var natural = new double[numeric.Length];
             var endless = new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity);
@@ -221,7 +232,7 @@ public sealed partial class MainWindow
             return new(widths.Sum(), heights.Sum() + 2);
         }
 
-        protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size final)
+        Windows.Foundation.Size Placed(Windows.Foundation.Size final)
         {
             double y = 0, total = widths.Sum();
             for (int r = 0; r < rows.Count && r < heights.Length; r++)
@@ -235,37 +246,38 @@ public sealed partial class MainWindow
         }
     }
 
-    FrameworkElement TableBlock(string markdown, Action<ChatArtifact>? preview)
+    FrameworkElement TableBlock(ChatBlock block, Action<ChatArtifact>? preview)
     {
-        RichTable table;
+        string markdown = block.Text; RichTable table;
         try { table = RichTables.Parse(markdown); }
-        catch (FormatException) { return ChatInline(markdown, 13, true); }
-        const int Max = 200;
+        catch (FormatException) { return UndrawnBlock(block); }
+        int max = RichLimits.Rows(table, 200, RichLimits.Cells);
         string key = BlockKey("table", markdown);
+        Border card = null!;
         var body = new StackPanel();
-        var view = TableView(table, Max);
+        var view = TableView(table, max, failed: () => Undraw(card, block));
         body.Children.Add(view);
-        if (table.Rows.Length > Max)
+        if (table.Rows.Length > max)
         {
             var more = new Grid { Style = Token("MasonStepFooter") };
-            more.Children.Add(new TextBlock { Text = $"Showing {Max} of {table.Rows.Length}", FontSize = 12, Style = Token("MasonBodySecondary"), VerticalAlignment = VerticalAlignment.Center });
+            more.Children.Add(new TextBlock { Text = $"Showing {max} of {table.Rows.Length}", FontSize = 12, Style = Token("MasonBodySecondary"), VerticalAlignment = VerticalAlignment.Center });
             if (preview != null) { var open = CodeLink("Open", (_, _) => { ShowingInPreview(key); preview(new("Table", "table", markdown)); }); open.FontSize = 12; open.HorizontalAlignment = HorizontalAlignment.Right; more.Children.Add(open); }
             body.Children.Add(more);
         }
         string label = "Table · " + table.Rows.Length + (table.Rows.Length == 1 ? " row" : " rows");
-        Border card = null!;
         bool charted = false;
         var actions = new List<(string, Action<bool>)>
         {
             ("Copy", shift => ChatCopy(shift ? table.Csv() : table.Markdown())),
         };
-        if (Enumerable.Range(1, Math.Max(0, table.Header.Length - 1)).Any(table.Numeric))
-            actions.Add(("Chart it", _ =>
-            {
-                charted = !charted;
-                if (charted) { var chart = RichTables.Chart(table); SetBody(card, ChartCanvas(chart, 170)); SetHeaderLabel(card, chart.Title); SetHeaderButton(card, "Chart it", "Show table"); }
-                else { SetBody(card, body); SetHeaderLabel(card, label); SetHeaderButton(card, "Show table", "Chart it"); }
-            }));
+        if (RichTables.TryChart(table) is { } chart)
+            actions.Add(("Chart it", _ => Charted(!charted)));
+        void Charted(bool on)
+        {
+            charted = on;
+            if (charted) { SetBody(card, ChartCanvas(chart, 170, failed: () => Charted(false))); SetHeaderLabel(card, chart.Title); SetHeaderButton(card, "Chart it", "Show table"); }
+            else { SetBody(card, body); SetHeaderLabel(card, label); SetHeaderButton(card, "Show table", "Chart it"); }
+        }
         if (preview != null) actions.Add(("Open", _ => { ShowingInPreview(key); preview(new("Table", "table", markdown)); }));
         card = BlockCard(label, body, preview != null ? PreviewMark(key) : null, actions.ToArray());
         return card;
@@ -277,7 +289,7 @@ public sealed partial class MainWindow
     static SolidColorBrush Hex(string hex, byte alpha = 255) => new(Windows.UI.Color.FromArgb(alpha, Convert.ToByte(hex[..2], 16), Convert.ToByte(hex[2..4], 16), Convert.ToByte(hex[4..], 16)));
 
     /// <summary>A chart drawn natively, about <paramref name="height"/> px tall, redrawn when its width changes.</summary>
-    static FrameworkElement ChartCanvas(RichChart chart, double height, string? kind = null)
+    static FrameworkElement ChartCanvas(RichChart chart, double height, string? kind = null, Action? failed = null)
     {
         kind ??= chart.Kind;
         var canvas = new Canvas { Height = height, HorizontalAlignment = HorizontalAlignment.Stretch, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
@@ -379,8 +391,8 @@ public sealed partial class MainWindow
                 }
             }
         }
-        canvas.SizeChanged += (_, e) => Draw(e.NewSize.Width);
-        canvas.ActualThemeChanged += (_, _) => { drawnWidth = -1; Draw(canvas.ActualWidth); };
+        canvas.SizeChanged += (_, e) => DrawLater(canvas, () => Draw(e.NewSize.Width), failed);
+        canvas.ActualThemeChanged += (_, _) => DrawLater(canvas, () => { drawnWidth = -1; Draw(canvas.ActualWidth); }, failed);
         return new Border { Child = canvas, Padding = new Thickness(0, 4, 0, 4) };
     }
 
@@ -394,28 +406,29 @@ public sealed partial class MainWindow
 
     FrameworkElement ChartBlock(ChatBlock block, Action<ChatArtifact>? preview)
     {
-        if (!RichCharts.TryParse(block.Text, out var chart, out var reason) || chart == null)
-            return CodeBlock(block with { Info = "json", Language = "json" }, null, null, null, "Couldn't draw this chart: " + reason);
+        if (!RichCharts.TryParse(block.Text, out var chart, out _) || chart == null) return UndrawnBlock(block);
         string key = BlockKey("chart", block.Text);
-        var view = ChartCanvas(chart, 170);
+        Border card = null!;
+        var view = ChartCanvas(chart, 170, failed: () => Undraw(card, block));
         var actions = new List<(string, Action<bool>)>
         {
             ("Copy image", shift => { _ = CopyImage(view); }),
             ("Save", shift => { _ = SaveVisual(RichCharts.Slug(chart.Title.Length > 0 ? chart.Title : "chart"), () => RichCharts.Svg(chart), view); }),
         };
         if (preview != null) actions.Add(("Open", _ => { ShowingInPreview(key); preview(new(chart.Title.Length > 0 ? chart.Title : "Chart", "chart", block.Text)); }));
-        return BlockCard(chart.Title.Length > 0 ? chart.Title : "Chart", view, preview != null ? PreviewMark(key) : null, actions.ToArray());
+        card = BlockCard(chart.Title.Length > 0 ? chart.Title : "Chart", view, preview != null ? PreviewMark(key) : null, actions.ToArray());
+        return card;
     }
 
     // ---- diagrams --------------------------------------------------------------------------------------------------
 
     /// <summary>A flowchart or sequence diagram drawn natively from its layout, scaled down to fit.</summary>
-    static FrameworkElement DiagramView(DiagramLayout layout)
+    static FrameworkElement DiagramView(DiagramLayout layout, Action? failed = null)
     {
         var host = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Left };
         bool? drawnDark = null;
         void Draw() { bool dark = host.ActualTheme == ElementTheme.Dark; if (drawnDark == dark && host.Content != null) return; drawnDark = dark; host.Content = DiagramDrawing(layout, dark); }
-        host.Loaded += (_, _) => Draw(); host.ActualThemeChanged += (_, _) => Draw();
+        host.Loaded += (_, _) => DrawLater(host, Draw, failed); host.ActualThemeChanged += (_, _) => DrawLater(host, Draw, failed);
         return new Border { Child = host, Padding = new Thickness(12, 10, 12, 10) };
     }
 
@@ -464,15 +477,14 @@ public sealed partial class MainWindow
 
     FrameworkElement DiagramBlock(ChatBlock block, Action<ChatArtifact>? preview)
     {
-        Diagram diagram;
-        try { diagram = Mermaid.Parse(block.Text); }
+        DiagramLayout layout;
+        try { layout = Mermaid.Layout(Mermaid.Parse(block.Text)); }
         catch (NotSupportedException) { return SourceDiagram(block, Mermaid.Unsupported); }
-        catch (FormatException e) { return SourceDiagram(block, "Couldn't draw this diagram: " + e.Message); }
-        var layout = Mermaid.Layout(diagram);
+        catch (Exception) { return SourceDiagram(block, RichReplies.Undrawn); }
         string key = BlockKey("diagram", block.Text);
-        var view = DiagramView(layout);
-        var source = CodeBody(block.Text, "mermaid");
         Border card = null!; bool showing = false;
+        var view = DiagramView(layout, () => Undraw(card, block));
+        var source = CodeBody(block.Text, "mermaid");
         var actions = new List<(string, Action<bool>)>
         {
             ("Show source", _ => { showing = !showing; SetBody(card, showing ? source : view); SetHeaderButton(card, showing ? "Show source" : "Show diagram", showing ? "Show diagram" : "Show source"); }),
@@ -488,7 +500,7 @@ public sealed partial class MainWindow
     {
         var body = new StackPanel();
         body.Children.Add(CodeBody(block.Text, "mermaid"));
-        body.Children.Add(new TextBlock { Text = why, FontSize = 12, Style = Token("MasonCaptionTertiary"), Margin = new Thickness(12, 0, 12, 10), TextWrapping = TextWrapping.Wrap });
+        if (!arriving) body.Children.Add(BlockNote(why));
         var card = BlockCard("Diagram", body, null, ("Copy", _ => ChatCopy(block.Text)));
         if (card.Child is StackPanel { Children: [Grid header, ..] })
         {
@@ -505,9 +517,9 @@ public sealed partial class MainWindow
     static readonly System.Text.RegularExpressions.Regex PictureLine = new(@"^!\[(?<alt>[^\]]*)\]\((?<src>[^)\s]+)[^)]*\)$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     /// <summary>A picture the reply points at: a project file (never the network), up to 480 px wide, with Open.</summary>
-    FrameworkElement? PictureBlock(string text, string? workspace, Action<string, int?>? openFile)
+    FrameworkElement? PictureBlock(ChatBlock block, string? workspace, Action<string, int?>? openFile)
     {
-        var match = PictureLine.Match(text.Trim());
+        var match = PictureLine.Match(block.Text.Trim());
         if (!match.Success || workspace == null) return null;
         string src = Uri.UnescapeDataString(match.Groups["src"].Value);
         if (src.Contains("://")) return null;
@@ -519,7 +531,9 @@ public sealed partial class MainWindow
         string alt = match.Groups["alt"].Value;
         AutomationProperties.SetName(image, alt.Length > 0 ? alt : System.IO.Path.GetFileName(full));
         var actions = openFile != null ? new (string, Action<bool>)[] { ("Open", _ => openFile(src, null)) } : [];
-        return BlockCard(alt.Length > 0 ? alt : System.IO.Path.GetFileName(src), image, null, actions);
+        var card = BlockCard(alt.Length > 0 ? alt : System.IO.Path.GetFileName(src), image, null, actions);
+        image.ImageFailed += (_, _) => AfterDrawing(image, () => SetBody(card, UndrawnBody(block.Text, "markdown")));
+        return card;
     }
 
     // ---- copy and save ---------------------------------------------------------------------------------------------

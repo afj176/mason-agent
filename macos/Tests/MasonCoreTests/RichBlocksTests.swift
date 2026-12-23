@@ -43,11 +43,11 @@ final class RichBlocksTests: XCTestCase {
         XCTAssertEqual(spec.table.rows[1], ["Feb", "5100"])
         XCTAssertEqual(try ChartSpec.parse(spec.source).get(), spec, "Copy gives a block that reads back the same")
 
-        func reason(_ text: String) -> String? { if case .failure(let problem) = ChartSpec.parse(text) { return problem.message }; return nil }
-        XCTAssertEqual(reason("{not json"), "Couldn't draw this chart: it is not valid JSON")
-        XCTAssertEqual(reason(#"{"kind":"pie","x":["a"],"series":[{"name":"n","values":[1]}]}"#), "Couldn't draw this chart: “pie” is not a kind of chart (bar, line, area, donut or number)")
-        XCTAssertEqual(reason(#"{"kind":"bar","x":["a","b"],"series":[{"name":"n","values":[1]}]}"#), "Couldn't draw this chart: “n” has 1 values for 2 labels")
-        XCTAssertEqual(reason(#"{"kind":"bar","x":["a"],"series":[]}"#), "Couldn't draw this chart: it has no values")
+        func reason(_ text: String) -> String? { if case .failure(let problem) = ChartSpec.parse(text) { return problem.reason }; return nil }
+        XCTAssertEqual(reason("{not json"), "it is not valid JSON")
+        XCTAssertEqual(reason(#"{"kind":"pie","x":["a"],"series":[{"name":"n","values":[1]}]}"#), "“pie” is not a kind of chart (bar, line, area, donut or number)")
+        XCTAssertEqual(reason(#"{"kind":"bar","x":["a","b"],"series":[{"name":"n","values":[1]}]}"#), "“n” has 1 values for 2 labels")
+        XCTAssertEqual(reason(#"{"kind":"bar","x":["a"],"series":[]}"#), "it has no values")
         XCTAssertNotNil(try? ChartSpec.parse(#"{"kind":"number","title":"Orders","series":[{"name":"Orders","values":[2418]}]}"#).get())
     }
 
@@ -91,7 +91,7 @@ final class RichBlocksTests: XCTestCase {
         XCTAssertEqual(sequence.messages.map(\.text), ["placeOrder(cart)", "receipt"])
         XCTAssertEqual(sequence.messages.map(\.dashed), [false, true])
         XCTAssertEqual(Diagram.parse("pie title Pets\n\"Dogs\" : 3"), .unsupported(kind: "pie"))
-        XCTAssertEqual(Diagram.notDrawn, "This kind of diagram isn't drawn yet")
+        XCTAssertFalse(Diagram.parse("pie title Pets\n\"Dogs\" : 3").drawable)
     }
 
     func testTheCodeHeaderNamesTheFileAndLines() {
@@ -155,7 +155,7 @@ final class RichBlocksTests: XCTestCase {
         let diagram = MarkdownBlock(kind: .code, text: "flowchart LR\nA[cart.js] --> B[checkout.js]", language: "mermaid", closed: true)
         XCTAssertEqual(ReplyPrint.save(diagram, in: root), "▸ Diagram “cart.js checkout.js” saved to .mason/out/cart-js-checkout-js.svg")
         let bad = MarkdownBlock(kind: .code, text: "{", language: "chart", closed: true)
-        XCTAssertEqual(ReplyPrint.save(bad, in: root), "▸ Couldn't draw this chart: it is not valid JSON")
+        XCTAssertNil(ReplyPrint.save(bad, in: root), "nothing is saved for a block that cannot be drawn: it is printed as its source")
         XCTAssertNil(ReplyPrint.save(MarkdownBlock(kind: .code, text: "x", language: "swift", closed: true), in: root))
         for kind in ChartSpec.Kind.allCases {
             let spec = ChartSpec(kind: kind, title: "T", x: ["a", "b"], series: [.init(name: "n", values: [1, 3])])

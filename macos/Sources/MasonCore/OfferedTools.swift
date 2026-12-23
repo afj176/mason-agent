@@ -107,7 +107,7 @@ extension Agent {
     /// find_symbol: an outline, text candidates, or a language server's answer, whichever its arguments ask for.
     func findSymbol(_ arguments: [String: Any], in workspace: Workspace, session: inout Session) async throws -> (Activity.State, String) {
         func text(_ key: String) -> String? { (arguments[key] as? String)?.trimmingCharacters(in: .whitespaces).nilIfEmpty }
-        func number(_ key: String) -> Int? { (arguments[key] as? Int) ?? (arguments[key] as? Double).map(Int.init) ?? (arguments[key] as? String).flatMap(Int.init) }
+        func number(_ key: String) -> Int? { Agent.integer(arguments[key]) }
         let rawKind = (text("kind") ?? text("mode") ?? "definition").lowercased()
         let kind = ["definitions": "definition", "reference": "references", "test": "tests", "diagnostic": "diagnostics"][rawKind] ?? rawKind
         guard Agent.symbolKinds.contains(kind) else { throw MasonError("kind is one of: " + Agent.symbolKinds.joined(separator: ", ") + ".") }

@@ -222,7 +222,7 @@ public final class DiscoverLines {
         var bar = "", sum = 0.0, at = 0
         for part in parts {
             sum += part.share
-            let to = min(width, max(at, Int((sum * Double(width)).rounded())))
+            let to = min(width, max(at, Int(bounded: (sum * Double(width)).rounded())))
             bar += ink.paint(part.ink, String(repeating: "━", count: to - at))
             at = to
         }
@@ -230,7 +230,7 @@ public final class DiscoverLines {
     }
     /// "━━━━━━━━──  83%, 0.1 of 0.1 GB · 38 MB/s".
     public func progress(_ download: DiscoverDownload, _ width: Int) -> String {
-        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(download.fraction * 100))%, " + ModelsWords.downloadLine(done: download.received, total: download.total, bytesPerSecond: download.bytesPerSecond))
+        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(bounded: download.fraction * 100))%, " + ModelsWords.downloadLine(done: download.received, total: download.total, bytesPerSecond: download.bytesPerSecond))
     }
 
     /// How a build sits here and, with `says`, that it is on this computer, with the numbers and words of the model card.

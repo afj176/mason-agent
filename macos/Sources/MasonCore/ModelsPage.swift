@@ -37,11 +37,11 @@ public enum ModelsWords {
     public static func k(_ tokens: Int) -> String { ContextSizes.label(tokens).replacingOccurrences(of: "K", with: "k") }
 
     /// "0.4" seconds, "12" from ten on.
-    public static func seconds(_ value: Double) -> String { value < 10 ? String(format: "%.1f", value) : String(Int(value.rounded())) }
+    public static func seconds(_ value: Double) -> String { value < 10 ? String(format: "%.1f", value) : String(Int(bounded: value.rounded())) }
 
     /// "131 tok/s", or "8.4 tok/s" under ten.
     public static func speed(_ tokensPerSecond: Double) -> String {
-        tokensPerSecond >= 9.95 ? "\(Int(tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
+        tokensPerSecond >= 9.95 ? "\(Int(bounded: tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
     }
 
     static func number(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
@@ -50,9 +50,9 @@ public enum ModelsWords {
     public static func downloadLine(done: Int64, total: Int64, bytesPerSecond: Double?, speed: Bool = true) -> String {
         var line = "\(number(done)) of \(gb(total))"
         if let rate = bytesPerSecond, rate > 0 {
-            if speed { line += " · \(Int((rate / 1_048_576).rounded())) MB/s" }
+            if speed { line += " · \(Int(bounded: (rate / 1_048_576).rounded())) MB/s" }
             let left = Double(max(0, total - done)) / rate
-            line += " · " + (left >= 60 ? "\(Int((left / 60).rounded())) min left" : "\(Int(left.rounded())) s left")
+            line += " · " + (left >= 60 ? "\(Int(bounded: (left / 60).rounded())) min left" : "\(Int(bounded: left.rounded())) s left")
         }
         return line
     }
@@ -704,7 +704,7 @@ public enum DownloadsWords {
     /// One file in the downloads: "Downloading · 42%", "Queued", "Paused", "Needs attention".
     public static func cell(_ state: DownloadJobState) -> String {
         switch state {
-        case .running(let fraction): return "Downloading · \(Int((fraction * 100).rounded()))%"
+        case .running(let fraction): return "Downloading · \(Int(bounded: (fraction * 100).rounded()))%"
         case .queued: return "Queued"
         case .paused: return "Paused"
         case .attention: return "Needs attention"

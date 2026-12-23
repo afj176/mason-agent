@@ -374,6 +374,12 @@ public sealed partial class MainWindow
         }
         FrameworkElement RenderTurn(ChatTurn turn, Panel? host)
         {
+            var block = Drawn(() => DrawTurn(turn), turn.Text);
+            host?.Children.Add(block);
+            return block;
+        }
+        FrameworkElement DrawTurn(ChatTurn turn)
+        {
             bool mine = turn.Role == "user";
             var content = new StackPanel { Spacing = 10 };
             if (mine) content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
@@ -409,7 +415,6 @@ public sealed partial class MainWindow
             if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
             else block.Children.Add(content);
             block.Children.Add(actions);
-            host?.Children.Add(block);
             return block;
         }
         void RenderTranscript()

@@ -396,7 +396,7 @@ public enum DesignSystemCheck {
         }
         if let m = Rx.first(#"^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+%?))?\s*\)$"#, in: v) {
             if !m[4].isEmpty { let alpha = m[4].hasSuffix("%") ? (Double(m[4].dropLast()) ?? 100) / 100 : (Double(m[4]) ?? 1); if alpha == 0 { return nil } }
-            let parts = [m[1], m[2], m[3]].map { max(0, min(255, Int((Double($0) ?? 0).rounded()))) }
+            let parts = [m[1], m[2], m[3]].map { max(0, min(255, Int(bounded: (Double($0) ?? 0).rounded()))) }
             return String(format: "#%02x%02x%02x", parts[0], parts[1], parts[2])
         }
         return nil
@@ -814,7 +814,7 @@ public struct DesignSelection: Equatable, Sendable {
     }
 
     /// `a.cta · 122×48`
-    public var title: String { "\(label) · \(Int(w.rounded()))×\(Int(h.rounded()))" }
+    public var title: String { "\(label) · \(Int(bounded: w.rounded()))×\(Int(bounded: h.rounded()))" }
 
     /// An adjustment of one property of this element.
     public func adjustment(frame: String, property: String, new: String, token: String? = nil, old: String? = nil) -> DesignAdjustment {
@@ -1109,7 +1109,7 @@ public enum DesignMarks {
     /// One mark in words (§7), named by the frame's elements.
     public static func describe(_ mark: DesignMark, elements: [DesignMarkElement]) -> String {
         let box = mark.bounds
-        let corner = "\(Int(box.x)),\(Int(box.y))"
+        let corner = "\(Int(bounded: box.x)),\(Int(bounded: box.y))"
         switch mark.kind {
         case .arrow:
             let first = mark.points.first ?? [0, 0], last = mark.points.last ?? [0, 0]
@@ -1117,7 +1117,7 @@ public enum DesignMarks {
             let to = element(at: last[0], last.count > 1 ? last[1] : 0, in: elements)
             if let from, let to, from != to { return "arrow from \(named(from)) to \(named(to))" }
             if let to { return "arrow pointing at \(named(to))" }
-            return "arrow to \(Int(last[0])),\(Int(last.count > 1 ? last[1] : 0))"
+            return "arrow to \(Int(bounded: last[0])),\(Int(bounded: last.count > 1 ? last[1] : 0))"
         case .box:
             return enclosed(box, in: elements).map { "box around \(named($0))" } ?? "box at \(corner)"
         case .pen:
@@ -1467,14 +1467,14 @@ public enum DesignCompare {
                 DesignDifference(selector: element.selector, text: element.text, kind: kind, detail: detail, x: other.x, y: other.y, w: other.w, h: other.h)
             }
             if abs(other.w - element.w) > tolerance {
-                found.append(diff(.size, "\(Int(element.w.rounded())) wide in the frame, \(Int(other.w.rounded())) built"))
+                found.append(diff(.size, "\(Int(bounded: element.w.rounded())) wide in the frame, \(Int(bounded: other.w.rounded())) built"))
             } else if abs(other.h - element.h) > tolerance {
-                found.append(diff(.size, "\(Int(element.h.rounded())) high in the frame, \(Int(other.h.rounded())) built"))
+                found.append(diff(.size, "\(Int(bounded: element.h.rounded())) high in the frame, \(Int(bounded: other.h.rounded())) built"))
             } else if abs(other.y - element.y) > tolerance {
-                let by = Int(abs(other.y - element.y).rounded())
+                let by = Int(bounded: abs(other.y - element.y).rounded())
                 found.append(diff(.position, "\(by)px \(other.y > element.y ? "lower" : "higher") than the frame"))
             } else if abs(other.x - element.x) > tolerance {
-                let by = Int(abs(other.x - element.x).rounded())
+                let by = Int(bounded: abs(other.x - element.x).rounded())
                 found.append(diff(.position, "\(by)px further \(other.x > element.x ? "right" : "left") than the frame"))
             } else if let a = DesignSystemCheck.hex(element.background), let b = DesignSystemCheck.hex(other.background), a != b {
                 found.append(diff(.colour, "\(a) in the frame, \(b) built"))

@@ -467,7 +467,7 @@ extension Agent {
     /// Carries out one of the extra tools. Returns nil when the tool is not one of them.
     func performExtra(_ call: ToolCall, arguments: [String: Any], in workspace: Workspace, session: inout Session) async throws -> (Activity.State, String)? {
         func text(_ key: String) -> String? { arguments[key] as? String }
-        func number(_ key: String) -> Int? { (arguments[key] as? Int) ?? (arguments[key] as? Double).map(Int.init) ?? (arguments[key] as? String).flatMap(Int.init) }
+        func number(_ key: String) -> Int? { Agent.integer(arguments[key]) }
         let readOnly = session.askOnly || session.permission == .readOnly
         let sandboxed = session.permission == .auto
         switch call.name {

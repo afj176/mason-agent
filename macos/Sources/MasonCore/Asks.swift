@@ -53,7 +53,7 @@ public enum Asks {
 
     /// Reads ask_user's options and recommended. Invalid ones throw, for the model to repair.
     public static func options(_ given: Any?, recommended: Any?) throws -> (options: [String]?, recommended: Int?) {
-        let number: Int? = (recommended as? Int) ?? (recommended as? Double).flatMap { $0 == $0.rounded() ? Int($0) : nil } ?? (recommended as? String).flatMap { Int($0) }
+        let number: Int? = (recommended as? Int) ?? (recommended as? Double).flatMap { $0 == $0.rounded() ? Int(given: $0) : nil } ?? (recommended as? String).flatMap { Int($0) }
         if given == nil || given is NSNull {
             if recommended != nil, !(recommended is NSNull) { throw MasonError("ask_user: recommended goes with options; give options or leave recommended out.") }
             return (nil, nil)

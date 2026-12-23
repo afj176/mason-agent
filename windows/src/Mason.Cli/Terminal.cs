@@ -218,13 +218,13 @@ internal static class Term
                 foreach (var output in Fence(info, body, before, save)) yield return output;
                 continue;
             }
-            if (line.Contains('|') && i + 1 < lines.Length && System.Text.RegularExpressions.Regex.IsMatch(lines[i + 1], @"^\s*\|?\s*:?-{3,}:?\s*(\||$)"))
+            if (line.Contains('|') && i + 1 < lines.Length && (Mason.Code.RichTables.IsRule(lines[i + 1]) || Mason.Code.RichTables.StartsRule(lines[i + 1])))
             {
                 var table = new List<string> { line, lines[++i] };
                 while (i + 1 < lines.Length && lines[i + 1].Contains('|') && lines[i + 1].Trim().Length > 0) table.Add(lines[++i]);
                 Mason.Code.RichTable? parsed = null;
                 try { parsed = Mason.Code.RichTables.Parse(string.Join('\n', table)); } catch (FormatException) { }
-                if (parsed == null) { foreach (var row in table) yield return Inline(row); continue; }
+                if (parsed == null) { foreach (var row in Fence("", table, "", false)) yield return row; yield return Paint(Dim, "  " + Mason.Code.RichReplies.Undrawn); continue; }
                 bool header = true;
                 foreach (var column in parsed.Columns(Ansi, Math.Max(40, Width - 4)))
                 {
@@ -268,25 +268,14 @@ internal static class Term
         if (fence.Language is "chart" or "mermaid")
         {
             bool chart = fence.Language == "chart";
-            string title = chart ? "Chart" : "Diagram", svg = "", slug = "";
-            try
-            {
-                if (chart) { var parsed = Mason.Code.RichCharts.Parse(source); title = parsed.Title; svg = Mason.Code.RichCharts.Svg(parsed); slug = Mason.Code.RichCharts.Slug(title.Length > 0 ? title : "chart"); }
-                else
-                {
-                    var diagram = Mason.Code.Mermaid.Parse(source);
-                    svg = Mason.Code.Mermaid.Svg(Mason.Code.Mermaid.Layout(diagram));
-                    slug = "diagram-" + Mason.Code.RichCharts.Slug(string.Join(" ", diagram.Nodes.Take(3).Select(n => n.Label)));
-                }
-            }
-            catch (FormatException e) { note = (chart ? "Couldn't draw this chart: " : "Couldn't draw this diagram: ") + e.Message; }
-            catch (NotSupportedException) { note = Mason.Code.Mermaid.Unsupported; }
-            if (note == null)
+            var (title, name, svg, why) = Mason.Code.RichReplies.Picture(fence.Language, source);
+            if (svg == null) note = why;
+            else
             {
                 string? saved = null;
                 if (save)
                 {
-                    try { saved = SaveOut(slug, svg); }
+                    try { saved = SaveOut(name, svg); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException) { note = "Couldn't save it: " + e.Message; }
                 }
                 yield return Paint(Accent, "▸ ") + (chart ? "Chart “" + title + "”" : "Diagram") + (saved != null ? " saved to " + saved : "");

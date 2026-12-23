@@ -504,8 +504,8 @@ public static class MarkdownList
     public static bool TryItem(string line, out int indent, out string marker, out string text)
     {
         line = line.TrimEnd('\r'); indent = 0; marker = text = "";
-        var match = Item.Match(line);
-        if (!match.Success || Rule.IsMatch(line)) return false;
+        var match = RichText.First(Item, line);
+        if (!match.Success || RichText.First(Rule, line).Success) return false;
         indent = Indent(match.Groups[1].Value); marker = match.Groups[2].Value; text = match.Groups[3].Value.Trim(); return true;
     }
     public static bool IsItem(string line) => TryItem(line, out _, out _, out _);

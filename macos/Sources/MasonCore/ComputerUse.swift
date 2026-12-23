@@ -375,7 +375,7 @@ public enum ComputerActions {
     static func integer(_ value: Any?) -> Int? {
         if let number = value as? Int { return number }
         if let number = value as? Double, number.rounded() == number, abs(number) < 1e9 { return Int(number) }
-        if let number = value as? NSNumber { return number.intValue }
+        if let number = value as? NSNumber { return Int(bounded: number.doubleValue) }
         return nil
     }
 
@@ -811,7 +811,7 @@ public enum ComputerReport {
         }
     }
 
-    static func seconds(_ value: Double) -> String { value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
+    static func seconds(_ value: Double) -> String { value == value.rounded() ? String(Int(bounded: value)) : String(format: "%.1f", value) }
 
     /// A refusal as a step line.
     public static func refused(_ why: String) -> String { "✕ " + why }

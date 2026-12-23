@@ -203,7 +203,7 @@ public enum FileMentions {
         // path:12 or path:12:5
         let pieces = token.split(separator: ":", omittingEmptySubsequences: false)
         if pieces.count >= 2, pieces.count <= 3, pieces.dropFirst().allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
-            token = String(pieces[0]); line = Int(pieces[1]) ?? 1
+            token = String(pieces[0]); line = Int(pieces[1]).map { Int(bounded: $0) } ?? 1
         }
         guard !token.isEmpty, !token.contains("://") else { return nil }
         // Exact names only: replies are drawn often, and a set lookup keeps that cheap.
@@ -226,7 +226,7 @@ public enum FileMentions {
         guard var path = raw.removingPercentEncoding else { return nil }
         var line = 1
         if let hash = path.range(of: "#L", options: .backwards), let number = Int(path[hash.upperBound...]), number > 0 {
-            line = number; path = String(path[..<hash.lowerBound])
+            line = Int(bounded: number); path = String(path[..<hash.lowerBound])
         }
         guard !path.isEmpty else { return nil }
         return (path, line)

@@ -13,7 +13,7 @@ public enum Reasoning {
     /// The header of finished thinking: `Thought for 12s`, or `Thought` when how long it took is not known.
     public static func header(seconds: Double?) -> String {
         guard let seconds, seconds > 0 else { return caption }
-        return "Thought for \(max(1, Int(seconds.rounded())))s"
+        return "Thought for \(max(1, Int(bounded: seconds.rounded())))s"
     }
 
     public static func keep(_ reasoning: String?) -> String {

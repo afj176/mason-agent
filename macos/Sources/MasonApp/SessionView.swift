@@ -141,19 +141,19 @@ struct MarkdownBlockView: View, Equatable {
                 }
                 .background(Brand.surface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Brand.seam, lineWidth: 1))
-            } else if block.fenceLanguage == "chart" {
-                switch ChartSpec.parse(block.text) {
-                case .success(let spec): ChartCard(spec: spec, source: block.text)
-                case .failure(let problem): CodeCard(block: block, note: problem.message)
-                }
-            } else if block.fenceLanguage == "mermaid" {
-                DiagramCard(source: block.text)
             } else {
-                CodeCard(block: block, lineBefore: lineBefore)
+                switch block.shown {
+                case .chart(let spec): ChartCard(spec: spec, source: block.text)
+                case .diagram(let diagram): DiagramCard(diagram: diagram, source: block.text)
+                case .notDrawn: CodeCard(block: block, note: RichBlocks.notDrawn)
+                default: CodeCard(block: block, lineBefore: lineBefore)
+                }
             }
         case .table:
-            if block.closed, let table = Tables.find(in: block.text).first {
+            if block.closed, case .table(let table) = block.shown {
                 TableCard(table: table, source: block.text)
+            } else if block.closed, block.shown == .notDrawn {
+                CodeCard(block: block, note: RichBlocks.notDrawn)
             } else {
                 Text(block.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)

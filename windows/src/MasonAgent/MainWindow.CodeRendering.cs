@@ -29,7 +29,7 @@ public sealed partial class MainWindow
                 if (svg)
                 {
                     if (m.Index > from && value[from..m.Index].Trim().Length > 0) parts.Children.Add(CodeMarkdownText(value[from..m.Index], preview, document));
-                    parts.Children.Add(InlineSvg(m.Groups["close"].Success ? Mason.Code.CodeDesign.SafeSvg(text) : Mason.Code.CodeDesign.PartialSvg(text), m.Groups["close"].Success));
+                    parts.Children.Add(PictureOf(text, m.Groups["close"].Success));
                     from = m.Index + m.Length;
                 }
                 else if (language == "html" && m.Groups["close"].Success && openHtmlInDesign != null)
@@ -58,10 +58,11 @@ public sealed partial class MainWindow
         var box = Regex.Match(tag, @"viewBox\s*=\s*[""']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)", RegexOptions.IgnoreCase);
         if (box.Success && (w <= 0 || h <= 0))
         {
-            double bw = double.Parse(box.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), bh = double.Parse(box.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+            double Side(string text) => double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var side) ? side : 0;
+            double bw = Side(box.Groups[1].Value), bh = Side(box.Groups[2].Value);
             if (w > 0 && bw > 0) h = w * bh / bw; else if (h > 0 && bh > 0) w = h * bw / bh; else { w = bw; h = bh; }
         }
-        if (w <= 0 || h <= 0) { w = 320; h = 240; }
+        if (!(w > 0 && h > 0 && w < 1e6 && h < 1e6)) { w = 320; h = 240; }
         double scale = Math.Min(1, Math.Min(560 / w, 420 / h));
         if (Math.Max(w, h) < 48) scale = 48 / Math.Max(w, h);
         return (Math.Round(w * scale), Math.Round(h * scale));
@@ -110,8 +111,8 @@ public sealed partial class MainWindow
             turn.SetResult(bytes);
             return bytes;
         }
-        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or InvalidOperationException or ArgumentException or IOException)
-        { turn.SetResult(null); return null; }
+        // Whatever went wrong, the next picture waits for this one's turn to end.
+        catch (Exception) { turn.TrySetResult(null); return null; }
     }
 
     // While a block streams the thread may redraw it many times a second: the painter repaints at most once per 250 ms,
@@ -130,9 +131,23 @@ public sealed partial class MainWindow
         image.Source = bitmap;
     }
 
+    /// <summary>A reply's ```svg block: its picture, or its source when it can't be drawn (review-fixes.md §10).</summary>
+    FrameworkElement PictureOf(string source, bool finished)
+    {
+        var holder = new Border();
+        void Failed() => holder.Child = UndrawnBlock("Picture", source.TrimEnd(), "svg");
+        try
+        {
+            var svg = finished ? Mason.Code.CodeDesign.SafeSvg(source) : Mason.Code.CodeDesign.PartialSvg(source);
+            if (finished && svg is not { Length: > 0 }) Failed(); else holder.Child = InlineSvg(svg, finished, Failed);
+        }
+        catch (Exception) { Failed(); }
+        return holder;
+    }
+
     /// <summary>An SVG drawn as a still picture in the thread (scripts and handlers already removed). It sits on a white
     /// sheet with a frame's border and shadow, as frames do on the canvas, so its own colours read the same in dark mode.</summary>
-    FrameworkElement InlineSvg(string? svg, bool finished)
+    FrameworkElement InlineSvg(string? svg, bool finished, Action failed)
     {
         var (w, h) = svg is { Length: > 0 } ? SvgSize(svg) : (80, 40);
         var image = new Image { Width = w, Height = h, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left };
@@ -152,7 +167,7 @@ public sealed partial class MainWindow
                 if (finished)
                 {
                     streamGeneration++; // the finished picture replaces any repaint still waiting
-                    if (await PaintSvg(svg, w, h) is { } png) await Show(image, png);
+                    if (await PaintSvg(svg, w, h) is { } png) await Show(image, png); else failed();
                     return;
                 }
                 int generation = ++streamGeneration;
@@ -167,7 +182,7 @@ public sealed partial class MainWindow
                     await Show(image, part);
                 }
             }
-            catch (Exception e) when (e is ArgumentException or System.Runtime.InteropServices.COMException or IOException) { }
+            catch (Exception) { if (finished) AfterDrawing(image, failed); }
         }
         Load();
         return sheet;
@@ -195,7 +210,7 @@ public sealed partial class MainWindow
         var paragraph = new Paragraph(); text.Blocks.Add(paragraph);
         const string pattern = "(\"(?:\\\\.|[^\"\\\\])*\"|'[^'\\r\\n]*'|//[^\\n]*|#[^\\n]*|\\b(?:using|async|await|return|yield|for|foreach|if|else|var|int|string|public|private|class|void|new|const|let|function|def|import|from|raise|with|try|except|True|False|None|null|true|false)\\b|\\b\\d+(?:\\.\\d+)?\\b)";
         int offset = 0;
-        foreach (Match match in Regex.Matches(value, pattern, RegexOptions.None, TimeSpan.FromSeconds(1)))
+        foreach (Match match in Mason.Code.RichText.Matches(new Regex(pattern, RegexOptions.None, Mason.Code.RichText.Time), value))
         {
             if (match.Index > offset) paragraph.Inlines.Add(new Run { Text = value[offset..match.Index] });
             var run = new Run { Text = match.Value }; paragraph.Inlines.Add(run);

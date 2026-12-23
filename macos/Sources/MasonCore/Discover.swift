@@ -128,7 +128,7 @@ public struct DiscoverFit: Equatable {
         if !here.isEmpty { return here + (here == DiscoverFit.inUse ? room.map { ", " + ContextSizes.label($0) + " context" } ?? "" : "") }
         switch place {
         case .graphics: return ContextSizes.label(room ?? 0) + " context"
-        case .tooBig: return "Too big, needs \(Int(needGiB.rounded())) GB"
+        case .tooBig: return "Too big, needs \(Int(bounded: needGiB.rounded())) GB"
         case .needsAccess: return "Needs access"
         case .needsEngine: return "Needs a newer llama.cpp"
         case .noBuild: return "No build to run yet"
@@ -199,7 +199,7 @@ public enum Discover {
     private static func one(_ yes: Bool) -> Double { yes ? 1 : 0 }
     static func gigabytes(_ bytes: Int64) -> Double { Double(bytes) / ModelMemory.gib }
     /// "20", "12.5".
-    static func short(_ value: Double) -> String { value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
+    static func short(_ value: Double) -> String { value == value.rounded() ? String(Int(bounded: value)) : String(format: "%.1f", value) }
 
     // MARK: names (section 2)
 
