@@ -158,7 +158,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The model in use; `picks`, `library`, `test`, `start`, `search`, `download` and `setup` do the rest |
+| `/models` | The model in use; `picks`, `library`, `start`, `search`, `download` and `setup` do the rest |
 | `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1` |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session |
 | `/update` | Check for a newer Mason; `/update install` installs it |
