@@ -263,6 +263,8 @@ public enum Shell {
         let bash = FileManager.default.isExecutableFile(atPath: "/bin/bash") ? "/bin/bash" : "/bin/sh"
         let wrapped = [bash, "-c", wrapper, "mason-command", path, command, runFile.path, ProcessLimit.value().map(String.init) ?? ""]
         let process = Process()
+        // The PATH of the person's own terminal, so a command finds here what it finds there.
+        let own = await LoginPath.shared.readyEnvironment()
         var log: SandboxLog?
         if sandboxed {
             let dataHome = home ?? DataHome.url
@@ -277,11 +279,12 @@ public enum Shell {
             policy.data = realPath(dataHome.path)
             process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
             process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
-            process.environment = environment(passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)
+            process.environment = environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)
             if SandboxLog.available { log = SandboxLog(tag: tag) }
         } else {
             process.executableURL = URL(fileURLWithPath: bash)
             process.arguments = Array(wrapped.dropFirst())
+            process.environment = own
         }
         process.currentDirectoryURL = folder ?? workspace.root
         let pipe = Pipe()
@@ -356,8 +359,8 @@ public enum Shell {
 
     /// A sandboxed command's environment (§5, §7): the user's without secrets, its own temporary folder, and the relay
     /// as every program's proxy.
-    static func environment(passing: [String], scratch: String, network: NetworkRelay?, localServers: Bool) -> [String: String] {
-        var environment = SandboxEnvironment.filtered(ProcessInfo.processInfo.environment, passing: passing)
+    static func environment(_ own: [String: String] = ProcessInfo.processInfo.environment, passing: [String], scratch: String, network: NetworkRelay?, localServers: Bool) -> [String: String] {
+        var environment = SandboxEnvironment.filtered(own, passing: passing)
         environment["TMPDIR"] = scratch
         for (name, value) in network?.environment ?? [:] { environment[name] = value }
         if localServers {

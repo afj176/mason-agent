@@ -106,7 +106,7 @@ public enum LanguageServers {
     /// languages' own tools put programs.
     static func searchFolders(home: URL) -> [String] {
         let own = folder(home: home).path, user = NSHomeDirectory()
-        var folders = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        var folders = LoginPath.shared.folders
         folders += [own + "/bin", own + "/npm/node_modules/.bin", user + "/.cargo/bin", user + "/go/bin", user + "/.dotnet/tools", user + "/.local/bin"]
         folders += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
         return folders
@@ -352,7 +352,7 @@ public enum LanguageServers {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: arguments[0])
         process.arguments = Array(arguments.dropFirst())
-        var all = ProcessInfo.processInfo.environment
+        var all = await LoginPath.shared.readyEnvironment()
         for (name, value) in environment { all[name] = value }
         process.environment = all
         process.standardInput = FileHandle.nullDevice

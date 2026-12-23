@@ -64,7 +64,7 @@ public enum LlamaRuntime {
     public static func find(chosen: String? = Preferences.load().llamaServer) -> String? {
         if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return chosen }
         var candidates = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server"]
-        candidates += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { $0 + "/llama-server" }
+        candidates += LoginPath.shared.folders.map { $0 + "/llama-server" }
         return (managedServers() + candidates).first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

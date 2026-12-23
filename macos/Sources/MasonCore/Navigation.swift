@@ -74,7 +74,7 @@ public enum SymbolService {
     }
 
     static func onPath(_ name: String) -> String? {
-        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
+        let path = LoginPath.shared.path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
         return path.split(separator: ":").map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

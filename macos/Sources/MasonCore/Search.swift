@@ -59,7 +59,7 @@ public enum Ripgrep {
     private static let found: String? = {
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/rg").path
         let places = [bundled, "/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]
-            + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/rg" }
+            + LoginPath.shared.folders.map { $0 + "/rg" }
         return places.first { FileManager.default.isExecutableFile(atPath: $0) }
     }()
     public static var path: String? { disabled ? nil : found }

@@ -212,8 +212,8 @@ public enum Mcp {
             else if var command = entry["command"] as? String {
                 // A bare program name is found on PATH, so the registration holds its full path.
                 if !command.contains("/") {
-                    for folder in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") where FileManager.default.isExecutableFile(atPath: String(folder) + "/" + command) {
-                        command = String(folder) + "/" + command; break
+                    for folder in LoginPath.shared.folders where FileManager.default.isExecutableFile(atPath: folder + "/" + command) {
+                        command = folder + "/" + command; break
                     }
                 }
                 server.executable = command
@@ -453,7 +453,7 @@ final class McpStdio: McpLink, @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = server.arguments ?? []
         process.currentDirectoryURL = URL(fileURLWithPath: executable).deletingLastPathComponent()
-        var environment = ProcessInfo.processInfo.environment
+        var environment = LoginPath.shared.environment
         for variable in ["NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME"] { environment.removeValue(forKey: variable) }
         process.environment = environment
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice

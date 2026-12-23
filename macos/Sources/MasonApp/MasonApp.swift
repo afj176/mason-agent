@@ -7,7 +7,10 @@ struct MasonAgentApp: App {
     @StateObject private var theme = ThemeStore.shared
     @AppStorage("appearance") private var appearance = AppearanceChoice.system.rawValue
 
-    init() { BrokenPipe.handle() }
+    init() {
+        BrokenPipe.handle()
+        LoginPath.shared.read(anyway: true)
+    }
 
     var body: some Scene {
         WindowGroup("Mason Agent") {

@@ -23,7 +23,7 @@ public enum TransformersRuntime {
         var candidates: [String] = []
         if let named = ProcessInfo.processInfo.environment["MASON_PYTHON"], !named.isEmpty { candidates.append(named) }
         if let chosen = Preferences.load().python, !chosen.isEmpty { candidates.append(chosen) }
-        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
+        let path = LoginPath.shared.path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
         candidates += path.split(separator: ":").map { $0 + "/python3" }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }

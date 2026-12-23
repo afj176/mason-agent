@@ -176,6 +176,7 @@ public enum BackgroundTasks {
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
         launcher.arguments = ["-c", "\"$0\" task-run --id \"$1\" --task-home \"$2\" </dev/null >>\"$3\" 2>&1 &", program, task.id, home.path, place.appendingPathComponent("worker.log").path]
+        launcher.environment = LoginPath.shared.environment
         launcher.standardInput = FileHandle.nullDevice; launcher.standardOutput = FileHandle.nullDevice; launcher.standardError = FileHandle.nullDevice
         do { try launcher.run() } catch { throw MasonError("The background run could not start: \(error.localizedDescription)") }
     }
