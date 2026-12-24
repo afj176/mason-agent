@@ -327,10 +327,10 @@ Outcome keep_all(Session& session, const fs::path& home) {
 
 namespace {
 
-/// Puts these files back as they were before the session first changed them, all in one go.
-Outcome put_files_back(Session& session, const std::vector<File>& chosen) {
+/// Puts these files back as they were before the session first changed them, all in one go. `steps`: what is looked at
+/// besides them.
+Outcome put_files_back(Session& session, const std::vector<File>& chosen, std::vector<put_back::Step> steps = {}) {
     const Workspace workspace(session.workspace);
-    std::vector<put_back::Step> steps;
     for (const File& file : chosen) {
         put_back::Step step{file.path, file.after, file.before};
         step.readable = file.before_read && file.after_read;
@@ -352,8 +352,8 @@ Outcome put_files_back(Session& session, const std::vector<File>& chosen) {
 }
 
 /// The same for several files, with what to say of them.
-Outcome undo_several(Session& session, const std::vector<File>& chosen) {
-    Outcome outcome = put_files_back(session, chosen);
+Outcome undo_several(Session& session, const std::vector<File>& chosen, std::vector<put_back::Step> besides = {}) {
+    Outcome outcome = put_files_back(session, chosen, std::move(besides));
     std::vector<std::string> said = left_words(outcome);
     if (!outcome.done.empty()) said.insert(said.begin(), "Put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
@@ -380,8 +380,18 @@ Outcome undo_file(Session& session, const fs::path& home, const std::string& pat
 
 Outcome undo_all(Session& session, const fs::path& home) {
     std::vector<File> open = files(session, home);
+    // A file Mason could not read any more after a run is in no list, but undoing everything says when it stays changed.
+    std::vector<put_back::Step> besides;
+    for (const Turn& turn : session.turns) {
+        if (turn.undone) continue;
+        for (put_back::Step& step : put_back::unread(turn, BlobStore(home))) {
+            if (std::any_of(open.begin(), open.end(), [&](const File& file) { return file.path == step.path; }) ||
+                std::any_of(besides.begin(), besides.end(), [&](const put_back::Step& known) { return known.path == step.path; })) continue;
+            besides.push_back(std::move(step));
+        }
+    }
     open.erase(std::remove_if(open.begin(), open.end(), [](const File& file) { return !file.state.empty(); }), open.end());
-    return undo_several(session, open);
+    return undo_several(session, open, std::move(besides));
 }
 
 Outcome undo_part(Session& session, const fs::path& home, const std::string& path, size_t index) {
@@ -431,7 +441,7 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
 Outcome undo_run(Session& session, const fs::path& home, const std::string& turn_id) {
     Outcome outcome;
     auto turn = std::find_if(session.turns.begin(), session.turns.end(), [&](const Turn& item) { return item.id == turn_id; });
-    if (turn == session.turns.end() || turn->changes.empty()) { outcome.message = "That run changed no files."; return outcome; }
+    if (turn == session.turns.end() || !turn->touched_files()) { outcome.message = "That run changed no files."; return outcome; }
     if (turn->undone) { outcome.message = "That run is already undone."; return outcome; }
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *turn, BlobStore(home)));
@@ -849,7 +859,7 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
         };
         // Newest first, so each request's files go back to what the one before it left.
         for (size_t i = session.turns.size(); i-- > turn;) {
-            if (session.turns[i].undone || session.turns[i].changes.empty()) continue;
+            if (session.turns[i].undone || !session.turns[i].touched_files()) continue;
             const Outcome one = undo_run(session, home, session.turns[i].id);
             for (const std::string& path : one.done) {
                 if (std::find(outcome.done.begin(), outcome.done.end(), path) == outcome.done.end()) outcome.done.push_back(path);
@@ -948,7 +958,7 @@ std::string command(const std::string& rest, Session& session, const fs::path& h
     if (verb == "keep" && args.size() == 2) return (to_lower(args[1]) == "all" ? keep_all(session, home) : keep_file(session, home, args[1])).message;
     if (verb == "undo" && args.size() == 2 && to_lower(args[1]) == "run") {
         for (auto turn = session.turns.rbegin(); turn != session.turns.rend(); ++turn) {
-            if (!turn->undone && !turn->changes.empty()) return undo_run(session, home, turn->id).message;
+            if (!turn->undone && turn->touched_files()) return undo_run(session, home, turn->id).message;
         }
         return "No run with changes to undo.";
     }

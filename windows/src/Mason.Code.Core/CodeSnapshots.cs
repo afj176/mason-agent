@@ -55,6 +55,8 @@ public sealed record SnapshotRestore(int Restored, int Created, int Deleted, str
 {
     /// <summary>Files that could not be put back, each with the reason in words.</summary>
     public (string Path, string Why)[] NotPutBack { get; init; } = [];
+    /// <summary>Every file that was written or removed.</summary>
+    internal string[] Moved { get; init; } = [];
     public const string VersionGone = "its version can't be read from Git";
     /// <summary>"a.txt (its version can't be read from Git), b.txt (…)", or nothing.</summary>
     public string NotPutBackWords => string.Join(", ", NotPutBack.Take(5).Select(f => f.Path + " (" + f.Why + ")")) + (NotPutBack.Length > 5 ? " and " + (NotPutBack.Length - 5) + " more" : "");
@@ -177,7 +179,7 @@ public static partial class CodeSnapshots
         var scope = new CodeWorkspace(workspace);
         int restored = 0, created = 0, deleted = 0; var conflicts = new List<string>(); var kept = new List<(string, string)>();
         var (plan, versions, folder) = Plan(settingsRoot, workspace, steps);
-        var write = new List<SnapshotChange>();
+        var write = new List<SnapshotChange>(); var moved = new List<string>();
         // Files that go come first, so that a folder can take the place of a file and a file that of a folder.
         foreach (var change in plan)
         {
@@ -185,7 +187,7 @@ public static partial class CodeSnapshots
             else if (change.Conflict) conflicts.Add(change.Path);
             if (!change.Moves) continue;
             if (change.To != null) { write.Add(change); continue; }
-            Try(change, full => { if (File.Exists(full)) { File.Delete(full); if (Counts(change)) deleted++; } });
+            Try(change, full => { if (File.Exists(full)) { File.Delete(full); moved.Add(change.Path); if (Counts(change)) deleted++; } });
         }
         foreach (var change in versions.InOrder(write, c => c.To!))
             Try(change, full =>
@@ -198,9 +200,10 @@ public static partial class CodeSnapshots
                 var temp = full + ".mason-restore-" + Guid.NewGuid().ToString("N")[..8];
                 try { File.WriteAllBytes(temp, target); File.Move(temp, full, true); }
                 catch { File.Delete(temp); throw; }
+                moved.Add(change.Path);
                 if (Counts(change)) { if (existed) restored++; else created++; }
             });
-        return new(restored, created, deleted, conflicts.ToArray()) { NotPutBack = kept.ToArray() };
+        return new(restored, created, deleted, conflicts.ToArray()) { NotPutBack = kept.ToArray(), Moved = moved.ToArray() };
 
         // A file one step moves and another leaves alone is named, not counted.
         static bool Counts(SnapshotChange change) => !change.Lost && !change.Conflict;

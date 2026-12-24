@@ -203,8 +203,8 @@ Status read_status(const std::string& root, const CancelToken& cancel) {
         if (kind != '1' && kind != 'u') continue;
         const std::vector<std::string> parts = leading(record, kind == '1' ? 8 : 10);
         if (parts.empty() || starts_with(parts[2], "S")) continue;
-        const std::string& id = parts[kind == '1' ? 6 : 8];
-        found.files.push_back({parts.back(), object(id) ? id : ""});
+        const std::string &id = parts[kind == '1' ? 6 : 8], &mode = parts[kind == '1' ? 3 : 4];
+        found.files.push_back({parts.back(), object(id) ? id : "", mode == kLink});
     }
     return found;
 }

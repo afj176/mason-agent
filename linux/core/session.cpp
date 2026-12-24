@@ -204,6 +204,34 @@ std::string outcome(const std::vector<Caught>& entries) {
 }
 }  // namespace caught
 
+namespace {
+json change_json(const FileChange& change) {
+    json item = {{"path", change.path}, {"after", change.after}};
+    if (change.before) item["before"] = *change.before;
+    if (!change.before_blob.empty()) item["beforeBlob"] = change.before_blob;
+    if (!change.after_blob.empty()) item["afterBlob"] = change.after_blob;
+    if (change.after_missing) item["afterMissing"] = true;
+    if (change.by_command) item["byCommand"] = true;
+    if (change.noted) item["noted"] = true;
+    return item;
+}
+
+FileChange change_from_json(const json& change) {
+    FileChange entry{change.value("path", ""), std::nullopt, change.value("after", "")};
+    if (change.contains("before") && change["before"].is_string()) entry.before = change["before"].get<std::string>();
+    entry.before_blob = change.value("beforeBlob", "");
+    entry.after_blob = change.value("afterBlob", "");
+    entry.after_missing = change.value("afterMissing", false);
+    entry.by_command = change.value("byCommand", false);
+    entry.noted = change.value("noted", false);
+    return entry;
+}
+}  // namespace
+
+void Turn::add_unread(const FileChange& file) {
+    if (std::none_of(unread.begin(), unread.end(), [&](const FileChange& known) { return known.path == file.path; })) unread.push_back(file);
+}
+
 json to_json(const Session& session) {
     json messages = json::array();
     for (const ChatMessage& message : session.messages) messages.push_back(message_json(message));
@@ -217,18 +245,11 @@ json to_json(const Session& session) {
     }
     json turns = json::array();
     for (const Turn& turn : session.turns) {
-        json changes = json::array();
-        for (const FileChange& change : turn.changes) {
-            json item = {{"path", change.path}, {"after", change.after}};
-            if (change.before) item["before"] = *change.before;
-            if (!change.before_blob.empty()) item["beforeBlob"] = change.before_blob;
-            if (!change.after_blob.empty()) item["afterBlob"] = change.after_blob;
-            if (change.after_missing) item["afterMissing"] = true;
-            if (change.by_command) item["byCommand"] = true;
-            if (change.noted) item["noted"] = true;
-            changes.push_back(std::move(item));
-        }
+        json changes = json::array(), unread = json::array();
+        for (const FileChange& change : turn.changes) changes.push_back(change_json(change));
+        for (const FileChange& file : turn.unread) unread.push_back(change_json(file));
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
+        if (!unread.empty()) saved["unread"] = std::move(unread);
         if (turn.first_message) saved["firstMessage"] = *turn.first_message;
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
@@ -439,16 +460,8 @@ Session session_from_json(const json& value) {
                 turn.notes.push_back({one.value("kind", ""), one.value("text", ""), one.value("at", size_t{0}), one.value("seconds", 0), one.value("state", "")});
             }
         }
-        for (const json& change : item.value("changes", json::array())) {
-            FileChange entry{change.value("path", ""), std::nullopt, change.value("after", "")};
-            if (change.contains("before") && change["before"].is_string()) entry.before = change["before"].get<std::string>();
-            entry.before_blob = change.value("beforeBlob", "");
-            entry.after_blob = change.value("afterBlob", "");
-            entry.after_missing = change.value("afterMissing", false);
-            entry.by_command = change.value("byCommand", false);
-            entry.noted = change.value("noted", false);
-            turn.changes.push_back(std::move(entry));
-        }
+        for (const json& change : item.value("changes", json::array())) turn.changes.push_back(change_from_json(change));
+        for (const json& file : item.value("unread", json::array())) turn.unread.push_back(change_from_json(file));
         session.turns.push_back(std::move(turn));
     }
     return session;

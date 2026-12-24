@@ -1,0 +1,154 @@
+namespace Mason.Code;
+
+/// <summary>
+/// Where a file's change begins in the list of changed files (docs/design/review-fixes.md §2): at the version the user last
+/// edited, so "Undo file" never goes past it. While the file is as Mason's own work left it, an edit belongs to the change it
+/// has. Commands, hooks and helpers are Mason's own work too: what they make of a file is noted with its change.
+/// </summary>
+sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
+{
+    /// <summary>The hash of no file, and of one that can't be read.</summary>
+    const string None = "-", Unreadable = "?";
+    /// <summary>When a file was last found to be Mason's own.</summary>
+    readonly Dictionary<CodeChange, (DateTime, long)> own = [];
+    /// <summary>Versions of the user's that a command found, and what the file became since.</summary>
+    readonly Dictionary<CodeChange, Theirs> theirs = [];
+    sealed record Theirs((DateTime, long) At, string Now, string? Text, bool Bom);
+
+    public bool For(CodeSession other) => session == other;
+
+    static CodeChange? Current(CodeSession session, string path) => session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+    static bool IsOwn(CodeChange change, string now)
+    {
+        string after = change.AfterMissing ? None : change.AfterHash;
+        return change.Own == null ? now == after : change.Own.Length > 0 && (now == after || now == change.Own);
+    }
+
+    /// <summary>Whether a file with this text is as the change left it.</summary>
+    internal static bool Same(CodeChange change, string? text) => change.AfterMissing ? text == null
+        : text != null && (text == change.After || IsOwn(change, HashOf(text, false)) || IsOwn(change, HashOf(text, true)));
+
+    static string HashOf(string? text, bool bom) => text == null ? None : CodeProtocol.Hash([.. bom ? new byte[] { 0xEF, 0xBB, 0xBF } : [], .. System.Text.Encoding.UTF8.GetBytes(text)]);
+
+    /// <summary>Around a step in which Mason's own work can change files without an edit tool: a command, a workflow or a hook. A
+    /// helper has such steps of its own, and what it changes is its parent's work.</summary>
+    public IDisposable Work()
+    {
+        foreach (var change in Open())
+        {
+            var at = At(change.Path);
+            if (own.TryGetValue(change, out var mine) && mine == at || theirs.TryGetValue(change, out var known) && known.At == at) continue;
+            var now = Hash(change.Path);
+            own.Remove(change); theirs.Remove(change);
+            if (IsOwn(change, now)) { own[change] = at; continue; }
+            CodeFile? file = null;
+            try { if (now != None) file = scope.Read(change.Path); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { }
+            theirs[change] = new(at, now, file?.Content, file?.Bom == true);
+        }
+        return new Step(this);
+    }
+
+    sealed class Step(CodeOwnVersions versions) : IDisposable { public void Dispose() => versions.Done(); }
+
+    void Done()
+    {
+        foreach (var change in Open())
+        {
+            var at = At(change.Path);
+            if (theirs.TryGetValue(change, out var known)) { if (known.At != at) theirs[change] = known with { At = at, Now = Hash(change.Path) }; continue; }
+            if (own.TryGetValue(change, out var mine) && mine == at) continue;
+            var now = Hash(change.Path);
+            change.Own = now == (change.AfterMissing ? None : change.AfterHash) ? null : now;
+            own[change] = at;
+        }
+    }
+
+    /// <summary>The change an edit of a file belongs to. <paramref name="found"/> is the file as the edit finds it, null without one.
+    /// When that is a version of the user's, a new change begins there and the one before it counts as kept.</summary>
+    public CodeFileEdit Edit(CodeTurn turn, string path, CodeFile? found)
+    {
+        var now = found?.Sha256 ?? None; var change = Current(session, path);
+        var edit = new CodeFileEdit(session, turn, path, change, () => Hash(path) == now);
+        if (change != null && IsOwn(change, now)) { own.Remove(change); edit.GoOn(); return edit; }
+        // A helper's first edit of a file may go on with the change the session it works for has.
+        var before = change ?? (session.HelperParent is { } parent ? Current(parent, path) : null);
+        // A command of Mason's may have changed the user's version since.
+        if (before != null && theirs.TryGetValue(before, out var user) && user.Now == now && user.Text != null) edit.Begin(user.Text, user.Bom);
+        else edit.Begin(found?.Content, found?.Bom == true);
+        edit.Change.GoesOn = change == null && before != null && IsOwn(before, now);
+        return edit;
+    }
+
+    /// <summary>Takes over a change a helper made.</summary>
+    public void Join(CodeChange change)
+    {
+        var mine = Current(session, change.Path);
+        if (mine != null && change.GoesOn)
+        {
+            (mine.After, mine.AfterHash, mine.AfterMissing, mine.Own, mine.Decision) = (change.After, change.AfterHash, change.AfterMissing, change.Own, null);
+            return;
+        }
+        if (mine != null) CodeFileEdit.Close(mine);
+        session.Changes.Add(change);
+    }
+
+    /// <summary>The changes still open; for a helper, those of the session it works for as well.</summary>
+    CodeChange[] Open() => session.Changes.Concat(session.HelperParent?.Changes ?? []).Where(c => !c.Restored).ToArray();
+
+    // These two only look, at every changed file around every step, so they do without the check of each folder on the way.
+    (DateTime, long) At(string path)
+    {
+        try { var info = new FileInfo(Path.Combine(scope.Root, path)); return info.Exists ? (info.LastWriteTimeUtc, info.Length) : (default, -1); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return (default, -2); }
+    }
+
+    string Hash(string path)
+    {
+        var full = Path.Combine(scope.Root, path);
+        return File.Exists(full) ? CodeSnapshots.CurrentHash(full) is { Length: > 0 } hash ? hash : Unreadable : None;
+    }
+}
+
+/// <summary>One edit of a file: the change it belongs to, what the request notes about it, and the way back when the file
+/// could not be written.</summary>
+sealed class CodeFileEdit(CodeSession session, CodeTurn turn, string path, CodeChange? earlier, Func<bool> untouched)
+{
+    readonly TurnEdit? noted = turn.Edits.FirstOrDefault(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+    readonly (string, string, bool, string?, string?) was = earlier == null ? default : (earlier.After, earlier.AfterHash, earlier.AfterMissing, earlier.Own, earlier.Decision);
+    bool writing;
+    public CodeChange Change { get; private set; } = null!;
+
+    // A kept file Mason changes again is undecided again.
+    internal void GoOn() { Change = earlier!; Change.Decision = null; Change.Own = null; }
+
+    internal void Begin(string? before, bool bom)
+    {
+        if (earlier != null) Close(earlier);
+        session.Changes.Add(Change = new() { Path = path, Before = before, BeforeBom = bom });
+    }
+
+    internal static void Close(CodeChange change) { change.Restored = true; change.Decision = CodeChangeDecisions.Kept; }
+
+    /// <summary>Notes the edit right before the file is written, or removed (null), so that it is known if Mason is stopped then.</summary>
+    public void Writing(CodeFile? original, string? text)
+    {
+        writing = true;
+        CodeRewind.Record(turn, path, original, text);
+        Change.After = text ?? "";
+    }
+
+    /// <summary>The file is written as <paramref name="file"/>, or removed (null).</summary>
+    public void Written(CodeFile? file) => (Change.After, Change.AfterHash, Change.AfterMissing) = (file?.Content ?? "", file?.Sha256 ?? "", file == null);
+
+    /// <summary>The edit failed. While the file is as it was, nothing says that it changed. One that was written all the same,
+    /// or in part, keeps its entries, so that Undo knows about it.</summary>
+    public void TakeBack()
+    {
+        if (writing && !untouched()) return;
+        if (earlier != Change) session.Changes.Remove(Change);
+        if (earlier != null) { earlier.Restored = false; (earlier.After, earlier.AfterHash, earlier.AfterMissing, earlier.Own, earlier.Decision) = was; }
+        turn.Edits.RemoveAll(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+        if (noted != null) turn.Edits.Add(noted);
+    }
+}

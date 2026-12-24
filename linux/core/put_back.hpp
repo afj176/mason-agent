@@ -25,6 +25,9 @@ struct Step {
 };
 /// The steps that undo a request's changes, or make them again.
 std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const BlobStore& blobs, bool redo = false);
+/// The files this request left that Mason could not read (Turn::unread), as steps that write nothing: one that is what it
+/// was needs no word, and any other counts as changed since.
+std::vector<Step> unread(const Turn& turn, const BlobStore& blobs);
 
 using Reasons = std::vector<std::pair<std::string, std::string>>;  ///< A path, and why in words.
 struct Moved {

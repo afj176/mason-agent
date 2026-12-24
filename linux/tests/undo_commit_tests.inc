@@ -41,13 +41,14 @@ struct Repository {
         }
         return all;
     }
-    /// One request through the agent: these calls, then an answer. `last` runs just before the answer.
-    void ask(std::vector<ModelReply> steps, const std::function<void()>& last = nullptr) {
+    /// One request through the agent: these calls, then an answer. `meanwhile` runs just before reply number `at`, or
+    /// before the answer.
+    void ask(std::vector<ModelReply> steps, const std::function<void()>& meanwhile = nullptr, size_t at = 0) {
         const size_t first = session.activities.size(), count = steps.size() + 1;
         ScriptedModel model;
         model.replies.assign(steps.begin(), steps.end());
         model.replies.push_back(say("The files are ready now."));
-        model.on_request = [&](size_t number) { if (number == count && last) last(); };
+        model.on_request = [&](size_t number) { if (number == (at == 0 ? count : at) && meanwhile) meanwhile(); };
         Agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { if (event.kind == AgentEvent::Kind::Status) said = event.text; }).run(session, "Do the work");
         expect(session.state == "Completed", "the scripted run ended as written: " + session.state + " · " + session.detail);
         for (size_t i = first; i < session.activities.size(); i++) {
@@ -137,6 +138,138 @@ static void test_undo_and_ignored_files() {
     large.ask({line("echo small > video.bin")});
     Agent::undo_latest(large.session, large.store);
     expect(large.changed().empty() && large.read("video.bin") == "small\n", "a file that was too large to keep is neither listed nor deleted: " + join(large.changed(), ", "));
+}
+
+/// What the run itself hides was known before it, so what became of it is listed and put back.
+static void test_undo_of_newly_ignored_files() {
+    const std::vector<std::string> wanted = {".gitignore", "dist/changed.js", "dist/deleted.js"};
+    const auto built = [](Repository& project) {
+        for (const auto& [path, text] : std::map<std::string, std::string>{{"dist/deleted.js", "deleted\n"}, {"dist/changed.js", "one\n"}, {"dist/same.js", "same\n"}}) project.write(path, text);
+    };
+    for (const bool git : {false, true}) {
+        const std::string where = git ? " in a repository" : "";
+        const auto start = [&](Repository& project) {
+            project.write("app.c", "one\n");
+            if (git) project.commit("start");
+            built(project);
+        };
+        Repository once(git), apart(git), edited(git), helped(git), made(git), user(git);
+        start(once);
+        there_and_back("a folder the run hides" + where, once, wanted, {line("echo dist/ > .gitignore; rm dist/deleted.js; echo two > dist/changed.js")});
+        start(apart);
+        there_and_back("a folder hidden by one command and changed by the next ones" + where, apart, wanted, {line("echo dist/ > .gitignore"), line("rm dist/deleted.js"), line("echo two > dist/changed.js")});
+        start(edited);
+        there_and_back("a folder hidden by an edit and changed by a command" + where, edited, wanted, {call("write_file", {{"path", ".gitignore"}, {"content", "dist/\n"}}), line("rm dist/deleted.js; echo two > dist/changed.js")});
+        start(helped);
+        there_and_back("a folder hidden by the run and changed by its helper" + where, helped, wanted,
+                       {line("echo dist/ > .gitignore"), call("delegate_task", {{"task", "Build it again"}, {"files", {"dist/changed.js"}}}), line("rm dist/deleted.js; echo two > dist/changed.js"), say("Built again.")});
+        start(made);
+        made.ask({line("echo dist/ > .gitignore; echo new > dist/new.js; echo two > dist/changed.js")});
+        expect(made.changed() == std::vector<std::string>{".gitignore", "dist/changed.js"}, "a file made in the folder the run hides is not listed" + where + ": " + join(made.changed(), ", "));
+        Agent::undo_latest(made.session, made.store);
+        expect(made.read("dist/new.js") == "new\n" && made.read("dist/changed.js") == "one\n" && made.read(".gitignore") == "<none>", "and stays" + where);
+        start(user);
+        user.ask({line("echo dist/ > .gitignore"), line("echo two > app.c")}, [&] { user.write("dist/changed.js", "my own edit\n"); }, 2);
+        expect(user.changed() == std::vector<std::string>{".gitignore", "app.c"}, "what the user changes there between two commands is not the run's" + where + ": " + join(user.changed(), ", "));
+        Agent::undo_latest(user.session, user.store);
+        expect(user.read("dist/changed.js") == "my own edit\n" && user.read("app.c") == "one\n", "and stays theirs" + where);
+
+        // The list after the run is cut off at the file limit before it reaches the files that were known.
+        Repository many(git);
+        start(many);
+        std::vector<std::string> all = {"dist/changed.js", "dist/deleted.js"};
+        for (size_t i = 0; i < snapshot::kMaxFiles; i++) all.push_back("a" + std::to_string(10000 + i));
+        there_and_back("more files than a list holds" + where, many, all, {line("i=10000; while [ $i -lt " + std::to_string(10000 + snapshot::kMaxFiles) + " ]; do echo x > a$i; i=$((i+1)); done; rm dist/deleted.js; echo two > dist/changed.js")});
+    }
+    Repository tracked, taken;
+    for (Repository* project : {&tracked, &taken}) {
+        built(*project);
+        project->commit("start");
+    }
+    there_and_back("a tracked folder the run deletes and hides", tracked, {".gitignore", "dist/changed.js", "dist/deleted.js", "dist/same.js"}, {line("rm -r dist; echo dist/ > .gitignore")});
+    there_and_back("a folder the run takes out of Git", taken, wanted, {line("git rm -r -q --cached dist && echo dist/ > .gitignore && git add .gitignore && git commit -q -m 'without dist'"), line("rm dist/deleted.js; echo two > dist/changed.js")});
+}
+
+/// A file Mason can't read any more can't be put back safely: it stays, and Undo names it unless it is what it was.
+static void test_undo_of_unreadable_files() {
+    const auto reload = [](Repository& project) {
+        SessionStore::flush();
+        project.session = session_from_json(json::parse(to_json(project.session).dump()));
+    };
+    const std::string grow = "head -c " + std::to_string(snapshot::kMaxFileBytes + 1) + " /dev/zero > ";
+    for (const bool git : {false, true}) {
+        const std::string where = git ? " in a repository" : "";
+        // Too large now. In a repository one of the two is in the last commit as it is.
+        Repository grown(git), shrunk(git);
+        for (Repository* project : {&grown, &shrunk}) {
+            project->write("a.txt", "one\n");
+            project->write("old.log", "old\n");
+            if (git) project->commit("start");
+            project->write("app.log", "small\n");
+        }
+        const std::vector<std::string> logs = {"app.log", "old.log"};
+        grown.ask({line("echo two > a.txt; " + grow + "app.log; " + grow + "old.log")});
+        expect(grown.changed() == std::vector<std::string>{"a.txt"}, "a file that grew too large is not listed" + where + ": " + join(grown.changed(), ", "));
+        reload(grown);
+        keep::Outcome undone = keep::undo_all(grown.session, grown.box.home);
+        expect(undone.done == std::vector<std::string>{"a.txt"} && undone.conflicts == logs, "undoing every file names it" + where + ": " + undone.message);
+        grown.write("a.txt", "two\n");
+        undone = keep::rewind(grown.session, grown.box.home, 0, keep::Rewind::Files);
+        expect(undone.message == "Put back 1 file. app.log, old.log changed after Mason edited them, so they were left alone." && fs::file_size(grown.box.project / "app.log") == snapshot::kMaxFileBytes + 1, "and so does Rewind" + where + ": " + undone.message);
+        there_and_back("a file that was too large for a while" + where, shrunk, logs, {line(grow + "app.log; " + grow + "old.log"), line("echo new > app.log; rm old.log")});
+
+        // Nothing but such a file: there is no list, and /undo still says so.
+        Repository only(git);
+        only.write("app.log", "small\n");
+        only.ask({line(grow + "app.log")});
+        const std::optional<UndoResult> said = Agent::undo_latest(only.session, only.store);
+        expect(only.changed().empty() && said && said->restored.empty() && said->skipped == std::vector<std::string>{"app.log"} && !Agent::undo_latest(only.session, only.store, true), "a run that left nothing else" + where);
+
+        // Moved, with a link left behind: what the link leads to is not deleted for good.
+        for (const bool apart : {false, true}) {
+            Repository moved(git);
+            moved.write("a.txt", "one\n");
+            moved.write("b.txt", "bee\n");
+            moved.write("dist/a.js", "a\n");
+            moved.write("dist/deep/b.js", "b\n");
+            if (git) moved.commit("start");
+            const std::string move = "mv dist real; mv b.txt c.txt; echo two > a.txt", link = "ln -s real dist; ln -s c.txt b.txt";
+            moved.ask(apart ? std::vector<ModelReply>{line(move), line(link)} : std::vector<ModelReply>{line(move + "; " + link)});
+            reload(moved);
+            undone = keep::undo_run(moved.session, moved.box.home, moved.session.turns.back().id);
+            expect(undone.ok() && moved.read("a.txt") == "one\n" && moved.read("b.txt") == "bee\n" && moved.read("dist/a.js") == "a\n" && moved.read("dist/deep/b.js") == "b\n" && moved.read("c.txt") == "<none>",
+                   std::string("a folder and a file moved behind links") + (apart ? " by the next command" : "") + where + ": " + undone.message + " " + join(moved.changed(), ", "));
+        }
+
+        // No access. The administrator can read everything, so there is nothing to see then.
+        if (::geteuid() == 0) continue;
+        for (const bool open_again : {false, true}) {
+            Repository locked(git);
+            locked.write("a.txt", "one\n");
+            if (git) locked.commit("start");
+            // Size and time say that the second one is what it was; the first was written too lately to go by them.
+            for (const char* name : {"locked.txt", "older.txt"}) locked.write(name, "mine\n");
+            locked.run("touch -d '1 hour' locked.txt; touch -d '1 hour ago' older.txt");
+            locked.write("closed/b.txt", "mine too\n");
+            locked.ask({line("echo two > a.txt; chmod 000 locked.txt older.txt closed")});
+            expect(locked.changed() == std::vector<std::string>{"a.txt"}, "files without access are not listed" + where + ": " + join(locked.changed(), ", "));
+            const auto unlock = [&] { locked.run("chmod 644 locked.txt older.txt; chmod 755 closed"); };
+            if (open_again) unlock();
+            undone = keep::undo_run(locked.session, locked.box.home, locked.session.turns.back().id);
+            if (!open_again) unlock();
+            expect(undone.message == (open_again ? "Undid the run: put back 1 file." : "Undid the run: put back 1 file. b.txt, locked.txt changed after Mason edited them, so they were left alone."),
+                   std::string(open_again ? "files that were only locked need no word" : "files that are still locked are named") + where + ": " + undone.message);
+            expect(locked.read("locked.txt") == "mine\n" && locked.read("older.txt") == "mine\n" && locked.read("closed/b.txt") == "mine too\n", "and nothing is written to them" + where);
+        }
+    }
+    // Mason keeps no versions of links, so it writes no file in the place of one.
+    Repository link;
+    link.write("a.txt", "one\n");
+    link.run("ln -s a.txt link");
+    link.commit("start");
+    link.ask({line("rm link; echo two > a.txt")});
+    Agent::undo_latest(link.session, link.store);
+    expect(link.changed() == std::vector<std::string>{"a.txt"} && link.read("a.txt") == "one\n" && link.read("link") == "<none>", "a link the run deleted does not come back as a file: " + join(link.changed(), ", "));
 }
 
 /// A project with three files in its first commit.
@@ -238,7 +371,7 @@ static void test_commit_after_own_commits() {
         project.write("b.txt", "bee\n");
         project.commit("start");
     };
-    Repository all, rest, user, other, none, ignored, merging, gone;
+    Repository all, rest, user, other, none, ignored, hides, merging, gone;
     start(all);
     all.ask({call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", "one"}, {"new_text", "two"}}), line("echo boo > b.txt"), line("git commit -q -a -m 'by the model'")});
     expect(all.commits() == "by the model | start" && all.run("git show HEAD:a.txt") == "two" && all.run("git status --porcelain").empty() && all.said.find("ommit") == std::string::npos,
@@ -266,6 +399,11 @@ static void test_commit_after_own_commits() {
     ignored.commit("ignore");
     ignored.ask({call("write_file", {{"path", "secret.txt"}, {"content", "one\n"}})});
     expect(ignored.commits() == "ignore | start" && ignored.said.find("ommit") == std::string::npos, "a file Git ignores needs no commit and gives no error: " + ignored.said);
+    start(hides);
+    hides.write("dist/a.js", "one\n");
+    hides.write("dist/b.js", "one\n");
+    hides.ask({line("echo dist/ > .gitignore; echo two > dist/a.js; rm dist/b.js")});
+    expect(hides.said == "Committed 1 file." && hides.run("git show --name-only --format= HEAD") == ".gitignore" && hides.changed().size() == 3, "what the run hides from Git stays out of the commit: " + hides.said);
     start(merging);
     merging.run("git switch -q -c other && echo other > other.txt && git add -A && git commit -q -m other && git switch -q main && echo sea > c.txt && git add -A && git commit -q -m main");
     merging.ask({line("git merge -q --no-commit other; echo made > made.txt")});

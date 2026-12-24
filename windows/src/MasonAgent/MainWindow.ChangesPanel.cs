@@ -305,7 +305,7 @@ public sealed partial class MainWindow
             var wanted = new List<KeptRow>(); var numbers = new List<(int? Before, int? After)>();
             void Add(string key, string look, Func<FrameworkElement> build, int? before = null, int? after = null) { wanted.Add(new(change.Path + "\n" + key, look, build)); numbers.Add((before, after)); }
             void AddPart(CodeHunk part, bool canUndo) => Add("part " + part.Index, part.Title + canUndo, () => HunkHeader(change, part, canUndo));
-            if (!open) Add("back", "", () => new TextBlock { Text = "This file is back as it was before this session.", Style = Token("MasonBodySecondary"), Margin = new Thickness(14, 8, 14, 8) });
+            if (!open) Add("back", "", () => new TextBlock { Text = "This file is back as you last had it.", Style = Token("MasonBodySecondary"), Margin = new Thickness(14, 8, 14, 8) });
             var rows = open ? CodeProtocol.Diff(change.Before, change.After).ToList() : [];
             var hunks = open ? CodeChangeDecisions.Hunks(change) : [];
             bool split = hunks.Count > 1;

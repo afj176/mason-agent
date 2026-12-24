@@ -583,11 +583,11 @@ internal sealed partial class Interactive
                 string counts = "";
                 try
                 {
-                    var rows = CodeProtocol.Diff(edit.Before, scope.Read(edit.Path).Content).ToList();
+                    var rows = CodeProtocol.Diff(edit.Before, edit.AfterHash.Length == 0 ? "" : scope.Read(edit.Path).Content).ToList();
                     counts = Term.Paint(Term.Green, "+" + rows.Count(r => r.Kind == '+')) + " " + Term.Paint(Term.Red, "−" + rows.Count(r => r.Kind == '-'));
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { counts = Term.Paint(Term.Dim, "removed or unreadable"); }
-                Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : "M")} {edit.Path}  {counts}");
+                Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : edit.AfterHash.Length == 0 ? "D" : "M")} {edit.Path}  {counts}");
             }
         }
         // design-tools.md §5: each frame the run drew, with its picture saved, since a terminal can't show it.
@@ -958,7 +958,7 @@ internal sealed partial class Interactive
             ("/changes commit on|off", "Also commit after each run"),
             ("/timelimit [MINUTES|off]", "Pause a request after this long (no limit by default; waiting for you never counts)"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
-            ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
+            ("/undo FILE [part N]", "Put one file back as you last had it, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/rewind [N] [files|conversation]", "Go back to before one of your messages (Esc Esc on an empty prompt)"),
             ("/compact", "Summarize a long conversation to free context"),

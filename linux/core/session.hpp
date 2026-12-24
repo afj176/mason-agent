@@ -161,6 +161,10 @@ struct Turn {
     /// Messages the user sent to steer this request while it ran, in order (docs/design/agent-loop.md §7).
     std::vector<std::string> steering;
     std::vector<FileChange> changes;
+    /// Files whose content could not be read any more after a command (too large, a link, no access), each with what it
+    /// was before. They are in no list; Undo compares them with the folder and names the ones that differ
+    /// (docs/design/review-fixes.md §2).
+    std::vector<FileChange> unread = {};
     bool undone = false;
     size_t first_activity = 0;
     /// Where this request's messages begin in the conversation (turn_places.hpp); nothing in sessions saved before it was
@@ -183,6 +187,11 @@ struct Turn {
     /// The generation speed of this request's last reply, when its server reported one; it goes on the model's record
     /// when the request ends and is not kept with the session.
     double tokens_per_second = 0;
+
+    /// Whether an undo has something to put back or to name.
+    bool touched_files() const { return !changes.empty() || !unread.empty(); }
+    /// Adds a file to `unread`. The first version it had in this request stays.
+    void add_unread(const FileChange& file);
 };
 
 /// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's

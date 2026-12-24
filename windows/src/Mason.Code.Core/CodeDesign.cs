@@ -556,11 +556,15 @@ public static partial class CodeDesign
         int at = turn.Edits.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
         if (at < 0) turn.Edits.Add(new(path, before, before != null && before.StartsWith('﻿'), afterHash));
         else turn.Edits[at] = turn.Edits[at] with { AfterHash = afterHash };
-        var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
+        var change = session.Changes.LastOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
+        // A file the user edited outside Mason since begins a change of its own (docs/design/review-fixes.md §2).
+        if (change != null && !CodeOwnVersions.Same(change, before)) { CodeFileEdit.Close(change); change = null; }
         if (change == null) { change = new() { Path = path, Before = before }; session.Changes.Add(change); }
         else change.Decision = null;
         change.After = after ?? ""; change.AfterMissing = after == null;
         change.AfterHash = after == null ? "" : CodeProtocol.Hash(Encoding.UTF8.GetBytes(after));
+        // This edit is the user's: what Mason changes after it is a change of its own too.
+        change.Own = "";
         try
         {
             var bytes = File.Exists(Path.Combine(session.Workspace, path)) ? File.ReadAllBytes(Path.Combine(session.Workspace, path)) : null;

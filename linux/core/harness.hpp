@@ -26,10 +26,13 @@ struct Entry {
     /// False when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
     bool settled = true;
-    /// In a repository: a file HEAD has that is deleted, and Git's name for HEAD's version of this file (empty when HEAD
-    /// does not have it).
+    /// There is no file: HEAD has it and it is deleted, or the run knew it before the ignore rules hid it.
     bool missing = false;
+    /// In a repository, Git's name for HEAD's version of this file; empty when HEAD does not have it.
     std::string base = "";
+    /// What is there now can't be read: it is too large, a link, or Mason has no access. `data` is what the file was when
+    /// the run could last read it, or null when only HEAD's version is known.
+    bool unread = false;
 };
 
 /// Paths, where one that ends in "/" is a folder and stands for all it holds.
@@ -60,6 +63,8 @@ struct Change {
     /// What the file was before can't be read any more: Git no longer has that version, or only a filter program could
     /// make the file from it.
     bool lost = false;
+    /// What the file is now can't be read; `after` is null.
+    bool unread = false;
 };
 
 constexpr uintmax_t kMaxFileBytes = 8 * 1024 * 1024;
@@ -69,13 +74,18 @@ constexpr size_t kMaxFiles = 5000;
 /// Reads the project. In a Git repository only the files that differ from HEAD are read (git status), so there is no
 /// walk of the whole tree; elsewhere every file is listed. A file whose size and modification time match `previous` is
 /// taken from there instead of being read again. `complete` is set to false when a limit left some files out; those
-/// are not tracked.
+/// are not tracked. `previous` is this run's last capture: what it held stays known when the ignore rules or the file
+/// limit leave it out now (docs/design/review-fixes.md §2).
 Map capture(const Workspace& workspace, const Map& previous = {}, bool* complete = nullptr);
+/// What the folder has at a path, taken over from `known` when it is that version. Nothing when Mason can't say: no
+/// access, a link on the way, or over the limits. `total` counts the bytes held.
+std::optional<Entry> look(const Workspace& workspace, const std::string& path, const Entry* known, uintmax_t& total);
 /// What differs between two captures of a project, in path order (docs/design/review-fixes.md §2 and §3). `after` was
-/// taken just now, so a file it leaves out is as the folder has it. A file one of them can't speak for counts as
-/// unchanged, and one that was committed meanwhile is compared with the version in the earlier capture's own commit.
-/// Without `workspace` the two lists alone are compared.
-std::vector<Change> changes(const Map& before, const Map& after, const Workspace* workspace = nullptr);
+/// taken just now, so a file it leaves out is as the folder has it. A file `before` can't speak for counts as unchanged,
+/// and one that was committed meanwhile is compared with the version in the earlier capture's own commit. Without
+/// `workspace` the two lists alone are compared. `looked_at` gets the files `after` does not tell enough of, though they
+/// were known before: with them in `after`, the run's next command knows them too.
+std::vector<Change> changes(const Map& before, const Map& after, const Workspace* workspace = nullptr, std::map<std::string, Entry>* looked_at = nullptr);
 /// When the file system says a file was created; nothing when it does not say.
 std::optional<Time> created_at(const fs::path& file);
 

@@ -83,29 +83,33 @@ public sealed partial class CodeEngine
         string? firstWritten = null; bool firstCreated = false;
         foreach (var (path, before, after) in planned)
         {
-            var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
-            if (change == null) { change = new() { Path = path, Before = before?.Content, BeforeBom = before?.Bom == true }; session.Changes.Add(change); }
-            else change.Decision = null; // a kept file Mason changes again is undecided again
-            if (after == null)
+            var edit = OwnVersions(session, scope).Edit(turn, path, before);
+            void Journal(CodeFile? original, string? written) { edit.Writing(original, written); store.Save(session); }
+            CodeFile edited;
+            try
             {
-                // Deleted: only the bytes the model saw are removed. The request's snapshots and this change bring it back.
-                var full = scope.Resolve(path);
-                using (var held = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+                if (after == null)
                 {
-                    var bytes = new byte[held.Length]; held.ReadExactly(bytes);
-                    if (CodeProtocol.Hash(bytes) != before!.Sha256) throw new CodeStaleEditException(CodeEdits.ChangedWhileWaiting(path, null, null));
+                    // Deleted: only the bytes the model saw are removed. The request's snapshots and this change bring it back.
+                    var full = scope.Resolve(path);
+                    using (var held = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        var bytes = new byte[held.Length]; held.ReadExactly(bytes);
+                        if (CodeProtocol.Hash(bytes) != before!.Sha256) throw new CodeStaleEditException(CodeEdits.ChangedWhileWaiting(path, null, null));
+                    }
+                    Journal(before, null);
+                    File.Delete(full);
+                    edit.Written(null);
+                    session.Seen.Remove(path);
+                    store.Save(session);
+                    report.Add("Deleted " + path);
+                    continue;
                 }
-                File.Delete(full);
-                change.After = ""; change.AfterHash = ""; change.AfterMissing = true;
-                session.Seen.Remove(path);
-                store.Save(session);
-                report.Add("Deleted " + path);
-                continue;
+                edited = before != null ? scope.ApplyEdits(path, before.Sha256, [new CodeReplacement(before.Content, after)], (_, _) => { }, Journal)
+                    : scope.Create(path, after, () => Journal(null, after));
+                edit.Written(edited);
             }
-            void Journal(CodeFile? original, string written) { CodeRewind.Record(turn, path, original, written); change.After = written; store.Save(session); }
-            var edited = before != null ? scope.ApplyEdits(path, before.Sha256, [new CodeReplacement(before.Content, after)], (_, _) => { }, Journal)
-                : scope.Create(path, after, () => Journal(null, after));
-            change.After = edited.Content; change.AfterHash = edited.Sha256; change.AfterMissing = false;
+            catch { edit.TakeBack(); throw; }
             if (CodeDesign.InDesign(edited.Path)) { DesignWritten(session, scope, edited.Path, edited.Content); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }
             session.Seen[edited.Path] = edited.Content;
             firstWritten ??= edited.Path; if (firstWritten == edited.Path) firstCreated = before == null;

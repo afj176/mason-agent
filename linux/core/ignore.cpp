@@ -133,6 +133,11 @@ const std::vector<IgnoreRules::Rule>& IgnoreRules::rules_in(const std::string& f
     return folders_.emplace(folder, std::move(rules)).first->second;
 }
 
+bool IgnoreRules::holds_rules(const std::string& path) {
+    const std::string name = path.substr(path.rfind('/') + 1);
+    return name == ".gitignore" || name == ".masonignore";
+}
+
 bool IgnoreRules::ignored_here(const std::string& relative, bool directory) const {
     std::optional<bool> decided;
     for (const Rule& rule : global_) {

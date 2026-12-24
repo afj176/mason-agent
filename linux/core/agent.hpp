@@ -486,6 +486,9 @@ private:
     /// Right before an approved edit is written: each file must still be the one its card was made from (nothing: no
     /// such file). Otherwise it throws, so nothing is written, and the model has seen the current text from then on.
     void still_as_shown(const Workspace& workspace, const std::vector<std::pair<std::string, std::optional<std::string>>>& files);
+    /// Called before an edit is written. One that changes the ignore rules may hide files the run's next command changes,
+    /// so what is there is noted first (docs/design/review-fixes.md §2).
+    void before_edit(const Workspace& workspace, const std::string& path);
     /// Set by perform when the latest call was refused (by the policy or the access level), so the batch stops there.
     bool last_refused_ = false;
     /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow

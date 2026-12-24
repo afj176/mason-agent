@@ -203,16 +203,13 @@ public sealed partial class CodeEngine
             helper.Follow(child);
             helper.Report = CodeHelpers.Report(child);
             // What the helper changed is the parent's change too: its diff, undo and ledger include it.
-            foreach (var change in child.Changes.Where(c => c.AfterHash.Length > 0))
-            {
-                var mine = session.Changes.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
-                if (mine == null) session.Changes.Add(change);
-                else { mine.After = change.After; mine.AfterHash = change.AfterHash; }
-            }
+            foreach (var change in child.Changes.Where(c => c.AfterHash.Length > 0 || c.AfterMissing)) OwnVersions(session, scope).Join(change);
             foreach (var edit in child.Turns.Where(t => t.Role == "user").SelectMany(t => t.Edits))
             {
                 int i = parentTurn.Edits.FindIndex(e => e.Path.Equals(edit.Path, StringComparison.OrdinalIgnoreCase));
-                if (i < 0) parentTurn.Edits.Add(edit); else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
+                if (i < 0) parentTurn.Edits.Add(edit);
+                else if (edit.AfterHash.Length == 0 && parentTurn.Edits[i].Before == null) parentTurn.Edits.RemoveAt(i);
+                else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
             }
             foreach (var entry in child.Caught) session.Caught.Add(entry with { ActivityId = activity.Id, Detail = "Helper: " + entry.Detail });
             store.Save(session); Changed();

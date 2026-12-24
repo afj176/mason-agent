@@ -47,6 +47,7 @@ public static class CodeRewind
             ?CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotAfter!.Value,turn.SnapshotBefore!.Value)
             :CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotBefore!.Value,turn.SnapshotAfter!.Value);
         if(undo)MarkUndone(session,[turn]);else{turn.Undone=false;turn.UndoNumber=null;}
+        CodeTurnRewind.Follow(session,result,redo:!undo);
         string summary=$"{(undo?"Undid":"Redid")} “{(turn.Text.Length>60?turn.Text[..60]+"…":turn.Text)}”: {result.Restored} restored, {result.Created} recreated, {result.Deleted} removed"+(result.Conflicts.Length>0?$", {result.Conflicts.Length} left as they are because they changed since":"")+
             (result.NotPutBack.Length>0?$", {result.NotPutBack.Length} could not be put back: {result.NotPutBackWords}":"")+".";
         session.Messages.Add(new("user",summary+" Re-read affected files before relying on earlier observations."+(result.Conflicts.Length>0?" Unchanged because of later edits: "+string.Join(", ",result.Conflicts.Take(20)):"")));
@@ -57,14 +58,17 @@ public static class CodeRewind
     }
 
     public static CodeTurn? Latest(CodeSession session)=>session.Turns.LastOrDefault(t=>t.Edits.Count>0 && !t.Rewound);
-    internal static void Record(CodeTurn turn,string path,CodeFile? before,string after)
+    /// <summary>Notes what an edit tool does to a file in this request. Without a text the file is removed.</summary>
+    internal static void Record(CodeTurn turn,string path,CodeFile? before,string? after)
     {
         var i=turn.Edits.FindIndex(e=>e.Path.Equals(path,StringComparison.OrdinalIgnoreCase));
-        var hash=CodeProtocol.Hash(CodeWorkspace.Bytes(after,before?.Bom==true));
+        var hash=after==null?"":CodeProtocol.Hash(CodeWorkspace.Bytes(after,before?.Bom==true));
         if(i<0)turn.Edits.Add(new(path,before?.Content,before?.Bom==true,hash));
+        // A file this request made and removed again is no edit.
+        else if(after==null && turn.Edits[i].Before==null)turn.Edits.RemoveAt(i);
         else{
             var previous=turn.Edits[i];
-            turn.Edits[i]=previous with{AfterHash=hash,ExternalChange=previous.ExternalChange || previous.AfterHash!=before?.Sha256};
+            turn.Edits[i]=previous with{AfterHash=hash,ExternalChange=previous.ExternalChange || previous.AfterHash!=(before?.Sha256??"")};
         }
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]

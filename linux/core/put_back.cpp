@@ -28,6 +28,23 @@ bool clear_empty(const fs::path& folder) {
     return fs::remove(folder, failure) && !failure;
 }
 
+/// Whether a link is on the way to a file, or in its place.
+bool behind_link(const Workspace& workspace, const std::string& path) {
+    fs::path at = workspace.root();
+    for (const std::string& part : split(path, '/', false)) {
+        std::error_code failure;
+        if (fs::is_symlink(fs::symlink_status(at /= part, failure))) return true;
+    }
+    return false;
+}
+
+/// A file's content now, or nothing when there is no file. Throws when it can't be read.
+std::optional<std::string> content(const Workspace& workspace, const std::string& path) {
+    std::error_code failure;
+    if (fs::is_directory(workspace.resolve(path), failure)) return std::nullopt;
+    return workspace.data(path);
+}
+
 }  // namespace
 
 std::optional<std::string> before(const FileChange& change, const BlobStore& blobs, bool& readable) { return version(change.before, change.before_blob, blobs, readable); }
@@ -55,6 +72,21 @@ std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const Blob
         if (!redo || change.lost()) step.why = why_not(workspace, turn, change);
         found.push_back(std::move(step));
     }
+    if (!redo) {
+        for (Step& step : unread(turn, blobs)) found.push_back(std::move(step));
+    }
+    return found;
+}
+
+std::vector<Step> unread(const Turn& turn, const BlobStore& blobs) {
+    std::vector<Step> found;
+    for (const FileChange& file : turn.unread) {
+        // A later step of the request changed it again: that record puts it back.
+        if (std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; })) continue;
+        Step step{file.path};
+        step.from = step.to = before(file, blobs, step.readable);
+        found.push_back(std::move(step));
+    }
     return found;
 }
 
@@ -62,7 +94,8 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
     enum class End { Same, Done, Conflict, Kept };
     std::vector<End> ends(steps.size(), End::Same);
     std::vector<std::string> why(steps.size());
-    std::vector<size_t> writes;
+    std::vector<bool> there(steps.size());
+    std::vector<size_t> removals, writes;
     const auto act = [&](size_t at, const std::function<void(const fs::path&)>& change) {
         try {
             change(workspace.resolve(steps[at].path));
@@ -73,16 +106,24 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
             why[at] = fs::is_directory(fs::path(workspace.root()) / steps[at].path, ignored) ? "a folder is in its place" : "it could not be written";
         }
     };
+    const auto write = [&](size_t at) {
+        act(at, [&](const fs::path& file) {
+            std::error_code ignored;
+            if (fs::is_directory(file, ignored) && !clear_empty(file)) throw Error("not empty");
+            workspace.write_data(steps[at].path, *steps[at].to);
+        });
+    };
+    // Every file is looked at before the first one goes: one may be read through a link to another.
     for (size_t i = 0; i < steps.size(); i++) {
         const Step& step = steps[i];
         std::optional<std::string> current;
         try {
-            std::error_code ignored;
-            if (!fs::is_directory(workspace.resolve(step.path), ignored)) current = workspace.data(step.path);
+            current = content(workspace, step.path);
         } catch (const std::exception&) {
             ends[i] = End::Conflict;
             continue;
         }
+        there[i] = current.has_value();
         if (!step.why.empty()) {
             if (step.to && current == step.to) continue;
             ends[i] = End::Kept;
@@ -91,18 +132,24 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
             ends[i] = End::Conflict;
         } else if (current == step.to) {
             continue;
-        } else if (step.to) {
-            writes.push_back(i);
         } else {
-            act(i, [](const fs::path& file) { fs::remove(file); });
+            (step.to ? writes : removals).push_back(i);
         }
     }
-    for (const size_t i : writes) {
-        act(i, [&](const fs::path& file) {
-            std::error_code ignored;
-            if (fs::is_directory(file, ignored) && !clear_empty(file)) throw Error("not empty");
-            workspace.write_data(steps[i].path, *steps[i].to);
-        });
+    for (const size_t i : removals) act(i, [](const fs::path& file) { fs::remove(file); });
+    for (const size_t i : writes) write(i);
+    // A run may move a file and leave a link to it. What went or was written just now is then what the first path leads
+    // to, so that one is looked at again: when its content went with it, it gets it back.
+    for (size_t i = 0; i < steps.size(); i++) {
+        if (!there[i] || !steps[i].to || !steps[i].readable || ends[i] == End::Kept || !behind_link(workspace, steps[i].path)) continue;
+        try {
+            const std::optional<std::string> now = content(workspace, steps[i].path);
+            if (!now) write(i);
+            else if (now != steps[i].to) ends[i] = End::Conflict;
+            else if (ends[i] == End::Conflict) ends[i] = End::Same;
+        } catch (const std::exception&) {
+            ends[i] = End::Conflict;
+        }
     }
     Moved moved;
     for (size_t i = 0; i < steps.size(); i++) {

@@ -23,7 +23,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
         while (true) {
             size_t latest = source.turns.size();
             for (size_t i = source.turns.size(); i-- > 0;) {
-                if (!source.turns[i].changes.empty() && !source.turns[i].undone) { latest = i; break; }
+                if (source.turns[i].touched_files() && !source.turns[i].undone) { latest = i; break; }
             }
             if (latest == source.turns.size() || latest < index) break;
             const std::optional<UndoResult> result = Agent::undo_latest(source, store);
@@ -80,6 +80,7 @@ Session import_session(const std::string& data, SessionStore& store, const std::
     target.turns = source.turns;
     for (Turn& turn : target.turns) {
         turn.changes.clear();
+        turn.unread.clear();
         turn.undone = false;
     }
     target.ask_only = source.ask_only;

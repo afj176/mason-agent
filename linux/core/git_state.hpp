@@ -10,9 +10,10 @@ namespace mason::git_state {
 bool is_repository(const std::string& root);
 
 /// One file that differs from HEAD, relative to the project. `base` is Git's name for HEAD's version of it, empty when
-/// HEAD does not have the file.
+/// HEAD does not have the file. `link`: what HEAD has there is a link, so that version is no file's content.
 struct Dirty {
     std::string path, base;
+    bool link = false;
 };
 struct Status {
     std::string head;  ///< HEAD's commit id; empty in a repository with no commit yet.

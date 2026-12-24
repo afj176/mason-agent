@@ -175,7 +175,7 @@ public static class CodeTurnRewind
         if (files)
         {
             restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Back(session, index));
-            Reconcile(session, restored);
+            Follow(session, restored);
             CodeRewind.MarkUndone(session, session.Turns.Skip(index).Where(t => t.Role == "user" && (t.SnapshotBefore != null || t.Edits.Count > 0)));
         }
         int removed = 0;
@@ -211,22 +211,25 @@ public static class CodeTurnRewind
         return done;
     }
 
-    /// <summary>After files moved, each open change follows the file: back as it was before the change is undone; a
-    /// file at another state takes that state as Mason's latest; a conflict stays as it was.</summary>
-    static void Reconcile(CodeSession session, SnapshotRestore restored)
+    /// <summary>After Undo, Redo or a rewind moved files, each open change follows its file: one that is as it was before the
+    /// change is undone, and one that was put at another state takes that state as Mason's latest. A redo opens the change of
+    /// a file it brought back again.</summary>
+    internal static void Follow(CodeSession session, SnapshotRestore moved, bool redo = false)
     {
         var scope = new CodeWorkspace(session.Workspace);
-        var conflicts = restored.Conflicts.Concat(restored.NotPutBack.Select(f => f.Path)).Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (redo)
+            foreach (var path in moved.Moved.Select(Norm).Distinct(StringComparer.OrdinalIgnoreCase))
+                if (session.Changes.LastOrDefault(c => Norm(c.Path).Equals(path, StringComparison.OrdinalIgnoreCase)) is { Restored: true, Decision: CodeChangeDecisions.Undone } undone) { undone.Restored = false; undone.Decision = null; }
+        var went = moved.Moved.Except(moved.Conflicts, StringComparer.OrdinalIgnoreCase).Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var change in session.Changes.Where(c => !c.Restored))
         {
             try
             {
-                var full = scope.Resolve(change.Path);
-                if (!File.Exists(full)) { if (change.Before == null) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; } continue; }
-                var current = scope.Read(change.Path);
-                if (change.Before != null && current.Content == change.Before) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; continue; }
-                if (conflicts.Contains(Norm(change.Path))) continue;
-                if (current.Sha256 != change.AfterHash) { change.After = current.Content; change.AfterHash = current.Sha256; change.AfterMissing = false; change.Decision = null; }
+                var current = File.Exists(scope.Resolve(change.Path)) ? scope.Read(change.Path) : null;
+                if (current?.Content == change.Before) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; continue; }
+                // What the user did to a file is not taken for Mason's.
+                if (!went.Contains(Norm(change.Path)) || (current == null ? change.AfterMissing : current.Sha256 == change.AfterHash)) continue;
+                (change.After, change.AfterHash, change.AfterMissing, change.Own, change.Decision) = (current?.Content ?? "", current?.Sha256 ?? "", current == null, null, null);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { }
         }

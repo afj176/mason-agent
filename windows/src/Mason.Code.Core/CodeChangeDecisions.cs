@@ -110,7 +110,7 @@ public sealed record CodeHunk(int Index, int NewStart, int NewCount, int OldStar
 
 /// <summary>
 /// Keeping and undoing (docs/design/thread-first.md §4): Keep and KeepAll only record a decision; Undo puts one file back
-/// as it was before this session; UndoPart reverts one hunk; UndoRun is the request-level undo. A file someone changed after
+/// as the user last had it; UndoPart reverts one hunk; UndoRun is the request-level undo. A file someone changed after
 /// Mason's last edit is a conflict: it is left alone and the message says so. Decisions are saved with the session.
 /// Nothing is final until you commit.
 /// </summary>
@@ -182,7 +182,8 @@ public static class CodeChangeDecisions
 
     static string Conflict(string path) => $"{path} changed after Mason's edit, so it was left as it is.";
 
-    /// <summary>Puts the file back as it was before this session; a file Mason created is deleted.</summary>
+    /// <summary>Puts the file back as it was before this change: before the session, or as the user last edited it since. A file
+    /// Mason created is deleted.</summary>
     public static string Undo(CodeStore store, CodeSession session, string path)
     {
         Idle(session);
@@ -193,13 +194,13 @@ public static class CodeChangeDecisions
         else if (change.Before == null) File.Delete(scope.Resolve(change.Path));
         else scope.Edit(change.Path, current!.Sha256, current.Content, change.Before, (_, _) => { });
         change.Restored = true; change.Decision = Undone;
-        session.Messages.Add(new("user", "The user undid Mason's change to " + change.Path + (change.Before == null ? " (the file was removed)" : " (it is back as it was before this session)") + ". Re-read it before relying on earlier observations."));
+        session.Messages.Add(new("user", "The user undid Mason's change to " + change.Path + (change.Before == null ? " (the file was removed)" : " (it is back as the user last had it)") + ". Re-read it before relying on earlier observations."));
         session.Activities.Add(new() { Tool = "undo_file", State = "Completed", Arguments = JsonSerializer.Serialize(new { path = change.Path }), Result = "Undid " + change.Path });
         store.Save(session);
         return change.Before == null ? "Removed " + change.Path + ", which Mason created." : "Put " + change.Path + " back as it was.";
     }
 
-    /// <summary>The parts of a change, between the file before this session and what Mason last wrote.</summary>
+    /// <summary>The parts of a change, between the file before it and what Mason last wrote.</summary>
     public static IReadOnlyList<CodeHunk> Hunks(CodeChange change)
     {
         var rows = CodeProtocol.Diff(change.Before, change.After).ToList();
@@ -249,7 +250,7 @@ public static class CodeChangeDecisions
         string updated = string.Join(ending, lines) + (finalNewline && lines.Count > 0 ? ending : "");
         if (change.Before != null && updated.Replace("\r\n", "\n") == change.Before.Replace("\r\n", "\n")) updated = change.Before;
         var written = scope.Edit(change.Path, current.Sha256, current.Content, updated, (_, _) => { });
-        change.After = written.Content; change.AfterHash = written.Sha256;
+        change.After = written.Content; change.AfterHash = written.Sha256; if (change.Own != "") change.Own = null;
         if (change.Before != null && written.Content == change.Before) { change.Restored = true; change.Decision = Undone; }
         session.Messages.Add(new("user", "The user undid one part of Mason's change to " + change.Path + " (" + part.Title + "). Re-read the file before relying on earlier observations."));
         session.Activities.Add(new() { Tool = "undo_part", State = "Completed", Arguments = JsonSerializer.Serialize(new { path = change.Path }), Result = "Undid " + part.Title + " in " + change.Path });
@@ -259,23 +260,7 @@ public static class CodeChangeDecisions
 
     /// <summary>The run's whole undo (the request-level snapshots), named for the card. Changes whose files are back as
     /// they were are marked undone; files changed since are left alone.</summary>
-    public static SnapshotRestore UndoRun(CodeStore store, CodeSession session, Guid turnId)
-    {
-        var result = CodeRewind.Undo(store, session, turnId);
-        var scope = new CodeWorkspace(session.Workspace);
-        foreach (var change in session.Changes.Where(c => !c.Restored))
-        {
-            try
-            {
-                var path = scope.Resolve(change.Path);
-                bool back = change.Before == null ? !File.Exists(path) : File.Exists(path) && scope.Read(change.Path).Content == change.Before;
-                if (back) { change.Restored = true; change.Decision = Undone; }
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { }
-        }
-        store.Save(session);
-        return result;
-    }
+    public static SnapshotRestore UndoRun(CodeStore store, CodeSession session, Guid turnId) => CodeRewind.Undo(store, session, turnId);
 
     /// <summary>Lines added and removed across the files still changed: "6 files +620 −0".</summary>
     public static (int Files, int Added, int Removed) Size(CodeSession session, IEnumerable<CodeChange>? changes = null)

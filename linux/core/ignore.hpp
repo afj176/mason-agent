@@ -27,6 +27,8 @@ public:
     };
     /// Reads rules in gitignore syntax, for a file in folder `base`.
     static std::vector<Rule> parse(const std::string& text, const std::string& base);
+    /// Whether a project file holds rules, so that a change to it can hide other files.
+    static bool holds_rules(const std::string& path);
 
 private:
     const std::vector<Rule>& rules_in(const std::string& folder) const;

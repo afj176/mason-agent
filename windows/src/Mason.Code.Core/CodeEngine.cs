@@ -137,6 +137,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     }
     /// <summary>The snapshot taken before the current request.</summary>
     Guid? requestStart;
+    /// <summary>Which of the changed files are as Mason's own work left them, in the current request.</summary>
+    CodeOwnVersions? ownVersions;
+    CodeOwnVersions OwnVersions(CodeSession session, CodeWorkspace scope) => ownVersions is { } own && own.For(session) ? own : ownVersions = new(session, scope);
     WorkspaceSnapshot? CommandSnapshot(CodeSession session)
     {
         try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace); }
@@ -321,6 +324,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
+        ownVersions = null;
         var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
         if (hookRun.LeftOut || scope.ImportsLeftOut) LeftOut(session);
         RulesNotRead(session);
@@ -803,6 +807,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(paused.TryGetValue(CodeSchema.Canonical(action.Tool),out var pausedWhy)){pausedRepeat=repeatedActions>1;throw new InvalidOperationException(pausedWhy);}
                     cancellation.ThrowIfCancellationRequested();
                     var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "apply_patch" or "create_file" or "replace_file" ? SeenStamps() : null;
+                    using var ownWork = action.Tool is "run_command" or "run_shell" or "run_workflow" || hookRun.Any && action.Tool != "delegate_task" ? OwnVersions(session, scope).Work() : null;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
                     var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session)) : null;
@@ -1027,6 +1032,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var hook=new CodeActivity{Tool=phase=="beforeVerify"?"workflow_before_verify":"workflow_"+phase,Arguments=JsonSerializer.Serialize(new{name}),Authorization=authorization,State="Running"};
                 session.Activities.Add(hook);Save();
                 try{
+                    using var ownWork=OwnVersions(session,scope).Work();
                     var run=await services.Workflow(name,cancellation);hook.Result=JsonSerializer.Serialize(run);hook.ExitCode=run.ExitCode;
                     if(run.ExitCode!=0)throw new InvalidOperationException("Workflow hook "+name+" failed. "+run.Output);
                     hook.State="Completed";
@@ -1639,19 +1645,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeEdits.StillAsShown(scope, session, [(path, prior)]);
             }
             ct.ThrowIfCancellationRequested();
-            var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
-            var created = change == null;
-            if (change == null) { change = new() { Path = path, Before = prior?.Content, BeforeBom = prior?.Bom == true }; session.Changes.Add(change); }
-            else change.Decision = null; // a kept file Mason changes again is undecided again
+            var turn=session.Turns.Last(t=>t.Role=="user");
+            var edit = OwnVersions(session, scope).Edit(turn, path, prior);
             try
             {
-                var turn=session.Turns.Last(t=>t.Role=="user");
-                void Journal(CodeFile? original,string written){
-                    CodeRewind.Record(turn,path,original,written);change.After=written;store.Save(session);
-                }
+                void Journal(CodeFile? original,string written){ edit.Writing(original,written);store.Save(session); }
                 var edited = prior != null ? scope.ApplyEdits(path, prior.Sha256, [new CodeReplacement(prior.Content, next!)], (_, _) => { }, Journal)
                     : scope.Create(path, S(a, "content"), () => Journal(null, S(a, "content")));
-                change.After = edited.Content; change.AfterHash = edited.Sha256;
+                edit.Written(edited);
                 session.Seen[edited.Path] = edited.Content;
                 // §9.1: a model write raises the design event directly, before the watcher sees it.
                 if (CodeDesign.InDesign(edited.Path)) { DesignWritten(session, scope, edited.Path, edited.Content); CodeDesign.Live((session.HelperParent ?? session).Id).Done(CodeDesign.Normalize(edited.Path)); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }
@@ -1669,7 +1670,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (said != null) written += "\nlanguage server: " + said;
                 return new(written, "changes", "") { ChangedFile = edited.Path, Created = prior == null };
             }
-            catch { if (created && change.AfterHash.Length == 0) session.Changes.Remove(change); throw; }
+            catch { edit.TakeBack(); throw; }
         }
         // What the language's server says about a file this request just wrote: a note to say now, or the check to run
         // (and the server it asks). A server runs with the user's account, so starting one is asked about once in a request,

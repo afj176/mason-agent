@@ -45,13 +45,58 @@ Time file_clock() {
     return Time(std::chrono::duration_cast<Time::duration>(std::chrono::seconds(now.tv_sec) + std::chrono::nanoseconds(now.tv_nsec)));
 }
 
+/// Reads a file, or takes it over when `known` is this version of it. False when it can't be read or is over the limits.
+bool read_entry(const fs::path& file, const Entry* known, uintmax_t& total, Entry& entry) {
+    // A file written this close to being read is read again next time instead of trusted by size and time.
+    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
+    std::error_code failure;
+    entry.size = fs::file_size(file, failure);
+    if (failure) return false;
+    entry.modified = fs::last_write_time(file, failure);
+    if (failure) return false;
+    if (known && known->data && !known->unread && known->settled && known->size == entry.size && known->modified == entry.modified) {
+        entry.data = known->data;
+        total += entry.size;
+        return true;
+    }
+    if (entry.size > kMaxFileBytes || total + entry.size > kMaxTotalBytes) return false;
+    try {
+        entry.data = std::make_shared<const std::string>(read_file(file));
+    } catch (const std::exception&) {
+        return false;
+    }
+    entry.size = entry.data->size();
+    entry.settled = entry.modified < settled_before;
+    total += entry.size;
+    return true;
+}
+
+const Entry* find(const Map& map, const std::string& path) {
+    const auto found = map.find(path);
+    return found == map.end() ? nullptr : &found->second;
+}
+
+/// What the run knew stays known (docs/design/review-fixes.md §2): a file its last capture held, and this one leaves out
+/// for a new ignore rule or at the file limit, is looked at in the folder. One that can't be read keeps what it was.
+void look_again(const Workspace& workspace, const Map& last, Map& entries, uintmax_t& total) {
+    for (const auto& [path, was] : last) {
+        if (entries.count(path) || !(entries.stopped || was.unread || entries.left_out->cover(path))) continue;
+        std::optional<Entry> now = look(workspace, path, &was, total);
+        if (!now) {
+            now = was;
+            now->unread = true;
+        }
+        now->base = was.base;
+        entries[path] = std::move(*now);
+    }
+}
+
 /// The Git capture: git status names the files that differ from HEAD; only those are read.
-std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, bool* complete) {
+std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, const Map& last, bool* complete) {
     Map entries;
     entries.began = file_clock();
     const std::optional<git_state::Status> status = git_state::status(workspace.root());
     if (!status) return std::nullopt;
-    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     entries.git = true;
     entries.head = status->head;
     const auto left_out = std::make_shared<Names>();
@@ -67,68 +112,62 @@ std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, 
             all = false;
             break;
         }
-        const auto leave = [&] {
-            left_out->add(dirty.path);
+        std::optional<Entry> entry = look(workspace, dirty.path, find(previous, dirty.path), total);
+        if (dirty.link) {
+            // Mason keeps no versions of links.
+            if (entry && entry->missing) continue;
+            entry.reset();
+        }
+        if (!entry) {
             all = false;
-        };
-        const fs::path file = fs::path(workspace.root()) / dirty.path;
-        Entry entry;
-        entry.base = dirty.base;
-        std::error_code failure;
-        const fs::file_status kind = fs::symlink_status(file, failure);
-        if (failure && failure != std::errc::no_such_file_or_directory) { leave(); continue; }
-        // A folder in a file's place: the file is gone.
-        if (!fs::exists(kind) || fs::is_directory(kind)) {
-            entry.missing = true;
-            entries[dirty.path] = entry;
-            continue;
+            left_out->add(dirty.path);
+            left_out->add(dirty.path + "/");  // what a link leads to
+            // What HEAD has of the file is known, even when what is there now can't be read.
+            if (dirty.link || dirty.base.empty() || last.count(dirty.path)) continue;
+            entry = Entry{};
+            entry->unread = true;
         }
-        if (fs::is_symlink(kind)) left_out->add(dirty.path + "/");
-        if (!fs::is_regular_file(kind)) { leave(); continue; }
-        const uintmax_t size = fs::file_size(file, failure);
-        if (failure) { leave(); continue; }
-        const fs::file_time_type modified = fs::last_write_time(file, failure);
-        if (failure || size > kMaxFileBytes || total + size > kMaxTotalBytes) { leave(); continue; }
-        const auto known = previous.find(dirty.path);
-        if (known != previous.end() && !known->second.missing && known->second.settled && known->second.size == size && known->second.modified == modified) {
-            entry.data = known->second.data;
-            entry.size = size;
-            entry.modified = modified;
-            entries[dirty.path] = entry;
-            total += size;
-            continue;
-        }
-        try {
-            auto data = std::make_shared<const std::string>(read_file(file));
-            total += data->size();
-            entry.size = data->size();
-            entry.modified = modified;
-            entry.settled = modified < settled_before;
-            entry.data = std::move(data);
-            entries[dirty.path] = entry;
-        } catch (const std::exception&) {
-            leave();
-        }
+        entry->base = dirty.base;
+        entries[dirty.path] = std::move(*entry);
     }
+    look_again(workspace, last, entries, total);
     if (complete) *complete = all;
     return entries;
 }
 }  // namespace
+
+std::optional<Entry> look(const Workspace& workspace, const std::string& path, const Entry* known, uintmax_t& total) {
+    Entry entry;
+    fs::path at = workspace.root();
+    fs::file_status kind;
+    const std::vector<std::string> parts = split(path, '/', false);
+    for (size_t i = 0; i < parts.size(); i++) {
+        std::error_code failure;
+        kind = fs::symlink_status(at /= parts[i], failure);
+        // No access, or a link: what can be read behind a link is not this file.
+        if (kind.type() == fs::file_type::none || fs::is_symlink(kind)) return std::nullopt;
+        // A folder in the file's place, or a file in a folder's place: the file is gone.
+        if (!fs::exists(kind) || fs::is_directory(kind) == (i + 1 == parts.size())) {
+            entry.missing = true;
+            return entry;
+        }
+    }
+    if (!fs::is_regular_file(kind) || !read_entry(at, known, total, entry)) return std::nullopt;
+    return entry;
+}
 
 Map capture(const Workspace& workspace, const Map& given, bool* complete) {
     // With nothing to go on, this project's last capture in this process; each entry is still checked by size and time.
     const Map remembered = given.empty() ? kept_for(workspace.root()) : Map{};
     const Map& previous = given.empty() ? remembered : given;
     if (git_state::is_repository(workspace.root())) {
-        if (std::optional<Map> from = capture_git(workspace, previous, complete)) {
+        if (std::optional<Map> from = capture_git(workspace, previous, given, complete)) {
             keep_for(workspace.root(), *from);
             return *from;
         }
     }
     Map entries;
     entries.began = file_clock();
-    // A file written within this window of the capture is read again next time instead of trusted by size and time.
-    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     const auto left_out = std::make_shared<Names>();
     entries.left_out = left_out;
     bool all = true;
@@ -144,31 +183,15 @@ Map capture(const Workspace& workspace, const Map& given, bool* complete) {
     if (listing.truncated) all = false;
     entries.stopped = listing.truncated;
     for (const std::string& path : listing.paths) {
-        const auto leave = [&] {
+        Entry entry;
+        if (read_entry(fs::path(workspace.root()) / path, find(previous, path), total, entry)) {
+            entries[path] = std::move(entry);
+        } else {
             left_out->add(path);
             all = false;
-        };
-        const fs::path file = fs::path(workspace.root()) / path;
-        std::error_code failure;
-        const uintmax_t size = fs::file_size(file, failure);
-        if (failure) { leave(); continue; }
-        const fs::file_time_type modified = fs::last_write_time(file, failure);
-        if (failure || size > kMaxFileBytes || total + size > kMaxTotalBytes) { leave(); continue; }
-        const auto known = previous.find(path);
-        if (known != previous.end() && !known->second.missing && known->second.settled && known->second.size == size && known->second.modified == modified) {
-            entries[path] = Entry{size, modified, known->second.data};
-            total += size;
-            continue;
-        }
-        try {
-            auto data = std::make_shared<const std::string>(read_file(file));
-            total += data->size();
-            const size_t length = data->size();
-            entries[path] = Entry{length, modified, std::move(data), modified < settled_before};
-        } catch (const std::exception&) {
-            leave();
         }
     }
+    look_again(workspace, given, entries, total);
     if (complete) *complete = all;
     keep_for(workspace.root(), entries);
     return entries;

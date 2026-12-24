@@ -202,7 +202,15 @@ public sealed class CodeChange
     /// <summary>Mason deleted the file (apply_patch *** Delete File or a move); undo writes <see cref="Before"/> back.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AfterMissing { get; set; }
+    /// <summary>The change is closed: its file was put back or, when the decision is <see cref="CodeChangeDecisions.Kept"/>, a newer change
+    /// of it began at a version of the user's.</summary>
     public bool Restored { get; set; }
+    /// <summary>The file as Mason's own commands and hooks left it after this edit (its hash, "-" when they removed it); null when they
+    /// did not touch it. Empty when the last edit was one the user made in the Design tab.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Own { get; set; }
+    /// <summary>A helper's change that goes on with one of the session it works for.</summary>
+    internal bool GoesOn { get; set; }
     /// <summary>The user's decision on this change (docs/design/thread-first.md §4): null while undecided, then
     /// <see cref="CodeChangeDecisions.Kept"/> or <see cref="CodeChangeDecisions.Undone"/>. Saved with the session.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
