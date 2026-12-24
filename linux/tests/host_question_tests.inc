@@ -229,9 +229,9 @@ void test_host_questions_in_a_run() {
     CHECK(taken_back && session.state == "Stopped" && std::chrono::steady_clock::now() - stopped < std::chrono::seconds(5));
 }
 
-void test_questions_answered_by_the_one_before() {
+void test_questions_that_wait() {
     const auto variants = [](Permission level, const std::function<ModelReply(const std::string&)>& step, const std::function<bool(const ApprovalRequest&, Session&, const fs::path&)>& answer,
-                             const std::function<void(const Session&, const fs::path&)>& prepare = nullptr) {
+                             const std::function<void(const Session&, const fs::path&)>& prepare = nullptr, const CancelToken& stop = nullptr) {
         Sandbox box;
         box.write("design/home.html", "<h1>Home</h1>");
         SessionStore store(box.home);
@@ -244,7 +244,7 @@ void test_questions_answered_by_the_one_before() {
             asked.push_back(request.subject);
             return answer(request, session, box.home);
         }, [](const AgentEvent&) {});
-        agent.run_variants(session, "design/home.html", 3, "");
+        agent.run_variants(session, "design/home.html", 3, "", stop);
         size_t made = 0;
         for (const char* file : {"design/home.v2.html", "design/home.v3.html", "design/home.v4.html"}) made += fs::exists(box.project / file);
         return std::make_tuple(asked, made, session.state);
@@ -281,6 +281,18 @@ void test_questions_answered_by_the_one_before() {
             return false;
         }, [](const Session& session, const fs::path& home) { ApprovalRules(home, session.listed_under()).add(saved_rules::kEdits, "design/home.v3.html"); });
         CHECK(asked.size() == 2 && made == 1 && !held_up);
+    }
+    // Stop answers all of them with no: the one that is open goes, and those behind it don't come up.
+    {
+        const CancelToken stop = make_cancel();
+        std::atomic<bool> taken_back{false};
+        const auto [asked, made, state] = variants(Permission::ReviewEdits, writes, [&](const ApprovalRequest& request, Session&, const fs::path&) {
+            pause(300);
+            stop->store(true);
+            taken_back = soon([&] { return request.over && request.over(); });
+            return false;
+        }, nullptr, stop);
+        CHECK(asked.size() == 1 && taken_back && made == 0 && state == "Stopped");
     }
 }
 

@@ -10648,7 +10648,7 @@ int main(int argc, char** argv) {
         {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
         {"after a no", test_after_no}, {"after a no: hosts", test_after_no_hosts},
         {"questions in line", test_question_line}, {"questions in line: what the relay asks", test_relay_questions}, {"questions in line: a site a command wants", test_host_questions_in_a_run},
-        {"questions in line: answered by the one before", test_questions_answered_by_the_one_before}, {"questions in line: a background run", test_background_answers},
+        {"questions in line: the ones that wait", test_questions_that_wait}, {"questions in line: a background run", test_background_answers},
         {"web page text", test_web_page_text},
         {"how large a prompt is", test_prompt_size},
         {"small context: a long chat", test_long_chat}, {"small context: a long run", test_long_run_in_small_context},
