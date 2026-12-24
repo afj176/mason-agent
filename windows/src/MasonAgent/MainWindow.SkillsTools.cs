@@ -43,7 +43,7 @@ public sealed partial class MainWindow
                         var text = file != null ? await File.ReadAllTextAsync(file) : skill.Body;
                         var note = CodeNote(text); note.IsTextSelectionEnabled = true; note.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas");
                         var content = CodeScroll(Stack(Muted(file ?? skill.Source, 12), note)); content.MaxHeight = 480;
-                        await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = skill.Name, Content = content, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close }.ShowAsync();
+                        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = skill.Name, Content = content, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close });
                     }
                     catch (Exception e) { fail(e); }
                 });
@@ -177,7 +177,7 @@ public sealed partial class MainWindow
         var heading = Row(MascotImage(PoseApproval, 40, "waiting for your decision"), new TextBlock { Text = CodeVisible.Text(request.Title), Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
         card = ChatSurface(Stack(heading, detail, Row(once, always, no)), new Thickness(14, 12, 14, 12));
         host.Children.Add(card); FadeIn(card);
-        cancellation.Register(() => DispatcherQueue.TryEnqueue(() => { host.Children.Remove(card); answer.TrySetCanceled(cancellation); }));
+        cancellation.Register(() => DispatcherQueue.Later(() => { host.Children.Remove(card); answer.TrySetCanceled(cancellation); }));
         return answer.Task;
     }
 }

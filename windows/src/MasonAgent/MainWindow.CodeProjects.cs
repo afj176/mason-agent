@@ -72,7 +72,7 @@ public sealed partial class MainWindow
             tree.RootNodes.Add(group);
         }
         tree.SelectedNode=selection;
-        if(selection!=null)tree.DispatcherQueue.TryEnqueue(()=>
+        if(selection!=null)tree.DispatcherQueue.Later(()=>
         {
             if(tree.SelectedNode!=selection)return;
             // Selection can be below several expanded projects. Bring the

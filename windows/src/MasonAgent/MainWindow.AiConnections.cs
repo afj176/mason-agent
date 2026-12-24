@@ -131,7 +131,7 @@ public sealed partial class MainWindow
             var ask=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.RequestedTheme,Title="Use a model server on another computer?",
                 Content=new TextBlock{Text=Mason.Code.RemoteModelServers.Root(text)+" is not on this computer. Mason will send your requests to it"+(key.Password.Length>0?", and the API key above to that host only.":".")+" It is marked as remote wherever it is listed.",TextWrapping=TextWrapping.Wrap},
                 PrimaryButtonText="Add server",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary};
-            if(await ask.ShowAsync()!=ContentDialogResult.Primary)return false;
+            if(await ShowDialog(ask)!=ContentDialogResult.Primary)return false;
             try{Mason.Code.RemoteModelServers.Add(text,key.Password);return true;}
             catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException){await Notice("AI connection",e.Message);return false;}
         }

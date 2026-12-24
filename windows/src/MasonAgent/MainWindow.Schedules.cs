@@ -11,7 +11,7 @@ public sealed partial class MainWindow
 
     void StartScheduler()
     {
-        scheduleTimer.Tick += (_, _) => RunDueSchedules();
+        scheduleTimer.Tick += (_, _) => WindowWork.Run(RunDueSchedules);
         scheduleTimer.Start();
         Closed += (_, _) => scheduleTimer.Stop();
     }

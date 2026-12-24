@@ -54,24 +54,19 @@ public sealed partial class MainWindow
     async Task<bool> Form(string title, UIElement content, string button, Func<Task> save, double height = 0)
     {
         if (dialogOpen) return false;
-        dialogOpen = true;
-        try
+        var reason = ReasonLine();
+        var body = height > 0 ? new ScrollViewer { Content = content, MaxHeight = height } : content;
+        var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = Stack(body, reason), PrimaryButtonText = button, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
+        bool saving = false;
+        dialog.PrimaryButtonClick += async (_, args) =>
         {
-            var reason = ReasonLine();
-            var body = height > 0 ? new ScrollViewer { Content = content, MaxHeight = height } : content;
-            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = Stack(body, reason), PrimaryButtonText = button, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
-            bool saving = false;
-            dialog.PrimaryButtonClick += async (_, args) =>
-            {
-                if (saving) { args.Cancel = true; return; }
-                var wait = args.GetDeferral(); saving = true;
-                try { await save(); }
-                catch (Exception e) { args.Cancel = true; ShowReason(reason, e.Message); }
-                finally { saving = false; wait.Complete(); }
-            };
-            return await dialog.ShowAsync() == ContentDialogResult.Primary;
-        }
-        finally { dialogOpen = false; }
+            if (saving) { args.Cancel = true; return; }
+            var wait = args.GetDeferral(); saving = true;
+            try { await save(); }
+            catch (Exception e) { args.Cancel = true; ShowReason(reason, e.Message); }
+            finally { saving = false; wait.Complete(); }
+        };
+        return await ShowDialog(dialog) == ContentDialogResult.Primary;
     }
 
     Task<bool> Form(string title, UIElement content, string button, Action save, double height = 0) => Form(title, content, button, () => { save(); return Task.CompletedTask; }, height);

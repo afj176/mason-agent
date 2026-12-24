@@ -94,7 +94,7 @@ public sealed partial class MainWindow
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
-        saveTimer.Tick += (_, _) => { saveTimer.Stop(); Save(); };
+        saveTimer.Tick += (_, _) => WindowWork.Run(() => { saveTimer.Stop(); Save(); });
         var system = new TextBox { Header = "System instructions", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MaxLength = 4000, MinHeight = 100 };
         ChatServerInfo? serverInfo = null; int serverGeneration = 0; bool serverUnreachable = false;
         var contextStatus = Text("Choose a model to inspect its loaded context and controls.", 12); contextStatus.IsTextSelectionEnabled = true;
@@ -128,7 +128,7 @@ public sealed partial class MainWindow
             if (serverInfo?.ExactContext != true) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · this connection does not report exact prompt tokens; automatic compaction is unavailable" + (serverInfo?.RestrictedTextAdapter == true ? ". Restart the managed model to enable it." : ""); return; }
             contextUsage.Text = "Counting context…"; usageTimer.Start();
         }
-        usageTimer.Tick += async (_, _) =>
+        usageTimer.Tick += async (_, _) => await WindowWork.Run(async () =>
         {
             usageTimer.Stop(); if (busy || CurrentModel() is not {} profile || serverInfo is not {} info) return;
             var selected = conversation; int generation = usageGeneration;
@@ -151,7 +151,7 @@ public sealed partial class MainWindow
             catch (OperationCanceledException) { }
             catch (Exception error) { if (generation == usageGeneration) { contextMeter.Value = 0; contextUsage.Text = "Context count unavailable · " + error.Message; } }
             finally { if (usageCancellation == cancellation) usageCancellation = null; }
-        };
+        });
         var tokens = new NumberBox { Header = "Maximum output tokens · blank = Automatic", PlaceholderText = "Automatic · use available output", Minimum = 1, Maximum = int.MaxValue, SmallChange = 256 };
         var automaticOutput = Button("Use Automatic output", (_, _) => { tokens.Value = double.NaN; });
         var answerSpace = new NumberBox { Header = "Answer headroom · % of output", Minimum = 1, Maximum = 100, SmallChange = 1 };
@@ -906,15 +906,10 @@ public sealed partial class MainWindow
         {
             if (dialogOpen) return;
             if (busy && target == conversation) { status.Text = "Stop the answer before deleting this chat."; return; }
-            dialogOpen = true;
-            try
-            {
-                if (await new ContentDialog { XamlRoot = Content.XamlRoot, RequestedTheme = Content is FrameworkElement shell ? shell.ActualTheme : ElementTheme.Default, Title = "Delete this chat?", Content = "“" + target.Title + "” and its messages will be removed from this computer.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() != ContentDialogResult.Primary) return;
-                if (!saved.Conversations.Remove(target)) return;
-                if (target == conversation) Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
-                else Save();
-            }
-            finally { dialogOpen = false; }
+            if (await ShowDialog(new ContentDialog { XamlRoot = Content.XamlRoot, RequestedTheme = Content is FrameworkElement shell ? shell.ActualTheme : ElementTheme.Default, Title = "Delete this chat?", Content = "“" + target.Title + "” and its messages will be removed from this computer.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }) != ContentDialogResult.Primary) return;
+            if (!saved.Conversations.Remove(target)) return;
+            if (target == conversation) Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
+            else Save();
         }
         deleteChatConversation = Delete;
         Menu("Delete chat…", async (_, _) => await Delete(conversation));

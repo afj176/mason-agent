@@ -43,7 +43,7 @@ public sealed partial class MainWindow
             var hunk=hunks[index];
             var dlg=new ContentDialog{Title="Apply reviewed change?",XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,
                 Content=CodeNote(path+"\n"+hunk.Title+"\nDestination: "+parent.Workspace),PrimaryButtonText="Apply hunk",CloseButtonText="Cancel"};
-            if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(await ShowDialog(dlg)!=ContentDialogResult.Primary)return;
             await CodeExperiment.Apply(new CodeWorkspace(branch.Workspace),branch.Experiment!,path,hunk.Id,entry.Cancellation.Token);
             status.Text="Applied "+path+" to "+parent.Workspace;
         }));

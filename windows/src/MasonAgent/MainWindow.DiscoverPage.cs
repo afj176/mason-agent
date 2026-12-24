@@ -38,7 +38,7 @@ public sealed partial class MainWindow
         box.GotFocus += (_, _) => hint.Visibility = Visibility.Collapsed; box.LostFocus += (_, _) => hint.Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         // The day's list answers while typing; Hugging Face is asked after a pause or with Enter.
         var wait = discoverWait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
-        wait.Tick += (_, _) => { wait.Stop(); if (discoverAt.Step == DiscoverStep.Search && discoverFound == null && !discoverAsk.Empty) { AskHub(); ModelsChanged?.Invoke(); } };
+        wait.Tick += (_, _) => WindowWork.Run(() => { wait.Stop(); if (discoverAt.Step == DiscoverStep.Search && discoverFound == null && !discoverAsk.Empty) { AskHub(); ModelsChanged?.Invoke(); } });
         var before = 0;
         box.TextChanged += (_, _) =>
         {
@@ -59,7 +59,7 @@ public sealed partial class MainWindow
     void SetSearchText(string text)
     {
         if (discoverBox == null) DiscoverHead(); if (discoverBox!.Text == text) return;
-        discoverTyping = false; discoverBox.Text = text; discoverWait?.Stop(); DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => discoverTyping = true);
+        discoverTyping = false; discoverBox.Text = text; discoverWait?.Stop(); DispatcherQueue.Later(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => discoverTyping = true);
     }
     void FocusDiscoverSearch()
     {

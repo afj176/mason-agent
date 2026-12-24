@@ -92,7 +92,7 @@ public sealed partial class MainWindow
             if (partial != null) { Post(new { drawing = new Dictionary<string, string> { [frame] = "" }, writing = new Dictionary<string, string> { [frame] = Words.WritingStyles(Words.LinesOf(partial)) } }); Post(new { patch = frame, html = frame.EndsWith(".svg", StringComparison.OrdinalIgnoreCase) ? CodeDesign.PartialSvg(partial) ?? "" : CodeDesign.PartialHtml(partial) }); }
             else { Post(new { drawing = new Dictionary<string, string>() }); if (reload || !finished) { finished = true; Post(new { reload = new[] { frame } }); } }
         }
-        Action<string, IReadOnlyList<string>> changed = (workspace, paths) => DispatcherQueue.TryEnqueue(() =>
+        Action<string, IReadOnlyList<string>> changed = (workspace, paths) => DispatcherQueue.Later(() =>
         {
             if (current() is not { } s || !string.Equals(Path.GetFullPath(s.Workspace), workspace, StringComparison.OrdinalIgnoreCase)) return;
             if (paths.Any(p => CodeDesign.Normalize(p).Equals(frame, StringComparison.OrdinalIgnoreCase))) Send(false);

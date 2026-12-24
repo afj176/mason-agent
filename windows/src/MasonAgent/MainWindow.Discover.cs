@@ -57,7 +57,7 @@ public sealed partial class MainWindow
     }
     async Task LearnShapes(IEnumerable<DiscoverModel> models, int most, CancellationToken ct)
     {
-        try { await Reader().Learn(models, most, () => DispatcherQueue.TryEnqueue(() => { discoverShapes++; ModelsChanged?.Invoke(); }), ct); }
+        try { await Reader().Learn(models, most, () => DispatcherQueue.Later(() => { discoverShapes++; ModelsChanged?.Invoke(); }), ct); }
         catch (OperationCanceledException) { }
     }
 
@@ -144,7 +144,7 @@ public sealed partial class MainWindow
         if (spot.Step == DiscoverStep.Made) ReadMade(spot);
         ShowModels();
         if (scroll <= 0) modelsScroll?.ChangeView(null, 0, null, true);
-        else DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { modelsScroll?.UpdateLayout(); modelsScroll?.ChangeView(null, scroll, null, true); });
+        else DispatcherQueue.Later(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { modelsScroll?.UpdateLayout(); modelsScroll?.ChangeView(null, scroll, null, true); });
     }
     void OpenModelPage(string id) { if (ModelOf(id) is { } known) { discoverOpened.TryAdd(known.Id, known); _ = LearnShapes([known], 1, discoverClosing.Token); } else ReadModel(id); }
     async void ReadModel(string id)

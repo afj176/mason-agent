@@ -36,13 +36,10 @@ public sealed partial class MainWindow
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } hidden) hidden.Restore();
         Activate();
         var text = new TextBlock { Text = words, TextWrapping = TextWrapping.Wrap };
-        if (!dialogOpen)
-        {
-            dialogOpen = true;
-            try { return await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = text, PrimaryButtonText = stop, CloseButtonText = keep, DefaultButton = ContentDialogButton.Close }.ShowAsync() == ContentDialogResult.Primary; }
-            finally { dialogOpen = false; }
-        }
+        var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = text, PrimaryButtonText = stop, CloseButtonText = keep, DefaultButton = ContentDialogButton.Close };
+        if (await ShowDialog(dialog) is { } said) return said == ContentDialogResult.Primary;
         // Only one dialog can be open at a time, and what is typed in that one stays: the question comes under the close button.
+        dialog.Content = null;
         var answer = new TaskCompletionSource<bool>(); var flyout = Fluent.Acrylic(new Flyout()); text.MaxWidth = 320;
         var stay = Button(keep, (_, _) => flyout.Hide(), true);
         flyout.Content = Stack(new TextBlock { Text = title, Style = Token("MasonBodyStrong") }, text, Row(Button(stop, (_, _) => { answer.TrySetResult(true); flyout.Hide(); }), stay));

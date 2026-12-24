@@ -59,12 +59,12 @@ public sealed partial class MainWindow
         }
         root.ActualThemeChanged += (_, _) => { Tint(); RenderUpdateCard(); };
         Tint();
-        updateIdle.Tick += (_, _) =>
+        updateIdle.Tick += (_, _) => WindowWork.Run(() =>
         {
             if (updateStage != UpdateStage.Ready) { updateIdle.Stop(); return; }
             if (restartWhenIdle && !WorkGoingOn) { updateIdle.Stop(); RestartToUpdate(); return; }
             RenderUpdateCard();
-        };
+        });
         updateAgain.Tick += async (_, _) =>
         {
             // An update on its way stays the one that was chosen; the next start looks for a newer one.
@@ -87,7 +87,7 @@ public sealed partial class MainWindow
     async Task CheckForUpdates(bool force = false)
     {
         try { await Task.Run(() => CodeUpdates.Check(Store.Root, force)); } catch (Exception) { return; }
-        DispatcherQueue.TryEnqueue(ShowUpdateNotice);
+        DispatcherQueue.Later(ShowUpdateNotice);
     }
 
     /// <summary>Works out the card's state from update-check.json: newer than this build, checks on, not dismissed;
@@ -114,7 +114,7 @@ public sealed partial class MainWindow
         RenderUpdateCard();
         try
         {
-            await Task.Run(() => CodeUpdates.DownloadInstaller(Store.Root, (done, total) => DispatcherQueue.TryEnqueue(() => { updateDone = done; updateTotal = total; RenderUpdateCard(); }), cancel.Token));
+            await Task.Run(() => CodeUpdates.DownloadInstaller(Store.Root, (done, total) => DispatcherQueue.Later(() => { updateDone = done; updateTotal = total; RenderUpdateCard(); }), cancel.Token));
             updateStage = UpdateStage.Ready;
         }
         catch (OperationCanceledException) { updateStage = UpdateStage.Available; }

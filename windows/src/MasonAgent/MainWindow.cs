@@ -25,7 +25,6 @@ public sealed partial class MainWindow : Window
     readonly Border shellDivider = new();
     readonly InfoBar feedback = new() { IsOpen = false, IsClosable = true };
     readonly Dictionary<string, FrameworkElement> pages = [];
-    bool dialogOpen;
     readonly WindowMessages windowMessages;
     AppPreferences preferences = new();
 
@@ -66,7 +65,7 @@ public sealed partial class MainWindow : Window
         root.Children.Add(BuildTitleBar(BrandHeader()));
         var titleLine = new Border { Style = Token("MasonTitleBarLine") }; root.Children.Add(titleLine);
         ApplyWindowTheme(); root.ActualThemeChanged += (_, _) => ApplyWindowTheme();
-        brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(ApplyWindowTheme);
+        brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.Later(ApplyWindowTheme);
         Fluent.FollowContrast(root, ApplyWindowTheme);
         var body = new Grid();
         body.ColumnDefinitions.Add(new() { Width = GridLength.Auto });

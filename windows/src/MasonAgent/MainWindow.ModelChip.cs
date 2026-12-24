@@ -141,9 +141,9 @@ public sealed partial class MainWindow
             else OpenTitleList();
         };
         root.ActualThemeChanged += (_, _) => { titleModelShown = ""; UpdateTitleModel(); };
-        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(UpdateTitleModel);
+        modelServing.StateChanged += () => DispatcherQueue.Later(UpdateTitleModel);
         ModelsChanged += UpdateTitleModel;
-        titleModelTimer.Tick += (_, _) => UpdateTitleModel();
+        titleModelTimer.Tick += (_, _) => WindowWork.Run(UpdateTitleModel);
         titleModelTimer.Start();
         Closed += (_, _) => titleModelTimer.Stop();
         foreach (var (name, state, text) in new[] { ("chip-loading", ChipState.Loading, "Loading Qwen3-Coder-30B · 62%"), ("chip-warming", ChipState.WarmingUp, "Warming up Qwen3-Coder-30B"), ("chip-ready", ChipState.Ready, "Qwen3-Coder-30B · local"), ("chip-failed", ChipState.Failed, "Couldn't load Qwen3-Coder-30B") })

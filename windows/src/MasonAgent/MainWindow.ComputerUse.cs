@@ -279,7 +279,7 @@ public sealed partial class MainWindow
 
     void WatchComputerUse()
     {
-        CodeComputer.Using += (owner, app) => DispatcherQueue.TryEnqueue(() =>
+        CodeComputer.Using += (owner, app) => DispatcherQueue.Later(() =>
         {
             try { ShowComputerStrip(owner, app); }
             catch (Exception e) when (e is COMException or InvalidOperationException) { status.Text = e.Message; }

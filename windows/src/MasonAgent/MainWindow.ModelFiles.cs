@@ -197,19 +197,10 @@ public sealed partial class MainWindow
         }
         var where = Wrapped(string.Join("\n", FilesToDelete(m)), 12); where.IsTextSelectionEnabled = true;
         body.Children.Add(Down(2, Txt("Where it is", 13, strong: true), where));
-        dialogOpen = true;
-        try { await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = ModelsPage.Name(m), Content = new ScrollViewer { Content = body, MaxHeight = 560, Padding = new Thickness(0, 0, 14, 0) }, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close }.ShowAsync(); }
-        finally { dialogOpen = false; }
+        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = ModelsPage.Name(m), Content = new ScrollViewer { Content = body, MaxHeight = 560, Padding = new Thickness(0, 0, 14, 0) }, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close });
     }
 
-    async Task<bool> AskFirst(string title, string message, string action)
-    {
-        if (dialogOpen) return false; dialogOpen = true;
-        try
-        {
-            return await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
-                PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() == ContentDialogResult.Primary;
-        }
-        finally { dialogOpen = false; }
-    }
+    async Task<bool> AskFirst(string title, string message, string action) =>
+        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }) == ContentDialogResult.Primary;
 }

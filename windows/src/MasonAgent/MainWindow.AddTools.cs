@@ -31,7 +31,6 @@ public sealed partial class MainWindow
     async Task ShowAddTools(string? workspace, AddToolsSection start = AddToolsSection.Skills)
     {
         if (dialogOpen) return;
-        dialogOpen = true;
         using var closing = new CancellationTokenSource();
         try
         {
@@ -82,9 +81,9 @@ public sealed partial class MainWindow
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Add tools", Content = layout, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close };
             dialog.Resources["ContentDialogMaxWidth"] = 900.0;
             layout.Width = 780;
-            await dialog.ShowAsync();
+            await ShowDialog(dialog);
         }
-        finally { closing.Cancel(); dialogOpen = false; }
+        finally { closing.Cancel(); }
     }
 
     /// <summary>Skills: what a skill is, New skill… (the new-skill form inline) and Show skills folder.</summary>

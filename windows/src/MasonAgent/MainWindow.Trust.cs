@@ -22,17 +22,10 @@ public sealed partial class MainWindow
             RoutedEventHandler loaded = (_, _) => shown.TrySetResult();
             root.Loaded += loaded; await shown.Task; root.Loaded -= loaded;
         }
-        if (dialogOpen) return false;
-        string? note; dialogOpen = true;
-        try
-        {
-            // A background run's copy is trusted with its project, so the project is what the user is asked about.
-            var asked = CodeTrust.ProjectOf(Store.Root, folder);
-            if (await TrustDialog(asked).ShowAsync() != ContentDialogResult.Primary) return false;
-            note = CodeTrust.Trust(Store.Root, asked);
-        }
-        finally { dialogOpen = false; }
-        if (note != null) await Notice("Trusted folders", note);
+        // A background run's copy is trusted with its project, so the project is what the user is asked about.
+        var asked = CodeTrust.ProjectOf(Store.Root, folder);
+        if (await ShowDialog(TrustDialog(asked)) != ContentDialogResult.Primary) return false;
+        if (CodeTrust.Trust(Store.Root, asked) is { } note) await Notice("Trusted folders", note);
         return true;
     }
 
@@ -52,15 +45,11 @@ public sealed partial class MainWindow
     /// <summary>The dialog for review captures. A dialog is not part of the window's render, so it is drawn on its own.</summary>
     async void CaptureTrust(string folder)
     {
-        try
-        {
-            // The one drawn before this, in the other theme, closes first: only one dialog can be open.
-            if (trustShown != null) { trustShown.Hide(); await Task.Delay(300); }
-            var dialog = trustShown = TrustDialog(folder);
-            dialog.Opened += (_, _) => { if (Part(dialog, "BackgroundElement") is { } surface) captureFlyout = (surface, null!); };
-            await dialog.ShowAsync();
-        }
-        catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException) { }
+        // The one drawn before this, in the other theme, closes first: only one dialog can be open.
+        if (trustShown != null) { trustShown.Hide(); await Task.Delay(300); }
+        var dialog = trustShown = TrustDialog(folder);
+        dialog.Opened += (_, _) => { if (Part(dialog, "BackgroundElement") is { } surface) captureFlyout = (surface, null!); };
+        await ShowDialog(dialog);
         static FrameworkElement? Part(DependencyObject parent, string name)
         {
             for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)

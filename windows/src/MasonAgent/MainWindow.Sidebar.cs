@@ -46,7 +46,7 @@ public sealed partial class MainWindow
     Func<Guid, bool>? codeAsks;
 
     /// <summary>Brings the sidebar's lists up to date; the pages call it when sessions, chats or the selection change.</summary>
-    void RefreshSidebar() { if (sidebar.Child != null) DispatcherQueue.TryEnqueue(RenderSidebar); }
+    void RefreshSidebar() { if (sidebar.Child != null) DispatcherQueue.Later(RenderSidebar); }
 
     FrameworkElement BuildSidebar()
     {
@@ -358,7 +358,7 @@ public sealed partial class MainWindow
     {
         paletteLayer.Visibility = Visibility.Visible;
         titleSearchClosing = false;
-        DispatcherQueue.TryEnqueue(() => titleSearch.Focus(FocusState.Keyboard));
+        DispatcherQueue.Later(() => titleSearch.Focus(FocusState.Keyboard));
     }
 
     // ── Settings, in the centre ───────────────────────────────────────────────────────────────────────

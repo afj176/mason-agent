@@ -195,7 +195,7 @@ public sealed partial class MainWindow
         if (gpuSample != null) Fact("Graphics", problem != null || ModelsCard.CardName(gpuSample).Length == 0 ? "Processor only" : ModelsCard.CardName(gpuSample) + ", in use");
         if (File.Exists(librarySettings.Python)) Fact("Transformers", "Ready"); else Fact("Transformers", "Not set up", "Set up", () => OpenModels(ModelsView.Engine));
         // Asked once, when the panel is first shown; only this computer is asked.
-        if (serversFound == null && !serversLooking && loadedPreview == null) DispatcherQueue.TryEnqueue(() => _ = DetectServers());
+        if (serversFound == null && !serversLooking && loadedPreview == null) DispatcherQueue.Later(() => _ = DetectServers());
         if (serversFound is { Length: > 0 } found) Fact("Other servers on this PC", string.Join(", ", found.Select(f => f.Server.Name).Distinct()));
         else if (serversLooking) Fact("Other servers on this PC", "Looking…");
         else Fact("Other servers on this PC", "None found", "Look again", () => { serversFound = null; _ = DetectServers(); });

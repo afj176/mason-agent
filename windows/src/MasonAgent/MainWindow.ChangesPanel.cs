@@ -263,7 +263,7 @@ public sealed partial class MainWindow
             {
                 if (!cards.Contains(made)) return;
                 SaveCard(made, s);
-                if (behind) DispatcherQueue.TryEnqueue(() => Render(true));
+                if (behind) DispatcherQueue.Later(() => Render(true));
             };
             delete.Click += (_, _) =>
             {
@@ -272,7 +272,7 @@ public sealed partial class MainWindow
                 cards.Remove(made); Render(true);
             };
             fix.Click += async (_, _) => { if (SaveCard(made, s)) await sendNow(); };
-            if (opening) DispatcherQueue.TryEnqueue(() => note.Focus(FocusState.Programmatic));
+            if (opening) DispatcherQueue.Later(() => note.Focus(FocusState.Programmatic));
             return made;
         }
 

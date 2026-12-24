@@ -21,7 +21,7 @@ public sealed partial class MainWindow
             rows.VerticalAlignment=VerticalAlignment.Top;
             void FitRows(){if(rows.Items.Count>0&&rows.GroupStyle.Count==0)rows.Height=Math.Min(rowViewport,Math.Max(40,rows.Items.Count*44+8));}
             rows.Loaded+=(_,_)=>FitRows();
-            rows.RegisterPropertyChangedCallback(ItemsControl.ItemsSourceProperty,(_,_)=>rows.DispatcherQueue.TryEnqueue(FitRows));
+            rows.RegisterPropertyChangedCallback(ItemsControl.ItemsSourceProperty,(_,_)=>rows.DispatcherQueue.Later(FitRows));
         }
         string Definitions() => string.Join("", columns.Select(c => $"<ColumnDefinition Width='{c.Weight.ToString(System.Globalization.CultureInfo.InvariantCulture)}*'/>"));
         string cells = string.Join("", columns.Select((c, i) => $"<TextBlock Grid.Column='{i}' Text='{{Binding {SecurityElement.Escape(c.Path)}}}' Style='{{StaticResource {(i==0?"MasonBody":"MasonBodySecondary")}}}' Padding='12,0' TextTrimming='CharacterEllipsis' TextWrapping='NoWrap' VerticalAlignment='Center'><ToolTipService.ToolTip><ToolTip><TextBlock Text='{{Binding {SecurityElement.Escape(c.Path)}}}' MaxWidth='400' MaxHeight='120' TextWrapping='Wrap' TextTrimming='CharacterEllipsis' MaxLines='6'/></ToolTip></ToolTipService.ToolTip></TextBlock>"));

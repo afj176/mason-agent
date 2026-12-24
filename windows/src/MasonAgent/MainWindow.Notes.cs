@@ -82,7 +82,7 @@ public sealed partial class MainWindow
             Tray.ActualThemeChanged += (_, _) => { if (IsOpen) Render(); };
             Tray.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape) { e.Handled = true; Close(); } };
             AutomationProperties.SetName(Tray, "Notes");
-            undoTimer.Tick += (_, _) => { undoTimer.Stop(); undo = null; if (undoBar != null) content.Children.Remove(undoBar); };
+            undoTimer.Tick += (_, _) => WindowWork.Run(() => { undoTimer.Stop(); undo = null; if (undoBar != null) content.Children.Remove(undoBar); });
             RefreshCount();
         }
 
@@ -130,7 +130,7 @@ public sealed partial class MainWindow
             return "Kept. Mason reads it with every request in this project.";
         }
 
-        public bool Full => Place() is { } at && Notes(at).Length >= CodeNotes.Limit;
+        public bool Full => Place() is { } at && CodeNotes.Full(at.Home, at.Scope.Root, at.Legacy);
 
         void Act(Action action)
         {

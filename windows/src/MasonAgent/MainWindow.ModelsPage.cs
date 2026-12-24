@@ -40,9 +40,9 @@ public sealed partial class MainWindow
         ModelsChanged += () =>
         {
             if (modelsQueued) return; modelsQueued = true;
-            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
+            if (!DispatcherQueue.Later(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
         };
-        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(() => ModelsChanged?.Invoke());
+        modelServing.StateChanged += () => DispatcherQueue.Later(() => ModelsChanged?.Invoke());
         modelInUse.Changed += () => { cardPath = null; };
         root.ActualThemeChanged += (_, _) => { modelsSeen = ""; ShowModels(); };
         selectResources = index => OpenModels(index == 2 ? ModelsView.Connections : ModelsView.Card, false);
@@ -125,7 +125,7 @@ public sealed partial class MainWindow
         var place = modelsView + "|" + (modelsView == ModelsView.Card ? CardModel()?.Path : filesFolder);
         bool settled = modelsSeen.Length > 0 && place == modelsPlace && (modelsView is ModelsView.Card ? SettleCard(modelsBody.Content as UIElement, next) : modelsView is not ModelsView.Discover && Settle(modelsBody.Content as UIElement, next));
         modelsSeen = seen; modelsPlace = place; if (!settled) modelsBody.Content = next;
-        if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.TryEnqueue(() =>
+        if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.Later(() =>
         {
             var controls = Controls(settled ? modelsBody : next).ToArray();
             (controls.FirstOrDefault(x => AutomationProperties.GetName(x) == focused) ?? controls.FirstOrDefault())?.Focus(FocusState.Programmatic);
@@ -549,7 +549,7 @@ public sealed partial class MainWindow
             foreach (var row in next.Children.ToArray()) { next.Children.Remove(row); list.Children.Add(row); }
         }
         box.TextChanged += (_, _) => { wait.Stop(); if (box.Text.Trim().Length > 1) wait.Start(); else ClearHubSearch(); Rows(); };
-        wait.Tick += (_, _) => { wait.Stop(); _ = SearchHub(box.Text.Trim()); };
+        wait.Tick += (_, _) => WindowWork.Run(() => { wait.Stop(); _ = SearchHub(box.Text.Trim()); });
         box.KeyDown += (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Enter) { wait.Stop(); _ = SearchHub(box.Text.Trim()); e.Handled = true; }

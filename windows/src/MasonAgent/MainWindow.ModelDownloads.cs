@@ -75,10 +75,8 @@ public sealed partial class MainWindow
             if (System.Text.RegularExpressions.Regex.IsMatch(token.Password.Trim(), "^hf_[A-Za-z0-9]+$")) return;
             args.Cancel = true; ShowReason(reason, "Enter a Hugging Face token beginning with hf_.");
         };
-        dialogOpen = true;
-        ContentDialogResult result;
-        try { result = await dialog.ShowAsync(); } finally { dialogOpen = false; }
-        if (result == ContentDialogResult.None) return;
+        var result = await ShowDialog(dialog);
+        if (result is null or ContentDialogResult.None) return;
         try
         {
             var secret = result == ContentDialogResult.Secondary ? "" : token.Password.Trim();

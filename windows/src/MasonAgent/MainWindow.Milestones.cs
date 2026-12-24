@@ -91,7 +91,7 @@ public sealed partial class MainWindow
                     Persist(CodeMilestones.Put(scope, session.Milestones, next)); Render(next.Id);
                 } catch (Exception e) { args.Cancel = true; error.Text = e.Message; }
             };
-            await dialog.ShowAsync();
+            await ShowDialog(dialog);
         }
         async Task Verify()
         {
@@ -129,7 +129,7 @@ public sealed partial class MainWindow
             if (Current() is not {} item) return;
             if (session.Milestones.Any(m => m.DependsOn.Contains(item.Id))) throw new InvalidOperationException("Remove this prerequisite from dependent milestones first.");
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Remove milestone?", Content = item.Title, PrimaryButtonText = "Remove", CloseButtonText = "Cancel" };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary) { Persist(session.Milestones.Where(m => m.Id != item.Id).ToArray()); Render(); }
+            if (await ShowDialog(dialog) == ContentDialogResult.Primary) { Persist(session.Milestones.Where(m => m.Id != item.Id).ToArray()); Render(); }
         }, true));
         var refresh = CodeLink("Recheck inputs", (_, _) => { try { Render(); } catch (Exception e) { message.Text = e.Message; } });
         var body = Stack(Heading("Session plan"), milestones, details, Row(add, edit, verify, remove), refresh,

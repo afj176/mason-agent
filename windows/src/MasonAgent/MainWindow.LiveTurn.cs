@@ -281,5 +281,5 @@ public sealed partial class MainWindow
         async void Run() { try { await work(); done.TrySetResult(); } catch (OperationCanceledException e) { done.TrySetCanceled(e.CancellationToken); } catch (Exception e) { done.TrySetException(e); } }
         OnUi(Run); return done.Task;
     }
-    void OnUi(Action action) { if (DispatcherQueue.HasThreadAccess) action(); else DispatcherQueue.TryEnqueue(() => action()); }
+    void OnUi(Action action) { if (DispatcherQueue.HasThreadAccess) action(); else DispatcherQueue.Later(() => action()); }
 }

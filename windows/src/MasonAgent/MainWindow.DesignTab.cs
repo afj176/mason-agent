@@ -1368,8 +1368,9 @@ public sealed partial class MainWindow
 
     /// <summary>The variants ask on the message box (§9.3): "How many variants of {frame}?" with 2, 3, 4 and a
     /// Direction (optional) field, in the same panel as other asks. 2–4 picks, Enter sends, Esc closes.</summary>
-    static FrameworkElement VariantsAskPanel(string frame, Action<int, string> choose, Action close)
+    static FrameworkElement VariantsAskPanel(string frame, bool keyboard, Action<int, string> choose, Action close)
     {
+        long since = Environment.TickCount64; bool Seen() => Environment.TickCount64 - since >= CodeSessionQuestions.GlanceMilliseconds;
         var root = new StackPanel { Spacing = 0 };
         var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 8, 6) };
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -1413,7 +1414,7 @@ public sealed partial class MainWindow
             var button = new Button { Content = surface, Height = 40, Padding = new Thickness(0), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
             AutomationProperties.SetName(button, count + " variants");
             int index = i;
-            button.Click += (_, _) => choose(count, direction.Text.Trim());
+            button.Click += (_, _) => { if (Seen()) choose(count, direction.Text.Trim()); };
             button.PointerEntered += (_, _) => Highlight(index);
             button.GotFocus += (_, _) => Highlight(index);
             rows.Add((button, surface, number, arrow));
@@ -1428,15 +1429,15 @@ public sealed partial class MainWindow
         root.KeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Escape) { close(); e.Handled = true; return; }
-            if (e.Key == VirtualKey.Enter) { choose(highlighted + 2, direction.Text.Trim()); e.Handled = true; return; }
+            if (e.Key == VirtualKey.Enter) { if (Seen()) choose(highlighted + 2, direction.Text.Trim()); e.Handled = true; return; }
             if (direction.FocusState != FocusState.Unfocused) return;
             if (e.Key is VirtualKey.Down or VirtualKey.Up) { Highlight((highlighted + (e.Key == VirtualKey.Down ? 1 : 2)) % 3); rows[highlighted].Button.Focus(FocusState.Keyboard); e.Handled = true; return; }
             int n = e.Key >= VirtualKey.Number1 && e.Key <= VirtualKey.Number3 ? e.Key - VirtualKey.Number1 + 1 : e.Key >= VirtualKey.NumberPad1 && e.Key <= VirtualKey.NumberPad3 ? e.Key - VirtualKey.NumberPad1 + 1 : 0;
-            if (n >= 1) { choose(n + 1, direction.Text.Trim()); e.Handled = true; }
+            if (n >= 1) { if (Seen()) choose(n + 1, direction.Text.Trim()); e.Handled = true; }
         };
         Highlight(0);
         var surfaceAll = Fluent.Float(new Border { Child = root, Style = Token("MasonComposer"), BorderBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"] }, 8);
-        surfaceAll.Loaded += (_, _) => rows[0].Button.Focus(FocusState.Programmatic);
+        surfaceAll.Loaded += (_, _) => { since = Environment.TickCount64; if (keyboard) rows[0].Button.Focus(FocusState.Programmatic); };
         AutomationProperties.SetName(surfaceAll, Words.HowMany(Path.GetFileName(frame)));
         return surfaceAll;
     }

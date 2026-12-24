@@ -13,8 +13,12 @@ public sealed partial class MainWindow
     /// The answers panel on the message box (docs/design/asks.md §1–§2): the pose, a short title, one 40 px row per answer
     /// with its number and note, and a field to answer in your own words. 1–N picks, ↑/↓ move, Enter sends, Esc closes.
     /// </summary>
-    static FrameworkElement AskPanel(CodeAsk ask, Action<CodeAskAnswer> choose, Action<string> ownWords, Action close)
+    /// <param name="keyboard">Whether it takes the keyboard when it comes up (CodeAskPlace).</param>
+    /// <param name="typing">Hears what is in the field, so it is kept when the panel goes.</param>
+    static FrameworkElement AskPanel(CodeAsk ask, bool keyboard, Action<string> typing, Action<CodeAskAnswer> choose, Action<string> ownWords, Action close)
     {
+        // A key or a click that was meant for what stood here before is no answer.
+        long since = Environment.TickCount64; bool Seen() => Environment.TickCount64 - since >= CodeSessionQuestions.GlanceMilliseconds;
         var answers = CodeAsks.Answers(ask);
         int highlighted = CodeAsks.Highlighted(ask);
         bool access = ask.Kind == CodeAsk.AccessKind;
@@ -80,7 +84,7 @@ public sealed partial class MainWindow
             };
             AutomationProperties.SetName(button, (i + 1) + ". " + answer.Label + (answer.Note.Length > 0 ? ", " + answer.Note : ""));
             int index = i;
-            button.Click += (_, _) => choose(answer);
+            button.Click += (_, _) => { if (Seen()) choose(answer); };
             button.PointerEntered += (_, _) => Highlight(index);
             button.GotFocus += (_, _) => Highlight(index);
             rows.Add((button, rowSurface, number, arrow));
@@ -94,6 +98,7 @@ public sealed partial class MainWindow
         var field = new TextBox { PlaceholderText = CodeAsks.OwnWords, BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), FontSize = 14, VerticalAlignment = VerticalAlignment.Center, MaxLength = 16000 };
         AutomationProperties.SetName(field, "Answer in your own words");
         ComposerBox(field);
+        field.TextChanged += (_, _) => typing(Typed(field));
         Grid.SetColumn(field, 1); own.Children.Add(field);
         var hint = new TextBlock { Text = CodeAsks.Hint(ask), Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(hint, 2); own.Children.Add(hint);
@@ -102,15 +107,15 @@ public sealed partial class MainWindow
 
         root.KeyDown += (_, e) =>
         {
-            bool typing = field.FocusState != FocusState.Unfocused;
+            bool inField = field.FocusState != FocusState.Unfocused;
             if (e.Key == VirtualKey.Escape) { close(); e.Handled = true; return; }
             if (e.Key == VirtualKey.Enter)
             {
-                if (typing && field.Text.Trim().Length > 0) ownWords(field.Text.Trim());
-                else choose(answers[highlighted]);
+                if (inField && field.Text.Trim().Length > 0) ownWords(field.Text.Trim());
+                else if (Seen()) choose(answers[highlighted]);
                 e.Handled = true; return;
             }
-            if (typing) return;
+            if (inField) return;
             if (e.Key is VirtualKey.Down or VirtualKey.Up)
             {
                 Highlight((highlighted + (e.Key == VirtualKey.Down ? 1 : answers.Length - 1)) % answers.Length);
@@ -119,11 +124,11 @@ public sealed partial class MainWindow
             }
             int n = e.Key >= VirtualKey.Number1 && e.Key <= VirtualKey.Number9 ? e.Key - VirtualKey.Number1 + 1
                 : e.Key >= VirtualKey.NumberPad1 && e.Key <= VirtualKey.NumberPad9 ? e.Key - VirtualKey.NumberPad1 + 1 : 0;
-            if (n >= 1 && n <= answers.Length) { choose(answers[n - 1]); e.Handled = true; }
+            if (n >= 1 && n <= answers.Length) { if (Seen()) choose(answers[n - 1]); e.Handled = true; }
         };
         Highlight(highlighted);
         var surface = Fluent.Float(new Border { Child = root, Style = Token("MasonComposer"), BorderBrush = Resource("AccentFillColorDefaultBrush") }, 8);
-        surface.Loaded += (_, _) => rows[highlighted].Button.Focus(FocusState.Programmatic);
+        surface.Loaded += (_, _) => { since = Environment.TickCount64; if (keyboard) rows[highlighted].Button.Focus(FocusState.Programmatic); };
         AutomationProperties.SetName(surface, access ? "Mason is asking for access" : "Mason is asking");
         return surface;
     }

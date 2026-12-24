@@ -164,7 +164,7 @@ public sealed partial class MainWindow
         if (!await AskFirst("Set up the quantized runtime?", "Mason downloads its Python packages into a folder of its own, based on the Python you chose. It needs Python 3.10 to 3.13 and PyTorch 2.8 or newer with CUDA. Model files are not downloaded.", "Set up")) return;
         await EngineWork("Setting up the quantized runtime…", async ct =>
         {
-            var path = await QuantizedRuntime.Prepare(librarySettings.Python, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)));
+            var path = await QuantizedRuntime.Prepare(librarySettings.Python, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct, message => DispatcherQueue.Later(() => SayEngine(message)));
             SaveLibrary(librarySettings with { QuantizedPython = path }, 2); await RefreshRuntimeFacts();
             return "The quantized runtime is ready. Load a GPTQ or AWQ model on the Models page.";
         });
@@ -215,7 +215,7 @@ public sealed partial class MainWindow
         bool worked = await EngineWork($"Downloading llama.cpp {release.Tag}…", async ct =>
         {
             using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)), ct, part => DispatcherQueue.TryEnqueue(() => { if (engineWork != null) enginePart = part; }));
+            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.Later(() => SayEngine(message)), ct, part => DispatcherQueue.Later(() => { if (engineWork != null) enginePart = part; }));
             SaveLibrary(librarySettings with { LlamaServer = path }, 0); await RefreshRuntimeFacts();
             return $"Installed llama.cpp {release.Tag}. It is used from the next load.";
         });

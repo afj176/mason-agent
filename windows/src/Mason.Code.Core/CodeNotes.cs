@@ -54,6 +54,14 @@ public static class CodeNotes
         }
     }
 
+    /// <summary>Whether there is no room for another note. Notes that can't be read are not full: keeping one says what is
+    /// wrong with their file.</summary>
+    public static bool Full(string home, string workspace, IReadOnlyList<ProjectNote>? legacy = null)
+    {
+        try { return Load(home, workspace, legacy).Length >= Limit; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
+    }
+
     static string Clean(string text)
     {
         text = string.Join(' ', (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));

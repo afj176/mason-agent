@@ -26,7 +26,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>The first time Settings is shown it has no layout yet, and nowhere to scroll to.</summary>
-    void ScrollSettingsTo(FrameworkElement? section) => DispatcherQueue.TryEnqueue(() =>
+    void ScrollSettingsTo(FrameworkElement? section) => DispatcherQueue.Later(() =>
     {
         section?.UpdateLayout();
         section?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion });
@@ -78,11 +78,11 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 _ = Notice("The setting could not be saved", e.Message);
-                chosen = CodeWebSearchSettings.Saved(data).Provider; DispatcherQueue.TryEnqueue(Render);
+                chosen = CodeWebSearchSettings.Saved(data).Provider; DispatcherQueue.Later(Render);
                 return;
             }
             // After the click has finished: Render rebuilds the rows this radio button is in.
-            DispatcherQueue.TryEnqueue(() => _ = RunTest());
+            DispatcherQueue.Later(() => _ = RunTest());
         }
 
         Grid Balanced(FrameworkElement field, params FrameworkElement[] buttons)

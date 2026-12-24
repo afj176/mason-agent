@@ -10,63 +10,58 @@ public sealed partial class MainWindow
     async Task EditReviewComment(CodeSession session, CodeReviewComment comment, bool isNew, Action changed)
     {
         if (dialogOpen) return;
-        dialogOpen = true;
-        try
+        CodeFile? file = null;
+        string issue = "";
+        try { file = new CodeWorkspace(session.Workspace).Read(comment.Path); }
+        catch (Exception error) { issue = error.Message; }
+        bool stale = file?.Sha256 != comment.Revision;
+        var note = new TextBox { Text = comment.Note, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            MinHeight = 74, MaxHeight = 180, MaxLength = 16000, Header = "Feedback for Mason" };
+        var line = new NumberBox { Header = "Current line", Minimum = 1, Value = double.NaN,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+            Visibility = stale && file != null ? Visibility.Visible : Visibility.Collapsed };
+        var quote = Text(comment.Quote, 13); quote.MaxLines = 4; quote.TextWrapping = TextWrapping.Wrap;
+        var problem = CodeNote(stale ? "This file changed. Choose the current line for this comment. " + issue : "");
+        problem.TextWrapping = TextWrapping.Wrap;
+        var content = Stack(Text(comment.Location, 15), line, quote, note, problem);
+        void UpdateLine()
         {
-            CodeFile? file = null;
-            string issue = "";
-            try { file = new CodeWorkspace(session.Workspace).Read(comment.Path); }
-            catch (Exception error) { issue = error.Message; }
-            bool stale = file?.Sha256 != comment.Revision;
-            var note = new TextBox { Text = comment.Note, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-                MinHeight = 74, MaxHeight = 180, MaxLength = 16000, Header = "Feedback for Mason" };
-            var line = new NumberBox { Header = "Current line", Minimum = 1, Value = double.NaN,
-                SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-                Visibility = stale && file != null ? Visibility.Visible : Visibility.Collapsed };
-            var quote = Text(comment.Quote, 13); quote.MaxLines = 4; quote.TextWrapping = TextWrapping.Wrap;
-            var problem = CodeNote(stale ? "This file changed. Choose the current line for this comment. " + issue : "");
-            problem.TextWrapping = TextWrapping.Wrap;
-            var content = Stack(Text(comment.Location, 15), line, quote, note, problem);
-            void UpdateLine()
-            {
-                if (!stale || file == null) return;
-                try { quote.Text = comment.OnCurrentLine(file, checked((int)line.Value)).Quote; problem.Text = "This comment will use the current revision."; }
-                catch (Exception error) { quote.Text = ""; problem.Text = error.Message; }
-            }
-            line.ValueChanged += (_, _) => UpdateLine();
-            var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme,
-                Title = isNew ? "Comment on diff" : "Edit review comment", Content = content,
-                PrimaryButtonText = isNew ? "Add to review" : "Save comment", CloseButtonText = "Cancel",
-                SecondaryButtonText = isNew ? "" : "Remove comment" };
-            dialog.PrimaryButtonClick += (_, e) =>
-            {
-                try
-                {
-                    if (string.IsNullOrWhiteSpace(note.Text)) throw new ArgumentException("Enter your feedback first.");
-                    var next = comment with { Note = Typed(note).Trim() };
-                    if (stale)
-                    {
-                        if (file == null) throw new InvalidOperationException("The file must be available to select its current line.");
-                        if (!double.IsFinite(line.Value) || line.Value != Math.Truncate(line.Value)) throw new ArgumentException("Choose a current line number.");
-                        next = next.OnCurrentLine(file, checked((int)line.Value));
-                    }
-                    CodeReviewComment.Validate(new CodeWorkspace(session.Workspace), new[] { next });
-                    var pending = session.ReviewComments.ToList();
-                    if (isNew) pending.Add(next); else pending[pending.FindIndex(c => c.Id == next.Id)] = next;
-                    SaveReview(pending);
-                }
-                catch (Exception error) { e.Cancel = true; problem.Text = error.Message; }
-            };
-            dialog.SecondaryButtonClick += (_, e) =>
-            {
-                try { SaveReview(session.ReviewComments.Where(c => c.Id != comment.Id).ToList()); }
-                catch (Exception error) { e.Cancel = true; problem.Text = error.Message; }
-            };
-            void SaveReview(List<CodeReviewComment> next) => SaveReviewDrafts(session, next, changed);
-            dialog.Opened += (_, _) => note.Focus(FocusState.Programmatic);
-            await dialog.ShowAsync();
+            if (!stale || file == null) return;
+            try { quote.Text = comment.OnCurrentLine(file, checked((int)line.Value)).Quote; problem.Text = "This comment will use the current revision."; }
+            catch (Exception error) { quote.Text = ""; problem.Text = error.Message; }
         }
-        finally { dialogOpen = false; }
+        line.ValueChanged += (_, _) => UpdateLine();
+        var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme,
+            Title = isNew ? "Comment on diff" : "Edit review comment", Content = content,
+            PrimaryButtonText = isNew ? "Add to review" : "Save comment", CloseButtonText = "Cancel",
+            SecondaryButtonText = isNew ? "" : "Remove comment" };
+        dialog.PrimaryButtonClick += (_, e) =>
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(note.Text)) throw new ArgumentException("Enter your feedback first.");
+                var next = comment with { Note = Typed(note).Trim() };
+                if (stale)
+                {
+                    if (file == null) throw new InvalidOperationException("The file must be available to select its current line.");
+                    if (!double.IsFinite(line.Value) || line.Value != Math.Truncate(line.Value)) throw new ArgumentException("Choose a current line number.");
+                    next = next.OnCurrentLine(file, checked((int)line.Value));
+                }
+                CodeReviewComment.Validate(new CodeWorkspace(session.Workspace), new[] { next });
+                var pending = session.ReviewComments.ToList();
+                if (isNew) pending.Add(next); else pending[pending.FindIndex(c => c.Id == next.Id)] = next;
+                SaveReview(pending);
+            }
+            catch (Exception error) { e.Cancel = true; problem.Text = error.Message; }
+        };
+        dialog.SecondaryButtonClick += (_, e) =>
+        {
+            try { SaveReview(session.ReviewComments.Where(c => c.Id != comment.Id).ToList()); }
+            catch (Exception error) { e.Cancel = true; problem.Text = error.Message; }
+        };
+        void SaveReview(List<CodeReviewComment> next) => SaveReviewDrafts(session, next, changed);
+        dialog.Opened += (_, _) => note.Focus(FocusState.Programmatic);
+        await ShowDialog(dialog);
     }
 
     void SaveReviewDrafts(CodeSession session, List<CodeReviewComment> next, Action changed)
