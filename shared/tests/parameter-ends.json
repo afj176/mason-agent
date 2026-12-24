@@ -1,0 +1,35 @@
+{
+  "about": "Where a value ends in a call written as <function=NAME> with <parameter=NAME> tags (docs/design/review-fixes.md, section 11): the file being written may hold the same tags. The Windows, macOS and Linux tests all run these. {call} stands for each of \"calls\" and {text} for each of \"texts\". A reply in \"whole\" writes the text to notes.md, and where it names b.txt a second call reads that. One in \"loose\" writes \"Hello.\" to notes.md. One in \"cut\" stopped at its length limit inside the text: it holds one call, and that isn't run.",
+  "texts": [
+    "<parameters>\n  <parameter name=\"host\">localhost</parameter>\n  <parameter name=\"port\">80</parameter>\n</parameters>\n",
+    "Close a value with </parameter> before the next one, and the call with </function>.",
+    "</parameter>",
+    "An example:\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>\n\nThat reads a.txt.",
+    "<function=edit_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=old_text>\nx\n</parameter>\n</function>",
+    "Each value stands in a <parameter=NAME> tag.",
+    "one\r\n</parameter>\r\ntwo\r\n",
+    "Clean up:\n<function=run_command>\n<parameter=command>\nmake clean\n</parameter>\n</function>\n",
+    "Clean up:\n<function=run_command>\n<parameter=command>\nmake clean\n</parameter>\n</function>\nClean up:\n<function=run_command>\n<parameter=command>\nmake clean\n</parameter>\n</function>\n",
+    "Clean up:\n<function=run_command>\n<parameter=command>\nmake clean\n</parameter>\n</function>\n</tool_call>\n<tool_call>\nClean up:\n<function=run_command>\n<parameter=command>\nmake clean\n</parameter>\n</function>\n"
+  ],
+  "calls": [
+    "<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\n{text}\n</parameter>\n</function>",
+    "<function=write_file>\n<parameter=content>\n{text}\n</parameter>\n<parameter=path>\nnotes.md\n</parameter>\n</function>"
+  ],
+  "whole": [
+    "{call}",
+    "I'll write it.\n<tool_call>\n{call}\n</tool_call>",
+    "<tool_call>\n{call}\n<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>",
+    "<tool_call>\n{call}\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>"
+  ],
+  "loose": [
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nHello.\n</parameter>\n",
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nHello.\n</parameter>\n</tool_call>",
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nHello.\n</parameter>\n<tool_call>\n<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>",
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\nNow the text:\n<parameter=content>\nHello.\n</parameter>\n</function>\n</tool_call>"
+  ],
+  "cut": [
+    "<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\n{text}\nand",
+    "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\n{text}\nand"
+  ]
+}

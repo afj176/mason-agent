@@ -73,6 +73,10 @@ struct Place {
     size_t at = 0, end = 0;
     std::vector<Found> calls;
 };
+/// The places of the <parameter=…> and </parameter> tags, and where a value that is still open at each of them ends.
+struct ParameterTags {
+    std::vector<size_t> at, ends;
+};
 
 struct Reader {
     using Markers = std::pair<std::string, std::string>;
@@ -81,6 +85,7 @@ struct Reader {
     const bool length_limit;
     std::string why;
     std::map<std::string, std::pair<size_t, size_t>> found_ahead = {};
+    std::map<const Markers*, ParameterTags> parameter_tags = {};
 
     /// Where `what` stands next, or the end of the text. Kept while it still lies ahead, so a long reply is read in one pass.
     size_t next(const std::string& what, size_t at) {
@@ -306,10 +311,9 @@ struct Reader {
                 const size_t parameter = next(kParameterOpen, at);
                 if (parameter >= std::min(close, stop)) break;
                 const size_t value = next(">", parameter) + 1;
-                const size_t ends = value > text.size() ? text.size() : next(kParameterClose, value);
+                const size_t ends = value > text.size() ? text.size() : value_end(value, marker);
                 if (ends == text.size()) {
                     call.cut = true;
-                    at = parameter;
                     break;
                 }
                 const size_t key_at = parameter + kParameterOpen.size();
@@ -320,8 +324,9 @@ struct Reader {
                 close = next(kFunctionClose, at);
                 stop = markers_end(at, marker);
             }
-            const bool closed = close < stop;
-            at = closed ? close + kFunctionClose.size() : stop;
+            // What stands after an unfinished value belongs to it, also when it looks like the call's end or another call.
+            const bool closed = !call.cut && close < stop;
+            at = call.cut ? text.size() : closed ? close + kFunctionClose.size() : stop;
             call.cut = call.cut || (!closed && length_limit);
             call.bare = !closed && !call.cut && arguments.empty();
             call.arguments = arguments.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -333,6 +338,42 @@ struct Reader {
         }
         end = calls.empty() ? markers_end(at, marker) : at;
         return calls;
+    }
+    /// Where a parameter's value ends: at the closing tag after which the call goes on, with its next parameter or its own
+    /// end, or after which the reply ends. The value may hold other ones: a project's XML, or an example of a call, whose
+    /// parameters have closing tags of their own. When none is like that, the first one ends it, or in a reply that stopped
+    /// at its length limit none does.
+    size_t value_end(size_t from, const Markers* marker) {
+        const ParameterTags& tags = tags_for(marker);
+        const size_t end = tags.ends[std::lower_bound(tags.at.begin(), tags.at.end(), from) - tags.at.begin()];
+        return end != kNowhere ? end : length_limit ? text.size() : next(kParameterClose, from);
+    }
+    /// Each tag is looked at once, from the last to the first, because where a value ends depends on the tags after it. So a
+    /// reply full of them is still read in one pass.
+    const ParameterTags& tags_for(const Markers* marker) {
+        const auto [known, added] = parameter_tags.try_emplace(marker);
+        ParameterTags& tags = known->second;
+        if (!added) return tags;
+        for (size_t at = 0; (at = std::min(next(kParameterOpen, at), next(kParameterClose, at))) < text.size(); at++) tags.at.push_back(at);
+        tags.ends.assign(tags.at.size() + 1, kNowhere);
+        std::vector<size_t> closing;
+        for (size_t tag = tags.at.size(); tag-- > 0;) {
+            if (stands(text, tags.at[tag], kParameterClose)) {
+                closing.push_back(tag);
+                tags.ends[tag] = call_goes_on(tags.at[tag] + kParameterClose.size(), marker) ? tags.at[tag] : tags.ends[tag + 1];
+            } else if (!closing.empty()) {
+                // A tag that opens inside a value has a closing tag of its own, which ends only that.
+                tags.ends[tag] = tags.ends[closing.back() + 1];
+                closing.pop_back();
+            }
+        }
+        return tags;
+    }
+    /// Whether what stands after a value is the next part of a call, or the end of the reply.
+    bool call_goes_on(size_t at, const Markers* marker) const {
+        while (at < text.size() && is_space(text[at])) at++;
+        if (at == text.size() || stands(text, at, kParameterOpen) || stands(text, at, kFunctionClose) || stands(text, at, kFunctionOpen)) return true;
+        return marker && (stands(text, at, marker->first) || (!marker->second.empty() && stands(text, at, marker->second)));
     }
     static json parameter_value(std::string value, bool is_text) {
         if (!value.empty() && value.front() == '\n') value.erase(0, 1);

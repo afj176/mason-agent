@@ -320,6 +320,10 @@ conversation. Numbers that are not finite, or beyond ±1e15, can't be drawn.
 - What stands between quotes in a call is never changed. A repair may only touch the space between values.
 - The words that mark a call (`<tool_call>` and the like) are a call only when a call follows them: a `{`, or the name
   of a tool Mason offered. An answer that only mentions them is an answer.
+- A value written between `<parameter=NAME>` and `</parameter>` may hold the same tags, as a project's XML or a document
+  about such calls does. It ends at the closing tag that no tag inside the value opened and after which the call goes on
+  or the reply ends. When no closing tag is like that, the first one ends the value; in a reply that stopped at its
+  length limit the value is unfinished then, and nothing is run. `shared/tests/parameter-ends.json` holds the cases.
 
 ## 12. Sanitized export
 

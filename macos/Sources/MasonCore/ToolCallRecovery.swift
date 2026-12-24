@@ -333,16 +333,44 @@ public enum ToolCallRecovery {
     /// have closing tags of their own. When none is like that, the first one ends it, or in a reply that stopped at its length
     /// limit none does.
     static func valueEnd(_ text: WrittenText, _ from: Int, _ marker: CallMarkers?, _ rules: Rules) -> Int {
-        let follows = [parameterOpen, functionClose, functionOpen] + [marker?.open, marker?.close].compactMap { $0 }
-        var at = from, inside = 0
-        while let close = text.find(parameterClose, from: at) {
-            while let open = text.find(parameterOpen, from: at), open < close { inside += 1; at = open + parameterOpen.utf8.count }
-            at = close + parameterClose.utf8.count
-            guard inside == 0 else { inside -= 1; continue }
-            let next = text.past(at)
-            if next == text.end || follows.contains(where: { text.starts($0, at: next) }) { return close }
-        }
+        if !text.valueEnds.contains(where: { $0.marker == marker }) { text.valueEnds.append(ValueEnds(text, marker)) }
+        if let end = text.valueEnds.first(where: { $0.marker == marker })?.end(from) { return end }
         return rules.lengthLimit ? text.end : text.find(parameterClose, from: from) ?? text.end
+    }
+    /// Where the values of a reply end, for one pair of markers. Each tag is looked at once, from the last to the first, because
+    /// where a value ends depends on the tags after it. So a reply full of them is still read in one pass.
+    struct ValueEnds {
+        let marker: CallMarkers?
+        /// The places of the `<parameter=…>` and `</parameter>` tags, and where a value that is still open at each of them ends.
+        private var tags: [Int] = [], ends: [Int?] = []
+
+        init(_ text: WrittenText, _ marker: CallMarkers?) {
+            self.marker = marker
+            var at = 0
+            while let tag = [parameterOpen, parameterClose].compactMap({ text.find($0, from: at) }).min() { tags.append(tag); at = tag + 1 }
+            ends = Array(repeating: nil, count: tags.count + 1)
+            let follows = [parameterOpen, functionClose, functionOpen] + [marker?.open, marker?.close].compactMap { $0 }
+            var closing: [Int] = []
+            for tag in tags.indices.reversed() {
+                if text.starts(parameterClose, at: tags[tag]) {
+                    closing.append(tag)
+                    let next = text.past(tags[tag] + parameterClose.utf8.count)
+                    ends[tag] = next == text.end || follows.contains(where: { text.starts($0, at: next) }) ? tags[tag] : ends[tag + 1]
+                } else if let own = closing.popLast() {
+                    // A tag that opens inside a value has a closing tag of its own, which ends only that.
+                    ends[tag] = ends[own + 1]
+                }
+            }
+        }
+        /// The closing tag that ends a value from a place on; nil when the call goes on after none.
+        func end(_ from: Int) -> Int? {
+            var low = 0, high = tags.count
+            while low < high {
+                let middle = (low + high) / 2
+                if tags[middle] < from { low = middle + 1 } else { high = middle }
+            }
+            return ends[low]
+        }
     }
     /// A parameter's value, without the line breaks around it. For a parameter that is not text, one that reads as JSON (a
     /// number, true, a list) is that; anything else is text.

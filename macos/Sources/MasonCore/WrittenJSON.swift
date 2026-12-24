@@ -179,6 +179,8 @@ final class WrittenText {
     let bytes: [UInt8]
     /// Where each mark was last looked for from, and where it stands from there on; the end of the text for nowhere.
     private var looked: [String: (from: Int, at: Int)] = [:]
+    /// Where the values of calls written with tags end, once it was asked.
+    var valueEnds: [ToolCallRecovery.ValueEnds] = []
     init(_ text: String) { bytes = Array(text.utf8) }
 
     var end: Int { bytes.count }

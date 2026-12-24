@@ -10587,6 +10587,7 @@ static void test_small_model_harness() {
 #include "odd_reply_tests.inc"
 #include "stream_end_tests.inc"
 #include "written_value_tests.inc"
+#include "parameter_end_tests.inc"
 #include "deep_json_tests.inc"
 #include "hook_limit_tests.inc"
 #include "silent_server_tests.inc"
@@ -10717,6 +10718,7 @@ int main(int argc, char** argv) {
         {"odd replies", test_odd_replies}, {"odd replies: in runs", test_odd_replies_in_runs},
         {"odd replies: how a stream ends", test_stream_ends},
         {"calls as text: values that are text", test_written_values},
+        {"calls as text: where a value ends", test_parameter_ends},
         {"JSON that nests too deep", test_deep_json},
         {"hooks: their limit and Stop", test_hooks_end_in_time},
         {"MCP servers: silent ones", test_silent_servers},

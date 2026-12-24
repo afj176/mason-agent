@@ -154,7 +154,7 @@ void test_long_text_calls() {
         return made;
     };
     for (const std::string part : {"<tool_call>", "<tool_call>{\"", "<tool_call>{\"name\":\"nope\"}</tool_call>", "```\n<tool_call>{\"name\":\"nope\"}\n```\n", "<function=read_file>", "<function=read_file> then ", "<function=read_file><parameter=path>",
-                                   "<parameter=path></parameter>", "<function=read_file><parameter=path></parameter>", "```\n{\"", "```\n[", "{", "[[", "\"", "```", "<", "{\"a\":[1,"}) {
+                                   "<parameter=path></parameter>", "<function=read_file><parameter=path></parameter>", "</parameter>", "</parameter> then ", "<parameter=path></parameter> then ", "```\n{\"", "```\n[", "{", "[[", "\"", "```", "<", "{\"a\":[1,"}) {
         for (const std::string start : {"", "<tool_call><function=read_file>", "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"content\":\"", "{\"version\":2,\"message\":\""}) {
             const std::string reply = start + repeated(part, 1'000'000);
             const double seconds = seconds_for([&] { for (const bool cut : {false, true}) written_calls(reply, text_call_tools(), qwen, cut); });

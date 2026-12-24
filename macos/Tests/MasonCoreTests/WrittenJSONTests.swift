@@ -69,14 +69,17 @@ final class WrittenJSONTests: XCTestCase {
                              ("blocks that never end", String(repeating: "<tool_call> ```\n<function=x> {\"a\": ", count: 10_000)),
                              ("calls that never end", String(repeating: "<tool_call>" + call, count: 5_000)),
                              ("blocks of a tool Mason has", String(repeating: "<function=read_file>\n<parameter=path>\na\n", count: 10_000)),
+                             ("values that don't end", "<function=read_file>" + String(repeating: "<parameter=path></parameter> then ", count: 10_000)),
                              ("calls to a tool Mason does not have", String(repeating: "<tool_call>{\"name\":\"nope\",\"arguments\":{}}</tool_call>\n", count: 5_000)),
                              ("a long file", "<tool_call>\n" + call + content + "\"}}\n</tool_call>"),
                              ("half of a long file", "<tool_call>\n" + call + content)] {
-            let began = Date()
-            _ = ToolCallRecovery.recoverAll(from: text, tools: Agent.tools, lengthLimit: true)
-            let took = Date().timeIntervalSince(began)
-            XCTAssertLessThan(took, 5, what)
-            print("read \(text.utf8.count) bytes of \(what) in \(took) s")
+            for cut in [false, true] {
+                let began = Date()
+                _ = ToolCallRecovery.recoverAll(from: text, tools: Agent.tools, lengthLimit: cut)
+                let took = Date().timeIntervalSince(began)
+                XCTAssertLessThan(took, 5, what)
+                print("read \(text.utf8.count) bytes of \(what) in \(took) s")
+            }
         }
     }
 }
