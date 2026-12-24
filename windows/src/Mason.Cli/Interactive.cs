@@ -117,11 +117,11 @@ internal sealed partial class Interactive
         {
             BackgroundNews();
             var input = await ReadInput();
-            if (input == null) { Term.Line(); return 0; }
+            if (input == null) { Term.Line(); StillRunning(); return 0; }
             if (input.Length == 0) continue;
             try
             {
-                if (input[0] == '/' && await Command(input) is { } handled) { if (!handled) return 0; continue; }
+                if (input[0] == '/' && await Command(input) is { } handled) { if (!handled) { StillRunning(); return 0; } continue; }
                 await Send(input);
             }
             catch (Exception error) when (error is not OutOfMemoryException) { Term.Line(Term.Paint(Term.Red, "✗ " + error.Message)); }

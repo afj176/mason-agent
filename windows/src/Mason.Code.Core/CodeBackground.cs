@@ -386,7 +386,7 @@ public static partial class CodeBackground
         "/bg open N           Watch run N, or see what it did\n" +
         "/bg apply N          Review run N's files and apply all or some of them\n" +
         "/bg discard N        Remove run N's worktree and branch\n" +
-        "/bg stop N           Stop run N";
+        "/bg stop N           Stop run N, or an open terminal";
 
     /// <summary>/bg allow, deny and pick, and /task allow|deny: answers a waiting approval. A question with choices needs the
     /// choice's number to allow; deny picks its last choice, which keeps things as they are. Returns what was answered.</summary>
@@ -415,7 +415,8 @@ public static partial class CodeBackground
     public static string ListText(LocalTasks tasks, string project)
     {
         var runs = List(tasks, project);
-        if (runs.Length == 0) return "No background runs in this project. /bg REQUEST starts one.";
+        var terminals = OpenTerminals(tasks, project);
+        if (runs.Length + terminals.Length == 0) return "No background runs in this project. /bg REQUEST starts one.";
         var lines = new List<string>();
         for (int i = 0; i < runs.Length; i++)
         {
@@ -424,6 +425,12 @@ public static partial class CodeBackground
             lines.Add("    " + Line(status) + (spec.Branch != null ? " · in worktree " + spec.Branch : spec.Warning != null ? " · " + spec.Warning : ""));
             if (State(status) == NeedsOk) lines.Add("    " + HowToAnswer(i + 1, status));
             else if (State(status) == Done && spec.Branch != null) lines.Add($"    /bg apply {i + 1} reviews and applies its files · /bg discard {i + 1} removes it");
+        }
+        for (int i = 0; i < terminals.Length; i++)
+        {
+            int n = runs.Length + i + 1;
+            lines.Add($"{n,2}  {ListName(tasks.Spec(terminals[i]))}");
+            lines.Add($"    Open terminal · {Running} · /bg stop {n} stops it");
         }
         return string.Join("\n", lines);
     }

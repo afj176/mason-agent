@@ -48,11 +48,21 @@ internal sealed partial class Interactive
         try { backgroundWatcher.Poll(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
+    /// <summary>Said on leaving: the programs the model started that go on running.</summary>
+    void StillRunning()
+    {
+        try { foreach (var line in CodeBackground.StillRunning(new LocalTasks(host), projectScope.Root)) Term.Line("  " + Term.Clip(line, 110)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
     async Task Background(string rest)
     {
         var tasks = new LocalTasks(host);
         var runs = CodeBackground.List(tasks, projectScope.Root);
-        var command = BackgroundCommand.Read(rest, runs.Length);
+        var terminals = CodeBackground.OpenTerminals(tasks, projectScope.Root);
+        var command = BackgroundCommand.Read(rest, runs.Length + terminals.Length);
+        if (command.Verb != "stop" && (command.Verb == "pick" ? command.Numbers[..1] : command.Numbers).FirstOrDefault(n => n > runs.Length) is > 0 and var terminal)
+            throw new ArgumentException(terminal + " is an open terminal. /bg stop " + terminal + " stops it.");
         switch (command.Verb)
         {
             case "list": Lines(CodeBackground.ListText(tasks, projectScope.Root)); return;
@@ -64,9 +74,9 @@ internal sealed partial class Interactive
             case "open": await OpenBackground(tasks, runs[command.Numbers[0] - 1]); return;
             case "apply": await ApplyBackground(tasks, runs[command.Numbers[0] - 1]); return;
             case "stop":
-                foreach (var id in command.Numbers.Select(n => runs[n - 1]))
+                foreach (var id in command.Numbers.Select(n => n <= runs.Length ? runs[n - 1] : terminals[n - runs.Length - 1]))
                 {
-                    bool active = tasks.Status(id).Active; var name = tasks.Spec(id).Name;
+                    bool active = tasks.Status(id).Active; var name = CodeBackground.ListName(tasks.Spec(id));
                     tasks.Cancel(id);
                     Lines(active ? "Stop " + name + ": asked it to stop." : name + " is not running.");
                 }

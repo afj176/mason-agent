@@ -65,6 +65,23 @@ static class BackgroundCommandChecks
         check(Said(plain) == true && said is ["Run 1 · Allowed: Run it for: Fifth", "Run 5 is not waiting for an OK."], "a run that waits for nothing is named and the others are answered: " + string.Join(" | ", said));
         check(Error(() => CodeBackground.Answer(tasks, runs, [5], true)) == "Run 5 is not waiting for an OK.", "a run that waits for nothing can't be answered");
 
+        // Terminals the model opened run on when mason is left: the list has them below the runs, and leaving names them.
+        check(CodeBackground.StillRunning(tasks, project).Length == 0, "nothing is said on leaving when no terminal is open");
+        Guid Terminal(string state, string script)
+        {
+            var id = tasks.Register(project, "Terminal · python", "terminal", CodePermission.Auto); var spec = tasks.Spec(id);
+            File.WriteAllText(Path.Combine(home, "background-tasks", id.ToString("N"), "request.json"), JsonSerializer.Serialize(spec with { Terminal = new("python", ["-u", script], ".") }));
+            tasks.Update(id, new(state, "", 0, started++)); return id;
+        }
+        Guid server = Terminal("Running", "my server.py"), watcher = Terminal("Running", "watch.py"); Terminal("Completed", "over.py");
+        list = CodeBackground.ListText(tasks, project);
+        check(CodeBackground.List(tasks, project).SequenceEqual(runs) && CodeBackground.OpenTerminals(tasks, project).SequenceEqual([server, watcher]) && list.EndsWith(
+            " 6  python -u \"my server.py\"\n    Open terminal · Running · /bg stop 6 stops it\n 7  python -u watch.py\n    Open terminal · Running · /bg stop 7 stops it"), "/bg lists open terminals after the runs, with how to stop them: " + list);
+        check(string.Join(" | ", CodeBackground.StillRunning(tasks, project)) == "Still running: python -u \"my server.py\" | Still running: python -u watch.py | Start mason here again and type /bg to stop them.", "leaving names them");
+        tasks.Update(server, new("Stopped", "", 0, 1));
+        check(CodeBackground.StillRunning(tasks, project) is ["Still running: python -u watch.py", "Start mason here again and type /bg to stop it."], "one that has ended isn't named");
+        tasks.Update(watcher, new("Stopped", "", 0, 1));
+
         // One record that can't be read hides none of the others.
         File.WriteAllText(Path.Combine(home, "background-tasks", plain.Id.ToString("N"), "request.json"), "{ \"Id\": ");
         File.WriteAllText(Path.Combine(home, "background-tasks", asks.Id.ToString("N"), "status.json"), "");

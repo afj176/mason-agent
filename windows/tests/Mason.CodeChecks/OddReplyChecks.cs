@@ -116,6 +116,13 @@ static class OddReplyChecks
         var thinker = new Server(Event(new { reasoning_content = new string('m', 150_000) }) + Calls(Call("0", "a", "write_file", "{\"path\":\"c.txt\",\"content\":\"thought\\n\"}")) + end, Event(new { content = "Done." }, "stop") + Done);
         await new CodeEngine(store, new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(thinker)), (_, _) => Task.FromResult(true), () => { }).Run(session, "Think about c.txt.", default);
         check(File.Exists(Path.Combine(root, "work", "c.txt")) && thinker.Asked("/v1/chat/completions") == 2, "a call after a long thought runs, and the reply isn't asked for again: " + thinker.Asked("/v1/chat/completions"));
+        // A question beside the run, such as /review changes, to a server that leaves the shape of the answer to the model.
+        foreach (var answer in new[] { "{\"findings\":[]}", "{\"Items\":null}", "[]", "It looks fine." })
+        {
+            string said = "nothing to flag"; var other = new Server(Event(new { content = answer }, "stop") + Done);
+            try { await new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(other)).ReviewChanges("Tidy up.", [new("a.py", "x = 1\n", "x = 2\n", "")], default); } catch (Exception e) { said = e.Message; }
+            check(said == "The model's answer could not be read. Try again, or choose another model.", "a review answered with " + answer + ": " + said);
+        }
         check(server.Asked("/v1/models") == 2, "a reply under another name has Mason look whether the model is still there: " + server.Asked("/v1/models"));
     }
 

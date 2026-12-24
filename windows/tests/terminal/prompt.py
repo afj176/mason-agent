@@ -3,7 +3,9 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -74,10 +76,10 @@ def main(cli, area):
         command = [str(cli), *arguments, "--endpoint", f"http://127.0.0.1:{server.server_port}", "--model", "stand-in"]
         return subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    def mason(home, project, lines, replies=()):
+    def mason(home, project, lines, replies=(), access="--auto"):
         """What mason prints for these lines at its prompt."""
         Model.replies = list(replies)
-        said, _ = start(home, project, "--workspace", str(project), "--trust", "--auto").communicate("\n".join([*lines, "/exit", ""]).encode(), timeout=120)
+        said, _ = start(home, project, "--workspace", str(project), "--trust", access).communicate("\n".join([*lines, "/exit", ""]).encode(), timeout=120)
         return said.decode("utf-8", "replace")
 
     def check(passed, name, said):
@@ -118,6 +120,23 @@ def main(cli, area):
         said = mason(home, project, [add, "/schedule", f"/models connections add {server_url}", add, "/schedule"])
         refused, _, taken = said.partition("Saved stand-in")
         check("A schedule can't use stand-in at " + server_url in refused and "No schedules." in refused and "Scheduled Morning: " in taken and "not run yet" in taken, "a schedule is added only with a saved connection", said)
+
+        # A program the model started runs on when mason is left. It ends by itself after two minutes when a check fails.
+        home, project = place("terminal")
+        (project / "stay.py").write_text("import time\nfor _ in range(240):\n    print('here', flush=True)\n    time.sleep(0.5)\n")
+        opened = [[("enable_tools", {"group": "jobs"})], [("start_terminal", {"executable": sys.executable, "arguments": ["stay.py"], "directory": "."})]]
+        said = mason(home, project, ["Start it"], [*opened, "It runs."], "--full-access")
+        left = said.split("It runs.")[-1]
+        check("Still running: " in left and "stay.py" in left and "Start mason here again and type /bg to stop it." in left, "leaving mason names a program that runs on", said)
+        said = mason(home, project, ["/bg", "/bg open 1", "/bg stop 1"])
+        check("Open terminal · Running · /bg stop 1 stops it" in said and "1 is an open terminal. /bg stop 1 stops it." in said and "stay.py: asked it to stop." in said, "/bg lists it and stops it", said)
+        state = next(home.rglob("background-tasks/*/status.json"), None)
+        for _ in range(60):
+            if state is None or json.loads(state.read_text(encoding="utf-8"))["State"] not in ("Starting", "Running"):
+                break
+            time.sleep(0.5)
+        said = mason(home, project, ["/bg"])
+        check(state is not None and "No background runs in this project." in said and "Still running" not in said, "then it has ended, and nothing is named", said)
     finally:
         server.shutdown()
     if failed:
